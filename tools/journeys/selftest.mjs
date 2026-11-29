@@ -530,10 +530,11 @@ const ARMS = [
       " which §13 rules out in the same breath as a silent one. The arm is the" +
       " orthogonal half of Q1 and is surgical on purpose: every count in the" +
       " journey must stay green, or it would be proving the banner assertion with" +
-      " a mutation that had already broken the file.",
+      " a mutation that had already broken the file." +
+      " RE-AIMED 2026-11-29: a429545f made this test the `elif` of the served-window branch; same condition, same edit.",
     file: join(CLIENT, "src", "components", "debugger.nim"),
-    find: `        if first > 1:`,
-    replace: `        if first >= 1:`,
+    find: `        elif first > 1:`,
+    replace: `        elif first >= 1:`,
     journey: "a-source-file-is-shown-whole",
     assertion: "no Code pane announces a window onto the file",
   },
