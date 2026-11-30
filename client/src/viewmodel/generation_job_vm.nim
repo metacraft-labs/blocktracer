@@ -45,7 +45,7 @@
 ## gets from a resolved trace to `jsIdle` with a Generate affordance rather than
 ## to an error.
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import blocktracer_client
@@ -162,31 +162,39 @@ func initJobUpdate*(state: JobState): JobUpdate =
 
 proc applyJob*(vm: GenerationJobVM; u: JobUpdate) =
   ## Apply one observation. Every field moves together; see `JobUpdate`.
-  vm.state.val = u.state
-  vm.queuePosition.val = u.queuePosition
-  vm.retryable.val = u.retryable
-  vm.refusalReason.val = u.refusalReason
-  vm.message.val = u.message
-  if u.retention != rtUnstated:
-    vm.resultRetention.val = u.retention
-    vm.retentionSeconds.val = u.retentionSeconds
-  if u.state notin InFlightStates:
-    vm.cancelRequested.val = false
+  # Together for observers too: in one batch, so no observer sees the new
+  # state beside the previous state's position, reason or message.
+  batch proc() =
+    vm.state.val = u.state
+    vm.queuePosition.val = u.queuePosition
+    vm.retryable.val = u.retryable
+    vm.refusalReason.val = u.refusalReason
+    vm.message.val = u.message
+    if u.retention != rtUnstated:
+      vm.resultRetention.val = u.retention
+      vm.retentionSeconds.val = u.retentionSeconds
+    if u.state notin InFlightStates:
+      vm.cancelRequested.val = false
 
 proc request*(vm: GenerationJobVM) =
   ## The user asked. Moves to `accepted` — §14.1: "The request was taken; quota
   ## consumed." The transport that actually enqueues is the shell's; see the
   ## module doc.
-  vm.applyJob(initJobUpdate(jsAccepted))
-  vm.elapsedSeconds.val = 0
+  # One update: the accepted job never shows the previous job's elapsed time.
+  batch proc() =
+    vm.applyJob(initJobUpdate(jsAccepted))
+    vm.elapsedSeconds.val = 0
 
 proc cancel*(vm: GenerationJobVM): bool =
   ## Cancel, if §14.1 allows it at this state. Returns whether it was accepted,
   ## so a view can tell "cancelled" from "too late" without re-deriving the
   ## rule.
   if vm.state.val notin CancellableStates: return false
-  vm.cancelRequested.val = true
-  vm.applyJob(initJobUpdate(jsIdle))
+  # One update: observers see the job go idle, not a cancellation flag
+  # raised on a job that is still queued.
+  batch proc() =
+    vm.cancelRequested.val = true
+    vm.applyJob(initJobUpdate(jsIdle))
   true
 
 proc retry*(vm: GenerationJobVM): bool =
@@ -212,27 +220,30 @@ proc startedFromTrace*(vm: GenerationJobVM; r: ResolvedTrace) =
   ## and the honest state is `jsIdle` with a Generate affordance. A published
   ## artifact is `jsReady`, which is what lets one memo drive both "the
   ## debugger opens" and "the job finished".
-  if r.kind == trkOnDemand and not r.hasManifest:
-    vm.generationPending.val = true
-    vm.applyJob(initJobUpdate(jsIdle))
-  elif r.kind == trkOnDemand and r.hasManifest:
-    # The overlay was written before the artifact existed and the artifact has
-    # since been published. The manifest is the authority — a page that read
-    # only the overlay would offer to generate a trace it is already holding.
-    vm.generationPending.val = false
-    vm.applyJob(initJobUpdate(jsReady))
-  elif r.isReplayable:
-    vm.generationPending.val = false
-    vm.applyJob(initJobUpdate(jsReady))
-  elif r.kind in {trkAbsent, trkUnsupported}:
-    vm.generationPending.val = false
-    var u = initJobUpdate(jsRefused)
-    u.refusalReason = rrChainUnsupported
-    u.message = r.reason
-    vm.applyJob(u)
-  else:
-    vm.generationPending.val = false
-    vm.applyJob(initJobUpdate(jsIdle))
+  # One update: the pending flag and the job state it qualifies move
+  # together, so no observer sees one trace's flag beside another's state.
+  batch proc() =
+    if r.kind == trkOnDemand and not r.hasManifest:
+      vm.generationPending.val = true
+      vm.applyJob(initJobUpdate(jsIdle))
+    elif r.kind == trkOnDemand and r.hasManifest:
+      # The overlay was written before the artifact existed and the artifact has
+      # since been published. The manifest is the authority — a page that read
+      # only the overlay would offer to generate a trace it is already holding.
+      vm.generationPending.val = false
+      vm.applyJob(initJobUpdate(jsReady))
+    elif r.isReplayable:
+      vm.generationPending.val = false
+      vm.applyJob(initJobUpdate(jsReady))
+    elif r.kind in {trkAbsent, trkUnsupported}:
+      vm.generationPending.val = false
+      var u = initJobUpdate(jsRefused)
+      u.refusalReason = rrChainUnsupported
+      u.message = r.reason
+      vm.applyJob(u)
+    else:
+      vm.generationPending.val = false
+      vm.applyJob(initJobUpdate(jsIdle))
 
 proc createGenerationJobVM*(): GenerationJobVM =
   withViewModel proc(dispose: proc()): GenerationJobVM =

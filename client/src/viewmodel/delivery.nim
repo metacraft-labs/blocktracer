@@ -31,7 +31,7 @@
 ## `transaction`, `resolveTraces` — is unchanged and unaware. The monitor
 ## observes from the side.
 
-import isonim/core/[signals, computation]
+import isonim/core/[signals, computation, batch]
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
 
@@ -80,17 +80,20 @@ proc newDeliveryMonitor*(unreachableAfter = 1): DeliveryMonitor =
 proc noteRead*(m: DeliveryMonitor; path: string; outcome: TransportOutcome) =
   ## Record one read. `toMissing` is a *success* of the transport and clears the
   ## failure run: the origin answered.
-  m.totalReads.val = m.totalReads.val + 1
-  case outcome
-  of toOk, toMissing:
-    m.consecutiveFailures.val = 0
-    m.reachable.val = true
-  of toUnreachable:
-    let n = m.consecutiveFailures.val + 1
-    m.consecutiveFailures.val = n
-    m.lastUnreachablePath.val = path
-    if n >= m.unreachableAfter:
-      m.reachable.val = false
+  # One update: a read is never counted before its outcome is applied. It
+  # nests inside the batch of whichever VM action issued the read.
+  batch proc() =
+    m.totalReads.val = m.totalReads.val + 1
+    case outcome
+    of toOk, toMissing:
+      m.consecutiveFailures.val = 0
+      m.reachable.val = true
+    of toUnreachable:
+      let n = m.consecutiveFailures.val + 1
+      m.consecutiveFailures.val = n
+      m.lastUnreachablePath.val = path
+      if n >= m.unreachableAfter:
+        m.reachable.val = false
 
 proc deliveryStore*(name: string; m: DeliveryMonitor;
                     fetch: proc(path: string): TransportResult {.closure.}): ObjectStore =

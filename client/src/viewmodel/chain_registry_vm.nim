@@ -52,7 +52,7 @@
 
 import std/json
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
@@ -184,8 +184,6 @@ proc loadRegistry*(vm: ChainRegistryVM) =
     served = result
     tapped = true)
   let cs = chains(tap)
-  vm.chains.val = cs
-  vm.registryLoaded.val = cs.len > 0
 
   var node: JsonNode = nil
   if tapped:
@@ -201,26 +199,37 @@ proc loadRegistry*(vm: ChainRegistryVM) =
     # exporter wrote an index for.
     let o = readChainProfile(node, slug).ordering
     if o.state == dsDeclared and o.kind == tokGlobalVersion: versioned.add slug
-  vm.versionOrderedChains.val = versioned
+  # The three facts the one read yields land as one update, so no observer
+  # sees the chain list without the flag that says it was read, or without
+  # its version ordering. They are written after the reads, which touch no
+  # signal of this VM, so the order of the reads is unchanged.
+  batch proc() =
+    vm.chains.val = cs
+    vm.registryLoaded.val = cs.len > 0
+    vm.versionOrderedChains.val = versioned
 
 proc selectChain*(vm: ChainRegistryVM; chain: string) =
   ## Make `chain` active and pin its generation. §3.3's session: `current.json`
   ## is resolved exactly once here and never consulted again for this session,
   ## so no sequence of reads below can drift across generations.
-  vm.activeChain.val = chain
-  let opened = openChain(vm.store, chain)
-  vm.openOutcome.val = opened.outcome
-  case opened.outcome
-  of ooOpened:
-    vm.session.val = opened.session
-    vm.hasSession.val = true
-    vm.openReason.val = ""
-  else:
-    vm.hasSession.val = false
-    vm.openReason.val = opened.reason
-  let p = vm.loadProfile(chain)
-  vm.profile.val = p
-  vm.floor.val = p.floor
+  # One update: an observer never sees the new chain beside the previous
+  # chain's session, reason or profile. `loadProfile` reads `hasSession` and
+  # `session`, which are signals and so are current inside a batch.
+  batch proc() =
+    vm.activeChain.val = chain
+    let opened = openChain(vm.store, chain)
+    vm.openOutcome.val = opened.outcome
+    case opened.outcome
+    of ooOpened:
+      vm.session.val = opened.session
+      vm.hasSession.val = true
+      vm.openReason.val = ""
+    else:
+      vm.hasSession.val = false
+      vm.openReason.val = opened.reason
+    let p = vm.loadProfile(chain)
+    vm.profile.val = p
+    vm.floor.val = p.floor
 
 proc orderedByHeight*(vm: ChainRegistryVM): bool =
   ## Whether a HEIGHT is a quantity this chain can be compared on at all.

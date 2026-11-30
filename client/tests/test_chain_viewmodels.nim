@@ -38,7 +38,7 @@
 
 import std/[unittest, os, json, strutils, tables]
 
-import isonim/core/[signals, computation]
+import isonim/core/[signals, computation, owner]
 
 import viewmodel
 import blocktracer/contract/model as contractModel
@@ -2174,3 +2174,318 @@ suite "M12 — TraceStatusVM: published, unsupported, divergent, reconstructed":
       l.loadTx(t)
       check l.traceStatus.provenance.val != tpAvailable
       check l.traceStatus.reason.val.len > 0
+
+# ===========================================================================
+# 11. One action, one update: no observer sees half of a load.
+#
+# Each action proc below writes several signals. Outside a `batch` the core
+# flushes after every write, so an effect would run once per write and could
+# see, say, the new block's hash beside the previous block's detail, or a
+# refused job with no reason yet. A page that rendered from such an effect
+# would flash a state that never existed.
+#
+# `framesDuring` records every value an effect observes while one action runs.
+# A frame is a tuple of the fields that must agree with one another, read
+# from signals (and the one memo a page renders beside them), so a torn write
+# shows up as a tuple that equals neither the state before the action nor the
+# state after it. Each case first checks that the action changed the frame at
+# all, so a case cannot pass because nothing moved.
+# ===========================================================================
+
+type FrameRecord[T] = object
+  before, after: T
+  seen: seq[T]        ## every frame an effect observed while the action ran
+
+proc framesDuring[T](frame: proc(): T; act: proc()): FrameRecord[T] =
+  var seen: seq[T]
+  var dispose: proc()
+  createRoot proc(d: proc()) =
+    dispose = d
+    createEffect proc() =
+      seen.add frame()
+  # The effect's first run is the state before the action.
+  result.before = seen[^1]
+  seen.setLen 0
+  act()
+  result.after = frame()
+  result.seen = seen
+  dispose()
+
+proc torn[T](r: FrameRecord[T]): seq[T] =
+  ## The observed frames that are neither the old state nor the new one.
+  for f in r.seen:
+    if f != r.before and f != r.after: result.add f
+
+template checkWhole(record: untyped) =
+  # Bound once: `record` is usually a `framesDuring(...)` call, and an
+  # untyped parameter used several times would run the action several times.
+  let r = record
+  let mixed = torn(r)
+  if mixed.len > 0:
+    echo "  frames that mix the old state and the new: ", mixed
+    echo "  (before: ", r.before, "; after: ", r.after, ")"
+  check r.before != r.after       # the action moved something
+  check mixed.len == 0
+  check r.seen.len > 0
+  if r.seen.len > 0:
+    check r.seen[^1] == r.after   # and the observer ended on the new state
+
+proc writeSecondBlock(t: Tree; txs: seq[string]): string =
+  ## A second block detail beside the tree's own, so a reload has a different
+  ## found block to move to.
+  result = "0xb10c" & repeat("2", 60)
+  writeJsonNl(t.dir / "d" / t.chain / "block" / result & ".json",
+    contractModel.BlockDetail(chain: t.chain, hash: result,
+      height: t.height - 1, parentHash: "0x00", transactions: txs).toJson)
+
+suite "ViewModel actions apply as one update":
+
+  test "BlockVM: reloading from one found block to another":
+    let t = buildTree(tmpDir("frames-block"), defaultOpts())
+    let l = openTree(t)
+    let other = writeSecondBlock(t, @[])
+    l.blk.load(t.blk)
+    let r = framesDuring(
+      proc(): (string, ReadOutcome, string, string, int) =
+        (l.blk.hash.val, l.blk.outcome.val, l.blk.detail.val.hash,
+         l.blk.reason.val, l.blk.txCount.val),
+      proc() = l.blk.load(other))
+    checkWhole(r)
+    check r.after[2] == other
+
+  test "BlockVM: reloading from a found block to a missing one":
+    let t = buildTree(tmpDir("frames-block-missing"), defaultOpts())
+    let l = openTree(t)
+    l.blk.load(t.blk)
+    let r = framesDuring(
+      proc(): (string, ReadOutcome, string, string, int) =
+        (l.blk.hash.val, l.blk.outcome.val, l.blk.detail.val.hash,
+         l.blk.reason.val, l.blk.txCount.val),
+      proc() = l.blk.load("0x" & repeat("5", 62)))
+    checkWhole(r)
+    check r.after[1] == roNotFound
+
+  test "TransactionVM: reloading from a found transaction to a missing one":
+    let t = buildTree(tmpDir("frames-tx"), defaultOpts())
+    let l = openTree(t)
+    l.tx.load(t.tx)
+    let r = framesDuring(
+      proc(): (string, bool, ReadOutcome, string, string) =
+        (l.tx.hash.val, l.tx.loaded.val, l.tx.outcome.val,
+         l.tx.view.val.hash, l.tx.reason.val),
+      proc() = l.tx.load("0x" & repeat("6", 64)))
+    checkWhole(r)
+
+  test "AddressVM: indexing a second address drops the first's pages together":
+    let t = buildTree(tmpDir("frames-addr"), defaultOpts())
+    let l = openTree(t)
+    l.address.loadIndex(t.address)
+    l.address.loadAllSegments()
+    let r = framesDuring(
+      proc(): (string, int, int, bool, string) =
+        (l.address.address.val, l.address.segments.val.len,
+         l.address.segmentPaths.val.len, l.address.indexFound.val,
+         l.address.reason.val),
+      proc() = l.address.loadIndex("0x2222" & repeat("0", 36)))
+    checkWhole(r)
+
+  test "ChainRegistryVM: reading the registry, and selecting a chain that does not open":
+    let t = buildTree(tmpDir("frames-registry"), defaultOpts())
+    let l = openTree(t)
+    let fresh = createChainRegistryVM(l.store)
+    let loaded = framesDuring(
+      proc(): (int, bool, int) =
+        (fresh.chains.val.len, fresh.registryLoaded.val,
+         fresh.versionOrderedChains.val.len),
+      proc() = fresh.loadRegistry())
+    checkWhole(loaded)
+    let selected = framesDuring(
+      proc(): (string, OpenOutcome, bool, string) =
+        (l.registry.activeChain.val, l.registry.openOutcome.val,
+         l.registry.hasSession.val, l.registry.openReason.val),
+      proc() = l.registry.selectChain("nochain"))
+    checkWhole(selected)
+
+  test "SearchVM: a new query clears the previous answer, and resolving sets it":
+    let t = buildTree(tmpDir("frames-search"), defaultOpts())
+    let l = openTree(t)
+    proc frame(): (string, bool, int, int) =
+      (l.search.query.val, l.search.resolved.val, l.search.results.val.len,
+       l.search.chainsChecked.val.len)
+    l.search.setQuery(t.tx)
+    let resolved = framesDuring(frame, proc() = l.search.resolve())
+    checkWhole(resolved)
+    check resolved.after[2] > 0
+    let cleared = framesDuring(frame, proc() = l.search.setQuery(t.blk))
+    checkWhole(cleared)
+
+  test "GenerationJobVM: a queued job refused with a reason":
+    let vm = createGenerationJobVM()
+    var queued = initJobUpdate(jsQueued)
+    queued.queuePosition = 3
+    vm.applyJob(queued)
+    var refused = initJobUpdate(jsRefused)
+    refused.refusalReason = rrOutOfQuota
+    refused.message = "the request quota is spent"
+    let r = framesDuring(
+      proc(): (JobState, int, RefusalReason, string) =
+        (vm.state.val, vm.queuePosition.val, vm.refusalReason.val,
+         vm.message.val),
+      proc() = vm.applyJob(refused))
+    checkWhole(r)
+
+  test "GenerationJobVM: request, cancel and seeding from a trace":
+    let vm = createGenerationJobVM()
+    proc frame(): (JobState, int, bool, bool) =
+      (vm.state.val, vm.elapsedSeconds.val, vm.cancelRequested.val,
+       vm.generationPending.val)
+    vm.applyJob(initJobUpdate(jsRecording))
+    vm.tick(5)
+    checkWhole(framesDuring(frame, proc() = vm.request()))
+    vm.applyJob(initJobUpdate(jsQueued))
+    checkWhole(framesDuring(frame, proc() = discard vm.cancel()))
+    vm.startedFromTrace(ResolvedTrace(kind: trkOnDemand, hasManifest: false))
+    let t = buildTree(tmpDir("frames-job-seed"), defaultOpts())
+    let l = openTree(t)
+    l.loadTx(t)
+    check l.artifact.current.val.isReplayable
+    checkWhole(framesDuring(frame,
+      proc() = vm.startedFromTrace(l.artifact.current.val)))
+
+  test "AccountVM: quota, sign-in and sign-out":
+    let vm = createAccountVM()
+    proc frame(): (bool, QuotaTier, int, int, int) =
+      (vm.signedIn.val, vm.tier.val, vm.quotaRemaining.val, vm.quotaLimit.val,
+       vm.resetSeconds.val)
+    checkWhole(framesDuring(frame, proc() = vm.signIn(qtPaid)))
+    checkWhole(framesDuring(frame, proc() = vm.setQuota(7, 10, 3600)))
+    checkWhole(framesDuring(frame, proc() = vm.signOut()))
+
+  test "ArtifactVM: replacing the traces, and selecting another execution":
+    let vm = createArtifactVM(newObjectStore("unused", proc(path: string): ObjectResponse =
+      ObjectResponse(found: false)))
+    proc frame(): (int, int, int) =
+      (vm.traces.val.len, vm.selected.val, vm.residentWindows.val.len)
+    vm.setTraces(@[ResolvedTrace(selector: "public", kind: trkReady)])
+    vm.noteWindowResident(0)
+    checkWhole(framesDuring(frame, proc() = vm.setTraces(@[
+      ResolvedTrace(selector: "public", kind: trkReady),
+      ResolvedTrace(selector: "private", kind: trkReady)])))
+    vm.noteWindowResident(0)
+    checkWhole(framesDuring(frame, proc() = discard vm.select("private")))
+
+  test "DivergenceVM and TraceStatusVM: a new trace replaces the old together":
+    let t = buildTree(tmpDir("frames-trace"), defaultOpts())
+    let l = openTree(t)
+    let dvm = createDivergenceVM()
+    dvm.setTrace(ResolvedTrace(selector: "first", reason: "first"))
+    dvm.toggleComparison()
+    checkWhole(framesDuring(
+      proc(): (string, bool, bool) =
+        (dvm.trace.val.selector, dvm.hasTrace.val, dvm.comparisonOpen.val),
+      proc() = dvm.setTrace(ResolvedTrace(selector: "second"))))
+    let ts = createTraceStatusVM(l.registry)
+    proc tsFrame(): (string, bool) = (ts.trace.val.selector, ts.hasTrace.val)
+    checkWhole(framesDuring(tsFrame,
+      proc() = ts.setTrace(ResolvedTrace(selector: "first"))))
+    checkWhole(framesDuring(tsFrame, proc() = ts.clearTrace()))
+
+  test "SourceBundleVM: a new chain drops the cache, and a fetch is counted with its result":
+    let t = buildTree(tmpDir("frames-sources"), defaultOpts())
+    let l = openTree(t)
+    l.loadTx(t)
+    let vm = createSourceBundleVM(l.store)
+    proc frame(): (string, int, int, int) =
+      (vm.chain.val, vm.codeHashes.val.len, vm.bundles.val.len,
+       vm.fetchCount.val)
+    vm.setSubject(t.chain, l.tx.codeHashes.val)
+    let manifest = l.artifact.current.val.manifest
+    let fetched = framesDuring(frame,
+      proc() = vm.loadFor(t.codeHash, manifest, true))
+    checkWhole(fetched)
+    check fetched.after[3] == 1
+    checkWhole(framesDuring(frame,
+      proc() = vm.setSubject("other", @["0x" & repeat("7", 40)])))
+
+  test "DeliveryMonitor: a read is counted together with its outcome":
+    let m = newDeliveryMonitor()
+    proc frame(): (int, int, bool, string) =
+      (m.totalReads.val, m.consecutiveFailures.val, m.reachable.val,
+       m.lastUnreachablePath.val)
+    checkWhole(framesDuring(frame,
+      proc() = m.noteRead("/d/eth/current.json", toUnreachable)))
+    checkWhole(framesDuring(frame,
+      proc() = m.noteRead("/d/eth/current.json", toOk)))
+
+  test "ChainVM: adopting a newer generation moves the registry, the banner and the height map together":
+    let t = buildTree(tmpDir("frames-adopt"), defaultOpts())
+    let l = openTree(t)
+    var o2 = defaultOpts()
+    o2.generation = "2"
+    o2.headHeight = t.height + 1
+    o2.indexedHeight = t.height + 1
+    discard buildTree(t.dir, o2)
+    l.chain.poll()
+    check l.chain.supersededBy.val == "2"
+    var outcome = ooChainNotFound
+    let r = framesDuring(
+      proc(): (string, string, int) =
+        let blocks = l.chain.indexedBlocks.val
+        (l.registry.session.val.generation, l.chain.supersededBy.val,
+         if blocks.len > 0: blocks[0].height else: -1),
+      proc() = outcome = l.chain.adopt())
+    check outcome == ooOpened
+    checkWhole(r)
+    check r.after == ("2", "", t.height + 1)
+
+  test "ChainVM: a read is counted in the same update that lands its result":
+    let t = buildTree(tmpDir("frames-chain-reads"), defaultOpts())
+    let l = openTree(t)
+    let fresh = createChainVM(l.store, l.registry, l.monitor)
+    checkWhole(framesDuring(
+      proc(): (int, int) = (fresh.indexedBlocks.val.len, l.monitor.totalReads.val),
+      proc() = fresh.loadBlocks()))
+    var o2 = defaultOpts()
+    o2.generation = "2"
+    discard buildTree(t.dir, o2)
+    checkWhole(framesDuring(
+      proc(): (string, int) = (l.chain.supersededBy.val, l.monitor.totalReads.val),
+      proc() = l.chain.poll()))
+
+  test "AddressVM: each page, and all pages, land as one update":
+    let t = buildTree(tmpDir("frames-addr-pages"), defaultOpts())
+    let l = openTree(t)
+    # An address with two history pages, so loading them all has a middle.
+    let address = "0x4444" & repeat("0", 36)
+    var segs: seq[string]
+    for (lo, hi) in [(t.height, t.height), (t.height - 10, t.height - 1)]:
+      let rel = "d" / t.chain / "seg" / shardKeyFor("hex", address) / address /
+                ($lo & "-" & $hi & ".json")
+      writeJsonNl(t.dir / rel, %*{"chain": t.chain, "address": address,
+        "fromBlock": lo, "toBlock": hi, "transactions": [t.tx]})
+      segs.add rel
+    writeJsonNl(t.dir / "d" / t.chain / "g" / "1" / "addr" /
+                shardKeyFor("hex", address) / address & ".json",
+      %*{"chain": t.chain, "address": address, "segments": segs})
+    proc frame(): (int, int) =
+      (l.address.segments.val.len, l.monitor.totalReads.val)
+    l.address.loadIndex(address)
+    check l.address.segmentPaths.val.len == 2
+    checkWhole(framesDuring(frame, proc() = discard l.address.loadNextSegment()))
+    l.address.loadIndex(address)
+    let all = framesDuring(frame, proc() = l.address.loadAllSegments())
+    checkWhole(all)
+    check all.after[0] == 2
+
+  test "SourceBundleVM: every code hash of a subject lands in one update":
+    let t = buildTree(tmpDir("frames-sources-all"), defaultOpts())
+    let l = openTree(t)
+    l.loadTx(t)
+    let vm = createSourceBundleVM(l.store)
+    vm.setSubject(t.chain, @[t.codeHash, "0x" & repeat("8", 40)])
+    let current = l.artifact.current.val
+    let r = framesDuring(
+      proc(): (int, int) = (vm.bundles.val.len, vm.fetchCount.val),
+      proc() = vm.loadAll(current.manifest, current.hasManifest))
+    checkWhole(r)
+    check r.after[0] == 2

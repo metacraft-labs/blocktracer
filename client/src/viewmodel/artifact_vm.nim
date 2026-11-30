@@ -42,7 +42,7 @@
 ## ranges and can hit that cache." A window index is therefore a byte offset
 ## divided by the block size, and never a running counter.
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
@@ -131,13 +131,16 @@ proc setTraces*(vm: ArtifactVM; traces: seq[ResolvedTrace]) =
   ## value of the enum. A page would then read "ready" for a transaction that
   ## can never be replayed, which is the most dangerous possible default and is
   ## precisely the silent-healthy-state failure §14 exists to prevent.
-  vm.traces.val = traces
-  vm.residentWindows.val = @[]
-  let best = bestTrace(traces)
-  vm.selected.val =
-    if best >= 0: best
-    elif traces.len > 0: 0
-    else: -1
+  # One update: the new set is never shown with the old selection index or
+  # the old container's residency.
+  batch proc() =
+    vm.traces.val = traces
+    vm.residentWindows.val = @[]
+    let best = bestTrace(traces)
+    vm.selected.val =
+      if best >= 0: best
+      elif traces.len > 0: 0
+      else: -1
 
 proc resolveAll*(vm: ArtifactVM; session: ChainSession; v: TransactionView;
                  probeOnDemand = true) =
@@ -150,8 +153,12 @@ proc select*(vm: ArtifactVM; selector: string): bool =
   ## rather than silently landing on another one.
   for i, t in vm.traces.val:
     if t.selector == selector:
-      vm.selected.val = i
-      vm.residentWindows.val = @[]
+      # One update: the new execution never shows the previous one's
+      # residency.
+      let index = i
+      batch proc() =
+        vm.selected.val = index
+        vm.residentWindows.val = @[]
       return true
   false
 

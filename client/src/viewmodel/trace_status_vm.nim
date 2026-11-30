@@ -38,7 +38,7 @@
 ## it is a chain concept. So it is surfaced here, as `reconstructed`, and
 ## `replay_status.nim` deliberately does not fold it into `integrity`.
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
@@ -79,12 +79,16 @@ type
       ## that turns a specific refusal into a generic error.
 
 proc setTrace*(vm: TraceStatusVM; r: ResolvedTrace) =
-  vm.trace.val = r
-  vm.hasTrace.val = true
+  # One update: the trace and the flag that says there is one move together.
+  batch proc() =
+    vm.trace.val = r
+    vm.hasTrace.val = true
 
 proc clearTrace*(vm: TraceStatusVM) =
-  vm.trace.val = ResolvedTrace()
-  vm.hasTrace.val = false
+  # One update, as in `setTrace`.
+  batch proc() =
+    vm.trace.val = ResolvedTrace()
+    vm.hasTrace.val = false
 
 proc createTraceStatusVM*(registry: ChainRegistryVM): TraceStatusVM =
   withViewModel proc(dispose: proc()): TraceStatusVM =

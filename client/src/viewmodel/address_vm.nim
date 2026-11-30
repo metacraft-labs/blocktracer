@@ -33,7 +33,7 @@
 
 import std/json
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
@@ -83,59 +83,69 @@ type
 proc loadIndex*(vm: AddressVM; address: string) =
   ## Read the generation's segment list for an address. One read; the segments
   ## themselves are not fetched.
-  vm.address.val = address
-  vm.loaded.val = true
-  vm.segments.val = @[]
-  vm.segmentPaths.val = @[]
-  if not vm.registry.hasSession.val:
-    vm.indexFound.val = false
-    vm.reason.val = "no chain is open"
-    return
-  let session = vm.registry.session.val
-  let r = vm.store.getJson(
-    addressIndexPath(session.chain, session.generation, address,
-                     session.identifierEncoding))
-  if not r.found:
-    vm.indexFound.val = false
-    vm.reason.val = address & " has no history in generation " & session.generation
-    return
-  if r.error.len > 0 or r.node.isNil or r.node.kind != JObject:
-    vm.indexFound.val = false
-    vm.reason.val = if r.error.len > 0: r.error else: "address index is not an object"
-    return
-  var paths: seq[string]
-  if r.node.hasKey("segments") and r.node["segments"].kind == JArray:
-    for p in r.node["segments"]:
-      if p.kind == JString and p.getStr.len > 0: paths.add p.getStr
-  vm.segmentPaths.val = paths
-  vm.indexFound.val = true
-  vm.reason.val = ""
+  # One update: an observer never sees the new address beside the previous
+  # address's pages or index verdict. The body reads only signals, which are
+  # current inside a batch.
+  batch proc() =
+    vm.address.val = address
+    vm.loaded.val = true
+    vm.segments.val = @[]
+    vm.segmentPaths.val = @[]
+    if not vm.registry.hasSession.val:
+      vm.indexFound.val = false
+      vm.reason.val = "no chain is open"
+      return
+    let session = vm.registry.session.val
+    let r = vm.store.getJson(
+      addressIndexPath(session.chain, session.generation, address,
+                       session.identifierEncoding))
+    if not r.found:
+      vm.indexFound.val = false
+      vm.reason.val = address & " has no history in generation " & session.generation
+      return
+    if r.error.len > 0 or r.node.isNil or r.node.kind != JObject:
+      vm.indexFound.val = false
+      vm.reason.val = if r.error.len > 0: r.error else: "address index is not an object"
+      return
+    var paths: seq[string]
+    if r.node.hasKey("segments") and r.node["segments"].kind == JArray:
+      for p in r.node["segments"]:
+        if p.kind == JString and p.getStr.len > 0: paths.add p.getStr
+    vm.segmentPaths.val = paths
+    vm.indexFound.val = true
+    vm.reason.val = ""
 
 proc loadNextSegment*(vm: AddressVM): bool =
   ## Fetch the next unloaded segment. Returns false when there is none, so a
   ## "load more" affordance is driven by the answer rather than by a guess.
   let paths = vm.segmentPaths.val
-  var segs = vm.segments.val
-  if segs.len >= paths.len: return false
-  let path = paths[segs.len]
-  var seg = AddressSegment(path: path)
-  let r = vm.store.getJson(path)
-  if r.found and r.error.len == 0 and not r.node.isNil and r.node.kind == JObject:
-    seg.loaded = true
-    seg.fromBlock = r.node{"fromBlock"}.getInt
-    seg.toBlock = r.node{"toBlock"}.getInt
-    if r.node.hasKey("transactions") and r.node["transactions"].kind == JArray:
-      for t in r.node["transactions"]:
-        if t.kind == JString: seg.transactions.add t.getStr
-  # An unloadable segment is still appended, with `loaded = false`. Skipping it
-  # would make the page silently shorter and make "load more" advance past a
-  # gap the user was never told about.
-  segs.add seg
-  vm.segments.val = segs
+  if vm.segments.val.len >= paths.len: return false
+  # One update: the segment's read is counted by the delivery monitor in the
+  # same update that appends the segment.
+  batch proc() =
+    var segs = vm.segments.val
+    let path = paths[segs.len]
+    var seg = AddressSegment(path: path)
+    let r = vm.store.getJson(path)
+    if r.found and r.error.len == 0 and not r.node.isNil and r.node.kind == JObject:
+      seg.loaded = true
+      seg.fromBlock = r.node{"fromBlock"}.getInt
+      seg.toBlock = r.node{"toBlock"}.getInt
+      if r.node.hasKey("transactions") and r.node["transactions"].kind == JArray:
+        for t in r.node["transactions"]:
+          if t.kind == JString: seg.transactions.add t.getStr
+    # An unloadable segment is still appended, with `loaded = false`. Skipping it
+    # would make the page silently shorter and make "load more" advance past a
+    # gap the user was never told about.
+    segs.add seg
+    vm.segments.val = segs
   true
 
 proc loadAllSegments*(vm: AddressVM) =
-  while vm.loadNextSegment(): discard
+  # One update: an observer sees the history before and after, never a page
+  # count part of the way through.
+  batch proc() =
+    while vm.loadNextSegment(): discard
 
 proc codeHashesFor*(vm: AddressVM; facts: TransactionFacts): seq[string] =
   ## The code hashes bound to *this* address in one transaction's code edges.

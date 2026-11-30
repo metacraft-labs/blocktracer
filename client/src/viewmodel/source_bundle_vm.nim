@@ -38,7 +38,7 @@
 
 import std/tables
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
@@ -83,10 +83,13 @@ proc setSubject*(vm: SourceBundleVM; chain: string; hashes: seq[string]) =
   ## whole point of keying by code hash — and is dropped when the chain
   ## changes, because a code hash is only unique within one chain's namespace
   ## (`/src/{chain}/{codeHash}/`).
-  if vm.chain.val != chain:
-    vm.bundles.val = initTable[string, BundleResult]()
-    vm.chain.val = chain
-  vm.codeHashes.val = hashes
+  # One update: the new subject is never shown with the previous chain's
+  # cache or the previous transaction's hashes.
+  batch proc() =
+    if vm.chain.val != chain:
+      vm.bundles.val = initTable[string, BundleResult]()
+      vm.chain.val = chain
+    vm.codeHashes.val = hashes
 
 proc loadFor*(vm: SourceBundleVM; hash: string;
               manifest: TraceManifest; hasManifest: bool) =
@@ -94,25 +97,32 @@ proc loadFor*(vm: SourceBundleVM; hash: string;
   if hash.len == 0: return
   var cache = vm.bundles.val
   if cache.hasKey(hash): return
-  let reference = resolveSourceBundle(vm.store, vm.chain.val, manifest,
-                                      hasManifest, hash)
-  let res =
-    if reference.origin == bsNone:
-      # `fetchSourceBundle` would return `boNotPublished` without a read, but
-      # short-circuiting here makes the "no request is issued for an
-      # unpublished bundle" property local and visible rather than inherited.
-      BundleResult(reference: reference, outcome: boNotPublished,
-                   reason: reference.reason)
-    else:
-      vm.fetchCount.val = vm.fetchCount.val + 1
-      fetchSourceBundle(vm.store, reference)
-  cache[hash] = res
-  vm.bundles.val = cache
+  # One update: a fetch is never counted before its result is in the cache.
+  # The body reads only signals, which are current inside a batch.
+  batch proc() =
+    let reference = resolveSourceBundle(vm.store, vm.chain.val, manifest,
+                                        hasManifest, hash)
+    let res =
+      if reference.origin == bsNone:
+        # `fetchSourceBundle` would return `boNotPublished` without a read,
+        # but short-circuiting here makes the "no request is issued for an
+        # unpublished bundle" property local and visible rather than
+        # inherited.
+        BundleResult(reference: reference, outcome: boNotPublished,
+                     reason: reference.reason)
+      else:
+        vm.fetchCount.val = vm.fetchCount.val + 1
+        fetchSourceBundle(vm.store, reference)
+    cache[hash] = res
+    vm.bundles.val = cache
 
 proc loadAll*(vm: SourceBundleVM; manifest: TraceManifest; hasManifest: bool) =
   ## Every code hash the current subject touched.
-  for h in vm.codeHashes.val:
-    vm.loadFor(h, manifest, hasManifest)
+  # One update: the subject's bundles land together, so no observer sees a
+  # verification verdict over only some of its code hashes.
+  batch proc() =
+    for h in vm.codeHashes.val:
+      vm.loadFor(h, manifest, hasManifest)
 
 proc results*(vm: SourceBundleVM): seq[BundleResult] =
   ## The cached results for the current subject, in `codeHashes` order. The
