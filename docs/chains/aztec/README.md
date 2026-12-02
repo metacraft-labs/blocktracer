@@ -6,6 +6,12 @@ deployed NixOS service was already doing, while a comment that agent had written
 itself said "the infra unit lists it in `SuccessExitStatus`". Nothing in the repo
 said where ingestion ran. Now it does.
 
+**How the pipeline is meant to work, end to end** (follower, archive, site publish,
+incremental render, history backfill, alerts, operator controls) is codetracer-pm
+`spec/BlockTracer/Chain-Data-Ingestion.md` §6.2. That section is drafted, pending
+review, as [`spec-continuous-ingestion.patch`](spec-continuous-ingestion.patch); the
+design study behind it is [`site-publish.md`](site-publish.md).
+
 Network-specific facts — why the chain restarts from genesis, and what that voids
 — are in [`../../AZTEC-NETWORK-GENERATIONS.md`](../../AZTEC-NETWORK-GENERATIONS.md).
 Read that too; it is not optional background.

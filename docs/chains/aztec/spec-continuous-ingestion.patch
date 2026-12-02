@@ -1,0 +1,460 @@
+From 641335e47ab49ce1e24565c121f2831ab1313900 Mon Sep 17 00:00:00 2001
+From: Zahary Karadjov <zahary@metacraft-labs.com>
+Date: Wed, 2 Dec 2026 14:37:46 +0200
+Subject: [PATCH] spec(BlockTracer): the continuous ingestion and publishing
+ pipeline, as operated (DRAFT)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Operator rulings 2026-12-01/02: the ingestion service publishes the site
+directly; publishing is an incremental render pack; the v6 history is
+backfilled and v5 pages dropped; the architecture is written into the
+specs. Extends the owning sections rather than adding a file:
+Chain-Data-Ingestion §6.2 (end to end) + §4.8/§6.1/§8.2 notes,
+Publishing-And-Caching §2.5, Rendering-And-Delivery §4.4,
+Static-Site-Architecture §2.1, Pipeline-Architecture §6/§6.1,
+Deployment-And-Operations §6b.3/§6c. Pending review; not pushed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ spec/BlockTracer/Chain-Data-Ingestion.md      | 160 +++++++++++++++++-
+ spec/BlockTracer/Deployment-And-Operations.md |  39 +++++
+ spec/BlockTracer/Pipeline-Architecture.md     |   8 +-
+ spec/BlockTracer/Publishing-And-Caching.md    |  66 ++++++++
+ spec/BlockTracer/Rendering-And-Delivery.md    |  52 ++++++
+ spec/BlockTracer/Static-Site-Architecture.md  |  10 ++
+ 6 files changed, 331 insertions(+), 4 deletions(-)
+
+diff --git a/spec/BlockTracer/Chain-Data-Ingestion.md b/spec/BlockTracer/Chain-Data-Ingestion.md
+index bf6c63923..17243afa6 100644
+--- a/spec/BlockTracer/Chain-Data-Ingestion.md
++++ b/spec/BlockTracer/Chain-Data-Ingestion.md
+@@ -540,6 +540,22 @@ Two constraints are recorded here rather than solved:
+   clarification is a question to put to the operator, and until it is answered no
+   artifact traceable only to this source may be published.
+ 
++**Amended 2026-12-02 (operator ruling of 2026-12-01): the rule is unchanged, and it is
++now enforced on the site path.** The ingestion service publishes to the public site
++bucket directly (§6.2). The ingest bucket is its capture archive, not a hand-off to a
++separate publisher. The gate therefore runs in two places that do not trust each
++other:
++
++- captures are taken only from the gated archive, and a body the node did not serve
++  is never archived;
++- the built site tree is audited against the follower's own `bodySource` record
++  before any write, and one hit refuses the whole publish.
++
++An absent `bodySource` counts as the store. Transactions withheld under this rule
++still appear, as the named outcome `withheld-no-terms`, because their hash, block and
++revert code come from the node's block, not from the body. The same holds for
++historic transactions whose only body is the store's (§6.2 ⑤).
++
+ #### 4.8.1 The transaction count, and the distribution behind it
+ 
+ **Mainnet holds 36,629 transactions, across blocks 1–74,744.** This is a complete
+@@ -676,8 +692,143 @@ does not authorize an unconditional overwrite.
+ On completion, including an ordinary error exit, an owner conditionally expires
+ its own lease so the next timer tick need not wait for the TTL. Release cannot
+ alter a successor's lease after a stale takeover. An uncatchable termination
+-leaves TTL recovery in effect. These are leases on the ingest bucket, separate
+-from the site publisher's lease and credentials.
++leaves TTL recovery in effect. These are leases on the ingest bucket. **Amended
++2026-12-02:** the same service also publishes to the site bucket (§6.2 ③), under the
++site publisher's own `_leases/<slug>.lock` and with a separate site credential
++(Publishing-And-Caching §2.5). A run may recover its own dead site lease, and never
++another writer's.
++
++### 6.2 The continuous pipeline, as operated
++
++> **Status: drafted 2026-12-02 from the operator rulings of 2026-12-01/02, pending
++> review.** This is the end-to-end description of the service. Each normative rule
++> lives with its owner, and this section links to it rather than restating it. The
++> first deployment is Aztec (`aztec`, `aztec-testnet`) on one host. The design study
++> behind it is blocktracer `docs/chains/aztec/site-publish.md`.
++
++```
++ node RPC ──► ① FOLLOWER ──► local snapshot ──► ② ARCHIVE PUBLISH ──► ingest bucket (private)
++ (+ keyless       poll · replay · refusal          terms gate · meta.dat 7 ·         captures · rows ·
++  body store)     set · heartbeat                  observation record                observations
++                       │                                                                  │
++ node RPC ──► ⑤ HISTORY BACKFILL ──► sealed history snapshot                              │
++              (one-off per generation)          │                                         │
++                                                ▼                                         ▼
++                              ③ SITE PUBLISH (oneshot, timer) ◄────── gated containers ───┘
++                                 delta · ingest · ④ RENDER PACK · terms audit ·
++                                 lease · registry merge · pointer CAS
++                                                │
++                                                ▼
++                                    site bucket (public) ──► CDN ──► visitor
++```
++
++**① Follower.** One resident process per chain (`Restart=always`).
++
++- **Each tick:** it polls tip and finalized, takes the replayable window newest
++  first, asks the node for each body, falls back to the keyless body store (§4.8),
++  and replays serially.
++- **Every row ends in a named member** of the closed refusal set, or in a
++  reproduced trace. A generic runtime class (`Error`, `TypeError`, …) is not a name.
++- **It writes three kinds of event:**
++  - a `poll` event per tick, as the record that the window was looked at, which
++    makes zero arrivals a measurement rather than silence (§6);
++  - a `heartbeat` event per replayed candidate and per 100 backfilled blocks, as the
++    record that the process is alive inside a long tick;
++  - `bodySource` (`node` | `store`) on every row.
++- It holds only the bounded sync state of Pipeline-Architecture §3.2a.
++
++**② Archive publish.** A oneshot on a short timer (120 s) that writes the **ingest
++bucket**. That bucket is the capture archive, not a path to the site:
++
++- containers regenerated to the engine's `meta.dat` version;
++- the transaction and block rows beside them;
++- the observation record.
++
++It is private because it may hold what the site may not. The terms gate (§4.8) runs
++here first: a capture whose body did not come from the node is never archived. The
++archive is what the site publisher reads containers back from, and what a site
++rebuild starts from.
++
++**③ Site publish.** A oneshot on its own timer (`site.intervalSeconds`; minutes) that
++writes the **site bucket** directly under the follower host's site credential
++(Deployment-And-Operations §6b.3). Each tick, in order:
++
++1. **Recover** this unit's own dead lease, and never another writer's.
++2. **Delta.** Compute what changed since the last published generation: the
++   follower's snapshot above `site.fromBlock`, joined with the sealed history
++   snapshot (⑤), with containers taken only from the gated archive.
++3. **Ingest** the delta: new content, the open epoch's map shards, and a root that
++   carries sealed shards forward by path (Static-Site-Architecture §2.1).
++4. **Render** the pack (④).
++5. **Audit the tree for terms (§4.8).** One trace not traceable to a node-served body
++   refuses the whole tick.
++6. **Publish**, per Publishing-And-Caching §2.5: lease, registry merge, content, a
++   compare-and-set pointer flip, then guarded mutable pages.
++
++A tick with nothing new publishes nothing.
++
++**④ Render pack.** Only the pages the delta can change are rendered:
++
++- the new entity pages;
++- the list and overview pages;
++- pages whose finality moved;
++- touched address pages;
++- the open epoch's sitemap and the search delta.
++
++They are uploaded with the data. Rendering-And-Delivery §4.4 owns the dependency set
++and the invariants that keep it small. A full re-render is a release, not a publish.
++
++**⑤ History backfill.** This is one-off per chain generation, and repeated only when
++a generation opens (an upgrade that restarts the chain from genesis). It covers
++heights 1 to the follower's first block:
++
++- every block is fetched from the node, whose block bodies never prune;
++- the node's rollup identity is asserted at both ends;
++- the result is a **sealed** snapshot that the site publisher joins. It is never
++  merged into the follower's live snapshot.
++
++Transactions whose bodies the node has pruned are listed as **named rows**, never
++omitted:
++
++| condition | member |
++|---|---|
++| index > 0 | `not-first-in-block` |
++| body only in a no-terms store | `withheld-no-terms` |
++| no body anywhere | `body-unavailable` |
++| store unreachable | `body-source-unreachable` |
++
++A generation's first site publication (history ∪ follower, full ingest, full render)
++is a **human-decided opening cutover** (Deployment-And-Operations §6c), and so is the
++deletion of a retired generation's pages (Pipeline-Architecture §6.1).
++
++**Alerts and what they mean.** Each rule keys on a series that can be false rather
++than absent. The collector replaces its textfile atomically (write, then rename), so
++a scrape never sees it missing.
++
++| alert | means | severity |
++|---|---|---|
++| `BlockTracerIngestNotPolling` | no `poll` **or** `heartbeat` for 10 minutes: the follower is dead or wedged, not quiet | critical |
++| `BlockTracerIngestNeverStarted` | the follower has never polled; almost always a preflight refusal | warning |
++| `BlockTracerIngestCaptureBacklog` | transactions in the replayable window with no outcome yet, persisting past the window: capture is losing the race with pruning | warning |
++| `BlockTracerSitePublishStale` | no successful site tick for 3 intervals while node-sourced captures await publication. It covers pack, audit, lease and pointer failures, and a stopped site timer | warning |
++| `BlockTracerIngestMetricsStale` / `…NeverReported` | the measurement, not the follower, has stopped | warning |
++
++A terminal outcome (refused, pruned, not-first-in-block, withheld) is **never**
++backlog.
++
++**Operator controls,** per chain, in the host configuration:
++
++- `site.enable`: the site timer exists at all.
++- `site.fromBlock`: the first block the site publishes from the follower. Rows below
++  it are archived, not published.
++- `site.intervalSeconds`.
++- `site.historySnapshot`.
++- Equivalent switches on the follower and the archive publish.
++
++**A durable stop is a configuration change (`enable = false`), never `systemctl
++stop`.** A deployment re-activates stopped units. **Rollback** is a human flipping
++`current.json` to an earlier generation after disabling the site timer, or the next
++tick flips it forward again.
+ 
+ ## 7. Cost Model
+ 
+@@ -744,6 +895,11 @@ A source whose terms are ambiguous is treated as forbidden until clarified. The
+ failure mode — building on a source and being told to stop after launch — is far
+ more expensive than the alternative source.
+ 
++**Amended 2026-12-02.** A source's answers bind **every** publishing path, including
++an ingestion service that publishes directly (§4.8, §6.2). Moving the publish step
++does not move the gate's obligation: the gate sits on the path that writes the
++public store.
++
+ ## 9. Non-Goals
+ 
+ Ingestion does **not**:
+diff --git a/spec/BlockTracer/Deployment-And-Operations.md b/spec/BlockTracer/Deployment-And-Operations.md
+index f2654290b..70cc6895a 100644
+--- a/spec/BlockTracer/Deployment-And-Operations.md
++++ b/spec/BlockTracer/Deployment-And-Operations.md
+@@ -415,6 +415,25 @@ publisher's credential is not the release deploy credential.** They have differe
+ cadences, different blast radii, and — per §8.2 — the publisher's credential must not
+ be able to sign.
+ 
++**Amended 2026-12-02 (operator ruling of 2026-12-01), reversing the two-identity
++reading of this section.** For Aztec, the continuous publisher *is* the ingestion
++service (Chain-Data-Ingestion §6.2). Its host identity holds site-bucket write as well
++as ingest-bucket write. That reverses the separation of the ingestor's and the
++publisher's credentials recorded here and in `terraform/cloudflare/blocktracer-prod`
++("revoking one must not stop the other"), and the reversal was decided knowingly.
++
++What still holds:
++
++- the credential is **bucket-item read/write on exactly the two buckets**, never the
++  account-wide R2 admin permissions;
++- it has **no zone rights, no Pages deploy and no signing key** (§6.2);
++- the two buckets keep **two credential files**, so site write can be revoked without
++  stopping capture.
++
++Accepted risk: compromise of the ingestion host can now rewrite the public data plane.
++The v1 trust model already places publishing credentials in the trusted base, and this
++widens the set of hosts that hold one.
++
+ ## 6c. Environments and Authority
+ 
+ Three environments, with a hard boundary on who may act in each.
+@@ -439,6 +458,26 @@ The rule that keeps this honest: **anything §4.1 says must be "verified against
+ real zone" is verified in staging first**, and production re-verifies rather than
+ discovers.
+ 
++**Continuous data publishes are routine operation, not a cutover (amended
++2026-12-02).** For a chain *already in production's registry*, the ingestion
++service's scheduled publish flips `d/<slug>/current.json` and rewrites the listing
++pages without a human decision. Each flip is one delta, guarded by the publisher
++(Publishing-And-Caching §2.5) and by the terms audit (Chain-Data-Ingestion §4.8).
++
++**These stay human-gated, because they are still cutovers:**
++
++- a generation's opening (history backfill plus first publication,
++  Chain-Data-Ingestion §6.2 ⑤);
++- deleting a retired generation's pages (Pipeline-Architecture §6.1);
++- adding a slug (§6c.3);
++- changing a chain's default recorder pin;
++- a release (client bundle and a full re-render);
++- signing the registry.
++
++**Rollback** is a human flipping `current.json` to an earlier generation after setting
++the chain's `site.enable = false` in configuration. A `systemctl stop` does not survive
++a deployment.
++
+ ### 6c.1 Applying the reviewed plan
+ 
+ Approval must cover the exact plan being applied, which is not what an
+diff --git a/spec/BlockTracer/Pipeline-Architecture.md b/spec/BlockTracer/Pipeline-Architecture.md
+index 0091675f3..74df3be35 100644
+--- a/spec/BlockTracer/Pipeline-Architecture.md
++++ b/spec/BlockTracer/Pipeline-Architecture.md
+@@ -766,7 +766,11 @@ that make them visible. It is specified in
+   that nothing references yet.
+ - **Idempotency.** Re-publishing a cycle is a no-op.
+ - **Immutable while present.** Content is never overwritten. The only objects that
+-  change are a small, enumerated set of pointers (§5.4 and Static-Site-Architecture §3).
++  change are a small, enumerated set of pointers (§5.4 and Static-Site-Architecture §3)
++  and the **listing pages** a render pack rewrites in place: overviews, the first page
++  of each list, and finality-bearing pages, all enumerated by
++  Rendering-And-Delivery §4.4. They are guarded against moving backwards
++  (Publishing-And-Caching §2.5).
+   Deletion happens only through explicitly enumerated mechanisms — §6.1.
+ 
+ ### 6.1 What "append-only" actually means
+@@ -796,7 +800,7 @@ Three parts, each doing separate work:
+ | --- | --- | --- |
+ | **Retention lifecycle** | Windowed trace objects past their age | The page, and a renewable window ([Pipeline-Architecture.md](#531-retention-bounded-replay-what-is-actually-promised) §5.3.1) |
+ | **Legal or security removal** | The named objects | A tombstone at the permanent URL, and a regeneration deny-list ([Threat-Model.md](./Threat-Model.md) BT-31) |
+-| **Storage reclamation of unreferenced generations** | Sealed generations no client can still be pinned to | Nothing referenced |
++| **Storage reclamation of unreferenced generations** | Sealed generations no client can still be pinned to, and **the rendered pages of a retired generation** (amended 2026-12-02), from a list generated from that generation's own maps and reviewed once by a human | Nothing referenced |
+ 
+ Anything else deleting a published object is a defect, and the audit question is
+ therefore precise: *which of the three was it?* A deletion that answers none of them
+diff --git a/spec/BlockTracer/Publishing-And-Caching.md b/spec/BlockTracer/Publishing-And-Caching.md
+index e60575aa2..5717359a6 100644
+--- a/spec/BlockTracer/Publishing-And-Caching.md
++++ b/spec/BlockTracer/Publishing-And-Caching.md
+@@ -91,6 +91,72 @@ seconds does not need a publish every twelve seconds; batching several blocks pe
+ cycle reduces pointer rewrites proportionally, at the cost of a few seconds of
+ freshness. The trade is a per-chain setting.
+ 
++An unattended per-chain publisher that runs on this cadence follows §2.5.
++
++### 2.5 The continuous site publisher
++
++> **Drafted 2026-12-02, pending review.** These are the rules for a publisher that
++> runs unattended on a timer and writes one chain into a store that serves others
++> (Chain-Data-Ingestion §6.2 ③). They add to §2.1–§2.4 and replace nothing in them.
++
++**Lease.** A tick holds the chain's lease (`_leases/<slug>.lock`) from its first read
++to its last write.
++
++- The writer id names the unit, host, boot and process.
++- A writer may delete a lease only when the lease is **its own and provably dead**:
++  its own unit-and-host prefix, and a stale boot id or a dead pid.
++- No writer ever breaks another writer's lease.
++- A publisher releases its lease on SIGTERM.
++
++**The registry is merged, not replaced.** The registry is a global object and every
++chain's publisher writes it, so a single-chain publish merges its own row into the
++stored registry:
++
++| # | rule |
++|---|---|
++| R1 | Other chains' rows are copied verbatim |
++| R2 | A chain absent from the stored registry is refused without an explicit flag, because adding a slug is promotion (Deployment-And-Operations §6c.3) |
++| R3 | The stored default recorder pin is kept and `recorders` is unioned. A row that would be addressed under a different default is refused |
++| R4 | The read-merge-write is serialised under `_leases/registry.lock` |
++| R5 | A merged publish carries no whole-site object except those its render pack declares (Rendering-And-Delivery §4.4) |
++
++The dropped-chain refusal runs after the merge as a check on it. A merge that changes
++nothing is not written.
++
++**Generations.**
++
++- A tick that changes content opens a new generation. Its token is derived from the
++  covered set, so an unchanged re-run is a no-op.
++- The generation's root lists sealed map shards **by path**, including shards
++  published under earlier generations (Static-Site-Architecture §2.1), so a
++  publish's cost is O(delta + one epoch), not O(chain).
++
++**The pointer is a compare-and-set.**
++
++- The tick records the stored `current.json` and its ETag at start, and refuses unless
++  that is the generation it built on.
++- It writes `current.json` with `If-Match` on that ETag.
++- A concurrent flip makes the tick fail. It never makes it overwrite.
++- A publisher that does not own a chain's continuous publication (CI, for a chain the
++  ingestion service owns) publishes content and pages but **never** that chain's
++  pointer.
++
++**Mutable pages are guarded.** The pages a render pack overwrites in place carry the
++head they were rendered at. A writer skips any page whose stored head is above its
++own, so an older render can never replace a newer listing.
++
++**Order within a tick:**
++
++1. immutable content (data, new pages, sealed shards);
++2. the pointer;
++3. mutable pages.
++
++Every abort leaves either unreferenced content, or a pointer ahead of its listings
++until the next tick.
++
++**Confirmation is scoped.** The pre-flip confirmation lists only the prefixes it
++uploaded to, never the whole store.
++
+ ## 3. Storage Layout and Lifecycle
+ 
+ | Class                           | Prefix                    | Lifecycle                           |
+diff --git a/spec/BlockTracer/Rendering-And-Delivery.md b/spec/BlockTracer/Rendering-And-Delivery.md
+index 1db8ea448..d30a05dbe 100644
+--- a/spec/BlockTracer/Rendering-And-Delivery.md
++++ b/spec/BlockTracer/Rendering-And-Delivery.md
+@@ -270,6 +270,58 @@ optimisation. Where the economics genuinely do not work, the opt-in shell is the
+ release valve, and it is a per-chain decision made with numbers rather than a
+ default.
+ 
++### 4.4 Incremental pre-render
++
++> **Drafted 2026-12-02, pending review.** Operator ruling: *publishing new content
++> boils down to adding data and rewriting the pages that carry listings of latest
++> information; old pages stay the same; hours of delay are not tolerable.*
++
++**A publish renders a pack, not a site.** For a delta of new blocks ΔB, new
++transactions ΔT and newly finalized blocks ΔF, the pack is exactly
++`routesAffectedBy(Δ)`:
++
++- the entity pages of ΔB and ΔT (transaction and debug);
++- the pages of ΔF and of ΔF's transactions (finality);
++- the previous head's block page (it gains a child link);
++- the chain overview, page 1 of each list, and the at most ⌈|ΔB|/25⌉ list pages
++  newly sealed;
++- the site home, the chain inventory and About;
++- the address pages ΔT touches (address, code, newest segment);
++- the open epoch's sitemap and the sitemap index;
++- one hash-index delta shard.
++
++**Nothing else may change.** These invariants keep the pack O(Δ):
++
++| invariant | rule |
++|---|---|
++| **Head independence** | No entity page prints the chain head, the generation token, or anything else that moves on every publish. A block page may state its own finality; it may not state "of N" |
++| **Aligned cursors** | Page 1 of a list runs from the head to the next cursor boundary. Every `…/from/H` page has H on a fixed grid (H ≡ size−1 mod size), so a sealed list page never changes. Static-Site-Architecture §2.2 is unchanged: cursors are block numbers |
++| **Sharded global files** | The sitemap is an index plus per-chain, per-epoch files; a single file is also capped at 50,000 URLs by the protocol. The hash index takes ordered delta shards over an immutable base, and a release folds them |
++| **Peer data is cached by generation** | The pages that summarise every chain read the other chains' pointer-level objects, re-fetched only when that chain's pointer moves |
++
++**The dependency set is proven, not trusted.** A gate renders **every** route for a
++fixture generation G and its successor G+1, and requires:
++
++- every route whose bytes changed or that appeared is in `routesAffectedBy(Δ)`;
++- every route in `routesAffectedBy(Δ)` exists.
++
++It runs in CI on fixtures, and periodically as a full render over production data
++(the drift audit).
++
++**Releases.** A change to the client (code, styles, layout) is a release:
++
++- the continuous renderer picks it up with its next deployment, for new and changed
++  pages;
++- a full re-render, under the chain's lease and without flipping a continuously
++  published chain's pointer, brings the old pages along;
++- content-addressed assets (`/_a/*`) are retained (§6.1 of Deployment-And-Operations),
++  so pages of either vintage load their own.
++
++**Finality.** Pages are published to the tip. A block's and its transactions' pages
++are re-rendered once when the block finalizes, and once if it is pruned before
++finality, when they are marked orphaned. Publishing only finalized blocks is a
++per-chain alternative where the finality lag is small.
++
+ ## 5. Client-Side Navigation
+ 
+ After first paint, the router owns navigation:
+diff --git a/spec/BlockTracer/Static-Site-Architecture.md b/spec/BlockTracer/Static-Site-Architecture.md
+index 8f0c444bf..c66ab165e 100644
+--- a/spec/BlockTracer/Static-Site-Architecture.md
++++ b/spec/BlockTracer/Static-Site-Architecture.md
+@@ -111,6 +111,16 @@ simply stop being referenced and cost nothing but storage.
+ The same principle applies throughout: content is addressed by what it is,
+ references are addressed by where you look for it.
+ 
++**Amended 2026-12-02: the maps are epoch-sharded and carried forward.** The
++height→hash and block-list maps are written per **epoch** of a fixed block count, not
++as one whole-chain object. A sealed epoch is immutable, and a later generation's root
++lists it **by its original path**, even under an earlier generation's prefix. A new
++generation therefore writes only the open epoch. The same holds for the per-transaction
++canonicality/finality objects and the address index: a generation lists them rather
++than re-minting one object per transaction or address. That is a reader-visible
++contract change (Client-SDK) for the two whose paths readers compute from the
++generation today. Rationale and costs: Publishing-And-Caching §2.5.
++
+ ### 2.1a Immutable facts, mutable interpretation
+ 
+ **This is the most important rule in the data model, and the one a naive design gets
+-- 
+2.54.0
+
