@@ -62,7 +62,7 @@
 ## the last time a body on this path was not seekable; the staging directory
 ## keeps `putMany` on the same right side of that.
 
-import std/[os, osproc, strutils, posix, times, streams, hashes, tables]
+import std/[os, osproc, strutils, posix, times, streams, hashes, tables, json, md5]
 
 type
   StoredMeta* = object
@@ -139,6 +139,21 @@ method fetch*(s: ObjectStore, key: string): tuple[data: string, outcome: FetchOu
   ## by guessing — which is what the base method's raise is for.
   raise newException(CatchableError, "ObjectStore.fetch not implemented")
 
+method fetchTagged*(s: ObjectStore, key: string):
+    tuple[data: string, outcome: FetchOutcome, etag: string] {.base.} =
+  ## `fetch`, plus the ETag the store holds for the bytes returned. It is the
+  ## read half of a compare-and-set: `putIfMatch` below succeeds only while the
+  ## stored object still carries this tag (Publishing-And-Caching §2.5, "the
+  ## pointer is a compare-and-set").
+  raise newException(CatchableError, "ObjectStore.fetchTagged not implemented")
+
+method putIfMatch*(s: ObjectStore, key, data, etag: string): bool {.base.} =
+  ## Write `data` only if the stored object's ETag is still `etag`. False means
+  ## another writer replaced it since it was read (a lost race, never an error);
+  ## every other failure raises. A writer that read the key as ABSENT uses
+  ## `putIfAbsent` instead, which is the same compare-and-set against nothing.
+  raise newException(CatchableError, "ObjectStore.putIfMatch not implemented")
+
 method put*(s: ObjectStore, key, data: string) {.base.} =
   raise newException(CatchableError, "ObjectStore.put not implemented")
 
@@ -180,6 +195,8 @@ proc newLocalObjectStore*(root: string): LocalObjectStore =
   LocalObjectStore(root: root)
 
 proc pathOf(s: LocalObjectStore, key: string): string = s.root / key
+proc localPath*(s: LocalObjectStore, key: string): string = s.root / key
+  ## The file a key lives in, for a signal handler that may only `unlink`.
 
 method exists*(s: LocalObjectStore, key: string): bool =
   fileExists(s.pathOf(key))
@@ -209,6 +226,32 @@ method put*(s: LocalObjectStore, key, data: string) =
   let tmp = p & ".tmp." & $getpid() & "." & $epochTime().int64
   writeFile(tmp, data)
   moveFile(tmp, p)
+
+method fetchTagged*(s: LocalObjectStore, key: string):
+    tuple[data: string, outcome: FetchOutcome, etag: string] =
+  ## A directory has no ETags, so the tag is the MD5 of the bytes — which is what
+  ## a single-part S3/R2 PUT reports too.
+  let (data, outcome) = s.fetch(key)
+  (data, outcome, (if outcome == foFound: getMD5(data) else: ""))
+
+method putIfMatch*(s: LocalObjectStore, key, data, etag: string): bool =
+  ## Serialised by an `O_EXCL` side file so two processes cannot both pass the
+  ## compare; the write itself is the same rename `put` does.
+  let p = s.pathOf(key)
+  createDir parentDir(p)
+  let lock = p & ".cas-lock"
+  var fd: cint = -1
+  for _ in 0 ..< 200:
+    fd = posix.open(lock.cstring, O_CREAT or O_EXCL or O_WRONLY, 0o644)
+    if fd >= 0: break
+    sleep 5
+  if fd < 0:
+    raise newException(CatchableError, "putIfMatch: cannot take " & lock)
+  discard posix.close(fd)
+  defer: removeFile(lock)
+  if not fileExists(p) or getMD5(readFile(p)) != etag: return false
+  s.put(key, data)
+  true
 
 method putIfAbsent*(s: LocalObjectStore, key, data: string): bool =
   ## Genuine atomic create via `O_CREAT | O_EXCL`; loses the race → false.
@@ -275,10 +318,15 @@ method del*(s: LocalObjectStore, key: string) =
   if fileExists(p): removeFile(p)
 
 method list*(s: LocalObjectStore, prefix: string): seq[string] =
+  ## Walks only the directory the prefix lies in, so a scoped listing costs what
+  ## it scopes to rather than the whole store each time.
   let base = s.root
-  for p in walkDirRec(base):
+  let i = prefix.rfind('/')
+  let dir = if i < 0: base else: base / prefix[0 ..< i]
+  if not dirExists(dir): return
+  for p in walkDirRec(dir):
     let rel = p.relativePath(base)
-    if rel.startsWith(prefix): result.add rel
+    if rel.startsWith(prefix) and not rel.endsWith(".cas-lock"): result.add rel
 
 # --- S3 / R2 backend (thin `aws` CLI wrapper) ----------------------------
 
@@ -499,6 +547,57 @@ method putIfAbsent*(s: S3ObjectStore, key, data: string): bool =
   raise newException(CatchableError,
     "aws s3api put-object --if-none-match failed for " & key &
     " (exit " & $code & "): " & outp.strip())
+
+method fetchTagged*(s: S3ObjectStore, key: string):
+    tuple[data: string, outcome: FetchOutcome, etag: string] =
+  ## `get-object` writes the body to a file and prints the response metadata,
+  ## ETag included, as JSON on stdout — so body and tag come from ONE response
+  ## and cannot describe two different versions of the object.
+  let tmp = getTempDir() / "bt-get-" & $getpid() & "-" & $epochTime().int64 & "-" &
+            $(cast[uint](key.hash) mod 1_000_000'u)
+  defer:
+    if fileExists(tmp): removeFile(tmp)
+  let (outp, code) = s.runBytes(@["s3api", "get-object", "--bucket", s.bucket,
+    "--key", s.fullKey(key), tmp] & s.endpointArgs())
+  if code == 0:
+    var etag = ""
+    try: etag = parseJson(outp){"ETag"}.getStr.strip(chars = {'"'})
+    except CatchableError: discard
+    if etag.len == 0:
+      # Without the tag there is no compare-and-set, and a pointer flip that
+      # cannot be conditional must not pretend to be.
+      return ("", foUnreadable, "")
+    return (readFile(tmp), foFound, etag)
+  let (head, headCode) = s.run(@["s3api", "head-object", "--bucket", s.bucket,
+    "--key", s.fullKey(key)] & s.endpointArgs())
+  if headCode == 0: return ("", foUnreadable, "")
+  if isNotFound(head): return ("", foAbsent, "")
+  ("", foUnreadable, "")
+
+method putIfMatch*(s: S3ObjectStore, key, data, etag: string): bool =
+  ## `put-object --if-match`. R2 and S3 both answer a stale tag with 412
+  ## PreconditionFailed; S3 answers a concurrent conditional write with 409
+  ## ConditionalRequestConflict. Both are a lost race. Anything else raises, for
+  ## the reasons `putIfAbsent` gives.
+  let tmp = getTempDir() / "bt-put-" & $getpid() & "-" & $epochTime().int64 & "-" &
+            $(cast[uint](key.hash) mod 1_000_000'u)
+  writeFile(tmp, data)
+  defer: removeFile(tmp)
+  let (outp, code) = s.run(@["s3api", "put-object", "--bucket", s.bucket,
+    "--key", s.fullKey(key), "--if-match", "\"" & etag & "\"",
+    "--body", tmp] & s.endpointArgs())
+  if code == 0: return true
+  if isPreconditionFailure(outp) or "(ConditionalRequestConflict)" in outp:
+    return false
+  raise newException(CatchableError,
+    "aws s3api put-object --if-match failed for " & key &
+    " (exit " & $code & "): " & outp.strip())
+
+proc deleteArgv*(s: S3ObjectStore, key: string): seq[string] =
+  ## The exact `aws` invocation `del` runs, for a caller that must issue it from
+  ## a signal handler and therefore builds it in advance.
+  @[s.awsBin, "s3api", "delete-object", "--bucket", s.bucket,
+    "--key", s.fullKey(key)] & s.endpointArgs()
 
 method del*(s: S3ObjectStore, key: string) =
   discard s.run(@["s3api", "delete-object", "--bucket", s.bucket,

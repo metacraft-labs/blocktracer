@@ -28,10 +28,79 @@
 ##                    It is what makes "a range can be refreshed after a producer fix"
 ##                    true — without it a corrected object never reaches a store that
 ##                    already holds the wrong one, because its key did not move.
+##
+## The continuous site publisher's flags (Publishing-And-Caching §2.5):
+##   --merge-registry        merge this tree's rows into the stored registry
+##                           under `_leases/registry.lock` (R1–R4) instead of
+##                           refusing a tree that lacks the store's other chains
+##   --allow-new-chain       R2: the run that adds a slug says so
+##   --declared-globals F    R5: the whole-site keys (one per line) this publish
+##                           may carry; any other is refused
+##   --pointer-cas           flip `current.json` with If-Match on the ETag read
+##                           at start (If-None-Match when it was absent)
+##   --base-generation G     with --pointer-cas: the generation this tree built
+##                           on; the run refuses unless the store still names it
+##   --recover-own-lease     before taking leases, delete this writer's OWN dead
+##                           chain and registry leases (writer id
+##                           `<unit>@<machine-id>:<boot-id>:<pid>[:<nonce>]`);
+##                           never another writer's
+##
+## SIGTERM releases every lease this process holds before exiting 143, so a
+## stopped or timed-out unit does not wedge its chain for every other writer.
 
-import std/[os, parseopt]
+import std/[os, parseopt, strutils, posix]
 import blocktracer/publish/objectstore
 import blocktracer/publish/publisher
+
+# ── SIGTERM: release held leases, from a signal handler ─────────────────────
+#
+# A handler may only call async-signal-safe functions. So every lease the
+# publisher takes is turned, AT ACQUISITION, into a ready-made action: a path to
+# `unlink` (local store) or an argv to `fork`+`execvp` (the `aws` delete). The
+# handler only walks that table. The release is unconditional on ownership by
+# then, which is sound: these are exactly the leases this process created.
+const maxHeld = 8
+var heldKeys: array[maxHeld, string]
+var heldArgv: array[maxHeld, cstringArray]
+var heldPath: array[maxHeld, cstring]
+var heldUsed: array[maxHeld, bool]
+var theStore: ObjectStore
+
+proc onHeld(key: string) {.nimcall.} =
+  for i in 0 ..< maxHeld:
+    if not heldUsed[i]:
+      heldKeys[i] = key
+      if theStore of S3ObjectStore:
+        heldArgv[i] = allocCStringArray(S3ObjectStore(theStore).deleteArgv(key))
+      elif theStore of LocalObjectStore:
+        heldPath[i] = cast[cstring](allocShared0(LocalObjectStore(theStore).localPath(key).len + 1))
+        copyMem(heldPath[i], LocalObjectStore(theStore).localPath(key).cstring,
+                LocalObjectStore(theStore).localPath(key).len)
+      heldUsed[i] = true
+      return
+
+proc onDropped(key: string) {.nimcall.} =
+  for i in 0 ..< maxHeld:
+    if heldUsed[i] and heldKeys[i] == key:
+      heldUsed[i] = false
+      if heldArgv[i] != nil: deallocCStringArray(heldArgv[i]); heldArgv[i] = nil
+      if heldPath[i] != nil: deallocShared(heldPath[i]); heldPath[i] = nil
+      return
+
+proc onTerm(sig: cint) {.noconv.} =
+  for i in 0 ..< maxHeld:
+    if not heldUsed[i]: continue
+    if heldPath[i] != nil:
+      discard posix.unlink(heldPath[i])
+    elif heldArgv[i] != nil:
+      let pid = posix.fork()
+      if pid == 0:
+        discard posix.execvp(heldArgv[i][0], heldArgv[i])
+        posix.exitnow(127)
+      elif pid > 0:
+        var st: cint
+        discard posix.waitpid(pid, st, 0)
+  posix.exitnow(128 + sig)
 
 proc usage() =
   stderr.writeLine """usage:
@@ -59,9 +128,15 @@ proc main() =
     of "prefix": prefix = v
     of "chain", "c": opts.chain = v
     of "writer", "w": opts.writer = v
+    of "declared-globals":
+      for ln in readFile(v).splitLines():
+        if ln.strip().len > 0: opts.declaredGlobals.add ln.strip()
+    of "base-generation": opts.baseGeneration = v
     else: discard
   const valueFlags = ["tree", "t", "backend", "b", "dest", "d", "bucket",
-                      "endpoint", "prefix", "chain", "c", "writer", "w"]
+                      "endpoint", "prefix", "chain", "c", "writer", "w",
+                      "declared-globals", "base-generation"]
+  var recoverOwn = false
   var p = initOptParser()
   for kind, key, val in p.getopt():
     case kind
@@ -70,6 +145,10 @@ proc main() =
       of "no-lease": opts.takeLease = false
       of "halt-before-pointer": opts.haltBeforePointer = true
       of "refresh": opts.refreshContent = true
+      of "merge-registry": opts.mergeRegistry = true
+      of "allow-new-chain": opts.allowNewChain = true
+      of "pointer-cas": opts.pointerCas = true
+      of "recover-own-lease": recoverOwn = true
       of "help", "h": usage(); return
       else:
         if key in valueFlags:
@@ -97,6 +176,17 @@ proc main() =
   else:
     stderr.writeLine "error: unknown --backend '" & backend & "'"; quit 2
 
+  theStore = store
+  leaseHeld = onHeld
+  leaseDropped = onDropped
+  signal(SIGTERM, onTerm)
+
+  if recoverOwn:
+    let chains = if opts.chain.len > 0: @[opts.chain] else: @[]
+    for name in chains & @[registryLeaseName]:
+      if recoverOwnLease(store, name, opts.writer):
+        echo "recovered own dead lease ", leaseKey(name)
+
   var incidents = 0
   try:
     let results = publishTree(store, tree, opts)
@@ -111,6 +201,9 @@ proc main() =
       echo "  content refreshed       : ", r.contentRefreshed.len
       echo "  pointers written        : ", r.pointersWritten.len
       echo "  pointer flipped         : ", r.pointerFlipped
+      if r.registryMerged:
+        echo "  registry merged         : ", (if r.registryWritten: "written" else: "unchanged")
+      echo "  listed prefixes         : ", r.listedPrefixes.len
       if r.haltedBeforePointer:
         echo "  HALTED before pointer flip (content is in place, not yet visible)"
       if r.determinismIncidents.len > 0:

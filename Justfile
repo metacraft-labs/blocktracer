@@ -144,6 +144,7 @@ test: recordings-test prepare-recordings
     # that is missing there; four were, and three of them went red unseen.
     {{rq}} nim c -r --hints:off tests/tcontract.nim
     {{rq}} nim c -r --hints:off tests/tpublish.nim
+    just test-publish-sigterm
     {{rq}} nim c -r --hints:off tests/tclientsdk.nim
     {{rq}} nim c -r --hints:off tests/tchainsnapshot.nim
     {{rq}} nim c -r --hints:off tests/tidentifierencoding.nim
@@ -2066,6 +2067,17 @@ sui-horizon *ARGS:
 
 # Publish a generated tree into a local object-store directory (M8 delta publisher).
 # Idempotent + resumable: re-run to upload only new objects and flip current.json.
+# SIGTERM releases the publisher's held lease (Publishing-And-Caching §2.5),
+# against a stand-in `aws` that blocks mid-publish, with SIGKILL as the negative
+# control. Builds the CLI and a demo tree into a temp dir.
+test-publish-sigterm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+    nim c --hints:off --warnings:off -o:"$w/blocktracer-publish" src/blocktracer_publish.nim
+    nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
+    tests/publish-sigterm-selftest.sh "$w/blocktracer-publish" "$w/tree"
+
 publish tree="demo-site" dest="published":
     nim c -r --hints:off src/blocktracer_publish.nim --tree {{tree}} --backend local --dest {{dest}}
 

@@ -1524,6 +1524,15 @@ jobs:
             nim c -r --hints:off src/blocktracer_demo_gen.nim --out:demo-site &&
             nim c -r --hints:off src/blocktracer_validate.nim demo-site'
 
+      - name: Publisher releases its lease on SIGTERM
+        # Publishing-And-Caching §2.5: a stopped or timed-out publish must not
+        # wedge its chain. A stand-in `aws` blocks mid-publish; SIGKILL is the
+        # negative control. Reuses the demo-site the step above generated.
+        run: |
+          nix develop .#ci --command bash -c '
+            nim c --hints:off --warnings:off -o:blocktracer-publish src/blocktracer_publish.nim &&
+            tests/publish-sigterm-selftest.sh ./blocktracer-publish demo-site'
+
       - name: Determinism — regenerate and diff
         # BOTH HALVES INSIDE THE SHELL, and the `diff` is why this step is being
         # touched at all. It sat on its own line, outside the `nix develop`, and
