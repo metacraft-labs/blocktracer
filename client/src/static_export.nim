@@ -268,41 +268,8 @@ proc installHydrationBundle() =
   echo "  + hydration bundle: " & HydrationBundle & " (" &
     $(getFileSize(built) div 1024) & " KB)"
 
-proc buildGlobalHashIndex(root: DataRoot, routes: seq[string]) =
-  ## §5's global hash index — "which chains hold this hash, and as what kind of
-  ## entity?" — built over EVERY published chain, from the same route
-  ## enumeration that decides which pages exist.
-  ##
-  ## ## Why this is here and not in a producer
-  ##
-  ## Because the artifact is GLOBAL and the producers are not. The demo
-  ## generator already emitted `/idx/hash/{version}/{prefix}.bin`, and it
-  ## emitted it from inside a per-chain generation — so it indexed `demo` and
-  ## nothing else, and `chain/ingest.nim` writes `idx: nil` for a captured
-  ## chain, so the two real Aztec chains were in no index at all. Measured on a
-  ## hydrated build of 37afe34: 52 shards, 56 entries, every one of them
-  ## `demo`; `/aztec`'s own generation root carried no `idx` descriptor.
-  ##
-  ## That is worse than an index that does not exist, because §5's contract is
-  ## that "a hit is definite" and therefore a MISS is definite too. A prefix
-  ## search served from a demo-only index would have answered "no chain holds
-  ## this" for every real transaction on the site — a confident false absence,
-  ## which is the exact defect class this route has already been through once.
-  ##
-  ## Two per-chain producers writing one global path would also have raced:
-  ## `/idx/hash/{v}/{prefix}.bin` has no chain segment, so the second writer
-  ## wins and the first chain silently vanishes from the index. One global
-  ## artifact needs one writer, and this is the only place that has seen every
-  ## chain.
-  ##
-  ## `routes` is that place's evidence. It is the enumeration `staticRoutes`
-  ## already produced to decide which pages to render, so the index covers
-  ## exactly what the site publishes, by construction rather than by a second
-  ## walk that could disagree with the first.
-  # THE DECLARATION IS READ ONCE PER CHAIN AND CACHED, not per route. There are
-  # tens of thousands of routes and a handful of chains, and `chainInfo` opens
-  # the chain — a `readBlockDetail`-shaped cost — so asking it per route would
-  # make the index build quadratic in the thing it is enumerating.
+proc hashEntries(root: DataRoot, routes: seq[string]): seq[HashEntry] =
+  ## The §5 index entries for `routes`, keyed by each chain's declared encoding.
   var encodingOfChain = initTable[string, ChainIdentifierEncoding]()
   proc indexEncodingOf(chain: string, kind: int): string =
     ## The token THIS CHAIN declared for this KIND of identifier, out of the tree
@@ -321,7 +288,6 @@ proc buildGlobalHashIndex(root: DataRoot, routes: seq[string]) =
         "hash-index kind code " & $kind & " names no identifier kind")
     encodingOfChain[chain].encodingFor(kindId)
 
-  var entries: seq[HashEntry]
   var refused: seq[string]
   var seen = initHashSet[string]()
   for route in routes:
@@ -361,7 +327,7 @@ proc buildGlobalHashIndex(root: DataRoot, routes: seq[string]) =
     except ValueError as e:
       refused.add route & ": " & e.msg
       continue
-    entries.add HashEntry(encoding: encoding, identifier: id,
+    result.add HashEntry(encoding: encoding, identifier: id,
                           chain: chain, kind: kind)
 
   if refused.len > 0:
@@ -372,6 +338,43 @@ proc buildGlobalHashIndex(root: DataRoot, routes: seq[string]) =
       "prefix search (Search-And-Routing §5.0a), not merely unfound, so this " &
       "is a defect in the publishing chain rather than a degraded index."
 
+
+proc buildGlobalHashIndex(root: DataRoot, routes: seq[string]) =
+  ## §5's global hash index — "which chains hold this hash, and as what kind of
+  ## entity?" — built over EVERY published chain, from the same route
+  ## enumeration that decides which pages exist.
+  ##
+  ## ## Why this is here and not in a producer
+  ##
+  ## Because the artifact is GLOBAL and the producers are not. The demo
+  ## generator already emitted `/idx/hash/{version}/{prefix}.bin`, and it
+  ## emitted it from inside a per-chain generation — so it indexed `demo` and
+  ## nothing else, and `chain/ingest.nim` writes `idx: nil` for a captured
+  ## chain, so the two real Aztec chains were in no index at all. Measured on a
+  ## hydrated build of 37afe34: 52 shards, 56 entries, every one of them
+  ## `demo`; `/aztec`'s own generation root carried no `idx` descriptor.
+  ##
+  ## That is worse than an index that does not exist, because §5's contract is
+  ## that "a hit is definite" and therefore a MISS is definite too. A prefix
+  ## search served from a demo-only index would have answered "no chain holds
+  ## this" for every real transaction on the site — a confident false absence,
+  ## which is the exact defect class this route has already been through once.
+  ##
+  ## Two per-chain producers writing one global path would also have raced:
+  ## `/idx/hash/{v}/{prefix}.bin` has no chain segment, so the second writer
+  ## wins and the first chain silently vanishes from the index. One global
+  ## artifact needs one writer, and this is the only place that has seen every
+  ## chain.
+  ##
+  ## `routes` is that place's evidence. It is the enumeration `staticRoutes`
+  ## already produced to decide which pages to render, so the index covers
+  ## exactly what the site publishes, by construction rather than by a second
+  ## walk that could disagree with the first.
+  # THE DECLARATION IS READ ONCE PER CHAIN AND CACHED, not per route. There are
+  # tens of thousands of routes and a handful of chains, and `chainInfo` opens
+  # the chain — a `readBlockDetail`-shaped cost — so asking it per route would
+  # make the index build quadratic in the thing it is enumerating.
+  let entries = hashEntries(root, routes)
   if entries.len == 0:
     # Nothing published has a hash. Emitting an empty index would publish a
     # descriptor asserting that the index is authoritative over a corpus it
@@ -1111,6 +1114,59 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
     let seg = route.strip(chars = {'/'}).split('/')[0]
     if seg != delta.chain:
       declared.add (if route == "/": "index.html" else: route.strip(chars = {'/'}) & "/index.html")
+  # S2: the hashes this pack added, as a DELTA layer over the stored index
+  # (`--hash-meta`, the descriptor the store serves now). A release folds them.
+  let params = commandLineParams()
+  let mi = params.find("--hash-meta")
+  if mi >= 0 and mi + 1 < params.len:
+    var meta = parseJson(readFile(params[mi + 1]))
+    let prefixLen = meta["prefixLen"].getInt
+    let dir = "d-" & chainInfo(root, delta.chain).generation
+    var entityRoutes: seq[string]
+    for route in routes:
+      if route.strip(chars = {'/'}).split('/').len == 3: entityRoutes.add route
+    let entries = hashEntries(root, entityRoutes)
+    proc writeDelta(ver: string, es: seq[HashEntry]): JsonNode =
+      var byPrefix = initTable[string, seq[HashEntry]]()
+      for e in es:
+        byPrefix.mgetOrPut(hashPrefix(e.encoding, e.identifier, prefixLen), @[]).add e
+      var ps: seq[string]
+      for k in byPrefix.keys: ps.add k
+      ps.sort()
+      var shards = newJArray()
+      for p in ps:
+        let rel = "idx" / "hash" / ver / dir / p & ".bin"
+        ensureDir(parentDir(OutputDir / rel))
+        writeFile(OutputDir / rel, encodeHashShard(byPrefix[p], prefixLen))
+        declared.add rel
+        shards.add %p
+      %*{"dir": dir, "entryCount": es.len, "shards": shards}
+    proc appendDelta(node: JsonNode, d: JsonNode) =
+      var kept = newJArray()
+      if node{"deltas"} != nil:
+        for x in node["deltas"]:
+          if x{"dir"}.getStr != dir: kept.add x     # a re-run replaces its own delta
+      kept.add d
+      node["deltas"] = kept
+    var hexEntries: seq[HashEntry]
+    for e in entries:
+      if e.encoding == HashIndexLegacyEncoding: hexEntries.add e
+    let v1 = meta{"indexVersion"}.getStr(HashIndexVersion)
+    var v1Delta: JsonNode = nil
+    if hexEntries.len > 0:
+      v1Delta = writeDelta(v1, hexEntries)
+      appendDelta(meta, v1Delta)
+    if meta{"versions"} != nil:
+      for v in meta["versions"]:
+        let ver = v{"version"}.getStr
+        if ver == v1:
+          if v1Delta != nil: appendDelta(v, v1Delta)
+        elif entries.len > 0:
+          appendDelta(v, writeDelta(ver, entries))
+    ensureDir(OutputDir / "idx" / "hash")
+    writeFile(OutputDir / "idx" / "hash" / "meta.json", pretty(meta))
+    declared.add "idx/hash/meta.json"
+    echo "  + hash index delta " & dir & ": " & $entries.len & " entries"
   let files = sitemapFiles(root)
   let touched = sitemapFilesOf(root, routes)
   writeSitemapFiles(files, touched)

@@ -16,7 +16,8 @@
 ##
 ## And the aligned-cursor rules the pack depends on, over a quiet stretch.
 
-import std/[unittest, os, json, tables, strutils, sets, algorithm, sequtils]
+import std/[unittest, os, osproc, json, tables, strutils, sets, algorithm, sequtils]
+import ../../src/blocktracer/contract/hashshard
 import ../src/ssr
 import ../src/reader
 import ../src/viewutil
@@ -204,5 +205,54 @@ suite "aligned cursors: sealed pages on the block grid, empty cells skipped":
       check p.rows.len <= TxPageSize * maxPerBlock
       if not p.hasMore: break
       p = txsFrom(r, info, p.nextFrom)
+
+# ── S2 and the pack CLI, end to end ─────────────────────────────────────────
+
+suite "the pack CLI: S2 delta shards make a tick's hashes findable before a release":
+  let exe = work / "static_export"
+  let (buildOut, code) = execCmdEx("nim c --mm:orc -d:isServer -d:release --hints:off " &
+    "--warnings:off -o:" & exe & " " & (repo / "client" / "src" / "static_export.nim"))
+  if code != 0: checkpoint buildOut
+  let p = pointer(work / "A", "aztec-mainnet")
+  writeFile(work / "m.json", $(%*{"chain": "aztec-mainnet",
+    "prevHead": p["head"]["height"], "prevFinalized": p["finalized"]["height"]}))
+  writeFile(work / "meta.json", $(%*{"indexVersion": "1", "prefixLen": 4,
+    "shardCount": 1, "entryCount": 0, "shards": ["0000"]}))
+  proc pack(dest: string): int =
+    let (o2, c2) = execCmdEx(exe & " --routes-affected-by " & work / "m.json" &
+      " --data " & work / "B" & " --out " & dest & " --hash-meta " & work / "meta.json",
+      workingDir = repo / "client")
+    if c2 != 0: checkpoint o2
+    c2
+  let packDir = work / "pack"
+
+  test "the pack runs and declares what it wrote":
+    check code == 0
+    check pack(packDir) == 0
+    let declared = readFile(packDir / "_pack" / "declared-globals.txt")
+    check "idx/hash/meta.json" in declared and "sitemap.xml" in declared
+
+  test "the descriptor gains ONE delta, and every new transaction is in its shards":
+    let meta = parseJson(readFile(packDir / "idx" / "hash" / "meta.json"))
+    check meta["deltas"].len == 1 and meta["deltas"][0]["dir"].getStr == "d-gB"
+    var inDelta = initHashSet[string]()
+    for sh in meta["deltas"][0]["shards"]:
+      let d = decodeHashShard(readFile(packDir / "idx" / "hash" / "1" / "d-gB" /
+                                       sh.getStr & ".bin"))
+      check d.err.len == 0
+      for e in d.entries: inDelta.incl e.identifier.toLowerAscii
+    var newTxs = 0
+    for route in renderAll(work / "B").keys:
+      if "/tx/" in route and not route.endsWith("/debug") and
+         route notin renderAll(work / "A"):
+        inc newTxs
+        check route.split('/')[3].toLowerAscii in inDelta
+    check newTxs > 0
+
+  test "a re-run of the same tick replaces its own delta rather than stacking it":
+    writeFile(work / "meta.json", readFile(packDir / "idx" / "hash" / "meta.json"))
+    check pack(work / "pack-again") == 0
+    let meta = parseJson(readFile(work / "pack-again" / "idx" / "hash" / "meta.json"))
+    check meta["deltas"].len == 1
 
 removeDir work
