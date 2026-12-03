@@ -232,6 +232,23 @@ jobs:
           printf 'builtFrom %s source=%s bucket=%s run=%s attempt=%s at=%s\n' \
             "$COMMIT_SHA" "$SOURCE" "$BUCKET" "$RUN_ID" "$RUN_ATTEMPT" "$built_at" >site/build-id.txt
           cat site/build-id.txt
+      - name: Say on the preview's home page which pull request it shows
+        # THE PREVIEW HOST IS ONE SLOT EVERY PULL REQUEST SHARES (deploy.yml's header), so a
+        # visitor must be told whose preview this is: a notice at the top of `/` naming the pull
+        # request and its commit, linked to both. Home page only: stamping every page would make
+        # every preview rewrite all of them under --refresh. Injected here, after the freshness
+        # gate, for the reason the stamp is. The read-back asserts the served page carries it.
+        if: github.event_name == 'pull_request'
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ && "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected PR number or sha"; exit 1; }
+          notice="<div role=\"note\" data-preview-pr=\"$PR\" data-preview-sha=\"$COMMIT_SHA\" style=\"padding:8px 16px;background:#fff3cd;color:#3d2e00;font:14px/1.4 system-ui,sans-serif;border-bottom:1px solid #e0c36a\">Preview of the last published pull request: <a href=\"https://github.com/$REPOSITORY/pull/$PR\">#$PR</a> at <a href=\"https://github.com/$REPOSITORY/commit/$COMMIT_SHA\"><code>${COMMIT_SHA:0:8}</code></a>. The next pull request to publish replaces it.</div>"
+          NOTICE="$notice" perl -0pi -e 's/(<body\b[^>]*>)/$1$ENV{NOTICE}/ or die "no <body> in index.html\n"' site/index.html
+          grep -c "data-preview-pr=\"$PR\"" site/index.html
       # The S3 credential is derived from the Cloudflare API token, as r2-staging.yml derives it
       # (R2's documented S3 view of an API token: access key = the token's id, secret = sha256 of
       # its value). R2_ACCESS_KEY_ID is scoped to the production bucket and is not used here.
@@ -271,6 +288,9 @@ jobs:
         env:
           HOST: ${{ inputs.host }}
           RUN_ID: ${{ github.run_id }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -uo pipefail
           fail=0
@@ -281,6 +301,13 @@ jobs:
           want=$(cat site/build-id.txt)
           echo "serving:   $got"
           [ "$got" = "$want" ] || { echo "::error::$HOST does not serve this run's build-id.txt"; fail=1; }
+          if [ "$EVENT" = pull_request ]; then
+            if curl -s "https://$HOST/?run=$RUN_ID" | grep -q "data-preview-pr=\"$PR\" data-preview-sha=\"$PR_SHA\""; then
+              echo "preview notice: names #$PR at $PR_SHA"
+            else
+              echo "::error::$HOST/ does not carry the notice naming #$PR at $PR_SHA"; fail=1
+            fi
+          fi
           # Every page the staging read-back checks; this host serves the same flake target.
           for p in / /chains/ /ethereum-mainnet/ /ethereum-sepolia/ /solana-mainnet/ /starknet-mainnet/ /flow-mainnet/ /sui/ /aztec/ \
                    /registry/chains.v1.json /replay-engine/worker.js; do

@@ -20,9 +20,11 @@ name: Deploy
 # read-only and refuses to publish without it.
 #
 # THE PREVIEW HOST IS ONE SLOT, SHARED BY EVERY PULL REQUEST. The last preview to publish is
-# what preview.blocktracer.org serves, and its /build-id.txt names the pull request and commit.
+# what preview.blocktracer.org serves. A notice at the top of its home page names that pull
+# request's number and commit, and /build-id.txt records them.
 # A per-PR copy of a tree that carries every chain's whole history is not affordable, and a
-# per-PR host needs edge machinery that has not been measured (codetracer-pm
+# per-PR host needs edge machinery that has not been measured. The next step is a preview that
+# carries only the software and reads chain data from dev (codetracer-pm
 # spec/BlockTracer/Deployment-And-Operations.md §6c.4). Nothing is cleaned up when a pull
 # request closes: the next preview supersedes it.
 #
