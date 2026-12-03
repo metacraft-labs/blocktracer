@@ -549,9 +549,11 @@ proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
       let merged = mergeRegistryRows(stored, tree, chains, opts.allowNewChain,
         proc (c: string): seq[string] = unrecordedTracedRows(treeDir, c))
       # The drop guard, again, as a check on the merge rather than on the tree.
-      for name, _ in stored{"chains"}.pairs:
-        if merged{"chains"}{name} == nil:
-          raise newException(PublishError, "merge dropped chain " & name)
+      let storedChains = stored{"chains"}
+      if storedChains != nil and storedChains.kind == JObject:
+        for name, _ in storedChains.pairs:
+          if merged{"chains"}{name} == nil:
+            raise newException(PublishError, "merge dropped chain " & name)
       if merged != stored:
         store.put(rel, pretty(merged) & "\n")
         res.registryWritten = true

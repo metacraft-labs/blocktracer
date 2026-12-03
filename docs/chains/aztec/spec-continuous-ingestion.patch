@@ -1,4 +1,4 @@
-From 641335e47ab49ce1e24565c121f2831ab1313900 Mon Sep 17 00:00:00 2001
+From 2c358d0971877ad2d5522c0dc2ea3aa121bff882 Mon Sep 17 00:00:00 2001
 From: Zahary Karadjov <zahary@metacraft-labs.com>
 Date: Wed, 2 Dec 2026 14:37:46 +0200
 Subject: [PATCH] spec(BlockTracer): the continuous ingestion and publishing
@@ -18,14 +18,40 @@ Deployment-And-Operations §6b.3/§6c. Pending review; not pushed.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
+ milestones/Chain-Expansion.milestones.org     |   6 +-
  spec/BlockTracer/Chain-Data-Ingestion.md      | 160 +++++++++++++++++-
  spec/BlockTracer/Deployment-And-Operations.md |  39 +++++
  spec/BlockTracer/Pipeline-Architecture.md     |   8 +-
  spec/BlockTracer/Publishing-And-Caching.md    |  66 ++++++++
  spec/BlockTracer/Rendering-And-Delivery.md    |  52 ++++++
  spec/BlockTracer/Static-Site-Architecture.md  |  10 ++
- 6 files changed, 331 insertions(+), 4 deletions(-)
+ 7 files changed, 334 insertions(+), 7 deletions(-)
 
+diff --git a/milestones/Chain-Expansion.milestones.org b/milestones/Chain-Expansion.milestones.org
+index ec8f17d1b..c0c8850e5 100644
+--- a/milestones/Chain-Expansion.milestones.org
++++ b/milestones/Chain-Expansion.milestones.org
+@@ -781,9 +781,9 @@
+ 
+     | landed | where | what it says |
+     |---+---+---|
+-    | the staging-only rule, with Aztec as the single exception and the relaxation per chain | [[file:../spec/BlockTracer/Deployment-And-Operations.md][Deployment-And-Operations.md]] §6c.2 =:476-478= | *"Today that is every chain except Aztec: Aztec goes to production, everything else is staging-only for a while, relaxing per chain"* |
++    | the staging-only rule, with Aztec as the single exception and the relaxation per chain | [[file:../spec/BlockTracer/Deployment-And-Operations.md][Deployment-And-Operations.md]] §6c.2 =:515-517= | *"Today that is every chain except Aztec: Aztec goes to production, everything else is staging-only for a while, relaxing per chain"* |
+     | the per-chain data origin, defaulting to "staging reads production" | [[file:../spec/BlockTracer/Deployment-And-Operations.md][Deployment-And-Operations.md]] §6c =:425= and §6c.2's resolution-order table =:485-499=; [[file:../spec/BlockTracer/Configuration.md][Configuration.md]] §2.5 | three steps, most specific first, with the application origin as the zero-configuration fall-through |
+-    | containment as a **storage** property, with the registry's real effect beside it | [[file:../spec/BlockTracer/Deployment-And-Operations.md][Deployment-And-Operations.md]] §6c.2 =:539-562= | *"containment is a storage decision, not a presentation one"*, and *"A registry that omits a chain withholds the link, not the bytes"* |
++    | containment as a **storage** property, with the registry's real effect beside it | [[file:../spec/BlockTracer/Deployment-And-Operations.md][Deployment-And-Operations.md]] §6c.2 =:578-601= | *"containment is a storage decision, not a presentation one"*, and *"A registry that omits a chain withholds the link, not the bytes"* |
+     | the reader half, in code | =blocktracer= =dev= commit =ab17123= (merged 2026-09-10T18:56:48Z), *"feat(reader): per-chain data origin, defaulting to 'beside the software'"* | =storeFor= resolves override → data origin → application origin; =chains()= reads the registry from the application origin only, so *"an environment cannot acquire a chain by being pointed at a tree that has one"* |
+ 
+     Four of this milestone's deliverables were therefore checked below against what is in
+@@ -1032,7 +1032,7 @@
+     - [X] Containment stated as a **storage** property with the registry's actual
+       effect written beside it, so nobody re-derives the registry-omission shortcut
+       and ships a staging-only chain into production's store. *Verified* 2026-09-11:
+-      [[file:../spec/BlockTracer/Deployment-And-Operations.md][Deployment-And-Operations.md]] §6c.2 =:539-562=, whose two halves are *"what the
++      [[file:../spec/BlockTracer/Deployment-And-Operations.md][Deployment-And-Operations.md]] §6c.2 =:578-601=, whose two halves are *"what the
+       registry does control is linking"* and *"what it does not control is access"*,
+       concluding *"containment is a storage decision, not a presentation one"*
+     - [X] Each charter's ship milestone names **staging** explicitly, and a charter
 diff --git a/spec/BlockTracer/Chain-Data-Ingestion.md b/spec/BlockTracer/Chain-Data-Ingestion.md
 index bf6c63923..17243afa6 100644
 --- a/spec/BlockTracer/Chain-Data-Ingestion.md

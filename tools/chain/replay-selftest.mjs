@@ -27,7 +27,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { decideOutcome, refusalName, refusalDetail, completeBlockCount,
+import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericThrowClass,
          completeBlockNumbers, preflightToolchain, resolverPresence, RESOLVER_PATH,
          replayTransaction }
   from './lib/replay.mjs';
@@ -453,8 +453,13 @@ async function main() {
       '',
     ].join('\n');
 
-    const n8 = refusalName(MAINNET_TYPEERROR_STDERR);
-    ck('control: the recorded mainnet refusal is named', n8 === 'TypeError');
+    // A BUILT-IN IS NOT A NAME (2026-12-03). This control used to require 'TypeError'
+    // here, which is the over-correction: 3,488 deployed rows carried `refusal: "Error"`
+    // as a named refusal. The class is still found — as the generic throw it is.
+    ck('control: the recorded mainnet TypeError is NOT accepted as a refusal name',
+       refusalName(MAINNET_TYPEERROR_STDERR) === 'unknown');
+    const n8 = genericThrowClass(MAINNET_TYPEERROR_STDERR);
+    ck('control: …it is found as the generic class it is', n8 === 'TypeError');
     ck('control: the detail is the message the runtime printed',
        refusalDetail(MAINNET_TYPEERROR_STDERR, n8)
          .includes("Cannot read properties of undefined (reading 'nonRevertibleAccumulatedData')"));
@@ -918,7 +923,27 @@ async function main() {
   // is the signal, and its reason says the driver died.
   // 112 before the L1->L2 refusal's arms. +4: its member, its evidence, the index in its
   // reason, and a reason that is not the generic one.
-  expectCount(116);
+  // ── case 14: `Error: boom` is not a named refusal (docs/chains/aztec/README.md) ─────
+  {
+    const boom = decideOutcome({ code: 1, out: '', err: 'Error: boom\n    at x (y.js:1:1)\n' },
+                               'ct/e.ct', false, 0);
+    ck('a bare `Error: boom` is `runtime-threw-unnamed`, not `runtime-refused`',
+       boom.refusalReason === 'runtime-threw-unnamed' && boom.refusal === 'Error');
+    ck('…and its reason does not claim the runtime refused by name',
+       !/refused with Error/.test(boom.reason));
+    const mixed = decideOutcome({ code: 1, out: '',
+      err: 'Error: wrapper\nSettlingBlockUnavailable: block 7 not served\n' }, 'ct/f.ct', false, 0);
+    ck('a domain class beside a generic one still wins', mixed.refusalReason === 'prestate-unavailable');
+    const sig = decideOutcome({ code: null, signal: 'SIGSEGV', out: '', err: 'Error: boom\n' },
+                              'ct/g.ct', false, 0);
+    ck('a signalled run that printed `Error:` is still a crash', sig.refusalReason === 'runtime-crashed');
+    // MUTATION: the old shape rule, with no built-in exclusion, names `Error`.
+    bite('mutation: the unrestricted shape rule accepts `Error` as a name',
+         /^\s*([A-Z][A-Za-z0-9_]{2,}):\s+\S/.exec('Error: boom')?.[1] === 'Error');
+  }
+
+  // 116 before case 14. +1: the TypeError control split in two. +5: case 14.
+  expectCount(122);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

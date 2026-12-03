@@ -117,7 +117,21 @@ const NAMED_LINE = /^\s*([A-Z][A-Za-z0-9_]{2,}):\s+\S/;
  *  or carry an arrow; messages do not. */
 const looksLikeSource = (l) => /=>|[,({]\s*$/.test(l);
 
-export function refusalName(stderr) {
+/** ── THE SHAPE RULE OVER-CORRECTED, AND THESE ARE WHAT IT LET THROUGH ────────────────
+ *
+ *  JavaScript's own built-in classes are PascalCase too, so `Error: boom` matched the shape
+ *  and was accepted as a NAMED refusal. Measured on the deployed service on 2026-11-27:
+ *  3,488 of 4,258 rows carried `refusal: "Error"` under `runtime-refused`, so a page read
+ *  "the replay runtime refused with Error". A built-in says something threw; it does not
+ *  say which condition. These are therefore NOT names: `refusalName` skips them, and
+ *  `decideOutcome` files a stderr that offers only these as `runtime-threw-unnamed`. */
+export const GENERIC_ERROR_CLASSES = Object.freeze([
+  'Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'EvalError',
+  'URIError', 'AggregateError', 'InternalError',
+]);
+
+function namedLines(stderr) {
+  const out = [];
   for (const raw of String(stderr ?? '').split('\n')) {
     const line = raw.trimEnd();
     if (looksLikeSource(line)) continue;
@@ -126,9 +140,19 @@ export function refusalName(stderr) {
     // `(node:123) ExperimentalWarning: ...` is excluded by the leading `(`, but a bare
     // warning line would not be, and a warning is not a refusal.
     if (/Warning$/.test(m[1])) continue;
-    return m[1];
+    out.push(m[1]);
   }
-  return 'unknown';
+  return out;
+}
+
+export function refusalName(stderr) {
+  return namedLines(stderr).find((n) => !GENERIC_ERROR_CLASSES.includes(n)) ?? 'unknown';
+}
+
+/** The first built-in class the stderr threw, or null. Consulted only when `refusalName`
+ *  found no name, so a domain class always wins over a generic one. */
+export function genericThrowClass(stderr) {
+  return namedLines(stderr).find((n) => GENERIC_ERROR_CLASSES.includes(n)) ?? null;
 }
 
 /** The informative part of a refusal's stderr.
@@ -474,6 +498,29 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
     // claim this rule exists to stop. The guard's name is therefore read as what it
     // reports, and the signal it names is the evidence, exactly as when Node hands
     // the signal over directly.
+    // ── RULE 2c: IT THREW, AND WHAT IT THREW IS NOT A NAME ────────────────────────────
+    //
+    // Before 2a, because 2a would read "no name and a non-zero exit" as a crash, and a
+    // process that threw and exited did not die. A signal still means a crash, so a
+    // signalled run is left to 2a whatever its stderr says.
+    const generic = why === 'unknown' && !r.signal ? genericThrowClass(r.err) : null;
+    if (generic !== null) {
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: generic,
+        ...classifyRefusal({
+          condition: 'runtime-threw-generic-class',
+          narrative: `The replay runtime threw a generic ${generic} while re-executing this `
+            + `transaction, without naming the condition that stopped it. Nothing here says `
+            + `the transaction cannot be re-executed; it says this runtime failed on it `
+            + `without explaining why. No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2c',
+        }),
+        detail: refusalDetail(r.err, generic),
+      };
+    }
+
     const guardSignal = why === 'RuntimeCrashed'
       ? (String(r.err ?? '').match(/^RuntimeCrashed: .*?\bkilled by (SIG[A-Z0-9]+)\b/m)?.[1] ?? null)
       : null;

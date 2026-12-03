@@ -572,8 +572,9 @@ transactions a day per chain, carried by the §8 ticks.
 ## 10. Spec text (ruling C)
 
 **The draft:** [`spec-continuous-ingestion.patch`](spec-continuous-ingestion.patch).
-It is a `git format-patch` of local codetracer-pm commit `641335e4` on
-`design/continuous-ingestion`, based on `latest` `0ae01c86`. It is not pushed.
+**Landed 2026-12-03** on codetracer-pm `latest` as `2c358d097`; the patch is a
+`git format-patch` of that commit. Landing it moved Deployment-And-Operations line
+numbers, so it also re-points three citations in `milestones/Chain-Expansion`.
 
 **No existing spec owns the operated pipeline end to end.** Pipeline-Architecture
 owns the abstract stages ①–③, and each operated piece has a natural owner. So the

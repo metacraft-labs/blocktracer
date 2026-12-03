@@ -39,7 +39,7 @@ import {
   refuseBodyNotSoughtFromStore, storeWasAskedAndSaidNoBody,
   STORE_ANSWERS_MEANING_NO_BODY, BodyUnavailableWithoutStoreEvidence,
   memberForLegacyUntracedRow,
-  chainPublishedNoPublicExecution, looksLikePrivateOnlyCrash,
+  chainPublishedNoPublicExecution, looksLikePrivateOnlyCrash, withholdNoTerms,
   OUTCOMES, TRACED_OUTCOMES, UNTRACED_OUTCOMES, CHAIN_ABSENT_OUTCOMES,
 } from './lib/refusal.mjs';
 import { decideOutcome } from './lib/replay.mjs';
@@ -253,6 +253,18 @@ function untracedRowOfEveryReason() {
                                    'transaction 0x0b (block 108) read the L1->L2 message tree '
                                    + 'at leaf index 6970 (L1TOL2MSGEXISTS).') },
                                'ct/k.ct', false, 0) });
+  // 12. runtime-threw-unnamed — THE RUNTIME THREW A BUILT-IN CLASS. Reached through
+  //     `decideOutcome` for row 10's reason: 3,488 deployed rows once published `Error` as a
+  //     named refusal, and only the real producer can show that it no longer does.
+  rows.push({ txHash: '0x0c', blockNumber: 109, txIndexInBlock: 0,
+              ...decideOutcome({ code: 1, out: '', err: nodeThrow('Error', 'boom') },
+                               'ct/l.ct', false, 0) });
+  // 13. withheld-no-terms — THE BODY CAME ONLY FROM THE NO-TERMS STORE. Reached through
+  //     `withholdNoTerms`, the function `site-publish.mjs delta` applies to every row whose
+  //     `bodySource` is not `node`, over a row that WAS traced from the store's body.
+  rows.push(withholdNoTerms({ txHash: '0x0d', blockNumber: 110, txIndexInBlock: 0,
+                              revertCode: 0, transactionFee: '0x1', bodySource: 'store',
+                              outcome: 'replayed', refusalReason: undefined }));
   return rows;
 }
 
@@ -976,9 +988,13 @@ test('the committed captures are inside the closed set');
   // SEVEN BECAME EIGHT the same day with `l1-to-l2-message-unseedable`, for the same reason:
   // the member follows aztec-avm-runtime #26, and every committed capture predates it. On
   // the rehearsal window that produced it, 43 rows are expected to reach it.
-  ck('eight members are not yet reached by any committed capture, and that is stated '
+  //
+  // EIGHT BECAME TEN on 2026-12-03: `runtime-threw-unnamed` and `withheld-no-terms`. The
+  // first was being filed as `runtime-refused` with `refusal: "Error"` by every committed
+  // capture's producer; the second exists only on the site path, which postdates them all.
+  ck('ten members are not yet reached by any committed capture, and that is stated '
      + `rather than silent: ${REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).join(', ')}`,
-     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 8);
+     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 10);
 }
 
 // ── the version policy, and the four store outcomes that are not one fact ───────────────
@@ -1653,6 +1669,9 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // retired one — every object well-formed, the pointer agreeing with the map, and
     // the map a lie about which chain it holds.
     ['follow-to-tip-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE SITE PATH'S TERMS GATE AND THE HISTORY BACKFILL, offline (stub HTTP on
+    // loopback), so its `BASE_ARMS` is its total. Chain-Data-Ingestion §4.8 and §6.2 ⑤.
+    ['site-publish-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
   ];
   const terms = [];
   for (const [file, re] of declared) {
@@ -1681,7 +1700,7 @@ test('the recipe\'s declared assertion total is the one the suites declare');
                    'NINE', 'TEN', 'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', 'FIFTEEN',
                    'SIXTEEN', 'SEVENTEEN', 'EIGHTEEN', 'NINETEEN', 'TWENTY', 'TWENTY-ONE',
                    'TWENTY-TWO', 'TWENTY-THREE', 'TWENTY-FOUR', 'TWENTY-FIVE', 'TWENTY-SIX',
-                   'TWENTY-SEVEN', 'TWENTY-EIGHT'];
+                   'TWENTY-SEVEN', 'TWENTY-EIGHT', 'TWENTY-NINE'];
     const statedWord = m[1];
     const stated = m[2].split(' + ').map(Number);
     const statedTotal = Number(m[3]);
@@ -1986,7 +2005,13 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
 //   +2  `L1ToL2MessageReadUnanswerable` maps to `l1-to-l2-message-unseedable`, and the
 //       member-is-reached loop gains its eleventh member (aztec-avm-runtime abd5aade, #26,
 //       2026-11-26).
-expectCount(266);
+//   +2  the member-is-reached loop gains `runtime-threw-unnamed` (a generic `Error` is not
+//       a name) and `withheld-no-terms` (Chain-Data-Ingestion §4.8 on the site path),
+//       2026-12-03.
+//   +1  a TWENTY-NINTH suite joined `chain-selftest` — `site-publish-selftest`, the site
+//       path's terms gate and the history backfill (Chain-Data-Ingestion §4.8, §6.2 ⑤,
+//       2026-12-03) — at the same single assertion.
+expectCount(269);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

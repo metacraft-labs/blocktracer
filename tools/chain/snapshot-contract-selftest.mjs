@@ -1175,8 +1175,12 @@ test('§14 every tool that writes a transaction row states the lifted facts thro
   // THE TENTH IS APTOS'S (Recorder-Move CXP-MOVE-7, 2026-11-03): `produce-aptos-snapshot.mjs`
   // states the Aptos dialect of the Move recorder, `version-addressed` prestate and the
   // `globalVersion` ordering, through its own `lib/aptos-producer-facts.mjs`.
-  const ROSTER = ['backfill-blocks.mjs', 'capture-chain.mjs', 'follow-chain.mjs',
-                  'ingest-range.mjs', 'produce-aptos-snapshot.mjs',
+  //
+  // THE ELEVENTH IS THE HISTORY BACKFILL'S (2026-12-03): `backfill-history.mjs` lists a
+  // generation's history from genesis to the follower's start as named rows, through
+  // `lib/producer-facts.mjs` like the other Aztec producers (Chain-Data-Ingestion §6.2 ⑤).
+  const ROSTER = ['backfill-blocks.mjs', 'backfill-history.mjs', 'capture-chain.mjs',
+                  'follow-chain.mjs', 'ingest-range.mjs', 'produce-aptos-snapshot.mjs',
                   'produce-eth-snapshot.mjs', 'produce-flow-snapshot.mjs',
                   'produce-sol-snapshot.mjs', 'produce-starknet-snapshot.mjs',
                   'produce-sui-snapshot.mjs'];
