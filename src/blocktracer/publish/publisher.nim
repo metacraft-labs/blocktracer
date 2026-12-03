@@ -208,6 +208,8 @@ type
     haltedBeforePointer*: bool     ## crash simulated before the visibility flip
     registryMerged*: bool          ## the registry row was merged into the stored one (§2.5)
     registryWritten*: bool         ## …and the merge changed it, so it was written
+    pagesRewritten*: seq[string]   ## existing pages a pack overwrote, after the pointer
+    pagesGuarded*: seq[string]     ## …and those skipped because the stored one is newer
     listedPrefixes*: seq[string]   ## the prefixes the store was listed under (§2.5)
 
   PublishOptions* = object
@@ -221,6 +223,8 @@ type
     allowNewChain*: bool       ## R2: a merged publish may add a chain the store lacks
     declaredGlobals*: seq[string] ## R5: whole-site keys the render pack declares
     pointerCas*: bool          ## flip `current.json` by compare-and-set on its ETag
+    overwritePages*: seq[string] ## pages a render pack re-rendered: rewritten even
+                                 ## when present, after the pointer, guarded by `bt-head`
     baseGeneration*: string    ## with pointerCas: the generation this tree built on
                                ## ("" = the store's pointer must be absent)
 
@@ -506,7 +510,9 @@ proc wholeSiteKeys*(treeDir: string, chains: seq[string]): seq[string] =
     if k.startsWith("t/") or k.startsWith("registry/"): continue
     if k.startsWith("d/") or k.startsWith("src/"): continue
     let seg = k.split('/')[0]
-    if seg in treeChains: continue
+    # A chain's entry pages are scoped to it whether or not this tree also
+    # carries its data (a pages-only pack does not).
+    if seg in treeChains or seg in chains: continue
     result.add k
 
 proc assertMergedPublishIsScoped*(treeDir: string, chains, declared: seq[string]) =
@@ -594,6 +600,43 @@ proc listScoped(store: ObjectStore, prefixes: seq[string]): Table[string, Stored
   for p in prefixes:
     for k, m in store.listMeta(p):
       result[k] = m
+
+# ---------------------------------------------------------------------------
+# Mutable pages (Publishing-And-Caching §2.5): a render pack re-renders pages
+# the store already holds — listing pages, and entity pages whose finality moved.
+# Under key-existence they would never be rewritten, so the pack names them and
+# they are written AFTER the pointer. A listing page carries
+# `<meta name="bt-head" content="<chain>:<H>[,…]">`; a stored page whose mark is
+# ahead of ours for any chain is left alone, so an older render never replaces a
+# newer listing.
+# ---------------------------------------------------------------------------
+
+proc headMarkIn*(html: string): Table[string, int] =
+  result = initTable[string, int]()
+  # By attribute, not by a literal tag: the renderer adds its own attributes
+  # (`<meta data-hk="7" name="bt-head" content="…" />`), and a literal-prefix
+  # match found no mark on any real page, so nothing was ever guarded.
+  let a = html.find("name=\"bt-head\"")
+  if a < 0: return
+  let tagEnd = html.find('>', a)
+  const c = "content=\""
+  let i = html.find(c, a)
+  if i < 0 or (tagEnd >= 0 and i > tagEnd): return
+  let j = html.find('"', i + c.len)
+  if j < 0: return
+  for part in html[i + c.len ..< j].split(','):
+    let c = part.rfind(':')
+    if c <= 0: continue
+    try: result[part[0 ..< c]] = parseInt(part[c + 1 .. ^1])
+    except ValueError: discard
+
+proc storedIsAhead*(stored, ours: string): bool =
+  ## Is any chain's head in the stored page's mark above ours?
+  let s = headMarkIn(stored)
+  let o = headMarkIn(ours)
+  for chain, h in s:
+    if chain in o and h > o[chain]: return true
+  false
 
 proc publishChain*(store: ObjectStore, treeDir, chain: string,
                    opts: PublishOptions): PublishResult =
@@ -763,10 +806,15 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   proc item(key, srcPath: string): BulkItem =
     BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key))
 
+  let overwrite = toHashSet(opts.overwritePages)
+  var deferredPages: seq[string]
   for key in keys:
     let cls = classOf(key)
     if cls == ocCurrent:
       currentKey = key           # deferred to the very end
+      continue
+    if key in overwrite and stored.hasKey(key):
+      deferredPages.add key      # rewritten after the pointer, guarded
       continue
     let srcPath = treeDir / key
     if not fileExists(srcPath): continue
@@ -912,6 +960,20 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
       store.put(currentKey, bytes)
     result.pointersWritten.add currentKey
     result.pointerFlipped = true
+
+  # Mutable pages last: an abort before here leaves the pointer ahead of its
+  # listings until the next tick, never a listing ahead of its data.
+  var batchPages: seq[BulkItem]
+  for key in deferredPages:
+    let ours = readFile(treeDir / key)
+    if headMarkIn(ours).len > 0:
+      let (sd, sok) = store.get(key)
+      if sok and storedIsAhead(sd, ours):
+        result.pagesGuarded.add key
+        continue
+    batchPages.add BulkItem(key: key, srcPath: treeDir / key)
+    result.pagesRewritten.add key
+  if batchPages.len > 0: store.putMany(batchPages)
 
   result.publishedGeneration = readSyncState(store, chain).generation
 

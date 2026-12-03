@@ -5,8 +5,10 @@
 ## reads. `staticRoutes` enumerates them; `renderRoute` dispatches one; both are
 ## driven by `reader`, so there is a single source of truth for "what exists".
 
-import std/[options, strutils]
+import std/[options, strutils, sets, json, tables, algorithm, sequtils]
 import reader
+import blocktracer_client/entities   # blockRefsNewestFirst, for the render pack
+import blocktracer_client/paths      # epochOf, for the sitemap partition
 import viewutil
 # THE TWO FORMS. `staticRoutes` places identifiers in ROUTES, which are KEY
 # positions, while the lists it reads them from are object BODIES, which carry
@@ -476,6 +478,16 @@ proc chainNotice(r: DataRoot, info: ChainInfo): DegradationNotice =
 
 # ── the pages ──────────────────────────────────────────────────────────────
 
+proc headMarkOf*(r: DataRoot, only = ""): string =
+  ## `<chain>:<head>[,…]` for every chain (or `only`), sorted — the listing
+  ## pages' `bt-head` mark (see `components/layout.pageLayout`).
+  var parts: seq[string]
+  for c in chains(r):
+    if only.len > 0 and c != only: continue
+    parts.add c & ":" & $chainInfo(r, c).headHeight
+  parts.sort()
+  parts.join(",")
+
 proc renderHome*(r: DataRoot): string =
   var infos: seq[ChainInfo]
   for c in chains(r): infos.add chainInfo(r, c)
@@ -490,7 +502,8 @@ proc renderHome*(r: DataRoot): string =
     "The deepest view into every transaction. Step and rewind every instruction and see the full call trace at a glance — across many chains, VMs and languages.",
     homePg.homePage(infos, demoSessionFor(r)),
     robots = $routeClass("/"),
-    canonical = SiteDomain & "/")
+    canonical = SiteDomain & "/",
+    headMark = headMarkOf(r))
 
 proc renderChains*(r: DataRoot): string =
   pageLayout(
@@ -498,7 +511,8 @@ proc renderChains*(r: DataRoot): string =
     "Every chain BlockTracer publishes: whether its data is captured from a network or synthetic, how many blocks and transactions each holds, and how close it is to the tip.",
     chainsPg.chainsPage(chainRows(r)),
     robots = $routeClass("/chains"),
-    canonical = SiteDomain & "/chains")
+    canonical = SiteDomain & "/chains",
+    headMark = headMarkOf(r))
 
 proc renderAbout*(r: DataRoot): string =
   pageLayout(
@@ -557,18 +571,21 @@ proc renderSearch*(r: DataRoot): string =
 
 proc renderChain*(r: DataRoot, chain: string): string =
   let info = chainInfo(r, chain)
-  let page = txsFrom(r, info, -1)
-  let bs = blocksFrom(r, info, -1, size = 10).rows
+  # COUNT-BASED, not the list pages' grid: the overview is rewritten on every
+  # publish, so it shows the newest N whatever cell the head is in.
+  let latest = latestTxs(r, info, TxPageSize)
+  let bs = latestBlocks(r, info, 10)
   let d = resolveChainDegradation(chainSnapshot(r, info),
                                   ChainOverviewDegradations)
   pageLayout(
     chain & " — BlockTracer",
     "Chain overview for " & chain & ": latest blocks and transactions, each with the debugger as its primary action.",
-    chainPg.chainPage(chain, info, bs, page.rows, d, chainNotice(r, info),
+    chainPg.chainPage(chain, info, bs, latest, d, chainNotice(r, info),
                       tour = tour(r, info)),
     robots = $routeClass("/" & chain),
     canonical = SiteDomain & "/" & chain,
-    provenance = provenanceMarker(info))
+    provenance = provenanceMarker(info),
+    headMark = headMarkOf(r, chain))
 
 proc renderBlockList*(r: DataRoot, chain: string, fromHeight: int): string =
   let info = chainInfo(r, chain)
@@ -582,7 +599,8 @@ proc renderBlockList*(r: DataRoot, chain: string, fromHeight: int): string =
     blockListPg.blockListPage(chain, info, page, d, chainNotice(r, info)),
     robots = $routeClass(route),
     canonical = SiteDomain & route,
-    provenance = provenanceMarker(info))
+    provenance = provenanceMarker(info),
+    headMark = (if fromHeight < 0: headMarkOf(r, chain) else: ""))
 
 proc renderTxList*(r: DataRoot, chain: string, fromHeight: int): string =
   let info = chainInfo(r, chain)
@@ -596,7 +614,8 @@ proc renderTxList*(r: DataRoot, chain: string, fromHeight: int): string =
     txsPg.txsPage(chain, info, page, d, chainNotice(r, info)),
     robots = $routeClass(route),
     canonical = SiteDomain & route,
-    provenance = provenanceMarker(info))
+    provenance = provenanceMarker(info),
+    headMark = (if fromHeight < 0: headMarkOf(r, chain) else: ""))
 
 proc renderBlock*(r: DataRoot, info: ChainInfo, hash: string): string =
   ## TAKES THE PIN, NEVER RE-RESOLVES IT. See `renderRoute`'s "one open per
@@ -943,10 +962,141 @@ proc staticRoutes*(r: DataRoot, progress: RouteProgress = nil): seq[string] =
       progress(chain & " addresses walked", addrDone)
       progress(chain & " routes so far", result.len)
 
+# ── THE RENDER PACK (Rendering-And-Delivery §4.4) ───────────────────────────
+#
+# What one publish can change, as routes, so a continuous publisher renders O(Δ)
+# pages instead of the site. It lives beside `staticRoutes` so the two cannot
+# drift, and `client/tests/test_render_pack.nim` PROVES it rather than trusting
+# it: every route whose bytes changed or that appeared between two generations
+# must be in this set, and every route in it must exist.
+
+type RenderDelta* = object
+  ## What the previous publication of `chain` showed. `prevHead < 0` means there
+  ## was none, and the answer is then every route (a first publication is a full
+  ## render).
+  chain*: string
+  prevHead*: int
+  prevFinalized*: int
+
+proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
+  let chain = d.chain
+  if d.prevHead < 0:
+    for route in staticRoutes(r):
+      if route == "/" or route.startsWith("/" & chain): result.add route
+    return
+  let info = chainInfo(r, chain)
+  let enc = info.session.identifierEncoding
+  var seen = initHashSet[string]()
+  var acc: seq[string]
+  proc add(route: string) =
+    if route notin seen:
+      seen.incl route
+      acc.add route
+  # Whole-site summaries and this chain's first pages.
+  for route in ["/", "/chains", "/about", "/" & chain, blocksUrl(chain), txsUrl(chain)]:
+    add route
+  let refs = blockRefsNewestFirst(info.store, info.session)
+  let headCell = gridTop(info.headHeight, BlockPageSize)
+  var cells = initHashSet[int]()      # list cells a changed block falls in
+  var txCells = initHashSet[int]()    # …and the ones of those that list a transaction
+  proc touchBlock(height: int, hash: string) =
+    add "/" & chain & "/block/" & identifierKeyForm(enc, KindBlock, hash)
+    let bd = readBlockDetail(r, info, hash)
+    for tx in bd.transactions:
+      let t = identifierKeyForm(enc, KindTransaction, tx)
+      add "/" & chain & "/tx/" & t
+      add "/" & chain & "/tx/" & t & "/debug"
+    let c = gridTop(height, BlockPageSize)
+    if c != headCell:
+      cells.incl c
+      if bd.transactions.len > 0: txCells.incl c
+  for b in refs:
+    if b.height > d.prevHead or b.height == d.prevHead or
+       (b.height > d.prevFinalized and b.height <= info.finalizedHeight):
+      # New, the previous head (it gains a child), or newly finalized.
+      touchBlock(b.height, b.hash)
+  # The previous head's cell becomes a sealed page once the head leaves it, even
+  # if no block in it changed.
+  let prevCell = gridTop(d.prevHead, BlockPageSize)
+  if prevCell != headCell:
+    cells.incl prevCell
+    for b in refs:
+      if gridTop(b.height, BlockPageSize) == prevCell and
+         readBlockDetail(r, info, b.hash).transactions.len > 0:
+        txCells.incl prevCell
+        break
+  for c in cells: add blocksFromUrl(chain, c)
+  for c in txCells: add txsFromUrl(chain, c)
+  # Addresses this generation wrote an index for (a carried-forward index sits
+  # under an earlier generation): the address, its code, and the segment that
+  # stopped being the newest.
+  for rel in info.session.root.addrPaths:
+    if ("/g/" & info.generation & "/addr/") notin rel: continue
+    let res = info.store.getJson(rel)
+    if not res.found or res.error.len > 0 or res.node.isNil or res.node.kind != JObject:
+      continue
+    let address = identifierKeyForm(enc, KindAddress, res.node{"address"}.getStr)
+    if address.len == 0: continue
+    add addressUrl(chain, address)
+    add addressCodeUrl(chain, address)
+    let listed = addressSegmentPaths(r, info, address)
+    if listed.paths.len > 1:
+      add addressSegmentUrl(chain, address, segmentIdOf(listed.paths[1]))
+  result = acc
+
 proc sitemapRoutes*(r: DataRoot): seq[string] =
   ## The subset of `staticRoutes` that is submitted to search engines.
   for route in staticRoutes(r):
     if isSitemapRoute(route): result.add route
+
+# ── S1: THE SITEMAP, PARTITIONED SO SEALED FILES NEVER CHANGE ───────────────
+#
+# Site pages in `sitemap/site.xml`; per chain, its list pages in
+# `sitemap/<chain>/lists.xml`, its block and transaction pages in
+# `sitemap/<chain>/e<epoch>.xml` by the block's height (epochs of `EpochBlocks`),
+# and its address pages in `sitemap/<chain>/a<c>.xml` by the address key's first
+# character after any `0x`. An epoch below the head never gains a URL, so its file
+# is immutable.
+
+proc sitemapFileOf(r: DataRoot, route: string,
+                   heightOf: var Table[string, int]): string =
+  let parts = route.strip(chars = {'/'}).split('/')
+  if route == "/" or parts.len == 0 or parts[0] notin chains(r): return "sitemap/site.xml"
+  let chain = parts[0]
+  if parts.len >= 3 and parts[1] in ["block", "tx"]:
+    let key = chain & "/" & parts[1] & "/" & parts[2]
+    if key in heightOf:
+      return "sitemap/" & chain & "/e" & $epochOf(heightOf[key]) & ".xml"
+  if parts.len >= 3 and parts[1] == "address":
+    let a = parts[2]
+    let c = if a.startsWith("0x") and a.len > 2: a[2] else: a[0]
+    return "sitemap/" & chain & "/a" & $c & ".xml"
+  "sitemap/" & chain & "/lists.xml"
+
+proc heightIndex(r: DataRoot): Table[string, int] =
+  ## `<chain>/block/<key>` and `<chain>/tx/<key>` → block height.
+  for chain in chains(r):
+    let info = chainInfo(r, chain)
+    let enc = info.session.identifierEncoding
+    for b in blockRefsNewestFirst(info.store, info.session):
+      result[chain & "/block/" & identifierKeyForm(enc, KindBlock, b.hash)] = b.height
+      for tx in readBlockDetail(r, info, b.hash).transactions:
+        result[chain & "/tx/" & identifierKeyForm(enc, KindTransaction, tx)] = b.height
+
+proc sitemapFiles*(r: DataRoot): OrderedTable[string, seq[string]] =
+  var heights = heightIndex(r)
+  var tmp = initTable[string, seq[string]]()
+  for route in sitemapRoutes(r):
+    tmp.mgetOrPut(sitemapFileOf(r, route, heights), @[]).add route
+  var names = toSeq(tmp.keys)
+  names.sort()
+  for n in names: result[n] = tmp[n]
+
+proc sitemapFilesOf*(r: DataRoot, routes: seq[string]): HashSet[string] =
+  ## The sitemap files a set of routes falls in — what a pack must rewrite.
+  var heights = heightIndex(r)
+  for route in routes:
+    if isSitemapRoute(route): result.incl sitemapFileOf(r, route, heights)
 
 proc renderRoute*(r: DataRoot, path: string): tuple[status: int, body: string, contentType: string] =
   ## Dispatch one clean-URL path to its renderer.

@@ -67,14 +67,17 @@ proc blockPage*(chain: string, info: ChainInfo, detail: BlockDetail,
         # ── Navigation (§5.2 zone 4) ────────────────────────────────────
         tdiv(class = "pager group"):
           span(class = "pagerwhere"):
+            # HEAD-INDEPENDENT (Rendering-And-Delivery §4.4): no entity page
+            # prints the chain head or the generation token, so a block's page
+            # changes only when it gains a child or its finality moves, not on
+            # every publish. "of <head>" made every block page O(chain).
             if isHead:
-              text "This is the head of the chain at generation " &
-                   info.generation & "."
+              text "This is the head of the chain."
             elif not hasParent:
               text "Height " & $detail.height & " — the oldest block this " &
                    "generation indexes."
             else:
-              text "Height " & $detail.height & " of " & $info.headHeight & "."
+              text "Height " & $detail.height & "."
           tdiv(class = "pagerbtns"):
             # §5.2: "Previous / next block, disabled at genesis and head."
             #

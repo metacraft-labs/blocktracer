@@ -1314,7 +1314,7 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path withhold what the terms forbid, and seal its history?
-        # 41 arms, host-independent: a stub node and body store on loopback, no network.
+        # 42 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 on the site path: the delta withholds every row whose
         # content derives from a body the node did not serve (`withheld-no-terms`), even

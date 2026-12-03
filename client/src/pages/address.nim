@@ -213,11 +213,13 @@ proc addressPage*(chain: string, info: ChainInfo, v: AddressView,
               text "Recorded transactions only — this is not the address's full "
               text "history. "
               if v.coveredBlocks > 0:
-                text "BlockTracer recorded " & $v.coveredBlocks &
-                  (if v.coveredBlocks == 1: " block" else: " blocks") &
-                  " of this chain, from block " & $v.coveredFrom & " to " &
-                  $v.coveredTo & ", and this lists the address's transactions "
-                text "in them. Its transactions in other blocks are not listed."
+                # FROM, NOT FROM-TO: the upper end is the chain head, and an
+                # address page that named it would change on every publish for
+                # an address nothing touched (Rendering-And-Delivery §4.4).
+                text "BlockTracer records this chain from block " & $v.coveredFrom &
+                  " (the chain overview says which blocks it holds), and this "
+                text "lists the address's transactions in the blocks it recorded. "
+                text "Its transactions in other blocks are not listed."
               else:
                 text "Its transactions in blocks this export did not record are "
                 text "not listed."
@@ -226,10 +228,12 @@ proc addressPage*(chain: string, info: ChainInfo, v: AddressView,
             "transactions this generation still holds. The segment list " &
             "below continues backwards.")
           raw pager(Pager(
+            # No "segment k of N": a new segment is PREPENDED, so k and N of
+            # every older segment would move with each one, and a sealed
+            # segment page must not change (Rendering-And-Delivery §4.4).
             summary: (if v.index >= 0 and v.segment.loaded:
                         "Blocks " & $v.segment.toBlock & " to " &
-                        $v.segment.fromBlock & " · segment " &
-                        $(v.index + 1) & " of " & $v.segmentPaths.len
+                        $v.segment.fromBlock
                       else: ""),
             newestHref: (if v.index > 0: addressUrl(chain, v.address) else: ""),
             olderHref: (if hasOlder:

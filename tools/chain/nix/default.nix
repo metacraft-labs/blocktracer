@@ -248,6 +248,9 @@ let
       # the first cycle with ENOENT on a file nothing had looked for.
       test -f "$out/tools/chain/follow-to-tip.mjs"
       test -f "$out/tools/chain/ingest-range.mjs"
+      # The continuous site publisher's two tools (Chain-Data-Ingestion §6.2 ③⑤).
+      test -f "$out/tools/chain/site-publish.mjs"
+      test -f "$out/tools/chain/backfill-history.mjs"
       runHook postInstall
     '';
 
