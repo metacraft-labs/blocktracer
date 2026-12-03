@@ -27,8 +27,8 @@ flake-pinned `wrangler pages deploy`:
 |--------|---------------|---------------|
 | `live` | `blocktracer` | — (production) |
 | `staging` | — (served from R2 at `staging.blocktracer.org` by `r2-staging.yml`; the `blocktracer-staging` Pages deploy was retired 2026-10-25) | — |
-| `dev` | `blocktracer-dev` | — |
-| any PR | `blocktracer-dev` | `<head-ref>.blocktracer-dev.pages.dev` |
+| `dev` | — (served from R2 at `dev.blocktracer.org`, bucket `blocktracer-dev`, by `deploy.yml` → `publish-r2-site.yml`; the `blocktracer-dev` Pages deploy was retired 2026-12-03, when the site passed Pages' 20,000-file cap) | — |
+| same-repo PR | — (R2 at `preview.blocktracer.org`, bucket `blocktracer-preview`: ONE slot every PR shares; `/build-id.txt` names the PR and commit it shows. Fork PRs do not publish) | — |
 
 **blocktracer.org is the `blocktracer` Pages project in the table above** — the
 apex is a custom domain on it, added out-of-band, and the `live` branch is its
