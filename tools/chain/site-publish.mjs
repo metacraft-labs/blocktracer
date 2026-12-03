@@ -24,7 +24,7 @@
 // ── usage ───────────────────────────────────────────────────────────────────────────────
 //
 //   node tools/chain/site-publish.mjs delta --snapshot SNAPDIR --mirror DIR --instance I
-//        --out DIR [--history HISTDIR] [--from-block N] [--base MANIFEST]
+//        --out DIR [--history HISTDIR] [--from-block N] [--base MANIFEST] [--slug S]
 //   node tools/chain/site-publish.mjs audit --tree DIR --snapshot SNAPDIR --chain SLUG
 //
 // `delta` writes OUT/snap/{snapshot.json, ct/, sources/} — a snapshot `blocktracer-chain-
@@ -117,7 +117,7 @@ export function assertSameRollup(a, b, what) {
  * @returns {{snapshot: object, copies: Array<[string,string]>, manifest: object}}
  */
 export function computeDelta({ follower, history = null, mirrorDir, instance,
-                               fromBlock = 0, base = null }) {
+                               fromBlock = 0, base = null, slug = '' }) {
   if (history) assertSameRollup(history, follower, 'history and follower disagree');
 
   const blocks = new Map();
@@ -184,7 +184,10 @@ export function computeDelta({ follower, history = null, mirrorDir, instance,
   const snapshot = {
     ...follower,
     format: follower.format ?? SNAPSHOT_FORMAT,
-    provenance: { ...follower.provenance,
+    // THE SITE SLUG, when it differs from the follower's instance name: the
+    // ingest names the published chain after `provenance.chain`, and the
+    // follower for `aztec-mainnet` publishes the site's `aztec`.
+    provenance: { ...follower.provenance, ...(slug ? { chain: slug } : {}),
       firstCapturedAt: history?.provenance?.capturedAt ?? follower.provenance?.firstCapturedAt },
     blocks: keptBlocks,
     transactions: keptRows,
@@ -316,7 +319,8 @@ export function main(argv) {
     const history = a.history ? readSealedHistory(a.history).snap : null;
     const base = a.base && existsSync(a.base) ? readJson(a.base) : null;
     const d = computeDelta({ follower, history, mirrorDir: a.mirror, instance: a.instance,
-                             fromBlock: Number(a['from-block'] ?? 0), base });
+                             fromBlock: Number(a['from-block'] ?? 0), base,
+                             slug: typeof a.slug === 'string' ? a.slug : '' });
     writeDelta(a.out, d);
     console.log(JSON.stringify({ ...d.manifest, newTransactions: d.manifest.newTransactions.length,
                                  newBlocks: d.manifest.newBlocks.length }));

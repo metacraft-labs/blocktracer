@@ -90,6 +90,9 @@ test('L2 — the delta publishes node-sourced traces and withholds the rest');
      row(NFIB).refusalReason === 'not-first-in-block');
   ck('the manifest names the three withheld rows', d.manifest.withheld.length === 3);
   ck('nothing is pending, so every block is in', d.manifest.head === 13 && d.manifest.pending === null);
+  ck('--slug renames the published chain, and only that',
+     computeDelta({ follower, mirrorDir: mirror, instance: 'aztec-testnet', slug: 'aztec' })
+       .snapshot.provenance.chain === 'aztec' && d.snapshot.provenance.chain === 'aztec-testnet');
   bite('mutation: reading an absent bodySource as `node` would publish the unlabelled trace',
        ((t) => t.bodySource === 'node' || t.bodySource === undefined)(follower.transactions[2])
        && !isNodeSourced(follower.transactions[2]));
@@ -275,7 +278,7 @@ test('⑤ an interrupted backfill resumes without re-fetching what it saved');
 
 server.close();
 rmSync(tmp, { recursive: true, force: true });
-const BASE_ARMS = 41;
+const BASE_ARMS = 42;
 const EXPECTED = BASE_ARMS;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
