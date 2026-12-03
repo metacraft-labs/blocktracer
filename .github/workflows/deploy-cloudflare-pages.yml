@@ -33,21 +33,20 @@ name: Deploy to Cloudflare Pages (reusable)
 #   PRODUCTION deployment. You therefore cannot serve `staging.<domain>` /
 #   `dev.<domain>` from branch aliases of one project. The proven model is ONE
 #   PAGES PROJECT PER ENVIRONMENT, each with its own production branch + custom
-#   domain. The caller maps:
+#   domain. The caller now maps only:
 #       live    branch -> blocktracer          project (prod branch `live`)
-#       staging branch -> blocktracer-staging   project (prod branch `staging`)
-#       dev     branch -> blocktracer-dev       project (prod branch `dev`)
-#       pull_request   -> blocktracer-dev       project -> native preview alias
-#                         `<head-ref>.blocktracer-dev.pages.dev`
+#   staging (2026-10-25) and dev and pull requests (2026-12-03) are served from
+#   R2 instead (r2-staging.yml, publish-r2-site.yml): the site outgrew Pages'
+#   20,000-file deployment cap. Their projects are left in place, undeployed.
 #   Cloudflare decides production-vs-preview by comparing the deployed `branch`
 #   against the TARGET project's configured production branch (set at project
 #   creation with wrangler), so this workflow only deploys the right branch to
 #   the right project.
 #
-# NOTE: this Cloudflare PAGES deploy publishes EVERY BlockTracer host, including
-# the blocktracer.org apex, which is a custom domain on the `blocktracer` project
-# with `live` as its production branch. DEPLOY.md's R2 runbook was never carried
-# out and serves nothing; do not treat it as a second, credentialed path.
+# NOTE, SUPERSEDED: this paragraph said the Pages deploy publishes EVERY
+# BlockTracer host, the apex included. None of that holds now: the apex is the
+# `blocktracer` R2 bucket (docs/PRODUCTION-DATA-PLANE.md), and staging, dev and
+# previews are R2 buckets too. This workflow publishes blocktracer.pages.dev.
 # ---------------------------------------------------------------------------
 
 on:
@@ -227,6 +226,10 @@ jobs:
         # slots. That message names no chain. This prints the count per top-level directory
         # (each chain's routes live under its slug), so the chain spending the budget is
         # named, and fails here, before the upload, when the total is over.
+        #
+        # It now guards `live`'s `default` build only. The `site-staging` build passed the
+        # budget at d9cb5be (23,258 files, run 46867301287), and dev and previews moved to R2,
+        # which has no file cap (publish-r2-site.yml), rather than shrinking to fit.
         run: |
           set -euo pipefail
           limit=20000

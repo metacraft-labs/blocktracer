@@ -216,9 +216,9 @@ console.log("\n§B  waiting, and what is out of scope");
 }
 
 {
-  // PR PREVIEWS MUST KEEP WORKING. `deploy.yml` sends every PR to the
-  // blocktracer-dev project as a native preview; nothing a preview does is
-  // visible to a visitor. This arm gives the gate a WORLD IN WHICH CI FAILED
+  // PR PREVIEWS MUST KEEP WORKING. `deploy.yml` sends every same-repo PR to
+  // the preview host (R2, preview.blocktracer.org), which no visitor is sent
+  // to. This arm gives the gate a WORLD IN WHICH CI FAILED
   // and requires it to publish anyway, so a future tightening cannot take
   // previews away by accident.
   const d = decideDeployGate(
