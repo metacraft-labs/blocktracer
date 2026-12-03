@@ -1727,6 +1727,21 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   var blockRows: seq[tuple[hash: string, height: int, parent: string,
                            txs: seq[string], time: int64, sys: seq[string]]]
   var byHeight = initTable[int, string]()
+  # ── THE PARENT IS A BLOCK HASH, RESOLVED WITHIN THE CAPTURE ─────────────────
+  #
+  # `parentArchiveRoot` is "named after another chain" (produce-eth-snapshot.mjs):
+  # an Ethereum or Sui producer puts the parent's HASH there, and Aztec puts the
+  # parent's ARCHIVE ROOT — which is not any block's hash. Published as
+  # `parentHash` verbatim, every Aztec block named a parent no reader could
+  # resolve, so every block page on the live site read "the oldest block this
+  # generation indexes" and offered no previous-block link (measured: 403 of 403
+  # pages of the committed mainnet capture). So an archive root is mapped to the
+  # block whose `archiveRoot` it is; a value that already is a block hash, or a
+  # parent outside the capture, is kept as it was.
+  var hashByArchiveRoot = initTable[string, string]()
+  for b in snap["blocks"]:
+    let ar = b{"archiveRoot"}.getStr
+    if ar.len > 0: hashByArchiveRoot[ar] = b["hash"].getStr
   for b in snap["blocks"]:
     let h = b["number"].getInt
     var txs: seq[string]
@@ -1735,7 +1750,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     let sysNode = b{"systemTransactions"}
     if sysNode != nil:
       for x in sysNode: sys.add x.getStr
-    blockRows.add (b["hash"].getStr, h, b["parentArchiveRoot"].getStr, txs,
+    let parentRef = b["parentArchiveRoot"].getStr
+    blockRows.add (b["hash"].getStr, h, hashByArchiveRoot.getOrDefault(parentRef, parentRef), txs,
                    b{"timestamp"}.getBiggestInt, sys)
     byHeight[h] = b["hash"].getStr
   # Ascending by height: the published maps and the block list are ordered by

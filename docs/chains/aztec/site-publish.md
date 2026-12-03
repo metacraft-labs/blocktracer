@@ -1,0 +1,619 @@
+# The ingestion service publishes the site: design study, v2
+
+**Status: phase-1 design study, v2, for review. Nothing is implemented, pushed or
+deployed.**
+
+- **v1 (2026-12-01)** covers the operator ruling of that day: *the Aztec ingestion
+  service publishes to the public site bucket directly, and the private ingest bucket
+  is no longer the path to the site.*
+- **v2 (2026-12-02)** adds three operator rulings:
+  - **(A)** publishing is an incremental render pack, live in minutes;
+  - **(B)** the v5 pages are dropped and the whole v6 history is backfilled;
+  - **(C)** the architecture is written into the specs.
+
+  It keeps D1, D3, D4 and D5 as accepted, and replaces D2 with §8.
+
+**Read first:** [`README.md`](README.md) and
+[`../../AZTEC-NETWORK-GENERATIONS.md`](../../AZTEC-NETWORK-GENERATIONS.md). The spec
+draft this study feeds is in §10, as
+[`spec-continuous-ingestion.patch`](spec-continuous-ingestion.patch).
+
+**Revisions read:** blocktracer `agents` `1887abb` and `design/generation-keys`
+`4c4dc5e`, infra `live` `6cf71097`, codetracer-pm `latest` `0ae01c86`.
+
+**Live sources, all read-only:** blocktracer.org, high-mem-server's Prometheus, and
+`aztec.drpc.org` / `aztec-testnet.drpc.org`, 2026-12-01..02.
+
+## 0. Facts re-checked, and two that changed
+
+| brief said | measured | |
+|---|---|---|
+| the ingest publish oneshot runs on a 120 s timer, uses `aws s3api` + `meta-dat-v7`, writes `blocktracer-ingest-prod` only, never `blocktracer-publish`, `registry/` or `current.json` | **holds** (`services/blocktracer-ingest/default.nix:372-933`; `publishIntervalSeconds` defaults to 120; no occurrence of `blocktracer-publish`) | |
+| the registry guard refuses a one-chain publish | **holds** (`publisher.nim:652`, called before the lease at `:747`) | |
+| the site layout is `d/<slug>/g/<gen>/…`, and `current.json` is the one mutable object | **holds for the data plane**. Live: `aztec-testnet` → `rtestnet0001`, head 99,092. The registry lists `aztec, aztec-testnet, aztec-testnet-frames, demo`. The rendered HTML is mutable too (§8) | |
+| **the publish timers on high-mem-server are STOPPED and 0 files were uploaded** | **NO LONGER TRUE.** Both `-publish.timer` units went to `active=0` at 2026-11-26 12:20Z and **back to `active=1` at 2026-11-28 ~05:10Z**. They were still firing when measured (D4) | **for the manager** |
+| NotPolling fires 27 times a week, CaptureBacklog 17 | **25 and 3** over the 7 days to 2026-12-01 21:00Z; **59 and 75** over 14 days. See §7 | the numbers differ; the conclusion holds |
+
+The timer re-arm is most likely a `switch` restarting units that are `wantedBy
+timers.target`, so a `systemctl stop` was never durable. With the v5 pin nothing is
+captured. What has been uploading since 11-28 is therefore the **cumulative
+observation record**:
+
+- one ~10 MB object per chain every 120 s;
+- re-keyed as its range widens (`default.nix:803`'s own KNOWN DEFECT note);
+- written to the private ingest bucket, not to the site.
+
+I have not touched it.
+
+## 1. Which unit publishes, with which token, to which bucket
+
+**Unit: a new `blocktracer-ingest-<instance>-site.service`.** It is a oneshot on its
+own timer and runs as a third stage, after the follower and the ingest publish. It is
+not folded into the ingest publish script, for three reasons:
+
+- **The cadences differ.** The ingest publish runs every 120 s; the site publish
+  every `site.intervalSeconds`.
+- **The failure domains differ.**
+  - A site refusal must not stop archiving.
+  - An archive outage must not half-publish the site.
+- **The credentials differ.**
+
+| | |
+|---|---|
+| unit | `…-site.service` + `.timer` (`OnUnitInactiveSec`), `User=blocktracer`, `After=` the publish unit |
+| bucket | the site bucket **`blocktracer`**, declared in `terraform/cloudflare/metacraft-prod` |
+| slug | new option **`site.slug`**. The `aztec-mainnet` instance publishes as **`aztec`**; `aztec-testnet` as `aztec-testnet` (`default.nix:202` records the vocabulary split) |
+| site credential | new agenix entry **`blocktracer-ingest/site-r2-credentials`**. Scope: *Workers R2 Storage Bucket Item Read + Write* (`6a018a9f…`, `2efd5506…`) on `blocktracer` only, never the account-wide admin pair (`main.tf:206`) |
+| ingest credential | unchanged. The site unit uses it only to read `captures/<instance>/` back |
+| controls | `site.enable` (default **false**), `site.fromBlock`, `site.intervalSeconds`, `site.historySnapshot` (§9). Durable stop = `site.enable = false` in config (§10, controls) |
+
+**Two credential files, one identity.** The ruling lets the follower hold site-write.
+It does not require merging the tokens. Keeping them separate means site-write can be
+revoked without stopping capture.
+
+**The token cannot come from terraform yet.** `blocktracer-prod/main.tf:173-221`
+records why:
+
+- it is blocked on CS-M9: provider `~> 4.52` has only the user-level
+  `cloudflare_api_token`, and the apply failed with error 9109 (run 36994530430);
+- until then an operator mints the token by hand, per
+  `docs/runbooks/Cloudflare-Resource-Lifecycle.runbook.md`, into agenix;
+- the terraform resource follows CS-M9, under `terraform-sensitive/`.
+
+## 2. The exact command (one tick)
+
+Steps 3–7 live in a blocktracer tool, `tools/chain/site-publish.mjs` in
+`chain-tools`, so they are testable without network. This is the steady-state tick,
+after the prerequisites in §8 have landed.
+
+```sh
+SLUG=${site.slug}; INST=${cfg.chain}
+WRITER="blocktracer-ingest-$SLUG@$(cat /etc/machine-id):$(cat /proc/sys/kernel/random/boot_id):$$:$(cat /proc/sys/kernel/random/uuid)"
+
+# 1. recover OUR OWN stale site lease, never anyone else's (§2.1)
+# 2. mirror the gated, v7-regenerated containers (ingest credential, used read-only)
+aws s3 sync "s3://blocktracer-ingest-prod/captures/$INST/" "$STATE/site-mirror/captures/$INST/" \
+    --endpoint-url "$R2" --exclude '*' --include '*.ct' --include '*.json' --only-show-errors
+# 3. the DELTA since the last published generation: the follower's snapshot, above
+#    site.fromBlock, joined with the sealed history snapshot (§9), filtered by the
+#    terms gate (§3); containers come ONLY from the mirror
+node site-publish.mjs delta --snapshot "$SNAP" --history "${site.historySnapshot}" \
+    --mirror "$STATE/site-mirror" --base "$STATE/site/last-root.json" --out "$WORK/delta"
+# 4. ingest the delta only: new content + the OPEN epoch's map shards + a root that
+#    carries every sealed shard forward by path (I1/M1-M4, §8.4)
+blocktracer-chain-ingest --snapshot "$WORK/delta/snap" --base "$STATE/site/last-root.json" \
+    --scope delta --out "$WORK/tree" --generation "$GEN"
+# 5. render the dependency set of this delta, and only that (§8.3)
+static-export --routes-affected-by "$WORK/delta/manifest.json" --data "$WORK/tree" \
+    --other-chains "$STATE/site/peers" --out "$WORK/tree"
+# 6. independent terms audit over the TREE, before any write; exit 65 on any hit (§3)
+node site-publish.mjs audit --tree "$WORK/tree" --snapshot "$SNAP"
+# 7. publish: content, then a compare-and-set pointer flip, then guarded mutable pages (§8.5)
+blocktracer-publish --tree "$WORK/tree" --backend s3 --bucket blocktracer \
+    --endpoint "$R2" --chain "$SLUG" --writer "$WRITER" --pointer-cas --mutable-pages-guarded
+# 8. textfile: last success, generation, head, pack size, withheld count, refusal text
+```
+
+**D1 (accepted): the containers come back from the ingest bucket.** Two reasons:
+
+- the local spool is pruned once the archive holds a container;
+- the spool's copy is `meta.dat` 6, which the engine refuses.
+
+The archive is this unit's input. It is not a hand-off to another publisher.
+
+### 2.1 Lease
+
+`blocktracer-publish` takes `_leases/<slug>.lock` with `putIfAbsent`, and that lock
+is never auto-broken (`publisher.nim:264`). A oneshot that is SIGKILLed, OOM-killed
+or timed out would wedge the chain for everyone, including CI.
+
+Step 1 deletes the lock **only** when both of these hold:
+
+- its body starts with `blocktracer-ingest-$SLUG@<this machine-id>:`;
+- its boot id is stale, or its pid is not alive.
+
+Only this unit writes that prefix, and systemd never overlaps a oneshot with itself,
+so a matching lock can only be this unit's own dead run. The publisher also gains a
+SIGTERM handler that releases the lease. A TTL lease is the alternative. It is worse
+here: CI's `--refresh` publishes have held a lease for 5+ hours.
+
+### 2.2 The registry merge, and its five constraints
+
+When the store has `registry/chains.v<N>.json`, the publisher merges this tree's
+chain into it. It refuses only when the merge would drop a chain, and the merge obeys
+five rules:
+
+| # | rule | why |
+|---|---|---|
+| R1 | Rows for other chains are copied **verbatim** from the store | No writer re-renders another chain's row |
+| R2 | A chain absent from the store's registry is refused unless `--allow-new-chain` is passed | Adding a slug is the promotion act (Deployment-And-Operations §6c.3) |
+| R3 | The incumbent default `recorder` pin is **kept**, and `recorders` becomes the **union**. The merge refuses a tree row that names no recorder and would be addressed under a different default | The live row pins `sha1:508588d9…` / `l3-29bd9cfd5b…`. Moving the pin re-derives `/t/**` addresses, which `ingest.nim:1683-1697` refuses. **The `--registry-seed`-before-ingest route would therefore refuse the first v6 publish** |
+| R4 | Read-merge-write runs under `_leases/registry.lock` | Two followers write one global object, and the per-chain lease does not cover it. Without this the second write silently reverts the first: a lost update, not a drop |
+| R5 | A merged publish refuses whole-site keys (`idx/`, `index.html`, `sitemap*`, `robots.txt`, `404.html`, `assets/`, `_a/`) except those the render pack declares (§8.3). The comment at `publisher.nim:603-619` is rewritten | That comment's safety argument ("a tree that passes [the registry guard] is a whole-site tree by construction") stops being true once merging exists |
+
+Two further rules:
+
+- The drop guard runs again after the merge.
+- A merged registry that is byte-identical to the stored one is not written.
+
+**Also in this PR:** `publishChain` confirms uploads with `store.listMeta("")`
+(`publisher.nim:536`), which lists the **whole bucket** (386,502 objects at the
+2026-11-02 publish). Scope it to the prefixes it confirms.
+
+## 3. Excluding filestore-sourced captures, and proving it
+
+**The rule:** nothing traceable *only* to the TxFileStore may be published
+(Chain-Data-Ingestion §4.8 / §8.2). The follower records the source on each row as
+`bodySource`. A row without the field counts as `store`.
+
+| layer | where | guarantee |
+|---|---|---|
+| L1, exists | ingest publish script, `default.nix:597-640` | A non-`node` capture is never archived, and neither is its row. It is listed in `withheldFromPublication` |
+| L2, new | `site-publish.mjs delta` | Containers come only from the L1-gated mirror. A non-`node` row keeps only the fields the node's **block** supplies (`txHash`, `blockNumber`, `txIndexInBlock`, `revertCode`, `transactionFee`), as the named outcome **`withheld-no-terms`** (D3). Everything replay-derived is dropped |
+| L3, new | `site-publish.mjs audit`, before any write | Every `t/**` container and every traced overlay row in the **tree** must map to a `bodySource == "node"` row in the follower's **own** `snapshot.json`. Otherwise exit 65 and nothing is published. It reads a different source from L1, so a defect in L1 cannot vouch for itself |
+
+**Proof before shipping:**
+
+- fixture tests with three rows: `node`, `store`, and unlabelled, plus a mirror
+  wrongly holding the `store` container;
+- the infra deployment check runs the same three rows end to end;
+- post-publish, `blocktracer_site_traces_total` must equal the node-sourced captured
+  count above the floor.
+
+**History rows (§9) use the same member.** For transactions before the follower
+started, the only body that exists is the store's.
+
+## 4. Spec amendments
+
+**Moved to the spec patch (§10).** v1's snippets are folded into it:
+
+- §4.8/§8.2: the terms gate is enforced on the site path;
+- §6.1: the lease sentence;
+- §6b.3: one identity, two credential files, the reversal recorded;
+- §6c: continuous flips are routine, and these stay human-gated: the opening
+  cutover, a new slug, a pin change, generation reclamation, a release and signing.
+
+## 5. First-publish migration: the v6 opening (revised for ruling B)
+
+**Today:**
+
+| slug | generation | network | head |
+|---|---|---|---|
+| `aztec` | `raztec00001` | v5 mainnet | 102,690 |
+| `aztec-testnet` | `rtestnet0001` | v5 testnet | 99,092 |
+
+**The ruling drops the v5 pages and requires the complete v6 history.** So the first
+publish is not a follower tick. It is a **one-off, human-decided opening cutover** per
+chain:
+
+1. **Backfill** the history from v6 block 1 to the follower's first block (§9) into a
+   sealed history snapshot.
+2. **Build the opening generation:** history ∪ follower snapshot above
+   `site.fromBlock`, filtered (§3), then a full ingest and a **full render** on
+   high-mem-server.
+   - This is a one-off, run in `builds.slice` and throttled. Disk write bandwidth is
+     that host's binding resource (~78 MB/s; see AGENTS.md §6).
+   - No staging is needed: the data is local.
+3. **Rehearse** against `blocktracer-staging`, seeded with production's registry and
+   pointers.
+4. **Publish** under the lease, with the merge rules R1–R5. The pointer flips from the
+   v5 generation to the v6 opening generation.
+5. **Delete the v5 pages** from a reviewed deletion list (D10). It is generated from
+   the v5 generation's own maps, not from listing the bucket:
+   - `/<slug>/block/<v5 hash>` and `/<slug>/tx/<v5 hash>` (`/debug` too);
+   - every `/<slug>/blocks/from/H` and `/txs/from/H` with H **above the v6 head**
+     (v5 heights reach 99,092 / 102,690; v6 heights collide below that and are
+     overwritten by the v6 render);
+   - v5-only address pages and segments. Protocol-contract addresses such as
+     `0x…0003` survive the redeployment and are re-rendered.
+
+   The v5 **data plane** (`d/<slug>/g/r…0001/**`, `t/**`) is kept and unreferenced;
+   reclaiming it is a separate decision. The deletion is the third enumerated
+   mechanism of Pipeline-Architecture §6.1, extended in the patch to cover "the
+   rendered pages of a retired generation".
+6. **Enable** `site.enable` for the chain, and incremental ticks take over.
+
+**Preconditions for step 2:**
+
+- the `refusalName` fix (generic `Error` is not a name), which is not on `agents`;
+- `site.fromBlock` pinned at the first post-deploy poll;
+- **three read-only checks on the host:**
+  - (a) one rollup identity in `snapshot.json` above the floor; the testnet instance
+    read *mainnet* until 2026-11-13;
+  - (b) every captured row there carries `recordedBy` (R3);
+  - (c) `provenance.runtimeCommit` against the store's `l3-29bd9cfd5b`.
+
+**Generation keys.** Because the v5 pages are dropped, generation-keys.md's
+proposals 2–4 are **no longer a prerequisite** for the render. Its proposal 1, a
+token derived from rollup identity, still conflicts with sealed maps; M1–M3 below
+change what a generation costs. Identity belongs in `current.json.rollup`, and that
+also strengthens the pointer CAS in §8.5. Proposed as a follow-up, not a blocker.
+
+## 6. Order of landing
+
+```
+0. codetracer-pm: the spec patch (§10)
+1. blocktracer PR-1 → agents
+     publisher: R1–R5, listMeta scoping, SIGTERM lease release, --pointer-cas
+     site-publish.mjs (delta, audit) + `withheld-no-terms` (D3)
+     refusalName generic-Error fix; follow-chain heartbeat (§7)
+     backfill-history.mjs (§9)
+2. blocktracer PR-2 → agents: DATA CONTRACT (needs Client SDK + conformance)
+     M1 epoch-sharded height/blocks maps, carried forward by path
+     M2 txstate and M4 address index no longer re-minted per generation
+     I1 `blocktracer-chain-ingest --scope delta --base`
+3. blocktracer PR-3 → agents: RENDER
+     P1 head-independent block pages; P2 aligned list cursors
+     S1 sitemap index + per-epoch sitemaps; S2 hash-index delta layer
+     static_export --routes-affected-by, routesAffectedBy, full-render diff test
+4. promotions agents → dev → live. The runtime-pin promotion
+   (agents-to-dev-2026-11-29) does not wait for any of this
+5. operator: site token by hand into agenix (terraform is blocked on CS-M9)
+   infra PR → live: site unit + controls, atomic textfile, alert changes (§7), flake bump
+6. deploy; run the history backfill on the host (§9); rehearse the opening on staging
+7. OPENING CUTOVER per chain (human): publish, delete v5 pages (D10). testnet first
+8. site.enable → incremental ticks. aztec after one verified testnet cycle
+```
+
+**The opening cutover (step 7) needs only PR-1**, plus the old full render path for
+its one-off render. PR-2 and PR-3 are what make step 8 take minutes instead of hours
+(§8). Without them a tick re-mints O(chain) objects, which is not viable at any useful
+cadence.
+
+## 7. The two alerts: what they measure, why they fired, what to do
+
+The OBS-AREQ7 budget is **3 critical and 10 warning episodes per week**. Measured
+with `scripts/alert-history --window 14d --json` (2026-11-17 to 2026-12-01 21:00Z)
+plus `query_range`.
+
+### BlockTracerIngestNotPolling (critical): 59 episodes in 14 days. Fix the measurement; keep it critical
+
+**It measures** the age of the newest `"event":"poll"` line: `> 600 s for 10 m`.
+
+**What fired:**
+
+- **The /build outage** (2026-11-24 02:23 → 11-26 12:10): 2 episodes, 1,709 + 1,850
+  minutes. These are true positives, split in two by one missing sample.
+- **~57 flaps of 1–21 minutes:** testnet on 11-18..23 (33), and both chains, mostly
+  mainnet, since 11-26 (24).
+  - These are real poll gaps of 20–40 minutes (for example, a 26-minute gap at
+    2026-11-22 03:00Z).
+  - The cause: `follow-chain.mjs:538` writes `poll` **once per loop iteration,
+    before** the serial replay and the block backfill. A long tick looks like a
+    dead follower.
+
+**Do:**
+
+- Follow-chain emits `heartbeat` events, one per replayed candidate and one per 100
+  backfilled blocks.
+- The collector exports the newest of `poll` and `heartbeat` as
+  `…_last_activity_timestamp_seconds`, and the rule reads that.
+- Keep it critical: tuning past ~20 minutes would eat the 30-minute replay window.
+- Before the fix lands, attribute the 11-26/27 mainnet gaps from `follow.jsonl`.
+  That has not been done here.
+
+### BlockTracerIngestCaptureBacklog (warning): 75 episodes in 14 days. It measures the wrong thing; replace it
+
+**It measures** `observed − publish markers > 0 for 30 m` (`default.nix:982-985`).
+Three defects stack:
+
+1. **It counts every terminal non-capture**: refused, pruned, not-first-in-block,
+   private-only and withheld rows. On a healthy follower it therefore only grows.
+   Measured: 18,440 → 19,488 over 12 h on 2026-11-21, never lower. Now 26,122
+   (testnet) and 10,627 (mainnet).
+2. **Stopped publish timers write no markers.**
+3. **The episodes are an artifact.** Every boundary is a single missing sample: 45 in
+   12 h on 2026-11-21, each followed by a pending restart, while `up` stayed 1. The
+   collector writes with `install` straight onto the `.prom` file
+   (`default.nix:1014`), so a scrape can catch it absent or partial.
+
+**Do:**
+
+- Redefine the backlog as "in the replay window with no outcome yet".
+- Add `blocktracer_site_unpublished_captures` and a **`BlockTracerSitePublishStale`**
+  warning: no successful site tick for 3 × `site.intervalSeconds` while that count is
+  above 0. It covers both pack and pointer failures.
+- Write the textfile to a temp file in the same directory, then `mv -f`.
+
+## 8. Rendering: from hours to minutes (ruling A; replaces D2)
+
+### 8.1 What render-over-live does now, and where the time goes
+
+`publish-r2.yml` with `render-over-live: true` runs three phases. **Each one is
+O(everything).**
+
+| phase | what it does | measured |
+|---|---|---|
+| **stage** | `aws s3 sync` of the **whole bucket's data plane** to the runner: 882,642 objects, 14 GB, mean under 17 KB | **79 min** (run 41420602459); 240 min (38270630793); 3.2 h before a 503 (40312450881). Latency-bound: 39.5 objects/s at the CLI's default 10 concurrent requests, ~250 ms each (`publish-r2.yml:470-530`) |
+| **render** | `static_export.nim` enumerates **every route of every chain** (`ssr.staticRoutes`: both list cursors walked to exhaustion, one `readBlockDetail` per block, one segment listing per address), then renders each one | **97 min** (41420602459) for 288,046–357,000 pages. Enumeration alone ran 106+ min in 38270630793 before the ceiling (`ssr.nim:828-850`) |
+| **upload** | `blocktracer-publish --refresh` over the whole tree: 386,502 objects | **still running after 5 h** (41420602459) |
+
+**Is it a full re-render of every page? Yes,** with no notion of a delta. **Do the
+sealed maps cause the render-over-live time? No.** They are about 20 MB per chain of
+the 14 GB staged. They are the **per-publish** cost: every continuous publish mints a
+new generation, and a generation holds all of these:
+
+| object, per generation (live v5) | `aztec-testnet` (99,092 blocks, 25,421 txs) | `aztec` (102,690 blocks) |
+|---|---|---|
+| `height/0.json` (one epoch: the whole chain) | 8.2 MB | 8.5 MB |
+| `blocks/0.json` | 7.3 MB | 7.6 MB |
+| `root.json` (lists **every** txstate path) | 3.2 MB | 7.1 MB |
+| `txstate/**` (**one object per transaction**, 157 B each) | 25,421 objects | — |
+
+The client SDK computes the txstate path from the **current generation**
+(`entities.nim:247`). So every generation must re-PUT every transaction's txstate.
+
+At v6 mainnet's projected size with history (§9: ~74k blocks, ~95k txs), one publish
+is ~23 MB of maps plus ~95k PUTs. At a 15-minute cadence that is ~9M PUTs a day, about
+$41 a day per chain at R2's list price, before any render.
+
+### 8.2 What one new block can change: the dependency set
+
+Read from the page code. These are the routes a delta ΔB (new blocks), ΔT (new txs)
+and ΔF (blocks newly finalized) can change:
+
+| route | changes when | today | after the fix |
+|---|---|---|---|
+| `/<slug>/block/<h>`, `/<slug>/tx/<t>`, `/<slug>/tx/<t>/debug` for h ∈ ΔB, t ∈ ΔT | new | — | rendered once |
+| **every** `/<slug>/block/<h>` | **every publish**: the page prints `"Height X of <head>"` and the generation token (`blockview.nim:40-80`) | O(chain) | **P1:** drop head and generation from the page. The page then changes only on finality (ΔF) and on gaining its child link (the previous head only) |
+| `/<slug>/tx/<t>` for t in a ΔF block | its finality badge | — | ΔF's transactions |
+| `/<slug>/blocks/from/H`, `/<slug>/txs/from/H` | **the whole cursor chain re-anchors** unless the head moves by a multiple of 25: page 1 is head…head-24, so its `nextFrom` moves with the head (`reader.nim:785-806`) | O(chain/25) | **P2: aligned cursors.** Page 1 is head…the next multiple of 25, and every `from/H` page has H ≡ 24 (mod 25), so its content is fixed. Per publish: page 1 plus at most ⌈ΔB/25⌉ newly sealed pages |
+| `/<slug>`, `/<slug>/blocks`, `/<slug>/txs`, `/`, `/chains`, `/about` | head, counts, reach and summary figures | 6 pages | 6 pages, **and** `/`, `/chains` need the *other* chains' summaries (§8.3) |
+| `/<slug>/address/<a>` (+ `/code`, newest segment) for a touched by ΔT | address history | per address | per address touched |
+| `sitemap.xml` | **one global object: 288,187 URLs, 37 MB**, which is also nearly 6× the protocol's 50,000-URL limit per file | 1 × 37 MB | **S1:** a sitemap index plus per-chain, per-epoch sitemaps. Sealed epochs are immutable; per publish the open epoch's file and the index change |
+| `idx/hash/**` (global hash search) | new hashes; shards are version-addressed and immutable (Search-And-Routing §5) | full rebuild | **S2:** a delta layer. `idx/hash/meta.json` lists the base version plus ordered delta shards, and `searchboot` reads both. A periodic release folds the deltas |
+
+**The predicted set is proven, not trusted.** A new test renders **all** routes for a
+fixture generation G and for G+1 (G plus some blocks, txs and a finality move) and
+diffs the bytes. It then asserts:
+
+- every route that changed or appeared is in `routesAffectedBy(Δ)`;
+- every route in `routesAffectedBy(Δ)` exists.
+
+The test runs in CI on fixtures. A weekly full render on production data repeats it
+as a drift audit. This is the gate that makes "old pages stay the same" a measured
+property, which the operator's sentence requires.
+
+### 8.3 Can `static_export.nim` render a subset? Yes, with three additions
+
+`renderRoute(root, path)` is per route and pure over a `DataRoot`
+(`static_export.nim:1008`). Only the driver is whole-site. The three additions:
+
+1. **`--routes-affected-by <manifest>`.** Skip `staticRoutes` and render exactly
+   `ssr.routesAffectedBy(Δ)`, the function from §8.2, which lives beside
+   `staticRoutes` so the two cannot drift. Write no global file except those the pack
+   declares (open-epoch sitemap, index, hash-index delta).
+2. **A local `DataRoot` with no staging.** It is this chain's delta tree, plus the
+   chain's sealed objects that the pages read: map shards, block and tx facts for
+   neighbours and the previous head. These come from a host-local cache of what this
+   unit already published, since it is the only writer.
+3. **Peer summaries.** `/` and `/chains` read every chain. The unit keeps
+   `$STATE/site/peers/<chain>/{current,root,summary}` for the other chains, re-fetched
+   only when that chain's `current.json` ETag changes. Generations are immutable, so
+   this is a cache, not a mirror.
+
+**The pack per tick, estimated** for mainnet at today's rate (~1,994 blocks and
+~2,550 txs a day), every 15 minutes:
+
+| | count |
+|---|---|
+| ΔB | ~21 blocks |
+| ΔT | ~27 transactions |
+| new pages | ~75 |
+| finality re-renders | ~37 blocks plus their transactions |
+| list and overview pages | ~10 |
+| touched addresses | not measured (D-open) |
+| map shards, sitemap, hash delta, root, pointer | ~8 objects |
+| **total** | **~250–400 objects, under 2 MB** |
+
+At the measured 39.5 objects/s that is **~10 s of upload**. Render and delta ingest
+are seconds at the full export's measured ~49 pages/s. **Publish-to-visible latency
+becomes the timer interval plus under a minute.** With PR-2/3 in, the interval can
+drop to 300 s.
+
+### 8.4 The sealed maps: shard and append, keep them sealed
+
+| | change | contract impact |
+|---|---|---|
+| **M1** | `height/<e>.json` and `blocks/<e>.json` per **epoch of 1,000 blocks** (~85 KB each). A sealed epoch is immutable, and a new generation's `root.json` lists it **by its original path**, which may sit under an earlier generation's prefix | **None for readers**: `blockRefsNewestFirst` already iterates `root.maps.height` (`entities.nim:156`). **To verify:** that `blocktracer-validate` and conformance accept a cross-generation path |
+| **M2** | txstate stops being re-minted. Either finalized transactions' txstate moves to a generation-independent key, or it moves into per-epoch shards listed in `root.maps.txstate` | **Client SDK + conformance** (`entities.nim:247` builds the path from the generation) |
+| **M3** | `root.json` lists shards, not ~95k paths | follows from M2 |
+| **M4** | the address index (`addressIndexPath(chain, gen, address)`) is gen-scoped in the same way | same as M2 |
+| **I1** | `blocktracer-chain-ingest --scope delta --base <last root>` writes content for Δ plus the open epoch's shards, and nothing else | Without it each tick rewrites the whole local tree, ~1M files at v6 size, on the host whose binding resource is disk write bandwidth |
+
+A generation therefore still changes exactly when content changes, and a publish now
+costs O(Δ + one epoch).
+
+### 8.5 How a render never rolls the pointer back
+
+1. **One writer per slug.**
+   - The site unit holds `_leases/<slug>.lock` for the whole tick.
+   - CI's full render takes the same lease and **never flips** a follower-owned
+     slug's pointer: for those slugs it publishes with `--halt-before-pointer` (and
+     that must be verified to leave the registry alone too).
+2. **The pointer is a compare-and-set.**
+   - At tick start the unit reads `current.json` and its ETag, and refuses unless the
+     stored generation is the one its `--base` came from.
+   - The flip is `put-object --if-match <ETag>`, which is the primitive the ingest
+     lease already uses on R2 (`default.nix:432,463`).
+   - Anyone else's flip in between makes this tick fail, not overwrite.
+3. **Mutable pages carry their head** (`<meta name="bt-head" content="<slug>:<H>">`).
+   Before overwriting one of the ~10 list and overview pages, the uploader reads the
+   stored copy and **skips** it if the stored head is above the pack's. A stale CI
+   render can therefore never replace a newer `/blocks`.
+4. **Order:**
+   1. immutable content: data, new pages, sealed shards;
+   2. the pointer (CAS);
+   3. mutable pages (guarded).
+
+   An abort at any point leaves either unreferenced content or a pointer ahead of
+   its listings. The next tick re-renders the listings.
+5. **Client releases.** The follower renders with the client in the blocktracer
+   revision infra pins. A client change is promotion → infra bump (the follower now
+   renders new pages with the new client) → a CI full re-render under the lease to
+   bring old pages along. `/_a/<hash>.css` is content-addressed and retained, so
+   mixed-version pages each load their own stylesheet.
+
+### 8.6 Finality (D9)
+
+Aztec's finalized height lags the tip by **37 blocks on mainnet and 127 on testnet**
+(measured 2026-12-02). That is ~27 min and ~81 min at the measured block times.
+
+- **Publishing only finalized blocks** would remove the finality re-renders, but adds
+  that lag, which breaks "minutes" on testnet.
+- **Recommendation:** publish to the tip, and re-render ΔF (bounded by the window).
+  A block pruned before finality keeps its hash-keyed page, re-rendered once as
+  orphaned.
+
+## 9. The v6 history backfill (ruling B)
+
+### 9.1 Where each chain starts, measured
+
+| | mainnet `aztec` | testnet `aztec-testnet` |
+|---|---|---|
+| rollup (`node_getNodeInfo`, node 6.1.0) | `0xe37a2663…` / 2070860440 | `0x1f435a7f…` / 679261766 |
+| block 1 | **2026-10-26 09:52:35Z**, after the 08:00 UTC canonical floor | **2026-10-22 13:24:12Z**, the current rollup's genesis after the rc.3 reset |
+| tip / finalized, 2026-12-02 ~12:30Z | 73,991 / 73,954 | 92,090 / 91,963 |
+| block rate | ~1,994/day (43 s) | ~2,248/day (38 s) |
+
+A node only serves its canonical rollup's blocks. So **v6 history is heights
+1..(follower's first block − 1)**, and the backfill asserts the rollup identity at
+its first and last block. The follower's first blocks are not measured here: read
+them from each `snapshot.json` (expected ~49k testnet, ~62k mainnet, from the start
+dates). The estimates below take the whole range 1..tip, as the upper bound.
+
+### 9.2 What each historic transaction becomes
+
+The bodies are pruned from the node, so **nothing is traced and every transaction is
+listed as a named row.** The tool assigns members from the existing closed set, plus
+D3:
+
+| condition | member |
+|---|---|
+| index > 0 | `not-first-in-block` (`transaction-index-is-not-zero`) |
+| index 0, body in the TxFileStore (one HEAD; checking presence is ingesting, which §4.8 allows) | **`withheld-no-terms`** (condition `node-pruned-store-has-no-terms`) |
+| index 0, store does not hold it | `body-unavailable` (`node-pruned-and-store-does-not-hold-it`) |
+| store unreachable | `body-source-unreachable` |
+
+The block fields (hash, parent, transactions, revert code, fee) come from
+`node_getBlock`, which is archival and never pruned. If the terms question is
+answered, these rows become replayable from the store via `--refresh`. Replay would
+still need historic prestate, which is ING-5 and not this study.
+
+**Tool: `backfill-history.mjs`, the successor to `backfill-blocks.mjs`.** It keeps
+that tool's two rules:
+
+- never touch an existing row;
+- checkpoint every 100 blocks.
+
+It adds:
+
+- the identity assertion;
+- the store HEAD;
+- the members above;
+- a coverage ledger;
+- 4-way concurrency with adaptive backoff on 429;
+- a **separate, sealed history snapshot** (`site.historySnapshot`).
+
+The history must not be merged into the follower's live `snapshot.json`, which is
+rewritten in full on every catch (10.6 MB today; over 100 MB with history). The site
+delta joins the two, and refuses on an identity mismatch or a broken seam:
+`parent(first follower block)` must equal `hash(last history block)`.
+
+### 9.3 Size, time and cost
+
+**Measured inputs:**
+
+- a 200-block even sample per chain;
+- 30 sequential calls per endpoint;
+- the live v5 objects as the per-page size model.
+
+| | mainnet | testnet |
+|---|---|---|
+| blocks (1..tip) | 73,991 | 92,090 |
+| tx per block (sample) / blocks with ≥1 tx | 1.28 / 60% (max 9) | 0.70 / 64% (max 3) |
+| **transactions, estimated** (arrivals are bursty, so ±30%) | **~94,700** | **~64,500** |
+| RPC calls (`node_getBlock` header for every block; the full call only when mana > 0) | ~118k | ~151k |
+| RPC latency, sequential | 252 ms | 187 ms |
+| **RPC time**, at 4-way (the sample ran 4-way with 0 errors) | **~2.1 h** (8.3 h sequential) | **~2.0 h** (7.8 h sequential) |
+| RPC transfer | ~0.7 GB (9.3 KB/block) | ~0.4 GB (4.0 KB/block) |
+| TxFileStore HEADs (index-0 transactions) | ~44k | ~59k |
+| RPC cost | public drpc endpoint, no key, no paid tier: ~270k calls in total at ≤ 4 in flight. **No paid credits** | |
+| site objects (block: page 6.5 KB + object 0.24 KB; tx: page 8.4 + debug 5.9 + facts 1.05 + txstate 0.16 KB; list pages every 25 blocks at ~16 KB) | **~580k objects, ~2.1 GB** | **~480k objects, ~1.75 GB** |
+| one-off render at the measured ~49 pages/s, on the host, no staging | ~85 min | ~70 min |
+| upload at the measured 39.5 objects/s (32-way untested) | ~4.1 h | ~3.4 h |
+| R2, at list price | ~1.06M PUTs ≈ $4.8 one-off; ~3.9 GB ≈ $0.06/month | |
+
+**Not measured:** address pages (the v5 root's `maps.addr` is empty, so there is no
+model) and per-transaction overlay objects. Both add to the object count, not the
+order of magnitude. Steady state afterwards is ~2,000–2,250 blocks and ~1,570–2,550
+transactions a day per chain, carried by the §8 ticks.
+
+## 10. Spec text (ruling C)
+
+**The draft:** [`spec-continuous-ingestion.patch`](spec-continuous-ingestion.patch).
+**Landed 2026-12-03** on codetracer-pm `latest` as `2c358d097`; the patch is a
+`git format-patch` of that commit. Landing it moved Deployment-And-Operations line
+numbers, so it also re-points three citations in `milestones/Chain-Expansion`.
+
+**No existing spec owns the operated pipeline end to end.** Pipeline-Architecture
+owns the abstract stages ①–③, and each operated piece has a natural owner. So the
+patch **extends the owners**. Chain-Data-Ingestion §6.2 is the single end-to-end
+description, and it links to each owner's normative rules:
+
+| file | change |
+|---|---|
+| `Chain-Data-Ingestion.md` | **new §6.2 "The continuous pipeline, as operated":** follower (poll, replay, closed refusal set, heartbeat), ingest archive and its purpose, site publish unit, render pack, history backfill, alerts and their meaning, operator controls. Plus §4.8 and §8.2 notes and the §6.1 lease sentence |
+| `Publishing-And-Caching.md` | **new §2.5 "The continuous site publisher":** lease and own-lease recovery, registry merge R1–R5, delta generation, pointer CAS, guarded mutable pages. §2.4 cadence gets a pointer to it |
+| `Rendering-And-Delivery.md` | **new §4.4 "Incremental pre-render":** the dependency set, page invariants (head-independent pages, aligned cursors), the pack, the full-render diff gate, the release coupling, sitemap sharding |
+| `Static-Site-Architecture.md` | §2.1 note: epoch-sharded maps carried forward by path; txstate and the address index not re-minted per generation |
+| `Pipeline-Architecture.md` | §6 and §6.1: listing pages are enumerated mutable references; the third deletion mechanism covers a retired generation's rendered pages |
+| `Deployment-And-Operations.md` | §6b.3 and §6c amendments (from v1) |
+
+**Sections it supersedes:**
+
+| superseded | by |
+|---|---|
+| Chain-Data-Ingestion §6.1, last sentence ("separate from the site publisher's lease and credentials") | §6.1 as amended + §6.2 |
+| Deployment-And-Operations §6b.3, the two-identity separation as applied to Aztec, and `blocktracer-prod/main.tf:197-199`'s "two tokens … revoking one must not stop the other" | §6b.3 as amended (one identity, two credential files) |
+| Deployment-And-Operations §6c's "production … human-gated" for continuous `current.json` flips of a promoted chain | §6c as amended |
+| `publish-r2.yml` header: "a publish flips `current.json` … with a human", for follower-owned slugs | §6c as amended; CI keeps the rule for its own slugs |
+| Pipeline-Architecture §6, "the only objects that change are a small, enumerated set of pointers", which is silent on rendered list pages | §6 as amended |
+| Static-Site-Architecture §2.1's single-epoch maps in practice (`height/0.json` only) | §2.1 note (M1) |
+| generation-keys.md proposals 2–4 as a prerequisite to the render | §5 of this study (v5 pages are dropped) |
+| v1 of this study's D2 and §4 snippets | §8 and the patch |
+
+## Decisions for the reviewer
+
+| | question | recommendation |
+|---|---|---|
+| D1 | read gated containers back from the ingest bucket | **accepted** |
+| D3 | `withheld-no-terms` as a twelfth refusal member, also for history | **accepted** (extended to §9) |
+| D4 | durable timer stops (`enable = false`, not `systemctl stop`) | **accepted** |
+| D5 | `site.fromBlock` = the first post-deploy poll, pinned by hand | **accepted** |
+| D6 | P1 and P2: head-independent block pages and aligned list cursors (client change) | yes. Without them every tick re-renders O(chain) pages |
+| D7 | M2 and M4: txstate and the address index carried forward instead of re-minted (data-contract change) | yes. Without it every tick re-PUTs O(transactions) objects |
+| D8 | S1 and S2: sitemap index and hash-index delta layer | yes. S1 also fixes a live protocol violation |
+| D9 | publish to the tip and re-render on finality, vs publish finalized only | publish to the tip |
+| D10 | v5 pages deleted from a list generated from the v5 maps, reviewed by a human once, at the opening cutover | yes. v5 data objects are kept, unreferenced |
+| D-open | address-page volume (history and per tick) | measure in the staging rehearsal |

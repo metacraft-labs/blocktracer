@@ -678,3 +678,238 @@ suite "the publisher refuses to mistake an unreadable pointer for an absent one"
       try: discard readSyncState(s, DemoChain)
       except PublishError: raised.inc
     check raised == 1
+
+# ===========================================================================
+# The continuous site publisher (Publishing-And-Caching §2.5)
+# ===========================================================================
+
+import std/[json, tables, algorithm]
+
+type RecordingStore = ref object of LocalObjectStore
+  ## Records every prefix the publisher lists, and can make another writer move
+  ## the pointer between the publisher's read and its conditional write.
+  prefixes: seq[string]
+  raceOnCas: bool
+
+method listMeta(s: RecordingStore, prefix: string): Table[string, StoredMeta] =
+  s.prefixes.add prefix
+  procCall listMeta(ObjectStore(s), prefix)
+
+method putIfMatch(s: RecordingStore, key, data, etag: string): bool =
+  if s.raceOnCas:
+    s.put(key, """{"generation":"r-someone-else","head":{"height":1,"hash":"0x"}}""")
+  procCall putIfMatch(LocalObjectStore(s), key, data, etag)
+
+proc newRecordingStore(dir: string): RecordingStore =
+  createDir dir
+  RecordingStore(root: dir)
+
+const regRel = "registry/chains.v1.json"
+
+proc otherRow(): JsonNode =
+  %*{"recorder": {"id": "aztec-avm", "build": "sha1:508588d9", "version": "x"},
+     "recorders": [{"id": "aztec-avm", "build": "sha1:508588d9", "version": "x"}],
+     "profile": {"name": "default", "hash": "sha1:00"}, "untouched": [1, 2, 3]}
+
+proc seedRegistry(store: ObjectStore, tree: string, withDemo: bool, demoPin = "") =
+  var reg = parseJson(readFile(tree / regRel))
+  if not withDemo: reg["chains"].delete("demo")
+  elif demoPin.len > 0: reg["chains"]["demo"]["recorder"]["build"] = %demoPin
+  reg["chains"]["aztec"] = otherRow()
+  store.put(regRel, pretty(reg))
+
+proc mergedOpts(tree: string): PublishOptions =
+  result = defaultOptions()
+  result.mergeRegistry = true
+  result.declaredGlobals = wholeSiteKeys(tree, @[DemoChain])
+
+suite "§2.5 — scoped listing: the store is never listed as a whole":
+  let tree = tmp("scope-tree")
+  genGen1(tree, seed)
+  let store = newRecordingStore(tmp("scope-store"))
+  let res = publishTree(store, tree, defaultOptions())[0]
+
+  test "no listing of the empty prefix, and every listed prefix is non-empty":
+    check store.prefixes.len > 0
+    check "" notin store.prefixes
+
+  test "every published key is covered by a listed prefix":
+    var uncovered = 0
+    for k in res.contentUploaded & res.contentSkipped:
+      var hit = false
+      for p in res.listedPrefixes:
+        if k.startsWith(p): hit = true; break
+      if not hit: inc uncovered
+    check uncovered == 0
+
+  test "a re-publish over the scoped listing still uploads zero content":
+    let again = publishTree(store, tree, defaultOptions())[0]
+    check again.contentUploaded.len == 0
+
+  test "MUTATION BITE: a directory with few keys is listed key by key, not as a dir":
+    let ps = listingPrefixes(@["d/x/block/0xa.json", "d/x/block/0xb.json", "z.html"])
+    check ps == @["d/x/block/0xa.json", "d/x/block/0xb.json", "z.html"]
+    var many: seq[string]
+    for i in 0 ..< 20: many.add "d/x/block/0x" & $i & ".json"
+    check listingPrefixes(many) == @["d/x/block/"]
+
+suite "§2.5 R1/R4 — a one-chain publish MERGES its row into the stored registry":
+  let tree = tmp("merge-tree")
+  genGen1(tree, seed)
+  let dest = tmp("merge-store")
+  let store = newLocalObjectStore(dest)
+  seedRegistry(store, tree, withDemo = true)
+  let before = parseJson(store.get(regRel).data)
+
+  test "without merging, the drop guard refuses (the defect this replaces)":
+    expect PublishError:
+      discard publishTree(store, tree, defaultOptions())
+
+  test "merged: the other chain's row is kept verbatim and the pointer flips":
+    let res = publishTree(store, tree, mergedOpts(tree))[0]
+    check res.pointerFlipped and res.registryMerged
+    let after = parseJson(store.get(regRel).data)
+    check after["chains"]["aztec"] == before["chains"]["aztec"]
+    check after["chains"]["demo"] != nil
+    check not store.exists(leaseKey(registryLeaseName))
+
+  test "a merge that changes nothing is not written":
+    let res = publishTree(store, tree, mergedOpts(tree))[0]
+    check res.registryMerged and not res.registryWritten
+
+  test "R4: a held registry lease refuses the publish and the registry is untouched":
+    let snap = store.get(regRel).data
+    check store.putIfAbsent(leaseKey(registryLeaseName), "someone-else\n")
+    expect PublishError:
+      discard publishTree(store, tree, mergedOpts(tree))
+    check store.get(regRel).data == snap
+    store.del(leaseKey(registryLeaseName))
+
+suite "§2.5 R2 — adding a chain is a promotion, not a publish":
+  let tree = tmp("r2-tree")
+  genGen1(tree, seed)
+  let store = newLocalObjectStore(tmp("r2-store"))
+  seedRegistry(store, tree, withDemo = false)
+
+  test "a chain absent from the stored registry is refused, before any write":
+    expect PublishError:
+      discard publishTree(store, tree, mergedOpts(tree))
+    check not store.exists("d" / DemoChain / "current.json")
+
+  test "…and admitted with allowNewChain, keeping the other row":
+    var o = mergedOpts(tree)
+    o.allowNewChain = true
+    discard publishTree(store, tree, o)
+    let after = parseJson(store.get(regRel).data)
+    check after["chains"]["demo"] != nil and after["chains"]["aztec"] == otherRow()
+
+suite "§2.5 R3 — the stored recorder pin is kept, never silently moved":
+  let tree = tmp("r3-tree")
+  genGen1(tree, seed)
+
+  test "tree rows that rely on a different default are refused":
+    check unrecordedTracedRows(tree, DemoChain).len > 0
+    let store = newLocalObjectStore(tmp("r3-store"))
+    seedRegistry(store, tree, withDemo = true, demoPin = "sha1:other")
+    expect PublishError:
+      discard publishTree(store, tree, mergedOpts(tree))
+
+  test "with every row recorded, the stored pin is kept and recorders are unioned":
+    let stored = %*{"chains": {"c": {"recorder": {"build": "A"},
+                                     "recorders": [{"build": "A"}]}}}
+    let tr = %*{"chains": {"c": {"recorder": {"build": "B"},
+                                 "recorders": [{"build": "B"}], "x": 1}}}
+    let m = mergeRegistryRows(stored, tr, @["c"], false,
+                              proc (c: string): seq[string] = @[])
+    check m["chains"]["c"]["recorder"]["build"].getStr == "A"
+    check m["chains"]["c"]["recorders"].len == 2
+    check m["chains"]["c"]["x"].getInt == 1
+
+  test "MUTATION BITE: the same merge with an unrecorded row refuses":
+    let stored = %*{"chains": {"c": {"recorder": {"build": "A"}}}}
+    let tr = %*{"chains": {"c": {"recorder": {"build": "B"}}}}
+    expect PublishError:
+      discard mergeRegistryRows(stored, tr, @["c"], false,
+                                proc (c: string): seq[string] = @["d/c/ts/x.json"])
+
+suite "§2.5 R5 — a merged publish carries only the whole-site objects it declares":
+  let tree = tmp("r5-tree")
+  genGen1(tree, seed)
+  let store = newLocalObjectStore(tmp("r5-store"))
+  seedRegistry(store, tree, withDemo = true)
+
+  test "an undeclared whole-site object refuses the publish before any write":
+    var o = mergedOpts(tree)
+    check "index.html" in o.declaredGlobals
+    o.declaredGlobals = o.declaredGlobals.filterIt(it != "index.html")
+    expect PublishError:
+      discard publishTree(store, tree, o)
+    check not store.exists("d" / DemoChain / "current.json")
+    check not store.exists("index.html")
+
+suite "§2.5 — the pointer is a compare-and-set":
+  let tree1 = tmp("cas-tree1")
+  genGen1(tree1, seed)
+  let tree2 = tmp("cas-tree2")
+  genGen2(tree2, seed)
+
+  test "an absent pointer is created; the base must then be empty":
+    let store = newRecordingStore(tmp("cas-store-a"))
+    var o = defaultOptions()
+    o.pointerCas = true
+    check publishTree(store, tree1, o)[0].pointerFlipped
+    o.baseGeneration = "1"
+    check publishTree(store, tree2, o)[0].publishedGeneration == "2"
+
+  test "a tree built on a generation the store no longer names is refused":
+    let store = newRecordingStore(tmp("cas-store-b"))
+    discard publishTree(store, tree1, defaultOptions())
+    var o = defaultOptions()
+    o.pointerCas = true
+    o.baseGeneration = "0"
+    expect PublishError:
+      discard publishTree(store, tree2, o)
+    check readSyncState(store, DemoChain).generation == "1"
+
+  test "a flip racing another writer fails, and the other writer's pointer stands":
+    let store = newRecordingStore(tmp("cas-store-c"))
+    discard publishTree(store, tree1, defaultOptions())
+    store.raceOnCas = true
+    var o = defaultOptions()
+    o.pointerCas = true
+    o.baseGeneration = "1"
+    expect PublishError:
+      discard publishTree(store, tree2, o)
+    check readSyncState(store, DemoChain).generation == "r-someone-else"
+    check not store.exists(leaseKey(DemoChain))
+
+  test "MUTATION BITE: without pointerCas the same race is silently overwritten":
+    let store = newRecordingStore(tmp("cas-store-d"))
+    discard publishTree(store, tree1, defaultOptions())
+    store.put("d" / DemoChain / "current.json",
+              """{"generation":"r-someone-else","head":{"height":1,"hash":"0x"}}""")
+    discard publishTree(store, tree2, defaultOptions())
+    check readSyncState(store, DemoChain).generation == "2"
+
+suite "§2.5 — a writer may recover only its OWN, provably dead lease":
+  let me = "blocktracer-ingest-aztec@m1:bootA:100:n1"
+  let alive = proc (pid: int): bool = pid == 200
+  test "own, previous boot: dead":
+    check ownDeadLease("blocktracer-ingest-aztec@m1:bootOLD:200:n0", me, "bootA", alive)
+  test "own, this boot, pid gone: dead":
+    check ownDeadLease("blocktracer-ingest-aztec@m1:bootA:300:n0", me, "bootA", alive)
+  test "own, this boot, pid alive: NOT dead":
+    check not ownDeadLease("blocktracer-ingest-aztec@m1:bootA:200:n0", me, "bootA", alive)
+  test "another unit, another host, or an unparseable id: never touched":
+    check not ownDeadLease("blocktracer-ingest-aztec-testnet@m1:bootOLD:1:n", me, "bootA", alive)
+    check not ownDeadLease("blocktracer-ingest-aztec@m2:bootOLD:1:n", me, "bootA", alive)
+    check not ownDeadLease("publisher-1234", me, "bootA", alive)
+    check not ownDeadLease("ci-run-77", me, "bootA", alive)
+  test "recoverOwnLease deletes its own dead lease and leaves CI's alone":
+    let store = newLocalObjectStore(tmp("recover-store"))
+    check store.putIfAbsent(leaseKey("aztec"), "blocktracer-ingest-aztec@m1:bootOLD:7:n\n")
+    check recoverOwnLease(store, "aztec", me, "bootA", alive)
+    check not store.exists(leaseKey("aztec"))
+    check store.putIfAbsent(leaseKey("aztec"), "publisher-4242\n")
+    check not recoverOwnLease(store, "aztec", me, "bootA", alive)
+    check store.exists(leaseKey("aztec"))

@@ -737,6 +737,18 @@
       "refusalReason": "instruction-unimplemented",
       "statedBy": "tools/chain/lib/refusal.mjs CONDITIONS recorder-does-not-implement-instruction",
       "justification": "The execution reached an opcode, precompile, host function or syscall the recorder does not implement. The condition exists because `runtime-refused` was the wrong home for it — that member asserts the runtime declined BY NAME, and a recorder that never started the execution has established nothing of the kind — and the outcome stays `refused` because the transaction was, in the end, declined."
+    },
+    {
+      "outcome": "refused",
+      "refusalReason": "runtime-threw-unnamed",
+      "statedBy": "tools/chain/lib/refusal.mjs CONDITIONS runtime-threw-generic-class; tools/chain/lib/replay.mjs refusalName",
+      "justification": "The runtime threw a JavaScript built-in class (`Error`, `TypeError`, ...) rather than naming a condition. The transaction was declined, so the outcome is `refused`; the member is not `runtime-refused` because a generic class is not a name."
+    },
+    {
+      "outcome": "pruned",
+      "refusalReason": "withheld-no-terms",
+      "statedBy": "tools/chain/lib/refusal.mjs CONDITIONS body-only-from-no-terms-source; tools/chain/site-publish.mjs delta",
+      "justification": "The node pruned the body, which is why the only copy is the file store's, and Chain-Data-Ingestion.md §4.8 forbids publishing anything traceable only to that store. So the outcome is `pruned`, as for any body the node no longer serves, and the member says why the store's copy was not used."
     }
   ],
   "reasonMemberJoints": [

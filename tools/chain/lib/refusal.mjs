@@ -321,6 +321,12 @@ const CONDITIONS = Object.freeze({
   // the sentence can say which one, and the sentence is what a transaction page shows.
   'recorder-does-not-implement-instruction': 'instruction-unimplemented',
   // Resolved through REASON_FOR_RUNTIME_CLASS by the class the runtime named.
+  // A JavaScript built-in class (`Error`, `TypeError`, …) on the driver's stderr: it threw
+  // and named nothing. See `GENERIC_ERROR_CLASSES` in lib/replay.mjs.
+  'runtime-threw-generic-class': 'runtime-threw-unnamed',
+  // The node pruned the body and the only copy is the keyless store's, whose terms forbid
+  // publication (Chain-Data-Ingestion §4.8). Reached only from site-publish.mjs.
+  'body-only-from-no-terms-source': 'withheld-no-terms',
   'runtime-named-refusal': null,
 });
 
@@ -611,6 +617,42 @@ export function refuseBodyNotSoughtFromStore({ blockNumber, observedAs, where })
         + `store serves bodies for the whole of this chain's history, and this run never `
         + `asked it. So nothing here says the transaction cannot be re-executed — it says `
         + `this run did not try. Re-running this range with the body proxy asks.`,
+    }),
+  };
+}
+
+/** The fields of a transaction row that the node's BLOCK supplies, and therefore the only
+ *  ones a `withheld-no-terms` row keeps. Everything else on a row — the replay's verdict,
+ *  effects, container, recorder, detail — was derived from the body. */
+export const BLOCK_SUPPLIED_FIELDS = Object.freeze(
+  ['txHash', 'blockNumber', 'txIndexInBlock', 'revertCode', 'transactionFee',
+   // Derived from the fee and from the chain's execution partition, not from the body
+   // (lib/producer-facts.mjs `costVectorForRow`, `executionsForRow`).
+   'cost', 'executions', 'effectVisible', 'firstInBlock']);
+
+/** Chain-Data-Ingestion §4.8: nothing traceable ONLY to the keyless file store may be
+ *  published. A row whose body came from there (`bodySource !== 'node'`; an absent field
+ *  counts as the store) is published as this member, keeping only what the block supplies.
+ *
+ *  Not a refusal by the runtime and not a statement about the chain: the transaction may
+ *  well have been traced, and the trace is exactly what may not be published. */
+export function withholdNoTerms(row, { where } = {}) {
+  const kept = {};
+  for (const k of BLOCK_SUPPLIED_FIELDS) if (row?.[k] !== undefined) kept[k] = row[k];
+  return {
+    ...kept,
+    outcome: 'pruned',
+    bodyRetained: false,
+    bodySource: row?.bodySource ?? 'store',
+    ...classifyRefusal({
+      condition: 'body-only-from-no-terms-source',
+      where: where ?? 'lib/refusal.mjs withholdNoTerms',
+      narrative:
+        `The node no longer serves this transaction's body, and the only copy this pipeline `
+        + `has is the keyless transaction file store's. That store publishes no terms of use, `
+        + `so nothing derived from its copy is published here (Chain-Data-Ingestion §4.8). `
+        + `The transaction's hash, block, position, revert code and fee come from the `
+        + `node's block and are shown; its execution is not.`,
     }),
   };
 }

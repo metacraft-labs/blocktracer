@@ -144,6 +144,7 @@ test: recordings-test prepare-recordings
     # that is missing there; four were, and three of them went red unseen.
     {{rq}} nim c -r --hints:off tests/tcontract.nim
     {{rq}} nim c -r --hints:off tests/tpublish.nim
+    just test-publish-sigterm
     {{rq}} nim c -r --hints:off tests/tclientsdk.nim
     {{rq}} nim c -r --hints:off tests/tchainsnapshot.nim
     {{rq}} nim c -r --hints:off tests/tidentifierencoding.nim
@@ -174,7 +175,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# TWENTY-EIGHT suites — 116 + 18 + 19 + 24 + 24 + 57 + 266 + 33 + 162 + 53 + 118 + 221 + 83 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 56 + 25 + 15 + 34 = 1594 counted assertions —
+# TWENTY-NINE suites — 122 + 18 + 19 + 24 + 24 + 57 + 269 + 33 + 162 + 53 + 118 + 221 + 83 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 56 + 25 + 15 + 34 + 41 = 1644 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -663,6 +664,10 @@ chain-selftest:
     # can be driven over made-up numbers, which is the one case that must never
     # publish and the one case a live endpoint cannot be asked to produce.
     node tools/chain/follow-to-tip-selftest.mjs
+    # Offline (stub HTTP on loopback): the site path's terms gate — the delta withholds
+    # every row derived from a non-node body, the audit refuses a tree that publishes
+    # one — and the history backfill's named rows, seal and refusals.
+    node tools/chain/site-publish-selftest.mjs
 
 # ── RECORD the one container a current reader can open ─────────────────────
 #
@@ -2066,6 +2071,17 @@ sui-horizon *ARGS:
 
 # Publish a generated tree into a local object-store directory (M8 delta publisher).
 # Idempotent + resumable: re-run to upload only new objects and flip current.json.
+# SIGTERM releases the publisher's held lease (Publishing-And-Caching §2.5),
+# against a stand-in `aws` that blocks mid-publish, with SIGKILL as the negative
+# control. Builds the CLI and a demo tree into a temp dir.
+test-publish-sigterm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+    nim c --hints:off --warnings:off -o:"$w/blocktracer-publish" src/blocktracer_publish.nim
+    nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
+    tests/publish-sigterm-selftest.sh "$w/blocktracer-publish" "$w/tree"
+
 publish tree="demo-site" dest="published":
     nim c -r --hints:off src/blocktracer_publish.nim --tree {{tree}} --backend local --dest {{dest}}
 
