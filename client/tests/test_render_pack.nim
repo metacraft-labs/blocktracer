@@ -106,6 +106,23 @@ suite "the dependency set is proven over a real capture (new blocks, txs, finali
     if g.removed.len > 0: checkpoint "removed: " & g.removed.join(", ")
     check g.removed.len == 0
 
+  test "a live block page states its position: only the oldest says it is the oldest":
+    # The parent fix (ingest: Aztec's parent is the block whose archive root the
+    # snapshot names) — before it, all 403 of these pages read "the oldest block
+    # this generation indexes".
+    let r = newDataRoot(work / "B")
+    var oldest, positioned = 0
+    for route in staticRoutes(r):
+      if "/block/" notin route: continue
+      let body = renderRoute(r, route).body
+      let i = body.find("class=\"pagerwhere\">")
+      let where = (if i < 0: "" else: body[i ..< min(body.len, i + 120)])
+      if "the oldest block" in where: inc oldest
+      elif "\">Height " in where: inc positioned
+    checkpoint "oldest " & $oldest & ", positioned " & $positioned
+    check oldest == 1
+    check positioned > 300
+
   test "the pack is O(delta), not O(chain)":
     let routesB = staticRoutes(newDataRoot(work / "B")).len
     checkpoint "affected " & $g.affected & " of " & $routesB
