@@ -96,9 +96,7 @@ proc loadIndex*(vm: AddressVM; address: string) =
       vm.reason.val = "no chain is open"
       return
     let session = vm.registry.session.val
-    let r = vm.store.getJson(
-      addressIndexPath(session.chain, session.generation, address,
-                       session.identifierEncoding))
+    let r = vm.store.getJson(addressIndexPathFor(session, address))
     if not r.found:
       vm.indexFound.val = false
       vm.reason.val = address & " has no history in generation " & session.generation

@@ -218,6 +218,26 @@ type
 
   IngestConfig* = object
     outDir*: string       ## the tree being written (shared with the demo generator)
+    baseDir*: string
+      ## ── DELTA MODE (I1; Publishing-And-Caching §2.5) ──────────────────────────
+      ##
+      ## "" (the zero value) writes the whole generation, as always. Otherwise this
+      ## is a local tree holding everything this chain has already published (the
+      ## writer's own mirror of the store), and the ingest writes into `outDir` ONLY
+      ## what differs from it:
+      ##
+      ##   * an object outside `g/` (block, facts, overlay, segment, trace, bundle)
+      ##     is written only when `baseDir` lacks it or holds different bytes;
+      ##   * a generation-scoped shard (height, block list, txstate, address index)
+      ##     identical to the one the base generation's root lists is NOT written —
+      ##     the new root lists the base's path for it, under whichever generation
+      ##     wrote it;
+      ##   * the root, the summary, the registry and `current.json` are always
+      ##     written.
+      ##
+      ## So a tick writes O(delta + one epoch) files instead of the whole chain, on
+      ## a host whose binding resource is disk write bandwidth. The caller merges
+      ## `outDir` into `baseDir` after a successful publish.
     snapshotDir*: string  ## a directory holding snapshot.json and ct/
     generation*: string   ## "" => "1"
     scope*: IngestScope   ## see `IngestScope`; the zero value is `isFull`
@@ -307,15 +327,65 @@ const
   profileName = "default"
   tsv = "1"
 
-proc writeJson(cfg: IngestConfig, rel: string, node: JsonNode) =
-  let p = cfg.outDir / rel
-  createDir parentDir(p)
-  writeFile(p, node.pretty & "\n")
+proc sameInBase(cfg: IngestConfig, rel, bytes: string): bool =
+  ## Delta mode: does the base tree already hold exactly these bytes at `rel`?
+  if cfg.baseDir.len == 0: return false
+  let b = cfg.baseDir / rel
+  if not fileExists(b) or getFileSize(b) != bytes.len: return false
+  readFile(b) == bytes
 
-proc writeBytes(cfg: IngestConfig, rel: string, bytes: string) =
+proc isAlwaysWritten(rel: string): bool =
+  ## Generation-scoped objects, pointers and the registry are decided by their own
+  ## callers (`writeGenShard`) or always written; only content is base-skipped here.
+  "/g/" in rel or rel.endsWith("/current.json") or rel.startsWith("registry/")
+
+proc writeJson(cfg: IngestConfig, rel: string, node: JsonNode) =
+  let bytes = node.pretty & "\n"
+  if not isAlwaysWritten(rel) and cfg.sameInBase(rel, bytes): return
   let p = cfg.outDir / rel
   createDir parentDir(p)
   writeFile(p, bytes)
+
+proc writeBytes(cfg: IngestConfig, rel: string, bytes: string) =
+  if not isAlwaysWritten(rel) and cfg.sameInBase(rel, bytes): return
+  let p = cfg.outDir / rel
+  createDir parentDir(p)
+  writeFile(p, bytes)
+
+proc baseListing*(cfg: IngestConfig, chain: string): Table[string, string] =
+  ## Delta mode: generation-relative suffix → the path the BASE generation's root
+  ## lists for it (which may itself sit under an older generation). Empty when there
+  ## is no base, or the base holds no generation for this chain.
+  result = initTable[string, string]()
+  if cfg.baseDir.len == 0: return
+  let cur = cfg.baseDir / "d" / chain / "current.json"
+  if not fileExists(cur): return
+  let gen = parseJson(readFile(cur)){"generation"}.getStr
+  let rootP = cfg.baseDir / "d" / chain / "g" / gen / "root.json"
+  if gen.len == 0 or not fileExists(rootP):
+    raise newException(ValueError, "delta ingest: the base names generation '" & gen &
+      "' for chain '" & chain & "' and holds no root for it at " & rootP &
+      ". A base that cannot say what it published cannot be carried forward from.")
+  let maps = parseJson(readFile(rootP)){"maps"}
+  if maps == nil: return
+  for k in ["height", "blocks", "txstate", "addr"]:
+    for p in maps{k}.getElems:
+      let suf = genScopedSuffix(p.getStr)
+      if suf.len > 0: result[suf] = p.getStr
+
+proc writeGenShard(cfg: IngestConfig, listing: Table[string, string],
+                   rel: string, node: JsonNode): string =
+  ## Write a generation-scoped shard, or — when the base generation lists an
+  ## identical one — write nothing and return the base's path for the new root to
+  ## list. Either way the return value is what the root lists.
+  let bytes = node.pretty & "\n"
+  let suf = genScopedSuffix(rel)
+  if suf in listing and cfg.sameInBase(listing[suf], bytes):
+    return listing[suf]
+  let p = cfg.outDir / rel
+  createDir parentDir(p)
+  writeFile(p, bytes)
+  rel
 
 proc orNull(n: JsonNode): JsonNode =
   ## A missing optional key is JSON null, not a nil pointer.
@@ -1705,6 +1775,11 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # transactions the curated window drops. Those are two different sets, and only
   # one of them is checkable against the tree it describes.
   var recorderInventory = initTable[string, RecorderRef]()
+  # Delta mode's view of what the base generation lists, and the per-epoch
+  # transaction states the loop below collects (M1/M2; see `IngestConfig.baseDir`).
+  let baseShards = cfg.baseListing(chain)
+  var txStateByEpoch = initTable[int, JsonNode]()
+  var txStateLegacy: seq[string]
 
   # ---- blocks --------------------------------------------------------------
   # Every enumerated block is published, including the empty ones. A block list
@@ -2338,9 +2413,21 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     cfg.writeJson(txFactsPath(chain, txHash, identifierEncoding), facts.toJson)
 
     # -- mutable per-generation state ---------------------------------------
-    cfg.writeJson(txStatePath(chain, gen, txHash, identifierEncoding),
-      %*{"chain": chain, "tx": txHash, "canonical": true,
-         "finality": (if height <= finalizedAt: "finalized" else: "pending")})
+    # ONE SHARD PER EPOCH for a chain ordered by block height, so a generation
+    # carries an unchanged epoch forward instead of re-minting one object per
+    # transaction (Static-Site-Architecture §2.1, amended 2026-12-02). A chain
+    # ordered otherwise keeps the per-transaction object.
+    let stateNode = %*{"canonical": true,
+         "finality": (if height <= finalizedAt: "finalized" else: "pending")}
+    if facts.order.kind == tokBlockIndex:
+      let e = epochOf(height)
+      if e notin txStateByEpoch: txStateByEpoch[e] = newJObject()
+      txStateByEpoch[e][txStateKey(identifierEncoding, txHash)] = stateNode
+    else:
+      var legacy = %*{"chain": chain, "tx": txHash}
+      for k, v in stateNode: legacy[k] = v
+      cfg.writeJson(txStatePath(chain, gen, txHash, identifierEncoding), legacy)
+      txStateLegacy.add txStatePath(chain, gen, txHash, identifierEncoding)
 
     # -- the §7.0 overlay ----------------------------------------------------
     var et: ExecTrace
@@ -3397,29 +3484,41 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     let rel = addressIndexPath(chain, gen, address, identifierEncoding)
     var segArray = newJArray()
     for s in segRels: segArray.add %s
-    cfg.writeJson(rel, %*{"chain": chain, "address": address, "segments": segArray})
-    addrRels.add rel
+    # Carried forward while the address is untouched (M4): the root lists the
+    # base's path when the index is byte-identical.
+    addrRels.add cfg.writeGenShard(baseShards, rel,
+      %*{"chain": chain, "address": address, "segments": segArray})
 
   # ---- generation-scoped derived maps --------------------------------------
-  let heightRel = "d" / chain / "g" / gen / "height" / "0.json"
-  var heightsNode = newJObject()
-  for b in blockRows: heightsNode[$b.height] = %b.hash
-  cfg.writeJson(heightRel, %*{"chain": chain, "epoch": 0, "heights": heightsNode})
-
-  let blocksRel = "d" / chain / "g" / gen / "blocks" / "0.json"
-  var blockHashList: seq[string]
-  for b in blockRows: blockHashList.add b.hash
-  cfg.writeJson(blocksRel, %*{"chain": chain, "epoch": 0, "blocks": blockHashList})
+  # PER EPOCH OF `EpochBlocks` HEIGHTS (M1), each carried forward by path when
+  # identical to the base generation's. Readers iterate `maps.height` and
+  # `maps.blocks`, so how many shards there are is not a reader-visible change.
+  var heightRels, blocksRels: seq[string]
+  var byEpoch = initOrderedTable[int, seq[int]]()     # epoch -> indices into blockRows
+  for i, b in blockRows: byEpoch.mgetOrPut(epochOf(b.height), @[]).add i
+  for e, idxs in byEpoch:
+    var heightsNode = newJObject()
+    var hashes: seq[string]
+    for i in idxs:
+      heightsNode[$blockRows[i].height] = %blockRows[i].hash
+      hashes.add blockRows[i].hash
+    heightRels.add cfg.writeGenShard(baseShards, heightShardPath(chain, gen, e),
+      %*{"chain": chain, "epoch": e, "heights": heightsNode})
+    blocksRels.add cfg.writeGenShard(baseShards, blockIndexShardPath(chain, gen, e),
+      %*{"chain": chain, "epoch": e, "blocks": hashes})
 
   # THE SAME FILTER AS THE WRITE LOOP, and it has to be: this list names the
   # txstate objects the generation root points at, and a name here for a file the
-  # transaction loop skipped is a root that points at nothing.
-  var txstateRels: seq[string]
-  for t in snap["transactions"]:
-    let h = t["txHash"].getStr
-    let height = t["blockNumber"].getInt
-    if height < window.lo or height > window.hi: continue
-    txstateRels.add txStatePath(chain, gen, h, identifierEncoding)
+  # transaction loop skipped is a root that points at nothing. The loop filled
+  # `txStateByEpoch` only for rows inside the window, so every shard written here
+  # holds exactly the rows it wrote.
+  var txstateRels = txStateLegacy
+  var stateEpochs: seq[int]
+  for e in txStateByEpoch.keys: stateEpochs.add e
+  stateEpochs.sort()
+  for e in stateEpochs:
+    txstateRels.add cfg.writeGenShard(baseShards, txStateShardPath(chain, gen, e),
+      %*{"chain": chain, "epoch": e, "states": txStateByEpoch[e]})
 
   # ---- summary, carrying the provenance ------------------------------------
   # THE PROVENANCE IS PUBLISHED DATA, not a template decision. Every page of this
@@ -3716,7 +3815,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
 
   let root = GenerationRoot(contractVersion: ContractVersion, chain: chain,
     generation: gen, traceSelectionVersion: tsv, summaryPath: summaryRel,
-    heightPaths: @[heightRel], blockIndexPaths: @[blocksRel],
+    heightPaths: heightRels, blockIndexPaths: blocksRels,
     addrPaths: addrRels, txstatePaths: txstateRels, idx: nil, render: nil)
   cfg.writeJson("d" / chain / "g" / gen / "root.json", root.toJson)
 

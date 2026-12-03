@@ -988,18 +988,23 @@ suite "an unknown version is refused by name in both halves, and nothing is read
     ck ing.blocks == 26
     ck ing.transactions == 8
     ck ing.withTrace == 6
-    # MEASURED, not guessed: this capture publishes 83 objects, and the figure is
+    # MEASURED, not guessed: this capture publishes 76 objects, and the figure is
     # stated as an equality so a producer change that silently published fewer
-    # would fail here rather than passing a floor.
+    # would fail here rather than passing a floor. It was 83 until 2026-12-03, when
+    # the 8 per-transaction txstate objects became ONE per-epoch shard
+    # (Static-Site-Architecture §2.1, amended 2026-12-02): 83 - 8 + 1.
     var written = 0
     for _ in walkDirRec(outDir): inc written
-    ck written == 83
+    ck written == 76
     # The whole generation, not a fragment of one.
     let g = outDir / "d" / "aztec-testnet-frames" / "g" / "1"
     ck fileExists(g / "root.json")
     ck fileExists(g / "summary.json")
-    ck fileExists(g / "height" / "0.json")
-    ck fileExists(g / "blocks" / "0.json")
+    # Per epoch now, so named by the epoch the capture's heights fall in; the root
+    # lists them, and each listed shard exists.
+    let maps = parseJson(readFile(g / "root.json"))["maps"]
+    ck maps["height"].len > 0 and maps["height"].getElems.allIt(fileExists(outDir / it.getStr))
+    ck maps["blocks"].len > 0 and maps["blocks"].getElems.allIt(fileExists(outDir / it.getStr))
     ck fileExists(outDir / "d" / "aztec-testnet-frames" / "current.json")
     ck fileExists(outDir / "registry" / "chains.v1.json")
 
@@ -1164,8 +1169,9 @@ suite "no reader path touches the producer's own bookkeeping":
     let db = treeDigest(outWithout)
     # THE MEASUREMENT. Stated as an equality over the object set bound to its
     # content, not as a count: two objects swapping contents have the same count.
-    ck da.len == 83
-    ck db.len == 83
+    # 76 since the txstate objects became per-epoch shards (see the arm above).
+    ck da.len == 76
+    ck db.len == 76
     var differing = 0
     for line in da:
       if line notin db: inc differing

@@ -1502,9 +1502,7 @@ proc addressSegmentPaths*(r: DataRoot, info: ChainInfo,
                                                   paths: seq[string]] =
   ## The generation's segment list for an address. ONE read, whatever the
   ## length of the history.
-  let res = info.store.getJson(
-    addressIndexPath(info.slug, info.generation, address,
-                     info.session.identifierEncoding))
+  let res = info.store.getJson(addressIndexPathFor(info.session, address))
   if not res.found:
     return (false,
       address & " has no history in generation " & info.generation &
