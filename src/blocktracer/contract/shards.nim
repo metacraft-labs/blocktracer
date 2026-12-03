@@ -205,6 +205,63 @@ func addressIndexPath*(chain, generation, address: string,
     shardKeyFor(enc, KindAddress, address) & "/" &
     identifierKeyForm(enc, KindAddress, address) & ".json"
 
+# ── EPOCH SHARDS, CARRIED FORWARD BY PATH (Static-Site-Architecture §2.1, amended
+#    2026-12-02; Publishing-And-Caching §2.5) ──────────────────────────────────────
+#
+# A generation's height map, block list and transaction states are written per EPOCH of
+# `EpochBlocks` heights, not as one whole-chain object or one object per transaction. A
+# generation's root LISTS its shards, and a shard identical to the previous generation's
+# is listed by that generation's path rather than written again — so a continuous
+# publish costs O(delta + one epoch), not O(chain). Readers therefore find a shard
+# through the root's listing; they never compute a shard path from the generation.
+
+const EpochBlocks* = 1000
+
+func epochOf*(height: int): int = height div EpochBlocks
+
+func heightShardPath*(chain, generation: string, epoch: int): string =
+  "d/" & chain & "/g/" & generation & "/height/" & $epoch & ".json"
+
+func blockIndexShardPath*(chain, generation: string, epoch: int): string =
+  "d/" & chain & "/g/" & generation & "/blocks/" & $epoch & ".json"
+
+func txStateShardPath*(chain, generation: string, epoch: int): string =
+  ## `{"chain", "epoch", "states": {<tx key form>: {"canonical", "finality"}}}` for the
+  ## transactions of blocks in `epoch`. Replaces one `txStatePath` object per transaction
+  ## for chains ordered by block height.
+  "d/" & chain & "/g/" & generation & "/txstate/e" & $epoch & ".json"
+
+func txStateKey*(enc: ChainIdentifierEncoding, txHash: string): string =
+  ## A transaction's key inside its epoch's txstate shard: its key form, the same
+  ## spelling its `txStatePath` name segment would carry.
+  identifierKeyForm(enc, KindTransaction, txHash)
+
+func txStateShardEpoch*(path: string): int =
+  ## The epoch a listed path is the txstate shard of, or -1 when it is not one (a
+  ## per-transaction `txStatePath` from the older layout).
+  let i = path.rfind("/txstate/e")
+  if i < 0 or not path.endsWith(".json"): return -1
+  let digits = path[i + "/txstate/e".len ..< path.len - ".json".len]
+  if digits.len == 0: return -1
+  for c in digits:
+    if c notin {'0'..'9'}: return -1
+  parseInt(digits)
+
+func genScopedSuffix*(path: string): string =
+  ## `d/<chain>/g/<gen>/<suffix>` → `<suffix>`; "" when the path is not generation-scoped.
+  let parts = path.split('/')
+  if parts.len < 5 or parts[0] != "d" or parts[2] != "g": return ""
+  parts[4 .. ^1].join("/")
+
+func listedAddressIndexPath*(listed: openArray[string], chain, address: string,
+                             enc: ChainIdentifierEncoding): string =
+  ## The address index a root LISTS for `address`, under whichever generation wrote it
+  ## (it is carried forward while the address is untouched). "" when none is listed.
+  let want = genScopedSuffix(addressIndexPath(chain, "_", address, enc))
+  for p in listed:
+    if genScopedSuffix(p) == want and p.startsWith("d/" & chain & "/g/"): return p
+  ""
+
 func addressSegmentPath*(chain, address, segment: string,
                          enc: ChainIdentifierEncoding): string =
   "d/" & chain & "/seg/" & shardKeyFor(enc, KindAddress, address) & "/" &

@@ -82,6 +82,16 @@ type
       ## answered with zero further requests, and answered definitively: §5's
       ## index is exact, so an absent shard is an absent object rather than an
       ## unknown one.
+    deltas*: seq[IndexDelta]
+      ## S2: shards continuous publishes added over this base. A shard is
+      ## published when the base OR any delta lists it.
+
+  IndexDelta* = object
+    ## S2 (Rendering-And-Delivery §4.4): shards a continuous publish added over
+    ## the immutable base, at `/idx/hash/{version}/{dir}/{prefix}.bin`. A release
+    ## folds them back into the base.
+    dir*: string
+    shards*: seq[string]
 
   IndexHit* = object
     chain*: string
@@ -95,7 +105,8 @@ func parseMeta*(packed: string): IndexMeta =
   ## `version|prefixLen|shard,shard,…` from the JS boundary, or a zero
   ## `prefixLen` meaning "no index" — which is §5.4's trigger, not an error.
   let parts = packed.split('|')
-  if parts.len != 3: return
+  # A fourth field, `dir:shard,…;dir:shard,…`, is the S2 delta layer.
+  if parts.len != 3 and parts.len != 4: return
   var n = 0
   try: n = parseInt(parts[1])
   except ValueError: return
@@ -104,6 +115,14 @@ func parseMeta*(packed: string): IndexMeta =
   result.prefixLen = n
   for s in parts[2].split(','):
     if s.len > 0: result.shards.add s
+  if parts.len == 4:
+    for d in parts[3].split(';'):
+      let c = d.find(':')
+      if c <= 0: continue
+      var delta = IndexDelta(dir: d[0 ..< c])
+      for x in d[c + 1 .. ^1].split(','):
+        if x.len > 0: delta.shards.add x
+      result.deltas.add delta
 
 func bytesFromHex*(hex: string): string =
   ## The shard's bytes, from the hex the boundary hands over. "" on anything
@@ -143,9 +162,26 @@ func shardFor*(m: IndexMeta; encoding, identifier: string): string =
   else: hashPrefix(encoding, identifier, m.prefixLen)
 
 func shardIsPublished*(m: IndexMeta; shard: string): bool =
+  ## In the base OR in any delta.
   for s in m.shards:
     if s == shard: return true
+  for d in m.deltas:
+    for s in d.shards:
+      if s == shard: return true
   false
+
+func shardPaths*(m: IndexMeta; shard: string): seq[string] =
+  ## Every object that may hold entries under `shard`: the base's, then each
+  ## delta's, oldest first. A hit in any of them is a hit.
+  for s in m.shards:
+    if s == shard:
+      result.add "/idx/hash/" & m.version & "/" & shard & ".bin"
+      break
+  for d in m.deltas:
+    for s in d.shards:
+      if s == shard:
+        result.add "/idx/hash/" & m.version & "/" & d.dir & "/" & shard & ".bin"
+        break
 
 type
   ShardRequest* = object
@@ -200,17 +236,16 @@ func indexPlanFor*(m: IndexMeta; probes: seq[IndexProbe]): IndexPlan =
     if not m.shardIsPublished(shard):
       inc result.unpublished
       continue
-    var at = -1
-    for i, r in result.requests:
-      if r.shard == shard: at = i; break
     let reading = (encodings: p.encodings, payload: p.payload)
-    if at < 0:
-      result.requests.add ShardRequest(
-        shard: shard,
-        path: "/idx/hash/" & m.version & "/" & shard & ".bin",
-        readings: @[reading])
-    elif reading notin result.requests[at].readings:
-      result.requests[at].readings.add reading
+    for path in m.shardPaths(shard):
+      var at = -1
+      for i, r in result.requests:
+        if r.path == path: at = i; break
+      if at < 0:
+        result.requests.add ShardRequest(shard: shard, path: path,
+                                         readings: @[reading])
+      elif reading notin result.requests[at].readings:
+        result.requests[at].readings.add reading
 
 func shownFor*(raw: string; probes: seq[IndexProbe]): string =
   ## What the visitor is shown their query back as.
@@ -715,11 +750,19 @@ proc indexMeta(path: cstring; cb: proc(packed: cstring)) {.importjs: """
           }
         }
       }
-      if (v && v.prefixLen) {
-        cb([v.version, v.prefixLen, (v.shards || []).join(',')].join('|'));
-        return;
+      // S2: the descriptor's delta layer, as a fourth field (see `parseMeta`).
+      function deltas(d) {
+        if (!Array.isArray(d) || d.length === 0) return null;
+        return d.map(function(x){ return x.dir + ':' + (x.shards || []).join(','); }).join(';');
       }
-      cb([j.indexVersion || '1', j.prefixLen, (j.shards || []).join(',')].join('|'));
+      function pack(ver, len, shards, ds) {
+        var f = [ver, len, (shards || []).join(',')];
+        var dl = deltas(ds);
+        if (dl) f.push(dl);
+        return f.join('|');
+      }
+      if (v && v.prefixLen) { cb(pack(v.version, v.prefixLen, v.shards, v.deltas)); return; }
+      cb(pack(j.indexVersion || '1', j.prefixLen, j.shards, j.deltas));
     })
     .catch(function(){ cb(''); });
 })(#, #)""".}

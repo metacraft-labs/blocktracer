@@ -17,7 +17,14 @@
 ##
 ## Usage:
 ##   blocktracer-chain-ingest --snapshot DIR --out DIR [--generation G]
-##                            [--scope full|curated|curatedIfWhole]
+##                            [--scope full|curated|curatedIfWhole|delta]
+##                            [--base DIR]
+##
+## `--base DIR` (required by, and implied with, `--scope delta`) is a local tree
+## holding what this chain has already published. The ingest then writes only what
+## differs from it, and the new root lists the base's unchanged shards by their
+## existing paths — see `IngestConfig.baseDir`. `delta` is `full` over the whole
+## snapshot plus that rule; it is not a narrower selection of blocks.
 ##                            [--container-encoding br|identity]
 ##
 ## `curatedIfWhole` is what the SITE BUILD runs, and it is accepted here so that
@@ -57,7 +64,7 @@ import blocktracer/contract/container_encoding
 proc usage() =
   stderr.writeLine """usage:
   blocktracer-chain-ingest --snapshot DIR --out DIR [--generation G]
-                           [--scope full|curated|curatedIfWhole]
+                           [--scope full|curated|curatedIfWhole|delta] [--base DIR]
                            [--container-encoding br|identity]"""
 
 proc main() =
@@ -66,6 +73,8 @@ proc main() =
     outDir = ""
     generation = ""
     scope = isFull
+    baseDir = ""
+    wantDelta = false
     encoding = ceBrotli
     pending = ""
 
@@ -85,14 +94,16 @@ proc main() =
       of "full": scope = isFull
       of "curated": scope = isCurated
       of "curatedIfWhole": scope = isCuratedIfWhole
+      of "delta": scope = isFull; wantDelta = true
       else:
         stderr.writeLine "error: --scope must be 'full', 'curated' or " &
           "'curatedIfWhole', got '" & v & "'"
         quit 2
+    of "base": baseDir = v
     else: discard
 
   const valueFlags = ["snapshot", "s", "out", "o", "generation", "g", "scope",
-                      "container-encoding"]
+                      "container-encoding", "base"]
   var p = initOptParser()
   for kind, key, val in p.getopt():
     case kind
@@ -116,12 +127,17 @@ proc main() =
     stderr.writeLine "error: no snapshot.json under " & snapshotDir
     quit 2
 
+  if wantDelta and (baseDir.len == 0 or not dirExists(baseDir)):
+    stderr.writeLine "error: --scope delta needs --base DIR, the tree this chain " &
+      "has already published"
+    quit 2
   createDir outDir
   var ing: IngestResult
   try:
     ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: snapshotDir,
                                       generation: generation, scope: scope,
-                                      containerEncoding: encoding))
+                                      containerEncoding: encoding,
+                                      baseDir: baseDir))
   except CatchableError as e:
     # THE REFUSAL IS THE PRODUCT, not an error to swallow: `ingest.nim` raises
     # rather than publishing a half-ingested chain, and a range operation has to

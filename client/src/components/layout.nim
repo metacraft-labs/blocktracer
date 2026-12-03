@@ -106,7 +106,7 @@ proc provenanceRegion(provenance: string): string =
 
 proc pageLayout*(title, description, content: string,
                  robots = "index,follow", canonical = "",
-                 provenance = "", scripts = ""): string =
+                 provenance = "", scripts = "", headMark = ""): string =
   ## `scripts` is a pre-rendered string and defaults to "" — the explorer
   ## register is server-rendered and the overwhelming majority of these pages
   ## ship no JavaScript at all. It exists for the one route that CANNOT be
@@ -136,6 +136,12 @@ proc pageLayout*(title, description, content: string,
           meta(name = "viewport", content = "width=device-width, initial-scale=1")
           meta(name = "description", content = description)
           meta(name = "robots", content = robots)
+          # `bt-head` — ONLY on pages rewritten in place by every publish (the
+          # listing pages). The publisher reads the STORED page's mark and skips
+          # the write when it is ahead of this one, so an older render can never
+          # replace a newer listing (Publishing-And-Caching §2.5).
+          if headMark.len > 0:
+            meta(name = "bt-head", content = headMark)
           if canonical.len > 0:
             link(rel = "canonical", href = canonical)
           title:

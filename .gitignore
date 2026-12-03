@@ -44,6 +44,7 @@ nimcache/
 /tests/tviewmodelseam
 /tests/tdebugpanes
 /tests/tidentifierencoding
+/tests/tepochshards
 /tests/tchainprofile
 /tests/trehearse
 /tests/tverifypublished

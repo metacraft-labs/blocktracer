@@ -36,7 +36,7 @@
 ##   published `current.json`, so a killed-and-restarted run re-diffs against the
 ##   store and resumes with no gap and no double-upload.
 
-import std/[json, os, strutils, algorithm, sequtils, tables, md5]
+import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix]
 
 import ./objectstore
 
@@ -206,6 +206,11 @@ type
     determinismIncidents*: seq[string]  ## input-addressed key present with different bytes
     pointerFlipped*: bool          ## did `current.json` get (re)written this run
     haltedBeforePointer*: bool     ## crash simulated before the visibility flip
+    registryMerged*: bool          ## the registry row was merged into the stored one (§2.5)
+    registryWritten*: bool         ## …and the merge changed it, so it was written
+    pagesRewritten*: seq[string]   ## existing pages a pack overwrote, after the pointer
+    pagesGuarded*: seq[string]     ## …and those skipped because the stored one is newer
+    listedPrefixes*: seq[string]   ## the prefixes the store was listed under (§2.5)
 
   PublishOptions* = object
     chain*: string             ## "" ⇒ discover chains under d/
@@ -214,6 +219,14 @@ type
     haltBeforePointer*: bool   ## simulate a crash after content, before the flip
     maxContentUploads*: int    ## >0 ⇒ stop after N content puts (mid-cycle crash)
     refreshContent*: bool      ## see below — re-read and supersede changed bytes
+    mergeRegistry*: bool       ## merge this tree's rows into the stored registry (R1–R5)
+    allowNewChain*: bool       ## R2: a merged publish may add a chain the store lacks
+    declaredGlobals*: seq[string] ## R5: whole-site keys the render pack declares
+    pointerCas*: bool          ## flip `current.json` by compare-and-set on its ETag
+    overwritePages*: seq[string] ## pages a render pack re-rendered: rewritten even
+                                 ## when present, after the pointer, guarded by `bt-head`
+    baseGeneration*: string    ## with pointerCas: the generation this tree built on
+                               ## ("" = the store's pointer must be absent)
 
   ## ── `refreshContent`, and why "present ⇒ skip" is not enough on its own ────
   ##
@@ -247,7 +260,8 @@ type
 proc defaultOptions*(): PublishOptions =
   PublishOptions(chain: "", writer: "publisher-" & $getCurrentProcessId(),
                  takeLease: true, haltBeforePointer: false, maxContentUploads: 0,
-                 refreshContent: false)
+                 refreshContent: false, mergeRegistry: false, allowNewChain: false,
+                 pointerCas: false)
 
 # ---------------------------------------------------------------------------
 # Lease (§2.3): one writer per chain, enforced by an atomic putIfAbsent.
@@ -256,17 +270,94 @@ proc defaultOptions*(): PublishOptions =
 
 const leasePrefix = "_leases"
 
-proc leaseKey(chain: string): string = leasePrefix / chain & ".lock"
+proc leaseKey*(chain: string): string = leasePrefix / chain & ".lock"
+
+const registryLeaseName* = "registry"
+  ## R4: `_leases/registry.lock` serialises every registry read-merge-write. It is
+  ## a name no chain may take, because chain slugs are lowercase-hyphenated and a
+  ## chain called `registry` would collide with this lease and with nothing else.
+
+var leaseHeld*: proc (key: string) {.nimcall.} = nil
+var leaseDropped*: proc (key: string) {.nimcall.} = nil
+  ## Hooks for a caller that must release held leases from a SIGTERM handler
+  ## (`blocktracer_publish.nim`). A handler cannot ask the publisher which leases
+  ## it holds, so it is told as they are taken and released.
 
 proc acquireLease*(store: ObjectStore, chain, writer: string): bool =
-  store.putIfAbsent(leaseKey(chain), writer & "\n")
+  result = store.putIfAbsent(leaseKey(chain), writer & "\n")
+  if result and leaseHeld != nil: leaseHeld(leaseKey(chain))
 
 proc releaseLease*(store: ObjectStore, chain, writer: string) =
-  ## Only the holder releases (best-effort; a stale lease is a manual/operational
-  ## concern, deliberately not auto-broken here to keep single-writer honest).
+  ## Only the holder releases. A stale lease is never broken by anyone else — see
+  ## `recoverOwnLease` for the one case a writer may delete one.
   let (data, ok) = store.get(leaseKey(chain))
   if ok and data.strip() == writer:
     store.del(leaseKey(chain))
+  if leaseDropped != nil: leaseDropped(leaseKey(chain))
+
+# ── OWN-LEASE RECOVERY (Publishing-And-Caching §2.5) ─────────────────────────
+#
+# A lease taken with `putIfAbsent` and never auto-broken wedges its chain for
+# EVERY writer, CI included, when its holder is SIGKILLed, OOM-killed or timed
+# out. A TTL would fix that and break something else: CI's `--refresh` publishes
+# have held a lease for 5+ hours. So the rule is narrower than a TTL — a writer
+# may delete a lease only when it can PROVE the lease is its own and dead:
+#
+#   own   the writer id has this writer's unit AND this host's machine id, a pair
+#         only one unit on one host ever writes, and systemd never overlaps a
+#         oneshot with itself;
+#   dead  the holder's boot id is not this boot, or its pid is not alive.
+#
+# Writer ids that do not parse are never "own". Another writer's lease is never
+# deleted by anything in this module.
+
+type WriterId* = object
+  unit*, machine*, boot*: string
+  pid*: int
+
+proc parseWriterId*(s: string): tuple[id: WriterId, ok: bool] =
+  ## `<unit>@<machine-id>:<boot-id>:<pid>[:<nonce>]`.
+  let w = s.strip()
+  let at = w.rfind('@')
+  if at <= 0: return
+  let f = w[at + 1 .. ^1].split(':')
+  if f.len < 3 or f[0].len == 0 or f[1].len == 0: return
+  var pid = 0
+  try: pid = parseInt(f[2]) except ValueError: return
+  if pid <= 0: return
+  (WriterId(unit: w[0 ..< at], machine: f[0], boot: f[1], pid: pid), true)
+
+proc ownDeadLease*(holder, mine: string, currentBoot: string,
+                   pidAlive: proc (pid: int): bool): bool =
+  ## Pure: is `holder` (a lease body) a lease of `mine`'s unit on `mine`'s host
+  ## that provably no longer has a live process behind it?
+  let (h, hok) = parseWriterId(holder)
+  let (m, mok) = parseWriterId(mine)
+  if not (hok and mok): return false
+  if h.unit != m.unit or h.machine != m.machine: return false
+  if h.boot != currentBoot: return true
+  if h.pid == m.pid: return false          # this very process: not dead
+  not pidAlive(h.pid)
+
+proc pidAliveHere*(pid: int): bool =
+  ## `kill(pid, 0)`: alive unless the kernel says there is no such process.
+  posix.kill(Pid(pid), 0) == 0 or errno == EPERM
+
+proc currentBootId*(): string =
+  try: readFile("/proc/sys/kernel/random/boot_id").strip() except CatchableError: ""
+
+proc recoverOwnLease*(store: ObjectStore, name, mine: string,
+                      currentBoot = currentBootId(),
+                      pidAlive: proc (pid: int): bool = pidAliveHere): bool =
+  ## Delete `_leases/<name>.lock` iff it is `mine`'s own dead lease. Returns
+  ## whether it did. The read and the delete are not atomic, and need not be: the
+  ## only writer that can create a lease with this unit-and-host prefix is this
+  ## unit, and this unit is the one running.
+  let (data, ok) = store.get(leaseKey(name))
+  if not ok: return false
+  if not ownDeadLease(data, mine, currentBoot, pidAlive): return false
+  store.del(leaseKey(name))
+  true
 
 # ---------------------------------------------------------------------------
 # Tree enumeration.
@@ -298,10 +389,288 @@ proc discoverChains(treeDir: string): seq[string] {.used.} =
     if entry.kind == pcDir: result.add extractFilename(entry.path)
   result.sort()
 
+# ---------------------------------------------------------------------------
+# The registry merge (Publishing-And-Caching §2.5, R1–R5).
+# ---------------------------------------------------------------------------
+#
+# The registry is ONE global object and, once more than one unattended publisher
+# exists, every one of them writes it. A tree that holds one chain cannot carry
+# the other chains' rows except by copying them from somewhere, and the only
+# place that is current is the store. So a merged publish reads the stored
+# registry, replaces the rows of the chains it publishes, and writes the result:
+#
+#   R1  other chains' rows are copied verbatim from the store
+#   R2  a chain the store does not list is refused unless `allowNewChain`,
+#       because adding a slug is promotion (Deployment-And-Operations §6c.3)
+#   R3  the stored default recorder pin is KEPT and `recorders` is unioned; a
+#       tree whose traced rows rely on a different default is refused
+#   R4  read-merge-write happens under `_leases/registry.lock`
+#   R5  the publish carries no whole-site object the render pack did not declare
+#
+# A merge that changes nothing is not written.
+
+proc treeRegistryRel*(treeDir: string): string =
+  ## The tree's `registry/chains.v*.json`, or "" when it carries none. The
+  ## contract version lives in the filename, so the tree is asked, not told.
+  let regDir = treeDir / "registry"
+  if not dirExists(regDir): return ""
+  for kind, path in walkDir(regDir):
+    let base = extractFilename(path)
+    if kind == pcFile and base.startsWith("chains.v") and base.endsWith(".json"):
+      return "registry/" & base
+  ""
+
+proc unrecordedTracedRows*(treeDir, chain: string, limit = 5): seq[string] =
+  ## Files under `d/<chain>/` holding a traced execution (`ready` or `divergent`)
+  ## that names no recorder of its own. Such a row is addressed under the chain's
+  ## DEFAULT pin, so it is only correct under the default it was ingested with.
+  proc walk(n: JsonNode): bool =
+    case n.kind
+    of JObject:
+      let av = n{"availability"}
+      if av != nil and av.kind == JString and av.getStr in ["ready", "divergent"] and
+         n{"recorder"} == nil:
+        return true
+      for _, v in n.pairs:
+        if walk(v): return true
+    of JArray:
+      for v in n.items:
+        if walk(v): return true
+    else: discard
+    false
+  let base = treeDir / "d" / chain
+  if not dirExists(base): return
+  for path in walkDirRec(base):
+    if not path.endsWith(".json"): continue
+    let data = readFile(path)
+    if "\"availability\"" notin data: continue
+    var j: JsonNode
+    try: j = parseJson(data) except CatchableError: continue
+    if walk(j):
+      result.add path.relativePath(treeDir)
+      if result.len >= limit: return
+
+proc mergeRegistryRows*(stored, tree: JsonNode, chains: seq[string],
+                        allowNewChain: bool,
+                        unrecorded: proc (chain: string): seq[string]): JsonNode =
+  ## Pure merge of `tree`'s rows for `chains` into `stored` (R1–R3). Raises
+  ## `PublishError` on an R2 or R3 refusal.
+  result = stored.copy()
+  if result{"chains"} == nil or result["chains"].kind != JObject:
+    result["chains"] = newJObject()
+  for c in chains:
+    let t = tree{"chains"}{c}
+    if t == nil:
+      raise newException(PublishError,
+        "refusing a merged publish of '" & c & "': this tree's registry has no row " &
+        "for it, so there is nothing to merge")
+    let s0 = stored{"chains"}{c}
+    if s0 == nil:
+      if not allowNewChain:
+        raise newException(PublishError,
+          "R2: refusing to add chain '" & c & "' to the stored registry. Adding a " &
+          "slug is a promotion (Deployment-And-Operations §6c.3), not a routine " &
+          "publish; pass --allow-new-chain on the run that is that decision.")
+      result["chains"][c] = t.copy()
+      continue
+    var row = t.copy()
+    let sPin = s0{"recorder"}{"build"}.getStr
+    let tPin = t{"recorder"}{"build"}.getStr
+    if sPin.len > 0:
+      row["recorder"] = s0["recorder"].copy()
+      if tPin.len > 0 and tPin != sPin:
+        let bad = unrecorded(c)
+        if bad.len > 0:
+          raise newException(PublishError,
+            "R3: chain '" & c & "' is pinned in the store to recorder build '" & sPin &
+            "' and this tree was ingested under default '" & tPin & "'. The merge " &
+            "keeps the stored default, so a traced row that names no recorder would " &
+            "be addressed under the wrong build — e.g. " & bad.join(", ") &
+            ". Every such row must carry `recordedBy`.")
+    # `recorders` is the union, by build, sorted as `ingest.nim` sorts it.
+    var byBuild = initTable[string, JsonNode]()
+    for src in [s0{"recorders"}, t{"recorders"}]:
+      if src != nil and src.kind == JArray:
+        for r in src.items:
+          let b = r{"build"}.getStr
+          if b.len > 0 and not byBuild.hasKey(b): byBuild[b] = r.copy()
+    if byBuild.len > 0:
+      var builds = toSeq(byBuild.keys)
+      builds.sort()
+      var arr = newJArray()
+      for b in builds: arr.add byBuild[b]
+      row["recorders"] = arr
+    result["chains"][c] = row
+
+proc wholeSiteKeys*(treeDir: string, chains: seq[string]): seq[string] =
+  ## R5: the keys a publish of `chains` would carry that are scoped to no chain
+  ## and are not content-addressed (`t/**`) or the registry.
+  let treeChains = discoverChains(treeDir)
+  for k in enumerateTree(treeDir):
+    if k.startsWith("t/") or k.startsWith("registry/"): continue
+    if k.startsWith("d/") or k.startsWith("src/"): continue
+    let seg = k.split('/')[0]
+    # A chain's entry pages are scoped to it whether or not this tree also
+    # carries its data (a pages-only pack does not).
+    if seg in treeChains or seg in chains: continue
+    result.add k
+
+proc assertMergedPublishIsScoped*(treeDir: string, chains, declared: seq[string]) =
+  let allowed = toHashSet(declared)
+  var extra: seq[string]
+  for k in wholeSiteKeys(treeDir, chains):
+    if k notin allowed: extra.add k
+  if extra.len > 0:
+    raise newException(PublishError,
+      "R5: refusing a merged publish that carries " & $extra.len & " whole-site " &
+      "object(s) its render pack did not declare, e.g. " &
+      extra[0 ..< min(5, extra.len)].join(", ") & ". A one-chain tree's whole-site " &
+      "objects were built without the other chains and would overwrite theirs.")
+
+proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
+                             chains: seq[string], opts: PublishOptions,
+                             res: var PublishResult) =
+  ## R4. The lease is taken, the store re-read, the merge redone against what is
+  ## there NOW, and the result written only if it differs.
+  if not store.putIfAbsent(leaseKey(registryLeaseName), opts.writer & "\n"):
+    raise newException(PublishError,
+      "registry lease " & leaseKey(registryLeaseName) & " is held by another " &
+      "writer; refusing to write the registry outside it (R4). Retry next tick.")
+  if leaseHeld != nil: leaseHeld(leaseKey(registryLeaseName))
+  try:
+    let tree = parseJson(readFile(treeDir / rel))
+    let (data, outcome) = store.fetch(rel)
+    case outcome
+    of foUnreadable:
+      raise newException(PublishError, "cannot read " & rel & "; refusing to merge")
+    of foAbsent:
+      if not opts.allowNewChain:
+        raise newException(PublishError,
+          "R2: the store holds no " & rel & ", so every chain in this publish would " &
+          "be new; pass --allow-new-chain on the run that is that decision.")
+      store.put(rel, readFile(treeDir / rel))
+      res.registryWritten = true
+    of foFound:
+      let stored = parseJson(data)
+      let merged = mergeRegistryRows(stored, tree, chains, opts.allowNewChain,
+        proc (c: string): seq[string] = unrecordedTracedRows(treeDir, c))
+      # The drop guard, again, as a check on the merge rather than on the tree.
+      let storedChains = stored{"chains"}
+      if storedChains != nil and storedChains.kind == JObject:
+        for name, _ in storedChains.pairs:
+          if merged{"chains"}{name} == nil:
+            raise newException(PublishError, "merge dropped chain " & name)
+      if merged != stored:
+        store.put(rel, pretty(merged) & "\n")
+        res.registryWritten = true
+    res.registryMerged = true
+    res.pointersWritten.add rel
+  finally:
+    releaseLease(store, registryLeaseName, opts.writer)
+
+# ---------------------------------------------------------------------------
+# Scoped listing: the store is listed under the prefixes this publish touches,
+# never as a whole (`listMeta("")` listed 386,502 objects on 2026-11-02).
+# ---------------------------------------------------------------------------
+
+proc listingPrefixes*(keys: seq[string], exactBelow = 8): seq[string] =
+  ## Every key is covered by exactly the prefixes returned. Keys are grouped by
+  ## directory; a directory contributing fewer than `exactBelow` keys is listed
+  ## key by key (one request each), a larger one as a whole — so a delta's few new
+  ## blocks do not list every block the chain has.
+  var byDir = initOrderedTable[string, seq[string]]()
+  for k in keys:
+    let i = k.rfind('/')
+    let dir = if i < 0: "" else: k[0 .. i]
+    byDir.mgetOrPut(dir, @[]).add k
+  var out0: seq[string]
+  for dir, ks in byDir:
+    if dir.len == 0 or ks.len < exactBelow: out0.add ks
+    else: out0.add dir
+  out0.sort()
+  # Drop a prefix another prefix already covers.
+  for p in out0:
+    if result.len > 0 and p.startsWith(result[^1]) and result[^1].endsWith("/"):
+      continue
+    if result.len > 0 and result[^1] == p: continue
+    result.add p
+
+proc listScoped(store: ObjectStore, prefixes: seq[string]): Table[string, StoredMeta] =
+  result = initTable[string, StoredMeta]()
+  for p in prefixes:
+    for k, m in store.listMeta(p):
+      result[k] = m
+
+# ---------------------------------------------------------------------------
+# Mutable pages (Publishing-And-Caching §2.5): a render pack re-renders pages
+# the store already holds — listing pages, and entity pages whose finality moved.
+# Under key-existence they would never be rewritten, so the pack names them and
+# they are written AFTER the pointer. A listing page carries
+# `<meta name="bt-head" content="<chain>:<H>[,…]">`; a stored page whose mark is
+# ahead of ours for any chain is left alone, so an older render never replaces a
+# newer listing.
+# ---------------------------------------------------------------------------
+
+proc headMarkIn*(html: string): Table[string, int] =
+  result = initTable[string, int]()
+  # By attribute, not by a literal tag: the renderer adds its own attributes
+  # (`<meta data-hk="7" name="bt-head" content="…" />`), and a literal-prefix
+  # match found no mark on any real page, so nothing was ever guarded.
+  let a = html.find("name=\"bt-head\"")
+  if a < 0: return
+  let tagEnd = html.find('>', a)
+  const c = "content=\""
+  let i = html.find(c, a)
+  if i < 0 or (tagEnd >= 0 and i > tagEnd): return
+  let j = html.find('"', i + c.len)
+  if j < 0: return
+  for part in html[i + c.len ..< j].split(','):
+    let c = part.rfind(':')
+    if c <= 0: continue
+    try: result[part[0 ..< c]] = parseInt(part[c + 1 .. ^1])
+    except ValueError: discard
+
+proc storedIsAhead*(stored, ours: string): bool =
+  ## Is any chain's head in the stored page's mark above ours?
+  let s = headMarkIn(stored)
+  let o = headMarkIn(ours)
+  for chain, h in s:
+    if chain in o and h > o[chain]: return true
+  false
+
 proc publishChain*(store: ObjectStore, treeDir, chain: string,
                    opts: PublishOptions): PublishResult =
   result.chain = chain
   result.resumedFrom = readSyncState(store, chain)
+
+  # ── THE POINTER IS A COMPARE-AND-SET (Publishing-And-Caching §2.5) ────────
+  #
+  # The tick records the stored pointer and its ETag NOW and refuses unless that
+  # is the generation it built on; the flip at the end is conditional on the same
+  # ETag. A concurrent flip therefore fails this run instead of being overwritten
+  # by it — which is how an older render would otherwise roll a chain back.
+  var casEtag = ""
+  if opts.pointerCas:
+    let ck = "d" / chain / "current.json"
+    let (cdata, coutcome, ctag) = store.fetchTagged(ck)
+    case coutcome
+    of foUnreadable:
+      raise newException(PublishError, "cannot read " & ck & " with its ETag; " &
+        "a compare-and-set flip is impossible, so nothing is published")
+    of foAbsent:
+      if opts.baseGeneration.len > 0:
+        raise newException(PublishError, "pointer-cas: " & ck & " is absent but " &
+          "this tree was built on generation '" & opts.baseGeneration & "'")
+    of foFound:
+      var g = ""
+      try: g = parseJson(cdata){"generation"}.getStr
+      except CatchableError: discard
+      if g != opts.baseGeneration:
+        raise newException(PublishError, "pointer-cas: the store's " & ck &
+          " names generation '" & g & "', and this tree was built on '" &
+          opts.baseGeneration & "'. Another writer moved the chain; rebuild on " &
+          "what is there.")
+      casEtag = ctag
 
   # Order the additions by rank; `current.json` is separated out so it is written
   # strictly last, and only after everything it could reference is in place.
@@ -359,7 +728,11 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   # observe N different moments of the store, this observes one. It is taken
   # here, inside the cycle, which is after `publishTree` has the lease — so the
   # one writer permitted to move this chain is the one holding the snapshot.
-  let stored = store.listMeta("")
+  var probe = keys
+  if opts.takeLease: probe.add leaseKey(chain)
+  result.listedPrefixes = listingPrefixes(probe)
+  let stored = listScoped(store, result.listedPrefixes)
+  let regRel = if opts.mergeRegistry: treeRegistryRel(treeDir) else: ""
 
   # ── IS THIS STORE'S ETag AN MD5 OF THE OBJECT? ────────────────────────────
   #
@@ -433,13 +806,24 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   proc item(key, srcPath: string): BulkItem =
     BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key))
 
+  let overwrite = toHashSet(opts.overwritePages)
+  var deferredPages: seq[string]
   for key in keys:
     let cls = classOf(key)
     if cls == ocCurrent:
       currentKey = key           # deferred to the very end
       continue
+    if key in overwrite and stored.hasKey(key):
+      deferredPages.add key      # rewritten after the pointer, guarded
+      continue
     let srcPath = treeDir / key
     if not fileExists(srcPath): continue
+    if key == regRel:
+      # R4: the registry is not written from the tree; it is merged into the
+      # store's under its own lease, at its rank.
+      flush()
+      mergeRegistryUnderLease(store, treeDir, regRel, @[chain], opts, result)
+      continue
 
     let rank = rankOf(cls)
     if rank != batchRank:
@@ -533,7 +917,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   # status — which is the shape of the defect that put a pointer at head 74399
   # over a height map that stopped at 74099.
   if confirmed.len > 0:
-    let after = store.listMeta("")
+    let after = listScoped(store, listingPrefixes(confirmed))
     var bad: seq[string] = @[]
     for k in confirmed:
       let src = treeDir / k
@@ -563,9 +947,33 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
 
   # Step 12: the visibility flip. Everything it can reference is already present.
   if currentKey.len > 0:
-    store.put(currentKey, readFile(treeDir / currentKey))
+    let bytes = readFile(treeDir / currentKey)
+    if opts.pointerCas:
+      let won =
+        if casEtag.len == 0: store.putIfAbsent(currentKey, bytes)
+        else: store.putIfMatch(currentKey, bytes, casEtag)
+      if not won:
+        raise newException(PublishError, "pointer-cas: " & currentKey & " changed " &
+          "after this run read it; another writer flipped the chain. Its content " &
+          "is in place and unreferenced; nothing was overwritten.")
+    else:
+      store.put(currentKey, bytes)
     result.pointersWritten.add currentKey
     result.pointerFlipped = true
+
+  # Mutable pages last: an abort before here leaves the pointer ahead of its
+  # listings until the next tick, never a listing ahead of its data.
+  var batchPages: seq[BulkItem]
+  for key in deferredPages:
+    let ours = readFile(treeDir / key)
+    if headMarkIn(ours).len > 0:
+      let (sd, sok) = store.get(key)
+      if sok and storedIsAhead(sd, ours):
+        result.pagesGuarded.add key
+        continue
+    batchPages.add BulkItem(key: key, srcPath: treeDir / key)
+    result.pagesRewritten.add key
+  if batchPages.len > 0: store.putMany(batchPages)
 
   result.publishedGeneration = readSyncState(store, chain).generation
 
@@ -744,7 +1152,24 @@ proc publishTree*(store: ObjectStore, treeDir: string,
   # Before any write, and before the lease: a refusal here costs nothing, while the
   # same refusal after the first pointer lands has already lost a chain.
   assertNoUnknownGlobalPointer(treeDir)
-  assertRegistryKeepsKnownChains(store, treeDir)
+  if opts.mergeRegistry:
+    # The same merge the write will do, against the registry as it is now, so an
+    # R2/R3 refusal costs nothing. The write re-reads under the registry lease.
+    assertMergedPublishIsScoped(treeDir, chains, opts.declaredGlobals)
+    let rel = treeRegistryRel(treeDir)
+    if rel.len > 0:
+      let (data, outcome) = store.fetch(rel)
+      if outcome == foUnreadable:
+        raise newException(PublishError, "cannot read " & rel & "; refusing to merge")
+      if outcome == foFound:
+        discard mergeRegistryRows(parseJson(data), parseJson(readFile(treeDir / rel)),
+          chains, opts.allowNewChain,
+          proc (c: string): seq[string] = unrecordedTracedRows(treeDir, c))
+      elif not opts.allowNewChain:
+        raise newException(PublishError, "R2: the store holds no " & rel &
+          "; pass --allow-new-chain on the run that is that decision.")
+  else:
+    assertRegistryKeepsKnownChains(store, treeDir)
   assertEveryObjectIsClaimed(treeDir)
   for chain in chains:
     if opts.takeLease and not acquireLease(store, chain, opts.writer):

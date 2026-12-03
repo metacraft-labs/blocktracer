@@ -214,14 +214,6 @@
             "why": "the global index's one writer: it reads each chain's declaration back out of the tree it is exporting, so the index is keyed by what the producer published rather than by what this file assumes"
           },
           {
-            "path": "client/src/viewmodel/address_vm.nim",
-            "why": "builds a sharded path"
-          },
-          {
-            "path": "client/src/viewmodel/chain_vm.nim",
-            "why": "builds a sharded path"
-          },
-          {
             "path": "client/src/viewmodel/search_shapes.nim",
             "why": "reads the ENCODING SET rather than a chain's row, and that is the point: §5's index path has no chain segment, so the browser derives an index key from the query's SHAPE — `identifierEncodingsMatching` over the shared file's `shapes` rule — with no registry in hand at all"
           },

@@ -145,7 +145,13 @@ suite "Combined tree: data plane + client render":
     check fileExists(dist / "robots.txt")
 
 suite "Block-list view renders real data":
-  let html = readFile(dist / Chain / "blocks" / "index.html")
+  # EVERY BLOCK-LIST PAGE, not page 1 alone: page 1 holds the head's grid cell and
+  # older cells have pages of their own (Rendering-And-Delivery §4.4, aligned
+  # cursors), so a block below the head's cell is linked from `/blocks/from/H`.
+  var html = readFile(dist / Chain / "blocks" / "index.html")
+  if dirExists(dist / Chain / "blocks" / "from"):
+    for kind, d in walkDir(dist / Chain / "blocks" / "from"):
+      if kind == pcDir and fileExists(d / "index.html"): html.add readFile(d / "index.html")
   test "every real block hash is linked":
     check allBlockHashes.len >= 3
     for bh in allBlockHashes:

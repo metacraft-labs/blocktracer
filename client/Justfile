@@ -125,7 +125,7 @@ preview-live: export-hydrated replay-engine
 
 # Run the client suites: the static-export round trip, BlockTracer's own
 # ViewModel layer (M12), and the debug route (M8a/M8b).
-test: prepare-recordings test-ct-components-css test-export test-viewmodels test-debug-route test-entry-state test-hydration-tag test-explorer-breadth test-chain-provenance test-chain-reach test-capability-tour test-instruction-listing test-selection-detail test-noir-frame-folding test-frame-identity-jump test-chain-origins test-address-history test-solana-staging test-searchboot
+test: prepare-recordings test-ct-components-css test-export test-render-pack test-viewmodels test-debug-route test-entry-state test-hydration-tag test-explorer-breadth test-chain-provenance test-chain-reach test-capability-tour test-instruction-listing test-selection-detail test-noir-frame-folding test-frame-identity-jump test-chain-origins test-address-history test-solana-staging test-searchboot
 
 # The browser's half of search, run without a browser: `nim js -r`, which is how
 # `searchboot.nim` can be tested at all. Its `importjs` boundary procs make the
@@ -167,6 +167,12 @@ test-export: prepare-recordings
 # from a mock chain and walked exhaustively. Needs no debugger on the Nim path
 # at all — the half of the seam that does is `just viewmodel-seam` in the repo
 # root's Justfile.
+# The render pack's dependency set, PROVEN: every route that changes between two
+# generations is in `routesAffectedBy`, every route in it exists, no sealed list
+# page disappears, and no entity page prints the head (Rendering-And-Delivery §4.4).
+test-render-pack: prepare-recordings
+    {{rq}} nim c -r --mm:orc -d:isServer --hints:off tests/test_render_pack.nim
+
 test-viewmodels: prepare-recordings
     {{rq}} nim c -r --mm:orc --hints:off tests/test_chain_viewmodels.nim
 
