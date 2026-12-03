@@ -40,7 +40,8 @@ import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { withholdNoTerms, assertRefusalsAreClosed, TRACED_OUTCOMES } from './lib/refusal.mjs';
-import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
+import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason }
+  from './lib/snapshot-format.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 
 export class InputRefused extends Error {
@@ -178,16 +179,18 @@ export function computeDelta({ follower, history = null, mirrorDir, instance,
     return keptHashes.has(h);
   });
 
+  // THE FOLLOWER'S FORMAT, not the current one: stamping `@2` over an `@1` file whose old
+  // rows carry no `refusalReason` would claim a guarantee the rows do not meet.
   const snapshot = {
     ...follower,
-    format: SNAPSHOT_FORMAT,
+    format: follower.format ?? SNAPSHOT_FORMAT,
     provenance: { ...follower.provenance,
       firstCapturedAt: history?.provenance?.capturedAt ?? follower.provenance?.firstCapturedAt },
     blocks: keptBlocks,
     transactions: keptRows,
   };
   recountSnapshot(snapshot);
-  assertRefusalsAreClosed(snapshot.transactions);
+  if (requiresRefusalReason(snapshot.format)) assertRefusalsAreClosed(snapshot.transactions);
 
   const head = keptBlocks.length ? keptBlocks[0].number : -1;
   const baseHead = base?.head ?? -1;
