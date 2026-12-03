@@ -149,6 +149,9 @@ test: recordings-test prepare-recordings
     {{rq}} nim c -r --hints:off tests/tchainsnapshot.nim
     {{rq}} nim c -r --hints:off tests/tidentifierencoding.nim
     {{rq}} nim c -r --hints:off tests/tchainprofile.nim
+    # Epoch shards carried forward by path, and the SDK reading through the listing
+    # (Static-Site-Architecture §2.1, amended 2026-12-02).
+    {{rq}} nim c -r --hints:off tests/tepochshards.nim
     # THE TRANSPORT ENCODING OF A PUBLISHED CONTAINER (CCP-6). Its own suite because
     # the property is a RELATION across five modules — the pure policy, the brotli
     # codec, the publication, the producer-side kit and the consumer-side kit — and a
