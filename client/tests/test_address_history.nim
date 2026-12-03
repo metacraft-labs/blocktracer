@@ -134,7 +134,9 @@ suite "an address's chain history below the window":
     let body = renderAddress(r3, Chain, Addr, "")
     ck "Complete history" notin body
     ck "Recorded transactions only — this is not the address" in body
-    ck "recorded 3 blocks of this chain, from block 50 to 100" in body
+    # From the first covered block only: naming the head would change the page of
+    # every address on every publish (Rendering-And-Delivery §4.4, 2026-12-03).
+    ck "records this chain from block 50 (the chain overview says which blocks it holds)" in body
 
   test "CONTROL: a window-only tree whose blocks run unbroken from block 0 IS complete":
     let r4 = newDataRoot("", historyStore(complete = false, history = false,
@@ -148,7 +150,7 @@ suite "an address's chain history below the window":
       heights = """{"0":"0xb000","2":"0xb002"}"""))
     let body = renderAddress(r5, Chain, Addr, "")
     ck "Complete history" notin body
-    ck "recorded 2 blocks of this chain, from block 0 to 2" in body
+    ck "records this chain from block 0 (the chain overview says which blocks it holds)" in body
 
   test "assertion count":
     check asserted == 7 + 6 + 2 + 4 + 2 + 5 + 2 + 2

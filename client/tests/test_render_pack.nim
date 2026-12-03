@@ -1,0 +1,208 @@
+## The render pack's dependency set, PROVEN (Rendering-And-Delivery §4.4).
+##
+## For a generation G and its successor G+1, every route is rendered over both, and:
+##
+##   * every route whose bytes changed, or that appeared, is in `routesAffectedBy(Δ)`;
+##   * every route in `routesAffectedBy(Δ)` exists in G+1;
+##   * no route of G disappears — a sealed list page keeps its address and bytes.
+##
+## Two fixtures, both through the real producer:
+##
+##   aztec   the committed live mainnet capture, cut for G and whole for G+1, so new
+##           blocks, new transactions and a finality move all happen at once;
+##   demo    the synthetic chain, generation 1 → 2 (block 103 and its transaction),
+##           whose blocks link to their parents, so the block page's position line
+##           is exercised (the capture's parents do not resolve as indexed).
+##
+## And the aligned-cursor rules the pack depends on, over a quiet stretch.
+
+import std/[unittest, os, json, tables, strutils, sets, algorithm, sequtils]
+import ../src/ssr
+import ../src/reader
+import ../src/viewutil
+import ../../src/blocktracer/chain/ingest
+import ../../src/blocktracer/demo/generator
+
+let repo = currentSourcePath().parentDir.parentDir.parentDir
+let work = getTempDir() / ("bt-render-pack-" & $getCurrentProcessId())
+removeDir work
+createDir work
+
+proc renderAll(tree: string): Table[string, string] =
+  let r = newDataRoot(tree)
+  for route in staticRoutes(r):
+    let (st, body, _) = renderRoute(r, route)
+    result[route] = $st & "\n" & body
+
+proc pointer(tree, chain: string): JsonNode =
+  parseJson(readFile(tree / "d" / chain / "current.json"))
+
+type GateResult = object
+  changed, added, removed, missing, phantom: seq[string]
+  affected: int
+
+proc gate(a, b, chain: string): GateResult =
+  let ra = renderAll(a)
+  let rb = renderAll(b)
+  let p = pointer(a, chain)
+  let aff = routesAffectedBy(newDataRoot(b), RenderDelta(chain: chain,
+    prevHead: p["head"]["height"].getInt, prevFinalized: p["finalized"]["height"].getInt))
+  let affSet = toHashSet(aff)
+  result.affected = aff.len
+  for k, v in rb:
+    if k notin ra: result.added.add k
+    elif ra[k] != v: result.changed.add k
+  for k in ra.keys:
+    if k notin rb: result.removed.add k
+  for k in result.changed & result.added:
+    if k notin affSet: result.missing.add k
+  for k in aff:
+    if k notin rb: result.phantom.add k
+  result.missing.sort()
+  result.phantom.sort()
+
+# ── fixture 1: the live capture, cut and whole ──────────────────────────────
+
+let fx = repo / "tests" / "fixtures" / "chain-snapshots" / "aztec-mainnet-live"
+proc writeCut(dir: string, cut, finalizedLag: int) =
+  var d = parseJson(readFile(fx / "snapshot.json"))
+  var blocks = newJArray()
+  for b in d["blocks"]:
+    if cut < 0 or b["number"].getInt < cut: blocks.add b
+  var txs = newJArray()
+  for t in d["transactions"]:
+    if cut < 0 or t["blockNumber"].getInt < cut: txs.add t
+  d["blocks"] = blocks
+  d["transactions"] = txs
+  if cut >= 0:
+    for k in ["tip", "replayableTo"]: d["window"][k] = %min(d["window"][k].getInt, cut - 1)
+    d["window"]["finalized"] = %(cut - 1 - finalizedLag)
+  d["counts"] = %*{"blocks": blocks.len, "transactions": txs.len}
+  createDir dir
+  writeFile(dir / "snapshot.json", pretty(d, 1))
+
+suite "the dependency set is proven over a real capture (new blocks, txs, finality)":
+  writeCut(work / "sA", 79_880, 30)
+  writeCut(work / "sB", -1, 0)
+  discard ingestSnapshot(IngestConfig(outDir: work / "A", snapshotDir: work / "sA", generation: "gA"))
+  discard ingestSnapshot(IngestConfig(outDir: work / "B", snapshotDir: work / "sB", generation: "gB"))
+  let g = gate(work / "A", work / "B", "aztec-mainnet")
+
+  test "the delta is not vacuous: pages changed and pages appeared":
+    checkpoint "changed " & $g.changed.len & ", added " & $g.added.len & ", affected " & $g.affected
+    check g.changed.len >= 10
+    check g.added.len >= 50
+
+  test "every changed or new route is in routesAffectedBy":
+    if g.missing.len > 0: checkpoint "missing: " & g.missing[0 ..< min(10, g.missing.len)].join(", ")
+    check g.missing.len == 0
+
+  test "every route in routesAffectedBy exists":
+    if g.phantom.len > 0: checkpoint "phantom: " & g.phantom.join(", ")
+    check g.phantom.len == 0
+
+  test "no route of G disappears: sealed list pages keep their address":
+    if g.removed.len > 0: checkpoint "removed: " & g.removed.join(", ")
+    check g.removed.len == 0
+
+  test "the pack is O(delta), not O(chain)":
+    let routesB = staticRoutes(newDataRoot(work / "B")).len
+    checkpoint "affected " & $g.affected & " of " & $routesB
+    check g.affected * 3 < routesB
+
+# ── fixture 2: the demo chain, generation 1 → 2 ─────────────────────────────
+
+let trace = repo / "fixtures" / "trace" / "noir_space_ship"
+suite "the dependency set is proven where block pages state their position":
+  discard generate(DemoConfig(outDir: work / "D1", seed: "pack",
+    traceFixturePath: trace / "zk_shields.ct", traceSourcesDir: trace / "sources"))
+  discard generate(DemoConfig(outDir: work / "D2", seed: "pack",
+    traceFixturePath: trace / "zk_shields.ct", traceSourcesDir: trace / "sources",
+    generation: "2", extraBlocks: @[103]))
+  let g = gate(work / "D1", work / "D2", "demo")
+
+  test "something changed":
+    check g.changed.len + g.added.len > 0
+
+  test "every changed or new route is in routesAffectedBy":
+    if g.missing.len > 0: checkpoint "missing: " & g.missing.join(", ")
+    check g.missing.len == 0
+
+  test "every route in routesAffectedBy exists, and none disappeared":
+    if g.phantom.len > 0: checkpoint "phantom: " & g.phantom.join(", ")
+    if g.removed.len > 0: checkpoint "removed: " & g.removed.join(", ")
+    check g.phantom.len == 0 and g.removed.len == 0
+
+  test "only the addresses the NEW transactions touch have pages that changed":
+    # The demo rewrites every address index under the new generation, so the
+    # pack's address rule over-approximates here; this asks the stronger thing
+    # directly — an untouched address's pages are byte-identical.
+    # Touched = every address-shaped identifier in the new transactions' published
+    # facts (roles, edges, logs): over-generous, so a stray below is a real one.
+    var touched = initHashSet[string]()
+    for route in g.added:
+      if "/tx/" notin route or route.endsWith("/debug"): continue
+      let tx = route.split('/')[3]
+      for p in walkDirRec(work / "D2" / "d" / "demo" / "tx"):
+        if p.endsWith(tx & ".json"):
+          let raw = readFile(p)
+          var k = raw.find("0x")
+          while k >= 0:
+            var e = k + 2
+            while e < raw.len and raw[e] in HexDigits: inc e
+            if e - k == 42: touched.incl raw[k ..< e].toLowerAscii
+            k = raw.find("0x", e)
+    checkpoint "touched: " & $touched
+    var stray: seq[string]
+    for route in g.changed:
+      if "/address/" in route and route.split('/')[3] notin touched: stray.add route
+    if stray.len > 0: checkpoint "untouched address pages changed: " & stray.join(", ")
+    check stray.len == 0
+
+  test "a block page states its height, never the head's":
+    let r = newDataRoot(work / "D2")
+    var sawPosition = false
+    for route in staticRoutes(r):
+      if "/block/" notin route: continue
+      let body = renderRoute(r, route).body
+      check " of " & $chainInfo(r, "demo").headHeight & "." notin body
+      let i = body.find("class=\"pagerwhere\">")
+      let where = (if i < 0: "" else: body[i ..< min(body.len, i + 120)])
+      if "\">Height " in where and "oldest" notin where: sawPosition = true
+    check sawPosition
+
+# ── the aligned-cursor rules ────────────────────────────────────────────────
+
+suite "aligned cursors: sealed pages on the block grid, empty cells skipped":
+  let r = newDataRoot(work / "B")
+  let info = chainInfo(r, "aztec-mainnet")
+
+  test "every block-list cursor sits on the grid, and page 1 ends at its cell":
+    var p = blocksFrom(r, info, -1)
+    check p.rows[^1].height mod BlockPageSize == 0 or not p.hasMore
+    while p.hasMore:
+      check p.nextFrom mod BlockPageSize == BlockPageSize - 1
+      p = blocksFrom(r, info, p.nextFrom)
+
+  test "a transaction page holds every transaction of its cell, and only those":
+    var p = txsFrom(r, info, -1)
+    var pages = 0
+    while p.hasMore:
+      check p.nextFrom mod TxPageSize == TxPageSize - 1
+      p = txsFrom(r, info, p.nextFrom)
+      inc pages
+      check p.rows.len > 0                       # an empty cell is never linked
+      check p.fromHeight div TxPageSize == p.toHeight div TxPageSize
+    check pages >= 1
+
+  test "the bound: a page is at most a cell of blocks' transactions":
+    var p = txsFrom(r, info, -1)
+    var maxPerBlock = 0
+    for h in blockHashes(r, info):
+      maxPerBlock = max(maxPerBlock, readBlockDetail(r, info, h).transactions.len)
+    while true:
+      check p.rows.len <= TxPageSize * maxPerBlock
+      if not p.hasMore: break
+      p = txsFrom(r, info, p.nextFrom)
+
+removeDir work

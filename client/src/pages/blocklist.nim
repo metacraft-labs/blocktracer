@@ -57,9 +57,13 @@ proc blockListPage*(chain: string, info: ChainInfo, page: BlockPage,
         tdiv(class = "eyebrow"): text "Blocks"
         h1(class = "h1"): text chain & " blocks"
         p(class = "lead"):
-          text "Newest first, from generation "
-          span(class = "mono"): text info.generation
-          text ". Paging walks backwards by block number, so a page's address "
+          # The generation only on the FIRST page: a sealed page's bytes must
+          # not change when the chain grows (Rendering-And-Delivery §4.4).
+          if atHead:
+            text "Newest first, from generation "
+            span(class = "mono"): text info.generation
+            text ". "
+          text "Paging walks backwards by block number, so a page's address "
           text "does not shift when the chain grows."
 
         raw degraded.notice(degradation, note)

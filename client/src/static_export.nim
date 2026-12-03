@@ -42,8 +42,10 @@ import debugger/replay_engine
 import components/layout   # `SearchBundle`/`SettingsBundle` — the URLs those <script>s name
 
 const
-  OutputDir = "dist"
   DefaultSeed = "blocktracer-demo-0"
+
+var OutputDir = "dist"
+  ## `dist` for a whole-site export; the pack's `--out` in pack mode.
 
 # ── the deployment descriptor's data origins, at the composition root ───────
 #
@@ -655,13 +657,31 @@ proc installSettingsBundle() =
   echo "  + settings bundle: " & SettingsBundle & " (" &
     $(getFileSize(built) div 1024) & " KB)"
 
-proc generateSitemap(routes: seq[string]) =
-  var xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-  xml.add "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+proc urlsetXml(routes: seq[string]): string =
+  result = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  result.add "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
   for route in routes:
-    xml.add "  <url><loc>" & SiteDomain & route & "</loc></url>\n"
-  xml.add "</urlset>\n"
-  writeFile(OutputDir / "sitemap.xml", xml)
+    result.add "  <url><loc>" & SiteDomain & route & "</loc></url>\n"
+  result.add "</urlset>\n"
+
+proc writeSitemapFiles(files: OrderedTable[string, seq[string]], only: HashSet[string]) =
+  ## S1 (Rendering-And-Delivery §4.4): `sitemap.xml` is an INDEX of per-chain,
+  ## per-epoch files, never one file — the single file had grown to 288,187 URLs,
+  ## nearly six times the protocol's 50,000. A sealed epoch's file never changes, so
+  ## a pack writes only the files it touched (`only`; empty = all) plus the index.
+  var index = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  index.add "<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+  for file, routes in files:
+    doAssert routes.len <= 50_000, file & " holds " & $routes.len & " URLs"
+    index.add "  <sitemap><loc>" & SiteDomain & "/" & file & "</loc></sitemap>\n"
+    if only.len == 0 or file in only:
+      ensureDir(parentDir(OutputDir / file))
+      writeFile(OutputDir / file, urlsetXml(routes))
+  index.add "</sitemapindex>\n"
+  writeFile(OutputDir / "sitemap.xml", index)
+
+proc generateSitemap(r: DataRoot) =
+  writeSitemapFiles(sitemapFiles(r), initHashSet[string]())
 
 proc generateRobots() =
   writeFile(OutputDir / "robots.txt",
@@ -1049,13 +1069,67 @@ proc exportSite() =
   # route is not SUBMITTED (SEO-And-Crawl-Budget.md §5). The debug route is the
   # transaction's content at a second address, so a sitemap entry for it would
   # invite a crawler to fetch a duplicate and be told not to index it.
-  generateSitemap(sitemapRoutes(root))
+  generateSitemap(root)
   generateRobots()
 
   let elapsed = epochTime() - startTime
   echo "\nExported " & $rendered & " client pages over the demo data tree in " &
     formatFloat(elapsed, ffDecimal, 2) & "s -> " & OutputDir & "/"
 
+proc exportPack(manifestPath, dataDir, outDir: string) =
+  ## THE RENDER PACK (Rendering-And-Delivery §4.4): render exactly
+  ## `routesAffectedBy(Δ)` over the chain's data tree into `outDir`, plus the
+  ## sitemap files those routes fall in and the sitemap index, and write
+  ## `outDir/_pack/declared-globals.txt` — the whole-site keys this pack carries,
+  ## which the publisher's R5 admits and refuses every other one
+  ## (Publishing-And-Caching §2.5).
+  let m = parseJson(readFile(manifestPath))
+  let delta = RenderDelta(chain: m["chain"].getStr,
+    prevHead: m{"prevHead"}.getInt(-1), prevFinalized: m{"prevFinalized"}.getInt(-1))
+  OutputDir = outDir
+  ensureDir(OutputDir)
+  let root = newDataRoot(dataDir)
+  enableSingletonJsonCache()
+  let cssBytes = siteCss()
+  let cssName = ($secureHash(cssBytes)).toLowerAscii[0 ..< 16] & ".css"
+  ensureDir(OutputDir / "_a")
+  writeFile(OutputDir / "_a" / cssName, cssBytes)
+  useExternalCss("/_a/" & cssName)
+  var declared = @["_a/" & cssName, "sitemap.xml"]
+  var rendered = 0
+  var pages: seq[string]       # every page this pack rendered: the publisher
+                               # overwrites the ones the store already holds
+  let routes = routesAffectedBy(root, delta)
+  for route in routes:
+    let (status, body, _) = renderRoute(root, route)
+    if status != 200:
+      echo "  ! " & route & " (status " & $status & ")"
+      continue
+    writeCleanUrl(route, body)
+    pages.add (if route == "/": "index.html" else: route.strip(chars = {'/'}) & "/index.html")
+    inc rendered
+    let seg = route.strip(chars = {'/'}).split('/')[0]
+    if seg != delta.chain:
+      declared.add (if route == "/": "index.html" else: route.strip(chars = {'/'}) & "/index.html")
+  let files = sitemapFiles(root)
+  let touched = sitemapFilesOf(root, routes)
+  writeSitemapFiles(files, touched)
+  for f in touched: declared.add f
+  ensureDir(OutputDir / "_pack")
+  writeFile(OutputDir / "_pack" / "declared-globals.txt", declared.join("\n") & "\n")
+  writeFile(OutputDir / "_pack" / "pages.txt", pages.join("\n") & "\n")
+  echo $(%*{"chain": delta.chain, "routes": routes.len, "rendered": rendered,
+            "sitemapFiles": touched.len, "declaredGlobals": declared.len})
+
 when isMainModule:
-  echo "Building BlockTracer static site -> " & OutputDir & "/"
-  exportSite()
+  let args = commandLineParams()
+  let i = args.find("--routes-affected-by")
+  if i >= 0:
+    proc val(flag: string): string =
+      let k = args.find(flag)
+      if k < 0 or k + 1 >= args.len: quit("pack mode needs " & flag, 2)
+      args[k + 1]
+    exportPack(args[i + 1], val("--data"), val("--out"))
+  else:
+    echo "Building BlockTracer static site -> " & OutputDir & "/"
+    exportSite()

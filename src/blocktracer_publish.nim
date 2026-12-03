@@ -40,6 +40,9 @@
 ##                           at start (If-None-Match when it was absent)
 ##   --base-generation G     with --pointer-cas: the generation this tree built
 ##                           on; the run refuses unless the store still names it
+##   --overwrite-pages F     the pages a render pack re-rendered (one key per line):
+##                           written after the pointer even when present, and a
+##                           page whose stored `bt-head` mark is ahead is skipped
 ##   --recover-own-lease     before taking leases, delete this writer's OWN dead
 ##                           chain and registry leases (writer id
 ##                           `<unit>@<machine-id>:<boot-id>:<pid>[:<nonce>]`);
@@ -132,10 +135,13 @@ proc main() =
       for ln in readFile(v).splitLines():
         if ln.strip().len > 0: opts.declaredGlobals.add ln.strip()
     of "base-generation": opts.baseGeneration = v
+    of "overwrite-pages":
+      for ln in readFile(v).splitLines():
+        if ln.strip().len > 0: opts.overwritePages.add ln.strip()
     else: discard
   const valueFlags = ["tree", "t", "backend", "b", "dest", "d", "bucket",
                       "endpoint", "prefix", "chain", "c", "writer", "w",
-                      "declared-globals", "base-generation"]
+                      "declared-globals", "base-generation", "overwrite-pages"]
   var recoverOwn = false
   var p = initOptParser()
   for kind, key, val in p.getopt():
@@ -204,6 +210,9 @@ proc main() =
       if r.registryMerged:
         echo "  registry merged         : ", (if r.registryWritten: "written" else: "unchanged")
       echo "  listed prefixes         : ", r.listedPrefixes.len
+      if r.pagesRewritten.len + r.pagesGuarded.len > 0:
+        echo "  pages rewritten         : ", r.pagesRewritten.len
+        echo "  pages guarded (newer)   : ", r.pagesGuarded.len
       if r.haltedBeforePointer:
         echo "  HALTED before pointer flip (content is in place, not yet visible)"
       if r.determinismIncidents.len > 0:

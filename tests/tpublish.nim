@@ -913,3 +913,55 @@ suite "§2.5 — a writer may recover only its OWN, provably dead lease":
     check store.putIfAbsent(leaseKey("aztec"), "publisher-4242\n")
     check not recoverOwnLease(store, "aztec", me, "bootA", alive)
     check store.exists(leaseKey("aztec"))
+
+suite "§2.5 — mutable pages: rewritten after the pointer, guarded by bt-head":
+  let tree = tmp("pages-tree")
+  genGen1(tree, seed)
+  let store = newLocalObjectStore(tmp("pages-store"))
+  discard publishTree(store, tree, defaultOptions())
+  proc page(mark: string, body: string): string =
+    # The RENDERER'S shape, attribute order and `data-hk` included — a hand-written
+    # `<meta name=… content=…>` let a literal-prefix parser pass here and guard
+    # nothing on a real page.
+    "<html><head>" & (if mark.len > 0: "<meta data-hk=\"7\" name=\"bt-head\" content=\"" & mark & "\" />" else: "") &
+      "</head><body>" & body & "</body></html>"
+  let listKey = "demo/blocks/index.html"
+  let entityKey = "demo/block/0xabc/index.html"
+  createDir tree / "demo" / "blocks"
+  createDir tree / "demo" / "block" / "0xabc"
+
+  test "the mark is read, and only a stored mark AHEAD of ours wins":
+    check headMarkIn(page("a:5,b:7", ""))["b"] == 7
+    check storedIsAhead(page("demo:9", ""), page("demo:8", ""))
+    check not storedIsAhead(page("demo:8", ""), page("demo:9", ""))
+    check not storedIsAhead(page("", ""), page("demo:9", ""))
+
+  test "without overwritePages, a present page is skipped — the defect, stated":
+    store.put(listKey, page("demo:100", "old"))
+    writeFile(tree / listKey, page("demo:103", "new"))
+    discard publishTree(store, tree, defaultOptions())
+    check "old" in store.get(listKey).data
+
+  test "with it, an older stored listing is rewritten after the pointer":
+    var o = defaultOptions()
+    o.overwritePages = @[listKey]
+    let res = publishTree(store, tree, o)[0]
+    check listKey in res.pagesRewritten
+    check "new" in store.get(listKey).data
+
+  test "a NEWER stored listing is left alone (a stale render cannot roll it back)":
+    store.put(listKey, page("demo:110", "newest"))
+    var o = defaultOptions()
+    o.overwritePages = @[listKey]
+    let res = publishTree(store, tree, o)[0]
+    check listKey in res.pagesGuarded
+    check "newest" in store.get(listKey).data
+
+  test "an entity page with no mark (finality moved) is rewritten":
+    store.put(entityKey, page("", "Unfinalized"))
+    writeFile(tree / entityKey, page("", "Finalized"))
+    var o = defaultOptions()
+    o.overwritePages = @[entityKey]
+    discard publishTree(store, tree, o)
+    check "Finalized" in store.get(entityKey).data and
+          "Unfinalized" notin store.get(entityKey).data
