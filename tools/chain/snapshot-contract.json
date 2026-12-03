@@ -525,6 +525,8 @@
         "parentArchiveRoot": {"required": true, "access": "required",
                               "holds": "the predecessor link this chain names its parent by; a chain whose predecessor link has another name states it here under this member"},
         "transactions": {"required": true, "access": "required", "holds": "the identifiers this block settled"},
+        "archiveRoot": {"required": false, "access": "optional",
+                        "holds": "this block's own archive root, on a chain whose `parentArchiveRoot` names the parent by ARCHIVE ROOT rather than by hash (Aztec): the reader publishes as the parent the block whose `archiveRoot` that is, and keeps the stated value when no block in the capture has it"},
         "timestamp": {"required": false, "access": "optional",
                       "holds": "unix seconds; a block with none contributes nothing to the published coverage span rather than an invented date"},
         "systemTransactions": {"required": false, "access": "optional", "enforcedBy": "S5-SYSTEM-TRANSACTIONS",
