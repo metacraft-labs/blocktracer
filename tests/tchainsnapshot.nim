@@ -2435,3 +2435,43 @@ suite "the recorder executable's digest is part of the trace address":
 
   test "assertion count":
     expectCount(4 + 3)
+
+# ───────────────────────────────────────────────────────────────────────────
+suite "an Aztec block's parent is a BLOCK HASH, resolved within the capture":
+  asserted = 0
+  # `parentArchiveRoot` holds Aztec's parent ARCHIVE ROOT (Ethereum's and Sui's
+  # producers put the parent hash there). Published verbatim it named no block,
+  # and every block page of the live site read "the oldest block this generation
+  # indexes" — 403 of 403 pages of this capture.
+  let outDir = tempOut("parents")
+  discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: liveMainnet,
+                                      generation: "1", scope: isFull))
+  let snap = parseJson(readFile(liveMainnet / "snapshot.json"))
+  var hashAt = initTable[int, string]()
+  for b in snap["blocks"]: hashAt[b["number"].getInt] = b["hash"].getStr
+  let lowest = toSeq(hashAt.keys).min
+
+  test "every block but the oldest names the block below it as its parent":
+    var linked, oldest = 0
+    for h, hash in hashAt:
+      let d = parseJson(readFile(outDir / "d" / "aztec-mainnet" / "block" / hash & ".json"))
+      if h == lowest:
+        inc oldest
+        # Its parent is outside the capture: nothing to resolve it to, so the
+        # producer's own value is kept rather than invented.
+        ck d["parentHash"].getStr == snap["blocks"].getElems.filterIt(
+             it["number"].getInt == h)[0]["parentArchiveRoot"].getStr
+      else:
+        if d["parentHash"].getStr == hashAt[h - 1]: inc linked
+    ck oldest == 1
+    ck linked == hashAt.len - 1
+
+  test "MUTATION BITE: the raw field names no block in the capture":
+    var resolvable = 0
+    for b in snap["blocks"]:
+      if b["parentArchiveRoot"].getStr in toSeq(hashAt.values): inc resolvable
+    ck resolvable == 0
+
+  test "assertion count":
+    expectCount(4)
+  removeDir outDir
