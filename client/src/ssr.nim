@@ -7,8 +7,10 @@
 
 import std/[options, strutils, sets, json, tables, algorithm, sequtils]
 import reader
-import blocktracer_client/entities   # blockRefsNewestFirst, for the render pack
-import blocktracer_client/paths      # epochOf, for the sitemap partition
+# The Client SDK through its facade, never an internal: ci/test/client-sdk-boundary.sh
+# refuses `blocktracer_client/<module>` from a consumer. Wanted here for
+# `blockRefsNewestFirst` (the render pack) and `epochOf` (the sitemap partition).
+import blocktracer_client
 import viewutil
 # THE TWO FORMS. `staticRoutes` places identifiers in ROUTES, which are KEY
 # positions, while the lists it reads them from are object BODIES, which carry
