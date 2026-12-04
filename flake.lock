@@ -37,17 +37,17 @@
     "aztec-avm-runtime": {
       "flake": false,
       "locked": {
-        "lastModified": 1794598379,
-        "narHash": "sha256-i6+kwR/fZEWtCZZtPfAzEr1oxZgq9eJokoRRVTV9RoQ=",
+        "lastModified": 1795723481,
+        "narHash": "sha256-YhPMs3thIT8Iqq6MnwMg/533gyZegC2R0nMKZSNCetI=",
         "owner": "metacraft-labs",
         "repo": "aztec-avm-runtime",
-        "rev": "9e9ba381fd85b65dcf048ba91a5dec6638ab2dd1",
+        "rev": "abd5aadee533f80e4589f7887b1b10eeb9c6dda3",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "aztec-avm-runtime",
-        "rev": "9e9ba381fd85b65dcf048ba91a5dec6638ab2dd1",
+        "rev": "abd5aadee533f80e4589f7887b1b10eeb9c6dda3",
         "type": "github"
       }
     },
@@ -105,17 +105,17 @@
     "codetracer-cairo-recorder": {
       "flake": false,
       "locked": {
-        "lastModified": 1793597777,
-        "narHash": "sha256-JIyGPrx5EOFUNUpR7sTN4bj8k0nte0v3+i1fEikd2f8=",
+        "lastModified": 1795750685,
+        "narHash": "sha256-RDbFMXyksF4RM4n2R8lxEFw/l4ZzWU2f83CF0bwOSyE=",
         "owner": "metacraft-labs",
         "repo": "codetracer-cairo-recorder",
-        "rev": "9f6838695be7eb4359ef23b5679ccaed7279f843",
+        "rev": "769c7223505747a9228af5305d00bf30929cb7e5",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "codetracer-cairo-recorder",
-        "rev": "9f6838695be7eb4359ef23b5679ccaed7279f843",
+        "rev": "769c7223505747a9228af5305d00bf30929cb7e5",
         "type": "github"
       }
     },
@@ -207,17 +207,17 @@
     "codetracer-solana-recorder": {
       "flake": false,
       "locked": {
-        "lastModified": 1794513487,
-        "narHash": "sha256-zQJTJs5NCn8NicVp0hvRBF6LmGfkyTM4B3Ob5YuNQRY=",
+        "lastModified": 1795686414,
+        "narHash": "sha256-eFv+X/CUop1PDhuxwPF5JnOJvp1kcQxCbHsP8VJkEG4=",
         "owner": "metacraft-labs",
         "repo": "codetracer-solana-recorder",
-        "rev": "5e09402fd8ffc6783062ab3a049f0b910abcaf29",
+        "rev": "ef52f8ed6a77df5d3efb9cdcdd385cf170e34a6e",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "codetracer-solana-recorder",
-        "rev": "5e09402fd8ffc6783062ab3a049f0b910abcaf29",
+        "rev": "ef52f8ed6a77df5d3efb9cdcdd385cf170e34a6e",
         "type": "github"
       }
     },

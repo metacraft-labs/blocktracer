@@ -237,6 +237,12 @@ const CONDITIONS = Object.freeze({
   // before it will use it. See `STORE_ANSWERS_MEANING_NO_BODY`.
   'node-pruned-and-store-does-not-hold-it': 'body-unavailable',
   'driver-wrote-no-container': 'no-container-written',
+  // A PROCESS THAT DIED IS NOT A RUNTIME THAT DECLINED. `runtime-refused` asserts the
+  // runtime refused BY NAME; a driver killed by a signal, or exiting non-zero having said
+  // nothing classifiable, established that it ran and not that it judged. Mapping it onto
+  // `runtime-refused` publishes a judgement the runtime never made — the same one-clause
+  // observation onto two-clause claim that `instruction-unimplemented` was added to stop.
+  'driver-died-without-declining': 'runtime-crashed',
   'beyond-this-run-budget': 'not-attempted',
   // ── THREE CONDITIONS, ONE REASON, AND THAT IS THE POINT OF THE INDIRECTION ──────────
   //
@@ -334,6 +340,19 @@ const REASON_FOR_RUNTIME_CLASS = Object.freeze({
   SettledTransactionNotFound: 'body-unavailable',
   MissingContractArtifact: 'artifact-unresolvable',
   SettlingBlockUnavailable: 'prestate-unavailable',
+  // NOT A REFUSAL, AND THE ONE CLASS HERE THAT SAYS SO. aztec-avm-runtime's
+  // `replay/tools/runtime_crash_guard.mjs` (from 6c28eb93, #25) is the driver's first
+  // import. It supervises the driver as a child and prints this class when that child
+  // is killed by a signal, so the name reports a crash, not a decline. `decideOutcome`
+  // routes it through rule 2a, so the row reads the same as a signal death seen
+  // directly. This entry is for the callers that map a class on their own
+  // (`capture-chain.mjs`).
+  RuntimeCrashed: 'runtime-crashed',
+  // aztec-avm-runtime `replay/src/historical_state.ts` (from abd5aade, #26), kind
+  // 'replay-l1-to-l2-message-read-unanswerable'. The execution read the L1->L2 message
+  // tree, which the runtime cannot seed. Before #26 the same transactions were published
+  // as divergent traces. `decideOutcome` gives the row its own sentence, naming the leaf.
+  L1ToL2MessageReadUnanswerable: 'l1-to-l2-message-unseedable',
 });
 
 /** Which reason a runtime error class produces. Never throws: an unrecognised class is

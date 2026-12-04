@@ -18,13 +18,19 @@
 // everything could not pass them all — the shape
 // `snapshot-from-ingest-selftest.mjs`'s header had to be corrected into.
 
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import { planRange, checkIdentity, highestCovered, CHAIN_ENDPOINTS, EXIT_CAUGHT_UP }
   from './follow-to-tip.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
 
 // Reconciled against the arms actually run, not maintained by hand: a short
 // tally is a finding, and editing the expected number to match a short run is
 // how a suite goes quiet.
-const BASE_ARMS = 23;
+const BASE_ARMS = 34;
 
 let ran = 0, failed = 0;
 const ok = (name, cond, detail = '') => {
@@ -112,8 +118,11 @@ console.log('follow-to-tip-selftest');
     c.ok === true && c.record === null, JSON.stringify(c));
 }
 {
-  // The testnet restart, as retired-networks.json measured it: the node moved to
-  // nodeVersion 6.0.0 / rollupVersion 679261766 under the SAME slug.
+  // The testnet restart, as it was measured on 2026-10-28: the node moved to
+  // nodeVersion 6.0.0 / rollupVersion 679261766 under the SAME slug. The
+  // attribution used to name `retired-networks.json`, which no longer carries
+  // the entry — the live deployment is in `chain-identity.json` and the slug
+  // reuse is why; the measurement itself is unchanged.
   const c = checkIdentity({ l1ChainId: 11155111, rollupVersion: 1 },
                           { l1ChainId: 11155111, rollupVersion: 679261766 });
   ok('a changed rollupVersion is REFUSED even when the tip is higher',
@@ -142,34 +151,149 @@ console.log('follow-to-tip-selftest');
 //
 // THE TABLE REPLACED A RULE, and the rule is what these arms are really about.
 // The URL used to be derived from the slug, which is correct only while every
-// slug is a drpc hostname — and the live rollups needed slugs of their own, so
-// it stopped being correct. A guess that RESOLVES is the dangerous case: it
+// slug is a drpc hostname. A guess that RESOLVES is the dangerous case: it
 // produces a well-formed ledger, snapshot and generation describing the wrong
 // chain under this name, and nothing downstream can tell.
 {
-  ok('both live slugs are known',
-    CHAIN_ENDPOINTS['aztec-v6'] === 'https://aztec.drpc.org'
-    && CHAIN_ENDPOINTS['aztec-testnet-v6'] === 'https://aztec-testnet.drpc.org',
+  ok('both live chains are known, under the canonical names',
+    CHAIN_ENDPOINTS['aztec'] === 'https://aztec.drpc.org'
+    && CHAIN_ENDPOINTS['aztec-testnet'] === 'https://aztec-testnet.drpc.org',
     JSON.stringify(CHAIN_ENDPOINTS));
 }
 {
-  // The hazard this table exists for: a v6 slug must NOT be turned into a
-  // hostname, because `aztec-testnet-v6.drpc.org` is not one.
-  ok('a v6 slug does not name its own host',
-    !Object.keys(CHAIN_ENDPOINTS).some((c) => CHAIN_ENDPOINTS[c].includes(`${c}.drpc.org`) && c.endsWith('-v6')),
-    JSON.stringify(CHAIN_ENDPOINTS));
+  // The table is exactly the live set. An extra entry is not harmless: a slug
+  // nobody publishes is a slug a dispatch can typo its way into, and the
+  // tip-regression check cannot save a chain that has no ledger yet.
+  ok('the table carries no slugs beyond the two live chains',
+    Object.keys(CHAIN_ENDPOINTS).sort().join(',') === 'aztec,aztec-testnet',
+    Object.keys(CHAIN_ENDPOINTS).sort().join(','));
 }
 {
-  // The retired slugs keep a mapping deliberately: an operator may still aim a
-  // tool at them, and the refusal that should stop a FOLLOWER is the
-  // tip-regression one, which is about the data rather than about a hostname.
-  ok('the retired slugs are still mapped, so the refusal comes from the data',
-    typeof CHAIN_ENDPOINTS['aztec'] === 'string'
-    && typeof CHAIN_ENDPOINTS['aztec-testnet'] === 'string');
+  // The v6-suffixed names were this table's previous answer to a problem that
+  // is now solved differently — the retired corpora are discarded, so the
+  // canonical names are free. Asserted so a revert cannot reintroduce them
+  // quietly alongside the canonical pair.
+  ok('the superseded v6 slugs are gone',
+    CHAIN_ENDPOINTS['aztec-v6'] === undefined
+    && CHAIN_ENDPOINTS['aztec-testnet-v6'] === undefined);
 }
 {
   ok('an unknown slug has no endpoint, so the tool must be given one',
     CHAIN_ENDPOINTS['aztec-whatever'] === undefined);
+}
+
+// ── `--start-at`: WHERE A FRESH LEDGER BEGINS ─────────────────────────────────
+//
+// A fresh ledger planned 1..maxBlocks, which is right for a chain published
+// from genesis and wrong for a tip-follower. Measured 2026-11-26: heads 60,001
+// (`aztec`) and 69,177 (`aztec-testnet`); at 150 blocks per 15-minute cycle
+// against chains advancing 5,700 and 3,800 a day, a walk from 1 reaches the tip
+// in ~6.9 and ~6.5 days, and every block of that walk is outside the replayable
+// window, so it publishes tens of thousands of rows that can never carry a
+// trace before the first debuggable transaction appears.
+{
+  const p = planRange({ highest: null, head: 69177, maxBlocks: 150, startAt: 69000 });
+  ok('a fresh ledger begins where --start-at says',
+    p.kind === 'range' && p.from === 69000 && p.to === 69149, JSON.stringify(p));
+  // THE CONTROL, so the arm above is not passing because the planner ignores
+  // the whole call: the SAME head and maxBlocks with no --start-at must still
+  // plan from 1.
+  const d = planRange({ highest: null, head: 69177, maxBlocks: 150 });
+  ok('…and without it a fresh ledger still begins at 1',
+    d.kind === 'range' && d.from === 1 && d.to === 150, JSON.stringify(d));
+  // The range stays clamped to the head, so a start inside the last maxBlocks
+  // does not plan past the tip.
+  const c = planRange({ highest: null, head: 69177, maxBlocks: 150, startAt: 69100 });
+  ok('…and the range is still clamped to the head',
+    c.kind === 'range' && c.from === 69100 && c.to === 69177, JSON.stringify(c));
+}
+{
+  // A COVERED LEDGER REFUSES IT RATHER THAN IGNORING IT. Ignoring is the
+  // dangerous reading: the operator believes they chose where the publish
+  // begins and it begins at highest+1 instead.
+  const p = planRange({ highest: 500, head: 69177, maxBlocks: 150, startAt: 69000 });
+  ok('--start-at on a ledger that already covers something is REFUSED',
+    p.kind === 'refused' && p.reason === 'start-at-on-covered-ledger', JSON.stringify(p));
+  ok('…and the message names both the flag\'s height and the coverage it collides with',
+    p.message.includes('69000') && p.message.includes('500'), p.message);
+  // AND THE CONTROL: the same covered ledger with no flag proceeds normally,
+  // so the refusal is about the flag and not about the coverage.
+  const d = planRange({ highest: 500, head: 69177, maxBlocks: 150 });
+  ok('…while the same covered ledger with no flag plans 501..650',
+    d.kind === 'range' && d.from === 501 && d.to === 650, JSON.stringify(d));
+}
+{
+  // ABOVE THE HEAD IS A REFUSAL, because the alternative is an empty range on
+  // a still-fresh ledger reported as success.
+  const p = planRange({ highest: null, head: 100, maxBlocks: 150, startAt: 101 });
+  ok('--start-at above the endpoint head is REFUSED',
+    p.kind === 'refused' && p.reason === 'start-at-above-head', JSON.stringify(p));
+  // Malformed values are a USAGE error, which is a different exit code and a
+  // different fix from either refusal above.
+  const u = planRange({ highest: null, head: 100, maxBlocks: 150, startAt: 0 });
+  ok('…and a non-positive --start-at is a usage error, not a refusal',
+    u.kind === 'usage' && u.message.includes('--start-at'), JSON.stringify(u));
+}
+
+// ── THE TABLE IS COMPARED AGAINST THE OBITUARY, BECAUSE THIS IS THE MISTAKE
+//    THAT WAS ACTUALLY MADE ───────────────────────────────────────────────────
+//
+// `tools/chain/retired-networks.json` says, per CHAIN SLUG, that the network
+// which would serve a repair is gone, and twelve render sites read it through
+// `isRetiredNetwork(chain)` — the slug is all they are handed. `aztec` and
+// `aztec-testnet` were listed there from 2026-10-28, and the same two slugs are
+// the ones this table now points at the LIVE rollups. Nothing in the tree
+// objected, because no check had ever compared the two files.
+//
+// The symptom would not have been a crash. Every row the follower published
+// would have rendered "No trace was recorded for this execution, and none can
+// be now" — `akStranded` — on a chain that was up, inside its replayable
+// window, with the repair one dispatch away. A silent, sitewide, false claim on
+// the whole production corpus.
+//
+// THE TWO GATES OVERLAP NOW AND THIS ONE IS STILL NOT REDUNDANT.
+// `retired_networks.nim` fails the BUILD when a retired slug also appears in
+// `chain-identity.json` — the stronger refusal. It used to cover only
+// `aztec-testnet`, because an entry in that file is a dated decode MEASUREMENT
+// and none had been taken against Aztec mainnet; mainnet's was taken on
+// 2026-11-26 and the entry followed, so the build gate now binds both live
+// slugs. (That sentence is corrected rather than left standing: a comment
+// overstating a gate's reach is worse than one understating it.)
+//
+// WHAT THIS ARM STILL COVERS ALONE: it compares the obituary against the
+// FOLLOWER'S OWN endpoint table rather than against the decode registry, so it
+// binds a chain the follower tracks BEFORE anyone has measured a decode for it
+// — which is the state every new chain starts in, and the state both Aztec
+// chains were in a day ago.
+{
+  const retiredPath = join(here, 'retired-networks.json');
+  const retired = JSON.parse(readFileSync(retiredPath, 'utf8'));
+  // NOT VACUOUS: a parse that produced no entries would pass the overlap arm
+  // while measuring nothing, which is the shape a registry gate fails in.
+  const retiredChains = (retired.networks ?? []).map((n) => n.chain);
+  ok('the obituary parses and names at least one chain, so the overlap arm has a subject',
+    retired.format === 'blocktracer/retired-networks@1' && retiredChains.length > 0,
+    `${retired.format} / ${JSON.stringify(retiredChains)}`);
+
+  const followed = Object.keys(CHAIN_ENDPOINTS);
+  const overlap = followed.filter((c) => retiredChains.includes(c));
+  ok('no chain this follower tracks is listed as retired',
+    overlap.length === 0,
+    `overlap=${JSON.stringify(overlap)} followed=${JSON.stringify(followed)} `
+    + `retired=${JSON.stringify(retiredChains)}`);
+
+  // AND THE CONTROL, so the arm above is not passing because the comparison
+  // never finds anything. It must be INDEPENDENT of the real overlap — the
+  // first draft was `retiredChains.concat(followed).filter(...)`, which is a
+  // second copy of the arm above and went red with it under the mutation,
+  // proving nothing. This one feeds the expression a slug taken out of the
+  // obituary itself, so it answers "would an overlap be seen" whatever the
+  // real answer is.
+  const knownRetired = [retiredChains[0]];
+  const control = knownRetired.filter((c) => retiredChains.includes(c));
+  ok('…and the same comparison DOES detect a retired slug when given one',
+    control.length === 1 && control[0] === retiredChains[0],
+    `control=${JSON.stringify(control)} subject=${JSON.stringify(knownRetired)}`);
 }
 
 console.log(`\nfollow-to-tip-selftest: ${ran} arm(s), ${failed} failure(s)`);

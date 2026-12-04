@@ -586,7 +586,7 @@ jobs:
       # They are all offline and toolchain-free, which is why they belong in
       # THIS job rather than behind the Nix runner.
       - name: Does the replay verdict rule bite? (which outcome a driver run is)
-        # 105 assertions over thirteen cases of recorded driver output. The three
+        # 116 assertions over thirteen cases of recorded driver output. The three
         # that have already
         # cost something are pinned as fixtures: a non-zero exit that is a
         # divergence and not a refusal, a refusal whose name was `unknown`
@@ -658,7 +658,7 @@ jobs:
         run: node tools/chain/backfill-bodies-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 262 assertions, and the reason it is offline is the reason it
+        # ING-3, 266 assertions, and the reason it is offline is the reason it
         # exists. A 400-block mainnet backfill exited 0 reporting "0 divergent,
         # 0 refused" and a sample of 61 mainnet transactions were all at index
         # 0 — so the refusal path has NEVER FIRED in a real run and every
@@ -1033,8 +1033,10 @@ jobs:
           node tools/fixtures/check-recordings-wiring.mjs --selftest
           node tools/fixtures/check-recordings-wiring.mjs
 
-      - name: Is the committed Ethereum JSON-RPC input set the input set it claims to be?
-        # 30 assertions, host-independent: every arm is offline and needs only node.
+      - name: Are the committed Ethereum JSON-RPC input sets the input sets they claim to be?
+        # 40 assertions, host-independent: every arm is offline and needs only node.
+        # Arms 21-30 read mainnet's set and 31-40 the same ten over Sepolia's
+        # (`fixtures/chain-inputs/ethereum-sepolia/<tx>/`, 24 answers, since 2026-11-26).
         #
         # WHAT IT GUARDS. `fixtures/chain-inputs/ethereum-mainnet/<tx>/` is 472
         # recorded JSON-RPC answers — the whole conversation the Ethereum capture
@@ -1131,7 +1133,7 @@ jobs:
         run: node tools/chain/starknet-producer-selftest.mjs
 
       - name: Does the Solana producer state its chain's facts, and do its committed inputs hold?
-        # 13 assertions, host-independent: every arm is offline and needs only node.
+        # 14 assertions, host-independent: every arm is offline and needs only node.
         #
         # The Solana producer's fee / compute-unit / cost-unit vector, the fee payer as
         # sender, the first non-ComputeBudget program as target, and the committed window's
@@ -1146,7 +1148,9 @@ jobs:
         # taxonomy's cells (Blockchain-Recorder-Test-Suites.md §4): the committed census
         # matches a fresh one, and a cell whose bundles are removed reads uncovered. A third
         # places a precompile by the accounts a transaction carries, since a precompile
-        # writes no invoke log. Traced rows need the recorder and are
+        # writes no invoke log. One refuses to publish a capture that read from a source
+        # whose redistribution terms are not recorded (sol-source-terms.json), and publishes
+        # the same capture once they are. Traced rows need the recorder and are
         # built by `nix build .#sol-capture-tree`.
         run: node tools/chain/solana-producer-selftest.mjs
 
@@ -1274,7 +1278,7 @@ jobs:
         run: node tools/chain/snapshot-from-ingest-selftest.mjs
 
       - name: Does the tip-follower refuse a chain that restarted under its own slug?
-        # 23 arms, host-independent: every arm is pure, so no node, no ledger on disk
+        # 34 arms, host-independent: every arm is pure, so no node, no ledger on disk
         # and no child process.
         #
         # AZTEC HAD NO TIP-FOLLOWING PUBLISHER AND ETHEREUM DID, which is visible in
@@ -2114,6 +2118,38 @@ jobs:
           nix develop .#capture --command bash -c '
             vd0-capture-env node tools/capture/capture.mjs &&
             node tools/capture/check-coverage.mjs'
+
+      - name: The committed hydration-divergence map is what the built trees say
+        # verify_corpus_names_the_build_it_photographs — assertion H1 of
+        # `check-hydration-divergence.mjs`. HERE, directly after the full
+        # regeneration, because this is the one place in CI where BOTH trees
+        # exist and were built from one fixture: `capture.mjs` just wrote
+        # `client/dist` and `client/dist-hydrated` and cross-checked them.
+        #
+        # Nothing ran H1 before this step, and that is how the map went red
+        # on `agents` without anyone seeing it: 647283f made the recordings
+        # generated outputs, their content hashes moved, and every view whose
+        # route carries a `c=` witness or a chosen testnet transaction kept its
+        # pre-generation route (ten of them, and an eleventh added since
+        # with a copied one). The recordings this job reads come from
+        # `.#fixture-recordings`, which is byte-identical to a local
+        # `prepare-recordings` on the same commit, so a map written locally
+        # with `just capture-hydration-divergence-write` is the map this step
+        # expects.
+        #
+        # Exit 1 is H1 or H2 failing. A NOT RUN assertion prints
+        # `NO VERDICT` and exits 0, so this step gates H1 only while H2 cannot
+        # find its stylesheet. And exit 0 alone would also be green over an H1
+        # that never ran (a tree judged stale or missing), which is the silent
+        # state this step exists to end — so H1's own pass line is required.
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hydration-divergence.txt"
+          nix run .#capture-env -- node tools/capture/check-hydration-divergence.mjs | tee "$out"
+          if ! grep -q '^✓ H1 ' "$out"; then
+            echo "::error title=H1 did not run::check-hydration-divergence.mjs exited 0 without measuring H1, so the committed map was not compared with the built trees. Its NOT RUN line above says why."
+            exit 1
+          fi
 
       - name: Every badge is legible, including where no image looks
         # verify_no_badge_is_clipped_out_of_its_own_cell — the assertion the

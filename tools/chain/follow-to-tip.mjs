@@ -30,9 +30,16 @@
 // ── THE TWO REFUSALS THAT ARE THE WHOLE POINT ────────────────────────────────
 //
 // A tip-follower that is wrong is worse than no tip-follower, because it
-// publishes. Both refusals below are about the SAME measured hazard, recorded in
-// `tools/chain/retired-networks.json`: BOTH Aztec networks were restarted after
-// this project captured them.
+// publishes. Both refusals below are about the SAME measured hazard: BOTH Aztec
+// networks were restarted after this project captured them.
+//
+// THE FILE THAT USED TO BE THE CITATION HERE NO LONGER CARRIES IT.
+// `tools/chain/retired-networks.json` recorded this for `aztec` and
+// `aztec-testnet`, and those entries were removed when the retired corpora were
+// discarded and the canonical names reused — correctly, since the claim they
+// made ("the network that would serve the repair no longer exists") is false of
+// the live rollups those names carry now. The measurement below is kept because
+// it is what these refusals exist for; only its source attribution went stale.
 //
 //   mainnet  captured head 102,690   live tip 3,403   (observed 2026-10-28)
 //   testnet  captured head  99,092   live tip 9,405   (observed 2026-10-28)
@@ -148,14 +155,27 @@ export const EXIT_CAUGHT_UP = 75;
  * so an operator can follow anything; it is only the DEFAULT that is a table.
  */
 const CHAIN_ENDPOINTS = {
-  // The live rollups, which is what a follower follows.
-  'aztec-v6': 'https://aztec.drpc.org',
-  'aztec-testnet-v6': 'https://aztec-testnet.drpc.org',
-  // The retired slugs keep their mapping so an operator can still point a tool
-  // at them deliberately. `tools/chain/retired-networks.json` records that the
-  // networks behind them are gone, so a follower aimed here will be refused by
-  // the tip-regression check rather than by this table — which is the right
-  // refusal, because it is about the data and not about a hostname.
+  // THE CANONICAL NAMES, CARRYING THE LIVE ROLLUPS. An earlier revision of this
+  // table published the live chains as `aztec-v6` / `aztec-testnet-v6` beside
+  // the retired corpora, because reusing these names is refused twice over by
+  // code. The operator's decision of 2026-11-26 removes the reason for that:
+  // nobody outside the team has seen blocktracer.org, so the retired corpora
+  // are DISCARDED rather than preserved, and the canonical names are reused.
+  //
+  // HOW THE TWO REFUSALS ARE SATISFIED RATHER THAN DEFEATED — measured, not
+  // reasoned:
+  //
+  //   * `ingest.nim` refuses to re-pin a chain's default recorder, and it reads
+  //     that pin from the registry IN THE TREE. So the seed omits the row being
+  //     replaced; the ingest then writes a fresh one and there is no incumbent
+  //     to move. See `chain-follow.yml`'s `replace-chain-row`.
+  //   * `blocktracer-publish` refuses a registry that DROPS a chain the store
+  //     lists — and nothing is dropped, because the ingest has just re-added
+  //     this chain beside the store's other rows.
+  //
+  // Proven against a store carrying blocktracer.org's four real rows: ingest 0,
+  // publish 0, registry still listing all four, and `aztec`'s recorder moved
+  // from `sha1:508588d9…` to `sha1:ce9426cf…`.
   'aztec': 'https://aztec.drpc.org',
   'aztec-testnet': 'https://aztec-testnet.drpc.org',
 };
@@ -179,6 +199,28 @@ export function parseArgs(argv) {
     // cycle with headroom, and stays well inside the 83-block testnet
     // replayable window that bounds it from above.
     maxBlocks: Number(arg('max-blocks', '150')),
+    // WHERE A FRESH LEDGER BEGINS, and the default of 1 is why this exists.
+    //
+    // A fresh ledger plans 1..maxBlocks, which is right for a chain being
+    // published from its genesis and wrong for the thing this tool is named
+    // after. Measured 2026-11-26: `aztec` head 60,001 and `aztec-testnet` head
+    // 69,177. At 150 blocks a cycle on a 15-minute schedule — 14,400 a day —
+    // against chains that themselves advance 5,700 and 3,800 a day, walking up
+    // from 1 reaches the tip in about 6.9 and 6.5 days.
+    //
+    // AND EVERY BLOCK OF THAT WALK IS METADATA-ONLY. Bodies are pruned at
+    // finalization, so a height outside the replayable window near the tip can
+    // never produce a trace, and the window moves away from the walk faster
+    // than the walk closes on it. So the walk publishes ~60-69k rows that
+    // cannot be debugged and delivers its FIRST replayable transaction a week
+    // in — on a site whose whole purpose is source-level debugging.
+    //
+    // `--start-at` seeds the first cycle inside the replayable window instead,
+    // so the follower is at the tip from its first publish and every row it
+    // writes can carry a trace. The history is a separate concern with separate
+    // tooling (`backfill-blocks.mjs`), which is the honest split: one of the two
+    // jobs is bounded by the node's retention and the other is not.
+    startAt: mine.includes('--start-at') ? Number(arg('start-at', '')) : null,
     belowFinalized: flag('below-finalized'),
     allowFreshLedger: flag('allow-fresh-ledger'),
     planOnly: flag('plan-only'),
@@ -215,12 +257,55 @@ export function highestCovered(ledger) {
  * Pure, and separated from every side effect so the selftest can drive the
  * arithmetic over made-up numbers with no node, no ledger and no child process.
  */
-export function planRange({ highest, head, maxBlocks }) {
+export function planRange({ highest, head, maxBlocks, startAt = null }) {
   if (!Number.isFinite(maxBlocks) || maxBlocks < 1) {
     return { kind: 'usage', message: `--max-blocks must be a positive integer, got [${maxBlocks}]` };
   }
   if (!Number.isFinite(head) || head < 0) {
     return { kind: 'usage', message: `the node returned no usable head height, got [${head}]` };
+  }
+  if (startAt !== null) {
+    if (!Number.isInteger(startAt) || startAt < 1) {
+      return {
+        kind: 'usage',
+        message:
+          `--start-at must be a positive integer height, got [${startAt}]. It names the `
+          + `height a FRESH ledger begins at; omit it to begin at 1.`,
+      };
+    }
+    // ON A LEDGER THAT ALREADY COVERS SOMETHING THIS IS A REFUSAL, NOT A
+    // NO-OP. Ignoring it would be the dangerous reading: an operator who
+    // passes `--start-at` believes they are choosing where the next publish
+    // begins, and the next publish actually begins at `highest + 1`. Silently
+    // doing the other thing is how a generation acquires a height map nobody
+    // asked for. The two cases also need different fixes — a new state
+    // directory versus dropping the flag — so they may not share an outcome.
+    if (highest !== null) {
+      return {
+        kind: 'refused',
+        reason: 'start-at-on-covered-ledger',
+        message:
+          `--start-at ${startAt} was given, but this ledger already covers up to `
+          + `${highest}, so the next range begins at ${highest + 1} and the flag cannot be `
+          + `honoured. A follower continues from its own coverage; it does not jump. If `
+          + `this chain really is to be republished from ${startAt}, that is a NEW --state `
+          + `directory (and, for a slug that is already published, that chain's registry `
+          + `row dropped from the seed — chain-follow.yml's \`replace-chain-row\`). If it `
+          + `is not, drop --start-at.`,
+      };
+    }
+    if (startAt > head) {
+      return {
+        kind: 'refused',
+        reason: 'start-at-above-head',
+        message:
+          `--start-at ${startAt} is above the endpoint's head of ${head}, so the first `
+          + `range would be empty and the ledger would stay fresh while the run reported `
+          + `success. Pick a height at or below the head — a first cycle inside the `
+          + `replayable window is the usual intent, which is near the head rather than `
+          + `above it.`,
+      };
+    }
   }
   if (highest !== null && head < highest) {
     return {
@@ -230,14 +315,15 @@ export function planRange({ highest, head, maxBlocks }) {
         `the endpoint's head is ${head} and this ledger's highest covered height is `
         + `${highest}. A head BELOW what is already covered is not "nothing to do": it `
         + `means this endpoint is serving a different chain at heights this ledger has `
-        + `already published, which is what tools/chain/retired-networks.json records for `
-        + `both Aztec networks. Filing ${highest + 1}.. from here would put a new rollup's `
+        + `already published. Both Aztec networks have restarted once already, which is `
+        + `exactly this shape. Filing ${highest + 1}.. from here would put a new rollup's `
         + `blocks into a generation whose height map belongs to the old one. A restarted `
-        + `chain needs a NEW --state directory, and a reused slug needs its published `
-        + `generation replaced.`,
+        + `chain needs a NEW --state directory; reusing its published slug additionally `
+        + `needs that chain's registry row dropped from the seed, which is what `
+        + `chain-follow.yml's \`replace-chain-row\` does.`,
     };
   }
-  const from = highest === null ? 1 : highest + 1;
+  const from = highest === null ? (startAt === null ? 1 : startAt) : highest + 1;
   if (from > head) {
     return { kind: 'caught-up', from, head, highest };
   }
@@ -284,7 +370,7 @@ async function main() {
   const out = (obj) => console.log(JSON.stringify(obj, null, 1));
 
   if (!o.chain || !o.stateDir) {
-    console.error('usage: --chain SLUG --state DIR [--url U] [--max-blocks N] '
+    console.error('usage: --chain SLUG --state DIR [--url U] [--max-blocks N] [--start-at N] '
       + '[--below-finalized] [--allow-fresh-ledger] [--plan-only] [--json] [-- …]');
     process.exit(EXIT_USAGE);
   }
@@ -341,7 +427,7 @@ async function main() {
   }
 
   const head = o.belowFinalized ? finalized : tip;
-  const plan = planRange({ highest, head, maxBlocks: o.maxBlocks });
+  const plan = planRange({ highest, head, maxBlocks: o.maxBlocks, startAt: o.startAt });
 
   if (plan.kind === 'usage') { say(plan.message); process.exit(EXIT_USAGE); }
   if (plan.kind === 'refused') { say(`refusing (${plan.reason}): ${plan.message}`); process.exit(EXIT_REFUSED); }

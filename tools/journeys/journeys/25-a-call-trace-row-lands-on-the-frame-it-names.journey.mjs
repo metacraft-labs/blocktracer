@@ -96,6 +96,46 @@ export const assertions = 11;
 // session there. The claim is the same over either.
 const SHARED_ROWS = ".isonim-calltrace .calltrace-call-line";
 const SERVED_ROWS = ".ctview.def .ctrow";
+
+/**
+ * How long a settled session gets to mount the shared Call Trace before the
+ * subject is read.
+ *
+ * THE SUBJECT IS READ FROM THE RENDERING THE GESTURES DRIVE. `visit` settles on
+ * `ready` with live controls, and the shared view mounts a moment AFTER that in
+ * some runs. Read before the mount, `readRows` returned the served rows, whose
+ * identities are a different scheme from the mounted ones for the same six
+ * frames (`data-anchor="call:0.0.0.3.3"` … at `data-step="59"` served;
+ * `data-call-key="17"` … at `data-rr-ticks="60"` mounted). By the gestures the
+ * view had mounted, so the click looked for a served anchor among shared rows,
+ * found nothing, and `page.click` waited out its 30 s. Measured 2026-12-03, 16
+ * local runs and both CI attempts on blocktracer #118: every run that read step
+ * 59 was red (6 of 6, plus 2 of 2 in CI), every run that read step 60 green (0
+ * of 10 red). codetracer-pm
+ * issues/2026-12-03-blocktracer-call-trace-journey-intermittently-finds-no-live-call-trace-rows.md.
+ *
+ * WHICH SIDE OF THE PRODUCT'S DEADLINE, by probe.mjs's rule (`visit`,
+ * `settleMs`): does the product leave evidence behind when its deadline fires?
+ * Here there is no product deadline left to fire. Once the session is live the
+ * engine watchdog returns without acting (`if h.live or h.stopped: return`,
+ * `client/hydrate/hydrate.nim`), and a mount that never comes writes no record
+ * and tidies nothing: the served rows simply stay. So the "above" reason —
+ * outlive the deadline to read the product's own failure sentence — has no
+ * sentence to read, and the "below" reason — beat a tidy-up that would read as
+ * success — is met here not by timing but by refusing to fall back: a session
+ * that never mounts is held as the subject and the CONTROL fails by name, it is
+ * never judged on the served rows. What the budget is then is a tolerance for
+ * the runner and nothing else, and the only evidence a failed mount leaves is
+ * an uncaught page error (`renderPanes` throwing, the 2026-09-04 cause recorded
+ * at the CONTROL), which `visit` collects and the CONTROL prints.
+ *
+ * 45 s IS JOURNEY 09's MEASURED BUDGET FOR THIS SAME EVENT (`ENGINE_ANSWER_MS`:
+ * `ready` to the first `.calltrace-call-line` was 1.4–1.5 s idle, and 15 s ran
+ * out on a loaded CI runner), so this is not a new number. It is spent in full
+ * only on a session that never mounts, and only once: the search stops there.
+ */
+const SHARED_VIEW_MOUNT_MS = 45000;
+
 const rowSelector = (page) =>
   page.evaluate(
     ([shared, served]) => (document.querySelector(shared) ? shared : served),
@@ -191,6 +231,10 @@ export async function run({ browser, site, j }) {
   let page = null;
   let live = null;
   let group = [];
+  // Whether the subject's session mounted the shared Call Trace. A subject
+  // that settled but never mounted is KEPT (not skipped for a lesser
+  // candidate) so that the CONTROL below names the failure.
+  let mounted = false;
 
   // RICHEST FIRST, AND BOUNDED. Opening a session costs an 18 MB engine and a
   // real replay, so this must not walk the corpus: a collision needs a deep
@@ -207,7 +251,22 @@ export async function run({ browser, site, j }) {
     const opened = await visit(browser, site.origin, candidate.debugPath, {
       settle: (f) => f.phase === "ready" && f.controlsLive > 0,
     });
-    const rows = opened.settled ? await readRows(opened.page) : [];
+    if (!opened.settled) {
+      await opened.page.close();
+      continue;
+    }
+    // Wait for the shared view BEFORE reading the group; see
+    // `SHARED_VIEW_MOUNT_MS` for why, and why no fallback to the served rows.
+    mounted = await opened.page
+      .waitForSelector(SHARED_ROWS, { state: "attached", timeout: SHARED_VIEW_MOUNT_MS })
+      .then(() => true, () => false);
+    if (!mounted) {
+      subject = candidate;
+      live = opened;
+      page = opened.page;
+      break;
+    }
+    const rows = await readRows(opened.page);
     const byStep = new Map();
     for (const r of rows) {
       if (!byStep.has(r.step)) byStep.set(r.step, []);
@@ -225,16 +284,19 @@ export async function run({ browser, site, j }) {
   }
 
   j.expect(
-    subject !== null,
+    subject !== null && mounted,
     "SUBJECTS: a live session whose Call Trace gives two or more frames the SAME coordinate",
-    subject
+    subject && mounted
       ? `${subject.chain}/${subject.hash} — ${group.length} rows share step ${group[0].step}`
-      : "no session in the corpus paints two frames at one coordinate; the claim cannot be judged here",
+      : subject
+        ? `${subject.chain}/${subject.hash} settled live but CodeTracer's Call Trace never mounted ` +
+          `within ${SHARED_VIEW_MOUNT_MS} ms, so no group was read (the CONTROL below names it)`
+        : "no session in the corpus paints two frames at one coordinate; the claim cannot be judged here",
   );
   if (!subject) return;
 
   try {
-    j.note(`driving ${subject.debugPath}; ${group.length} rows share step ${group[0].step}`);
+    if (mounted) j.note(`driving ${subject.debugPath}; ${group.length} rows share step ${group[0].step}`);
 
     // THE CONTROL, AND IT COMES FIRST SO A FAILURE NAMES THE RIGHT THING.
     //
@@ -255,13 +317,27 @@ export async function run({ browser, site, j }) {
     // separate defect in a separate pane, it is present on unmodified `dev`,
     // and it blocks this claim from being judged on the only capture in the
     // corpus that can judge it.
-    const anchorRows = (await readRows(page)).filter((r) => r.live).length;
-    j.expect(
-      anchorRows > 0,
-      "CONTROL: the Call Trace rows are the engine's, not the export's",
-      `${anchorRows} of ${group.length ? (await readRows(page)).length : 0} rows are live links;` +
-        " 0 means renderPanes never wrote this pane and nothing below judges a live session",
+    //
+    // IT COUNTS MOUNTED SHARED ROWS, NOT LIVE LINKS. It used to count rows
+    // whose `live` was set, which `readRows` also sets for a served `<a>` row,
+    // and it re-read the pane rather than judging the rows the group came from:
+    // in the 2026-12-03 reds (see `SHARED_VIEW_MOUNT_MS`) it passed 33 of 33
+    // while the group had been read from the served rows. The gestures drive
+    // the shared view, so the shared view is what must be there.
+    const mountedRows = await page.evaluate(
+      (sel) => document.querySelectorAll(sel).length,
+      SHARED_ROWS,
     );
+    j.expect(
+      mountedRows > 0,
+      "CONTROL: the Call Trace rows are the engine's, not the export's",
+      `${mountedRows} rows of CodeTracer's shared Call Trace mounted, ` +
+        `${live.pageErrors.length} uncaught page error(s)` +
+        (live.pageErrors.length ? ` (first: ${live.pageErrors[0].slice(0, 160)})` : "") +
+        "; 0 means the live session never mounted its Call Trace in place of the export's rows" +
+        ` within ${SHARED_VIEW_MOUNT_MS} ms of settling, and nothing below judges a live session`,
+    );
+    if (!mounted) return;
 
     // THE PREMISE, COUNTED. The collision is what makes the coordinate
     // insufficient, and a subject that quietly stopped colliding would leave

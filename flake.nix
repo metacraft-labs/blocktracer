@@ -145,6 +145,36 @@
     # that infra's resident follower actually runs (`services/blocktracer-ingest`
     # binds both). The fixtures want it frozen; the follower wants it current.
     #
+    # MOVED 2026-11-26 TO abd5aade (the merge of aztec-avm-runtime#26), FOR THE
+    # FOLLOWER. A transaction that consumes an L1->L2 message reads the L1->L2
+    # message tree, which the runtime cannot seed. The read answered "absent", the
+    # claim reverted, and the row was published as a DIVERGENT trace: 43 of 276
+    # attempted aztec-testnet transactions in the 2026-11-26 rehearsal. #26 makes
+    # the runtime decline these by name (`L1ToL2MessageReadUnanswerable`), and
+    # `lib/refusal.mjs` files them as `l1-to-l2-message-unseedable`. The diff from
+    # 6c28eb93 is three replay/src files and one verification/ script, so
+    # `replay/package*.json`, `ct-writer/` and `pins.json` are byte-identical and
+    # `avmRuntimeNpmDepsHash` and the writer are unchanged. 6c28eb93 is an
+    # ancestor of abd5aade, so the move is linear.
+    #
+    # MOVED 2026-11-26 TO 6c28eb93 (the merge of aztec-avm-runtime#25), FOR THE
+    # FOLLOWER. On node 22.21.1 and later, which includes `followerNodejs`'s 22.23.2,
+    # avm.wasm's `fd_write` goes through node:wasi's V8 fast API callback. uvwasi's
+    # allocation in that callback can start a full GC, and the GC's stack walk
+    # segfaults (exit 139, no output). That was the 104 unnamed refusals in
+    # aztec-avm-runtime#24, and it is reproduced without Aztec in reprobuild-pm's
+    # upstream-bugs/node-wasi-fast-call-gc-segfault (nodejs/node#46777).
+    # #25 does two things:
+    #   1. node-host's loader turns V8 fast API calls off
+    #      (`--no-turbo-fast-api-calls`) before any module is compiled.
+    #   2. The driver now runs under a crash guard that turns any later
+    #      signal death into a `RuntimeCrashed:` line on stderr.
+    # The diff from 9e9ba381fd is node-host/src/loader.ts, the two replay/tools
+    # files, verification/ and docs. `replay/package*.json`, `ct-writer/` and
+    # `pins.json` are byte-identical, so `avmRuntimeNpmDepsHash` and the writer
+    # are unchanged. The committed fixtures replay through
+    # `aztec-avm-runtime-historical` and are not touched.
+    #
     # MOVED 2026-11-13 TO 9e9ba381fd, AND THE HAZARD WAS MEASURED BEFORE MOVING.
     # `238a3a5b` carries the ct-writer's `ct_source_step` but NOT
     # `discoverContractsFromSeed`, so a follower on it aborts with
@@ -162,9 +192,10 @@
     # fixture that reproduces: 14/14 matched, same rounds, same seed, same 58
     # instructions, before and after.
     #
-    # `238a3a5b` is an ANCESTOR of this revision, so the move is linear.
+    # `238a3a5b` is an ANCESTOR of 9e9ba381fd, and 9e9ba381fd is an ancestor of
+    # 6c28eb93, so both moves are linear.
     aztec-avm-runtime = {
-      url = "github:metacraft-labs/aztec-avm-runtime/9e9ba381fd85b65dcf048ba91a5dec6638ab2dd1";
+      url = "github:metacraft-labs/aztec-avm-runtime/abd5aadee533f80e4589f7887b1b10eeb9c6dda3";
       flake = false;
     };
     # THE HISTORICAL RUNTIME, AND IT IS PINNED SEPARATELY BECAUSE THE WIRE FORMAT
@@ -313,7 +344,7 @@
     # Its trace-format path dependencies are `sol-trace-format`, at exactly the
     # revision this recorder's repro.lock names (afa4dde since recorder 44628b6).
     codetracer-solana-recorder = {
-      url = "github:metacraft-labs/codetracer-solana-recorder/5e09402fd8ffc6783062ab3a049f0b910abcaf29";
+      url = "github:metacraft-labs/codetracer-solana-recorder/ef52f8ed6a77df5d3efb9cdcdd385cf170e34a6e";
       flake = false;
     };
     sol-trace-format = {
@@ -359,7 +390,7 @@
     # tools/chain/nix/starknet.nix says why each pin is where it is. The writer is
     # the `codetracer-trace-format-nim` input above, shared with chains two and three.
     codetracer-cairo-recorder = {
-      url = "github:metacraft-labs/codetracer-cairo-recorder/9f6838695be7eb4359ef23b5679ccaed7279f843";
+      url = "github:metacraft-labs/codetracer-cairo-recorder/769c7223505747a9228af5305d00bf30929cb7e5";
       flake = false;
     };
     cairo-trace-format = {
@@ -627,6 +658,7 @@
           avmRuntimeSrc = aztec-avm-runtime;
           avmRuntimeRev = aztec-avm-runtime.rev;
           # `9e9ba381fd` — the v6 lock pair, and v6's three-way scope split.
+          # The same lock at `6c28eb93` and at `abd5aade`: their replay/package*.json are byte-identical.
           avmRuntimeNpmDepsHash = "sha256-OAiJDT4DU4OqfHRHiSDUEXP2ZlMS0De+jk4XHQvsn0g=";
           avmRuntimeRequiredPackages = [ "@aztec-labs/stdlib" "@aztec-foundation/bb.js" ];
           # v6 keeps bb.js under `@aztec-foundation/`; the strip in
@@ -770,6 +802,10 @@
         # ── Chain two, produced rather than committed (Chain-Delivery DEL-5, route 3) ──
         packages.evm-recorder = eth.evmRecorder;
         packages.eth-capture-tree = eth.ethCaptureTree;
+        # Sepolia, the second declared EVM instance (Recorder-EVM CXP-EVM-1), in
+        # produced-captures as `ethereum-sepolia` since the operator's 2026-11-26 ruling
+        # that every network but Aztec ships to staging (CXP-EVM-6).
+        packages.eth-sepolia-capture-tree = eth.sepoliaCaptureTree;
 
         # ── Chain three, produced the same way (Chain-Delivery DEL-6) ──
         packages.flow-recorder = flow.flowRecorder;
@@ -809,8 +845,8 @@
         packages.starknet-capture-tree = starknet.starknetCaptureTree;
         packages.starknet-ct-print = starknet.ctPrint;
 
-        # The site with the STAGING-ONLY chains added: `default` plus the Ethereum,
-        # Flow, Solana, Starknet and Sui trees, and Aptos on x86_64-linux, placed where the exporter already looks for a live-chain capture.
+        # The site with the STAGING-ONLY chains added: `default` plus the Ethereum
+        # (mainnet and Sepolia), Flow, Solana, Starknet and Sui trees, and Aptos on x86_64-linux, placed where the exporter already looks for a live-chain capture.
         # deploy.yml builds this for every deploy except `live`, so `live` (the
         # production Pages project) keeps `default` and carries no chain the
         # operator has not cleared for production; Chain-Expansion's environment
@@ -862,11 +898,12 @@
         # about an hour cold (58 and 64 minutes, measured on high-mem-server). That
         # build now lands on every deploy and CI run with no cached copy, and Aptos is
         # on every `site-staging` deploy; the operator accepted both. On any other
-        # system the set is the five chains it always was, so a local build there
-        # still evaluates.
+        # system the set is every tree but Aptos, so a local build there still
+        # evaluates.
         packages.produced-captures = pkgs.runCommand "blocktracer-produced-captures" { } (''
           mkdir -p $out
           cp -r ${eth.ethCaptureTree} $out/ethereum-mainnet
+          cp -r ${eth.sepoliaCaptureTree} $out/ethereum-sepolia
           cp -r ${flow.flowCaptureTree} $out/flow-mainnet
           cp -r ${sol.solCaptureTree} $out/solana-mainnet
           cp -r ${starknet.starknetCaptureTree} $out/starknet-mainnet
@@ -974,6 +1011,27 @@
         devShells.default = pkgs.mkShell (srcEnv // {
           inputsFrom = [ ci ];
           shellHook = ''
+            # The cargo shim (reprobuild `repro-cargo-shim`, installed as
+            # libexec/repro-cargo-shim/cargo beside the `repro` that ships it) records which
+            # units of the target directory a build keeps live, so the daily `repro cargo gc`
+            # can free the rest; without a recorded live set gc never touches a target
+            # directory. reprobuild docs/cargo-gc.md.
+            # Only where the shim exists (a `repro` older than the one that ships it leaves
+            # the shell unchanged) and only on Linux until the shim is verified on macOS;
+            # REPRO_CARGO_SHIM_DIR names the directory explicitly and opts in on any host.
+            # REPRO_CARGO_RECORD=0 switches recording off at run time.
+            _cargo_shim_dir="''${REPRO_CARGO_SHIM_DIR:-}"
+            if [ -z "$_cargo_shim_dir" ] && [ "$(uname -s)" = Linux ]; then
+              if _cargo_shim_repro="$(command -v repro 2>/dev/null)" \
+                 && _cargo_shim_repro="$(readlink -f "$_cargo_shim_repro" 2>/dev/null)"; then
+                _cargo_shim_dir="$(dirname "$(dirname "$_cargo_shim_repro")")/libexec/repro-cargo-shim"
+              fi
+            fi
+            if [ -x "$_cargo_shim_dir/cargo" ]; then
+              export PATH="$_cargo_shim_dir:$PATH"
+            fi
+            unset _cargo_shim_dir _cargo_shim_repro
+
             echo "blocktracer dev shell (includes .#ci)"
             echo "  (cd client && just export)  — render the explorer over the demo data tree -> client/dist/"
             echo "  (cd client && just test)    — static-export round-trip test"
