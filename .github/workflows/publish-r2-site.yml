@@ -247,7 +247,11 @@ jobs:
           set -euo pipefail
           [[ "$PR" =~ ^[0-9]+$ && "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected PR number or sha"; exit 1; }
           notice="<div role=\"note\" data-preview-pr=\"$PR\" data-preview-sha=\"$COMMIT_SHA\" style=\"padding:8px 16px;background:#fff3cd;color:#3d2e00;font:14px/1.4 system-ui,sans-serif;border-bottom:1px solid #e0c36a\">Preview of the last published pull request: <a href=\"https://github.com/$REPOSITORY/pull/$PR\">#$PR</a> at <a href=\"https://github.com/$REPOSITORY/commit/$COMMIT_SHA\"><code>${COMMIT_SHA:0:8}</code></a>. The next pull request to publish replaces it.</div>"
-          NOTICE="$notice" perl -0pi -e 's/(<body\b[^>]*>)/$1$ENV{NOTICE}/ or die "no <body> in index.html\n"' site/index.html
+          # `perl` through the `.#ci` shell, as this job already runs node and the engine fetch: the NixOS runners
+          # have none on PATH (run 47349060713 died here, exit 127; flake.nix's `perl` entry in the
+          # `ci` shell gives the earlier case). `nix develop --command` keeps the caller's
+          # environment, so NOTICE still reaches perl.
+          NOTICE="$notice" nix develop .#ci --command perl -0pi -e 's/(<body\b[^>]*>)/$1$ENV{NOTICE}/ or die "no <body> in index.html\n"' site/index.html
           grep -c "data-preview-pr=\"$PR\"" site/index.html
       # The S3 credential is derived from the Cloudflare API token, as r2-staging.yml derives it
       # (R2's documented S3 view of an API token: access key = the token's id, secret = sha256 of
