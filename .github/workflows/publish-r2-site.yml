@@ -257,6 +257,13 @@ jobs:
       # (R2's documented S3 view of an API token: access key = the token's id, secret = sha256 of
       # its value). R2_ACCESS_KEY_ID is scoped to the production bucket and is not used here.
       - name: Publish
+        # Bounded on its own. Run 47370444679 sat here for 3 h 49 min printing nothing,
+        # making one `aws` process per directory, until a promotion cancelled it. The
+        # publisher now lists a bounded set of prefixes, runs its calls concurrently and
+        # prints each phase on stderr; measured against a local MinIO with the 21,165-file
+        # tree, a first publish took ~3 min and a no-change republish ~2. Thirty minutes
+        # is far past that and still fails a regression by name, in this step.
+        timeout-minutes: 30
         env:
           CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

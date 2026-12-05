@@ -62,7 +62,8 @@
 ## the last time a body on this path was not seekable; the staging directory
 ## keeps `putMany` on the same right side of that.
 
-import std/[os, osproc, strutils, posix, times, streams, hashes, tables, json, md5]
+import std/[os, osproc, strutils, posix, times, streams, hashes, tables, json, md5,
+            strtabs]
 
 type
   StoredMeta* = object
@@ -183,6 +184,22 @@ method putMany*(s: ObjectStore, items: seq[BulkItem]) {.base.} =
   ## a pointer that references them.
   for it in items:
     s.put(it.key, readFile(it.srcPath))
+
+method listMetaMany*(s: ObjectStore, prefixes: seq[string]): Table[string, StoredMeta] {.base.} =
+  ## `listMeta` over several prefixes, merged. A backend whose calls are expensive
+  ## to start overrides this to run them concurrently; the answer is the same.
+  result = initTable[string, StoredMeta]()
+  for p in prefixes:
+    for k, m in s.listMeta(p):
+      result[k] = m
+
+method getMany*(s: ObjectStore, keys: seq[string]):
+    Table[string, tuple[data: string, ok: bool]] {.base.} =
+  ## `get` for every key, with `get`'s meaning per key: `ok` is false when the
+  ## bytes did not come back, whatever the reason.
+  result = initTable[string, tuple[data: string, ok: bool]]()
+  for k in keys:
+    result[k] = s.get(k)
 
 # --- local filesystem backend --------------------------------------------
 
@@ -336,10 +353,34 @@ type
     prefix*: string        ## optional key prefix inside the bucket
     endpoint*: string      ## R2: https://<account>.r2.cloudflarestorage.com ; "" => AWS
     awsBin*: string        ## defaults to "aws"
+    parallelism*: int      ## `aws` processes `listMetaMany`/`getMany` run at once
+    transferConcurrency*: int
+      ## requests ONE `aws s3 cp --recursive` keeps in flight (the CLI's
+      ## `s3.max_concurrent_requests`, whose default is 10)
+
+  # ── WHAT A WHOLE-SITE PUBLISH COST, AND WHERE IT WENT ─────────────────────
+  #
+  # Run 47370444679 (promotion #123, 2026-12-04) published a 21,165-file site
+  # tree into an EMPTY bucket and was cancelled after 3 h 49 min in the Publish
+  # step having printed nothing. The transfer was never the cost: every `aws`
+  # call is a fresh CLI process (~0.3 s on a local MinIO, more against R2), and
+  # the publisher made one such call PER FILE before uploading anything —
+  # `listingPrefixes` listed every directory holding fewer than 8 tree keys key
+  # by key, and a static site is ~20,000 directories of one `index.html` each.
+  # The post-upload confirmation would then have paid the same again.
+  #
+  # So: the listing is coarsened to a bounded number of prefixes (publisher.nim,
+  # `listingPrefixes`), the prefixes that remain are listed concurrently here,
+  # the byte compares that must stay byte compares are fetched concurrently, and
+  # the bulk transfer keeps more requests in flight. Nothing about WHICH objects
+  # are compared, skipped or written changes.
 
 proc newS3ObjectStore*(bucket: string, prefix = "", endpoint = "",
-                       awsBin = "aws"): S3ObjectStore =
-  S3ObjectStore(bucket: bucket, prefix: prefix, endpoint: endpoint, awsBin: awsBin)
+                       awsBin = "aws", parallelism = 16,
+                       transferConcurrency = 64): S3ObjectStore =
+  S3ObjectStore(bucket: bucket, prefix: prefix, endpoint: endpoint, awsBin: awsBin,
+                parallelism: max(1, parallelism),
+                transferConcurrency: max(1, transferConcurrency))
 
 proc fullKey(s: S3ObjectStore, key: string): string =
   if s.prefix.len > 0: s.prefix.strip(chars = {'/'}) & "/" & key else: key
@@ -347,10 +388,10 @@ proc fullKey(s: S3ObjectStore, key: string): string =
 proc endpointArgs(s: S3ObjectStore): seq[string] =
   if s.endpoint.len > 0: @["--endpoint-url", s.endpoint] else: @[]
 
-proc run(s: S3ObjectStore, args: seq[string], input = ""):
-    tuple[output: string, code: int] =
+proc run(s: S3ObjectStore, args: seq[string], input = "",
+         env: StringTableRef = nil): tuple[output: string, code: int] =
   ## Run `aws <args>` capturing stdout; feed `input` on stdin when given.
-  let p = startProcess(s.awsBin, args = args,
+  let p = startProcess(s.awsBin, args = args, env = env,
                        options = {poUsePath, poStdErrToStdOut})
   if input.len > 0:
     p.inputStream.write(input)
@@ -650,6 +691,143 @@ method listMeta*(s: S3ObjectStore, prefix: string): Table[string, StoredMeta] =
       StoredMeta(etag: etag, size: size,
                  md5Known: etag.len == 32 and '-' notin etag)
 
+# --- concurrency: many `aws` processes at once, none of them on a pipe --------
+
+proc runPool*(s: S3ObjectStore, argvs: seq[seq[string]], outFiles: seq[string]): seq[int] =
+  ## Run each `aws <argv>` with its stdout in `outFiles[i]` and its stderr in
+  ## `outFiles[i] & ".err"`, at most `s.parallelism` at a time. Returns each exit
+  ## code, in input order.
+  ##
+  ## FILES AND NOT PIPES, because several children write at once: a pipe nobody is
+  ## reading fills at 64 KiB and its writer blocks, so a pool that drains one child
+  ## at a time deadlocks on the first listing larger than that. A shell redirect
+  ## cannot block. The argv is quoted word by word, so no key reaches the shell as
+  ## anything but one argument.
+  doAssert argvs.len == outFiles.len
+  result = newSeq[int](argvs.len)
+  var running: seq[tuple[i: int, p: Process]]
+  var next = 0
+  while next < argvs.len or running.len > 0:
+    while next < argvs.len and running.len < s.parallelism:
+      let cmd = quoteShellCommand(@[s.awsBin] & argvs[next]) &
+                " >" & quoteShell(outFiles[next]) & " 2>" & quoteShell(outFiles[next] & ".err")
+      running.add (next, startProcess("/bin/sh", args = ["-c", cmd],
+                                      options = {poParentStreams}))
+      inc next
+    var i = 0
+    var reaped = false
+    while i < running.len:
+      let code = running[i].p.peekExitCode()
+      if code != -1:
+        result[running[i].i] = code
+        running[i].p.close()
+        running.del i
+        reaped = true
+      else:
+        inc i
+    if not reaped: sleep 5
+
+proc poolDir(s: S3ObjectStore, what: string): string =
+  result = getTempDir() / "bt-" & what & "-" & $getpid() & "-" & $epochTime().int64 &
+           "-" & $(cast[uint](what.hash xor s.bucket.hash) mod 1_000_000'u)
+  createDir result
+
+proc parseListing(s: S3ObjectStore, outp: string, into: var Table[string, StoredMeta]) =
+  for line in outp.splitLines():
+    let ln = line.strip()
+    if ln.len == 0 or ln == "None": continue
+    let f = ln.split('\t')
+    if f.len < 3: continue
+    let etag = f[1].strip().strip(chars = {'"'})
+    var size: int64 = -1
+    try: size = parseBiggestInt(f[2].strip()) except CatchableError: discard
+    into[s.stripPrefix(f[0].strip())] =
+      StoredMeta(etag: etag, size: size, md5Known: etag.len == 32 and '-' notin etag)
+
+proc listArgv(s: S3ObjectStore, prefix: string): seq[string] =
+  @["s3api", "list-objects-v2", "--bucket", s.bucket,
+    "--prefix", s.fullKey(prefix), "--query", "Contents[].[Key,ETag,Size]",
+    "--output", "text"] & s.endpointArgs()
+
+method listMetaMany*(s: S3ObjectStore, prefixes: seq[string]): Table[string, StoredMeta] =
+  ## Every prefix's listing, concurrently. One that fails RAISES, where `listMeta`
+  ## returns empty: an unanswered listing read as "nothing stored" re-uploads what
+  ## is there (harmless) but also confirms nothing after an upload (not harmless),
+  ## and the caller cannot tell the two apart.
+  result = initTable[string, StoredMeta]()
+  if prefixes.len == 0: return
+  let dir = s.poolDir("list")
+  defer: removeDir dir
+  var argvs: seq[seq[string]]
+  var outs: seq[string]
+  for i, p in prefixes:
+    argvs.add s.listArgv(p)
+    outs.add dir / $i
+  let codes = s.runPool(argvs, outs)
+  for i, p in prefixes:
+    if codes[i] != 0:
+      raise newException(CatchableError, "aws s3api list-objects-v2 failed for prefix '" &
+        p & "' (exit " & $codes[i] & "): " & readFile(outs[i] & ".err").strip())
+    s.parseListing(readFile(outs[i]), result)
+
+method getMany*(s: S3ObjectStore, keys: seq[string]):
+    Table[string, tuple[data: string, ok: bool]] =
+  ## Each object into its own file, concurrently. A failed copy is `ok: false`,
+  ## exactly what `get` reports for it.
+  result = initTable[string, tuple[data: string, ok: bool]]()
+  if keys.len == 0: return
+  let dir = s.poolDir("get")
+  defer: removeDir dir
+  var argvs: seq[seq[string]]
+  var outs: seq[string]
+  for i, k in keys:
+    argvs.add @["s3", "cp", "--only-show-errors",
+                "s3://" & s.bucket & "/" & s.fullKey(k), dir / ($i & ".obj")] & s.endpointArgs()
+    outs.add dir / ($i & ".log")
+  let codes = s.runPool(argvs, outs)
+  for i, k in keys:
+    let f = dir / ($i & ".obj")
+    result[k] = if codes[i] == 0 and fileExists(f): (readFile(f), true) else: ("", false)
+
+proc transferEnv*(s: S3ObjectStore): StringTableRef =
+  ## The environment for a bulk `aws s3 cp`: the caller's own, with
+  ## `AWS_CONFIG_FILE` pointing at a copy of the caller's config that adds the
+  ## CLI's S3 transfer settings to the active profile.
+  ##
+  ## `max_concurrent_requests` is the parallel upload: the CLI's default of 10
+  ## requests in flight is what a 21,000-object rank otherwise crawls through.
+  ## `multipart_threshold` is raised so an object below 64 MiB is one PUT, whose
+  ## ETag is its MD5 — the property `--refresh` and the pre-flip confirmation
+  ## compare against without reading the object back.
+  ##
+  ## A profile that ALREADY carries an `s3 =` block is left exactly as written: an
+  ## operator's tuning wins, and a duplicate key is a parse error in the CLI.
+  let profile = getEnv("AWS_PROFILE", getEnv("AWS_DEFAULT_PROFILE", "default"))
+  let header = if profile == "default": "[default]" else: "[profile " & profile & "]"
+  let src = getEnv("AWS_CONFIG_FILE", getHomeDir() / ".aws" / "config")
+  var cfg = if fileExists(src): readFile(src) else: ""
+  # The profile's own section, if present, from its header to the next one.
+  let at = cfg.find(header)
+  var section = ""
+  if at >= 0:
+    let nxt = cfg.find("\n[", at + header.len)
+    section = if nxt < 0: cfg[at .. ^1] else: cfg[at ..< nxt]
+  if section.contains("\ns3 ") or section.contains("\ns3="):
+    return nil                    # inherit: the operator's settings, untouched
+  let s3 = "s3 =\n  max_concurrent_requests = " & $s.transferConcurrency &
+           "\n  multipart_threshold = 64MB\n  multipart_chunksize = 16MB\n"
+  if at >= 0:
+    let insertAt = at + section.len
+    cfg = cfg[0 ..< insertAt].strip(leading = false) & "\n" & s3 & cfg[insertAt .. ^1]
+  else:
+    cfg = cfg & (if cfg.len > 0 and not cfg.endsWith("\n"): "\n" else: "") &
+          header & "\n" & s3
+  let path = getTempDir() / "bt-aws-config-" & $getpid()
+  writeFile(path, cfg)
+  result = newStringTable(modeCaseSensitive)
+  for k, v in envPairs(): result[k] = v
+  result["AWS_CONFIG_FILE"] = path
+
 method putMany*(s: S3ObjectStore, items: seq[BulkItem]) =
   ## Stage hardlinks into a directory shaped like the key space, then one
   ## `aws s3 cp --recursive`.
@@ -703,7 +881,7 @@ method putMany*(s: S3ObjectStore, items: seq[BulkItem]) =
         copyFile(it.srcPath, dst)
     var args = @["s3", "cp", stage, dest, "--recursive", "--only-show-errors"]
     if enc.len > 0: args.add ["--content-encoding", enc]
-    let (outp, code) = s.run(args & s.endpointArgs())
+    let (outp, code) = s.run(args & s.endpointArgs(), env = s.transferEnv())
     if code != 0:
       raise newException(CatchableError,
         "aws s3 cp --recursive" & (if enc.len > 0: " --content-encoding " & enc else: "") &

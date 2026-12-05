@@ -36,7 +36,7 @@
 ##   published `current.json`, so a killed-and-restarted run re-diffs against the
 ##   store and resumes with no gap and no double-upload.
 
-import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix]
+import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, times]
 
 import ./objectstore
 
@@ -223,6 +223,9 @@ type
     allowNewChain*: bool       ## R2: a merged publish may add a chain the store lacks
     declaredGlobals*: seq[string] ## R5: whole-site keys the render pack declares
     pointerCas*: bool          ## flip `current.json` by compare-and-set on its ETag
+    progress*: bool            ## say on stderr what each phase is doing — a publish
+                               ## that printed nothing for 3 h 49 min (run 47370444679)
+                               ## could not be told from a hung one
     overwritePages*: seq[string] ## pages a render pack re-rendered: rewritten even
                                  ## when present, after the pointer, guarded by `bt-head`
     baseGeneration*: string    ## with pointerCas: the generation this tree built on
@@ -573,33 +576,64 @@ proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
 # never as a whole (`listMeta("")` listed 386,502 objects on 2026-11-02).
 # ---------------------------------------------------------------------------
 
-proc listingPrefixes*(keys: seq[string], exactBelow = 8): seq[string] =
-  ## Every key is covered by exactly the prefixes returned. Keys are grouped by
-  ## directory; a directory contributing fewer than `exactBelow` keys is listed
-  ## key by key (one request each), a larger one as a whole — so a delta's few new
-  ## blocks do not list every block the chain has.
-  var byDir = initOrderedTable[string, seq[string]]()
-  for k in keys:
-    let i = k.rfind('/')
-    let dir = if i < 0: "" else: k[0 .. i]
-    byDir.mgetOrPut(dir, @[]).add k
-  var out0: seq[string]
-  for dir, ks in byDir:
-    if dir.len == 0 or ks.len < exactBelow: out0.add ks
-    else: out0.add dir
+proc coveringPrefixes(out0: var seq[string]): seq[string] =
+  ## Sorted, with every prefix another prefix already covers dropped.
   out0.sort()
-  # Drop a prefix another prefix already covers.
   for p in out0:
     if result.len > 0 and p.startsWith(result[^1]) and result[^1].endsWith("/"):
       continue
     if result.len > 0 and result[^1] == p: continue
     result.add p
 
+proc listingPrefixes*(keys: seq[string], exactBelow = 8, budget = 64): seq[string] =
+  ## Every key is covered by exactly the prefixes returned. Keys are grouped by
+  ## directory; a directory contributing fewer than `exactBelow` keys is listed
+  ## key by key (one request each), a larger one as a whole — so a delta's few new
+  ## blocks do not list every block the chain has.
+  ##
+  ## ── AND AT MOST `budget` OF THEM, BECAUSE EACH ONE IS A PROCESS ───────────
+  ##
+  ## The rule above is right for a delta and ruinous for a site. A static site is
+  ## one `index.html` per directory, so "fewer than 8 keys" is true of nearly every
+  ## directory in it, and a 21,165-file tree became ~20,000 single-key listings —
+  ## each its own `aws` process, before a single byte was uploaded. Run 47370444679
+  ## spent 3 h 49 min there and was cancelled.
+  ##
+  ## So when the fine answer exceeds `budget`, it is coarsened: every key deeper
+  ## than `d` directories is covered by its ancestor directory at depth `d`, for
+  ## the DEEPEST `d` that fits. Coarser listings return more keys than the tree
+  ## needs, which costs pages of 1000 inside one process — not processes. The
+  ## coarsening stops at depth 1: the store is still never listed as a whole
+  ## (`listMeta("")` listed 386,502 objects on 2026-11-02), so a key at the root
+  ## is always listed exactly. A delta under the budget lists exactly what it did.
+  var byDir = initOrderedTable[string, seq[string]]()
+  var maxDepth = 0
+  for k in keys:
+    let i = k.rfind('/')
+    let dir = if i < 0: "" else: k[0 .. i]
+    byDir.mgetOrPut(dir, @[]).add k
+    maxDepth = max(maxDepth, k.count('/'))
+  # The fine answer: where each key is listed when nothing is coarsened.
+  var fine = initTable[string, string]()
+  for dir, ks in byDir:
+    for k in ks:
+      fine[k] = if dir.len == 0 or ks.len < exactBelow: k else: dir
+  var out0: seq[string]
+  for k in keys: out0.add fine[k]
+  result = coveringPrefixes(out0)
+  if result.len <= budget: return
+  for d in countdown(maxDepth - 1, 1):
+    var coarse: seq[string]
+    for k in keys:
+      if k.count('/') > d:
+        coarse.add k.split('/')[0 ..< d].join("/") & "/"
+      else:
+        coarse.add fine[k]
+    result = coveringPrefixes(coarse)
+    if result.len <= budget: return
+
 proc listScoped(store: ObjectStore, prefixes: seq[string]): Table[string, StoredMeta] =
-  result = initTable[string, StoredMeta]()
-  for p in prefixes:
-    for k, m in store.listMeta(p):
-      result[k] = m
+  store.listMetaMany(prefixes)
 
 # ---------------------------------------------------------------------------
 # Mutable pages (Publishing-And-Caching §2.5): a render pack re-renders pages
@@ -639,7 +673,9 @@ proc storedIsAhead*(stored, ours: string): bool =
   false
 
 proc publishChain*(store: ObjectStore, treeDir, chain: string,
-                   opts: PublishOptions): PublishResult =
+                   opts: PublishOptions, done: var HashSet[string]): PublishResult =
+  ## `done`: site-level keys an earlier chain's cycle IN THIS RUN already
+  ## uploaded, skipped, refreshed or compared. See `publishTree`.
   result.chain = chain
   result.resumedFrom = readSyncState(store, chain)
 
@@ -710,6 +746,17 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     if seg in treeChains: return seg == chain          # some chain's entry pages
     return true                                        # site-level: every chain carries it
   keys = keys.filterIt(belongs(it))
+  # ── A SITE-LEVEL KEY IS PUBLISHED ONCE PER RUN, NOT ONCE PER CHAIN ─────────
+  #
+  # Every chain carries the site-level keys (above), which is right for a
+  # one-chain publish and was eleven times the work for an eleven-chain one: the
+  # first cycle uploaded `t/**`, `idx/**` and the site's pages, and each of the
+  # next ten listed them again and re-read every `/t/**` object for its byte
+  # compare. The same process, the same tree, the same bytes — so a key an
+  # earlier cycle settled is not asked about again.
+  proc siteLevel(k: string): bool =
+    not (k.startsWith("d/") or k.startsWith("src/") or k.split('/')[0] in treeChains)
+  keys = keys.filterIt(not (siteLevel(it) and it in done))
 
   keys.sort(proc(a, b: string): int =
     let ra = rankOf(classOf(a))
@@ -770,6 +817,8 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
 
   proc flush() =
     if batch.len == 0: return
+    if opts.progress:
+      stderr.writeLine "  ", chain, ": uploading ", batch.len, " object(s) of rank ", batchRank
     store.putMany(batch)             # raises on a partial or failed transfer
     for it in batch: confirmed.add it.key
     batch.setLen 0
@@ -807,6 +856,32 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key))
 
   let overwrite = toHashSet(opts.overwritePages)
+
+  # ── THE STORED BYTES THE LOOP WILL COMPARE, FETCHED BEFORE IT, TOGETHER ─────
+  #
+  # Exactly the keys the loop below reads with a GET — a present `/t/**` object
+  # (the determinism compare, which stays a byte compare) and, under `--refresh`,
+  # a present object whose ETag cannot stand in for its MD5. Read here in one
+  # concurrent batch instead of one `aws` process at a time inside the loop; the
+  # comparison each one feeds is unchanged. Taken under the lease, like the listing.
+  var needBytes: seq[string]
+  for key in keys:
+    let cls = classOf(key)
+    if cls == ocCurrent or not stored.hasKey(key): continue
+    if key in overwrite or key == regRel: continue
+    if not fileExists(treeDir / key): continue
+    case strategyOf(cls)
+    of stContentHash: needBytes.add key
+    of stKeyExistence:
+      if opts.refreshContent and not (etagsAreMd5 and stored[key].md5Known):
+        needBytes.add key
+    of stUnconditional: discard
+  let storedBytes = store.getMany(needBytes)
+  if opts.progress:
+    stderr.writeLine "  ", chain, ": ", keys.len, " tree keys, ", stored.len,
+      " stored under ", result.listedPrefixes.len, " prefixes, ", needBytes.len,
+      " read back for a byte compare"
+
   var deferredPages: seq[string]
   for key in keys:
     let cls = classOf(key)
@@ -843,7 +918,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
             if etagsAreMd5 and m.md5Known:
               m.etag == getMD5(data)
             else:
-              let (sd, sok) = store.get(key)
+              let (sd, sok) = storedBytes[key]
               sok and sd == data
           if same:
             result.contentSkipped.add key
@@ -875,7 +950,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
       # none at all — so the per-object cost buys the property at no scale.
       if stored.hasKey(key):
         let data = readFile(srcPath)
-        let (sd, sok) = store.get(key)
+        let (sd, sok) = storedBytes[key]
         let same =
           if cls == ocTraceManifest:
             sok and traceContentHash(sd) == traceContentHash(data)
@@ -894,11 +969,14 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
         inc contentPuts
         result.contentUploaded.add key
     of stUnconditional:
-      # A pointer — rewritten every cycle, idempotently, and one at a time. There
-      # are a handful of these against thousands of content objects, and they are
-      # the objects whose write order is load-bearing.
-      flush()
-      store.put(key, readFile(srcPath))
+      # A pointer — rewritten every cycle, idempotently. Their write order is
+      # load-bearing ACROSS ranks (after everything they name, before
+      # `current.json`), and that is what the rank flush above already enforces:
+      # rank 90 is its own batch, written after every lower rank has returned.
+      # Within the rank nothing orders one pointer against another, so they go up
+      # together — 269 of them in the 2026-12-04 site tree, which one process each
+      # turned into minutes — and the pre-flip confirmation now covers them too.
+      batch.add item(key, srcPath)
       result.pointersWritten.add key
 
   flush()
@@ -964,10 +1042,14 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   # Mutable pages last: an abort before here leaves the pointer ahead of its
   # listings until the next tick, never a listing ahead of its data.
   var batchPages: seq[BulkItem]
+  var marked: seq[string]
+  for key in deferredPages:
+    if headMarkIn(readFile(treeDir / key)).len > 0: marked.add key
+  let storedPages = store.getMany(marked)    # concurrently, as above
   for key in deferredPages:
     let ours = readFile(treeDir / key)
     if headMarkIn(ours).len > 0:
-      let (sd, sok) = store.get(key)
+      let (sd, sok) = storedPages[key]
       if sok and storedIsAhead(sd, ours):
         result.pagesGuarded.add key
         continue
@@ -976,6 +1058,14 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   if batchPages.len > 0: store.putMany(batchPages)
 
   result.publishedGeneration = readSyncState(store, chain).generation
+  for k in result.contentUploaded & result.contentSkipped & result.contentRefreshed &
+           result.pointersWritten & result.determinismIncidents:
+    if siteLevel(k): done.incl k
+
+proc publishChain*(store: ObjectStore, treeDir, chain: string,
+                   opts: PublishOptions): PublishResult =
+  var done = initHashSet[string]()
+  publishChain(store, treeDir, chain, opts, done)
 
 # ---------------------------------------------------------------------------
 # The global-pointer guard (§2.2a), and the bug it exists for.
@@ -1171,11 +1261,18 @@ proc publishTree*(store: ObjectStore, treeDir: string,
   else:
     assertRegistryKeepsKnownChains(store, treeDir)
   assertEveryObjectIsClaimed(treeDir)
+  var done = initHashSet[string]()
   for chain in chains:
     if opts.takeLease and not acquireLease(store, chain, opts.writer):
       raise newException(PublishError,
         "chain '" & chain & "' is locked by another publisher (lease held)")
     try:
-      result.add publishChain(store, treeDir, chain, opts)
+      let t0 = epochTime()
+      if opts.progress: stderr.writeLine "chain ", chain, ": publishing"
+      result.add publishChain(store, treeDir, chain, opts, done)
+      if opts.progress:
+        stderr.writeLine "chain ", chain, ": done in ", formatFloat(epochTime() - t0,
+          ffDecimal, 1), " s — ", result[^1].contentUploaded.len, " uploaded, ",
+          result[^1].contentSkipped.len, " skipped"
     finally:
       if opts.takeLease: releaseLease(store, chain, opts.writer)

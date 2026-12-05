@@ -108,7 +108,12 @@ proc onTerm(sig: cint) {.noconv.} =
 proc usage() =
   stderr.writeLine """usage:
   blocktracer-publish --tree DIR --backend local --dest DIR [--chain C] [--writer ID]
-  blocktracer-publish --tree DIR --backend s3 --bucket NAME [--endpoint URL] [--prefix P]"""
+  blocktracer-publish --tree DIR --backend s3 --bucket NAME [--endpoint URL] [--prefix P]
+                      [--parallelism N] [--transfer-concurrency N] [--quiet]
+
+  --parallelism N            aws processes run at once for listings and read-backs (16)
+  --transfer-concurrency N   requests one bulk upload keeps in flight (64)
+  --quiet                    no per-phase progress on stderr"""
 
 proc main() =
   var
@@ -118,7 +123,10 @@ proc main() =
     bucket = ""
     endpoint = ""
     prefix = ""
+    parallelism = 16
+    transferConcurrency = 64
     opts = defaultOptions()
+  opts.progress = true
   # Accept both `--flag value` (space) and `--flag:value` / `--flag=value` (colon).
   var pending = ""
   proc assign(k, v: string) =
@@ -129,6 +137,8 @@ proc main() =
     of "bucket": bucket = v
     of "endpoint": endpoint = v
     of "prefix": prefix = v
+    of "parallelism": parallelism = parseInt(v)
+    of "transfer-concurrency": transferConcurrency = parseInt(v)
     of "chain", "c": opts.chain = v
     of "writer", "w": opts.writer = v
     of "declared-globals":
@@ -141,7 +151,8 @@ proc main() =
     else: discard
   const valueFlags = ["tree", "t", "backend", "b", "dest", "d", "bucket",
                       "endpoint", "prefix", "chain", "c", "writer", "w",
-                      "declared-globals", "base-generation", "overwrite-pages"]
+                      "declared-globals", "base-generation", "overwrite-pages",
+                      "parallelism", "transfer-concurrency"]
   var recoverOwn = false
   var p = initOptParser()
   for kind, key, val in p.getopt():
@@ -155,6 +166,7 @@ proc main() =
       of "allow-new-chain": opts.allowNewChain = true
       of "pointer-cas": opts.pointerCas = true
       of "recover-own-lease": recoverOwn = true
+      of "quiet": opts.progress = false
       of "help", "h": usage(); return
       else:
         if key in valueFlags:
@@ -178,7 +190,9 @@ proc main() =
   of "s3", "r2":
     if bucket.len == 0:
       stderr.writeLine "error: s3 backend needs --bucket NAME"; quit 2
-    store = newS3ObjectStore(bucket, prefix = prefix, endpoint = endpoint)
+    store = newS3ObjectStore(bucket, prefix = prefix, endpoint = endpoint,
+                             parallelism = parallelism,
+                             transferConcurrency = transferConcurrency)
   else:
     stderr.writeLine "error: unknown --backend '" & backend & "'"; quit 2
 
