@@ -83,7 +83,7 @@
 // BOTH directions: whoever lands the fix is told, by name, to delete the entry.
 // A note in a file would not have said anything the day it started working.
 
-import { readFacts } from "../lib/probe.mjs";
+import { readFacts, waitForControl, waitForStable } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "the-flow-window-follows-the-position";
@@ -187,8 +187,35 @@ function enclosing(headers, doc, line) {
 
 const wire = (page) => page.evaluate(() => window.__flowWire);
 
+// ── READ AFTER THE WINDOW'S OWN ANSWER, NOT AFTER A SLEEP ─────────────────
+//
+// The readings below used to follow a fixed 2500 ms at landing and 900 ms per
+// step, a guess at how long the flow answer takes; on a loaded runner the
+// overlay read then was the previous window's (codetracer-pm
+// issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+// The answer is on this journey's own instrument: count the answered flow
+// messages before the gesture, wait for the count to move, and then for the
+// overlay lines to hold still. The budget is a tolerance — a gesture the
+// engine sends no window for falls through, and the wire CONTROL and SUBJECTS
+// counts below say so by name.
+const FLOW_ANSWER_MS = 15000;
+const answeredCount = (page) =>
+  page.evaluate(() => (window.__flowWire ? window.__flowWire.answered.length : 0));
+const flowLinesOf = async (page) =>
+  ((await readFacts(page)).flowLines ?? []).map((r) => `${r.n}:${r.labels.join(",")}`);
+
+async function flowAnsweredAfter(page, than) {
+  const deadline = Date.now() + FLOW_ANSWER_MS;
+  while ((await answeredCount(page)) <= than && Date.now() < deadline) {
+    await page.waitForTimeout(100);
+  }
+  await waitForStable(page, flowLinesOf, { budgetMs: FLOW_ANSWER_MS });
+}
+
 async function stepAndSettle(page, action) {
   const before = await readFacts(page);
+  // A click on an `.off` control is dropped without a trace; wait for it live.
+  await waitForControl(page, action, FLOW_ANSWER_MS);
   await page.click(`[data-action="${action}"]`).catch(() => {});
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
@@ -221,10 +248,14 @@ export async function run({ browser, site, j }) {
   await ctx.addInitScript(INSTRUMENT);
   const page = await ctx.newPage();
   await page.goto(site.origin + tx.debugPath, { waitUntil: "load", timeout: 60000 });
-  for (let i = 0; i < 200 && (await readFacts(page)).phase !== "ready"; i++) {
+  let ready = false;
+  for (let i = 0; i < 200 && !(ready = (await readFacts(page)).phase === "ready"); i++) {
     await page.waitForTimeout(250);
   }
-  await page.waitForTimeout(2500);
+  // NOT SILENT: a session that never went live leaves every reading below
+  // the exporter's, and the transcript says so before the CONTROL reddens.
+  if (!ready) j.note(`the session never reached phase=ready within 50 s: ${tx.debugPath}`);
+  await flowAnsweredAfter(page, 0);
 
   const readings = [];
   const headers = {};
@@ -244,9 +275,10 @@ export async function run({ browser, site, j }) {
   // Both actions, because they leave a function by different routes and a
   // window that followed one and not the other would be a different defect.
   for (let i = 0; i < WALK; i++) {
+    const flowsBefore = await answeredCount(page);
     const moved = await stepAndSettle(page, i < WALK / 2 ? "step-forward" : "step-in");
     if (moved === null) break;
-    await page.waitForTimeout(900);
+    await flowAnsweredAfter(page, flowsBefore);
     await note();
   }
 
