@@ -965,3 +965,213 @@ suite "§2.5 — mutable pages: rewritten after the pointer, guarded by bt-head"
     discard publishTree(store, tree, o)
     check "Finalized" in store.get(entityKey).data and
           "Unfinalized" notin store.get(entityKey).data
+
+# ---------------------------------------------------------------------------
+# Throughput (run 47370444679): a 21,165-file site tree spent 3 h 49 min making
+# one `aws` call per directory before uploading anything, and was cancelled.
+# ---------------------------------------------------------------------------
+
+import std/[times, strtabs]
+
+suite "throughput — a site-shaped tree is listed under a bounded set of prefixes":
+  # One `index.html` per directory, the way a static site is laid out, plus a
+  # root page. The fine rule lists every one of these key by key.
+  var site: seq[string] = @["index.html", "robots.txt"]
+  for top in ["alpha", "beta", "gamma"]:
+    for i in 0 ..< 300:
+      site.add top & "/tx/0x" & $i & "/index.html"
+      if i mod 3 == 0: site.add top & "/tx/0x" & $i & "/debug/index.html"
+
+  test "at most `budget` prefixes, never the empty one, every key covered":
+    let ps = listingPrefixes(site)
+    check ps.len <= 64
+    check "" notin ps
+    for k in site:
+      check ps.anyIt(k == it or (it.endsWith("/") and k.startsWith(it)))
+
+  test "the deepest depth that fits is chosen, so root keys stay exact":
+    let ps = listingPrefixes(site)
+    check "index.html" in ps and "robots.txt" in ps
+    check ps.anyIt(it == "alpha/tx/") or ps.anyIt(it == "alpha/")
+
+  test "CONTROL: without the budget the same tree is ~1200 single-key listings":
+    check listingPrefixes(site, budget = high(int)).len > 1000
+
+  test "a delta under the budget is listed exactly as before":
+    let delta = @["d/x/block/0xa.json", "d/x/block/0xb.json", "z.html"]
+    check listingPrefixes(delta) == listingPrefixes(delta, budget = high(int))
+
+type CountingStore = ref object of LocalObjectStore
+  reads: CountTable[string]
+  singlePuts: seq[string]    ## `put` called by the publisher itself
+  batchedPuts: seq[string]   ## keys handed to `putMany`
+  inBatch: bool
+
+method get(s: CountingStore, key: string): tuple[data: string, ok: bool] =
+  s.reads.inc key
+  procCall get(LocalObjectStore(s), key)
+
+method getMany(s: CountingStore, keys: seq[string]):
+    Table[string, tuple[data: string, ok: bool]] =
+  for k in keys: s.reads.inc k
+  procCall getMany(ObjectStore(s), keys)   # base: per-key `get`, so uncounted again below
+
+method put(s: CountingStore, key, data: string) =
+  if not s.inBatch: s.singlePuts.add key
+  procCall put(LocalObjectStore(s), key, data)
+
+method putMany(s: CountingStore, items: seq[BulkItem]) =
+  # The local backend's `putMany` writes through `put`; those are not single puts.
+  for it in items: s.batchedPuts.add it.key
+  s.inBatch = true
+  defer: s.inBatch = false
+  procCall putMany(LocalObjectStore(s), items)
+
+proc twoChainTree(name: string): string =
+  ## The demo tree with its chain copied under a second slug: two chains, one
+  ## set of site-level keys (`t/**`, `idx/**`, the site's pages) they both carry.
+  result = tmp(name)
+  genGen1(result, seed)
+  copyDir(result / "d" / DemoChain, result / "d" / "demo2")
+
+suite "throughput — a site-level key is settled once per run, not once per chain":
+  let tree = twoChainTree("twochain-tree")
+  var traceKeys: seq[string]
+  for p in walkDirRec(tree / "t"): traceKeys.add p.relativePath(tree)
+
+  test "the tree has /t/** objects for this to be about":
+    check traceKeys.len > 0
+
+  test "a two-chain re-publish byte-compares each /t/** object exactly once":
+    let dir = tmp("twochain-store")
+    discard publishTree(newLocalObjectStore(dir), tree, defaultOptions())
+    let store = CountingStore(root: dir)
+    let res = publishTree(store, tree, defaultOptions())
+    check res.len == 2
+    for k in traceKeys:
+      # One `getMany` count; the base `getMany` then calls `get`, counted too.
+      check store.reads[k] == 2
+    check res.allIt(it.determinismIncidents.len == 0)
+    check res.allIt(it.contentUploaded.len == 0)
+
+  test "CONTROL: two separate chain cycles read each one twice as often":
+    let dir = tmp("twochain-store-ctl")
+    discard publishTree(newLocalObjectStore(dir), tree, defaultOptions())
+    let store = CountingStore(root: dir)
+    for c in ["demo", "demo2"]:
+      discard publishChain(store, tree, c, defaultOptions())
+    for k in traceKeys:
+      check store.reads[k] == 4
+
+  test "pointers go up in the rank's batch, not one write each":
+    let store = CountingStore(root: tmp("twochain-ptr"))
+    let res = publishTree(store, tree, defaultOptions())
+    check res[0].pointersWritten.len > 0
+    for k in res[0].pointersWritten:
+      # `current.json` is the one write that stays alone, and last.
+      if classOf(k) != ocCurrent: check k in store.batchedPuts
+    for k in store.singlePuts:
+      check classOf(k) notin {ocPointer}
+
+# --- the S3 backend's concurrency, against a stand-in `aws` -----------------
+
+proc fakeAws(dir: string): string =
+  ## Answers the three calls the pool makes. Every call sleeps $FAKE_SLEEP, so
+  ## concurrency shows up in wall-clock time. A prefix containing FAIL fails; a
+  ## prefix containing BIG lists 5000 objects (~200 KB, over any pipe buffer).
+  result = dir / "aws"
+  writeFile(result, """#!/usr/bin/env bash
+sleep "${FAKE_SLEEP:-0}"
+args=("$@")
+if [ "$1 $2" = "s3api list-objects-v2" ]; then
+  for ((i=0;i<${#args[@]};i++)); do [ "${args[$i]}" = "--prefix" ] && p="${args[$((i+1))]}"; done
+  case "$p" in *FAIL*) echo "An error occurred (AccessDenied)" >&2; exit 255;; esac
+  n=3; case "$p" in *BIG*) n=5000;; esac
+  for ((i=0;i<n;i++)); do printf '%sk%05d\t"0123456789abcdef0123456789abcdef"\t%d\n' "$p" "$i" "$i"; done
+  exit 0
+fi
+if [ "$1 $2" = "s3 cp" ]; then
+  src="${@: -2:1}"; dst="${@: -1}"
+  case "$src" in *missing*) echo "fatal error: 404" >&2; exit 1;; esac
+  printf 'bytes:%s' "${src#s3://*/}" > "$dst"; exit 0
+fi
+exit 2
+""")
+  setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec})
+
+suite "throughput — the S3 backend runs its calls concurrently, on files":
+  let dir = tmp("fake-aws")
+  let aws = fakeAws(dir)
+
+  test "eight listings at parallelism 8 take about one call's time":
+    putEnv("FAKE_SLEEP", "0.4")
+    defer: delEnv("FAKE_SLEEP")
+    let s = newS3ObjectStore("b", awsBin = aws, parallelism = 8)
+    var ps: seq[string]
+    for i in 0 ..< 8: ps.add "p" & $i & "/"
+    let t0 = epochTime()
+    let got = s.listMetaMany(ps)
+    let dt = epochTime() - t0
+    check got.len == 24
+    check dt < 2.0
+
+  test "CONTROL: the same eight at parallelism 1 take eight calls' time":
+    putEnv("FAKE_SLEEP", "0.4")
+    defer: delEnv("FAKE_SLEEP")
+    let s = newS3ObjectStore("b", awsBin = aws, parallelism = 1)
+    var ps: seq[string]
+    for i in 0 ..< 8: ps.add "p" & $i & "/"
+    let t0 = epochTime()
+    discard s.listMetaMany(ps)
+    check epochTime() - t0 >= 3.2
+
+  test "a listing larger than a pipe buffer comes back whole, beside others":
+    let s = newS3ObjectStore("b", awsBin = aws, parallelism = 4)
+    let got = s.listMetaMany(@["BIG1/", "BIG2/", "small/"])
+    check got.len == 10003
+    check got["BIG1/k04999"].size == 4999 and got["BIG1/k04999"].md5Known
+
+  test "a failed listing RAISES; it is never an empty answer":
+    let s = newS3ObjectStore("b", awsBin = aws, parallelism = 4)
+    expect CatchableError:
+      discard s.listMetaMany(@["ok/", "FAIL/"])
+
+  test "getMany: each key's own bytes, and a missing one is not ok":
+    let s = newS3ObjectStore("b", prefix = "pre", awsBin = aws, parallelism = 4)
+    let got = s.getMany(@["a/x.json", "missing/y.json", "t/z/trace.ct"])
+    check got["a/x.json"] == ("bytes:pre/a/x.json", true)
+    check got["t/z/trace.ct"] == ("bytes:pre/t/z/trace.ct", true)
+    check not got["missing/y.json"].ok
+
+suite "throughput — the bulk transfer's concurrency is set, never imposed":
+  let dir = tmp("aws-config")
+  let saved = getEnv("AWS_CONFIG_FILE")
+  let savedProfile = getEnv("AWS_PROFILE")
+
+  test "a profile without an s3 block gets one, the rest kept verbatim":
+    writeFile(dir / "config", "[default]\nregion = auto\n\n[profile other]\nregion = x\n")
+    putEnv("AWS_CONFIG_FILE", dir / "config")
+    delEnv("AWS_PROFILE")
+    let env = newS3ObjectStore("b", transferConcurrency = 48).transferEnv()
+    check env != nil
+    let cfg = readFile(env["AWS_CONFIG_FILE"])
+    check "max_concurrent_requests = 48" in cfg
+    check cfg.find("[default]") < cfg.find("max_concurrent_requests") and
+          cfg.find("max_concurrent_requests") < cfg.find("[profile other]")
+    check "region = auto" in cfg and "region = x" in cfg
+
+  test "a named profile that is absent is added under its own header":
+    writeFile(dir / "config", "[default]\nregion = auto\n")
+    putEnv("AWS_CONFIG_FILE", dir / "config")
+    putEnv("AWS_PROFILE", "r2")
+    let cfg = readFile(newS3ObjectStore("b").transferEnv()["AWS_CONFIG_FILE"])
+    check cfg.find("[profile r2]") < cfg.find("max_concurrent_requests")
+
+  test "an operator's own s3 block wins: nothing is overridden":
+    writeFile(dir / "config", "[default]\ns3 =\n  max_concurrent_requests = 5\n")
+    putEnv("AWS_CONFIG_FILE", dir / "config")
+    delEnv("AWS_PROFILE")
+    check newS3ObjectStore("b").transferEnv() == nil
+
+  if saved.len > 0: putEnv("AWS_CONFIG_FILE", saved) else: delEnv("AWS_CONFIG_FILE")
+  if savedProfile.len > 0: putEnv("AWS_PROFILE", savedProfile) else: delEnv("AWS_PROFILE")
