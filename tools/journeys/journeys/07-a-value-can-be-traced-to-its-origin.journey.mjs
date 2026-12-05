@@ -165,7 +165,20 @@
 //   aztec-testnet/tx/0x1252…    5 rows, 0 controls, note present,
 //                               5 of 5 hops "source unavailable"
 
-import { visit } from "../lib/probe.mjs";
+import {
+  visit,
+  consoleMark,
+  waitForConsoleLine,
+  POSITION_ANSWERED,
+  lastPositionTick,
+  waitForStable,
+  waitForFacts,
+  waitForValuesSettled,
+  waitForLanding,
+  waitForSharedView,
+  SHARED_STATE,
+  SHARED_VIEW_MOUNT_MS,
+} from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-value-can-be-traced-to-its-origin";
@@ -467,6 +480,49 @@ const ASK_ENGINE = async () => {
   }
 };
 
+/**
+ * Wait for the PAGE to have applied the walk `ASK_ENGINE` drove.
+ *
+ * `ASK_ENGINE` sends its fourteen `next`s straight to the worker and returns
+ * when the engine has replied to IT; the page hears the same stops on its own
+ * transport, asks where the session is, and repaints — after. READ_CONTROLS
+ * taken on return read the pane at whichever stop the page had reached, with
+ * its origin badges still being filled in (codetracer-pm
+ * issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ *
+ * So: a position answer after `mark` (the walk reached the page at all); then
+ * the last answered tick holding still — there is no single "last stop" line
+ * to wait for, since the page answers each stop it hears — then that tick on
+ * `data-step`, the Values pane holding an answer for it, and no origin badge
+ * still a placeholder (`ct-origin-badge-placeholder`, CodeTracer's
+ * `origin_badge.nim`, filled lazily by an observer). Every wait is bounded and
+ * falls through; the assertions then judge what is there.
+ */
+async function walkApplied(page, mark) {
+  const first = await waitForConsoleLine(page, POSITION_ANSWERED, {
+    sinceIndex: mark,
+    budgetMs: 15000,
+  });
+  if (first === null) return;
+  const { value: tick } = await waitForStable(page, async (p) => lastPositionTick(p), {
+    samples: 4,
+    intervalMs: 250,
+    budgetMs: 30000,
+  });
+  if (tick !== null) await waitForFacts(page, (f) => f.step === tick, 8000);
+  await waitForValuesSettled(page);
+  await page
+    .waitForFunction(
+      () =>
+        ![...document.querySelectorAll("#pane-state .ct-origin-badge-placeholder")].some((e) =>
+          e.checkVisibility(),
+        ),
+      null,
+      { timeout: 15000, polling: 100 },
+    )
+    .catch(() => {});
+}
+
 export async function run({ browser, site, j }) {
   // ---- half one: the product no longer claims what it cannot do -----------
   const home = await visit(browser, site.origin, "/");
@@ -605,6 +661,16 @@ export async function run({ browser, site, j }) {
       `phase=${live.facts.phase}`,
     );
 
+    // THE LIVE PANE, ONCE IT IS THE LIVE PANE. `ready` is published before the
+    // landing is painted and before CodeTracer's shared State view mounts, and
+    // until it mounts READ_ROWS reads the SERVED `.strow` rows — so the claim
+    // below compared the served frame with itself. Waited for: the landing, the
+    // shared view (no fallback: one that never mounts keeps this subject and
+    // fails the claim by name), and the Values pane's answer for the landing.
+    await waitForLanding(live.page);
+    const stateMounted = await waitForSharedView(live.page, SHARED_STATE, SHARED_VIEW_MOUNT_MS);
+    await waitForValuesSettled(live.page);
+
     const probe = await live.page.evaluate(READ_CONTROLS);
     const hydrated = await live.page.evaluate(READ_ROWS);
 
@@ -640,9 +706,11 @@ export async function run({ browser, site, j }) {
     // diagnosis is worse than one that hands them the measurement and lets them
     // go and look.
     j.expect(
-      hydrated.text !== served.text,
+      stateMounted && hydrated.text !== served.text,
       "the Values pane a live session shows is the ENGINE's, not the served frame's",
-      hydrated.text === served.text
+      !stateMounted
+        ? `the shared State view (${SHARED_STATE}) never mounted within ${SHARED_VIEW_MOUNT_MS / 1000}s — the pane on screen is still the served frame's (${hydrated.rows} rows)`
+        : hydrated.text === served.text
         ? `identical to the served frame (${hydrated.rows} rows) — the live pane is byte-for-byte the exported one; the cause is NOT diagnosed here, start at client/hydrate/live_locals.nim and hydrate.nim's PaneLatch`
         : `served ${served.rows} rows, live ${hydrated.rows} rows`,
     );
@@ -663,9 +731,12 @@ export async function run({ browser, site, j }) {
     // assertion count varies with the failure and `run.mjs`'s count check
     // reddens for the wrong reason — hiding whichever real assertion was
     // skipped behind a arithmetic complaint.
+    const walkMark = consoleMark(live.page);
     const engine = (await live.page.evaluate(ASK_ENGINE)) ?? {
       error: "no __btReplayWorker on the page — the bundle never reached an engine",
     };
+    // The page applies the walk after the engine has answered it (`walkApplied`).
+    await walkApplied(live.page, walkMark);
     if (engine.error) j.note(`engine not queried: ${engine.error}`);
     const asked = engine.asked ?? 0;
     const hops = engine.hops ?? 0;
@@ -839,9 +910,14 @@ async function noSourceArm(browser, site, j, subject) {
     // assertion below for free and fail the other for the wrong reason.
     // Zeros rather than an early return, for the reason the other arm gives:
     // the assertion count must not depend on whether the engine answered.
+    // The landing first, so its own late answer is not taken for the walk's.
+    await waitForLanding(live.page);
+    const walkMark = consoleMark(live.page);
     const engine = (await live.page.evaluate(ASK_ENGINE)) ?? {
       error: "no __btReplayWorker on the page",
     };
+    // As in the other arm: the page applies the walk after the engine answers.
+    await walkApplied(live.page, walkMark);
     if (engine.error) j.note(`NO-SOURCE: engine not queried (${engine.error})`);
     const hops = engine.hops ?? 0;
     const classified = engine.classified ?? 0;
