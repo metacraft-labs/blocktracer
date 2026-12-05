@@ -727,9 +727,17 @@ export async function visitWithoutScript(browser, origin, path, { timeoutMs = 45
   const page = await context.newPage();
   await page.goto(origin + path, { waitUntil: "load", timeout: timeoutMs });
   // `autofocus` scrolls before the first paint, but the READING is a round trip
-  // and must see the settled layout rather than race it.
-  await page.waitForTimeout(400);
-  const facts = await readFacts(page);
+  // and must see the settled layout rather than race it. Waited for as a
+  // layout that reads the same three times running, rather than a fixed
+  // 400 ms: nothing on this page will change once laid out (no script runs),
+  // so the predicate is met as soon as the fonts and the autofocus scroll
+  // have landed, and a slow runner gets the time it needs.
+  await page.evaluate(() => document.fonts.ready.then(() => true));
+  const { value: facts } = await waitForStable(page, readFacts, {
+    samples: 3,
+    intervalMs: 100,
+    budgetMs: 10000,
+  });
   await context.close();
   return facts;
 }
@@ -1266,14 +1274,28 @@ export function urlTick(facts) {
 }
 
 /**
+ * Does the address bar the facts were read with name position `tick`?
+ *
+ * Step 0 is written WITHOUT a `t=` (`positionQuery`: `if step > 0`), so at
+ * tick 0 the answer is a query the page wrote (`v=` present) carrying no `t`.
+ * Comparing `urlTick` with "0" instead never matches, and a wait on it spends
+ * its whole budget on a correct page.
+ */
+export function urlNames(facts, tick) {
+  const q = new URLSearchParams(facts?.urlQuery ?? "");
+  if (String(tick) === "0") return q.get("v") !== null && q.get("t") === null;
+  return q.get("t") === String(tick);
+}
+
+/**
  * Wait for the session's LANDING to be answered and painted.
  *
  * `ready` is published with the controls, not with the landing's own position
  * reply (`lastPositionTick`'s header measures ~9 s for a chain capture), so a
  * `before` read at `ready` can still be the served frame, and the landing's
  * late line can be taken for a gesture's answer. This waits for the first
- * position line on the page and for the DOM to carry its tick, and returns the
- * facts read then.
+ * position line on the page and for the DOM AND the address bar to carry its
+ * tick, and returns the facts read then.
  *
  * 45 s: the same tolerance as a mount (`SHARED_VIEW_MOUNT_MS`), for the same
  * reason — it is spent only by a landing that never comes.
@@ -1282,7 +1304,10 @@ export async function waitForLanding(page, budgetMs = SHARED_VIEW_MOUNT_MS) {
   const line = await waitForConsoleLine(page, POSITION_ANSWERED, { sinceIndex: 0, budgetMs });
   const tick = tickOf(line);
   if (tick === null) return { reached: false, tick, facts: await readFacts(page) };
-  const r = await waitForFacts(page, (f) => f.step === tick, 8000);
+  // The address bar too: it is written one paint after the panes, and a
+  // `before` whose URL is still the served one makes "the time coordinate
+  // advanced" true of a gesture that went nowhere.
+  const r = await waitForFacts(page, (f) => f.step === tick && urlNames(f, tick), 8000);
   return { reached: r.reached, tick, facts: r.facts };
 }
 
@@ -1336,7 +1361,7 @@ export async function gestureAnswered(
   if (tick === null) return { tick, painted: false, facts: await readFacts(page) };
   const r = await waitForFacts(
     page,
-    (f) => f.step === tick && (!url || urlTick(f) === tick),
+    (f) => f.step === tick && (!url || urlNames(f, tick)),
     paintMs,
   );
   return { tick, painted: r.reached, facts: r.facts };
