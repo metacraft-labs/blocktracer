@@ -44,16 +44,7 @@
 // correctly" is vacuously true of a corpus that contains none — which is
 // exactly how the gap stayed invisible.
 
-import {
-  visit,
-  readFacts,
-  consoleMark,
-  waitForConsoleLine,
-  POSITION_ANSWERED,
-  tickOf,
-  waitForFacts,
-  lastPositionTick,
-} from "../lib/probe.mjs";
+import { visit, gestureAnswered, waitForLanding } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "stepping-moves-the-position";
@@ -79,37 +70,26 @@ export const needsEngine = true;
  * NAMES rather than off a fixed interval, and whether anything moved is left to
  * the assertions, which is where it belongs.
  */
-async function stepOnce(page, before) {
-  // ATTRIBUTE THE ANSWER, DO NOT JUST TAKE THE NEXT ONE. `consoleMark` plus
-  // "the first `POSITION_ANSWERED` after it" is only the GESTURE's answer if
-  // nothing else is still answering, and `phase === "ready"` does not promise
-  // that — `goLive` publishes it with the controls, not with the engine's
-  // reply. The landing's own late line was being read as the click's, its
-  // tick was the tick the session was already on, and the `waitForFacts`
-  // below was satisfied before the click had been answered at all.
+async function stepOnce(page) {
+  // THE GESTURE'S OWN ANSWER, PAINTED IN FULL. `gestureAnswered` attributes the
+  // answer (`lastPositionTick`: a landing echo repeats the tick the page is
+  // already on and does not end the wait) and then waits for the DOM to carry
+  // the tick AND for the address bar to: a stop writes `data-step` and the
+  // panes first and publishes `t=` on the next paint (`Hydration.pendingQuery`).
+  // This function used to return once `data-step` matched, and the CONTROL
+  // below then read the URL inside that window — CI job 145772424022 went red
+  // with `data-step 5 -> 8` and the mark moved, while `t=5 -> t=5`.
+  // Reproduced locally with `JOURNEY_MESSAGE_GAP_MS=100`: 6 of 6 red before
+  // this wait, the same CONTROL and nothing else.
   //
-  // `lastPositionTick` carries the measurements and the quiescence wait that
-  // was tried first and was not enough. A line repeating the tick the page
-  // has already reached is a landing echo and is skipped; the gesture's own
-  // answer names a different one. At the end of a trace no differing tick
-  // arrives, the bounded wait runs out, and the verdict is taken from the
-  // facts exactly as before — which is what keeps "a step that lands where it
-  // started is a RESULT" true.
-  const priorTick = lastPositionTick(page);
-  const mark = consoleMark(page);
-  await page.click('[data-action="step-forward"]');
-  const answered = await waitForConsoleLine(
-    page,
-    (t) => POSITION_ANSWERED(t) && tickOf(t) !== priorTick,
-    { sinceIndex: mark, budgetMs: 15000 },
-  );
-  const tick = tickOf(answered);
-  if (tick !== null) {
-    // The panes are written from that same answer, so this waits for the DOM to
-    // carry the tick the engine just named — not for a duration.
-    await waitForFacts(page, (f) => f.step === tick, 8000);
-  }
-  return readFacts(page);
+  // At the end of a trace no differing tick arrives, the bounded wait runs
+  // out, and the verdict is taken from the facts as they stand — "a step that
+  // lands where it started is a RESULT" stays true.
+  return (
+    await gestureAnswered(page, () => page.click('[data-action="step-forward"]'), {
+      control: "step-forward",
+    })
+  ).facts;
 }
 
 export async function run({ browser, site, j }) {
@@ -150,8 +130,10 @@ export async function run({ browser, site, j }) {
     j.countIs(live.facts.controlsLive, 8, "all eight stepping controls are live");
     j.countIs(live.facts.controlsInert, 0, "none of them is still declared inert");
 
-    const before = live.facts;
-    const after = await stepOnce(page, before);
+    // `before` is the LANDING, answered and painted: `ready` is published with
+    // the controls, not with the landing's own reply (`waitForLanding`).
+    const before = (await waitForLanding(page)).facts;
+    const after = await stepOnce(page);
 
     // CONTROL ON THE CLICK. Not the verdict — the proof that the interaction
     // reached the engine, so that a red verdict below is a statement about the
@@ -219,8 +201,10 @@ async function realArm(browser, site, j, subject) {
       "REAL: the chain capture offers all eight stepping controls, live",
     );
 
-    const before = live.facts;
-    const after = await stepOnce(page, before);
+    // `before` is the LANDING, answered and painted: `ready` is published with
+    // the controls, not with the landing's own reply (`waitForLanding`).
+    const before = (await waitForLanding(page)).facts;
+    const after = await stepOnce(page);
 
     j.expect(
       after.urlQuery !== before.urlQuery || after.step !== before.step,
