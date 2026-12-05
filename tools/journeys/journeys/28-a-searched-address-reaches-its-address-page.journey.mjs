@@ -57,11 +57,33 @@ export const assertions = 5;
 
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { waitForSearchOutcome } from "../lib/probe.mjs";
 
 async function subdirs(p) {
   return readdir(p, { withFileTypes: true })
     .then((es) => es.filter((e) => e.isDirectory()).map((e) => e.name))
     .catch(() => []);
+}
+
+/**
+ * Wait for the search to reach its OUTCOME, then for a hit's arrival to load.
+ *
+ * This waited for the URL to leave `/search` and swallowed the timeout. A miss
+ * never navigates, so every miss spent the whole 15 s and then read the slot
+ * at whatever instant the budget ran out — on a slow index read, before the
+ * slot was written (codetracer-pm
+ * issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ * `waitForSearchOutcome` ends on either answer: the page left `/search`, or
+ * the slot carries a terminal state. A hit that navigated is then waited to
+ * `load`, so the page read below is the one it arrived at.
+ */
+async function searchOutcome(page) {
+  await waitForSearchOutcome(page, 15000);
+  if (!new URL(page.url()).pathname.startsWith("/search")) {
+    await page
+      .waitForURL((u) => !u.pathname.startsWith("/search"), { timeout: 15000 })
+      .catch(() => {});
+  }
 }
 
 /** Search `q` and report where the visitor ended up (journey 21's reading). */
@@ -71,9 +93,7 @@ async function search(browser, origin, q) {
   try {
     await page.goto(`${origin}/search/?q=${encodeURIComponent(q)}`,
                     { waitUntil: "load", timeout: 45000 });
-    await page
-      .waitForURL((u) => !u.pathname.startsWith("/search"), { timeout: 15000 })
-      .catch(() => {});
+    await searchOutcome(page);
     const slot = await page.evaluate(() => {
       const el = document.getElementById("search-result");
       const inner = el?.querySelector("[data-search-state]");
