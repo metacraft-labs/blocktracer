@@ -90,7 +90,7 @@ const threw = (fn) => { try { fn(); return null; } catch (e) { return e; } };
  *  conformance kit shipped, every snapshot this repository committed was one this
  *  repository's own producers had WRITTEN, so "every committed snapshot" and "every capture
  *  we took" were the same set and no rule below had to say which one it meant.
- *  `conformance-kit/template/` broke that: its two trees are hand-authored demonstrations of
+ *  `conformance-kit/template/` broke that: its trees are hand-authored demonstrations of
  *  §5, written to be exactly what a third-party recorder may write, and one rule below —
  *  the `counts.captureSessions` sweep — is about a PRODUCER-INTERNAL member that §5 does not
  *  name and no reader consumes. Requiring it of the templates would have made §5 an
@@ -100,6 +100,7 @@ const threw = (fn) => { try { fn(); return null; } catch (e) { return e; } };
 const KIT_TEMPLATE_SNAPSHOTS = Object.freeze([
   'conformance-kit/template/complete/snapshot.json',
   'conformance-kit/template/minimal/snapshot.json',
+  'conformance-kit/template/version-ordered/snapshot.json',
 ]);
 
 /** the snapshots a producer IN THIS REPOSITORY wrote — the captures */
@@ -226,6 +227,32 @@ function untracedRowOfEveryReason() {
                                      + 'written for it. The chain published the execution '
                                      + 'and the body was served; what is missing is on '
                                      + 'our side.' }) });
+  // 10. runtime-crashed — THE DRIVER DIED WITHOUT DECLINING, and it is reached through
+  //     `decideOutcome` rather than spelled here, because the whole point of the member is
+  //     that the EXIT STATUS names it: a row this file wrote by hand would pass while
+  //     `decideOutcome` kept publishing `runtime-refused` with `refusal: "unknown"`, which
+  //     is exactly what it did for 7 of 13 live transactions on 2026-11-26 before rule 2a
+  //     existed.
+  //
+  //     NOT `runtime-refused`, for that member's own stated reason. It asserts the runtime
+  //     DECLINED BY NAME — two clauses — and a process killed by a signal established the
+  //     first and not the second.
+  rows.push({ txHash: '0x0a', blockNumber: 107, txIndexInBlock: 0,
+              ...decideOutcome({ code: null, signal: 'SIGSEGV', out: '',
+                                 err: 'Simulating... (mem: N/A)\n' },
+                               'ct/j.ct', false, 0) });
+  // 11. l1-to-l2-message-unseedable — THE TRANSACTION CONSUMED AN L1->L2 MESSAGE the
+  //     runtime cannot seed, and the runtime said so by name. Reached through
+  //     `decideOutcome` for the reason row 10 is: the member exists because of the runtime's
+  //     class, and a hand-written row would pass while the class still published as
+  //     `runtime-refused`. Before aztec-avm-runtime #26 these 43 aztec-testnet transactions
+  //     were not refused at all; they were published as divergent traces.
+  rows.push({ txHash: '0x0b', blockNumber: 108, txIndexInBlock: 0,
+              ...decideOutcome({ code: 1, out: '',
+                                 err: nodeThrow('L1ToL2MessageReadUnanswerable',
+                                   'transaction 0x0b (block 108) read the L1->L2 message tree '
+                                   + 'at leaf index 6970 (L1TOL2MSGEXISTS).') },
+                               'ct/k.ct', false, 0) });
   return rows;
 }
 
@@ -395,6 +422,15 @@ test('test_unknown_refusal_condition_fails_rather_than_defaults');
      reasonForRuntimeClass('IntraBlockPredecessorsUnavailable') === 'not-first-in-block');
   ck('a runtime class it does not classify becomes `runtime-refused`, a MEMBER with its own '
      + 'count — not an unknown reason', reasonForRuntimeClass('SomeClassInventedTomorrow') === 'runtime-refused');
+  // `RuntimeCrashed` is the one runtime class that is NOT a refusal. aztec-avm-runtime's
+  // crash guard (`replay/tools/runtime_crash_guard.mjs`, from 6c28eb93) prints it when the
+  // driver it supervises dies by a signal, so it names a crash and maps to the crash member.
+  ck('the runtime crash guard\'s `RuntimeCrashed` maps to `runtime-crashed`, not '
+     + '`runtime-refused`', reasonForRuntimeClass('RuntimeCrashed') === 'runtime-crashed');
+  // `L1ToL2MessageReadUnanswerable` (aztec-avm-runtime abd5aade, #26): the transaction
+  // consumed an L1->L2 message the runtime cannot seed. Its own member, not the fallback.
+  ck('the runtime\'s `L1ToL2MessageReadUnanswerable` maps to `l1-to-l2-message-unseedable`',
+     reasonForRuntimeClass('L1ToL2MessageReadUnanswerable') === 'l1-to-l2-message-unseedable');
   ck('…and `runtime-refused` is in the set, so it is counted rather than swallowed',
      isRefusalReason('runtime-refused'));
   ck('…and the class name survives as EVIDENCE beside it, so the specific condition is '
@@ -647,6 +683,88 @@ test('the gate is in the write path, not beside it');
     ck('`follow-chain.mjs` takes the tally from there rather than spelling its own',
        /import \{ recountSnapshot \} from '\.\/lib\/recount\.mjs'/.test(followSrc)
          && !/function recount\s*\(/.test(followSrc));
+
+    // ── BOTH PRODUCERS MUST AGREE THAT PRIVATE-ONLY IS NOT A REFUSAL ──────────────────
+    //
+    // `lib/refusal.mjs` says the `looksLikePrivateOnlyCrash` signature lives there so
+    // "the producer side, this tool and the selftest share one spelling".
+    // `ingest-range.mjs` decides it from `publicCalls === 0`, which it knows before it
+    // replays; `follow-chain.mjs` replays first, so the crash IS its only discriminator
+    // and it filed these as `runtime-refused` — durability REPAIRABLE — until it adopted
+    // the predicate. Measured on a live aztec-mainnet arm, 2026-11-17: one node-served
+    // body in block 32671 filed exactly that way.
+    ck('`follow-chain.mjs` imports the private-only signature rather than re-spelling it',
+       /looksLikePrivateOnlyCrash/.test(followSrc)
+         && /chainPublishedNoPublicExecution/.test(followSrc));
+    const privOnlyArm = /if \(decided\.outcome === 'refused' && looksLikePrivateOnlyCrash\(decided\)\)[\s\S]{0,400}?\}/
+      .exec(followSrc)?.[0] ?? '';
+    ck('control: that producer-side reclassification is found',
+       /looksLikePrivateOnlyCrash\(decided\)/.test(privOnlyArm));
+    ck('…and it is GUARDED by `outcome === \'refused\'`, so a traced row cannot be relabelled',
+       /decided\.outcome === 'refused' &&/.test(privOnlyArm));
+    ck('…and it drops `refusalReason`, because the closed set is a set of things WE did',
+       /delete decided\.refusalReason/.test(privOnlyArm));
+    bite('mutation: the same arm without the `refused` guard is RED, which is what stops it '
+         + 'relabelling a replayed row',
+         !/decided\.outcome === 'refused' &&/
+            .test(privOnlyArm.replace(/decided\.outcome === 'refused' && /, '')));
+
+    // ── A DEAD ENDPOINT MUST NOT EXIT LIKE A QUIET CHAIN ─────────────────────────────
+    //
+    // `docs/BlockTracer-Chain-Ingestion.proposal.md` 6.1 records the risk ING-1 accepted
+    // and asks for exactly this. Both conditions used to return 1, and under the infra
+    // module the unit is `Restart = always`, so an unreachable endpoint was an endless
+    // restart cycle whose journal looked like a window with nothing in it. Verified by
+    // reproduction on 2026-11-17: a stub answering `node_getNodeInfo` and then 503-ing
+    // every poll gave 12 `poll-error` events and exit 69, while a live endpoint with an
+    // empty window still gave `reason: deadline` and exit 1.
+    ck('`follow-chain.mjs` counts CONSECUTIVE poll failures rather than only logging them',
+       /consecutivePollFailures\+\+/.test(followSrc)
+         && /POLL_FAILURES_BEFORE_GIVING_UP/.test(followSrc));
+    ck('…and a good poll resets the count, so an occasional 5xx does not fail a long arm',
+       /consecutivePollFailures = 0;/.test(followSrc));
+    ck('…and the `poll-error` event carries the count and the threshold, so the journal '
+       + 'shows the breaker approaching rather than only its verdict',
+       /event: 'poll-error'[\s\S]{0,200}?consecutive: consecutivePollFailures/.test(followSrc)
+         && /givingUpAt: POLL_FAILURES_BEFORE_GIVING_UP/.test(followSrc));
+    ck('…and it ends with its OWN reason and its own exit code, which is the whole point',
+       /reason: 'endpoint-unreachable'/.test(followSrc)
+         && /return 69;/.test(followSrc));
+    bite('mutation: with the threshold test removed the loop never breaks, which is the '
+         + 'arm-length `poll-error` loop 6.1 describes',
+         !/consecutivePollFailures >= POLL_FAILURES_BEFORE_GIVING_UP/
+            .test(followSrc.replace(/consecutivePollFailures >= POLL_FAILURES_BEFORE_GIVING_UP/g, 'false')));
+
+    // ── THE JOURNAL HAS TO SAY WHY, NOT ONLY THAT ───────────────────────────────────
+    //
+    // `decideOutcome` fills `detail` from the runtime's stderr for the express purpose of
+    // explaining a refusal, and the snapshot row gets it through `...decided`. The LOG
+    // line did not name it, and that is not a cosmetic gap: on high-mem-server's
+    // aztec-testnet follower, 2026-11-16, 2,533 of 2,553 refused rows carried
+    // `refusal: "Error"` — a bare JS Error, the least informative class name there is —
+    // so `journalctl -u blocktracer-ingest` and `follow.jsonl` said "Error" 2,533 times
+    // and nothing else, while the detail those same rows carried named the fault in one
+    // line (`Value 0x… is greater or equal to field modulus.`). Diagnosing it meant
+    // pulling a 13 MB snapshot off the host to read a field the follower had already
+    // computed.
+    //
+    // A value only one of two readers can reach is the defect, so this is asserted and
+    // not left to review. The mutation arm below is the point: the regex must be able to
+    // go red, or it is a sentence about the source rather than a check on it.
+    const replayedLogCall = /log\(\{ event: 'replayed'[\s\S]{0,600}?\}\)/.exec(followSrc)?.[0] ?? '';
+    ck('control: the `replayed` log call is found, so the two arms below are not about an '
+       + 'empty string', /outcome: decided\.outcome/.test(replayedLogCall));
+    ck('the `replayed` log event names `detail`, so the journal explains a refusal and not '
+       + 'only its class name',
+       /\bdetail: decided\.detail\b/.test(replayedLogCall));
+    ck('…and it defaults explicitly, because `JSON.stringify` DROPS an `undefined` value and '
+       + 'a reproduced replay would otherwise have no `detail` key to tell from a refusal '
+       + 'that failed to explain itself',
+       /\bdetail: decided\.detail \?\? null\b/.test(replayedLogCall));
+    bite('mutation: the same arm over a log call with `detail` removed is RED, so it is '
+         + 'reading the field and not merely matching the call',
+         !/\bdetail: decided\.detail\b/
+            .test(replayedLogCall.replace(/,\s*\n\s*detail: decided\.detail \?\? null/, '')));
     const captureSrc = readFileSync(new URL('./capture-chain.mjs', import.meta.url), 'utf8');
     ck('`capture-chain.mjs` calls the gate before it writes',
        /assertRefusalsAreClosed[\s\S]{0,200}?writeFile\(join\(outDir, 'snapshot\.json'\)/.test(captureSrc));
@@ -847,9 +965,20 @@ test('the committed captures are inside the closed set');
   // it were shown to have established only half its condition, and `instruction-unimplemented`
   // joined them on arrival: no chain this repository has captured has a recorder with a
   // capability gap to report, so its production count here is zero and is asserted as zero.
-  ck('six members are not yet reached by any committed capture, and that is stated '
+  //
+  // SIX BECAME SEVEN on 2026-11-26 with `runtime-crashed`, and it will not stay unreached:
+  // the member was added BECAUSE a live window produced it — 7 of 13 transactions on
+  // aztec-testnet blocks 69,233-69,252, every one a SIGSEGV that the pipeline was filing as
+  // `runtime-refused` with `refusal: "unknown"`. No COMMITTED capture carries it, because
+  // every committed capture was written by the code that could not name it. The first
+  // production cycle is expected to move this number, and this arm is what will say so.
+  //
+  // SEVEN BECAME EIGHT the same day with `l1-to-l2-message-unseedable`, for the same reason:
+  // the member follows aztec-avm-runtime #26, and every committed capture predates it. On
+  // the rehearsal window that produced it, 43 rows are expected to reach it.
+  ck('eight members are not yet reached by any committed capture, and that is stated '
      + `rather than silent: ${REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).join(', ')}`,
-     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 6);
+     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 8);
 }
 
 // ── the version policy, and the four store outcomes that are not one fact ───────────────
@@ -1013,7 +1142,7 @@ test('no committed row claims a permanent body loss the store was never asked ab
   const root = new URL('../../', import.meta.url).pathname;
   const all = ALL_COMMITTED_SNAPSHOTS.map((p) => join(root, p));
   ck(`the corpus is the whole tree's — ${all.length} snapshot(s), and every one exists`,
-     all.length === 9 && all.every((p) => existsSync(p)));
+     all.length === 10 && all.every((p) => existsSync(p)));
 
   // ── AND IT IS A PARTITION, STATED, SO THE SCOPED RULE BELOW CANNOT WIDEN BACK ──────
   //
@@ -1029,7 +1158,7 @@ test('no committed row claims a permanent body loss the store was never asked ab
      + `own producers wrote, ${KIT_TEMPLATE_SNAPSHOTS.length} hand-authored kit template(s) `
      + `and ${READABLE_CONTAINER_SNAPSHOTS.length} readable-container fixture(s), and the `
      + `three make up the whole of it`,
-     OWN_CAPTURE_SNAPSHOTS.length === 6 && KIT_TEMPLATE_SNAPSHOTS.length === 2
+     OWN_CAPTURE_SNAPSHOTS.length === 6 && KIT_TEMPLATE_SNAPSHOTS.length === 3
      && READABLE_CONTAINER_SNAPSHOTS.length === 1
      && OWN_CAPTURE_SNAPSHOTS.length + KIT_TEMPLATE_SNAPSHOTS.length
         + READABLE_CONTAINER_SNAPSHOTS.length === ALL_COMMITTED_SNAPSHOTS.length);
@@ -1445,6 +1574,7 @@ test('the recipe\'s declared assertion total is the one the suites declare');
   // patterns, both of which are visible in the array immediately below it.)
   const declared = [
     ['replay-selftest.mjs', /^\s*expectCount\((\d+)\);/m],
+    ['check-chain-compat-selftest.mjs', /asserted !== (\d+)\) \{/],
     ['freeze-snapshot-selftest.mjs', /asserted !== (\d+)\) \{/],
     ['watch-chain-selftest.sh', /"\$asserted" -ne (\d+) \]/],
     ['calltrace-fold-selftest.mjs', /asserted !== (\d+)\) \{/],
@@ -1475,7 +1605,12 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // the total. The spelling is shared because the cross-check reads a spelling and not
     // a rationale, and a fourth pattern for a figure that is already stated in the third
     // would be a pattern per suite.
-    ['eth-rpc-transcript-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // READ FROM `DECLARED_ARMS` AND NOT `BASE_ARMS`, because that suite's `BASE_ARMS`
+    // is now an EXPRESSION — `20 + 10 * INPUT_SETS.length`, since Sepolia joined its
+    // input sets — and this cross-check reads source text rather than evaluating it. It
+    // matched nothing and read NaN, which failed three arms here and would otherwise have
+    // quietly excused the Justfile's copy of the figure, which was stale by ten.
+    ['eth-rpc-transcript-selftest.mjs', /^const DECLARED_ARMS = (\d+);/m],
     // THE FOURTH SUITE IN PATTERN FIVE, for the third suite's reason: no host
     // configurations, so its `BASE_ARMS` is its total.
     ['eth-regen-check-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
@@ -1497,6 +1632,27 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // spawns the five producers but needs nothing but node to do it.
     ['abstraction-consumers-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     ['classification-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // The Aptos producer's offline suite, in the commonest pattern.
+    ['aptos-producer-selftest.mjs', /asserted !== (\d+)\) \{/],
+    // Recorder-Solana CXP-SOL-5's depth-yield accounting and classifier, offline, so its
+    // `BASE_ARMS` is its total.
+    ['sol-depth-yield-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE INGEST-TO-SITE JOIN'S REFUSALS, offline, so its `BASE_ARMS` is its total.
+    // Listed here because it was not listed anywhere: the suite shipped with no entry
+    // in this registry, no `ci.yml` step and no line in the recipe body, so it never
+    // ran — and this list is a hard-coded set rather than a directory sweep, which is
+    // exactly why nothing went red. A converter whose refusals are untested publishes a
+    // snapshot with an invented `tip` or a `prestateStrategy` of "unknown", which
+    // ingests, publishes, and is wrong in a way no reader of the site can detect.
+    ['snapshot-from-ingest-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE TIP-FOLLOWER'S REFUSALS, offline, so its `BASE_ARMS` is its total. The two
+    // that matter are about one measured hazard: BOTH Aztec networks were restarted
+    // after this project captured them (`tools/chain/retired-networks.json`), so a
+    // follower that reads "head below the highest covered height" as "nothing to do"
+    // files a new rollup's blocks into a generation whose height map belongs to the
+    // retired one — every object well-formed, the pointer agreeing with the map, and
+    // the map a lie about which chain it holds.
+    ['follow-to-tip-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
   ];
   const terms = [];
   for (const [file, re] of declared) {
@@ -1524,7 +1680,8 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     const WORDS = ['ZERO', 'ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT',
                    'NINE', 'TEN', 'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', 'FIFTEEN',
                    'SIXTEEN', 'SEVENTEEN', 'EIGHTEEN', 'NINETEEN', 'TWENTY', 'TWENTY-ONE',
-                   'TWENTY-TWO', 'TWENTY-THREE', 'TWENTY-FOUR', 'TWENTY-FIVE'];
+                   'TWENTY-TWO', 'TWENTY-THREE', 'TWENTY-FOUR', 'TWENTY-FIVE', 'TWENTY-SIX',
+                   'TWENTY-SEVEN', 'TWENTY-EIGHT'];
     const statedWord = m[1];
     const stated = m[2].split(' + ').map(Number);
     const statedTotal = Number(m[3]);
@@ -1821,7 +1978,15 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
 //   +1  a TWENTY-THIRD suite joined `chain-selftest` — `era-analysis-selftest`, the era
 //       expectation judged on data (Recorder-Flow CXP-FLOW-5, 2026-10-23) — at the same
 //       single assertion.
-expectCount(243);
+//   +1  a TWENTY-FOURTH suite joined `chain-selftest` — `aptos-producer-selftest`, the
+//       Aptos producer's facts, comparison and refusals (Recorder-Move CXP-MOVE-7,
+//       2026-11-03) — at the same single assertion.
+//   +1  `RuntimeCrashed`, the runtime crash guard's class, maps to `runtime-crashed`
+//       (aztec-avm-runtime 6c28eb93, 2026-11-26).
+//   +2  `L1ToL2MessageReadUnanswerable` maps to `l1-to-l2-message-unseedable`, and the
+//       member-is-reached loop gains its eleventh member (aztec-avm-runtime abd5aade, #26,
+//       2026-11-26).
+expectCount(266);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

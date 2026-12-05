@@ -66,9 +66,12 @@ name: ci
 # dissolves a second defect: the hand-rolled checkout was sparse on
 # `src/frontend` only, and `src/frontend/.../flow_vm.nim` imports
 # `../../../common/flow_mode_wire`, so both cross-repo suites died with `cannot
-# open file` the moment they got far enough to compile. flake.nix's codetracer
-# rev and `ci/embed-sdk-pin.env`'s CODETRACER_REF are required to be equal and
-# are (8d1c84a); the flake is now the only one of the two these jobs read.
+# open file` the moment they got far enough to compile. The CodeTracer
+# revision is the organisation's pin (`pins/codetracer.json` in
+# metacraft-github-actions), read through flake.nix and stored nowhere here, so
+# the flake input and the revision the scripts compare against cannot differ.
+# What is still checked is pin == vendored manifests: part A of
+# `ci/test/{layout-model,flow-layout,ct-styles}-vendor.sh`, below.
 #
 # Why it took 178 commits to see any of it: these three jobs were the only ones
 # taking a toolchain from the network rather than from the flake, and no run of
@@ -77,6 +80,9 @@ on:
   push:
     branches: [dev, staging, live]
   pull_request:
+    # Named bases: an unfiltered trigger also runs on pull requests into `agents`,
+    # which runs no CI (branching policy, "`agents` Has No CI").
+    branches: [dev, staging, live]
   # THE LANE THAT CANNOT BE EVICTED. See the concurrency block below — this
   # trigger exists so that a run can be produced which no push and no PR is
   # able to collapse. `ci-coverage-clock.yml` is what fires it on a clock; it
@@ -326,6 +332,60 @@ jobs:
         # asserting that the check WRITTEN for it is the one that goes red.
         run: node tools/deploy/check-assets-selftest.mjs
 
+      - name: Does the publish step pass the flags its inputs ask for?
+        # Five cases, each EXECUTING the step's flag-assembly fragment with the
+        # `${{ inputs.* }}` expressions substituted and `blocktracer-publish`
+        # stubbed to record its argv. The `chain` input shipped with that
+        # assembly below the dry-run branch, so a dry run of a one-chain publish
+        # rehearsed the every-chain path and printed a count for a publish
+        # nobody asked for — and nothing offline exercised either state, before
+        # or after the fix. A workflow step is the one place here where a defect
+        # costs a whole publish to discover. Demonstrated red against a copy of
+        # the workflow with the assembly moved back below the branch.
+        run: node tools/deploy/check-publish-flags.mjs
+
+      - name: Does the stale-neighbour gate bite? (nothing the site points at is missing)
+        # Thirty-seven arms over synthetic published trees, fifteen of them over a
+        # chain's ledger-version index with one fixture per shape a version takes
+        # (one digit, a bucket edge, a shared bucket, above 2^53, u64 max). The gate guards a publish
+        # mode this repository has not run yet — INCREMENTAL-PUBLISH.md §5 says
+        # it must exist before the first incremental publish, "not after" — so it
+        # has no incident to point at and these arms are the only evidence it
+        # does anything. Four require a PASS: the control, a page living only in
+        # the staged bucket, a hash whose last nibble is a real zero (the false
+        # positive that reported 13 stale neighbours over 288 clean entries), and
+        # a stale neighbour OUTSIDE the --routes set, which is not a partial
+        # publish's business. One arm found a real ordering defect while being
+        # written: a truncated shard decodes to zero entries, and the vacuity
+        # refusal was firing ahead of the cause the run already knew.
+        run: node tools/deploy/check-no-stale-neighbours-selftest.mjs
+
+      - name: Does the hash-index reader tell the two formats apart?
+        # Ten arms over shards built byte by byte from the format's layout.
+        # `hashshard.nim` writes two formats, tagged per shard, differing in the
+        # header AND the per-entry width — so a format-1-only reader does not
+        # fail on a format-2 shard, it reads the encoding dictionary as entry
+        # data and answers confidently. Journey 22 used to carry such a reader
+        # inline and now imports this module, so the two arms that bounded that
+        # duplication are replaced by the invariant they protected: nothing
+        # outside this module and the Nim producer names the format's magic.
+        # One arm exists because this repository's own index needs it: 13 of 288
+        # published entries resolve only under the UNSTRIPPED hex, their hash
+        # genuinely ending in zero where format 1's strip ate it, so both
+        # readings travel on every entry.
+        run: node tools/deploy/lib/hash-shard-selftest.mjs
+
+      - name: Does the recording/page agreement gate bite? (the registry incident)
+        # Eleven arms over the gate that would have caught run 41420602459,
+        # which published a site in which every Aztec transaction served an
+        # empty `data-trace` while every post-check passed. Three of them assert
+        # it stays GREEN on a render-over-live tree that carries no containers
+        # at all — the shape every real publish of a live chain has — because a
+        # gate that reddens on a normal deploy is a gate that gets switched off.
+        # Two cover a DIVERGENT row whose page names a container, which rule R1
+        # never looks at and `check-assets.mjs` A1 deliberately stops counting.
+        run: node tools/deploy/check-recordings-named-selftest.mjs
+
       - name: Does the freshness gate bite? (provenance — the bytes are this commit's)
         # Its controls require the gate to stay GREEN over a
         # legitimately-changed world — a new upstream engine, a new capture, a
@@ -526,7 +586,7 @@ jobs:
       # They are all offline and toolchain-free, which is why they belong in
       # THIS job rather than behind the Nix runner.
       - name: Does the replay verdict rule bite? (which outcome a driver run is)
-        # 105 assertions over thirteen cases of recorded driver output. The three
+        # 116 assertions over thirteen cases of recorded driver output. The three
         # that have already
         # cost something are pinned as fixtures: a non-zero exit that is a
         # divergence and not a refusal, a refusal whose name was `unknown`
@@ -539,6 +599,24 @@ jobs:
         # arrived as one non-zero code, so its own negative arm was satisfied by
         # an ENOENT on a path that does not exist on NixOS.
         run: node tools/chain/replay-selftest.mjs
+
+      - name: Is the chain we follow still the chain we can decode?
+        # 18 arms over a fake node, a fake file store and injected decoders. The
+        # check they cover
+        # exists because between 2026-09-04 and 2026-11-03 nothing was traced on
+        # any Aztec chain and no check said so: aztec-testnet restarted onto a
+        # new rollup AND moved its transaction serialisation, and the two guards
+        # written for that event — the runtime's own ProtocolVersionMismatch and
+        # pins.json's live_chain declaration — both stayed silent, because the
+        # only thing that would have run them is a replay and a replay is what
+        # had stopped working. Four arms require a PASS, including a rollup
+        # address differing only in case, because a probe that reddens on a
+        # healthy chain gets switched off. The decisive arm is the one where the
+        # identity MATCHES and the decoder refuses, which is the real state of
+        # aztec-testnet today, and it asserts the sentence says SERIALISATION
+        # rather than leaving a reader to infer a restart from a matching
+        # identity.
+        run: node tools/chain/check-chain-compat-selftest.mjs
 
       - name: Does the freeze gate refuse? (four checks, each re-asked of the chain)
         # 19 arms against a mock node. `frozen` is a conclusion the tool
@@ -580,7 +658,7 @@ jobs:
         run: node tools/chain/backfill-bodies-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 243 assertions, and the reason it is offline is the reason it
+        # ING-3, 266 assertions, and the reason it is offline is the reason it
         # exists. A 400-block mainnet backfill exited 0 reporting "0 divergent,
         # 0 refused" and a sample of 61 mainnet transactions were all at index
         # 0 — so the refusal path has NEVER FIRED in a real run and every
@@ -955,8 +1033,10 @@ jobs:
           node tools/fixtures/check-recordings-wiring.mjs --selftest
           node tools/fixtures/check-recordings-wiring.mjs
 
-      - name: Is the committed Ethereum JSON-RPC input set the input set it claims to be?
-        # 30 assertions, host-independent: every arm is offline and needs only node.
+      - name: Are the committed Ethereum JSON-RPC input sets the input sets they claim to be?
+        # 40 assertions, host-independent: every arm is offline and needs only node.
+        # Arms 21-30 read mainnet's set and 31-40 the same ten over Sepolia's
+        # (`fixtures/chain-inputs/ethereum-sepolia/<tx>/`, 24 answers, since 2026-11-26).
         #
         # WHAT IT GUARDS. `fixtures/chain-inputs/ethereum-mainnet/<tx>/` is 472
         # recorded JSON-RPC answers — the whole conversation the Ethereum capture
@@ -1026,7 +1106,7 @@ jobs:
         run: node tools/chain/era-analysis-selftest.mjs
 
       - name: Does the Sui producer state its chain's facts and refuse a broken window?
-        # 49 assertions, host-independent: every arm is offline and needs only node.
+        # 52 assertions, host-independent: every arm is offline and needs only node.
         #
         # The Sui producer's roles (sponsored, self-paid, system), its signed
         # storage-rebate cost entry, the seven-fact effects comparison a traced
@@ -1039,7 +1119,7 @@ jobs:
         run: node tools/chain/sui-producer-selftest.mjs
 
       - name: Does the Starknet producer state its chain's facts and refuse what it cannot publish?
-        # 36 assertions, host-independent: every arm is offline and needs only node.
+        # 47 assertions, host-independent: every arm is offline and needs only node.
         #
         # The Starknet producer's floor cause and verification sentence, its three-dimension cost vector and fee, the roles each
         # transaction type has (none for an L1 handler), the multicall payload, and the
@@ -1053,7 +1133,7 @@ jobs:
         run: node tools/chain/starknet-producer-selftest.mjs
 
       - name: Does the Solana producer state its chain's facts, and do its committed inputs hold?
-        # 8 assertions, host-independent: every arm is offline and needs only node.
+        # 14 assertions, host-independent: every arm is offline and needs only node.
         #
         # The Solana producer's fee / compute-unit / cost-unit vector, the fee payer as
         # sender, the first non-ComputeBudget program as target, and the committed window's
@@ -1061,12 +1141,64 @@ jobs:
         # tampered object. One arm asserts the prestate token is `forward-capture`, in
         # §1.4's set; one that the floor reason names the capture start and the
         # verification sentence names the refusal; one that the committed address history
-        # passes and each of its refusals bites. Traced rows need the recorder and are
+        # passes and each of its refusals bites. Two run the producer itself over the window with a
+        # ct-print stub that must never be invoked: one `unchecked` verdict refuses the whole
+        # tree, and the mostly refused window still has a row with a reason for every
+        # transaction the chain lists. Two place the pinned bundles in the divergence
+        # taxonomy's cells (Blockchain-Recorder-Test-Suites.md §4): the committed census
+        # matches a fresh one, and a cell whose bundles are removed reads uncovered. A third
+        # places a precompile by the accounts a transaction carries, since a precompile
+        # writes no invoke log. One refuses to publish a capture that read from a source
+        # whose redistribution terms are not recorded (sol-source-terms.json), and publishes
+        # the same capture once they are. Traced rows need the recorder and are
         # built by `nix build .#sol-capture-tree`.
         run: node tools/chain/solana-producer-selftest.mjs
 
+      - name: Does a NEVER RAN say WHY the journey stopped, not only where?
+        # 23 assertions, host-independent: every arm drives `logMissDiagnosis`
+        # and `redRecords` over a synthetic miss, so it needs neither a browser
+        # nor a build nor a corpus — only node.
+        #
+        # PROBES 6 AND 7 COVER THE UNMUTATED PHASE, which is the one whose
+        # silence costs the most: every arm behind an unmutated miss reads the
+        # same refusal, so it fails a whole SHARD. That branch printed three
+        # lines of prose and no data, and the prose asserted a cause it cannot
+        # know — "The assertion was reworded and this arm still names the old
+        # wording". On #108 that was false: journey 12 names its assertion
+        # verbatim and makes 30 records in a full `journeys` run against 12
+        # under a single-journey bite run, so it never REACHED the assertion
+        # and the arm was right. Probe 7 is the control for the repair: sharing
+        # the evidence between the phases could have flattened them into one
+        # message, and the two headers are what say WHICH tree stopped.
+        #
+        # IT LIVES HERE AND NOT IN `journeys`, AND THAT WAS A MEASURED MISTAKE.
+        # It was first written as a step of the self-hosted `journeys` job, in
+        # the bare-`node` style the suites above use. Those run on
+        # `ubuntu-latest`, where `setup-node` puts node on PATH; the `journeys`
+        # job runs self-hosted in a Nix dev env where it does not, so the step
+        # died with `node: command not found` (exit 127). Two consequences, and
+        # the second is the worse one: the step failed for a reason that had
+        # nothing to do with its subject, AND it sat above
+        # "The journeys, over the deployed artefact", which was SKIPPED as a
+        # result — a new check that silently disabled the gate it was added
+        # beside. A pure-node offline suite belongs with the other pure-node
+        # offline suites.
+        #
+        # WHAT IT PROTECTS. `selftest.mjs` scores an arm NEVER RAN when the
+        # mutated journey ran and never reached the arm's assertion, and that
+        # verdict has two causes with opposite remedies: the mutation reached
+        # further than its target (narrow the arm), or a gesture timed out in a
+        # phase the mutation's code path never executes (the arm is fine, the
+        # run is not). `run.mjs` records a thrown journey as the assertion
+        # "the journey threw" with the STACK as its detail, and
+        # `logMissDiagnosis` printed the names and dropped the details, so the
+        # two readings arrived identically. Probe 3 is the control: the section
+        # must be ABSENT when no record went red, or it would be a heading with
+        # no content on every miss.
+        run: node tools/journeys/selftest-diagnosis-test.mjs
+
       - name: Is every abstraction DEL-7 extracted reached by two chains?
-        # 34 assertions, host-independent: every arm is offline and needs only node.
+        # 36 assertions, host-independent: every arm is offline and needs only node.
         #
         # Chain-Delivery DEL-7's `test_every_abstraction_has_two_consumers`. Each export of
         # `lib/producer-runtime.mjs` is counted by the producers' and facts modules' own
@@ -1092,6 +1224,92 @@ jobs:
         # from the chain's own `PRESTATE_STRATEGY`, so the document cannot decide its own
         # test, and every judgement is re-run against a deliberately mis-classified copy.
         run: node tools/chain/classification-selftest.mjs
+
+      - name: Does the Aptos producer state its chain's facts and refuse a broken window?
+        # 56 assertions, host-independent: every arm is offline and needs only node.
+        #
+        # The Aptos producer's identity, ordering and prestate declarations, its fee as
+        # gas used × unit price in octas with the storage refund as its own signed entry,
+        # the sponsored fee payer, the entry-function payload, the CLI's mismatch sentence
+        # read back into the one fact that differed, the derived recording id, and the
+        # producer over a container-free window: rows carry their ledger version, the
+        # protocol's transactions are system transactions, and a skipped block, torn
+        # versions, a pruned window and a foreign recording are refused; and the REST
+        # transcript's keys and its replay misses; and the source provider's offline parts
+        # (the package registry and source map read from BCS, the specification syntax it may
+        # change, and what a row says for a verified and an unverified module). Recorded rows,
+        # and compiling published source, need a container or the aptos CLI and are run by
+        # `just aptos-capture` from the committed transcript.
+        run: node tools/chain/aptos-producer-selftest.mjs
+
+      - name: Does Solana's depth-yield measurement count divergence against yield, and can its prediction fail?
+        # 25 assertions, host-independent: every arm is offline and needs only node.
+        #
+        # Recorder-Solana CXP-SOL-5. Capture directories written in the shape
+        # `capture-sol-window.mjs` writes are read back by `sol-depth-yield.mjs` itself: the
+        # four populations sum to the in-scope count, an injected divergence lowers the yield
+        # by exactly one and raises the divergent count by one, and T2 is read from a trace's
+        # listings. Its prediction classifier confirms only a monotone decline to a zero
+        # floor; a flat set, a deeper window beating a shallower one, and a set without its
+        # zero windows each fail it, by name.
+        run: node tools/chain/sol-depth-yield-selftest.mjs
+
+      - name: Does the ingest-to-site join refuse a bucket that is missing a member?
+        # 15 assertions, host-independent: every arm is offline and needs only node.
+        #
+        # THE SUITE EXISTED AND NOTHING RAN IT. `snapshot-from-ingest-selftest.mjs`
+        # shipped with no entry in `refusal-selftest.mjs`'s suite registry, no step
+        # here and no line in `just chain-selftest`'s body — and that registry is a
+        # hard-coded list rather than a directory sweep, so no gate could notice.
+        #
+        # WHAT IS WORTH TESTING IS THE REFUSALS, not the happy path: the happy path is
+        # assembly, and `blocktracer-chain-ingest` validates every assembled member
+        # against `snapshot-contract.json` immediately afterwards. The refusals are the
+        # opposite — nothing downstream can catch a snapshot with an invented `tip` or a
+        # `prestateStrategy` of "unknown", which ingests, publishes, and is wrong in a
+        # way no reader of the site can detect. So eight arms each remove exactly one
+        # published member from a complete bucket mirror and require the tool to refuse
+        # BY NAME, with three green-path arms first so that a tool which refused
+        # everything could not pass them all.
+        #
+        # Those three used to sit inside `if (r.ok)`, so a bucket that failed to
+        # assemble ran nine arms and said nothing was missing. They are unconditional
+        # now and the suite reconciles its tally against `BASE_ARMS`.
+        run: node tools/chain/snapshot-from-ingest-selftest.mjs
+
+      - name: Does the tip-follower refuse a chain that restarted under its own slug?
+        # 34 arms, host-independent: every arm is pure, so no node, no ledger on disk
+        # and no child process.
+        #
+        # AZTEC HAD NO TIP-FOLLOWING PUBLISHER AND ETHEREUM DID, which is visible in
+        # the file names rather than in anybody's notes:
+        #
+        #   capture-eth-range.mjs -> eth-ingest-range.mjs -> follow-eth-chain.mjs
+        #   follow-chain.mjs         ingest-range.mjs         ** nothing **
+        #
+        # So Aztec's publish path was a thing an operator ran with two block numbers
+        # in it, and a continuous publisher cannot have that shape.
+        # `follow-to-tip.mjs` is the missing caller: it reads the ledger's highest
+        # covered height and the node's own tip, does arithmetic, and execs
+        # `ingest-range.mjs`. Every flag it does not recognise is passed through, so
+        # `--replay`, `--backend` and the rest keep ONE definition.
+        #
+        # WHAT IS WORTH TESTING IS THE TWO REFUSALS, and both are about one measured
+        # hazard: BOTH Aztec networks were restarted after this project captured them
+        # (`tools/chain/retired-networks.json` — mainnet captured head 102,690 against
+        # a live tip of 3,403; testnet 99,092 against 9,405). A follower that reads
+        # "head below the highest covered height" as "nothing to do" would file the new
+        # rollup's blocks into a generation whose height map belongs to the retired one:
+        # every object well-formed, the pointer agreeing with the map, and the map a lie
+        # about which chain it holds. The second refusal covers the case the arithmetic
+        # stops seeing once the new rollup climbs past the old head — the node's own
+        # `l1ChainId`/`rollupVersion` identity, recorded beside the ledger on the first
+        # cycle and compared on every later one.
+        #
+        # Six green-path arms run FIRST and unconditionally, so a tool that refused
+        # everything could not pass them all, and the suite reconciles its tally
+        # against `BASE_ARMS`.
+        run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the committed `.ct` corpus reading still describe this corpus?
         # The companion of the step above: that one proves the gate decides, this
@@ -1901,6 +2119,38 @@ jobs:
             vd0-capture-env node tools/capture/capture.mjs &&
             node tools/capture/check-coverage.mjs'
 
+      - name: The committed hydration-divergence map is what the built trees say
+        # verify_corpus_names_the_build_it_photographs — assertion H1 of
+        # `check-hydration-divergence.mjs`. HERE, directly after the full
+        # regeneration, because this is the one place in CI where BOTH trees
+        # exist and were built from one fixture: `capture.mjs` just wrote
+        # `client/dist` and `client/dist-hydrated` and cross-checked them.
+        #
+        # Nothing ran H1 before this step, and that is how the map went red
+        # on `agents` without anyone seeing it: 647283f made the recordings
+        # generated outputs, their content hashes moved, and every view whose
+        # route carries a `c=` witness or a chosen testnet transaction kept its
+        # pre-generation route (ten of them, and an eleventh added since
+        # with a copied one). The recordings this job reads come from
+        # `.#fixture-recordings`, which is byte-identical to a local
+        # `prepare-recordings` on the same commit, so a map written locally
+        # with `just capture-hydration-divergence-write` is the map this step
+        # expects.
+        #
+        # Exit 1 is H1 or H2 failing. A NOT RUN assertion prints
+        # `NO VERDICT` and exits 0, so this step gates H1 only while H2 cannot
+        # find its stylesheet. And exit 0 alone would also be green over an H1
+        # that never ran (a tree judged stale or missing), which is the silent
+        # state this step exists to end — so H1's own pass line is required.
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hydration-divergence.txt"
+          nix run .#capture-env -- node tools/capture/check-hydration-divergence.mjs | tee "$out"
+          if ! grep -q '^✓ H1 ' "$out"; then
+            echo "::error title=H1 did not run::check-hydration-divergence.mjs exited 0 without measuring H1, so the committed map was not compared with the built trees. Its NOT RUN line above says why."
+            exit 1
+          fi
+
       - name: Every badge is legible, including where no image looks
         # verify_no_badge_is_clipped_out_of_its_own_cell — the assertion the
         # step above cannot make. `check-coverage`'s E proves every published
@@ -2206,9 +2456,35 @@ jobs:
       #
       # If this ever fires, measure the suite before raising it — a
       # provenance suite that has doubled is a finding.
+      #
+      # CT_PRINT: `test-solana-staging` drives the real Solana producer, which
+      # reads its containers with ct-print and finds none on a runner (no sibling
+      # trace-format checkout). Same remedy, same derivation, as the contract job.
+      # RAISED 75 -> 120 ON A MEASUREMENT, which is what the paragraph above asks
+      # for: "if this ever fires, measure the suite before raising it". It fired on
+      # #105 (job 133746457682), and the measurement says the suite has NOT doubled
+      # — the spread has.
+      #
+      # Same step, same suite list, two runners on 2026-11-17:
+      #   #108 job 133746032020   26.4 min   (of a 68.3 min job)
+      #   #105 job 133746457682  >75    min  TIMED OUT
+      #
+      # It died inside `nim c -r --mm:orc --hints:off tests/test_instruction_listing.nim`,
+      # still printing compiler warnings — a suite #105 does not touch, so this is
+      # not that branch's regression. The aggregate recompiles Nim per suite and the
+      # runners are ephemeral, so the cost swings with how much of that compile is
+      # already in a cache. 75 was sized as a stall detector for the warm case and
+      # happens to sit inside the cold one.
+      #
+      # It stays a stall detector, not a performance budget: 120 matches the longest
+      # non-journeys job in this file, and a suite that has genuinely doubled is
+      # still a finding. The real fix is caching the Nim compiles rather than paying
+      # for them per job, which is a larger change than this one.
       - name: Every suite in `just test`, including the five that ran nowhere
-        timeout-minutes: 75
-        run: nix develop .#ci --command bash -c 'cd client && just test'
+        timeout-minutes: 120
+        run: |
+          CT_PRINT="$(nix build --no-link --print-out-paths .#sol-ct-print)/bin/ct-print" \
+            nix develop .#ci --command bash -c 'cd client && just test'
 
       - name: The two vendored-layout gates no job named
         # `flow-layout-vendor.sh` and its self-test guard the Omniscience layout
@@ -2832,6 +3108,65 @@ jobs:
           path: journey-starknet-report.json
           if-no-files-found: warn
 
+  # The Aptos journeys (`tools/journeys/aptos/`) over `site-aptos`: the Aptos and Sui
+  # captures and no other produced chain. Added 2026-11-12, when the operator put Aptos
+  # in `produced-captures`. Without a cached copy, `aptos-capture-tree` builds the
+  # fork's `aptos` CLI, about an hour cold (58 and 64 minutes on high-mem-server); the
+  # job's default 360-minute bound covers it, and every run after the first substitutes it.
+  journeys-aptos:
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: What the pinned browser environment fixes
+        run: nix run .#capture-env -- --print-pin
+
+      - name: Install the pinned Playwright npm package
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: nix develop .#capture --command npm --prefix tools/capture ci --no-audit --no-fund
+
+      - name: Build the site with the Aptos and Sui captures
+        run: nix build .#site-aptos -L
+
+      - name: Fetch the replay engine into the cache
+        run: |
+          ./client/hydrate/fetch-engine.sh client/.replay-engine-cache
+
+      - name: Stage the site
+        run: |
+          rm -rf .journey-site-aptos && mkdir -p .journey-site-aptos
+          cp -R result/. .journey-site-aptos/
+          chmod -R u+w .journey-site-aptos
+
+      - name: The Aptos journeys
+        run: |
+          set -uo pipefail
+          nix run .#capture-env -- node tools/journeys/run.mjs --set aptos \
+            --dist .journey-site-aptos --json journey-aptos-report.json
+          code=$?
+          case "$code" in
+            0) ;;
+            2) echo "::error title=Aptos journeys DID NOT RUN::exit 2 is a REFUSAL, not a verdict about BlockTracer; the reason is printed above." ;;
+            *) echo "::error title=Aptos journeys FAILED::exit $code — an Aptos journey did not reach its claim; journey-aptos-report.json has the records." ;;
+          esac
+          exit "$code"
+
+      - name: Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: journey-aptos-report
+          path: journey-aptos-report.json
+          if-no-files-found: warn
+
   journeys-bite:
     needs: journeys
     runs-on: [self-hosted, linux, x64]
@@ -3249,7 +3584,23 @@ jobs:
           need_file "${CHAIN_RUNTIME}/replay/tools/replay_settled_transaction.mjs"
           need_file "${CHAIN_RUNTIME}/node-host/src/loader.ts"
           need_file "${CHAIN_RUNTIME}/replay/src/artifact_resolution.ts"
-          need_dir  "${CHAIN_RUNTIME}/replay/node_modules/@aztec/stdlib"
+          # THE v6 RENAME IS A THREE-WAY SCOPE SPLIT, and this line was the last
+          # place still naming the old one. `@aztec/*` became `@aztec-labs/*`
+          # for the protocol packages and `@aztec-foundation/*` for the
+          # cryptography and Noir bindings, so the pre-rename path cannot
+          # exist in a v6 build and this step failed with
+          #   MISSING dir .../replay/node_modules/@aztec/stdlib
+          # while every build step above it passed. `tools/chain/nix/default.nix`
+          # already asserts BOTH of these at build time (grep `@aztec-labs/stdlib`
+          # and `@aztec-foundation/bb.js` there), so they are guaranteed present
+          # in the closure this step receives; naming them here is what makes a
+          # future rename fail on the path rather than later, inside a replay.
+          #
+          # bb.js is named alongside stdlib deliberately: the split is why this
+          # broke, so checking only the half that moved to `@aztec-labs` would
+          # leave the `@aztec-foundation` half unguarded against the same slip.
+          need_dir  "${CHAIN_RUNTIME}/replay/node_modules/@aztec-labs/stdlib"
+          need_dir  "${CHAIN_RUNTIME}/replay/node_modules/@aztec-foundation/bb.js"
           need_file "${CHAIN_RUNTIME}/.runtime-commit"
 
           echo "aztec-ct-writer-wasm — runtime.ctWriterWasm:"
@@ -3296,7 +3647,8 @@ jobs:
         # It refused on the presence of ANY Mach-O anywhere in the tree, and it
         # failed on its first run — 3 Mach-O objects out of 19 `.node` files.
         # That was a false positive and the census is the reason it is now
-        # printed rather than merely counted: `@aztec/bb.js` ships FOUR
+        # printed rather than merely counted: bb.js (`@aztec-foundation/bb.js`
+        # under the v6 pin, `@aztec/bb.js` under the historical one) ships FOUR
         # prebuilds in one package (amd64-linux, amd64-macos, arm64-linux,
         # arm64-macos) and `leveldown` ships NINE, two of them Windows PE. A
         # macOS object sitting beside a Linux one is those packages working as
@@ -3364,17 +3716,31 @@ jobs:
             // (high-mem-server: `mulx` in nodejs_module.node, from _dl_init).
             // tools/chain/nix/default.nix removes all three so bb.js takes its
             // WASM backend everywhere; one coming back is that defect returning.
-            const mustNot = [
-              "@aztec/bb.js/build/amd64-linux/nodejs_module.node",
-              "@aztec/bb.js/build/amd64-linux/bb",
-              "@aztec/bb.js/build/amd64-linux/aztec-wsdb",
-            ];
+            //
+            // The package moved scope in the v5 -> v6 rename (`@aztec/bb.js` ->
+            // `@aztec-foundation/bb.js`), and an absence check spelled for the
+            // scope this runtime does not use is not a check: every path is
+            // missing for the wrong reason and the step passes having measured
+            // nothing. So the package directory is RESOLVED first, and a
+            // runtime where neither spelling exists is a refusal, not a pass.
+            // `root` is already <runtime>/replay/node_modules, so these are
+            // package directories inside it.
+            const bbScopes = ["@aztec-foundation/bb.js", "@aztec/bb.js"];
+            const bbDir = bbScopes.find((d) => fs.existsSync(path.join(root, d)));
             let bad = 0;
-            for (const rel of mustNot) {
-              if (fs.existsSync(path.join(root, rel))) {
-                console.error(`  REFUSED: ${rel} is present; it needs x86-64-v3 and would SIGILL on v2 runners`);
-                bad++;
-              } else console.log(`  absent-on-purpose: ${rel}`);
+            if (!bbDir) {
+              console.error(`  REFUSED: none of ${bbScopes.join(", ")} is installed under replay/node_modules,`);
+              console.error(`           so the "no x86-64-v3 prebuild" check below would pass vacuously`);
+              bad++;
+            } else {
+              console.log(`  bb.js resolves to: replay/node_modules/${bbDir}`);
+              for (const leaf of ["nodejs_module.node", "bb", "aztec-wsdb"]) {
+                const rel = `${bbDir}/build/amd64-linux/${leaf}`;
+                if (fs.existsSync(path.join(root, rel))) {
+                  console.error(`  REFUSED: ${rel} is present; it needs x86-64-v3 and would SIGILL on v2 runners`);
+                  bad++;
+                } else console.log(`  absent-on-purpose: ${rel}`);
+              }
             }
             for (const rel of must) {
               const f = path.join(root, rel);
@@ -3383,49 +3749,151 @@ jobs:
               console.log(`  selected-on-linux-x64: ${kind}  <-  ${rel}`);
               if (kind !== "ELF64-x86-64") { console.error(`  REFUSED: ${rel} is ${kind}, not ELF64-x86-64`); bad++; }
             }
-            if (bad) { console.error(`REFUSED: ${bad} of ${must.length + mustNot.length} linux-x64 prebuild checks failed`); process.exit(1); }
+            if (bad) { console.error(`REFUSED: ${bad} of ${must.length + 3} linux-x64 prebuild checks failed`); process.exit(1); }
             fs.appendFileSync(process.argv[2],
               `native-prebuilds=${found.length}\nnative-prebuilds-by-format=${JSON.stringify(census)}\nnode-modules-dirs=${dirs}\n`);
           ' "${CHAIN_RUNTIME}" "${REPORT_DIR}/platform.txt"
 
-      - name: The replay driver's three @aztec dependencies load under this node, on Linux
+      - name: The replay driver's protocol dependencies load under this node, on Linux
         # THE CHECK THE STATIC CENSUS ABOVE CANNOT MAKE. `tools/chain/nix`'s
         # header records that a bare source export of `aztec-avm-runtime`
         # cannot replay anything — `replay/tools/replay_settled_transaction.mjs`
-        # imports `@aztec/foundation`, `@aztec/stdlib` and
-        # `@aztec/protocol-contracts`, and the live workstation follower had 545
-        # MB of hand-installed `replay/node_modules` beside it. The package
-        # replaces that with an offline `npm ci` from the committed lockfile,
-        # and until this step nothing had ever executed one line of the result
-        # ON LINUX.
+        # imports the Aztec foundation, stdlib and protocol-contracts packages,
+        # and the live workstation follower had 545 MB of hand-installed
+        # `replay/node_modules` beside it. The package replaces that with an
+        # offline `npm ci` from the committed lockfile, and until this step
+        # nothing had ever executed one line of the result ON LINUX.
         #
-        # The two subpaths are the exact specifiers the driver names (its lines
-        # 25-26); `@aztec/protocol-contracts` is its third declared dependency,
-        # reached through `replay/src/index.ts`. An import failure here is the
-        # difference between "the derivation built" and "the unit can replay".
+        # THE SCOPES ARE NOT `@aztec/*` ANY MORE. The v5 -> v6 rename split the
+        # packages three ways — protocol to `@aztec-labs/*`, cryptography and
+        # Noir bindings to `@aztec-foundation/*` — and a v6 runtime ships no
+        # `@aztec/` directory at all, so the v5 spelling of this step failed
+        # every import the moment `chain.avmRuntime` moved to v6. The names
+        # below are READ OFF the pinned driver's own `replay/package.json`
+        # (`@aztec-foundation/bb.js`, `@aztec-labs/foundation`,
+        # `@aztec-labs/protocol-contracts`, `@aztec-labs/stdlib`) and its import
+        # lines 47-51, with the v5 spelling kept as a fallback so this step
+        # still measures the `aztec-avm-runtime-historical` tree. A specifier
+        # that resolves under NEITHER scope is a refusal: an import failure here
+        # is the difference between "the derivation built" and "the unit can
+        # replay", and a step that skipped a missing package would be neither.
         run: |
           set -euo pipefail
           cd "${CHAIN_RUNTIME}/replay"
           "${FOLLOWER_NODE}/bin/node" --input-type=module -e '
+            // [v6, v5] for each of the three subpaths the driver names.
             const specs = [
-              "@aztec/foundation/json-rpc/client",
-              "@aztec/stdlib/tx/tx-hash",
-              "@aztec/protocol-contracts",
+              ["@aztec-labs/foundation/json-rpc/client", "@aztec/foundation/json-rpc/client"],
+              ["@aztec-labs/stdlib/tx/tx-hash", "@aztec/stdlib/tx/tx-hash"],
+              ["@aztec-labs/protocol-contracts", "@aztec/protocol-contracts"],
             ];
             let bad = 0;
-            for (const s of specs) {
+            for (const candidates of specs) {
               const t0 = Date.now();
-              try {
-                const m = await import(s);
-                console.log(`  ok  ${s}  (${Object.keys(m).length} exports, ${Date.now() - t0} ms)`);
-              } catch (e) {
-                console.error(`  FAILED  ${s}: ${e.message}`);
+              let loaded = false;
+              const why = [];
+              for (const s of candidates) {
+                try {
+                  const m = await import(s);
+                  console.log(`  ok  ${s}  (${Object.keys(m).length} exports, ${Date.now() - t0} ms)`);
+                  loaded = true;
+                  break;
+                } catch (e) {
+                  why.push(`${s}: ${e.message}`);
+                }
+              }
+              if (!loaded) {
+                console.error(`  FAILED  neither scope loads ${candidates[0]}`);
+                for (const line of why) console.error(`            ${line}`);
                 bad++;
               }
             }
-            console.log(`loaded ${specs.length - bad} of ${specs.length} (population: the replay driver’s declared @aztec dependencies)`);
+            console.log(`loaded ${specs.length - bad} of ${specs.length} (population: the replay driver’s declared protocol dependencies, either scope)`);
             if (bad) process.exit(1);
           '
+
+      - name: The historic-replay seam's own suite, against the runtime this job built
+        # 32 assertions, offline: the transaction file store and the node are two
+        # `http.Server`s the suite starts itself, and the subject body is built
+        # from the runtime's own committed fixture.
+        #
+        # IT RAN NOWHERE UNTIL NOW, and `Justfile`'s own header for it predicted
+        # exactly that: it is kept out of `chain-selftest` because that recipe is
+        # offline AND TOOLCHAIN-FREE while this suite needs `aztec-avm-runtime`'s
+        # `replay/node_modules` to decode Aztec's wire format — "putting it in the
+        # stock suite would make the stock suite need a checkout, which is how a
+        # suite starts getting skipped". It was kept out, and then nothing else
+        # named it: `just body-proxy-selftest <runtime>` was the only caller and no
+        # workflow invokes that recipe.
+        #
+        # THIS JOB IS THE ONE PLACE THE PREREQUISITE ALREADY EXISTS. It has just
+        # built `chain-runtime` and asserted `replay/node_modules/@aztec-labs/stdlib`
+        # and `@aztec-foundation/bb.js` into it, so the checkout the recipe asks a
+        # human for is `${CHAIN_RUNTIME}` here, for free.
+        #
+        # AND IT IS THE SUITE FOR THE FILE THIS BRANCH CHANGED. `lib/body-proxy.mjs`
+        # loads bb.js, stdlib and foundation v6-first with the v5 spelling as a
+        # fallback, which is this branch's work; the suite over it had never been
+        # exercised by CI in either scope.
+        #
+        # IT RUNS AGAINST THE HISTORICAL RUNTIME, AND THE FIRST VERSION OF THIS
+        # STEP WAS WRONG TO USE `CHAIN_RUNTIME`. The suite builds its subject by
+        # parsing the `aztec_getTxByHash` answer committed INSIDE the runtime at
+        # `replay/fixtures/testnet_replay_tx.json`. That recording is
+        # `nodeVersion 5.2.0` on rollup `0xd73a91bd…`, a retired chain, so v6's
+        # `Tx.schema` reaches `BlockHeader.fromBuffer` and throws
+        # `Value 0x… is greater or equal to field modulus` — the 4-byte header
+        # shift between the eras, not a fault in the seam. Pointing it at v6
+        # therefore could not pass for any state of the code under test.
+        #
+        # SO THE v6 ARM OF THE LOADER IS NOT COVERED HERE, and I am not claiming
+        # it is: covering it needs a v6-era recording, which no pin ships today
+        # (filed separately). What this step does add is that the suite runs in
+        # CI AT ALL — it never had — over the v5 spelling the fallback resolves.
+        # The v6 scopes are proven to resolve by the step above, which imports
+        # all three under `CHAIN_RUNTIME` and refuses if neither scope loads.
+        #
+        # The build is INSIDE this step rather than a step of its own, because a
+        # failing step skips every step below it: as a separate step a broken
+        # historical build would silently disable the .ct-writer and
+        # packaged-follower gates underneath, which is the exact failure this
+        # step already caused once (see below).
+        #
+        # `${FOLLOWER_NODE}/bin/node`, NEVER a bare `node`. This job is
+        # self-hosted and has no node on PATH — every other node invocation in
+        # it names `${FOLLOWER_NODE}/bin/node` for that reason, and the first
+        # version of this step did not, so it died `node: command not found`
+        # (exit 127). The failure mode is worse than a red step: this step sits
+        # ABOVE the .ct-writer and packaged-follower steps, which were SKIPPED
+        # as a result — a new check that disables the checks beneath it.
+        run: |
+          set -euo pipefail
+          histo="$(nix build .#chain-runtime-historical -L --no-link --print-out-paths)"
+          echo "historical runtime: ${histo}"
+          # The fixture this suite parses must be the one the runtime ships, and
+          # it must be the v5-era recording. Assert both rather than discover a
+          # vacuous pass later: no fixture, or a fixture whose recorded
+          # nodeVersion is not 5.x, means this step is measuring something other
+          # than what its comment claims.
+          fx="${histo}/replay/fixtures/testnet_replay_tx.json"
+          test -f "${fx}" \
+            || { echo "REFUSED: ${fx} does not exist, so the suite below would have no subject"; exit 1; }
+          ver="$("${FOLLOWER_NODE}/bin/node" -e '
+            const fs = require("fs");
+            const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const c = (d.calls ?? []).find((c) => /NodeInfo/i.test(String(c.method ?? "")));
+            process.stdout.write(String(c?.result?.nodeVersion ?? ""));
+          ' "${fx}")"
+          echo "fixture nodeVersion: ${ver:-<none>}"
+          case "${ver}" in
+            5.*) ;;
+            *) echo "::error::the historical fixture records nodeVersion '${ver:-<none>}', not 5.x."
+               echo "::error::This step exists because the subject is a v5 transcript; if that"
+               echo "::error::changed, run it against CHAIN_RUNTIME instead and re-read the comment."
+               exit 1 ;;
+          esac
+          "${FOLLOWER_NODE}/bin/node" tools/chain/body-proxy-selftest.mjs \
+            --runtime "${histo}"
 
       - name: The Linux-built .ct writer is a wasm module this node can compile
         # `nix build` succeeding says the linker ran. It does not say the bytes

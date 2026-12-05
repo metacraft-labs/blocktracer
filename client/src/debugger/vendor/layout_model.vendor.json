@@ -24,8 +24,8 @@
     "here rather than repeated. It said `flake.nix` \"pins isonim, nim-everywhere",
     "and the design system and nothing else, so `nix build .#default` has no",
     "CodeTracer checkout on the Nim path at all\". The first half is no longer",
-    "true: `flake.nix` has carried a `codetracer` input since hydration landed,",
-    "pinned to `ci/embed-sdk-pin.env`'s `CODETRACER_REF`, and `packages.default`",
+    "true: `flake.nix` has carried a pinned CodeTracer source since hydration landed,",
+    "since 2026-11-24 read from the organisation's CodeTracer pin, and `packages.default`",
     "sets `CODETRACER_SRC` from it. The TREE is available. What is not available",
     "is a Nim path from `client/src` to it, and that — not the absence of a",
     "checkout — is the property above. Availability was never the constraint, so",
@@ -50,7 +50,7 @@
     "",
     "WHAT KEEPS THE COPY HONEST is `ci/test/layout-model-vendor.sh`:",
     "  A. the bytes here still hash to the sha256s below (no local edits), and",
-    "     the commit below EQUALS `ci/embed-sdk-pin.env`'s `CODETRACER_REF`, and",
+    "     the commit below EQUALS the CodeTracer pin (`ci/codetracer-ref.sh`), and",
     "  B. against a real CodeTracer checkout, a probe imports BOTH copies and",
     "     compares what a consumer observes — `defaultReplayLayout()`, `allPanes`,",
     "     `visiblePanes`, the enum spellings, `LayoutSchemaVersion` and",
@@ -70,12 +70,12 @@
   ],
   "upstream": "metacraft-labs/codetracer",
   "branch": "dev",
-  "commit": "1ab428f2947803864f615066cc90ec74c5b8ace7",
+  "commit": "a7cddd8bce554f5d73a7636e2bad15605b71963c",
   "files": [
     {
       "path": "src/frontend/headless_app/layout_model.nim",
       "local": "frontend/headless_app/layout_model.nim",
-      "sha256": "9e590a9af11838f90d6f5d59fc53deaffe0aeadf6de3823ca9ac6fb784b1079d"
+      "sha256": "0baf738fd2c5d46da21eed9d2928b12b938eb267bb7c32a54fcccb11d51e75ef"
     },
     {
       "path": "src/common/contributed_pane_id.nim",

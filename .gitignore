@@ -171,6 +171,9 @@ nimcache/
 # the store path is read-only and the engine has to be copied in beside it.
 /.journey-site/
 /journey-report.json
+# `just journeys-aptos` stages its site here, from the build linked beside it.
+/.journey-site-aptos/
+/.journey-site-aptos-result
 
 # The escaping gate's staged hostile corpus (ci/test/untrusted-text.sh). It is
 # DERIVED from a real capture on every run — see tools/ci/hostile-chain-corpus.mjs
@@ -273,3 +276,8 @@ fixtures/chain-health/readable-container/ct/*.ct
 # Test and demo recordings are generated from committed source and chain inputs.
 *.ct
 /.fixture-recordings/
+
+# `just aptos-range`/`just aptos-capture`: REST reads, the replay artifacts (each entered
+# module's bytecode and disassembly) and the recorded `.ct` containers the `.ct` ban refuses.
+/.aptos-range/
+/.aptos-capture/

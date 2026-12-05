@@ -5,7 +5,7 @@
 //
 //   node tools/chain/capture-sol-window.mjs \
 //     --recorder ../codetracer-solana-recorder/target/release/codetracer-solana-recorder \
-//     --slots 50 --out <capture dir>
+//     --slots 50 --out <capture dir> [--program <id>]... [--depth <slots below head>]
 //
 // ── WHY THE CAPTURE HAS TO BE LIVE ─────────────────────────────────────────────────────
 //
@@ -65,6 +65,7 @@ const opt = {
   keepDivergent: false,
   concurrency: 8,
   programs: new Set(),
+  depth: 0,
 };
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
@@ -77,7 +78,12 @@ for (let i = 0; i < args.length; i++) {
   else if (a === '--keep-divergent') opt.keepDivergent = true;
   else if (a === '--concurrency') opt.concurrency = Number(args[++i]);
   else if (a === '--program') opt.programs.add(args[++i]);
+  else if (a === '--depth') opt.depth = Number(args[++i]);
   else { console.error(`unknown argument ${a}`); process.exit(2); }
+}
+if (!Number.isInteger(opt.depth) || opt.depth < 0) {
+  console.error('--depth takes a whole number of slots, 0 or more');
+  process.exit(2);
 }
 if (!opt.recorder || !opt.out) {
   console.error('--recorder and --out are required');
@@ -132,6 +138,11 @@ const RUNTIME = new Set([
 ]);
 const isRuntime = (k) => RUNTIME.has(k) || k.startsWith('Sysvar');
 const inScope = (keys) => opt.programs.size === 0 || keys.some((k) => opt.programs.has(k));
+
+// A v0 message's lookup tables: the runtime reads them to resolve its loaded addresses, so
+// they are prestate like any account the transaction names, and the replay refuses a
+// transaction whose table it does not hold.
+const lookupTables = (tx) => (tx.transaction.message.addressTableLookups ?? []).map((l) => l.accountKey);
 
 function writableKeys(tx) {
   const m = tx.transaction.message;
@@ -270,7 +281,7 @@ if (opt.programs.size) {
     await Promise.all((r.result ?? []).map(async ({ signature }) => {
       const t = await rpc(opt.blockRpc, 'getTransaction', [signature, { encoding: 'json', maxSupportedTransactionVersion: 1, commitment: 'confirmed' }]);
       if (!t.result) return;
-      const keys = [...t.result.transaction.message.accountKeys, ...(t.result.meta?.loadedAddresses?.writable ?? []), ...(t.result.meta?.loadedAddresses?.readonly ?? [])];
+      const keys = [...t.result.transaction.message.accountKeys, ...(t.result.meta?.loadedAddresses?.writable ?? []), ...(t.result.meta?.loadedAddresses?.readonly ?? []), ...lookupTables(t.result)];
       for (const k of keys) if (!isRuntime(k) && !state.has(k)) { state.set(k, 'pending'); pending.add(k); }
     }));
   }
@@ -285,7 +296,12 @@ if (opt.programs.size) {
 const head = staged.length
   ? Math.min(...staged.map((x) => x.readAt))
   : (await rpc(opt.blockRpc, 'getSlot', [{ commitment: 'confirmed' }])).result;
-const first = head + 1;
+// --depth D (CXP-SOL-5's depth curve) opens the window D slots BELOW that point. The
+// reads stay where they were taken: the release rule hands each one to the replay only
+// once it passes the read's slot, so every account the window needs before then has no
+// prestate, and its transactions are refused rather than replayed from a later state.
+// Nothing else changes, so a deeper window measures exactly what lag costs the route.
+const first = head + 1 - opt.depth;
 const counts = { slots: 0, skipped: 0, transactions: 0, votes: 0, sent: 0, notExecuted: 0, match: 0, divergent: 0, unchecked: 0, evictions: 0 };
 const BLOCK = (enc) => ({ maxSupportedTransactionVersion: 1, transactionDetails: 'full', rewards: false, encoding: enc, commitment: 'confirmed' });
 
@@ -318,7 +334,7 @@ const sigWatcher = async () => {
       await Promise.all(sigs.map(async ({ signature }) => {
         const t = await rpc(opt.blockRpc, 'getTransaction', [signature, { encoding: 'json', maxSupportedTransactionVersion: 1, commitment: 'confirmed' }]);
         if (!t.result) return;
-        const keys = [...t.result.transaction.message.accountKeys, ...(t.result.meta?.loadedAddresses?.writable ?? []), ...(t.result.meta?.loadedAddresses?.readonly ?? [])];
+        const keys = [...t.result.transaction.message.accountKeys, ...(t.result.meta?.loadedAddresses?.writable ?? []), ...(t.result.meta?.loadedAddresses?.readonly ?? []), ...lookupTables(t.result)];
         for (const k of keys) if (!isRuntime(k) && !state.has(k)) { state.set(k, 'pending'); pending.add(k); }
       }));
     }
@@ -355,6 +371,18 @@ const fetcher = (async () => {
   }
 })();
 
+// The Clock's timestamp while a slot executes is its PARENT block's time: on mainnet in
+// November 2026 a transaction in slot S reads the parent's `blockTime` from the Clock, and
+// the Clock reaches S's own only when the block completes (measured from Phoenix Eternal's
+// self-CPI events, which record Clock.unix_timestamp and Clock.slot). Each transaction is
+// sent with it as `clockTime`. Blocks arrive in order, so the parent is usually the last one
+// fetched; otherwise, as for the window's first block, its time is asked for.
+let lastBlock = null;
+async function parentTime(parentSlot) {
+  if (lastBlock && lastBlock.slot === parentSlot) return lastBlock.blockTime;
+  const r = await rpc(opt.blockRpc, 'getBlockTime', [parentSlot]);
+  return typeof r.result === 'number' ? r.result : null;
+}
 for (let slot = first; slot < first + opt.slots; slot++) {
   // Wait for the slot to be confirmed, so the block is the cluster's.
   for (;;) {
@@ -370,6 +398,8 @@ for (let slot = first; slot < first + opt.slots; slot++) {
     appendFileSync(join(opt.out, 'blocks.jsonl'), JSON.stringify({ slot, skipped: true, error: bj.error ?? bb.error }) + '\n');
     continue;
   }
+  const clockTime = await parentTime(bj.result.parentSlot);
+  lastBlock = { slot, blockTime: bj.result.blockTime };
   await release(slot);
   const rows = [];
   for (let i = 0; i < bj.result.transactions.length; i++) {
@@ -399,6 +429,7 @@ for (let slot = first; slot < first + opt.slots; slot++) {
     counts.sent++;
     const res = await send({
       op: 'tx', signature: sig, slot, indexInBlock: i, blockTime: bj.result.blockTime,
+      ...(clockTime === null ? {} : { clockTime }),
       wire: bb.result.transactions[i].transaction[0], meta: t.meta, trace: true,
     });
     if (!res.executed && typeof res.reason === 'string') {
@@ -421,7 +452,7 @@ for (let slot = first; slot < first + opt.slots; slot++) {
       for (const k of res.evictedKeys ?? []) state.delete(k);
     }
     row.result = status;
-    if (row.inScope) for (const k of keys) if (!isRuntime(k) && !state.has(k)) { state.set(k, 'pending'); pending.add(k); }
+    if (row.inScope) for (const k of [...keys, ...lookupTables(t)]) if (!isRuntime(k) && !state.has(k)) { state.set(k, 'pending'); pending.add(k); }
   }
   appendFileSync(join(opt.out, 'blocks.jsonl'), JSON.stringify({
     slot, blockhash: bj.result.blockhash, parentSlot: bj.result.parentSlot, blockTime: bj.result.blockTime,
@@ -442,6 +473,7 @@ writeFileSync(join(opt.out, 'capture.json'), JSON.stringify({
   capturedAt: new Date(t0).toISOString(),
   wallSeconds: Math.round((Date.now() - t0) / 1000),
   window: { firstSlot: first, lastSlot: first + opt.slots - 1, slots: opt.slots },
+  depth: { requested: opt.depth, headAtOpen: head },
   providers: { blocks: opt.blockRpc, features: opt.featureRpc,
     accounts: opt.accountRpcs.map(({ url, perCall, calls, failed }) => ({ url, perCall, calls, failed })) },
   prestateRoute: 'forward-chained-capture',

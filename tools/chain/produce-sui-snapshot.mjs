@@ -53,12 +53,12 @@ import { assertRefusalsAreClosed } from './lib/refusal.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
 import {
   CONFIG_REFUSAL, SOURCE_REFUSAL, containerReaderPath, containerVersion, dieOperational,
-  parseProducerArgs, readJsonOrRefuse as readJson, recorderProvenance,
+  parseProducerArgs, pictureControlChars, readJsonOrRefuse as readJson, recorderProvenance,
   refuseOperation as refuse,
 } from './lib/producer-runtime.mjs';
 import {
   CALLTRACE_STREAM_SCHEMA, CHAIN_SLUG, IDENTIFIER_ENCODING, MIN_TRACED_PROTOCOL,
-  INSTRUCTION_SET, POSITION_LANGUAGE, POSITION_STREAM_SCHEMA, PRESTATE_STRATEGY, RECORDER,
+  IDENTITY, INSTRUCTION_SET, POSITION_LANGUAGE, POSITION_STREAM_SCHEMA, PRESTATE_STRATEGY, RECORDER,
   VERIFICATION,
   costVectorForRow, executionsForRow, payloadForRow, reachReasonFor, rolesForRow,
 } from './lib/sui-producer-facts.mjs';
@@ -353,7 +353,8 @@ async function main(argv) {
     const files = c.paths.map((p) => {
       const abs = join(replayDir, p);
       if (!p.startsWith('/') && !p.includes('..') && existsSync(abs)) {
-        return { path: p, package: p.split('/')[0], text: readFileSync(abs, 'utf8') };
+        return { path: p, package: p.split('/')[0],
+                 text: pictureControlChars(readFileSync(abs, 'utf8')) };
       }
       if (isFallback(p)) return { path: 'transaction.mvb', package: null, text: null };
       throw refuse(SOURCE_REFUSAL, `${rec.digest}: the container interns '${p}', which is `
@@ -515,6 +516,7 @@ async function main(argv) {
       reachReason: reachReasonFor(floor.checkpoint, horizonDeepestServed()),
       verification: VERIFICATION,
       vm: { instructionSet: INSTRUCTION_SET },
+      identity: IDENTITY,
       containerVersion: anchor?.c.version ?? null,
       containerFlags: anchor?.c.flags ?? null,
     },

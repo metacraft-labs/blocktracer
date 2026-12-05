@@ -69,6 +69,21 @@ import codetracer_ui_components
 import isonim/web/web_renderer
 from isonim/web/dom_api as idom import nil
 
+# A press on the shared views' rows is the pointer keymap's row, performed by
+# CodeTracer's DOM procedures (`input/dom_pane_presses`), from the CodeTracer
+# commit that moved the views' own click and menu handlers behind its router
+# on. The views then hold no handler, so a page that mounts them installs the
+# routing; an Embed SDK from before it has neither the module nor the need.
+import std/compilesettings
+const sharedViewsRoutePresses = block:
+  var found = false
+  for p in querySettingSeq(searchPaths):
+    if gorgeEx("test -f '" & p & "/input/dom_pane_presses.nim'").exitCode == 0:
+      found = true
+  found
+when sharedViewsRoutePresses:
+  import input/[dom_pane_presses, pane_presses]
+
 import ../src/debugger/replay_engine
 import ../src/debugger/session_view
 import ../src/debugger/keymap
@@ -80,6 +95,7 @@ import ./live_breakpoints
 import ./live_preferences
 import ./live_source
 import ./session_project
+import ./session_watch
 
 # ---------------------------------------------------------------------------
 # The served page, as this bundle reads it
@@ -1477,6 +1493,63 @@ proc upgradeCopyAffordances(root: Element) =
 # ---------------------------------------------------------------------------
 
 type
+  FramePin = object
+    ## A call-trace frame this page chose, held against the SDK's "follow the
+    ## debugger's call" while the session stays at the coordinate it was
+    ## chosen for.
+    ##
+    ## ## Why a choice has to be held at all
+    ##
+    ## The SDK marks the call the debugger is in after every move
+    ## (`CalltraceVM.followDebuggerCall`, which codetracer's `markReady` turns
+    ## on for an embedder since `f288cfadc3`). For a step or a jump that is the
+    ## right mark. For the two choices this page makes BY FRAME it is the
+    ## wrong one, because both move the session by COORDINATE and several
+    ## frames share one: on the deep capture six frames are open at step 59.
+    ## A §6.0a link names one of them and seeks to its step; a click on a
+    ## SERVED row (`rowHandler`) selects its frame and seeks to its step.
+    ## Either way the engine then
+    ## reports the innermost frame at that step as current, the follow marks
+    ## it, and the frame that was asked for is lost. Measured before this
+    ## existed: journey 26's six links all arrived at `enqueued-call-0`.
+    ##
+    ## A click on a row of the SHARED view is not pinned here: the view
+    ## selects the row's call with `selectCallForMove`, which the SDK's
+    ## follow leaves alone at the stop the click's jump lands on (codetracer
+    ## `a3986b0de1`).
+    ##
+    ## ## Held at ONE coordinate, then given back
+    ##
+    ## The pin settles once the session reaches its coordinate and is dropped
+    ## when the session leaves it, so the follow governs every later move,
+    ## which is what it is for (an Event Log jump to a failed call marks that
+    ## call). The coordinate, not the stop: a row click is two moves to the
+    ## same step (the shared view's own `ct/calltrace-jump` and this page's
+    ## `ct/goto-ticks`) that end at different stops, and holding for only the
+    ## first of them gave the second to the follow. While
+    ## held, it undoes only a FOLLOWED mark, one that holds a call key
+    ## (`selectCall`, which is how the follow selects). A selection by index
+    ## that this page did not write is a visitor's, and it ends the pin.
+    anchor: string
+      ## The §6.0a call path of the chosen frame; "" when nothing is pinned.
+    ticks: int
+      ## The coordinate the choice seeks to, or `-1` for "the first stop at
+      ## which the frame is held" (a link with no coordinate).
+    reachedAt: Option[uint64]
+      ## The coordinate the pin is held at; `none` until the session is there.
+    madeAt: string
+      ## The stop the choice was made at. A LATER stop at some other
+      ## coordinate means the move landed elsewhere, so a pin that was never
+      ## reached is released rather than left to override every later follow.
+    wrote: Option[int64]
+      ## The selection this page last wrote for the pin.
+    applying: bool
+      ## Set while this page writes the pin. `selectEntry` empties the call
+      ## key BEFORE it writes the entry, and each write re-runs the selection
+      ## effect synchronously: without this, that nested run sees the follow's
+      ## entry with no key, takes it for a visitor's choice, and drops the pin
+      ## it is in the middle of applying.
+
   Hydration = ref object
     ## The live session and everything that writes to the page for it.
     ##
@@ -1501,13 +1574,12 @@ type
       ## count keeps "the chain found nothing" distinguishable from "the engine
       ## was never given a line", which are different sentences to put in front
       ## of a visitor and were previously the same one.
-    engineLoaded: bool       ## the worker compiled the wasm and said so
-      ## Recorded for ONE reason: so the deadline below can name which of two
-      ## unrelated failures it is reporting. An engine that never arrived (a
-      ## missing or misconfigured `/replay-engine/`) and an engine that arrived
-      ## and would not open this container are different faults with different
-      ## fixes, and a single sentence covering both sent a real diagnosis down
-      ## the wrong path for hours.
+    watch: SessionWatch
+      ## What the worker has actually reported of this session's opening —
+      ## stage by stage, request by request, and the first refusal in the
+      ## engine's own words (`session_watch`). The engine deadline and every
+      ## refusal sentence are read off it, so what the page says is what the
+      ## messages showed. Fed until the session is live, and not after.
     stopped: bool            ## `fail` has been called; the session is over
       ## Read by ONE thing: the locals feed's re-render (`goLive`). A failure
       ## settles every request the transport was holding — `WorkerBackend`
@@ -1548,26 +1620,16 @@ type
       ## before hydration replaced them. See `servedLandingAnchor` for why the
       ## index cannot be carried instead.
     frameSeeded: bool
-      ## Whether the landing's call-trace selection is settled.
+      ## Whether the landing has been turned into a call-trace selection.
       ##
-      ## Once, and only once: `selectLandingFrame` re-derived on every stop
-      ## would overwrite a frame the visitor chose with the innermost frame at
-      ## that coordinate, which is the collision `Click-Navigation.md` §2.2
-      ## says a coordinate cannot decide.
-      ##
-      ## "Once" is once the LINK'S frame is selected, not once anything is. The
-      ## first render with rows can come before the landing seek: the window
-      ## then holds the entry frames, the link's anchor is not among them, and
-      ## the position fallback marks a step-1 frame. Settling there marked
-      ## that frame for good — on the deep capture all six links sharing step
-      ## 59 arrived at `enqueued-call-0` (journey 26, read off the shared Call
-      ## Trace view). So a link that names a frame keeps being resolved on
-      ## each render until its anchor is found, or until the visitor selects a
-      ## frame (`seededEntry`); a link that names none settles at once.
-    seededEntry: Option[int64]
-      ## The selection this page last wrote while settling the landing. A
-      ## different `selectedEntry` means the visitor chose a frame, which ends
-      ## the settling: the page never overwrites a visitor's choice.
+      ## A link that names a frame becomes the PINNED frame (`pin`), held at
+      ## the link's coordinate; a link that names none is answered once from
+      ## the position by `selectLandingFrame`. Once, because re-deriving it on
+      ## every stop would overwrite a frame the visitor chose with the
+      ## innermost frame at that coordinate, which is the collision
+      ## `Click-Navigation.md` §2.2 says a coordinate cannot decide.
+    pin: FramePin
+      ## The frame this page itself chose: the link's, or the clicked row's.
     breakpoints: BreakpointSet
       ## The lines the visitor has marked, and the ONLY copy of them on this
       ## page that anything reads.
@@ -1608,6 +1670,10 @@ type
     framesWaited: int        ## frames this paint has held for the values
     everPainted: bool        ## a live paint has replaced the served frame
     pendingQuery: string     ## the §6.3 coordinate the next paint publishes
+    openedDoc: string
+      ## A file the reader opened by its tab, drawn as the active document until
+      ## the session moves. `renderSource` carries rows for the active document
+      ## only, so opening another one is a render with it active.
       ## The address bar moves WITH the panes, not ahead of them.
       ##
       ## `applyStop` used to call `replaceQuery` itself, which was right while
@@ -1782,11 +1848,17 @@ proc measureMounted(h: Hydration; pane: Element; scrollerSel, rowSel: cstring;
     changed()
     paneSetTimeout(measure, 0)
 
-proc mountInto(pane: Element; slotSel: cstring; render: proc(): idom.Element) =
+proc mountInto(pane: Element; slotSel: cstring; paneKind: cstring;
+               render: proc(): idom.Element) =
   ## Render a shared view into the slot `slotSel` of `pane`, in a reactive root
-  ## of its own that lives as long as the page.
+  ## of its own that lives as long as the page. The slot is the view's PANE
+  ## scope (`data-scope-kind="pane"`, the pane's kind as `data-scope-id`), as a
+  ## desktop pane's host is: a press inside it names its pane to the pointer
+  ## rows.
   let slot = pane.querySelector(slotSel)
   if slot == nil: return
+  slot.setAttribute("data-scope-kind", "pane")
+  slot.setAttribute("data-scope-id", paneKind)
   createRoot proc(dispose: proc()) =
     discard idom.appendChild(idom.Node(toIsonim(slot)), idom.Node(render()))
 
@@ -1801,10 +1873,28 @@ proc ensureContextMenuHost() =
   host.setAttribute("style", "display: none;")
   document.body.appendChild(host)
 
+var sharedPanePressesRouted = false
+  ## Whether this page installed the shared views' press routing (once).
+
+proc routeSharedPanePresses(h: Hydration) =
+  ## A press, a double press and a right press on the shared views' elements:
+  ## the base keymap's pointer rows (`pointer_rows`), performed by
+  ## CodeTracer's procedures over this page's ViewModels — the call goes to,
+  ## the event jumps, the call's and the variable's menus open — exactly as on
+  ## the desktop.
+  when sharedViewsRoutePresses:
+    if sharedPanePressesRouted: return
+    sharedPanePressesRouted = true
+    let session = h.session
+    installPanePointerRoutingFor(proc(): PaneVMs =
+      PaneVMs(calltrace: session.calltrace, state: session.state,
+              eventLog: session.eventLog))
+
 proc mountSharedPanes(h: Hydration; view: DebugSessionView) =
   ## Mount each of the three shared views the first time the projection has
   ## content for its pane — the condition `writePane` latches on.
   let r = WebRenderer()
+  h.routeSharedPanePresses()
   # Each row of the shared Call Trace and Event Log links to its §6.0a URL
   # (Shared-DOM-Front-Ends D10): the views draw the link, `rowLinksFor` builds
   # it from the row's address. Open in a new tab, copy link and the status bar
@@ -1816,7 +1906,7 @@ proc mountSharedPanes(h: Hydration; view: DebugSessionView) =
       panes.renderCallTrace(view.calltrace, ctpLiveShell).cstring
     let vm = h.session.calltrace
     mountInto(h.ui.calltrace, ("." & panes.CallTraceMountClass).cstring,
-      proc(): idom.Element =
+      "calltrace", proc(): idom.Element =
         renderCalltracePanel[WebRenderer, idom.Element](r, vm, links))
     h.latch.calltrace.mounted = true
     h.latch.calltrace.latched = true
@@ -1836,7 +1926,7 @@ proc mountSharedPanes(h: Hydration; view: DebugSessionView) =
     h.ui.state.innerHTML = panes.renderLiveShell().cstring
     let vm = h.session.state
     mountInto(h.ui.state, ("." & panes.LiveMountClass).cstring,
-      proc(): idom.Element =
+      "state", proc(): idom.Element =
         renderStatePanel[WebRenderer, idom.Element](r, vm))
     h.latch.state.mounted = true
     h.latch.state.latched = true
@@ -1894,7 +1984,7 @@ proc mountSharedPanes(h: Hydration; view: DebugSessionView) =
     h.ui.eventLog.innerHTML = panes.renderLiveShell().cstring
     let vm = h.session.eventLog
     mountInto(h.ui.eventLog, ("." & panes.LiveMountClass).cstring,
-      proc(): idom.Element =
+      "eventLog", proc(): idom.Element =
         renderEventLogPanel[WebRenderer, idom.Element](r, vm, links))
     h.latch.eventLog.mounted = true
     h.latch.eventLog.latched = true
@@ -1907,6 +1997,57 @@ proc mountSharedPanes(h: Hydration; view: DebugSessionView) =
       changed = proc() = discard vm.eventRows.val)
 
 proc paintWhenSettled(h: Hydration)
+
+proc pinFrame(h: Hydration; anchor: string; ticks: int) =
+  ## Choose the frame `anchor` names at the coordinate `ticks`; see `FramePin`.
+  ## A new choice replaces the previous one, held or not. Whatever the caller
+  ## has just selected for it counts as this page's own write.
+  h.pin = FramePin(anchor: anchor, ticks: ticks,
+                   madeAt: stopIdentityOf(h.session.store.debugger.val))
+  if not h.session.calltrace.isNil:
+    h.pin.wrote = h.session.calltrace.selectedEntry.val
+
+proc holdPinnedFrame(h: Hydration) =
+  ## Keep the pinned frame selected while the session is where it was chosen.
+  ##
+  ## Run from every render and from the selection effect `goLive` installs,
+  ## because the SDK's follow can land on either side of a render: it runs in
+  ## its own effect on the same call-trace answer the render reads.
+  if h.pin.anchor.len == 0 or h.pin.applying or h.session.calltrace.isNil:
+    return
+  let dbg = h.session.store.debugger.val
+  let atChoice = h.pin.ticks < 0 or dbg.rrTicks == h.pin.ticks.uint64
+  if (h.pin.reachedAt.isSome and dbg.rrTicks != h.pin.reachedAt.get) or
+      (h.pin.reachedAt.isNone and not atChoice and
+       stopIdentityOf(dbg) != h.pin.madeAt):
+    # The session moved on, or the choice's move landed somewhere else: from
+    # here the follow's mark is the right one.
+    h.pin = FramePin()
+    return
+  let entry = h.session.calltraceEntryOf(h.pin.anchor)
+  if entry.isNone:
+    return    # the window does not hold the frame yet; the next answer may
+  # Selected as soon as it is held, even while the seek the choice made is
+  # still in flight, so the pane never shows the previous stop's follow in
+  # between; but HELD only once the session is at the choice's coordinate,
+  # so the stops on the way there cannot use the pin up.
+  if h.pin.reachedAt.isNone and atChoice:
+    h.pin.reachedAt = some(dbg.rrTicks)
+  let vm = h.session.calltrace
+  let selected = vm.selectedEntry.val
+  if selected == entry: return
+  # Undo only a followed mark. An index selection this page did not write
+  # was the visitor's, and the page never overwrites a visitor's choice.
+  if selected.isSome and selected != h.pin.wrote and
+      vm.selectedCallKey.val.len == 0:
+    h.pin = FramePin()
+    return
+  h.pin.applying = true
+  try:
+    discard h.session.selectCalltraceFrame(h.pin.anchor)
+  finally:
+    h.pin.applying = false
+  h.pin.wrote = vm.selectedEntry.val
 
 proc paint(h: Hydration) =
   ## The panes, drawn from the live projection with everything this page owns
@@ -1944,17 +2085,26 @@ proc paint(h: Hydration) =
   # session whose phase moved was left with its controls never enabled.
   if h.session.calltrace.isNil: return
   if not h.frameSeeded and h.session.calltrace.visibleLines.val.len > 0:
-    let selected = h.session.calltrace.selectedEntry.val
-    if h.seededEntry.isSome and selected != h.seededEntry:
-      h.frameSeeded = true    # the visitor chose a frame; keep it
+    h.frameSeeded = true
+    if h.landingAnchor.len > 0:
+      # The link's own coordinate, which `afterReady` seeks to; a link with
+      # none settles wherever the frame is first held.
+      h.pinFrame(h.landingAnchor,
+                 if h.landing.coordinate > 0: h.landing.coordinate else: -1)
     else:
-      let named = h.landingAnchor.len > 0 and
-        h.session.selectCalltraceFrame(h.landingAnchor)
-      if not named:
-        discard h.session.selectLandingFrame("")
-      h.seededEntry = h.session.calltrace.selectedEntry.val
-      h.frameSeeded = named or h.landingAnchor.len == 0
+      discard h.session.selectLandingFrame("")
+  h.holdPinnedFrame()
   var view = projectReplayPanes(h.session, h.base, h.ui.island)
+  # A FILE THE READER OPENED IS DRAWN AS THE ACTIVE ONE. The pane carries rows
+  # for its active document only (`renderSource`), so the tab a reader chose is
+  # shown by rendering with it active rather than by uncovering rows that were
+  # never sent. The session's position is untouched: its line is marked if it
+  # is in this file, and the next move returns to the file it is in.
+  if h.openedDoc.len > 0:
+    for di in 0 ..< view.editor.documents.len:
+      if view.editor.documents[di].path == h.openedDoc:
+        view.editor.activeIndex = di
+        break
   # THE MARKS GO ON HERE, INSIDE THE RENDER, and that placement is the whole
   # reason they survive.
   #
@@ -2211,6 +2361,10 @@ proc applyStop(h: Hydration; ticks: uint64; file: string; line: int) =
   # An outcome belongs to a GESTURE, so it is cleared by the next gesture —
   # `invoke` and the navigation rows — and never by a stop, of which one
   # gesture can produce several in an order this file does not control.
+  # A MOVE RETURNS THE PANE TO THE FILE THE SESSION IS IN. A file the reader
+  # opened by its tab (`openedDoc`) is shown until the session steps, the way a
+  # debugger follows execution.
+  h.openedDoc = ""
   h.session.applyPosition(ticks, file, line)
   # §6.3: "`t` updates on **every** navigation via `history.replaceState`".
   # The COORDINATE, so a share link from a hydrated session lands where the
@@ -2797,6 +2951,24 @@ proc bindGestures(h: Hydration) =
   ## The toolbar reads `data-action`, which is the enum's own wire spelling,
   ## rather than matching a label — a toolbar whose behaviour depended on its
   ## wording would break on the first rename.
+  # A TAB THAT OPENS A FILE WITH NO ROWS DRAWS IT. Tabs are `#D-…` links and
+  # stay `:target` navigation, so a tab works with scripting off and keeps its
+  # URL. An unopened file's panel carries `.srclazy` instead of rows
+  # (`renderSource`), and when the fragment lands on one, that file becomes the
+  # active document and the pane is rendered. `paint`'s fragment handling then
+  # re-targets the id onto the panel the render produced.
+  proc openTargetedDocument() =
+    let fragment = locationHash()
+    if fragment.len < 2 or carriesPayload(fragment): return
+    let target = document.getElementById(fragment[1 .. ^1].cstring)
+    if target == nil: return
+    let panel = closestOf(target, ".srcdoc")
+    if panel == nil or panel.querySelector(".srclazy") == nil: return
+    h.openedDoc = attr(panel, "data-path")
+    if h.everPainted: h.render()
+  window.addEventListener("hashchange", proc(ev: Event) = openTargetedDocument())
+  openTargetedDocument()
+
   proc rowHandler(container: Element; selector: cstring) =
     container.addEventListener("click", proc(ev: Event) =
       let row = closestFrom(ev, selector)
@@ -2827,7 +2999,8 @@ proc bindGestures(h: Hydration) =
       # frame did the reader choose" after clicking one is "none" — which is a
       # real answer and has to be written, or the mark from the last call-trace
       # click would sit there describing a frame the reader has left.
-      discard h.session.selectCalltraceFrame(attr(row, "data-anchor"))
+      let anchor = attr(row, "data-anchor")
+      let chose = h.session.selectCalltraceFrame(anchor)
       # The row IS a link in a hydrated page, and its href is a real, valid
       # §6.0a URL — which is what makes middle-click, "open in new tab" and
       # copy-link-address all work, and what makes Enter activate it without a
@@ -2846,7 +3019,15 @@ proc bindGestures(h: Hydration) =
       # visitor had since navigated somewhere else entirely.
       h.continueOutcome = ""
       h.continueAwaiting = false
-      try: h.gotoTicks(parseInt(step)) except CatchableError: discard)
+      # The frame chosen above is held against the SDK's follow for the stop
+      # this seek makes (`FramePin`): at the row's step the engine reports the
+      # INNERMOST open frame as current, which is a different frame for every
+      # row but the innermost. A row that names no frame retires any pin.
+      try:
+        let ticks = parseInt(step)
+        if chose: h.pinFrame(anchor, ticks) else: h.pin = FramePin()
+        h.gotoTicks(ticks)
+      except CatchableError: discard)
 
   h.ui.controls.addEventListener("click", proc(ev: Event) =
     let btn = closestFrom(ev, ".dcbtn")
@@ -3268,6 +3449,17 @@ proc goLive(h: Hydration) =
     # §8: the values of a stop get a deadline, so the pane never says
     # "Reading…" for as long as the tab is open. The stop loader keeps no
     # clock; the page does.
+    # THE PINNED FRAME, held against the SDK's follow wherever it lands. The
+    # render above re-applies it too, but the follow runs in its own effect on
+    # the same call-trace answer, so it can as easily run after the render as
+    # before it; this one reruns on the selection itself. See `FramePin`.
+    createEffect proc() =
+      if hh.session.calltrace.isNil: return    # see `paint`: no VMs yet
+      discard hh.session.calltrace.selectedEntry.val
+      discard hh.session.calltrace.selectedCallKey.val
+      discard hh.session.store.debugger.val
+      untrack(proc() =
+        if not hh.stopped: hh.holdPinnedFrame())
     var armedFor = ""
     createEffect proc() =
       let stop = stopIdentityOf(hh.session.store.debugger.val)
@@ -3283,6 +3475,21 @@ proc goLive(h: Hydration) =
               projectReplayPanes(h.session, h.base, h.ui.island),
               h.keymap)
 
+proc refuse(h: Hydration) =
+  ## The engine refused one of the requests that open the session: say so, in
+  ## its own words, and settle the session with the SDK's classification of
+  ## the same response.
+  ##
+  ## `failStart` is a no-op on a session the SDK already holds `dspReady` —
+  ## which is where the pinned engine leaves it, because it answers `launch`
+  ## success before it refuses (`session_watch`'s transcript). The page is
+  ## then the only party that knows, and it stops: `stopped` keeps every
+  ## later answer from going live.
+  if h.stopped or h.live or h.watch.refusal.isNone: return
+  let r = h.watch.refusal.get
+  h.fail(r.refusalSentence)
+  h.session.debugger.failStart(r.refusalKind, r.command & " refused: " & r.message)
+
 proc afterReady(h: Hydration) =
   ## The trace is open: the SDK's panel ViewModels exist. What follows is the
   ## page's own — the positioning phase, `threads`, going live, and the landing.
@@ -3294,7 +3501,18 @@ proc afterReady(h: Hydration) =
   positioning.phase = spPositioning
   setRail(h.ui, positioning)
   h.service.send("threads", newJObject()).onComplete(
-    onSuccess = proc(_: JsonNode) =
+    onSuccess = proc(response: JsonNode) =
+      # A refusal of this request is the engine saying it has no trace open
+      # (the pinned engine answers `launch` success and refuses afterwards —
+      # see `session_watch`). The watch has normally reported it already, as
+      # the response crossed the worker boundary, and the page has stopped.
+      # Going live on a `success: false` is what put eight live controls over
+      # a session with nothing behind them, so it is checked here as well.
+      if h.stopped: return
+      if not response{"success"}.getBool(true):
+        discard h.watch.noteResponse(response)
+        h.refuse()
+        return
       h.goLive()
       # §6.3: "Resolution happens before first paint, so a shared link opens
       # AT the position rather than at the start with a visible jump." The
@@ -3331,9 +3549,17 @@ proc handshake(h: Hydration) =
           # A page that already said why (the engine deadline) keeps its own
           # sentence; the session's `failure` is the same classification.
           if hh.stopped: return
+          # The engine's own words when the watch caught them (a refused
+          # opening request); otherwise the SDK's record of what failed.
+          # Either way the visitor sees the reason, not just its class.
+          if hh.watch.refusal.isSome:
+            hh.fail(hh.watch.refusal.get.refusalSentence)
+            return
           let kind = hh.session.debugger.failure.val
+          let detail = hh.session.debugger.failureMessage.val.strip()
           hh.fail("The trace could not be opened (" &
-                  (if kind.isSome: $kind.get else: "BackendError") & ").")
+                  (if kind.isSome: $kind.get else: "BackendError") & ")" &
+                  (if detail.len > 0: ": " & detail else: "") & ".")
         else: discard)
   h.session.launchLive(localFolderTrace(VfsTraceFolder))
 
@@ -3345,11 +3571,12 @@ proc onControl(h: Hydration; message: JsonNode) =
   ## raise kills every subsequent reactive effect in the session.
   ## `WorkerBackend` separates the two channels for exactly this, and the
   ## separation only helps if the consumer keeps it.
+  if not h.live: h.watch.noteControl(message)
   case message{"type"}.getStr("")
   of "wasm-loaded":
     # Past this point the engine demonstrably exists, so any later failure is
-    # about the TRACE, not about reaching the engine.
-    h.engineLoaded = true
+    # about the TRACE, not about reaching the engine (`watch.wasmLoaded`, set
+    # above by `noteControl`).
     # The engine is compiled. Now the container — 144 KB, same origin, one
     # request, issued BY THE WORKER. `fetching` is still the honest phase until
     # the bytes are in, and it is still the phase the served page was showing,
@@ -3386,12 +3613,12 @@ proc onControl(h: Hydration; message: JsonNode) =
     # the worker script at /replay-engine/worker.js could not be loaded", which
     # tells a reader the engine ran and then died and sends them looking for why.
     #
-    # `engineLoaded` is the same discriminator the deadline below already uses
+    # `watch.wasmLoaded` is the same discriminator the deadline below uses,
     # and for the same reason: the worker posts `wasm-loaded` the moment the
     # module compiles, so its absence means nothing ever started. One field,
     # two places, one meaning.
     let detail = message{"error"}.getStr("no reason given")
-    h.fail((if h.engineLoaded: "The replay engine stopped: "
+    h.fail((if h.watch.wasmLoaded: "The replay engine stopped: "
             else: "The replay engine did not start: ") & detail)
   else:
     discard
@@ -3476,7 +3703,9 @@ proc hydrate() =
   # worker on every load and this set means nothing to it until it is sent.
   h.breakpoints = loadBreakpoints(h.base.traceContentHash)
   h.backend = newWorkerBackend(
-    postProc = proc(messageJson: string) = postJson(messageJson),
+    postProc = proc(messageJson: string) =
+      if not h.live: h.watch.noteOutbound(messageJson)
+      postJson(messageJson),
     terminateProc = proc() = terminateWorker())
   h.backend.onControl(proc(message: JsonNode) = h.onControl(message))
   h.backend.onEvent(proc(event: JsonNode) = h.onDapEvent(event))
@@ -3489,44 +3718,66 @@ proc hydrate() =
   h.session = openLiveSession(
     h.service,
     sourceIsPublished = islandAvailability(ui.island) == srcSourceLevel)
+  # The mounted views report their viewport on EVERY scroll and resize event
+  # (`measureMounted`), and the store's default scheduler applies each report
+  # at once — so a wheel gesture asks for one call-trace section per scroll
+  # event that moves the first row, and the engine, single-threaded and
+  # answering in order, answers the window the scroll came to rest on LAST.
+  # (Read from the code, not measured. What was measured is the symptom it
+  # multiplies: on a 39,398-step EVM recording whose engine took 7–21 s per
+  # request, the pane showed no rows for 10 s after a wheel — the rows it held
+  # are kept, scrolled out of view, until the new window's answer lands.) The
+  # engine's slowness is the cause; this is CodeTracer's own host setting for
+  # a host that reports on every event (`ui_js.nim`, `vscode_host.nim`: only
+  # the last report of a burst, after `ViewportDebounceMs`).
+  h.session.store.viewportScheduler = timeoutScheduler()
 
   # §8 forbids an indeterminate wait, and a phase rail stuck on `opening` is
-  # one — it is a spinner with a name. Not every engine failure arrives as a
-  # message: the deployed engine logs its container-format refusal to the
-  # WORKER's console and posts nothing, so `configurationDone` answers success,
-  # the next request is dropped with "no handler yet", and the session sits in
-  # `positioning` for as long as the tab is open. That is exactly the state a
-  # visitor cannot tell from a slow connection, so it gets a deadline.
+  # one — it is a spinner with a name. An engine that is still working (a
+  # recording too large to open in the time allowed), a container that never
+  # finishes arriving, an engine that never arrives: none of them posts
+  # anything, and that is exactly the state a visitor cannot tell from a slow
+  # connection, so it gets a deadline. (A REFUSAL does post something — the
+  # pinned engine answers `launch` twice, success and then the reason — and is
+  # reported when it arrives, not here; see `session_watch`. This comment used
+  # to say the refusal "posts nothing", which was read off the worker's
+  # console rather than off its messages.)
   #
   # Generous, because the deadline it must not trip is a cold fetch of an 18 MB
   # wasm on a slow link — that is a legitimate wait, not a failure, and cutting
   # it short would report a broken engine to someone whose engine was merely
   # arriving. Debugger-Integration §7's 3 s p75 budget is the target; this is
   # the point past which something is wrong rather than slow.
-  # Two failures reach this deadline and they are not the same fault, so they
-  # do not get the same sentence. `engineLoaded` is the discriminator: the
-  # worker posts `wasm-loaded` the moment the module compiles, so its absence
-  # means the engine was never reached, and its presence means the engine is
-  # running and declined this container.
+  # WHAT THE DEADLINE SAYS IS WHAT THE MESSAGES SHOWED. It used to choose
+  # between two sentences on whether `wasm-loaded` had arrived, and the second — "the
+  # engine … rejected the container's format" — was measured false: on a
+  # 673,363-step EVM recording the engine had loaded the container in 0.6 s and
+  # was still working on `launch`, having rejected nothing. `session_watch`
+  # records which stage the worker reported and which opening requests were
+  # answered, and the verdict names the stage the session is actually in, with
+  # the SDK classification that agrees with it (`Cancelled` for work the engine
+  # had not finished; never `UnsupportedTraceKind` without a refusal).
+  #
+  # A page that has already said why (a refusal, a worker error) keeps its own
+  # sentence: the deadline is for silence, and that page was not silent.
   afterMs(EngineDeadlineMs, proc() =
-    if not h.live:
-      if not h.engineLoaded:
-        h.fail("The replay engine never loaded from " & ReplayEngineBase &
-               ". Nothing answered at that path, so no trace could be opened; " &
-               "the container can still be downloaded and opened in CodeTracer.")
-      else:
-        h.fail("The replay engine loaded but would not open this trace " &
-               "container. The engine is running and reachable — it rejected " &
-               "the container's format; the container can still be downloaded " &
-               "and opened in CodeTracer.")
-      # The session is settled with the SDK's classification of the same fact
-      # (`classifyStartFailure`), so its `failure` agrees with the sentence.
-      h.session.debugger.failStart(
-        classifyStartFailure(engineReached = h.engineLoaded),
-        "no answer within " & $EngineDeadlineMs & " ms"))
+    if h.live or h.stopped: return
+    let verdict = deadlineVerdict(h.watch, ReplayEngineBase, EngineDeadlineMs,
+                                  totalSteps = h.base.controls.totalSteps)
+    h.fail(verdict.sentence)
+    h.session.debugger.failStart(verdict.kind,
+      "no answer within " & $EngineDeadlineMs & " ms (" & $verdict.stage & ")"))
 
   if not startWorker(ReplayEngineBase & "worker.js",
-                     proc(raw: string) = h.backend.deliver(raw)):
+                     proc(raw: string) =
+                       # Read BEFORE the transport settles anything: the
+                       # pinned engine's refusal is the second response to a
+                       # request `WorkerBackend` has already settled, and it
+                       # is visible nowhere else (`session_watch`).
+                       if not h.live and not h.stopped and
+                          h.watch.noteInbound(raw):
+                         h.refuse()
+                       h.backend.deliver(raw)):
     # A synchronous construction failure — in practice §5.1's cross-origin
     # `SecurityError`. The URL is in the message the transport built, and it is
     # already on the page as `data-replay-engine`, so a reader can see which

@@ -2461,7 +2461,10 @@ suite "the boundary: who knows about each half of the seam":
     # verifier — it derives sampled object keys from identifiers, so it reads
     # the chain's encoding from the registry row instead of assuming hex.
     ck expectedLen("declaration", "src") == 10
-    ck expectedLen("declaration", "client") == 7
+    # 9 AND NOT 7 (2026-11-07): `search_vm.nim` reads the session's declaration to try
+    # each spelling of a query only where a chain writes identifiers that way, and
+    # `test_chain_viewmodels.nim` writes Sui's base58 declaration into its test tree.
+    ck expectedLen("declaration", "client") == 9
     # 3 AND NOT 2: `tools/chain/snapshot-contract-selftest.mjs` joined when §5.6's
     # declaration became reachable. The member is in §5.2b's census now, so the
     # census check names it — and its §15 asserts the SHAPE of the reader's one
@@ -2490,7 +2493,10 @@ suite "the boundary: who knows about each half of the seam":
     #
     # NINE AND NOT EIGHT (2026-10-26): `merge-sui-windows.mjs`, the union of Sui's
     # windows, names the member to require every window to agree on it.
-    ck expectedLen("declaration", "tools") == 9
+    #
+    # TEN AND NOT NINE (2026-11-03): `produce-aptos-snapshot.mjs`, the fourth producer
+    # that declares the member (hex for every kind).
+    ck expectedLen("declaration", "tools") == 10
     ck expectedLen("caseRule", "src") == 6
     ck expectedLen("caseRule", "client") == 3
     ck expectedLen("caseRule", "tools") == 1
@@ -2749,4 +2755,8 @@ suite "the boundary: who knows about each half of the seam":
 # 921 -> 922: MINE. `merge-sui-windows.mjs` joined the `declaration`/`tools` census
 # (2026-10-26), and each `expected` entry contributes one `ck fileExists(...)` in the
 # sweep arm — the arithmetic the 894 -> 899 note above records.
-expectCount(922)
+# 922 -> 923: `produce-aptos-snapshot.mjs` joined the same census (2026-11-03,
+# Recorder-Move CXP-MOVE-7), one more `ck fileExists(...)` by the same arithmetic.
+# 923 -> 925: `search_vm.nim` and `test_chain_viewmodels.nim` joined the
+# `declaration`/`client` census (2026-11-07), one `ck fileExists(...)` each.
+expectCount(925)
