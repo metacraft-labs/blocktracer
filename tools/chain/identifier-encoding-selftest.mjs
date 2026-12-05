@@ -506,9 +506,11 @@ test('the kinds are the ones that actually become path segments');
   // DEFAULT ARGUMENT is what this arm is really watching for: with one, every call site
   // that was not updated would keep deciding the encoding for itself, silently and
   // correctly-looking. SIX AND NOT FIVE since `blockPath` joined them: it has no shard
-  // segment, and the case question is not the alphabet question.
-  ck('…and all six builders take the chain\'s encoding, with no default',
-     (shards.match(/enc: ChainIdentifierEncoding\)/g) || []).length === 6
+  // segment, and the case question is not the alphabet question. SEVEN AND NOT SIX
+  // (2026-12-03): `listedAddressIndexPath`, which finds the address index a generation
+  // root lists, possibly under an earlier generation, keys it the same way.
+  ck('…and all seven builders take the chain\'s encoding, with no default',
+     (shards.match(/enc: ChainIdentifierEncoding\)/g) || []).length === 7
      && !/enc: ChainIdentifierEncoding = /.test(shards));
   ck('…and the client SDK re-exports them rather than restating them',
      /^export blockPath, txFactsPath, txStatePath, traceSelectionPath,$/m.test(paths)
@@ -720,11 +722,13 @@ test('exactly the expected files know about each half of the seam');
   // NINE AND NOT SEVEN under client/ (2026-11-07): the in-app search view model reads a
   // session's declaration to filter a query's spellings by chain, and its suite writes
   // Sui's base58 declaration into a test tree.
-  ck('nine under client/, and TEN under tools/ — this suite, the census check, '
+  // SEVEN AND NOT NINE under client/ (2026-12-03): the address and chain view models
+  // now ask the Client SDK for the listed path instead of building it.
+  ck('seven under client/, and TEN under tools/ — this suite, the census check, '
      + 'the hostile corpus that exempts the member, the Sui, Starknet, Solana and Aptos '
      + 'producers that declare it, the Sui window union that compares it, and the Sui and '
      + 'Starknet selftests',
-     sizeOf('declaration').client.length === 9
+     sizeOf('declaration').client.length === 7
      && sizeOf('declaration').tools.length === 10);
   ck('six files under src/ read the case rule', sizeOf('caseRule').src.length === 6);
   ck('three under client/ — the query canonicaliser, the route enumerator and the '

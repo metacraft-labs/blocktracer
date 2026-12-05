@@ -66,7 +66,7 @@
 
 import std/strutils
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
@@ -252,68 +252,74 @@ proc resolve*(vm: SearchVM) =
   ## object, and the published tree names it in lowercase with the prefix.
   ## Resolving the raw string missed every chain and then reported "not on this
   ## chain" — an absence claim about an object that was there.
-  let raw = vm.query.val.strip
-  var found: seq[SearchResult]
-  var checked: seq[string]
-  vm.resolved.val = true
+  # One update: an observer never sees "resolved" with no results yet, or
+  # results without the chains they were checked on. The body reads only
+  # signals, which are current inside a batch.
+  batch proc() =
+    let raw = vm.query.val.strip
+    var found: seq[SearchResult]
+    var checked: seq[string]
+    vm.resolved.val = true
 
-  let shapes = shapesOf(raw)
-  if qsDecimal in shapes:
-    # A HEIGHT IS AN `int`, AND A DECIMAL STRING CAN NAME A NUMBER NO HEIGHT
-    # REACHES. `parseInt` raised on anything above int64 — a 20-digit number, or
-    # an Aptos ledger version near the top of u64 — and the exception took the
-    # whole resolve with it. Such a number is above every chain's head, so as a
-    # height it is a candidate on no chain: the answer is "not on this chain",
-    # reached the same way a height above the head reaches it. Its reading as a
-    # ledger version, below, is a string and is unaffected.
-    var height = -1
-    try: height = parseInt(raw)
-    except ValueError: height = -1
-    if height >= 0:
-      for r in vm.numericCandidates(height):
-        found.add r
-    # Local inference issues no request, so no chain was "checked" by it. The
-    # list stays honest even when the answer came for free.
+    let shapes = shapesOf(raw)
+    if qsDecimal in shapes:
+      # A HEIGHT IS AN `int`, AND A DECIMAL STRING CAN NAME A NUMBER NO HEIGHT
+      # REACHES. `parseInt` raised on anything above int64 — a 20-digit number, or
+      # an Aptos ledger version near the top of u64 — and the exception took the
+      # whole resolve with it. Such a number is above every chain's head, so as a
+      # height it is a candidate on no chain: the answer is "not on this chain",
+      # reached the same way a height above the head reaches it. Its reading as a
+      # ledger version, below, is a string and is unaffected.
+      var height = -1
+      try: height = parseInt(raw)
+      except ValueError: height = -1
+      if height >= 0:
+        for r in vm.numericCandidates(height):
+          found.add r
+      # Local inference issues no request, so no chain was "checked" by it. The
+      # list stays honest even when the answer came for free.
 
-  # A NUMBER IS ALSO A LEDGER VERSION, on the chains ordered by one and on no
-  # other. Both readings are carried (§2): the height above, from the head this
-  # VM holds, and the version here, from the chain's version index. A
-  # deployment with no version-ordered chain never enters the loop, so a number
-  # there costs exactly the zero requests it always cost. A decimal string is
-  # never hash-like (bare hex refuses all-digit strings), so this cannot shadow
-  # a hash reading; the guard says so rather than relying on it.
-  var unchecked: seq[string]
-  if qsDecimal in shapes and not isHashLike(shapes):
-    let version = canonicalVersion(raw)
-    if version.len > 0:
-      for slug in vm.registry.versionOrderedChains.val:
-        if vm.resolveVersionOn(slug, version, found): checked.add slug
-        else: unchecked.add slug
+    # A NUMBER IS ALSO A LEDGER VERSION, on the chains ordered by one and on no
+    # other. Both readings are carried (§2): the height above, from the head this
+    # VM holds, and the version here, from the chain's version index. A
+    # deployment with no version-ordered chain never enters the loop, so a number
+    # there costs exactly the zero requests it always cost. A decimal string is
+    # never hash-like (bare hex refuses all-digit strings), so this cannot shadow
+    # a hash reading; the guard says so rather than relying on it.
+    var unchecked: seq[string]
+    if qsDecimal in shapes and not isHashLike(shapes):
+      let version = canonicalVersion(raw)
+      if version.len > 0:
+        for slug in vm.registry.versionOrderedChains.val:
+          if vm.resolveVersionOn(slug, version, found): checked.add slug
+          else: unchecked.add slug
 
-  if isHashLike(shapes):
-    # EVERY SPELLING THE QUERY ADMITS, each tried only on the chains that write
-    # identifiers that way (`spellingsOn`). For a hex query on a hex chain that
-    # is `canonicalHash(raw)` and nothing else, as before.
-    let keys = indexKeysOf(raw)
-    for slug in vm.registry.chains.val:
-      let opened = openChain(vm.store, slug)
-      if opened.outcome != ooOpened:
-        # Not checked. A chain whose pointer could not be read was not
-        # searched, and listing it would claim a search that did not happen.
-        continue
-      checked.add slug
-      vm.resolveOn(opened.session, keys, found)
+    if isHashLike(shapes):
+      # EVERY SPELLING THE QUERY ADMITS, each tried only on the chains that write
+      # identifiers that way (`spellingsOn`). For a hex query on a hex chain that
+      # is `canonicalHash(raw)` and nothing else, as before.
+      let keys = indexKeysOf(raw)
+      for slug in vm.registry.chains.val:
+        let opened = openChain(vm.store, slug)
+        if opened.outcome != ooOpened:
+          # Not checked. A chain whose pointer could not be read was not
+          # searched, and listing it would claim a search that did not happen.
+          continue
+        checked.add slug
+        vm.resolveOn(opened.session, keys, found)
 
-  vm.results.val = found
-  vm.chainsChecked.val = checked
-  vm.versionUnchecked.val = unchecked
+    vm.results.val = found
+    vm.chainsChecked.val = checked
+    vm.versionUnchecked.val = unchecked
 
 proc setQuery*(vm: SearchVM; q: string) =
-  vm.query.val = q
-  vm.results.val = @[]
-  vm.chainsChecked.val = @[]
-  vm.versionUnchecked.val = @[]
-  vm.resolved.val = false
+  # One update: a new query never shows beside the previous query's answer.
+  batch proc() =
+    vm.query.val = q
+    vm.results.val = @[]
+    vm.chainsChecked.val = @[]
+    vm.versionUnchecked.val = @[]
+    vm.resolved.val = false
 
 proc createSearchVM*(store: ObjectStore; registry: ChainRegistryVM;
                      chain: ChainVM): SearchVM =

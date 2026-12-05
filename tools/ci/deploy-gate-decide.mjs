@@ -189,10 +189,9 @@ export function decideDeployGate(w) {
     return out("publish", "G0", "gate is off (DEPLOY_GATE_MODE=off)");
   }
 
-  // G1 — a pull_request deploy is a PREVIEW to the dev project, not a publish.
-  // `deploy.yml`'s header describes one project per environment and PRs landing
-  // as native previews on `blocktracer-dev`; nothing a preview does is visible
-  // to a visitor of blocktracer.org, and gating previews would take away the
+  // G1 — a pull_request deploy is a PREVIEW, not a publish. `deploy.yml` sends
+  // a same-repo PR to the shared preview host (R2, preview.blocktracer.org);
+  // nothing a preview does is visible to a visitor of blocktracer.org, and gating previews would take away the
   // fastest feedback the repository has. Previews are explicitly out of scope.
   if (event !== "push") {
     return out("publish", "G1", `event '${event || "<none>"}' is a preview, not a publish`);

@@ -25,7 +25,7 @@
 ## fabricates a block number for Hedera, Aptos, Sui or TON — which is also what
 ## makes `ChainRegistryVM`'s `fvNotComparable` reachable rather than dead.
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
@@ -75,27 +75,31 @@ type
 
 proc load*(vm: TransactionVM; txHash: string) =
   ## Read the three layers at the pinned generation.
-  vm.hash.val = txHash
-  vm.loaded.val = true
-  vm.reIncludedIn.val = ""
-  if not vm.registry.hasSession.val:
-    vm.outcome.val = roNotFound
-    vm.reason.val = "no chain is open"
-    vm.view.val = TransactionView()
-    return
-  let r = transaction(vm.store, vm.registry.session.val, txHash)
-  vm.outcome.val = r.outcome
-  case r.outcome
-  of roFound:
-    vm.view.val = r.view
-    vm.reason.val = ""
-    # One extra read, and only for the transactions that need it: a canonical
-    # transaction has no re-inclusion to look for.
-    if r.view.hasState and not r.view.canonical:
-      vm.reIncludedIn.val = vm.chain.readReIncludedIn(txHash)
-  else:
-    vm.view.val = TransactionView()
-    vm.reason.val = r.reason
+  # One update: an observer never sees the new hash or outcome beside the
+  # previous transaction's view. The body, `readReIncludedIn` included, reads
+  # only signals, which are current inside a batch.
+  batch proc() =
+    vm.hash.val = txHash
+    vm.loaded.val = true
+    vm.reIncludedIn.val = ""
+    if not vm.registry.hasSession.val:
+      vm.outcome.val = roNotFound
+      vm.reason.val = "no chain is open"
+      vm.view.val = TransactionView()
+      return
+    let r = transaction(vm.store, vm.registry.session.val, txHash)
+    vm.outcome.val = r.outcome
+    case r.outcome
+    of roFound:
+      vm.view.val = r.view
+      vm.reason.val = ""
+      # One extra read, and only for the transactions that need it: a
+      # canonical transaction has no re-inclusion to look for.
+      if r.view.hasState and not r.view.canonical:
+        vm.reIncludedIn.val = vm.chain.readReIncludedIn(txHash)
+    else:
+      vm.view.val = TransactionView()
+      vm.reason.val = r.reason
 
 proc createTransactionVM*(store: ObjectStore; registry: ChainRegistryVM;
                           chain: ChainVM; traceStatus: TraceStatusVM;

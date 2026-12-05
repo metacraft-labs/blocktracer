@@ -676,7 +676,8 @@ proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
 # is the client's computation being reproduced, not the tree's claim being
 # quoted.
 
-proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string) =
+proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
+                      txShards: Table[int, JsonNode]) =
   v.walkedTx.add txHash
   # Folded shard, RAW name — see the exemption above. Not a bug, and not to be
   # replaced with `txFactsPath`.
@@ -750,11 +751,28 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string) =
           v.err(frel, "execution selector '" & sel & "' missing executionInputId")
         execIds[if sel.len > 0: sel else: "*"] = eid
   # --- GenerationTransactionState (§2.3b) ---
-  let strel = "d" / chain / "g" / gen / "txstate" / sh / txHash & ".json"
-  let st = v.loadJson(strel)
-  if st != nil:
-    discard v.need(st, strel, "canonical")
-    discard v.need(st, strel, "finality")
+  # Per-epoch shards when the root lists them (Static-Site-Architecture §2.1,
+  # amended 2026-12-02), found by the height the facts state; otherwise the
+  # per-transaction object every older generation publishes.
+  let fh = (if f != nil: f{"order"}{"height"} else: nil)
+  if txShards.len > 0 and fh != nil and fh.kind == JInt:
+    let e = epochOf(fh.getInt)
+    let ctx = "txstate epoch " & $e & " ← " & frel
+    if e notin txShards:
+      v.err(ctx, "the root lists txstate shards and none for this transaction's epoch")
+    elif txShards[e] != nil:
+      let st = txShards[e]{"states"}{txStateKey(v.encodingFor(chain), txHash)}
+      if st == nil:
+        v.err(ctx, "the epoch's txstate shard has no state for " & txHash)
+      else:
+        discard v.need(st, ctx, "canonical")
+        discard v.need(st, ctx, "finality")
+  else:
+    let strel = "d" / chain / "g" / gen / "txstate" / sh / txHash & ".json"
+    let st = v.loadJson(strel)
+    if st != nil:
+      discard v.need(st, strel, "canonical")
+      discard v.need(st, strel, "finality")
   # --- TraceSelection overlay (§2.3a/§2.3b) ---
   let orel = "d" / chain / "ts" / tsv / sh / txHash & ".json"
   let ov = v.loadJson(orel)
@@ -974,6 +992,11 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
   discard v.loadJson(maps{"summary"}.getStr)
   # height epochs
   for p in maps{"height"}.getElems: discard v.loadJson(p.getStr)
+  # txstate epoch shards, keyed by epoch for `checkTransaction`
+  var txShards = initTable[int, JsonNode]()
+  for p in maps{"txstate"}.getElems:
+    let e = txStateShardEpoch(p.getStr)
+    if e >= 0: txShards[e] = v.loadJson(p.getStr)
   # block indices -> block details -> transactions
   for p in maps{"blocks"}.getElems:
     let bi = v.loadJson(p.getStr)
@@ -1005,7 +1028,7 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
                              (if bd != nil: bd{"hash"}.getStr else: ""))
       if bd == nil: continue
       for tx in bd{"transactions"}.getElems:
-        v.checkTransaction(chain, tx.getStr, gen, tsv)
+        v.checkTransaction(chain, tx.getStr, gen, tsv, txShards)
   # address lists -> segments
   for p in maps{"addr"}.getElems:
     let al = v.loadJson(p.getStr)

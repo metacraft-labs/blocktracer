@@ -678,3 +678,500 @@ suite "the publisher refuses to mistake an unreadable pointer for an absent one"
       try: discard readSyncState(s, DemoChain)
       except PublishError: raised.inc
     check raised == 1
+
+# ===========================================================================
+# The continuous site publisher (Publishing-And-Caching §2.5)
+# ===========================================================================
+
+import std/[json, tables, algorithm]
+
+type RecordingStore = ref object of LocalObjectStore
+  ## Records every prefix the publisher lists, and can make another writer move
+  ## the pointer between the publisher's read and its conditional write.
+  prefixes: seq[string]
+  raceOnCas: bool
+
+method listMeta(s: RecordingStore, prefix: string): Table[string, StoredMeta] =
+  s.prefixes.add prefix
+  procCall listMeta(ObjectStore(s), prefix)
+
+method putIfMatch(s: RecordingStore, key, data, etag: string): bool =
+  if s.raceOnCas:
+    s.put(key, """{"generation":"r-someone-else","head":{"height":1,"hash":"0x"}}""")
+  procCall putIfMatch(LocalObjectStore(s), key, data, etag)
+
+proc newRecordingStore(dir: string): RecordingStore =
+  createDir dir
+  RecordingStore(root: dir)
+
+const regRel = "registry/chains.v1.json"
+
+proc otherRow(): JsonNode =
+  %*{"recorder": {"id": "aztec-avm", "build": "sha1:508588d9", "version": "x"},
+     "recorders": [{"id": "aztec-avm", "build": "sha1:508588d9", "version": "x"}],
+     "profile": {"name": "default", "hash": "sha1:00"}, "untouched": [1, 2, 3]}
+
+proc seedRegistry(store: ObjectStore, tree: string, withDemo: bool, demoPin = "") =
+  var reg = parseJson(readFile(tree / regRel))
+  if not withDemo: reg["chains"].delete("demo")
+  elif demoPin.len > 0: reg["chains"]["demo"]["recorder"]["build"] = %demoPin
+  reg["chains"]["aztec"] = otherRow()
+  store.put(regRel, pretty(reg))
+
+proc mergedOpts(tree: string): PublishOptions =
+  result = defaultOptions()
+  result.mergeRegistry = true
+  result.declaredGlobals = wholeSiteKeys(tree, @[DemoChain])
+
+suite "§2.5 — scoped listing: the store is never listed as a whole":
+  let tree = tmp("scope-tree")
+  genGen1(tree, seed)
+  let store = newRecordingStore(tmp("scope-store"))
+  let res = publishTree(store, tree, defaultOptions())[0]
+
+  test "no listing of the empty prefix, and every listed prefix is non-empty":
+    check store.prefixes.len > 0
+    check "" notin store.prefixes
+
+  test "every published key is covered by a listed prefix":
+    var uncovered = 0
+    for k in res.contentUploaded & res.contentSkipped:
+      var hit = false
+      for p in res.listedPrefixes:
+        if k.startsWith(p): hit = true; break
+      if not hit: inc uncovered
+    check uncovered == 0
+
+  test "a re-publish over the scoped listing still uploads zero content":
+    let again = publishTree(store, tree, defaultOptions())[0]
+    check again.contentUploaded.len == 0
+
+  test "MUTATION BITE: a directory with few keys is listed key by key, not as a dir":
+    let ps = listingPrefixes(@["d/x/block/0xa.json", "d/x/block/0xb.json", "z.html"])
+    check ps == @["d/x/block/0xa.json", "d/x/block/0xb.json", "z.html"]
+    var many: seq[string]
+    for i in 0 ..< 20: many.add "d/x/block/0x" & $i & ".json"
+    check listingPrefixes(many) == @["d/x/block/"]
+
+suite "§2.5 R1/R4 — a one-chain publish MERGES its row into the stored registry":
+  let tree = tmp("merge-tree")
+  genGen1(tree, seed)
+  let dest = tmp("merge-store")
+  let store = newLocalObjectStore(dest)
+  seedRegistry(store, tree, withDemo = true)
+  let before = parseJson(store.get(regRel).data)
+
+  test "without merging, the drop guard refuses (the defect this replaces)":
+    expect PublishError:
+      discard publishTree(store, tree, defaultOptions())
+
+  test "merged: the other chain's row is kept verbatim and the pointer flips":
+    let res = publishTree(store, tree, mergedOpts(tree))[0]
+    check res.pointerFlipped and res.registryMerged
+    let after = parseJson(store.get(regRel).data)
+    check after["chains"]["aztec"] == before["chains"]["aztec"]
+    check after["chains"]["demo"] != nil
+    check not store.exists(leaseKey(registryLeaseName))
+
+  test "a merge that changes nothing is not written":
+    let res = publishTree(store, tree, mergedOpts(tree))[0]
+    check res.registryMerged and not res.registryWritten
+
+  test "R4: a held registry lease refuses the publish and the registry is untouched":
+    let snap = store.get(regRel).data
+    check store.putIfAbsent(leaseKey(registryLeaseName), "someone-else\n")
+    expect PublishError:
+      discard publishTree(store, tree, mergedOpts(tree))
+    check store.get(regRel).data == snap
+    store.del(leaseKey(registryLeaseName))
+
+suite "§2.5 R2 — adding a chain is a promotion, not a publish":
+  let tree = tmp("r2-tree")
+  genGen1(tree, seed)
+  let store = newLocalObjectStore(tmp("r2-store"))
+  seedRegistry(store, tree, withDemo = false)
+
+  test "a chain absent from the stored registry is refused, before any write":
+    expect PublishError:
+      discard publishTree(store, tree, mergedOpts(tree))
+    check not store.exists("d" / DemoChain / "current.json")
+
+  test "…and admitted with allowNewChain, keeping the other row":
+    var o = mergedOpts(tree)
+    o.allowNewChain = true
+    discard publishTree(store, tree, o)
+    let after = parseJson(store.get(regRel).data)
+    check after["chains"]["demo"] != nil and after["chains"]["aztec"] == otherRow()
+
+suite "§2.5 R3 — the stored recorder pin is kept, never silently moved":
+  let tree = tmp("r3-tree")
+  genGen1(tree, seed)
+
+  test "tree rows that rely on a different default are refused":
+    check unrecordedTracedRows(tree, DemoChain).len > 0
+    let store = newLocalObjectStore(tmp("r3-store"))
+    seedRegistry(store, tree, withDemo = true, demoPin = "sha1:other")
+    expect PublishError:
+      discard publishTree(store, tree, mergedOpts(tree))
+
+  test "with every row recorded, the stored pin is kept and recorders are unioned":
+    let stored = %*{"chains": {"c": {"recorder": {"build": "A"},
+                                     "recorders": [{"build": "A"}]}}}
+    let tr = %*{"chains": {"c": {"recorder": {"build": "B"},
+                                 "recorders": [{"build": "B"}], "x": 1}}}
+    let m = mergeRegistryRows(stored, tr, @["c"], false,
+                              proc (c: string): seq[string] = @[])
+    check m["chains"]["c"]["recorder"]["build"].getStr == "A"
+    check m["chains"]["c"]["recorders"].len == 2
+    check m["chains"]["c"]["x"].getInt == 1
+
+  test "MUTATION BITE: the same merge with an unrecorded row refuses":
+    let stored = %*{"chains": {"c": {"recorder": {"build": "A"}}}}
+    let tr = %*{"chains": {"c": {"recorder": {"build": "B"}}}}
+    expect PublishError:
+      discard mergeRegistryRows(stored, tr, @["c"], false,
+                                proc (c: string): seq[string] = @["d/c/ts/x.json"])
+
+suite "§2.5 R5 — a merged publish carries only the whole-site objects it declares":
+  let tree = tmp("r5-tree")
+  genGen1(tree, seed)
+  let store = newLocalObjectStore(tmp("r5-store"))
+  seedRegistry(store, tree, withDemo = true)
+
+  test "an undeclared whole-site object refuses the publish before any write":
+    var o = mergedOpts(tree)
+    check "index.html" in o.declaredGlobals
+    o.declaredGlobals = o.declaredGlobals.filterIt(it != "index.html")
+    expect PublishError:
+      discard publishTree(store, tree, o)
+    check not store.exists("d" / DemoChain / "current.json")
+    check not store.exists("index.html")
+
+suite "§2.5 — the pointer is a compare-and-set":
+  let tree1 = tmp("cas-tree1")
+  genGen1(tree1, seed)
+  let tree2 = tmp("cas-tree2")
+  genGen2(tree2, seed)
+
+  test "an absent pointer is created; the base must then be empty":
+    let store = newRecordingStore(tmp("cas-store-a"))
+    var o = defaultOptions()
+    o.pointerCas = true
+    check publishTree(store, tree1, o)[0].pointerFlipped
+    o.baseGeneration = "1"
+    check publishTree(store, tree2, o)[0].publishedGeneration == "2"
+
+  test "a tree built on a generation the store no longer names is refused":
+    let store = newRecordingStore(tmp("cas-store-b"))
+    discard publishTree(store, tree1, defaultOptions())
+    var o = defaultOptions()
+    o.pointerCas = true
+    o.baseGeneration = "0"
+    expect PublishError:
+      discard publishTree(store, tree2, o)
+    check readSyncState(store, DemoChain).generation == "1"
+
+  test "a flip racing another writer fails, and the other writer's pointer stands":
+    let store = newRecordingStore(tmp("cas-store-c"))
+    discard publishTree(store, tree1, defaultOptions())
+    store.raceOnCas = true
+    var o = defaultOptions()
+    o.pointerCas = true
+    o.baseGeneration = "1"
+    expect PublishError:
+      discard publishTree(store, tree2, o)
+    check readSyncState(store, DemoChain).generation == "r-someone-else"
+    check not store.exists(leaseKey(DemoChain))
+
+  test "MUTATION BITE: without pointerCas the same race is silently overwritten":
+    let store = newRecordingStore(tmp("cas-store-d"))
+    discard publishTree(store, tree1, defaultOptions())
+    store.put("d" / DemoChain / "current.json",
+              """{"generation":"r-someone-else","head":{"height":1,"hash":"0x"}}""")
+    discard publishTree(store, tree2, defaultOptions())
+    check readSyncState(store, DemoChain).generation == "2"
+
+suite "§2.5 — a writer may recover only its OWN, provably dead lease":
+  let me = "blocktracer-ingest-aztec@m1:bootA:100:n1"
+  let alive = proc (pid: int): bool = pid == 200
+  test "own, previous boot: dead":
+    check ownDeadLease("blocktracer-ingest-aztec@m1:bootOLD:200:n0", me, "bootA", alive)
+  test "own, this boot, pid gone: dead":
+    check ownDeadLease("blocktracer-ingest-aztec@m1:bootA:300:n0", me, "bootA", alive)
+  test "own, this boot, pid alive: NOT dead":
+    check not ownDeadLease("blocktracer-ingest-aztec@m1:bootA:200:n0", me, "bootA", alive)
+  test "another unit, another host, or an unparseable id: never touched":
+    check not ownDeadLease("blocktracer-ingest-aztec-testnet@m1:bootOLD:1:n", me, "bootA", alive)
+    check not ownDeadLease("blocktracer-ingest-aztec@m2:bootOLD:1:n", me, "bootA", alive)
+    check not ownDeadLease("publisher-1234", me, "bootA", alive)
+    check not ownDeadLease("ci-run-77", me, "bootA", alive)
+  test "recoverOwnLease deletes its own dead lease and leaves CI's alone":
+    let store = newLocalObjectStore(tmp("recover-store"))
+    check store.putIfAbsent(leaseKey("aztec"), "blocktracer-ingest-aztec@m1:bootOLD:7:n\n")
+    check recoverOwnLease(store, "aztec", me, "bootA", alive)
+    check not store.exists(leaseKey("aztec"))
+    check store.putIfAbsent(leaseKey("aztec"), "publisher-4242\n")
+    check not recoverOwnLease(store, "aztec", me, "bootA", alive)
+    check store.exists(leaseKey("aztec"))
+
+suite "§2.5 — mutable pages: rewritten after the pointer, guarded by bt-head":
+  let tree = tmp("pages-tree")
+  genGen1(tree, seed)
+  let store = newLocalObjectStore(tmp("pages-store"))
+  discard publishTree(store, tree, defaultOptions())
+  proc page(mark: string, body: string): string =
+    # The RENDERER'S shape, attribute order and `data-hk` included — a hand-written
+    # `<meta name=… content=…>` let a literal-prefix parser pass here and guard
+    # nothing on a real page.
+    "<html><head>" & (if mark.len > 0: "<meta data-hk=\"7\" name=\"bt-head\" content=\"" & mark & "\" />" else: "") &
+      "</head><body>" & body & "</body></html>"
+  let listKey = "demo/blocks/index.html"
+  let entityKey = "demo/block/0xabc/index.html"
+  createDir tree / "demo" / "blocks"
+  createDir tree / "demo" / "block" / "0xabc"
+
+  test "the mark is read, and only a stored mark AHEAD of ours wins":
+    check headMarkIn(page("a:5,b:7", ""))["b"] == 7
+    check storedIsAhead(page("demo:9", ""), page("demo:8", ""))
+    check not storedIsAhead(page("demo:8", ""), page("demo:9", ""))
+    check not storedIsAhead(page("", ""), page("demo:9", ""))
+
+  test "without overwritePages, a present page is skipped — the defect, stated":
+    store.put(listKey, page("demo:100", "old"))
+    writeFile(tree / listKey, page("demo:103", "new"))
+    discard publishTree(store, tree, defaultOptions())
+    check "old" in store.get(listKey).data
+
+  test "with it, an older stored listing is rewritten after the pointer":
+    var o = defaultOptions()
+    o.overwritePages = @[listKey]
+    let res = publishTree(store, tree, o)[0]
+    check listKey in res.pagesRewritten
+    check "new" in store.get(listKey).data
+
+  test "a NEWER stored listing is left alone (a stale render cannot roll it back)":
+    store.put(listKey, page("demo:110", "newest"))
+    var o = defaultOptions()
+    o.overwritePages = @[listKey]
+    let res = publishTree(store, tree, o)[0]
+    check listKey in res.pagesGuarded
+    check "newest" in store.get(listKey).data
+
+  test "an entity page with no mark (finality moved) is rewritten":
+    store.put(entityKey, page("", "Unfinalized"))
+    writeFile(tree / entityKey, page("", "Finalized"))
+    var o = defaultOptions()
+    o.overwritePages = @[entityKey]
+    discard publishTree(store, tree, o)
+    check "Finalized" in store.get(entityKey).data and
+          "Unfinalized" notin store.get(entityKey).data
+
+# ---------------------------------------------------------------------------
+# Throughput (run 47370444679): a 21,165-file site tree spent 3 h 49 min making
+# one `aws` call per directory before uploading anything, and was cancelled.
+# ---------------------------------------------------------------------------
+
+import std/[times, strtabs]
+
+suite "throughput — a site-shaped tree is listed under a bounded set of prefixes":
+  # One `index.html` per directory, the way a static site is laid out, plus a
+  # root page. The fine rule lists every one of these key by key.
+  var site: seq[string] = @["index.html", "robots.txt"]
+  for top in ["alpha", "beta", "gamma"]:
+    for i in 0 ..< 300:
+      site.add top & "/tx/0x" & $i & "/index.html"
+      if i mod 3 == 0: site.add top & "/tx/0x" & $i & "/debug/index.html"
+
+  test "at most `budget` prefixes, never the empty one, every key covered":
+    let ps = listingPrefixes(site)
+    check ps.len <= 64
+    check "" notin ps
+    for k in site:
+      check ps.anyIt(k == it or (it.endsWith("/") and k.startsWith(it)))
+
+  test "the deepest depth that fits is chosen, so root keys stay exact":
+    let ps = listingPrefixes(site)
+    check "index.html" in ps and "robots.txt" in ps
+    check ps.anyIt(it == "alpha/tx/") or ps.anyIt(it == "alpha/")
+
+  test "CONTROL: without the budget the same tree is ~1200 single-key listings":
+    check listingPrefixes(site, budget = high(int)).len > 1000
+
+  test "a delta under the budget is listed exactly as before":
+    let delta = @["d/x/block/0xa.json", "d/x/block/0xb.json", "z.html"]
+    check listingPrefixes(delta) == listingPrefixes(delta, budget = high(int))
+
+type CountingStore = ref object of LocalObjectStore
+  reads: CountTable[string]
+  singlePuts: seq[string]    ## `put` called by the publisher itself
+  batchedPuts: seq[string]   ## keys handed to `putMany`
+  inBatch: bool
+
+method get(s: CountingStore, key: string): tuple[data: string, ok: bool] =
+  s.reads.inc key
+  procCall get(LocalObjectStore(s), key)
+
+method getMany(s: CountingStore, keys: seq[string]):
+    Table[string, tuple[data: string, ok: bool]] =
+  for k in keys: s.reads.inc k
+  procCall getMany(ObjectStore(s), keys)   # base: per-key `get`, so uncounted again below
+
+method put(s: CountingStore, key, data: string) =
+  if not s.inBatch: s.singlePuts.add key
+  procCall put(LocalObjectStore(s), key, data)
+
+method putMany(s: CountingStore, items: seq[BulkItem]) =
+  # The local backend's `putMany` writes through `put`; those are not single puts.
+  for it in items: s.batchedPuts.add it.key
+  s.inBatch = true
+  defer: s.inBatch = false
+  procCall putMany(LocalObjectStore(s), items)
+
+proc twoChainTree(name: string): string =
+  ## The demo tree with its chain copied under a second slug: two chains, one
+  ## set of site-level keys (`t/**`, `idx/**`, the site's pages) they both carry.
+  result = tmp(name)
+  genGen1(result, seed)
+  copyDir(result / "d" / DemoChain, result / "d" / "demo2")
+
+suite "throughput — a site-level key is settled once per run, not once per chain":
+  let tree = twoChainTree("twochain-tree")
+  var traceKeys: seq[string]
+  for p in walkDirRec(tree / "t"): traceKeys.add p.relativePath(tree)
+
+  test "the tree has /t/** objects for this to be about":
+    check traceKeys.len > 0
+
+  test "a two-chain re-publish byte-compares each /t/** object exactly once":
+    let dir = tmp("twochain-store")
+    discard publishTree(newLocalObjectStore(dir), tree, defaultOptions())
+    let store = CountingStore(root: dir)
+    let res = publishTree(store, tree, defaultOptions())
+    check res.len == 2
+    for k in traceKeys:
+      # One `getMany` count; the base `getMany` then calls `get`, counted too.
+      check store.reads[k] == 2
+    check res.allIt(it.determinismIncidents.len == 0)
+    check res.allIt(it.contentUploaded.len == 0)
+
+  test "CONTROL: two separate chain cycles read each one twice as often":
+    let dir = tmp("twochain-store-ctl")
+    discard publishTree(newLocalObjectStore(dir), tree, defaultOptions())
+    let store = CountingStore(root: dir)
+    for c in ["demo", "demo2"]:
+      discard publishChain(store, tree, c, defaultOptions())
+    for k in traceKeys:
+      check store.reads[k] == 4
+
+  test "pointers go up in the rank's batch, not one write each":
+    let store = CountingStore(root: tmp("twochain-ptr"))
+    let res = publishTree(store, tree, defaultOptions())
+    check res[0].pointersWritten.len > 0
+    for k in res[0].pointersWritten:
+      # `current.json` is the one write that stays alone, and last.
+      if classOf(k) != ocCurrent: check k in store.batchedPuts
+    for k in store.singlePuts:
+      check classOf(k) notin {ocPointer}
+
+# --- the S3 backend's concurrency, against a stand-in `aws` -----------------
+
+proc fakeAws(dir: string): string =
+  ## Answers the three calls the pool makes. Every call sleeps $FAKE_SLEEP, so
+  ## concurrency shows up in wall-clock time. A prefix containing FAIL fails; a
+  ## prefix containing BIG lists 5000 objects (~200 KB, over any pipe buffer).
+  result = dir / "aws"
+  writeFile(result, """#!/usr/bin/env bash
+sleep "${FAKE_SLEEP:-0}"
+args=("$@")
+if [ "$1 $2" = "s3api list-objects-v2" ]; then
+  for ((i=0;i<${#args[@]};i++)); do [ "${args[$i]}" = "--prefix" ] && p="${args[$((i+1))]}"; done
+  case "$p" in *FAIL*) echo "An error occurred (AccessDenied)" >&2; exit 255;; esac
+  n=3; case "$p" in *BIG*) n=5000;; esac
+  for ((i=0;i<n;i++)); do printf '%sk%05d\t"0123456789abcdef0123456789abcdef"\t%d\n' "$p" "$i" "$i"; done
+  exit 0
+fi
+if [ "$1 $2" = "s3 cp" ]; then
+  src="${@: -2:1}"; dst="${@: -1}"
+  case "$src" in *missing*) echo "fatal error: 404" >&2; exit 1;; esac
+  printf 'bytes:%s' "${src#s3://*/}" > "$dst"; exit 0
+fi
+exit 2
+""")
+  setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec})
+
+suite "throughput — the S3 backend runs its calls concurrently, on files":
+  let dir = tmp("fake-aws")
+  let aws = fakeAws(dir)
+
+  test "eight listings at parallelism 8 take about one call's time":
+    putEnv("FAKE_SLEEP", "0.4")
+    defer: delEnv("FAKE_SLEEP")
+    let s = newS3ObjectStore("b", awsBin = aws, parallelism = 8)
+    var ps: seq[string]
+    for i in 0 ..< 8: ps.add "p" & $i & "/"
+    let t0 = epochTime()
+    let got = s.listMetaMany(ps)
+    let dt = epochTime() - t0
+    check got.len == 24
+    check dt < 2.0
+
+  test "CONTROL: the same eight at parallelism 1 take eight calls' time":
+    putEnv("FAKE_SLEEP", "0.4")
+    defer: delEnv("FAKE_SLEEP")
+    let s = newS3ObjectStore("b", awsBin = aws, parallelism = 1)
+    var ps: seq[string]
+    for i in 0 ..< 8: ps.add "p" & $i & "/"
+    let t0 = epochTime()
+    discard s.listMetaMany(ps)
+    check epochTime() - t0 >= 3.2
+
+  test "a listing larger than a pipe buffer comes back whole, beside others":
+    let s = newS3ObjectStore("b", awsBin = aws, parallelism = 4)
+    let got = s.listMetaMany(@["BIG1/", "BIG2/", "small/"])
+    check got.len == 10003
+    check got["BIG1/k04999"].size == 4999 and got["BIG1/k04999"].md5Known
+
+  test "a failed listing RAISES; it is never an empty answer":
+    let s = newS3ObjectStore("b", awsBin = aws, parallelism = 4)
+    expect CatchableError:
+      discard s.listMetaMany(@["ok/", "FAIL/"])
+
+  test "getMany: each key's own bytes, and a missing one is not ok":
+    let s = newS3ObjectStore("b", prefix = "pre", awsBin = aws, parallelism = 4)
+    let got = s.getMany(@["a/x.json", "missing/y.json", "t/z/trace.ct"])
+    check got["a/x.json"] == ("bytes:pre/a/x.json", true)
+    check got["t/z/trace.ct"] == ("bytes:pre/t/z/trace.ct", true)
+    check not got["missing/y.json"].ok
+
+suite "throughput — the bulk transfer's concurrency is set, never imposed":
+  let dir = tmp("aws-config")
+  let saved = getEnv("AWS_CONFIG_FILE")
+  let savedProfile = getEnv("AWS_PROFILE")
+
+  test "a profile without an s3 block gets one, the rest kept verbatim":
+    writeFile(dir / "config", "[default]\nregion = auto\n\n[profile other]\nregion = x\n")
+    putEnv("AWS_CONFIG_FILE", dir / "config")
+    delEnv("AWS_PROFILE")
+    let env = newS3ObjectStore("b", transferConcurrency = 48).transferEnv()
+    check env != nil
+    let cfg = readFile(env["AWS_CONFIG_FILE"])
+    check "max_concurrent_requests = 48" in cfg
+    check cfg.find("[default]") < cfg.find("max_concurrent_requests") and
+          cfg.find("max_concurrent_requests") < cfg.find("[profile other]")
+    check "region = auto" in cfg and "region = x" in cfg
+
+  test "a named profile that is absent is added under its own header":
+    writeFile(dir / "config", "[default]\nregion = auto\n")
+    putEnv("AWS_CONFIG_FILE", dir / "config")
+    putEnv("AWS_PROFILE", "r2")
+    let cfg = readFile(newS3ObjectStore("b").transferEnv()["AWS_CONFIG_FILE"])
+    check cfg.find("[profile r2]") < cfg.find("max_concurrent_requests")
+
+  test "an operator's own s3 block wins: nothing is overridden":
+    writeFile(dir / "config", "[default]\ns3 =\n  max_concurrent_requests = 5\n")
+    putEnv("AWS_CONFIG_FILE", dir / "config")
+    delEnv("AWS_PROFILE")
+    check newS3ObjectStore("b").transferEnv() == nil
+
+  if saved.len > 0: putEnv("AWS_CONFIG_FILE", saved) else: delEnv("AWS_CONFIG_FILE")
+  if savedProfile.len > 0: putEnv("AWS_PROFILE", savedProfile) else: delEnv("AWS_PROFILE")

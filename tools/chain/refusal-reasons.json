@@ -90,6 +90,18 @@
             "durability": "repairable",
             "statedBy": "a recorder's own refusal when the execution reached an instruction it does not implement",
             "condition": "THE RECORDER DOES NOT IMPLEMENT SOMETHING THE EXECUTION USED — an opcode, a precompile, a host function, a syscall. Added 2026-09-17, from the first recorder team to write a snapshot against §5 alone: every other member of this set is about ACQUISITION (a body, a state, an artifact, a run) and none of them fits a permanent capability gap in the recorder itself. The only member that could be reached was `runtime-refused`, which asserts that the replay runtime DECLINED BY NAME for a condition none of the acquisition members describes — and a recorder that never started the execution has not established that the runtime declined anything. §5.2a's own argument about `pruned` applies verbatim: a one-clause observation (`we do not implement this`) was being mapped onto a two-clause claim (`the runtime ran and refused`), and the second clause was never established. `durability` is `repairable` under this file's own definition — 'a better runtime would trace it' is exactly what implementing the instruction is — and that is the honest reading even though the gap is permanent for the build that hit it: what is permanent about it is a property of one recorder version, not of the transaction or of the chain. A recorder using this member should say WHICH instruction in the row's `reason`, because that sentence is what the page shows and the member alone cannot say it."
+        },
+        {
+            "id": "runtime-threw-unnamed",
+            "durability": "repairable",
+            "statedBy": "tools/chain/lib/replay.mjs refusalName, a generic built-in class (Error, TypeError, RangeError, ...)",
+            "condition": "THE REPLAY RUNTIME THREW, AND WHAT IT THREW IS NOT A NAME. Its stderr carries `Error: ...`, `TypeError: ...` or another JavaScript built-in class, which says that something threw and nothing about which condition stopped the replay. SEPARATE FROM `runtime-refused`, which asserts the runtime DECLINED BY NAME: 3,488 of 4,258 rows on the deployed service on 2026-11-27 carried `refusal: \"Error\"` under that member, so a page read \"the replay runtime refused with Error\", which is the absence of a reason wearing a reason's clothes. SEPARATE FROM `runtime-crashed`, because the process did not die: it threw and exited. The class and its message travel in `refusal` and `detail`. `durability` is `repairable`: a runtime that names the condition, or that does not throw on it, would trace it."
+        },
+        {
+            "id": "withheld-no-terms",
+            "durability": "repairable",
+            "statedBy": "tools/chain/site-publish.mjs delta; Chain-Data-Ingestion.md §4.8/§8.2",
+            "condition": "THE ONLY BODY THIS PIPELINE HAS FOR THE TRANSACTION CAME FROM A SOURCE WITH NO TERMS OF USE, so nothing derived from it may be published. The node no longer serves the body; the keyless transaction file store does, and Chain-Data-Ingestion.md §4.8 forbids publishing an artifact traceable only to that store until the operator answers the terms question. The row is still published, because its hash, block, index, revert code and fee come from the node's BLOCK and not from the body: it keeps exactly those and drops every replay-derived field. A statement about publication, not about the chain or the runtime. `durability` is `repairable`: an answer on the store's terms, or a node that still serves the body, would let it be traced and published."
         }
     ]
 }

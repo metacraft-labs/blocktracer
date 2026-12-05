@@ -291,11 +291,15 @@ test('§5 the reader touches no producer-internal state');
   // see by construction: it only classifies `cfg.snapshotDir / …`. A read of the
   // producer's bookkeeping by absolute path, or through a variable the walk resolves to
   // no snapshot path, would be invisible above and is enumerated here instead. The
-  // reader has exactly one, and it is a read of the OUTPUT tree — `assertSlugAvailable`
-  // asking what this tree already publishes under a slug.
-  ck(`the reader parses exactly one file that is not snapshot-relative — `
-     + `${live.outsideReads.map((r) => `${r.line}:${r.via}`).join(', ') || 'none'}`,
-     live.outsideReads.length === 1 && live.outsideReads[0].via === 'cur');
+  // reader has exactly three, and every one is a read of a PUBLISHED tree, never of the
+  // producer's bookkeeping: `assertSlugAvailable` asking what the output tree already
+  // publishes under a slug (`cur`), and — since 2026-12-03 — `baseListing` reading the
+  // delta base's pointer and the root it names (`cur`, `rootP`), which is what I1 carries
+  // unchanged shards forward from (Publishing-And-Caching §2.5).
+  const vias = live.outsideReads.map((r) => r.via).sort();
+  ck(`the reader parses exactly three files that are not snapshot-relative, all published `
+     + `trees — ${live.outsideReads.map((r) => `${r.line}:${r.via}`).join(', ') || 'none'}`,
+     JSON.stringify(vias) === JSON.stringify(['cur', 'cur', 'rootP']));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════════════
@@ -1175,8 +1179,12 @@ test('§14 every tool that writes a transaction row states the lifted facts thro
   // THE TENTH IS APTOS'S (Recorder-Move CXP-MOVE-7, 2026-11-03): `produce-aptos-snapshot.mjs`
   // states the Aptos dialect of the Move recorder, `version-addressed` prestate and the
   // `globalVersion` ordering, through its own `lib/aptos-producer-facts.mjs`.
-  const ROSTER = ['backfill-blocks.mjs', 'capture-chain.mjs', 'follow-chain.mjs',
-                  'ingest-range.mjs', 'produce-aptos-snapshot.mjs',
+  //
+  // THE ELEVENTH IS THE HISTORY BACKFILL'S (2026-12-03): `backfill-history.mjs` lists a
+  // generation's history from genesis to the follower's start as named rows, through
+  // `lib/producer-facts.mjs` like the other Aztec producers (Chain-Data-Ingestion §6.2 ⑤).
+  const ROSTER = ['backfill-blocks.mjs', 'backfill-history.mjs', 'capture-chain.mjs',
+                  'follow-chain.mjs', 'ingest-range.mjs', 'produce-aptos-snapshot.mjs',
                   'produce-eth-snapshot.mjs', 'produce-flow-snapshot.mjs',
                   'produce-sol-snapshot.mjs', 'produce-starknet-snapshot.mjs',
                   'produce-sui-snapshot.mjs'];

@@ -42,7 +42,7 @@
 
 import std/json
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
@@ -85,34 +85,47 @@ proc loadBlocks*(vm: ChainVM) =
   ## Read the generation's height maps. O(epochs) reads, not O(blocks): the
   ## height map is one object per epoch and states the height, which is the
   ## property `blockRefsNewestFirst` exists for.
-  if not vm.registry.hasSession.val:
-    vm.indexedBlocks.val = @[]
-    return
-  vm.indexedBlocks.val = blockRefsNewestFirst(vm.store, vm.registry.session.val)
+  # One update: the reads are counted by the delivery monitor in the same
+  # update that lands the height map they produced.
+  batch proc() =
+    if not vm.registry.hasSession.val:
+      vm.indexedBlocks.val = @[]
+      return
+    vm.indexedBlocks.val = blockRefsNewestFirst(vm.store, vm.registry.session.val)
 
 proc poll*(vm: ChainVM) =
   ## One poll of the one mutable object per chain. Called by the shell on its
   ## own cadence; see the module doc for why the timer is not here.
   if not vm.registry.hasSession.val:
     return
-  let session = vm.registry.session.val
-  let published = publishedGeneration(vm.store, session.chain)
-  # An empty answer is either an unreachable origin or a chain that vanished
-  # from the tree. Neither is evidence that the pinned generation was
-  # superseded, so the affordance is not offered on silence.
-  vm.supersededBy.val =
-    if published.len > 0 and published != session.generation: published
-    else: ""
+  # One update: the poll's read is counted by the delivery monitor in the
+  # same update that lands its verdict.
+  batch proc() =
+    let session = vm.registry.session.val
+    let published = publishedGeneration(vm.store, session.chain)
+    # An empty answer is either an unreachable origin or a chain that vanished
+    # from the tree. Neither is evidence that the pinned generation was
+    # superseded, so the affordance is not offered on silence.
+    vm.supersededBy.val =
+      if published.len > 0 and published != session.generation: published
+      else: ""
 
 proc adopt*(vm: ChainVM): OpenOutcome =
   ## §3.3's deliberate transition. Re-pins the registry VM's session to the
   ## newly-published generation and reloads what was generation-scoped.
   if not vm.registry.hasSession.val: return ooChainNotFound
-  let chain = vm.registry.session.val.chain
-  vm.registry.selectChain(chain)
-  vm.supersededBy.val = ""
-  vm.loadBlocks()
-  vm.registry.openOutcome.val
+  # One update across both VMs: no observer sees the registry already on the
+  # new generation while the banner still offers it, or while the height map
+  # is still the old generation's. Everything read here is a signal, so it is
+  # current inside the batch.
+  var outcome: OpenOutcome
+  batch proc() =
+    let chain = vm.registry.session.val.chain
+    vm.registry.selectChain(chain)
+    vm.supersededBy.val = ""
+    vm.loadBlocks()
+    outcome = vm.registry.openOutcome.val
+  outcome
 
 type
   ReorgState* = object
@@ -154,9 +167,7 @@ proc readReIncludedIn*(vm: ChainVM; txHash: string): string =
   ## `ccReorganisedAway`, which is the correct weaker answer.
   if not vm.registry.hasSession.val: return ""
   let session = vm.registry.session.val
-  let r = vm.store.getJson(
-    txStatePath(session.chain, session.generation, txHash,
-                session.identifierEncoding))
+  let r = vm.store.readTxState(session, txHash)
   if not r.found or r.error.len > 0 or r.node.isNil: return ""
   if r.node.kind != JObject: return ""
   for key in ["reIncludedIn", "reincludedIn"]:

@@ -922,6 +922,46 @@
         '';
 
         packages.chain-tools = chain.chainTools;
+
+        # THE CONTINUOUS SITE PUBLISHER'S BINARIES (Chain-Data-Ingestion §6.2 ③):
+        # `blocktracer-chain-ingest` (the delta ingest), `static-export` (the
+        # render pack, `--routes-affected-by`) and `blocktracer-publish` (the
+        # guarded, merged, compare-and-set publish). Compiled with the SAME
+        # bundle defines `packages.default` renders with, so a pack's pages name
+        # the bundles the full render published. `static-export` reads the design
+        # tokens at run time and the ingest shells out to `brotli`, so both are
+        # wrapped in rather than left to the host's environment.
+        packages.site-publisher = pkgs.stdenv.mkDerivation {
+          pname = "blocktracer-site-publisher";
+          version = "0";
+          src = ./.;
+          nativeBuildInputs = [ pkgs.nim pkgs.makeWrapper ];
+          ISONIM_SRC = isonim;
+          NIM_EVERYWHERE_SRC = nim-everywhere;
+          ISONIM_TUI_SRC = isonim-tui;
+          DESIGN_SYSTEM_SRC = codetracer-design-system;
+          CODETRACER_SRC = codetracer;
+          buildPhase = ''
+            export HOME=$TMPDIR
+            nim c --hints:off -d:release -o:bin/blocktracer-publish src/blocktracer_publish.nim
+            nim c --hints:off -d:release -o:bin/blocktracer-chain-ingest src/blocktracer_chain_ingest.nim
+            (cd client && nim c --mm:orc -d:isServer -d:release --hints:off \
+              -d:hydrationBundle=/assets/hydrate.js \
+              -d:searchBundle=/assets/search.js \
+              -d:settingsBundle=/assets/settings.js \
+              -o:../bin/static-export src/static_export.nim)
+          '';
+          installPhase = ''
+            mkdir -p $out/bin
+            install -m 0755 bin/blocktracer-publish $out/bin/
+            install -m 0755 bin/blocktracer-chain-ingest $out/bin/.blocktracer-chain-ingest-unwrapped
+            makeWrapper $out/bin/.blocktracer-chain-ingest-unwrapped $out/bin/blocktracer-chain-ingest \
+              --prefix PATH : ${pkgs.brotli}/bin
+            install -m 0755 bin/static-export $out/bin/.static-export-unwrapped
+            makeWrapper $out/bin/.static-export-unwrapped $out/bin/static-export \
+              --set DESIGN_SYSTEM_SRC ${codetracer-design-system}
+          '';
+        };
         packages.chain-runtime = chain.avmRuntime;
         # The v5-era runtime, exposed as a path because one SUITE needs a parser
         # of the fixture's own era. `tools/chain/body-proxy-selftest.mjs` builds

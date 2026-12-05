@@ -253,6 +253,16 @@ const log = (obj) => {
   if (logPath) { try { appendFileSync(logPath, line + '\n'); } catch { /* logging must not kill the watch */ } }
 };
 
+// ── THE HEARTBEAT: alive INSIDE a long tick (Chain-Data-Ingestion §6.2 ①) ─────────────
+//
+// `poll` is written once per tick, BEFORE the serial replay, so a tick that replays a full
+// window — minutes per candidate — emits nothing for longer than the NotPolling alert's
+// ten minutes, and the alert fired 59 times in 14 days on a follower that was working. A
+// `heartbeat` per replayed candidate and per 100 backfilled blocks is the record that the
+// process is alive between polls; the alert keys on `poll` OR `heartbeat`. It carries no
+// tip, because it did not read one: a heartbeat says alive, not up to date.
+const heartbeat = (phase, extra = {}) => log({ event: 'heartbeat', phase, ...extra });
+
 // ── the snapshot, loaded or started ──────────────────────────────────────────────────
 async function loadSnapshot() {
   const p = join(snapDir, 'snapshot.json');
@@ -785,6 +795,7 @@ async function main() {
       if (decided.replayed) caught++;
       recount(snap);
       await saveSnapshot(snap);
+      heartbeat('replayed', { tx: c.txHash });
       if (stopReached()) break;
     }
 
@@ -857,6 +868,7 @@ async function main() {
         snap.blocks.push(row);
         knownBlocks.set(n, row);
         added++;
+        if (added % 100 === 0) heartbeat('backfill', { block: n, added });
       }
       if (added) {
         snap.blocks.sort((a, b) => b.number - a.number);
