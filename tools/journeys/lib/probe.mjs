@@ -157,6 +157,48 @@ export async function applyCpuThrottle(page) {
   await cdp.send("Emulation.setCPUThrottlingRate", { rate });
 }
 
+/**
+ * SPACE OUT THE ENGINE'S ANSWERS ON PURPOSE, the other half of a slow runner.
+ *
+ * `JOURNEY_MESSAGE_GAP_MS=N` delivers the replay worker's messages to the page
+ * in their order, each at least N ms after the one before. Like
+ * `JOURNEY_CPU_THROTTLE` it is a DIAGNOSTIC knob, off unless set, and an unset
+ * run is byte-for-byte the run without it.
+ *
+ * WHY A SECOND KNOB. The throttle slows every thread by one factor, so it keeps
+ * their ORDER: measured 2026-12-05 at throttle 4 and 12, on the demo and on
+ * `aztec-testnet-frames`, every session had its shared views mounted, its
+ * landing painted and step-forward live by the time `visit` settled, and
+ * journey 03 stayed green. The reds the suite gets on CI are about order. A
+ * stop is written in several paints, each driven by one of the engine's
+ * replies: measured with an in-page observer on the demo, a step wrote
+ * `data-step` 5 -> 8 while the address bar still said `t=5`, and published
+ * `t=8` ~26 ms later, on the paint the NEXT reply caused
+ * (`Hydration.pendingQuery`). Journey 03 read inside that window on a loaded
+ * CI runner. Spacing the replies widens every such window to N ms and leaves
+ * the order of everything else alone, which is the condition and nothing else.
+ */
+export async function applyMessageGap(page) {
+  const gap = Number(process.env.JOURNEY_MESSAGE_GAP_MS ?? "0");
+  if (!(gap > 0)) return;
+  await page.addInitScript((ms) => {
+    const Base = window.Worker;
+    window.Worker = class extends Base {
+      set onmessage(handler) {
+        let next = 0;
+        super.onmessage = (e) => {
+          const at = Math.max(performance.now(), next);
+          next = at + ms;
+          setTimeout(() => handler.call(this, e), at - performance.now());
+        };
+      }
+      get onmessage() {
+        return super.onmessage;
+      }
+    };
+  }, gap);
+}
+
 export async function openBrowser() {
   const chromium = requirePlaywright();
   let browser = null;
@@ -812,6 +854,12 @@ export async function visit(
     // The held request is released when the page closes; `page.close()` returns
     // in 2–5 ms with three engine requests outstanding.
     holdRoutes = null,
+    // OPEN THE PAGE IN THIS CONTEXT, so it shares the context's storage with a
+    // page the journey already drove (journey 22: a preset chosen on
+    // /settings, then the debug route that reads it). Through `visit` rather
+    // than `context.newPage()`, so the page carries the console buffer the
+    // attributed waits read, and the diagnostic knobs.
+    context = null,
   } = {},
 ) {
   // A VIEWPORT ONLY WHEN THE CALLER NAMES ONE, and then it is a fact about the
@@ -821,10 +869,13 @@ export async function visit(
   // screen" is a question about a width, and a journey that did not state its
   // width would be measuring whichever one Playwright shipped with. Journeys
   // that name none are byte-for-byte unaffected.
-  const page = viewport
-    ? await (await browser.newContext({ viewport })).newPage()
-    : await browser.newPage();
+  const page = context
+    ? await context.newPage()
+    : viewport
+      ? await (await browser.newContext({ viewport })).newPage()
+      : await browser.newPage();
   await applyCpuThrottle(page);
+  await applyMessageGap(page);
   // BEFORE `goto`, which is the only moment that is any use: a route registered
   // after navigation would be installed around a request already in progress.
   for (const pattern of holdRoutes ?? []) {
@@ -1134,4 +1185,207 @@ export function lastPositionTick(page) {
 export function tickOf(positionLine) {
   const m = positionLine && positionLine.match(/rrTicks=(\d+)/);
   return m ? m[1] : null;
+}
+
+// ---------------------------------------------------------------------------
+// WAITING FOR THE STATE A READING IS ABOUT.
+//
+// `visit`'s `settle` (`phase === "ready" && controlsLive > 0`) says the engine
+// has answered and SOME control is live. It does not say that the rendering a
+// journey goes on to judge has been written. One unledgered red per CI run,
+// each time in a different journey, came from that gap (codetracer-pm
+// issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md):
+//
+//   * CodeTracer's shared views mount a moment AFTER `ready`. Until they do,
+//     the served rows are on screen, and a reading falls back to them
+//     (journey 25, c2f779bd; journey 12's event log).
+//   * A stop writes `data-step` and the panes in one render, and the address
+//     bar's `t=` on the NEXT PAINT (`Hydration.pendingQuery`). A reading taken
+//     when the step changes can still see the old URL (journey 03).
+//   * A gesture on a control that still carries `.off` is dropped without a
+//     sound (`canAct`), and `controlsLive > 0` says nothing about WHICH control
+//     is live (journey 22's chord).
+//
+// Each helper below waits for one such state by its own predicate, with a
+// budget that is a tolerance for the runner and nothing else, and returns
+// whether it was reached instead of throwing — the caller's assertion is what
+// names a failure. None of them sleeps.
+// ---------------------------------------------------------------------------
+
+/**
+ * How long a settled session gets to mount a shared view.
+ *
+ * 45 s is journey 09's measured budget for the same event (`ENGINE_ANSWER_MS`:
+ * `ready` to the first `.calltrace-call-line` was 1.4–1.5 s idle and 15 s ran
+ * out on a loaded CI runner), first lifted out of journey 25 by c2f779bd. Once
+ * the session is live the product has no deadline left that could fire during
+ * it (the engine watchdog returns on `h.live`), so it is spent in full only by
+ * a session that never mounts.
+ */
+export const SHARED_VIEW_MOUNT_MS = 45000;
+
+/** CodeTracer's mounted Call Trace rows. Absent while the served rows show. */
+export const SHARED_CALLTRACE = ".isonim-calltrace .calltrace-call-line";
+/** CodeTracer's mounted Values (State) view. */
+export const SHARED_STATE = "#pane-state .isonim-state";
+/** CodeTracer's mounted Event Log rows. */
+export const SHARED_EVENTLOG = ".eventLog-row";
+
+/**
+ * Wait for a shared view to be attached. Returns whether it was.
+ *
+ * NO FALLBACK TO THE SERVED ROWS, which is the point: a journey that reads the
+ * served rows when the mounted ones are late judges the export under a live
+ * label, or mixes identities from two renderings (c2f779bd). A caller whose
+ * view never mounts keeps its subject and fails a CONTROL by name.
+ */
+export async function waitForSharedView(page, selector, budgetMs = SHARED_VIEW_MOUNT_MS) {
+  return page
+    .waitForSelector(selector, { state: "attached", timeout: budgetMs })
+    .then(() => true, () => false);
+}
+
+/**
+ * Wait for at least one element matching `selector` to be RENDERED (not only
+ * attached). Rows a windowed view writes after measuring its viewport are
+ * attached and empty first; a count taken then is zero (journey 12).
+ */
+export async function waitForShown(page, selector, budgetMs = SHARED_VIEW_MOUNT_MS) {
+  return page
+    .waitForFunction(
+      (sel) => [...document.querySelectorAll(sel)].some((e) => e.checkVisibility()),
+      selector,
+      { timeout: budgetMs, polling: 100 },
+    )
+    .then(() => true, () => false);
+}
+
+/** The `t=` of the address bar the facts were read with, or null. */
+export function urlTick(facts) {
+  return new URLSearchParams(facts?.urlQuery ?? "").get("t");
+}
+
+/**
+ * Wait for the session's LANDING to be answered and painted.
+ *
+ * `ready` is published with the controls, not with the landing's own position
+ * reply (`lastPositionTick`'s header measures ~9 s for a chain capture), so a
+ * `before` read at `ready` can still be the served frame, and the landing's
+ * late line can be taken for a gesture's answer. This waits for the first
+ * position line on the page and for the DOM to carry its tick, and returns the
+ * facts read then.
+ *
+ * 45 s: the same tolerance as a mount (`SHARED_VIEW_MOUNT_MS`), for the same
+ * reason — it is spent only by a landing that never comes.
+ */
+export async function waitForLanding(page, budgetMs = SHARED_VIEW_MOUNT_MS) {
+  const line = await waitForConsoleLine(page, POSITION_ANSWERED, { sinceIndex: 0, budgetMs });
+  const tick = tickOf(line);
+  if (tick === null) return { reached: false, tick, facts: await readFacts(page) };
+  const r = await waitForFacts(page, (f) => f.step === tick, 8000);
+  return { reached: r.reached, tick, facts: r.facts };
+}
+
+/**
+ * Wait for a named stepping control to be live. A gesture on a control that
+ * still carries `.off` is dropped by the product without a trace, and the
+ * journey then reads "did not move".
+ */
+export async function waitForControl(page, action, budgetMs = SHARED_VIEW_MOUNT_MS) {
+  return page
+    .waitForSelector(`.dcbtn[data-action="${action}"]:not(.off)`, {
+      state: "attached",
+      timeout: budgetMs,
+    })
+    .then(() => true, () => false);
+}
+
+/**
+ * Make a gesture and wait for ITS answer, fully painted.
+ *
+ * With `control`, the gesture is made only once that control is live.
+ *
+ * The answer is ATTRIBUTED (`lastPositionTick`): a line repeating the tick the
+ * page already reported is a landing echo and does not end the wait. Then the
+ * DOM must carry the tick and — unless `url: false` — so must the address bar,
+ * which is written one paint after the panes. A gesture that is not answered
+ * (the end of a trace) runs out its budget and returns `tick: null` with the
+ * facts as they stand, so "did not move" stays a RESULT the caller judges.
+ */
+export async function gestureAnswered(
+  page,
+  act,
+  { budgetMs = 15000, paintMs = 8000, url = true, control = null } = {},
+) {
+  // `control`: the `data-action` the gesture drives. The product turns its
+  // controls `.off` while a move is still being applied, and a click or chord
+  // on an `.off` control is dropped without a trace; measured on journey 13's
+  // walk, the third step's click landed while all eight controls were off and
+  // the walk read "the session stopped advancing" at step 671 of 1315. Waited
+  // for, within the gesture's own budget.
+  if (control !== null) await waitForControl(page, control, budgetMs);
+  const priorTick = lastPositionTick(page);
+  const mark = consoleMark(page);
+  await act();
+  const answered = await waitForConsoleLine(
+    page,
+    (t) => POSITION_ANSWERED(t) && tickOf(t) !== priorTick,
+    { sinceIndex: mark, budgetMs },
+  );
+  const tick = tickOf(answered);
+  if (tick === null) return { tick, painted: false, facts: await readFacts(page) };
+  const r = await waitForFacts(
+    page,
+    (f) => f.step === tick && (!url || urlTick(f) === tick),
+    paintMs,
+  );
+  return { tick, painted: r.reached, facts: r.facts };
+}
+
+/**
+ * Wait until `read(page)` returns the same JSON `samples` times in a row,
+ * `intervalMs` apart. For a reading that has several writers after an answered
+ * gesture (a windowed view still binding rows). Never a substitute for waiting
+ * on the answer itself: a pane that has not started changing is also stable.
+ */
+export async function waitForStable(
+  page,
+  read,
+  { samples = 3, intervalMs = 150, budgetMs = 15000 } = {},
+) {
+  const deadline = Date.now() + budgetMs;
+  let last = JSON.stringify(await read(page));
+  let same = 1;
+  while (same < samples && Date.now() < deadline) {
+    await page.waitForTimeout(intervalMs);
+    const now = JSON.stringify(await read(page));
+    same = now === last ? same + 1 : 1;
+    last = now;
+  }
+  return { reached: same >= samples, value: JSON.parse(last) };
+}
+
+/**
+ * Wait for the search page to reach an outcome: it navigated away from
+ * `/search`, or its slot carries a terminal state (any but `resolved`, which
+ * searchboot writes just before it navigates). A miss never navigates, so waiting
+ * for the URL alone spends its whole budget and then reads whatever the slot
+ * held at that instant.
+ */
+export async function waitForSearchOutcome(page, budgetMs = 45000) {
+  return page
+    .waitForFunction(
+      () => {
+        if (!location.pathname.startsWith("/search")) return true;
+        const state =
+          document.querySelector("#search-result [data-search-state]")?.getAttribute(
+            "data-search-state",
+          ) ?? "";
+        // `resolved` is the one state that is followed by a navigation.
+        return state !== "" && state !== "resolved";
+      },
+      null,
+      { timeout: budgetMs, polling: 100 },
+    )
+    .then(() => true, () => false);
 }
