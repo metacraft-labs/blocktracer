@@ -85,6 +85,30 @@ export const assertions = 13;
 const LEAD_IN_WOULD_HAVE_CUT = (at, lines) =>
   at > 7 && lines > 0 ? Math.min(at - 7, lines) : 0;
 
+/**
+ * The engine, held in flight (journey 26's `HOLD_ENGINE`), so the pane judged
+ * is the SERVED one and not whichever pane was on screen at the read.
+ *
+ * THIS USED TO READ AT `load` with nothing held, so the one evaluate below
+ * hit-tested the served pane, the pane `renderPanes` was rewriting on the
+ * landing stop, or the hydrated one, depending on the runner (codetracer-pm
+ * issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ *
+ * WHY THE SERVED PANE AND NOT THE SETTLED LIVE ONE, which was tried first
+ * (journey 24's `openSettled`). Every reference this journey compares against
+ * is the SERVED frame's: the island's `activeIndex` names the document the
+ * served frame opens on, and the tab cross-check below is "the tab marks the
+ * document the island calls active". The live landing stops elsewhere — on 16
+ * of 28 subjects in another document (the demo sessions land in `src/main.nr`
+ * at step 3 or 5 while the island's active document is `Nargo.toml` or
+ * `src/shield.nr`; the deep chain capture lands in the `avm` listing at step 1
+ * while the island names `fee_juice_contract/src/main.nr`). Read live, every
+ * one of those panes showed its OWN document whole (rows === that document's
+ * lines, numbered unbroken from the first) and still went red against the
+ * served reference. Held, reference and pane are one rendering.
+ */
+const HOLD_ENGINE = ["**/replay-engine/**"];
+
 export async function run({ browser, site, j }) {
   const all = await transactions(site.root);
   const sessions = all.filter((t) => landingOf(t.phase) === "session");
@@ -104,7 +128,10 @@ export async function run({ browser, site, j }) {
 
   const seen = [];
   for (const t of subjectPages) {
-    const v = await visit(browser, site.origin, t.debugPath);
+    const v = await visit(browser, site.origin, t.debugPath, { holdRoutes: HOLD_ENGINE });
+    // Hit-tests at each row's own coordinates: taken with the fonts in, so a
+    // late web-font swap cannot reflow the pane between two of them.
+    await v.page.evaluate(() => document.fonts.ready.then(() => true));
     try {
       const m = await v.page.evaluate(() => {
         const shown = (e) =>
