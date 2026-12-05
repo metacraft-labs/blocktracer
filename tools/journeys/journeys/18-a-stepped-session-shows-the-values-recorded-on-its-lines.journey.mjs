@@ -64,7 +64,7 @@
 // empty, which is the one assertion in this file that a "draw what we have"
 // implementation would fail.
 
-import { visit, readFacts } from "../lib/probe.mjs";
+import { visit, readFacts, waitForLanding, gestureAnswered } from "../lib/probe.mjs";
 import { transactions, landingOf, publishedFacts } from "../lib/corpus.mjs";
 
 export const id = "a-stepped-session-shows-the-values-recorded-on-its-lines";
@@ -215,16 +215,68 @@ async function servedOverlay(browser, origin, path) {
   }
 }
 
-/** Step once and wait for the position to move; `null` when it did not. */
-async function stepOnce(page, before) {
-  await page.click('[data-action="step-forward"]').catch(() => {});
-  const deadline = Date.now() + 15000;
-  while (Date.now() < deadline) {
-    const now = reading(await readFacts(page));
-    if (now.step !== before.step || now.marked !== before.marked) return now;
-    await page.waitForTimeout(150);
+// ── WAITING FOR THE OVERLAY'S OWN ANSWER ──────────────────────────────────
+//
+// `settled` asks only that the page stop changing, and the overlay arrives a
+// round trip AFTER the position — so between the two it is stable on the
+// previous answer, or at `ready` on the exporter's (codetracer-pm
+// issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+// The overlay's answer is a `ct/updated-flow` (or the `ct/load-flow` reply) on
+// the worker port, counted here with the same wrapper journey 19 reads the
+// window through. Each reading waits for that count to move first, and only
+// then for stability. The budget is a tolerance: a session that is sent no
+// window (the absence arms may be such) falls through to `settled` and is
+// judged on what is drawn.
+const FLOW_COUNTER = `
+window.__flowAnswered = 0;
+(function () {
+  const Native = window.Worker;
+  function seen(raw) {
+    let d = raw;
+    if (typeof d === "string") { try { d = JSON.parse(d); } catch { return; } }
+    if (!d || typeof d !== "object") return;
+    const name = d.command || d.event || null;
+    if (name === "ct/load-flow" || name === "ct/updated-flow") window.__flowAnswered += 1;
   }
-  return null;
+  window.Worker = function (url, opts) {
+    const w = new Native(url, opts);
+    w.addEventListener("message", (e) => seen(e.data));
+    return w;
+  };
+  window.Worker.prototype = Native.prototype;
+})();
+`;
+const FLOW_ANSWER_MS = 15000;
+
+const flowAnswered = (page) => page.evaluate(() => window.__flowAnswered ?? 0);
+
+/** Poll until the flow answer count exceeds `than`; bounded, never throws. */
+async function flowAnsweredAfter(page, than, budgetMs = FLOW_ANSWER_MS) {
+  const deadline = Date.now() + budgetMs;
+  while ((await flowAnswered(page)) <= than && Date.now() < deadline) {
+    await page.waitForTimeout(100);
+  }
+}
+
+/**
+ * Step once and wait for ITS answer; `null` when the position did not move.
+ *
+ * The answer is attributed (`gestureAnswered`): "`data-step` differs" was also
+ * satisfied by a landing still being painted. And the click waits for
+ * step-forward to be live — a click on an `.off` control is dropped without a
+ * trace, which under a message gap stalled this walk at three positions.
+ */
+async function stepOnce(page, before) {
+  const flowsBefore = await flowAnswered(page);
+  const { tick } = await gestureAnswered(
+    page,
+    () => page.click('[data-action="step-forward"]').catch(() => {}),
+    { url: false, control: "step-forward" },
+  );
+  const now = reading(await readFacts(page));
+  if (tick === null || (now.step === before.step && now.marked === before.marked)) return null;
+  await flowAnsweredAfter(page, flowsBefore);
+  return now;
 }
 
 /** Walk a session, collecting one settled reading per position reached. */
@@ -233,7 +285,13 @@ async function walk(browser, origin, tx) {
     settle: (f) => f.phase === "ready",
     timeoutMs: 60000,
     viewport: VIEWPORT,
+    initScript: FLOW_COUNTER,
   });
+  // Reading 0 is the LANDING's overlay: at `ready` it can still be the
+  // exporter's, so the landing's position answer and the first flow answer
+  // are waited for before it is taken.
+  await waitForLanding(page);
+  await flowAnsweredAfter(page, 0);
   const readings = [await settled(page)];
   const headers = mergeHeaders({}, facts);
   mergeHeaders(headers, readings[0].facts);
