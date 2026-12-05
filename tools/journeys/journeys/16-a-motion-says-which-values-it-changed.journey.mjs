@@ -55,9 +55,13 @@ import {
   consoleMark,
   waitForConsoleLine,
   POSITION_ANSWERED,
+  LOCALS_ANSWERED,
   tickOf,
-  waitForFacts,
   waitForValuesSettled,
+  waitForSharedView,
+  waitForLanding,
+  gestureAnswered,
+  SHARED_STATE,
 } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
@@ -155,6 +159,19 @@ async function settled(page, timeoutMs = 15000) {
 // driver, and the next person should start from the three readings above
 // rather than from a silenced assertion.
 
+/**
+ * The console index just past the FIRST position line at or after `from` that
+ * names `tick` — the attributed answer — so a Values reply is looked for after
+ * it and a late reply for the previous position is not taken for this one's.
+ */
+function positionLineIndex(page, from, tick) {
+  const buf = page.__ctConsole;
+  for (let i = from; i < buf.length; i += 1) {
+    if (POSITION_ANSWERED(buf[i].text) && tickOf(buf[i].text) === tick) return i + 1;
+  }
+  return from;
+}
+
 async function walk(page) {
   const readings = [await settled(page)];
   for (let i = 0; i < WALK; i++) {
@@ -162,14 +179,28 @@ async function walk(page) {
     // where it started is a RESULT, and this loop could not tell it from a step
     // still in flight — it spun its full 15s and then took a reading of a
     // position that had already settled.
+    //
+    // AND THE ANSWER IS ATTRIBUTED, to a live control (codetracer-pm
+    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // The first position line after the click used to end the wait, and a
+    // late echo of the previous position is such a line; a click on an `.off`
+    // control is dropped without one. `gestureAnswered` waits for step-forward
+    // to be live and accepts only a line naming a different tick. Then the
+    // Values reply for THAT position (`updateLocals` after the position line),
+    // then the pane's answer, then stability (`settled`). The URL is not
+    // judged here, so it is not waited for.
     const mark = consoleMark(page);
-    await page.click('[data-action="step-forward"]');
-    const answered = await waitForConsoleLine(page, POSITION_ANSWERED, {
-      sinceIndex: mark,
-      budgetMs: 15000,
+    const { tick } = await gestureAnswered(page, () => page.click('[data-action="step-forward"]'), {
+      url: false,
+      control: "step-forward",
     });
-    const tick = tickOf(answered);
-    if (tick !== null) await waitForFacts(page, (f) => f.step === tick, 8000);
+    if (tick !== null) {
+      await waitForConsoleLine(page, LOCALS_ANSWERED, {
+        sinceIndex: positionLineIndex(page, mark, tick),
+        budgetMs: 15000,
+      });
+      await waitForValuesSettled(page);
+    }
     readings.push(await settled(page));
   }
   return readings;
@@ -254,14 +285,26 @@ async function arm(browser, site, j, subject, tag) {
   });
   const page = live.page;
   try {
+    // THE LANDING READING IS THE MOUNTED PANE'S, ANSWERED. `ready` comes
+    // before the shared State view mounts and before the landing's own
+    // position answer, and until the mount `stateRows` reads the served
+    // `.strow` rows — so reading 0 could be the export's pane and every later
+    // one the shared view's, a transition between two renderings judged as a
+    // motion (codetracer-pm
+    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // No fallback: a view that never mounts keeps this subject and fails the
+    // "went live" record below by name.
+    const mounted = await waitForSharedView(page, SHARED_STATE);
+    if (mounted) await waitForLanding(page);
     j.expect(
-      live.settled && !live.timedOut,
+      live.settled && !live.timedOut && mounted,
       `${tag}: the session went live, so the marks on screen are the bundle's`,
-      `phase=${live.facts.phase} live=${live.facts.controlsLive}`,
+      `phase=${live.facts.phase} live=${live.facts.controlsLive}` +
+        (mounted ? "" : `; ${SHARED_STATE} never mounted`),
     );
     const readings = await walk(page);
     // The live pane is the shared State view, which has one mark (see `judge`).
-    const oneMark = await page.evaluate(() => !!document.querySelector("#pane-state .isonim-state"));
+    const oneMark = await page.evaluate((sel) => !!document.querySelector(sel), SHARED_STATE);
     j.note(`${tag}: the pane draws ${oneMark ? "ONE mark (the shared State view)" : "two marks"}`);
     const positions = new Set(readings.map((r) => r.step));
     j.atLeast(
