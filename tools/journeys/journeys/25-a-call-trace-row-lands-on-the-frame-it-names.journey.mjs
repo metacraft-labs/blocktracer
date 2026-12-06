@@ -74,7 +74,16 @@
  * that does is the `call:` path.
  */
 
-import { visit, consoleMark, waitForConsoleLine, POSITION_ANSWERED } from "../lib/probe.mjs";
+import {
+  visit,
+  consoleMark,
+  waitForConsoleLine,
+  POSITION_ANSWERED,
+  SHARED_CALLTRACE,
+  SHARED_VIEW_MOUNT_MS,
+  waitForValuesSettled,
+  waitForStable,
+} from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-call-trace-row-lands-on-the-frame-it-names";
@@ -94,12 +103,12 @@ export const assertions = 11;
 // function in `data-function`, and mark the selected call `.event-selected`.
 // A gesture lands on its `.call-text`, which selects the call and moves the
 // session there. The claim is the same over either.
-const SHARED_ROWS = ".isonim-calltrace .calltrace-call-line";
+const SHARED_ROWS = SHARED_CALLTRACE;
 const SERVED_ROWS = ".ctview.def .ctrow";
 
-/**
- * How long a settled session gets to mount the shared Call Trace before the
- * subject is read.
+/*
+ * `SHARED_VIEW_MOUNT_MS` (lifted into probe.mjs from here): how long a settled
+ * session gets to mount the shared Call Trace before the subject is read.
  *
  * THE SUBJECT IS READ FROM THE RENDERING THE GESTURES DRIVE. `visit` settles on
  * `ready` with live controls, and the shared view mounts a moment AFTER that in
@@ -134,7 +143,6 @@ const SERVED_ROWS = ".ctview.def .ctrow";
  * out on a loaded CI runner), so this is not a new number. It is spent in full
  * only on a session that never mounts, and only once: the search stops there.
  */
-const SHARED_VIEW_MOUNT_MS = 45000;
 
 const rowSelector = (page) =>
   page.evaluate(
@@ -266,6 +274,16 @@ export async function run({ browser, site, j }) {
       page = opened.page;
       break;
     }
+    // AND FOR THE VIEW TO HAVE WRITTEN ITS ROWS, not only its first one. The
+    // selector above is satisfied by the first row attached; the windowed view
+    // binds the rest after it, and a group read at that instant can count a
+    // collision short or miss it (codetracer-pm
+    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // Bounded; on a timeout the rows are read as they stand.
+    await waitForStable(
+      opened.page,
+      (p) => p.evaluate((sel) => document.querySelectorAll(sel).length, SHARED_ROWS),
+    );
     const rows = await readRows(opened.page);
     const byStep = new Map();
     for (const r of rows) {
@@ -418,7 +436,26 @@ export async function run({ browser, site, j }) {
       // a tick. Waiting on a DOM change instead would time out on a correct
       // product. See journey 09's `jump` for the same reasoning.
       await waitForConsoleLine(page, POSITION_ANSWERED, { sinceIndex: mark, budgetMs: 15000 });
-      await page.waitForTimeout(600);
+      // THE MARK THE CLICK WROTE, NOT A FIXED 600 ms AFTER THE ANSWER. These
+      // rows share a tick, so the answer cannot be attributed by tick
+      // (`lastPositionTick`), and the panes keep being written after it (the
+      // Values pane takes several replies per move). Waited for: the Values
+      // pane settled, then exactly one selected row and it is the clicked
+      // call, held for three consecutive polls so a window re-bind cannot pass
+      // for it. Bounded; on a timeout the read below is judged as it stands and
+      // the assertions name what was marked.
+      await waitForValuesSettled(page);
+      if (target$) {
+        await page.waitForFunction(([shared, key]) => {
+          const sel = [...document.querySelectorAll(`${shared}.event-selected`)];
+          const now = sel.length === 1 ? sel[0].getAttribute("data-call-key") : null;
+          const w = window;
+          if (now !== key) { w.__ctMarkCount = 0; return false; }
+          w.__ctMarkCount = (w.__ctMarkCount ?? 0) + 1;
+          return w.__ctMarkCount >= 3;
+        }, [SHARED_ROWS, target.anchor], { polling: 150, timeout: 15000 }).catch(() => {});
+        await page.evaluate(() => { delete window.__ctMarkCount; });
+      }
       landings.push({ target, got: await readMarked(page) });
     }
 

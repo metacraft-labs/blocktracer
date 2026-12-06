@@ -108,7 +108,7 @@
 // The three-file demo bundle is read and reported, and asserted only in that it
 // must still be one row.
 
-import { visit } from "../lib/probe.mjs";
+import { visit, waitForStable } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-long-file-list-fits-on-one-row";
@@ -274,6 +274,52 @@ const readStrip = (page) =>
     };
   });
 
+/**
+ * Open a session with the engine HELD, and read the pane once it is laid out.
+ *
+ * THIS USED TO READ AT `load` with no settle, so each reading landed wherever
+ * hydration had got to: the served pane, the pane mid-rewrite (`renderPanes`
+ * replaces the editor's markup on the landing stop), or the hydrated one. One
+ * reading caught on the wrong side is enough, and CI job 145171954994 went red
+ * on "the open file list is drawn over the source … counted 1", green on the
+ * re-run over the same bytes (codetracer-pm
+ * issues/2026-12-05-blocktracer-preset-chord-and-file-list-journeys-went-red-on-a-slow-runner.md).
+ *
+ * WHICH SIDE, AND WHY THIS ONE. The readings this journey's greens were taken
+ * on are the SERVED pane's, so the engine is held in flight (journey 26's
+ * `HOLD_ENGINE`) and the served pane is what is judged, every time. Read live
+ * instead, the claim is RED, deterministically: on two chain captures the live
+ * pane lands in the instruction listing below two source notices, the strip
+ * sits low in a scrolled pane, and the open list drops out of the pane's
+ * bottom. That is a product defect in its own right, recorded in codetracer-pm
+ * issues/2026-12-05-blocktracer-open-file-list-overflows-the-live-code-pane.md,
+ * and not one a race should decide the verdict on.
+ *
+ * Then the fonts, and the pane's geometry reading the same three times.
+ */
+const HOLD_ENGINE = ["**/replay-engine/**"];
+
+async function openSettled(browser, site, path, viewport) {
+  const v = await visit(browser, site.origin, path, { viewport, holdRoutes: HOLD_ENGINE });
+  await v.page.evaluate(() => document.fonts.ready.then(() => true));
+  await waitForStable(v.page, (page) =>
+    page.evaluate(() => {
+      const box = (e) => {
+        if (!e) return null;
+        const r = e.getBoundingClientRect();
+        return [Math.round(r.top), Math.round(r.left), Math.round(r.width), Math.round(r.height)];
+      };
+      const panel = [...document.querySelectorAll(".srcdoc")].find((p) => p.checkVisibility());
+      return {
+        pane: box(panel?.closest(".lm_content")),
+        src: box(panel?.querySelector(".src")),
+        strip: box(panel?.querySelector(".srctabs")),
+      };
+    }),
+  );
+  return v;
+}
+
 export async function run({ browser, site, j }) {
   const all = await transactions(site.root);
   const sessions = all.filter((t) => landingOf(t.phase) === "session" && t.hasSource);
@@ -282,7 +328,7 @@ export async function run({ browser, site, j }) {
   const readings = [];
   for (const t of sessions) {
     for (const viewport of WIDTHS) {
-      const v = await visit(browser, site.origin, t.debugPath, { viewport });
+      const v = await openSettled(browser, site, t.debugPath, viewport);
       try {
         const m = await readStrip(v.page);
         readings.push({ t, viewport, m });

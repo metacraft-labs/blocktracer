@@ -57,7 +57,16 @@
 // 30-second click timeout rather than as a silent pass, which is the direction
 // it should fail in and the reason the filter is explicit here.
 
-import { visit, readFacts } from "../lib/probe.mjs";
+import {
+  visit,
+  readFacts,
+  waitForLanding,
+  waitForFacts,
+  waitForConsoleLine,
+  consoleMark,
+  POSITION_ANSWERED,
+  tickOf,
+} from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "continuing-stops-at-a-breakpoint";
@@ -117,6 +126,12 @@ const readGutter = (page) =>
     };
   });
 
+/** Poll `test` until it holds or `budgetMs` runs out. A predicate, not a sleep. */
+async function until(page, test, budgetMs = 10000) {
+  const deadline = Date.now() + budgetMs;
+  while (!(await test()) && Date.now() < deadline) await page.waitForTimeout(100);
+}
+
 const readOutcome = (page) =>
   page.evaluate(
     () => document.querySelector(".dcoutcome")?.getAttribute("data-outcome") ?? "",
@@ -167,6 +182,7 @@ const GESTURE_BUDGET_MS = 20000;
 async function continueOnce(page, action) {
   const startedAt = Date.now();
   const before = await position(page);
+  const mark = consoleMark(page);
   await page.click(`[data-action="${action}"]`);
   const deadline = startedAt + GESTURE_BUDGET_MS;
   for (;;) {
@@ -195,7 +211,23 @@ async function continueOnce(page, action) {
       // session that settles at 670. That is a real (and brief) excursion the
       // visitor can see, and it is recorded in the report as such; it is not
       // what this journey is asserting, which is where the session ENDS UP.
-      return { ...(await settle(page)), outcome, moved: true, elapsedMs: Date.now() - startedAt };
+      //
+      // So the wait is for the RESTORE ITSELF, not for a quiet spell: the
+      // position line that names the step the gesture started from, then the
+      // DOM carrying it. It used to be 700 ms with no change in `data-step`,
+      // which a slow runner gives in the middle of the three operations, and
+      // the reading was then the end of the trace or a point on the way back.
+      // Bounded by the gesture's budget; a session that never comes back is
+      // read where it is, and the assertion on `final` names it.
+      const back = await waitForConsoleLine(
+        page,
+        (t) => POSITION_ANSWERED(t) && tickOf(t) === String(before.step),
+        { sinceIndex: mark, budgetMs: Math.max(0, deadline - Date.now()) },
+      );
+      if (back !== null) {
+        await waitForFacts(page, (f) => Number(f.step) === before.step, 8000);
+      }
+      return { ...(await position(page)), outcome, moved: true, elapsedMs: Date.now() - startedAt };
     }
     if (after.step !== before.step) {
       return { ...after, outcome, moved: true, elapsedMs: Date.now() - startedAt };
@@ -204,19 +236,6 @@ async function continueOnce(page, action) {
       return { ...after, outcome, moved: false, timedOut: true,
                elapsedMs: Date.now() - startedAt };
     await page.waitForTimeout(120);
-  }
-}
-
-/** Read the position once it has stopped changing. */
-async function settle(page, quietMs = 700, limitMs = 10000) {
-  const deadline = Date.now() + limitMs;
-  let last = await position(page);
-  for (;;) {
-    await page.waitForTimeout(quietMs);
-    const now = await position(page);
-    if (now.step === last.step) return now;
-    last = now;
-    if (Date.now() > deadline) return now;
   }
 }
 
@@ -287,6 +306,17 @@ export async function run({ browser, site, j }) {
       "the session reached `ready` with live controls, so there is something to continue",
       `phase=${live.facts.phase} live=${live.facts.controlsLive}`,
     );
+    // THE LIVE PANE, NOT THE SERVED ONE. `ready` is published before the
+    // landing's own answer is painted, and the gutter's gesture (`role=button`,
+    // `aria-pressed`) exists only on a live pane (`breakpointsEnabled`). Read
+    // at `ready`, the gutter could be the served frame's — no gesture on any
+    // line, and on the demo a different document from the one the session
+    // lands in — and a landing echo could be taken for the first continue's
+    // move. So the landing is waited for, and then the live gutter.
+    await waitForLanding(page);
+    await page
+      .waitForSelector(".srcline .n[role='button']", { state: "attached", timeout: 45000 })
+      .catch(() => {});
 
     // ── THE CONTROL IS OFFERED WHERE IT CAN BE HONOURED ───────────────────
     const gutter0 = await readGutter(page);
@@ -350,7 +380,11 @@ export async function run({ browser, site, j }) {
     for (const line of chosen) if (await clickGutter(page, line)) clicked++;
     j.countIs(clicked, 3, "CONTROL: three gutter rows were visible and were clicked");
 
-    await page.waitForTimeout(500);
+    // THE MARKS AND THE WIRE, waited for and not slept on: three lines marked
+    // and three `setBreakpoints` sent. Bounded; the CONTROLs below read
+    // whatever the page holds if it never gets there.
+    await until(page, async () =>
+      (await readGutter(page)).marked.length === 3 && (await sent(page, "setBreakpoints")) >= 3);
     const gutter1 = await readGutter(page);
     // THE MARK IS A CONTROL, NOT THE VERDICT — see the header.
     j.countIs(gutter1.marked.length, 3, "CONTROL: exactly three lines carry a breakpoint mark");
@@ -483,7 +517,8 @@ export async function run({ browser, site, j }) {
     // stopping at a line with no mark on it.
     const before = await sent(page, "setBreakpoints");
     await clickGutter(page, chosen[0]);
-    await page.waitForTimeout(500);
+    await until(page, async () =>
+      (await readGutter(page)).marked.length === 2 && (await sent(page, "setBreakpoints")) > before);
     const gutter2 = await readGutter(page);
     j.countIs(gutter2.marked.length, 2, "clicking a marked line again clears it");
     j.countIs(

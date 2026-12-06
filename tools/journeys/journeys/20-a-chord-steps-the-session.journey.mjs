@@ -90,7 +90,7 @@
 // the focus actually landed on an INPUT first, so a green cannot be a
 // keystroke that went nowhere or a focus call that missed.
 
-import { visit, readFacts } from "../lib/probe.mjs";
+import { visit, readFacts, waitForLanding, gestureAnswered } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-chord-steps-the-session";
@@ -102,75 +102,6 @@ export const needsEngine = true;
 
 const GEAR = "#dbg-shortcuts-open";
 const DIALOG = "#dbg-shortcuts";
-
-/**
- * Press a chord and wait for ANY of the three things a step could move.
- *
- * A predicate, never a sleep — journey 03's rule, for its reason: a chord that
- * moves nothing must be a timeout with all three reported, rather than a race
- * this suite happened to lose.
- *
- * `FIRST` IS NOT `ALL`, AND THIS LOST A DAY TO THE DIFFERENCE. The loop below
- * breaks on the FIRST of the three to move, and the three do not land
- * together: a step writes `data-step` and repaints the mark, and the URL is
- * written separately. Breaking on `step` and then asserting on `urlQuery` is
- * reading a state before the event that produces it, which is this suite's
- * oldest mistake and the one it has the most comments about.
- *
- * It surfaced as a chord that had plainly WORKED being reported as a chord
- * that never reached the engine:
- *
- *     [FAILED] CONTROL: the keystroke reached the engine … t=1 -> t=1
- *     [OK]     the chord advanced the step the session reports — 1 -> 2
- *     [OK]     the chord moved the marked line — marked line 1 -> 2
- *
- * — three assertions about one keystroke, disagreeing with each other. Driven
- * by hand against the same build, the URL does advance (t=1 -> 2 -> 3 on
- * clicks, 3 -> 4 -> 5 on `n`), so the product was never the thing at fault.
- *
- * So the wait is now in two parts, and they are different questions. The first
- * is "did the chord land at all", which ANY of the three answers. The second
- * is `settleUrlQuery`, asked only of the control that is about the URL: once
- * something has moved, give the URL its own budget to catch up. A chord that
- * moves the step and never writes the URL is still a failure, and now it is
- * one after four seconds of asking rather than inside the same millisecond the
- * step arrived.
- */
-async function chordOnce(page, key, before) {
-  await page.keyboard.press(key);
-  const deadline = Date.now() + 15000;
-  let after = before;
-  while (Date.now() < deadline) {
-    after = await readFacts(page);
-    if (
-      after.urlQuery !== before.urlQuery ||
-      after.step !== before.step ||
-      after.markedNumber !== before.markedNumber
-    )
-      break;
-    await page.waitForTimeout(200);
-  }
-  return after;
-}
-
-/**
- * The facts again, once the URL has had its own chance to move.
- *
- * Returns the LAST reading either way, so a URL that never moves is reported
- * with everything else that did — which is what makes the control's failure
- * message a diagnosis rather than a bare mismatch.
- */
-async function settleUrlQuery(page, before, after) {
-  if (after.urlQuery !== before.urlQuery) return after;
-  const deadline = Date.now() + 4000;
-  let latest = after;
-  while (Date.now() < deadline) {
-    await page.waitForTimeout(200);
-    latest = await readFacts(page);
-    if (latest.urlQuery !== before.urlQuery) break;
-  }
-  return latest;
-}
 
 /** What the shortcuts surface says about itself, read out of the rendered DOM. */
 async function readShortcuts(page) {
@@ -286,6 +217,12 @@ export async function run({ browser, site, j }) {
       `phase=${live.facts.phase} live=${live.facts.controlsLive}`,
     );
 
+    // THE LANDING, PAINTED, before anything is read or pressed. `ready` is
+    // published before the landing's own position answer is painted, so a
+    // "before" taken at `ready` could be the served frame, and the landing's
+    // late answer could be read as the chord's (codetracer-pm issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    const landed = await waitForLanding(page);
+
     const hydrated = await readShortcuts(page);
     j.expect(
       hydrated.gear && hydrated.present,
@@ -300,8 +237,24 @@ export async function run({ browser, site, j }) {
     // becomes a statement about a key that is not bound and goes RED, which is
     // the correct outcome for a journey that claims a visitor can step from
     // the keyboard.
-    const before = live.facts;
-    const after = await settleUrlQuery(page, before, await chordOnce(page, "n", before));
+    //
+    // THE CHORD'S OWN ANSWER, PAINTED IN FULL. This used to break on the FIRST
+    // of URL, step or mark to move and then give the URL its own four seconds,
+    // because a step writes `data-step` and the mark in one render and the
+    // URL's `t=` one paint later — reading the URL at the step once reported a
+    // chord that had plainly worked as one that never reached the engine
+    // (`t=1 -> t=1` beside `1 -> 2`). And "something moved" was also satisfied
+    // by the landing's own late answer. `gestureAnswered` waits for an answer
+    // ATTRIBUTED to this press (a tick other than the landing's) and then for
+    // `data-step` AND the URL to carry it, in one predicate. It waits first for
+    // the move the dialog binds to `n` to be live: a chord on an `.off` control
+    // is dropped without a trace. A chord nothing answers runs out its budget
+    // and the facts as they stand are judged below.
+    const before = landed.facts;
+    const nAction = hydrated.actions[hydrated.chords.indexOf("n")] ?? null;
+    const after = (
+      await gestureAnswered(page, () => page.keyboard.press("n"), { control: nAction })
+    ).facts;
 
     j.expect(
       after.urlQuery !== before.urlQuery,
@@ -322,7 +275,17 @@ export async function run({ browser, site, j }) {
 
     // ── THE DIALOG LISTS EXACTLY THE BOUND SET ──────────────────────────
     await page.click(GEAR);
-    await page.waitForTimeout(200);
+    // THE DIALOG'S OPEN STATE, waited for rather than slept on (it was 200 ms).
+    // Bounded; on a timeout the assertion below reads what the page holds.
+    await page
+      .waitForFunction(
+        ({ gear, dialog }) =>
+          document.querySelector(dialog)?.hasAttribute("hidden") === false &&
+          document.querySelector(gear)?.getAttribute("aria-expanded") === "true",
+        { gear: GEAR, dialog: DIALOG },
+        { timeout: 5000, polling: 50 },
+      )
+      .catch(() => {});
     const open = await readShortcuts(page);
 
     j.expect(
@@ -399,6 +362,11 @@ export async function run({ browser, site, j }) {
     // fire `change` and swap the keymap out from under the assertion. Focus,
     // not click: a click would activate the radio and `applyKeymap` would
     // replace the dialog element the focus is sitting on.
+    //
+    // The baseline of the negative window below is taken here, after the
+    // chord's answer was painted in full (`gestureAnswered`, URL included) and
+    // nothing has been pressed since, so a late paint from that chord cannot
+    // land inside the window and read as the guard failing.
     const settled = await readFacts(page);
     await page.focus('#dbg-shortcuts input[data-kb="preset"]:checked');
     const focus = await page.evaluate(() => ({
@@ -424,7 +392,16 @@ export async function run({ browser, site, j }) {
 
     // Escape last, so the dialog it closes is one that was genuinely open.
     await page.keyboard.press("Escape");
-    await page.waitForTimeout(200);
+    // The closed state, waited for the same way as the open one above.
+    await page
+      .waitForFunction(
+        ({ gear, dialog }) =>
+          document.querySelector(dialog)?.hasAttribute("hidden") !== false &&
+          document.querySelector(gear)?.getAttribute("aria-expanded") === "false",
+        { gear: GEAR, dialog: DIALOG },
+        { timeout: 5000, polling: 50 },
+      )
+      .catch(() => {});
     const closed = await readShortcuts(page);
     j.expect(
       !closed.open && closed.gearExpanded === "false",

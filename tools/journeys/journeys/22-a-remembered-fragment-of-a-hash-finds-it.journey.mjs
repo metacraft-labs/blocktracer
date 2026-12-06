@@ -65,6 +65,7 @@
 
 import { transactions } from "../lib/corpus.mjs";
 import { parseHashShard } from "../../deploy/lib/hash-shard.mjs";
+import { waitForSearchOutcome } from "../lib/probe.mjs";
 
 export const id = "a-remembered-fragment-of-a-hash-finds-it";
 export const claim =
@@ -72,6 +73,27 @@ export const claim =
 export const spec =
   "Search-And-Routing §5, §5.3, §5.4, §8; Page-Descriptions §11, §14";
 export const assertions = 11;
+
+/**
+ * Wait for the search to reach its OUTCOME, then for a hit's arrival to load.
+ *
+ * This waited for the URL to leave `/search` and swallowed the timeout. A miss
+ * never navigates, so every miss spent the whole 15 s and then read the slot
+ * at whatever instant the budget ran out — on a slow index read, before the
+ * slot was written (codetracer-pm
+ * issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ * `waitForSearchOutcome` ends on either answer: the page left `/search`, or
+ * the slot carries a terminal state. A hit that navigated is then waited to
+ * `load`, so the page read below is the one it arrived at.
+ */
+async function searchOutcome(page) {
+  await waitForSearchOutcome(page, 15000);
+  if (!new URL(page.url()).pathname.startsWith("/search")) {
+    await page
+      .waitForURL((u) => !u.pathname.startsWith("/search"), { timeout: 15000 })
+      .catch(() => {});
+  }
+}
 
 async function search(browser, origin, q) {
   const context = await browser.newContext();
@@ -83,9 +105,7 @@ async function search(browser, origin, q) {
     timeout: 45000,
   });
   try {
-    await page
-      .waitForURL((u) => !u.pathname.startsWith("/search"), { timeout: 15000 })
-      .catch(() => {});
+    await searchOutcome(page);
     const slot = await page.evaluate(() => {
       const el = document.getElementById("search-result");
       const inner = el?.querySelector("[data-search-state]");

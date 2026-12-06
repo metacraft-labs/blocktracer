@@ -47,7 +47,16 @@
 // are painted by the hydration bundle or by nothing, and a file that judged
 // only the served page would never have seen one.
 
-import { visit, openBrowser } from "../lib/probe.mjs";
+import {
+  visit,
+  openBrowser,
+  waitForSharedView,
+  waitForLanding,
+  waitForShown,
+  waitForStable,
+  SHARED_CALLTRACE,
+  SHARED_VIEW_MOUNT_MS,
+} from "../lib/probe.mjs";
 import { transactions } from "../lib/corpus.mjs";
 
 export const id = "call-trace-names-its-frames-in-full";
@@ -97,6 +106,9 @@ const READ_ROWS = () => {
       shown: shown(name),
       pathElements: row.querySelectorAll(".ctmod").length,
       title: row.getAttribute("title"),
+      // What hovering the row shows: its tooltip, whose first line is the name.
+      tooltipLead: (row.getAttribute("title") ?? "").split("\n")[0],
+      hoverText: row.getAttribute("title") ?? "",
       dataModule: row.getAttribute("data-module"),
       dataStep: row.getAttribute("data-step"),
       line: row.querySelector(".ctline")?.textContent ?? null,
@@ -179,6 +191,134 @@ const READ_ROWS = () => {
   return { rows, selection, witness };
 };
 
+// ── the same reading, of CodeTracer's MOUNTED Call Trace ────────────────────
+//
+// THE LIVE ARM USED TO READ `.ctview.def .ctrow` — the SERVED rows — and was
+// green only because it read them before CodeTracer's shared Call Trace mounted
+// over them. Once the shared view mounts (`hydrate.mountSharedPanes`) the
+// served rows are gone, so the arm either judged the export under a "LIVE"
+// label or, if the mount came between its reading and its click, timed out
+// clicking a row that no longer existed (journey 25's failure, c2f779bd).
+// codetracer-pm
+// issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md.
+//
+// The same questions, asked of the mounted row's own markup:
+//   name           `data-function`; painted as `.call-text`, "<name> #<ordinal>"
+//                  — the painted name is that text with its ordinal removed
+//   tooltip lead   the shared row carries no tooltip naming it, so the name it
+//                  states as data, `data-function`, is what the paint is held to
+//   hover text     every `title` the row carries — what hovering it can show
+//   path as data   `data-path`
+//   path painted   any text node in the row that contains `data-path`
+//   current        `.event-selected`
+// One `evaluate`, for the same reason as `READ_ROWS`.
+const READ_SHARED_ROWS = (sel) => {
+  const shown = (e) =>
+    !!e && typeof e.checkVisibility === "function"
+      ? e.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+      : false;
+  const rows = [...document.querySelectorAll(sel)].filter(shown).map((row) => {
+    const name = row.querySelector(".call-text");
+    const fn = row.getAttribute("data-function") ?? "";
+    if (!name || fn === "") return { noName: true };
+    row.scrollIntoView({ block: "center" });
+    const r = name.getBoundingClientRect();
+    const hit = document.elementFromPoint(
+      Math.round(r.left + r.width / 2),
+      Math.round(r.top + r.height / 2),
+    );
+    // Cut either by the name's own overflow or by the box that clips the call
+    // (`.call-child-box` is `overflow:hidden` with a max width).
+    const box = name.closest(".call-child-box")?.getBoundingClientRect();
+    const path = row.getAttribute("data-path") ?? "";
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    let pathElements = 0;
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (path !== "" && n.textContent.includes(path)) pathElements += 1;
+    }
+    const titles = [row, ...row.querySelectorAll("[title]")]
+      .map((e) => e.getAttribute("title"))
+      .filter((t) => t);
+    return {
+      text: (name.textContent ?? "").replace(/ #\d+$/, ""),
+      truncated:
+        name.scrollWidth > name.clientWidth + 1 || (!!box && r.right > box.right + 1),
+      paintedAtCentre: !!hit && (name === hit || name.contains(hit)),
+      shown: shown(name),
+      pathElements,
+      title: titles.join("\n") || null,
+      tooltipLead: fn,
+      hoverText: titles.join("\n"),
+      dataModule: path,
+      dataStep: row.getAttribute("data-rr-ticks"),
+      callKey: row.getAttribute("data-call-key"),
+      line: row.getAttribute("data-line"),
+      current: row.classList.contains("event-selected"),
+    };
+  });
+  const s = document.querySelector("#dbg-selection");
+  const selection = !s
+    ? null
+    : {
+        shown: shown(s),
+        heading: s.querySelector(".mdexectitle")?.textContent ?? null,
+        note: s.querySelector(".empty-overlay")?.textContent ?? null,
+        facts: Object.fromEntries(
+          [...s.querySelectorAll("dt")].map((dt, i) => [
+            dt.textContent,
+            s.querySelectorAll("dd")[i]?.textContent ?? null,
+          ]),
+        ),
+      };
+  return { rows, selection, witness: null };
+};
+
+/** The function names of the mounted rows, in order: what the repeat count is of. */
+const sharedNames = (page) =>
+  page.evaluate(
+    (sel) => [...document.querySelectorAll(sel)].map((r) => r.getAttribute("data-function")),
+    SHARED_CALLTRACE,
+  );
+
+/**
+ * Open a candidate as a LIVE session and wait for the rendering this arm
+ * judges: `ready`, then CodeTracer's Call Trace mounted (no fallback to the
+ * served rows — c2f779bd), the landing painted, rows rendered, and the row set
+ * no longer changing (the view binds its window after measuring it).
+ */
+async function openLive(browser, origin, path) {
+  const v = await visit(browser, origin, path, {
+    viewport: { width: 1440, height: 900 },
+    settle: (f) => f.phase === "ready" && f.controlsLive > 0,
+  });
+  if (!v.settled) return { v, mounted: false, settled: false };
+  const mounted = await waitForSharedView(v.page, SHARED_CALLTRACE);
+  if (mounted) {
+    await waitForLanding(v.page);
+    await waitForShown(v.page, SHARED_CALLTRACE);
+    await waitForStable(v.page, sharedNames);
+    // AND THE LANDING FRAME'S MARK. The view writes its rows first and the
+    // mark on the landing frame after them (journey 26 measures the same
+    // order), so "exactly one frame is current on arrival" read between the
+    // two counts 0 on a correct build. Waited for: one `.event-selected` row,
+    // the same three reads running; bounded, and the assertion reads what is
+    // there if it never comes.
+    await waitForStable(
+      v.page,
+      (p) =>
+        p.evaluate(
+          (sel) => {
+            const n = document.querySelectorAll(`${sel}.event-selected`).length;
+            return n === 1 ? "one" : `n=${n}@${performance.now()}`;
+          },
+          SHARED_CALLTRACE,
+        ),
+      { budgetMs: 15000 },
+    );
+  }
+  return { v, mounted, settled: true };
+}
+
 /** The five questions asked of any Call Trace, served or live. */
 function judgeRows(j, arm, rows, witness) {
   j.atLeast(rows.length, 1, `${arm}: the Call Trace painted frame rows`);
@@ -202,7 +342,7 @@ function judgeRows(j, arm, rows, witness) {
   // field. Two things the page reports, related — not a constant this file
   // supplied and asserted back.
   j.countIs(
-    named.filter((r) => (r.title ?? "").split("\n")[0] !== r.text).length,
+    named.filter((r) => r.tooltipLead !== r.text).length,
     0,
     `${arm}: the painted name equals the name the row's tooltip leads with`,
   );
@@ -226,7 +366,7 @@ function judgeRows(j, arm, rows, witness) {
   const withPath = named.filter((r) => (r.dataModule ?? "") !== "");
   j.atLeast(withPath.length, 1, `${arm}: rows carry their path as data`);
   j.countIs(
-    withPath.filter((r) => !(r.title ?? "").includes(r.dataModule)).length,
+    withPath.filter((r) => !r.hoverText.includes(r.dataModule)).length,
     0,
     `${arm}: every row's hover text contains that row's own path`,
   );
@@ -244,8 +384,14 @@ export async function run({ browser, site, j }) {
 
   const s = served[0];
   j.note(`SERVED: ${s.debugPath} (${s.frames} rows in the served markup)`);
-  const page = await visit(browser, site.origin, s.debugPath);
+  // SCRIPTING OFF. This arm judges the export's own rows, and with the bundle
+  // running they are replaced by CodeTracer's mounted view a moment after
+  // `ready`: a reading taken with scripting on was "served" only if it beat
+  // hydration. `javaScriptEnabled` is a context option (journeys 11, 18, 20).
+  const servedCtx = await browser.newContext({ javaScriptEnabled: false });
+  const page = { page: await servedCtx.newPage() };
   try {
+    await page.page.goto(site.origin + s.debugPath, { waitUntil: "load", timeout: 45000 });
     const read = await page.page.evaluate(READ_ROWS);
     judgeRows(j, "SERVED", read.rows, read.witness);
 
@@ -297,7 +443,7 @@ export async function run({ browser, site, j }) {
         `panel=${JSON.stringify(read.selection?.facts?.Source)}`,
     );
   } finally {
-    await page.page.close();
+    await servedCtx.close();
   }
 
   // ── LIVE: the recursion subject ──────────────────────────────────────────
@@ -305,7 +451,7 @@ export async function run({ browser, site, j }) {
   // Selected by the property that makes recursion hard to read — the same
   // function name appearing on many frames — rather than by naming a program.
   const own = await openBrowser();
-  const live = await own.newPage({ viewport: { width: 1440, height: 900 } });
+  let live = null;
   try {
     // The sessions a live engine can open: a container to replay. Ranked by the
     // recording's length and capped, because hydrating a session costs a worker
@@ -323,33 +469,41 @@ export async function run({ browser, site, j }) {
     //
     // What the arm proves is unchanged and is now the stronger claim: the LIVE
     // call trace is richer than the served one — the engine expands frames the
-    // raw `Call` events do not carry — and `hydrate.writePane`'s latch lets it
-    // replace a served pane that already has rows.
+    // raw `Call` events do not carry — and it replaces a served pane that
+    // already has rows.
     const candidates = all
       .filter((x) => x.hasContainer)
       .sort((a, b) => b.totalSteps - a.totalSteps)
       .slice(0, 4);
     j.note(`LIVE: hydrating ${candidates.length} candidate session(s)`);
 
+    // Each candidate is read from its MOUNTED Call Trace (`openLive`); the
+    // best one's page is kept open, so the arrival reading below is of the same
+    // session that was ranked, and nothing has been clicked on it.
     let best = null;
     for (const t of candidates) {
-      await live.goto(site.origin + t.debugPath, { waitUntil: "load" });
-      const deadline = Date.now() + 90_000;
-      let n = 0;
-      while (Date.now() < deadline) {
-        n = await live.evaluate(() => document.querySelectorAll(".ctview.def .ctrow").length);
-        if (n > 0) break;
-        await live.waitForTimeout(500);
+      const o = await openLive(own, site.origin, t.debugPath);
+      if (!o.settled) {
+        await o.v.page.close();
+        continue;
       }
-      if (!n) continue;
-      const repeats = await live.evaluate(() => {
-        const names = [...document.querySelectorAll(".ctview.def .ctname")].map(
-          (e) => e.textContent,
-        );
-        return new Set(names.filter((x, i) => names.indexOf(x) !== i)).size;
-      });
-      if (!best || repeats > best.repeats) best = { t, repeats, rows: n };
+      if (!o.mounted) {
+        // KEPT, not skipped for a lesser candidate: the rows below then count
+        // 0 and the first LIVE assertion fails by name (c2f779bd).
+        if (best) await best.v.page.close();
+        best = { t, repeats: 0, rows: 0, mounted: false, v: o.v };
+        break;
+      }
+      const names = await sharedNames(o.v.page);
+      const repeats = new Set(names.filter((x, i) => names.indexOf(x) !== i)).size;
+      if (!best || repeats > best.repeats) {
+        if (best) await best.v.page.close();
+        best = { t, repeats, rows: names.length, mounted: true, v: o.v };
+      } else {
+        await o.v.page.close();
+      }
     }
+    live = best ? best.v.page : null;
     j.subjects(
       best ? [best] : [],
       1,
@@ -357,20 +511,20 @@ export async function run({ browser, site, j }) {
     );
 
     if (best) {
-      j.note(`LIVE: ${best.t.debugPath} — ${best.rows} frames, ${best.repeats} repeated names`);
-      await live.goto(site.origin + best.t.debugPath, { waitUntil: "load" });
-      const deadline = Date.now() + 90_000;
-      while (Date.now() < deadline) {
-        if (await live.evaluate(() => document.querySelectorAll(".ctview.def .ctrow").length)) break;
-        await live.waitForTimeout(500);
-      }
+      j.note(
+        best.mounted
+          ? `LIVE: ${best.t.debugPath} — ${best.rows} frames, ${best.repeats} repeated names`
+          : `LIVE: ${best.t.debugPath} settled but CodeTracer's Call Trace never mounted within ` +
+              `${SHARED_VIEW_MOUNT_MS} ms; ${best.v.pageErrors.length} uncaught page error(s)` +
+              (best.v.pageErrors.length ? ` (first: ${best.v.pageErrors[0].slice(0, 160)})` : ""),
+      );
       j.atLeast(
         best.repeats,
         1,
         "LIVE: the subject really is a recursion trace — one function, many frames",
       );
 
-      const read = await live.evaluate(READ_ROWS);
+      const read = await live.evaluate(READ_SHARED_ROWS, SHARED_CALLTRACE);
       judgeRows(j, "LIVE", read.rows, read.witness);
 
       // ON ARRIVAL, BEFORE ANYTHING IS CLICKED — the state the position
@@ -411,16 +565,22 @@ export async function run({ browser, site, j }) {
       // Click a frame whose name is shared with another frame, and the panel
       // must name THAT function and THAT frame's own coordinate — the fact the
       // line number cannot supply, because a function is declared once.
-      const target = await live.evaluate(() => {
-        const rows = [...document.querySelectorAll(".ctview.def .ctrow")];
-        const names = rows.map((r) => r.querySelector(".ctname")?.textContent);
+      // Picked from the MOUNTED rows and addressed by its call key, not its
+      // index: the shared view is a window and re-binds its row elements on
+      // scroll, so "the i-th row" names a different call after one (journey 25).
+      const target = await live.evaluate((sel) => {
+        const rows = [...document.querySelectorAll(sel)];
+        const names = rows.map((r) => r.getAttribute("data-function"));
         const i = names.findIndex(
-          (n, k) => n && names.indexOf(n) !== k && rows[k].getAttribute("data-step") !== "0",
+          (n, k) => n && names.indexOf(n) !== k && rows[k].getAttribute("data-rr-ticks") !== "0",
         );
         if (i < 0) return null;
-        rows[i].scrollIntoView({ block: "center" });
-        return { index: i, name: names[i], step: rows[i].getAttribute("data-step") };
-      });
+        return {
+          key: rows[i].getAttribute("data-call-key"),
+          name: names[i],
+          step: rows[i].getAttribute("data-rr-ticks"),
+        };
+      }, SHARED_CALLTRACE);
       j.expect(
         !!target,
         "LIVE: a repeated frame is reachable to select",
@@ -428,7 +588,25 @@ export async function run({ browser, site, j }) {
       );
 
       if (target) {
-        await live.click(`.ctview.def .ctrow >> nth=${target.index}`);
+        const target$ = `${SHARED_CALLTRACE}[data-call-key="${target.key}"]`;
+        await live.evaluate(
+          (sel) => document.querySelector(sel)?.scrollIntoView({ block: "center" }),
+          target$,
+        );
+        // The scroll makes the view load the window around it and re-bind its
+        // rows; click once the target has held its key and its place for three
+        // reads (journey 25's measured race), bounded, then let the click judge.
+        // A target that is NOT there never reads as stable (each miss is a new
+        // value), and the click is bounded and caught: a row the re-bind took
+        // away fails the selection assertion below by name instead of throwing
+        // out of the journey after Playwright's 30 s.
+        await waitForStable(live, (p) =>
+          p.evaluate((sel) => {
+            const el = document.querySelector(sel);
+            return el ? Math.round(el.getBoundingClientRect().top) : `missing@${performance.now()}`;
+          }, target$),
+        );
+        await live.click(`${target$} .call-text`, { timeout: 15000 }).catch(() => {});
         const settle = Date.now() + 20_000;
         let facts = null;
         while (Date.now() < settle) {
@@ -458,7 +636,7 @@ export async function run({ browser, site, j }) {
       }
     }
   } finally {
-    await live.close();
+    if (live) await live.close();
     await own.close();
   }
 }

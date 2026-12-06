@@ -64,6 +64,14 @@ import {
   waitForConsoleLine,
   LOCALS_ANSWERED,
   waitForFacts,
+  waitForSharedView,
+  waitForLanding,
+  waitForValuesSettled,
+  waitForStable,
+  gestureAnswered,
+  SHARED_CALLTRACE,
+  SHARED_STATE,
+  SHARED_VIEW_MOUNT_MS,
 } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
@@ -236,15 +244,20 @@ async function dwell(page, n, timeoutMs = 10000) {
 
 /** Step once and wait for the position to move, then for the pane to settle. */
 async function step(page) {
-  const before = await readFacts(page);
-  await page.click('[data-action="step-forward"]');
-  const deadline = Date.now() + 15000;
-  while (Date.now() < deadline) {
-    if ((await readFacts(page)).step !== before.step) break;
-    await page.waitForTimeout(80);
-  }
+  // ATTRIBUTED, on a LIVE control, then the Values pane's own terminal state.
+  // "`data-step` differs, then three equal reads" was satisfied by a late
+  // answer to the previous move, and the three reads by the pending note
+  // standing still (codetracer-pm
+  // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+  // A step that is not answered falls through to the readings, as before.
+  await gestureAnswered(page, () => page.click('[data-action="step-forward"]'), {
+    url: false,
+    control: "step-forward",
+  });
+  await waitForValuesSettled(page);
   // A predicate on STABILITY and never a fixed sleep, for the reason journey 11
-  // states: a harness that sleeps measures the machine it runs on.
+  // states: a harness that sleeps measures the machine it runs on. Only after
+  // the answer and the values above, never instead of them.
   let seen = "";
   let stable = 0;
   const settleBy = Date.now() + 15000;
@@ -278,13 +291,36 @@ export async function run({ browser, site, j }) {
   });
   const page = live.page;
   try {
+    // THE INSTRUMENT IS INSTALLED ON A SETTLED PAGE, NOT AT `ready`. CodeTracer's
+    // shared views mount a moment after `ready`, the landing is painted after
+    // it, and the Values pane gets more than one reply per position; any of
+    // those landing inside ARM 0's windows below was counted as a write this
+    // file did not cause ("counted on no other pane", "no pane was written").
+    // So: both shared views mounted (no fallback — a session that never mounts
+    // fails here by name, as c2f779bd), the landing painted, and the Values
+    // pane on a terminal state. NOT the Event Log: on this subject it keeps its
+    // served rows and stays unmounted while its tab is closed
+    // (`mountSharedPanes` mounts it only once it has live rows or was served
+    // none; measured: `#pane-eventlog .livemount` absent after 45 s). Then the
+    // writes must have stopped — a baseline for the negative windows, taken
+    // only after every precondition above holds. codetracer-pm
+    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md.
+    const mountedCalltrace = live.settled && (await waitForSharedView(page, SHARED_CALLTRACE));
+    const mountedState = live.settled && (await waitForSharedView(page, SHARED_STATE));
+    if (live.settled) {
+      await waitForLanding(page);
+      await waitForValuesSettled(page);
+    }
     j.expect(
-      live.settled && !live.timedOut,
+      live.settled && !live.timedOut && mountedCalltrace && mountedState,
       "the session went live, so the panes on screen are the bundle's to write",
-      `phase=${live.facts.phase} live=${live.facts.controlsLive}`,
+      `phase=${live.facts.phase} live=${live.facts.controlsLive}; mounted within ` +
+        `${SHARED_VIEW_MOUNT_MS} ms: Call Trace ${mountedCalltrace}, Values ${mountedState}`,
     );
 
     const found = await install(page);
+    // The baseline: no pane written across four reads 250 ms apart (bounded).
+    await waitForStable(page, writeCount, { samples: 4, intervalMs: 250 });
     j.note(`instrument attached to ${found} pane bodies`);
     // AND THAT NUMBER IS NOW ASSERTED, NOT MERELY PRINTED.
     //
@@ -384,7 +420,14 @@ export async function run({ browser, site, j }) {
       const b = window.__repaint.bodies[id];
       b.innerHTML = b.innerHTML;
     }, PROBE_PANE);
-    await page.waitForTimeout(120);
+    // The observer's delivery, waited for rather than slept through (bounded;
+    // on timeout the count below names it).
+    await page
+      .waitForFunction((n) => window.__repaint.writes.length > n, beforeControl, {
+        timeout: 2000,
+        polling: 20,
+      })
+      .catch(() => {});
     const controlWrites = await writesSince(page, beforeControl);
     j.countIs(
       controlWrites.filter((x) => x.pane === PROBE_PANE).length,
