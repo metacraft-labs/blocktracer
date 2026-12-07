@@ -2978,6 +2978,61 @@ proc bindShortcuts(h: Hydration) =
     ev.preventDefault()
     h.invoke(action))
 
+proc fitFileMenus(scope: Element; onlyIfOpen: bool) {.importjs: """
+(function(scope, onlyIfOpen){
+  // A scroll fires this on every frame of a wheel gesture; with no menu open
+  // there is nothing to fit and nothing left bounded (`change` cleared it).
+  if (onlyIfOpen && !scope.querySelector(".srcallt:checked")) return;
+  var toggles = scope.querySelectorAll(".srcallt");
+  for (var i = 0; i < toggles.length; i++) {
+    var t = toggles[i];
+    var strip = t.parentElement;
+    var list = strip ? strip.querySelector(".srctabs") : null;
+    if (!list) continue;
+    // The stylesheet's cap first, so it is what is read and what a closed
+    // list is left with: the inline bound is only ever a tightening of it.
+    list.style.maxHeight = "";
+    if (!t.checked) continue;
+    var pane = t.closest(".lm_content");
+    if (!pane) continue;
+    var pr = pane.getBoundingClientRect();
+    // The pane's VISIBLE bottom: its content box, above a horizontal
+    // scrollbar if it has one.
+    var paneBottom = pr.top + pane.clientTop + pane.clientHeight;
+    var room = Math.floor(paneBottom - list.getBoundingClientRect().top);
+    var cap = parseFloat(getComputedStyle(list).maxHeight);
+    if (isFinite(cap) && cap <= room) continue;
+    list.style.maxHeight = Math.max(0, room) + "px";
+    // `max-height` bounds the content box; the list's padding and border are
+    // outside it. Measured, not computed, so the box model is not restated.
+    var over = list.getBoundingClientRect().bottom - paneBottom;
+    if (over > 0) list.style.maxHeight = Math.max(0, room - Math.ceil(over)) + "px";
+  }
+})(#, #)
+""".}
+  ## Bound every OPEN file menu in `scope` by the room its pane has below it.
+  ##
+  ## The menu is a CSS-only dropdown (`debugger_css`: `.srcallt:checked ~
+  ## .srctabs`, `position:absolute; top:100%`), capped at
+  ## `--bt-layout-tabmenu-max-height` — a share of the VIEWPORT, which is the
+  ## right cap while the strip sits at the top of its pane, which is where the
+  ## served page draws it. The live page does not always: on two chain captures
+  ## the session lands in an instruction listing below two source notices, the
+  ## pane is scrolled to it, and the strip sits 380 px down a 606 px pane. The
+  ## 352 px menu then opened 159 px past the pane's bottom edge, out of the pane
+  ## it belongs to and partly off the reader's screen (codetracer-pm
+  ## `2026-12-05-blocktracer-open-file-list-overflows-the-live-code-pane.md`).
+  ##
+  ## So the cap becomes the smaller of the token and the room left in the pane,
+  ## and the menu scrolls inside it — no file is removed, as D-11 requires of
+  ## the cap it tightens. It still opens DOWNWARD, over the source it lists:
+  ## opening upward would draw it over the notices, which is not what the menu
+  ## is for, and a strip with no room under it at all is a strip at the pane's
+  ## bottom edge, where the reader scrolls before they open anything.
+  ##
+  ## Script-only, and that is complete rather than partial: without script the
+  ## page is the served one, whose strip is at the top of its pane.
+
 proc bindGestures(h: Hydration) =
   ## The controls and the navigation rows become real, once.
   ##
@@ -3008,6 +3063,20 @@ proc bindGestures(h: Hydration) =
     if h.everPainted: h.render()
   window.addEventListener("hashchange", proc(ev: Event) = openTargetedDocument())
   openTargetedDocument()
+
+  # THE FILE MENU, fitted to its pane when it opens and again whenever the
+  # pane under it moves (`fitFileMenus`). `change` is the toggle's own event,
+  # fired synchronously inside the label's click, so the menu is never drawn
+  # one frame at its unfitted height. `scroll` does not bubble, so it is
+  # listened for in the CAPTURE phase on the root; the panes' own scrollers
+  # are inside it.
+  let root = h.ui.root
+  proc fitOnToggle(ev: Event) =
+    if closestFrom(ev, ".srcallt") != nil: fitFileMenus(root, onlyIfOpen = false)
+  proc fitOnMove(ev: Event) = fitFileMenus(root, onlyIfOpen = true)
+  root.addEventListener("change", fitOnToggle)
+  root.addEventListener("scroll", fitOnMove, true)
+  window.addEventListener("resize", fitOnMove)
 
   proc rowHandler(container: Element; selector: cstring) =
     container.addEventListener("click", proc(ev: Event) =
