@@ -57,6 +57,7 @@ import ../client/src/debugger/source_island
 import ../client/src/components/debugger as panes
 import ../client/hydrate/session_project
 import ../client/hydrate/session_watch
+import ../client/hydrate/step_gate
 # The shared views the live build mounts (Shared-DOM-Front-Ends Q6/D10), for
 # the one suite below that renders them with this page's link builder.
 import codetracer_ui_components
@@ -1681,3 +1682,122 @@ suite "the opening watch — what the page may say about a session that is not l
     check v.stage == osHandshaking
     check "opening requests" in v.sentence
     check "rejected the container's format" notin v.sentence
+
+
+# ---------------------------------------------------------------------------
+# A click on a live-drawn step control is never dropped
+# ---------------------------------------------------------------------------
+#
+# codetracer-pm `2026-12-05-blocktracer-a-live-looking-step-control-drops-the-
+# click-while-the-last-move-is-still-arriving.md`. The first test is the
+# INSTRUMENT: it shows the SDK itself discarding a step the controls say is
+# allowed, in the order the engine's answers were measured arriving (the stop
+# applied, the `next` response not yet). Without it the gate's tests would be
+# about a hazard nobody had shown exists. The rest pin `step_gate`, which is
+# what `hydrate.invoke` consults.
+
+proc sent(mock: MockBackendService; command: string): int =
+  for c in mock.receivedCommands:
+    if c.command == command: inc result
+
+proc stepRequest(sq: int; command = "next"): string =
+  $(%*{"seq": sq, "type": "request", "command": command,
+       "arguments": {"threadId": 1}})
+
+proc stepResponse(requestSeq: int; command = "next"): string =
+  $(%*{"seq": 900 + requestSeq, "type": "response", "request_seq": requestSeq,
+       "success": true, "command": command, "body": {}})
+
+suite "a step control drawn live acts when clicked":
+  test "INSTRUMENT: the SDK drops a step while the last one's response is pending, though its controls offer it":
+    let (s, mock) = openSessionWith()
+    check s.controls.canStepForward.val
+    mock.deferResponses = true
+    mock.clearReceivedCommands()
+    s.controls.invokeToolbarStep("next")
+    check mock.sent("next") == 1
+    # The stop is applied before the step's own response arrives — the order
+    # measured on the demo session under JOURNEY_MESSAGE_GAP_MS=30.
+    let at = s.store.debugger.val
+    s.store.debugger.val = DebuggerState(rrTicks: at.rrTicks + 3,
+      location: at.location, status: dsIdle, threadId: at.threadId)
+    check s.controls.canStepForward.val          # the toolbar would be live
+    s.controls.invokeToolbarStep("next")
+    check mock.sent("next") == 1                  # ... and the click is gone
+    mock.settleAllDeferred(%*{})
+    s.controls.invokeToolbarStep("next")
+    check mock.sent("next") == 2                  # the same click, a moment later
+    s.close()
+
+  test "the gate recognises every command the SDK can step with":
+    var sdk: HashSet[string]
+    for d in StepDirection: sdk.incl stepDirectionToDapCommand(d)
+    check sdk == StepCommands.toHashSet
+
+  test "a click while a step is on the wire is held, and released by that step's response":
+    var g: StepGate
+    check g.offer(daStepForward, vmAccepts = true).now
+    g.noteRequest(stepRequest(12))
+    check g.stepInFlight
+    # The VM says yes — this is the moment the SDK would drop the click.
+    let held = g.offer(daStepForward, vmAccepts = true)
+    check not held.now
+    check g.hasQueued
+    check not g.take(proc(a: DebugAction): bool = true).found
+    # An event, and another request's response, do not retire the step.
+    g.noteAnswer($(%*{"seq": 40, "type": "event", "event": "stopped",
+                      "body": {"reason": "step", "threadId": 1}}))
+    g.noteAnswer(stepResponse(13, "stackTrace"))
+    check g.stepInFlight
+    g.noteAnswer(stepResponse(12))
+    check not g.stepInFlight
+    let t = g.take(proc(a: DebugAction): bool = true)
+    check t.found and t.action == daStepForward
+    check not g.hasQueued
+
+  test "a click the VM refuses is held until the VM can take it":
+    var g: StepGate
+    check not g.offer(daStepBackward, vmAccepts = false).now
+    var accepts = false
+    check not g.take(proc(a: DebugAction): bool = accepts).found
+    accepts = true
+    check g.take(proc(a: DebugAction): bool = accepts).found
+
+  test "held clicks keep the order they were made in":
+    var g: StepGate
+    g.noteRequest(stepRequest(5, "stepIn"))
+    discard g.offer(daStepForward, vmAccepts = true)
+    discard g.offer(daStepBackward, vmAccepts = true)
+    g.noteAnswer(stepResponse(5, "stepIn"))
+    check g.take(proc(a: DebugAction): bool = true).action == daStepForward
+    # The second waits for the first's own move, which the page posts.
+    g.noteRequest(stepRequest(6))
+    check not g.take(proc(a: DebugAction): bool = true).found
+    g.noteAnswer(stepResponse(6))
+    check g.take(proc(a: DebugAction): bool = true).action == daStepBackward
+
+  test "a held click expires, and a stopped session forgets what it held":
+    var g: StepGate
+    let held = g.offer(daContinue, vmAccepts = false)
+    g.expire(held.heldId)
+    check not g.hasQueued
+    g.noteRequest(stepRequest(7))
+    discard g.offer(daStepForward, vmAccepts = true)
+    g.clear()
+    check not g.hasQueued and not g.stepInFlight
+
+  test "requests that are not steps are not waited for":
+    var g: StepGate
+    g.noteRequest($(%*{"seq": 3, "type": "request", "command": "stackTrace",
+                       "arguments": {}}))
+    g.noteRequest("not json")
+    check not g.stepInFlight
+    check g.offer(daStepForward, vmAccepts = true).now
+
+  test "a response's request_seq is read off its text, never by building a JSON tree":
+    check requestSeqOf(stepResponse(12)) == 12
+    check requestSeqOf("""{"seq":4,"type":"response","request_seq" : 731,"body":{}}""") == 731
+    check requestSeqOf($(%*{"seq": 40, "type": "event", "event": "stopped",
+                             "body": {"reason": "step"}})) == -1
+    check requestSeqOf("""{"request_seq":"x"}""") == -1
+    check requestSeqOf("") == -1
