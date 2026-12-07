@@ -298,8 +298,18 @@ H1 decides the per-view answer from the two built trees and writes
 `review-prompt.mjs` render it into every view's block through
 `tools/capture/lib/provenance.mjs`, so a reviewer is told which build is in
 front of them. H2 asserts that every class the shipped bundle adds has a rule in
-the stylesheet those pages inline — it currently FAILS on `.copybtn`, `.copied`
-and `.copyfailed`, which is `reviews/QUEUED-DECISIONS.md` Q23.
+the stylesheet those pages load, resolved the way a browser does: the page's
+inline `<style>`, and the targets of its `<link rel="stylesheet">` read from the
+same built tree (a whole-site export links `/_a/<hash>.css`). It is NOT RUN only
+when no built page carries either, and a linked target the tree does not hold
+FAILS. `tools/capture/check-hydration-divergence-selftest.mjs` drives each of
+those arms. (Until 2026-12-07 it read only an inline `<style>`, so it reported
+NOT RUN on every linked-stylesheet tree.) `.copybtn`, `.copied` and
+`.copyfailed`, which it first found undrawn (`reviews/QUEUED-DECISIONS.md` Q23),
+are drawn by `styles.nim`. The one class it excuses, `.lm_tab_busy`, is listed
+in `UNSTYLED_BY_DESIGN` with the attribute the bundle would put it on
+(`data-ct-panel-content="Calltrace"`), and H2 FAILS if any page in either built
+tree carries that attribute, so the excuse cannot outlive its reason.
 
 **Before writing a sentence, a comment or a finding that names a build-dependent
 mechanism, check which build you mean.** An explanation naming a mechanism is a

@@ -71,8 +71,14 @@
 //   H2. HYDRATION ADDS NO CLASS THE PAGE CANNOT DRAW. Every class literal the
 //       BUILT bundle adds (`classList.add("…")` in `client/hydrate/hydrate.js`,
 //       which is the shipped artefact rather than its source) must have at
-//       least one rule in the stylesheet those pages inline, or be listed in
-//       `UNSTYLED_BY_DESIGN` with the reason it needs none.
+//       least one rule in the stylesheet those pages load, or be listed in
+//       `UNSTYLED_BY_DESIGN` with the reason it needs none — and an entry
+//       that names the attribute its class would land on FAILS once any built
+//       page carries that attribute. "Load" the way a
+//       browser does: the page's inline `<style>` and the targets of its
+//       `<link rel="stylesheet">`, read from the same built tree. NOT RUN only
+//       when no built page carries either; a linked target the tree does not
+//       hold FAILS, because that page reaches a visitor unstyled.
 //
 //       This is the assertion the campaign structurally could not make. A class
 //       that only ever exists on the served build is invisible to every capture
@@ -85,7 +91,7 @@
 //       too — but only `just hydrate` plus `just export`, not a capture.
 
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from "node:fs";
-import { join, dirname, resolve as resolvePath } from "node:path";
+import { join, dirname, sep, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { VIEWS } from "./views.mjs";
@@ -106,20 +112,46 @@ const BUNDLE_URL = "/assets/hydrate.js";
 
 /** Classes the bundle adds that the stylesheet is right not to have a rule for.
  *
- *  EMPTY, and it should be hard to add to. Every name here is a claim that a
- *  class the shipped bundle puts on a visitor's page needs no rule to draw it,
- *  and that claim is exactly the one this assertion exists to stop being made
- *  by accident. The other literals the bundle adds are NOT here because they do
+ *  It should be hard to add to. Every name here is a claim that a class the
+ *  shipped bundle puts on a visitor's page needs no rule to draw it, and that
+ *  claim is exactly the one this assertion exists to stop being made by
+ *  accident. The other literals the bundle adds are NOT here because they do
  *  not need to be: `off` is `dcbtn`'s disabled state, and `seekable` and
  *  `scrubbing` are the scrubber's cursor states — `debugger_css.nim` draws all
- *  three. (This comment named only `off`, and called it "the only other
- *  literal"; grep `classList.add("` under `client/hydrate/` for the real set,
+ *  three. (Grep `classList.add("` under `client/hydrate/` for the real set,
  *  which is what the scan below recovers from the built bundle anyway.)
+ *
+ *  EACH ENTRY STATES WHERE ITS CLASS WOULD LAND, AND H2 CHECKS IT. A reason
+ *  of the form "no page here has the element it goes on" goes stale silently
+ *  the day a page grows that element, and the class is then undrawn on a real
+ *  page while this list still excuses it. So an entry carries `appearsOn`, the
+ *  attribute the bundle selects the element by, and `judgeH2` FAILS when any
+ *  built page carries it (`unstyledByDesignBreaches`). An entry without
+ *  `appearsOn` has no such guard and needs a reason that does not depend on
+ *  the pages at all.
  *
  *  In particular this is not the place to silence `.copybtn`, `.copied` and
  *  `.copyfailed`. See QUEUED-DECISIONS Q23: they are undrawn because of a
  *  defect, not because they were meant to be. */
-const UNSTYLED_BY_DESIGN = new Map([]);
+const UNSTYLED_BY_DESIGN = new Map([
+  [
+    "lm_tab_busy",
+    {
+      reason:
+        "set only by CodeTracer's shared Call Trace view, `setCalltraceTabBusy` in " +
+        "src/frontend/viewmodel/views/isonim_calltrace_view.nim (line 243 at the pin " +
+        "a7cddd8b; the bundle reaches it through `codetracer_ui_components`, beside the " +
+        "Embed SDK), on the tabs matching [data-ct-panel-content='Calltrace'], an " +
+        "attribute CodeTracer's GoldenLayout `markPanelTab` (ui/layout.nim) stamps; no " +
+        "BlockTracer page renders that attribute (client/src, client/hydrate, client/dist " +
+        "and client/dist-hydrated name it only in the vendored golden_layout.styl comment and that selector), so the call matches " +
+        "nothing; and the rule is dropped on purpose by " +
+        "client/src/components/ct_components_css.nim:600 (`Dropped`, with " +
+        "`@keyframes lm-tab-busy-pulse`: \"a static page has no panel that can become busy\")",
+      appearsOn: { attr: "data-ct-panel-content", value: "Calltrace" },
+    },
+  ],
+]);
 
 // ── The trees ──────────────────────────────────────────────────────────────
 
@@ -147,11 +179,39 @@ function readTreeFile(root, route, expectHttpStatus = 200) {
   return null;
 }
 
-/** The stylesheet the pages inline, taken from a BUILT page rather than from
- *  the Nim source: what matters is the bytes that reach the browser, and
- *  `styles.nim` + `debugger_css.nim` are concatenated by `layout.nim` at
- *  export time. Any built page carries the whole sheet. */
-function inlinedStylesheet(root) {
+/** The stylesheet a built page loads, resolved the way the browser resolves
+ *  it, taken from a BUILT page rather than from the Nim source: what matters is
+ *  the bytes that reach the browser, and `styles.nim` + `debugger_css.nim` are
+ *  concatenated by `layout.nim` at export time. Any built page carries the
+ *  whole sheet.
+ *
+ *  INLINE OR LINKED, AND THE PAGE SAYS WHICH. This read only an inline
+ *  `<style>`, and the pages stopped carrying one: a whole-site export calls
+ *  `layout.useExternalCss`, so every page links the content-addressed
+ *  `<link rel="stylesheet" href="/_a/<hash>.css">` instead. The regex then
+ *  matched nothing, H2 printed NOT RUN, NOT RUN exits 0, and the one assertion
+ *  that can see a class only the served build carries went silent while the CI
+ *  step that runs it stayed green (codetracer-pm issue 2026-11-26, "H2 never
+ *  runs since the stylesheet left the page"). So both delivery forms are read
+ *  here, and their CSS is concatenated in document order, as the cascade sees
+ *  it.
+ *
+ *  THREE ANSWERS, NOT TWO, because they mean different things:
+ *    * `null` — no built page in the tree, or no page carrying any stylesheet.
+ *      The question cannot be asked here: NOT RUN.
+ *    * `missing` non-empty — the page LINKS a sheet this tree does not hold
+ *      (absent, outside the tree, or on another origin). That is not "cannot
+ *      ask": the page a visitor loads would be unstyled, or styled by bytes
+ *      this check cannot read, so H2 FAILS and names the href.
+ *    * otherwise `css` is the sheet, and `from` names every file it came from.
+ *
+ *  The page read is the tree's root `index.html` when it carries a sheet, then
+ *  the first such page in a sorted walk, so the answer does not depend on
+ *  directory-listing order. */
+export function pageStylesheet(root) {
+  const pages = [];
+  const rootIndex = join(root, "index.html");
+  if (isFile(rootIndex)) pages.push(rootIndex);
   const stack = [root];
   while (stack.length) {
     const dir = stack.pop();
@@ -161,17 +221,100 @@ function inlinedStylesheet(root) {
     } catch {
       continue;
     }
+    entries.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
     for (const e of entries) {
       const p = join(dir, e.name);
       if (e.isDirectory()) stack.push(p);
-      else if (e.name === "index.html") {
-        const html = readFileSync(p, "utf8");
-        const m = html.match(/<style>([\s\S]*?)<\/style>/);
-        if (m) return { css: m[1], from: p };
-      }
+      else if (e.name === "index.html" && p !== rootIndex) pages.push(p);
     }
   }
+  for (const page of pages) {
+    const sheet = stylesheetOfPage(root, page, readFileSync(page, "utf8"));
+    if (sheet) return sheet;
+  }
   return null;
+}
+
+function isFile(p) {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** The stylesheet ONE page loads: its inline `<style>` blocks and the targets
+ *  of its `<link rel="stylesheet">` elements, in document order. `null` when the
+ *  page carries neither. Exported for the self-test. */
+export function stylesheetOfPage(root, pagePath, html) {
+  const parts = [];
+  const from = [];
+  const missing = [];
+  // One pass over both element kinds keeps document order. Attributes are
+  // matched by name, not position, so an attribute-order change in the SSR
+  // codegen does not read as "the page stopped linking its sheet".
+  const tagRe = /<style\b[^>]*>([\s\S]*?)<\/style\s*>|<link\b([^>]*)>/gi;
+  for (const m of html.matchAll(tagRe)) {
+    if (m[1] !== undefined) {
+      parts.push(m[1]);
+      from.push(pagePath);
+      continue;
+    }
+    const attrs = m[2];
+    const rel = attrValue(attrs, "rel");
+    if (!rel || !rel.toLowerCase().split(/\s+/).includes("stylesheet")) continue;
+    const href = attrValue(attrs, "href");
+    if (href === null || href === "") {
+      missing.push({ href: href ?? "", why: "the <link rel=stylesheet> has no href" });
+      continue;
+    }
+    const target = resolveHrefInTree(root, pagePath, href);
+    if (target.error) {
+      missing.push({ href, why: target.error });
+      continue;
+    }
+    if (!isFile(target.path)) {
+      missing.push({ href, why: `no file at ${target.path}` });
+      continue;
+    }
+    parts.push(readFileSync(target.path, "utf8"));
+    from.push(target.path);
+  }
+  if (!parts.length && !missing.length) return null;
+  return { css: parts.join("\n"), from, page: pagePath, missing };
+}
+
+function attrValue(attrs, name) {
+  const m = attrs.match(
+    new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\`]+))`, "i"),
+  );
+  if (!m) return null;
+  return m[1] ?? m[2] ?? m[3];
+}
+
+/** Where a static server rooted at `root` finds `href`, requested from
+ *  `pagePath`. A root-relative href resolves against the tree root (the site
+ *  is served from `/`), a relative one against the page's directory; the query
+ *  and fragment are not part of the file. Anything on another origin, or that
+ *  climbs out of the tree, is not a file this tree holds. */
+function resolveHrefInTree(root, pagePath, href) {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(href) || href.startsWith("//")) {
+    return { error: "it is on another origin, so this tree cannot show what it draws" };
+  }
+  let path = href.split(/[?#]/)[0];
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    return { error: "its path is not valid percent-encoding" };
+  }
+  const rootAbs = resolvePath(root);
+  const target = path.startsWith("/")
+    ? resolvePath(rootAbs, "." + path)
+    : resolvePath(dirname(resolvePath(pagePath)), path);
+  if (target !== rootAbs && !target.startsWith(rootAbs + sep)) {
+    return { error: `it resolves to ${target}, outside the tree at ${rootAbs}` };
+  }
+  return { path: target };
 }
 
 /** Class literals the SHIPPED bundle adds to the document.
@@ -324,6 +467,165 @@ export function readMap() {
 // the hydrated arm's, because both renderers need both sets and a second copy
 // of either is how they would drift. This module decides WHICH one applies.
 
+// ── H2 ─────────────────────────────────────────────────────────────────────
+
+/** Every `UNSTYLED_BY_DESIGN` entry whose `appearsOn` attribute a built page
+ *  carries: the condition under which "this class needs no rule" stops being
+ *  true. Every `*.html` file under each of `roots` is read, since one page
+ *  growing the element is enough. The attribute is matched inside a tag, by
+ *  name case-insensitively, with the value double-, single- or un-quoted, so a
+ *  selector spelling the same pair (`[data-ct-panel-content='Calltrace']` in an
+ *  inline script or style) is not a page carrying it.
+ *
+ *  Returns `{ pagesRead, breaches: [{ cls, attr, value, pages }] }`. Exported
+ *  for the self-test. */
+export function unstyledByDesignBreaches(roots, unstyledByDesign) {
+  const guarded = [...unstyledByDesign].filter(([, e]) => e && e.appearsOn);
+  const pages = [];
+  if (guarded.length) {
+    for (const root of roots) {
+      const stack = [root];
+      while (stack.length) {
+        const dir = stack.pop();
+        let entries;
+        try {
+          entries = readdirSync(dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const e of entries) {
+          const p = join(dir, e.name);
+          if (e.isDirectory()) stack.push(p);
+          else if (e.name.endsWith(".html")) pages.push(p);
+        }
+      }
+    }
+    pages.sort();
+  }
+  const esc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const breaches = [];
+  const tests = guarded.map(([cls, { appearsOn: { attr, value } }]) => ({
+    cls,
+    attr,
+    value,
+    re: new RegExp(
+      `<[a-z][^>]*?\\s${esc(attr)}\\s*=\\s*(?:"${esc(value)}"|'${esc(value)}'|${esc(value)}(?=[\\s/>]))`,
+      "i",
+    ),
+    pages: [],
+  }));
+  for (const page of pages) {
+    const html = readFileSync(page, "utf8");
+    for (const t of tests) if (t.re.test(html)) t.pages.push(page);
+  }
+  for (const t of tests) {
+    if (t.pages.length) breaches.push({ cls: t.cls, attr: t.attr, value: t.value, pages: t.pages });
+  }
+  return { pagesRead: pages.length, breaches };
+}
+
+/** H2's verdict over one built tree and one bundle, with no other inputs, so
+ *  the self-test (`check-hydration-divergence-selftest.mjs`) can drive every
+ *  arm over trees it writes itself.
+ *
+ *  `verdict` is `"pass"`, `"fail"` or `"not-run"`; `failure` is the sentence
+ *  for a FAIL; `lines` are what the console prints otherwise. */
+export function judgeH2({
+  sheetRoot,
+  bundleJs,
+  hydrateNim,
+  displayRoot = "",
+  unstyledByDesign = UNSTYLED_BY_DESIGN,
+  pageRoots = [sheetRoot],
+}) {
+  const show = (p) =>
+    displayRoot && p.startsWith(displayRoot + sep) ? p.slice(displayRoot.length + 1) : p;
+  const lines = [];
+  const sheet = pageStylesheet(sheetRoot);
+  if (!sheet) {
+    lines.push(
+      `~ H2  NOT RUN — no built page under ${show(sheetRoot)} carries a stylesheet ` +
+        `(neither an inline <style> nor a <link rel="stylesheet">)`,
+    );
+    return { verdict: "not-run", lines, failure: null };
+  }
+  if (sheet.missing.length) {
+    // A page that links a sheet the tree does not hold is a page a visitor
+    // loads unstyled. That is a finding about the product, not a precondition
+    // this checkout lacks, so it is a FAIL and never folded into NOT RUN.
+    return {
+      verdict: "fail",
+      lines,
+      failure:
+        `H2: ${show(sheet.page)} links ${sheet.missing.length} stylesheet(s) the built ` +
+        `tree does not hold: ` +
+        sheet.missing.map((m) => `"${m.href}" (${m.why})`).join("; ") +
+        `. A visitor would load that page without them, and H2 cannot say what they draw`,
+    };
+  }
+  const { literals, computed } = classesAddedByBundle(bundleJs);
+  const ternary = classesAddedByTernary(hydrateNim);
+  const all = [...new Set([...literals, ...ternary])].sort();
+  const undrawnAll = all.filter((c) => !stylesheetDrawsClass(sheet.css, c));
+  const undrawn = undrawnAll.filter((c) => !unstyledByDesign.has(c));
+  const excused = undrawnAll.filter((c) => unstyledByDesign.has(c));
+  // The excuses are re-checked on every run: an entry whose element a built
+  // page now carries is a class undrawn on that page, which is the failure
+  // above wearing a reason.
+  const guard = unstyledByDesignBreaches(pageRoots, unstyledByDesign);
+  const failures = [];
+  if (undrawn.length) {
+    failures.push(
+      `H2: the hydration bundle adds ${undrawn.length} class(es) the shipped ` +
+        `stylesheet has no rule for: ${undrawn.map((c) => "." + c).join(", ")}. ` +
+        `These exist only on the build a visitor loads, so no capture and no ` +
+        `reviewer can see them. Draw them, or list them in UNSTYLED_BY_DESIGN ` +
+        `with the reason they need no rule`,
+    );
+  }
+  for (const b of guard.breaches) {
+    failures.push(
+      `H2: .${b.cls} is in UNSTYLED_BY_DESIGN because no page carries ` +
+        `${b.attr}="${b.value}", but ${b.pages.length} built page(s) do: ` +
+        `${b.pages.slice(0, 3).map(show).join(", ")}${b.pages.length > 3 ? ", …" : ""}. ` +
+        `The bundle can now put .${b.cls} on a visitor's page with no rule to ` +
+        `draw it. Draw it, or take the element off the page`,
+    );
+  }
+  const failure = failures.length ? failures.join("; ") : null;
+  if (!failure) {
+    lines.push(
+      `✓ H2  ${all.length} class(es) added by the bundle, ` +
+        (excused.length ? `${all.length - excused.length} ` : `every one `) +
+        `drawn by the stylesheet ${show(sheet.page)} loads ` +
+        `(${sheet.from.map(show).join(", ")})` +
+        (excused.length ? `, ${excused.length} unstyled by design` : ""),
+    );
+    for (const c of excused) {
+      const e = unstyledByDesign.get(c);
+      const reason = typeof e === "string" ? e : e?.reason;
+      const guardNote = e?.appearsOn
+        ? ` [guarded: no built page carries ${e.appearsOn.attr}="${e.appearsOn.value}", ` +
+          `${guard.pagesRead} page(s) read under ${pageRoots.map(show).join(", ")}]`
+        : " [unguarded]";
+      lines.push(`  · .${c} unstyled by design: ${reason}${guardNote}`);
+    }
+  }
+  // Always reported when there are any. A class name this scan cannot read
+  // is a class the stylesheet cannot be checked against, so the number of
+  // them is the honest measure of how much H2 does NOT cover — and a silent
+  // zero-coverage scan that prints a tick is the failure this whole file is
+  // about.
+  if (computed) {
+    lines.push(
+      `  · ${computed} computed classList.add call(s) in the bundle; ` +
+        `${ternary.length} name(s) recovered from the source's ternaries ` +
+        `(${ternary.map((c) => "." + c).join(", ") || "none"})`,
+    );
+  }
+  return { verdict: failure ? "fail" : "pass", lines, failure };
+}
+
 // ── Run ────────────────────────────────────────────────────────────────────
 
 function main(argv) {
@@ -428,50 +730,21 @@ function main(argv) {
         `  ~ H2 read the stylesheet from ${DIST} — ${DIST_HYDRATED} is present but stale`,
       );
     }
-    const sheet = inlinedStylesheet(sheetRoot);
     if (bundleStale !== null) {
       out.push(`  ~ H2 could not judge the bundle's freshness (${bundleStale.why}): ${bundleStale.message}`);
     }
-    if (!sheet) {
-      notRun++;
-      out.push("~ H2  NOT RUN — no built page to read the inlined stylesheet from");
-    } else {
-      const js = readFileSync(BUNDLE, "utf8");
-      const { literals, computed } = classesAddedByBundle(js);
-      const ternary = classesAddedByTernary(
-        readFileSync(join(REPO_ROOT, "client", "hydrate", "hydrate.nim"), "utf8"),
-      );
-      const all = [...new Set([...literals, ...ternary])].sort();
-      const undrawn = all.filter(
-        (c) => !stylesheetDrawsClass(sheet.css, c) && !UNSTYLED_BY_DESIGN.has(c),
-      );
-      if (undrawn.length) {
-        failures.push(
-          `H2: the hydration bundle adds ${undrawn.length} class(es) the shipped ` +
-            `stylesheet has no rule for: ${undrawn.map((c) => "." + c).join(", ")}. ` +
-            `These exist only on the build a visitor loads, so no capture and no ` +
-            `reviewer can see them. Draw them, or list them in UNSTYLED_BY_DESIGN ` +
-            `with the reason they need no rule`,
-        );
-      } else {
-        out.push(
-          `✓ H2  ${all.length} class(es) added by the bundle, every one drawn by the ` +
-            `stylesheet at ${sheet.from.slice(REPO_ROOT.length + 1)}`,
-        );
-      }
-      // Always reported when there are any. A class name this scan cannot read
-      // is a class the stylesheet cannot be checked against, so the number of
-      // them is the honest measure of how much H2 does NOT cover — and a silent
-      // zero-coverage scan that prints a tick is the failure this whole file is
-      // about.
-      if (computed) {
-        out.push(
-          `  · ${computed} computed classList.add call(s) in the bundle; ` +
-            `${ternary.length} name(s) recovered from the source's ternaries ` +
-            `(${ternary.map((c) => "." + c).join(", ") || "none"})`,
-        );
-      }
-    }
+    const h2 = judgeH2({
+      sheetRoot,
+      // Every built tree present, not only the one the sheet came from: a
+      // page in either that grows an excused class's element voids the excuse.
+      pageRoots: [DIST, DIST_HYDRATED].filter((d) => existsSync(d)),
+      bundleJs: readFileSync(BUNDLE, "utf8"),
+      hydrateNim: readFileSync(join(REPO_ROOT, "client", "hydrate", "hydrate.nim"), "utf8"),
+      displayRoot: REPO_ROOT,
+    });
+    if (h2.verdict === "not-run") notRun++;
+    if (h2.failure) failures.push(h2.failure);
+    out.push(...h2.lines);
   }
 
   if (asJson) {
