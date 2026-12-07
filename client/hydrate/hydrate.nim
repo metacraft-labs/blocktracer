@@ -3033,6 +3033,30 @@ proc fitFileMenus(scope: Element; onlyIfOpen: bool) {.importjs: """
   ## Script-only, and that is complete rather than partial: without script the
   ## page is the served one, whose strip is at the top of its pane.
 
+proc bindFileMenuFit(root: Element) =
+  ## THE FILE MENU, fitted to its pane when it opens and again whenever the
+  ## pane under it moves (`fitFileMenus`). `change` is the toggle's own event,
+  ## fired synchronously inside the label's click, so the menu is never drawn
+  ## one frame at its unfitted height. `scroll` does not bubble, so it is
+  ## listened for in the CAPTURE phase on the root; the panes' own scrollers
+  ## are inside it. Delegated on the root, so it survives every re-render.
+  ##
+  ## BOUND BEFORE THE ENGINE IS ASKED FOR ANYTHING, not in `goLive`. The live
+  ## page is not the only one whose strip sits low in its pane: when the
+  ## engine misses `EngineDeadlineMs`, `fail` repaints the page, the Code pane
+  ## comes back unscrolled with the strip ~400 px down it, and the 396 px menu
+  ## opened 144 px past the pane's bottom at 1440x900 (measured on
+  ## `aztec-testnet-frames` 0x0a807e4e…, the 33-file FeeJuice bundle). Bound
+  ## only on the live path, that page had no fit at all, and journey 24's
+  ## served arm — which holds the engine, so the deadline fires under it on a
+  ## slow host — read it as "OUTSIDE the pane".
+  proc fitOnToggle(ev: Event) =
+    if closestFrom(ev, ".srcallt") != nil: fitFileMenus(root, onlyIfOpen = false)
+  proc fitOnMove(ev: Event) = fitFileMenus(root, onlyIfOpen = true)
+  root.addEventListener("change", fitOnToggle)
+  root.addEventListener("scroll", fitOnMove, true)
+  window.addEventListener("resize", fitOnMove)
+
 proc bindGestures(h: Hydration) =
   ## The controls and the navigation rows become real, once.
   ##
@@ -3064,19 +3088,9 @@ proc bindGestures(h: Hydration) =
   window.addEventListener("hashchange", proc(ev: Event) = openTargetedDocument())
   openTargetedDocument()
 
-  # THE FILE MENU, fitted to its pane when it opens and again whenever the
-  # pane under it moves (`fitFileMenus`). `change` is the toggle's own event,
-  # fired synchronously inside the label's click, so the menu is never drawn
-  # one frame at its unfitted height. `scroll` does not bubble, so it is
-  # listened for in the CAPTURE phase on the root; the panes' own scrollers
-  # are inside it.
-  let root = h.ui.root
-  proc fitOnToggle(ev: Event) =
-    if closestFrom(ev, ".srcallt") != nil: fitFileMenus(root, onlyIfOpen = false)
-  proc fitOnMove(ev: Event) = fitFileMenus(root, onlyIfOpen = true)
-  root.addEventListener("change", fitOnToggle)
-  root.addEventListener("scroll", fitOnMove, true)
-  window.addEventListener("resize", fitOnMove)
+  # The file menu is fitted to its pane by `bindFileMenuFit`, which `hydrate`
+  # binds before the engine is asked for anything: the menu is a control on
+  # every state of the page, not only on the live one.
 
   proc rowHandler(container: Element; selector: cstring) =
     container.addEventListener("click", proc(ev: Event) =
@@ -3784,6 +3798,11 @@ proc hydrate() =
 
   let ui = readUi()
   if ui.root == nil: return
+
+  # The file menu's fit needs no engine either, and every page below this
+  # point can show the menu — the unavailable one, the one whose engine misses
+  # its deadline, and the live one — so it is bound here, once.
+  bindFileMenuFit(ui.root)
 
   # §14.2's detection half, before a byte is fetched.
   let capability = detectCapability()
