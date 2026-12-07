@@ -94,6 +94,7 @@ import ./engine_transport
 import ./live_breakpoints
 import ./live_preferences
 import ./live_source
+import ./step_gate
 import ./session_project
 import ./session_watch
 
@@ -1580,6 +1581,11 @@ type
       ## engine's own words (`session_watch`). The engine deadline and every
       ## refusal sentence are read off it, so what the page says is what the
       ## messages showed. Fed until the session is live, and not after.
+    steps: StepGate
+      ## Toolbar clicks the SDK would have dropped, held until it can take
+      ## them, and the step requests on the wire that make it drop them. See
+      ## `step_gate` for the defect and `invoke` for the one place it is
+      ## consulted.
     stopped: bool            ## `fail` has been called; the session is over
       ## Read by ONE thing: the locals feed's re-render (`goLive`). A failure
       ## settles every request the transport was holding — `WorkerBackend`
@@ -2323,6 +2329,7 @@ proc fail(h: Hydration; reason: string) =
   ## position the engine reached, which is a real frame of this trace and is
   ## strictly more than the pre-hydration page had.
   h.stopped = true
+  h.steps.clear()
   if h.live:
     for b in h.ui.controls.querySelectorAll(".dcbtn"):
       b.classList.add("off")
@@ -2501,7 +2508,7 @@ proc onDapEvent(h: Hydration; event: JsonNode) =
   else:
     discard
 
-proc invoke(h: Hydration; action: DebugAction) =
+proc dispatch(h: Hydration; action: DebugAction) =
   ## A toolbar button, through the ViewModel that owns the move.
   ##
   ## `invokeToolbarStep` and not a hand-built DAP request: the VM is what knows
@@ -2551,6 +2558,39 @@ proc invoke(h: Hydration; action: DebugAction) =
     # about a position the session is leaving.
     h.continueAwaiting = false
   h.session.controls.invokeToolbarStep(toolbarActionId(action))
+
+proc vmAccepts(h: Hydration; action: DebugAction): bool =
+  ## Would `invokeToolbarStep` act on this now, as far as the VM's memos say?
+  ## The tracker half of the question is `StepGate.stepInFlight`.
+  canDo(h.session.controls, action)
+
+proc dispatchHeld(h: Hydration) =
+  ## The oldest held click, sent the moment the session can take it.
+  ##
+  ## Called after every worker payload is delivered, through `afterMs(0)`:
+  ## the response that retires a step settles its future inside `deliver`,
+  ## and the SDK's tracker forgets the step in that future's completion,
+  ## which is not guaranteed to have run when `deliver` returns. One
+  ## macrotask later it has. A payload that is not the last one simply finds
+  ## the session still busy and leaves the click held for the next.
+  if h.stopped or not h.steps.hasQueued: return
+  let (found, action) = h.steps.take(proc(a: DebugAction): bool = h.vmAccepts(a))
+  if found: h.dispatch(action)
+
+proc invoke(h: Hydration; action: DebugAction) =
+  ## A click (or chord) on a control the page drew live.
+  ##
+  ## HELD, NOT DROPPED, when the session cannot take it yet. The toolbar is
+  ## drawn at a render, and the engine's answers to the previous move keep
+  ## arriving after it: a click in that gap used to pass the page's check and
+  ## vanish inside the SDK (`step_gate`'s header has the measurement). A
+  ## control drawn live now always acts — immediately, or as soon as the move
+  ## before it has finished arriving.
+  let (now, heldId) = h.steps.offer(action, h.vmAccepts(action))
+  if now:
+    h.dispatch(action)
+  else:
+    afterMs(HeldClickMs, proc() = h.steps.expire(heldId))
 
 proc gotoTicks(h: Hydration; ticks: int; onRefused: proc() = nil;
                onSettled: proc() = nil) =
@@ -3705,6 +3745,7 @@ proc hydrate() =
   h.backend = newWorkerBackend(
     postProc = proc(messageJson: string) =
       if not h.live: h.watch.noteOutbound(messageJson)
+      h.steps.noteRequest(messageJson)
       postJson(messageJson),
     terminateProc = proc() = terminateWorker())
   h.backend.onControl(proc(message: JsonNode) = h.onControl(message))
@@ -3777,7 +3818,10 @@ proc hydrate() =
                        if not h.live and not h.stopped and
                           h.watch.noteInbound(raw):
                          h.refuse()
-                       h.backend.deliver(raw)):
+                       h.steps.noteAnswer(raw)
+                       h.backend.deliver(raw)
+                       if h.steps.hasQueued:
+                         afterMs(0, proc() = h.dispatchHeld())):
     # A synchronous construction failure — in practice §5.1's cross-origin
     # `SecurityError`. The URL is in the message the transport built, and it is
     # already on the page as `data-replay-engine`, so a reader can see which
