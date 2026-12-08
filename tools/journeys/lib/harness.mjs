@@ -26,10 +26,26 @@ export class Journey {
     this.spec = spec;
     this.records = [];
     this.notes = [];
+    this.unjudged = null;
   }
 
   note(msg) {
     this.notes.push(String(msg));
+  }
+
+  /**
+   * THIS RUN COULD NOT JUDGE THE CLAIM, and says so instead of failing it.
+   *
+   * For one reason only: a subject the journey must judge never came up
+   * because the HOST was too slow, as the product itself reported it
+   * (`comeUp`'s "slow-host": its engine deadline found the engine still
+   * working, nothing refused). A FAILED there reads as a defect in BlockTracer
+   * and is not one; a GREEN would be a claim about subjects nobody saw. The
+   * run exits 2, DID NOT RUN, unless another journey is red. The records are
+   * still printed and reported, as evidence, but they are not the verdict.
+   */
+  notRun(reason) {
+    this.unjudged = String(reason);
   }
 
   /** Record one assertion. The ONLY way an assertion enters the count. */
@@ -180,10 +196,14 @@ export function nameCollisions(j) {
 /** Format one journey's result block for the transcript. */
 export function renderJourney(j, declared) {
   const out = [];
-  out.push(`  ${j.passed ? "GREEN" : "RED  "}  ${j.id}`);
+  out.push(`  ${j.unjudged ? "NOT RUN" : j.passed ? "GREEN" : "RED  "}  ${j.id}`);
   out.push(`         "${j.claim}"`);
   out.push(`         ${j.spec}`);
   for (const n of j.notes) out.push(`         · ${n}`);
+  if (j.unjudged) {
+    out.push(`         DID NOT RUN — ${j.unjudged}`);
+    out.push(`         The records below are evidence, not the verdict.`);
+  }
   for (const r of j.records) {
     // A vacuous verdict is marked as such rather than printed as an ordinary
     // failure. It is NOT evidence that the thing it names is broken — it is

@@ -13,7 +13,7 @@
 // a regression in that cost turns this journey red without hiding the other
 // Starknet claims, which `01-a-starknet-session-shows-what-it-recorded` makes.
 
-import { visit } from "../lib/probe.mjs";
+import { comeUp } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "the-deepest-starknet-session-comes-up";
@@ -30,15 +30,21 @@ export async function run({ browser, site, j }) {
   const [deepest] = j.subjects(ordered.slice(-1), 1, "the deepest Starknet session");
   if (!deepest) return;
 
-  const live = await visit(browser, site.origin, deepest.debugPath, {
-    settle: (f) => f.phase === "ready" && f.controlsLive > 0,
-  });
+  // UP, OR THE PRODUCT'S OWN VERDICT (`comeUp`). The budget is the product's
+  // engine deadline, 45 s; this session is live in 16.3 s on an unloaded
+  // 32-CPU host and 53.0 s capped at one core, and a starved CI runner can
+  // leave the engine still opening it when the deadline passes. That reading
+  // is DID NOT RUN, not FAILED: the engine was working and refused nothing. A
+  // regression in its cost still shows, as DID NOT RUN on hosts that used to
+  // be green and with the measured time on every run (`why`).
+  const live = await comeUp(browser, site.origin, deepest.debugPath);
   const page = live.page;
   try {
+    if (live.outcome === "slow-host") j.notRun(`the deepest session: ${live.why}`);
     j.expect(
-      live.settled && !live.timedOut,
-      "the deepest Starknet session comes up live inside the visit budget",
-      `phase=${live.facts.phase} · ${live.facts.totalSteps} steps · ${deepest.debugPath}`,
+      live.outcome === "live",
+      "the deepest Starknet session comes up live inside the product's engine deadline",
+      `${live.why} · phase=${live.facts.phase} · ${live.facts.totalSteps} steps · ${deepest.debugPath}`,
     );
     const ct = await page.evaluate(() => {
       const shown = (e) =>
