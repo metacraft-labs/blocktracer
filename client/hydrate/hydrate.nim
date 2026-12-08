@@ -94,6 +94,7 @@ import ./engine_transport
 import ./live_breakpoints
 import ./live_preferences
 import ./live_source
+import ./step_gate
 import ./session_project
 import ./session_watch
 
@@ -1580,6 +1581,11 @@ type
       ## engine's own words (`session_watch`). The engine deadline and every
       ## refusal sentence are read off it, so what the page says is what the
       ## messages showed. Fed until the session is live, and not after.
+    steps: StepGate
+      ## Toolbar clicks the SDK would have dropped, held until it can take
+      ## them, and the step requests on the wire that make it drop them. See
+      ## `step_gate` for the defect and `invoke` for the one place it is
+      ## consulted.
     stopped: bool            ## `fail` has been called; the session is over
       ## Read by ONE thing: the locals feed's re-render (`goLive`). A failure
       ## settles every request the transport was holding — `WorkerBackend`
@@ -2323,6 +2329,7 @@ proc fail(h: Hydration; reason: string) =
   ## position the engine reached, which is a real frame of this trace and is
   ## strictly more than the pre-hydration page had.
   h.stopped = true
+  h.steps.clear()
   if h.live:
     for b in h.ui.controls.querySelectorAll(".dcbtn"):
       b.classList.add("off")
@@ -2365,7 +2372,6 @@ proc applyStop(h: Hydration; ticks: uint64; file: string; line: int) =
   # opened by its tab (`openedDoc`) is shown until the session steps, the way a
   # debugger follows execution.
   h.openedDoc = ""
-  h.session.applyPosition(ticks, file, line)
   # §6.3: "`t` updates on **every** navigation via `history.replaceState`".
   # The COORDINATE, so a share link from a hydrated session lands where the
   # session is rather than where it was served.
@@ -2383,8 +2389,20 @@ proc applyStop(h: Hydration; ticks: uint64; file: string; line: int) =
   # COMPOSED HERE, PUBLISHED BY THE PAINT. See `Hydration.pendingQuery`: the
   # path and the line are in hand at the stop and nowhere else, but the address
   # bar must not name a position the screen is not yet showing.
+  #
+  # AND COMPOSED BEFORE THE STORE MOVES, because the store moving can paint.
+  # `applyPosition` writes the position in one batch, and the batch's flush
+  # runs `goLive`'s re-render effect synchronously (it reads the stop loader's
+  # state, which the move changes). That paint draws the new `data-step` and
+  # mark. With the query composed after `applyPosition`, that paint published
+  # nothing and the address bar waited for `renderAfterMove`'s paint, which
+  # waits for the values: 72–579 ms on every step measured on
+  # `aztec-testnet-frames/0x00689495…`, plus however long the main thread is
+  # held in between (handling one 2.5 MB flow message held it 5–10 s there).
+  # Composed first, whichever paint shows the position also publishes it.
   h.pendingQuery = positionQuery(h.base.traceContentHash, int(ticks),
     (if file.len > 0 and line > 0: "src:" & file & ":" & $line else: ""))
+  h.session.applyPosition(ticks, file, line)
   h.renderAfterMove()
 
 proc requestPosition(h: Hydration) =
@@ -2501,7 +2519,7 @@ proc onDapEvent(h: Hydration; event: JsonNode) =
   else:
     discard
 
-proc invoke(h: Hydration; action: DebugAction) =
+proc dispatch(h: Hydration; action: DebugAction) =
   ## A toolbar button, through the ViewModel that owns the move.
   ##
   ## `invokeToolbarStep` and not a hand-built DAP request: the VM is what knows
@@ -2551,6 +2569,39 @@ proc invoke(h: Hydration; action: DebugAction) =
     # about a position the session is leaving.
     h.continueAwaiting = false
   h.session.controls.invokeToolbarStep(toolbarActionId(action))
+
+proc vmAccepts(h: Hydration; action: DebugAction): bool =
+  ## Would `invokeToolbarStep` act on this now, as far as the VM's memos say?
+  ## The tracker half of the question is `StepGate.stepInFlight`.
+  canDo(h.session.controls, action)
+
+proc dispatchHeld(h: Hydration) =
+  ## The oldest held click, sent the moment the session can take it.
+  ##
+  ## Called after every worker payload is delivered, through `afterMs(0)`:
+  ## the response that retires a step settles its future inside `deliver`,
+  ## and the SDK's tracker forgets the step in that future's completion,
+  ## which is not guaranteed to have run when `deliver` returns. One
+  ## macrotask later it has. A payload that is not the last one simply finds
+  ## the session still busy and leaves the click held for the next.
+  if h.stopped or not h.steps.hasQueued: return
+  let (found, action) = h.steps.take(proc(a: DebugAction): bool = h.vmAccepts(a))
+  if found: h.dispatch(action)
+
+proc invoke(h: Hydration; action: DebugAction) =
+  ## A click (or chord) on a control the page drew live.
+  ##
+  ## HELD, NOT DROPPED, when the session cannot take it yet. The toolbar is
+  ## drawn at a render, and the engine's answers to the previous move keep
+  ## arriving after it: a click in that gap used to pass the page's check and
+  ## vanish inside the SDK (`step_gate`'s header has the measurement). A
+  ## control drawn live now always acts — immediately, or as soon as the move
+  ## before it has finished arriving.
+  let (now, heldId) = h.steps.offer(action, h.vmAccepts(action))
+  if now:
+    h.dispatch(action)
+  else:
+    afterMs(HeldClickMs, proc() = h.steps.expire(heldId))
 
 proc gotoTicks(h: Hydration; ticks: int; onRefused: proc() = nil;
                onSettled: proc() = nil) =
@@ -2938,6 +2989,85 @@ proc bindShortcuts(h: Hydration) =
     ev.preventDefault()
     h.invoke(action))
 
+proc fitFileMenus(scope: Element; onlyIfOpen: bool) {.importjs: """
+(function(scope, onlyIfOpen){
+  // A scroll fires this on every frame of a wheel gesture; with no menu open
+  // there is nothing to fit and nothing left bounded (`change` cleared it).
+  if (onlyIfOpen && !scope.querySelector(".srcallt:checked")) return;
+  var toggles = scope.querySelectorAll(".srcallt");
+  for (var i = 0; i < toggles.length; i++) {
+    var t = toggles[i];
+    var strip = t.parentElement;
+    var list = strip ? strip.querySelector(".srctabs") : null;
+    if (!list) continue;
+    // The stylesheet's cap first, so it is what is read and what a closed
+    // list is left with: the inline bound is only ever a tightening of it.
+    list.style.maxHeight = "";
+    if (!t.checked) continue;
+    var pane = t.closest(".lm_content");
+    if (!pane) continue;
+    var pr = pane.getBoundingClientRect();
+    // The pane's VISIBLE bottom: its content box, above a horizontal
+    // scrollbar if it has one.
+    var paneBottom = pr.top + pane.clientTop + pane.clientHeight;
+    var room = Math.floor(paneBottom - list.getBoundingClientRect().top);
+    var cap = parseFloat(getComputedStyle(list).maxHeight);
+    if (isFinite(cap) && cap <= room) continue;
+    list.style.maxHeight = Math.max(0, room) + "px";
+    // `max-height` bounds the content box; the list's padding and border are
+    // outside it. Measured, not computed, so the box model is not restated.
+    var over = list.getBoundingClientRect().bottom - paneBottom;
+    if (over > 0) list.style.maxHeight = Math.max(0, room - Math.ceil(over)) + "px";
+  }
+})(#, #)
+""".}
+  ## Bound every OPEN file menu in `scope` by the room its pane has below it.
+  ##
+  ## The menu is a CSS-only dropdown (`debugger_css`: `.srcallt:checked ~
+  ## .srctabs`, `position:absolute; top:100%`), capped at
+  ## `--bt-layout-tabmenu-max-height` — a share of the VIEWPORT, which is the
+  ## right cap while the strip sits at the top of its pane, which is where the
+  ## served page draws it. The live page does not always: on two chain captures
+  ## the session lands in an instruction listing below two source notices, the
+  ## pane is scrolled to it, and the strip sits 380 px down a 606 px pane. The
+  ## 352 px menu then opened 159 px past the pane's bottom edge, out of the pane
+  ## it belongs to and partly off the reader's screen (codetracer-pm
+  ## `2026-12-05-blocktracer-open-file-list-overflows-the-live-code-pane.md`).
+  ##
+  ## So the cap becomes the smaller of the token and the room left in the pane,
+  ## and the menu scrolls inside it — no file is removed, as D-11 requires of
+  ## the cap it tightens. It still opens DOWNWARD, over the source it lists:
+  ## opening upward would draw it over the notices, which is not what the menu
+  ## is for, and a strip with no room under it at all is a strip at the pane's
+  ## bottom edge, where the reader scrolls before they open anything.
+  ##
+  ## Script-only, and that is complete rather than partial: without script the
+  ## page is the served one, whose strip is at the top of its pane.
+
+proc bindFileMenuFit(root: Element) =
+  ## THE FILE MENU, fitted to its pane when it opens and again whenever the
+  ## pane under it moves (`fitFileMenus`). `change` is the toggle's own event,
+  ## fired synchronously inside the label's click, so the menu is never drawn
+  ## one frame at its unfitted height. `scroll` does not bubble, so it is
+  ## listened for in the CAPTURE phase on the root; the panes' own scrollers
+  ## are inside it. Delegated on the root, so it survives every re-render.
+  ##
+  ## BOUND BEFORE THE ENGINE IS ASKED FOR ANYTHING, not in `goLive`. The live
+  ## page is not the only one whose strip sits low in its pane: when the
+  ## engine misses `EngineDeadlineMs`, `fail` repaints the page, the Code pane
+  ## comes back unscrolled with the strip ~400 px down it, and the 396 px menu
+  ## opened 144 px past the pane's bottom at 1440x900 (measured on
+  ## `aztec-testnet-frames` 0x0a807e4e…, the 33-file FeeJuice bundle). Bound
+  ## only on the live path, that page had no fit at all, and journey 24's
+  ## served arm — which holds the engine, so the deadline fires under it on a
+  ## slow host — read it as "OUTSIDE the pane".
+  proc fitOnToggle(ev: Event) =
+    if closestFrom(ev, ".srcallt") != nil: fitFileMenus(root, onlyIfOpen = false)
+  proc fitOnMove(ev: Event) = fitFileMenus(root, onlyIfOpen = true)
+  root.addEventListener("change", fitOnToggle)
+  root.addEventListener("scroll", fitOnMove, true)
+  window.addEventListener("resize", fitOnMove)
+
 proc bindGestures(h: Hydration) =
   ## The controls and the navigation rows become real, once.
   ##
@@ -2968,6 +3098,10 @@ proc bindGestures(h: Hydration) =
     if h.everPainted: h.render()
   window.addEventListener("hashchange", proc(ev: Event) = openTargetedDocument())
   openTargetedDocument()
+
+  # The file menu is fitted to its pane by `bindFileMenuFit`, which `hydrate`
+  # binds before the engine is asked for anything: the menu is a control on
+  # every state of the page, not only on the live one.
 
   proc rowHandler(container: Element; selector: cstring) =
     container.addEventListener("click", proc(ev: Event) =
@@ -3676,6 +3810,11 @@ proc hydrate() =
   let ui = readUi()
   if ui.root == nil: return
 
+  # The file menu's fit needs no engine either, and every page below this
+  # point can show the menu — the unavailable one, the one whose engine misses
+  # its deadline, and the live one — so it is bound here, once.
+  bindFileMenuFit(ui.root)
+
   # §14.2's detection half, before a byte is fetched.
   let capability = detectCapability()
   if capability != ecReady:
@@ -3705,6 +3844,7 @@ proc hydrate() =
   h.backend = newWorkerBackend(
     postProc = proc(messageJson: string) =
       if not h.live: h.watch.noteOutbound(messageJson)
+      h.steps.noteRequest(messageJson)
       postJson(messageJson),
     terminateProc = proc() = terminateWorker())
   h.backend.onControl(proc(message: JsonNode) = h.onControl(message))
@@ -3777,7 +3917,10 @@ proc hydrate() =
                        if not h.live and not h.stopped and
                           h.watch.noteInbound(raw):
                          h.refuse()
-                       h.backend.deliver(raw)):
+                       h.steps.noteAnswer(raw)
+                       h.backend.deliver(raw)
+                       if h.steps.hasQueued:
+                         afterMs(0, proc() = h.dispatchHeld())):
     # A synchronous construction failure — in practice §5.1's cross-origin
     # `SecurityError`. The URL is in the message the transport built, and it is
     # already on the page as `data-replay-engine`, so a reader can see which

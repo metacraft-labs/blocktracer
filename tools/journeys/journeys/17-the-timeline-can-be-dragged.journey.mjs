@@ -65,7 +65,7 @@
 // performed no drags, and a `for` loop that threw on its first iteration is
 // exactly how a suite comes to perform none.
 
-import { visit, readFacts, waitForFacts } from "../lib/probe.mjs";
+import { visit, readFacts, waitForFacts, waitForLanding, gestureAnswered } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "the-timeline-can-be-dragged";
@@ -149,6 +149,9 @@ const readTrack = (page) =>
     const hit = document.elementFromPoint(cx, cy);
     return {
       present: true,
+      // The session's step, read in the SAME evaluate as the handle, so the two
+      // describe one paint (`steppingReadings`).
+      step: document.querySelector(".dbg")?.getAttribute("data-step") ?? null,
       rect: { x: r.left, y: r.top, w: r.width, h: r.height },
       ticks: ticks.length,
       // 1-based, matching the control's own numbering; 0 = no handle drawn.
@@ -415,21 +418,25 @@ async function drag(page, fraction, total) {
 async function steppingReadings(page, total, times = 4) {
   const out = [];
   for (let i = 0; i < times; i++) {
-    const before = await readFacts(page);
-    await page.click('.dcbtn[data-action="step-forward"]').catch(() => {});
-    const deadline = Date.now() + 20000;
-    while (Date.now() < deadline) {
-      const f = await readFacts(page);
-      if (f.step !== before.step) break;
-      await page.waitForTimeout(100);
-    }
-    const f = await readFacts(page);
+    // ATTRIBUTED, on a LIVE control. "`data-step` differs from before" was
+    // satisfied by a late answer to an earlier move (the landing, or a drag's
+    // superseded seek), and a click on an `.off` control is dropped. The click
+    // still swallows its own error: a step that does not move is a RESULT the
+    // CONTROL below counts (codetracer-pm
+    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    await gestureAnswered(
+      page,
+      () => page.click('.dcbtn[data-action="step-forward"]').catch(() => {}),
+      { budgetMs: 20000, url: false, control: "step-forward" },
+    );
+    // Step and handle from ONE evaluate: two reads let a paint fall between.
     const t = await readTrack(page);
+    const step = Number(t.step);
     out.push({
-      step: Number(f.step),
+      step,
       handleTick: t.handleTick,
-      want: tickFor(Number(f.step), total),
-      agrees: Math.abs(t.handleTick - tickFor(Number(f.step), total)) <= 1,
+      want: tickFor(step, total),
+      agrees: Math.abs(t.handleTick - tickFor(step, total)) <= 1,
     });
   }
   return out;
@@ -487,6 +494,11 @@ async function demoArm(browser, site, j, subject) {
     // `hydrate.markScrubberSeekable` adds the gesture on the one that can
     // honour it, after `goLive` has published the phase. Fixing one arm and
     // not its sibling is how this journey, 09 and 03 each went red twice.
+    //
+    // And the LANDING before the first gesture: `ready` precedes the landing's
+    // own answer, which could otherwise be taken for a gesture's (see
+    // `steppingReadings`).
+    await waitForLanding(page);
     await waitForFacts(page, (f) => f.timeline?.seekable === true, 8000);
     const t = await readTrack(page);
 
@@ -803,6 +815,14 @@ async function chainArm(browser, site, j, subject) {
     // The wait is for the condition the assertion is about, with the timeout
     // AS the failure — so a build that genuinely never marks the track still
     // reddens here, after 8s, with the same sentence.
+    //
+    // THE LANDING IS WAITED FOR BEFORE THE FIRST DRAG. A chain capture answers
+    // its landing in about nine seconds (`lastPositionTick`), after `ready`:
+    // the first drag's `before` was then still the served frame, and the
+    // landing's answer could arrive during the drag's settle and be read as its
+    // result. codetracer-pm
+    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md.
+    await waitForLanding(page);
     await waitForFacts(page, (f) => f.timeline?.seekable === true, 8000);
     const t = await readTrack(page);
     j.expect(

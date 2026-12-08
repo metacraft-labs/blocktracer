@@ -75,6 +75,7 @@
 // the commit message for the run.
 
 import { transactions } from "../lib/corpus.mjs";
+import { waitForSearchOutcome } from "../lib/probe.mjs";
 
 export const id = "a-searched-hash-reaches-its-transaction";
 export const claim =
@@ -82,6 +83,27 @@ export const claim =
 export const spec =
   "Page-Descriptions §11, §14; Search-And-Routing §2, §4, §5.4";
 export const assertions = 8;
+
+/**
+ * Wait for the search to reach its OUTCOME, then for a hit's arrival to load.
+ *
+ * This waited for the URL to leave `/search` and swallowed the timeout. A miss
+ * never navigates, so every miss spent the whole 15 s and then read the slot
+ * at whatever instant the budget ran out — on a slow index read, before the
+ * slot was written (codetracer-pm
+ * issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ * `waitForSearchOutcome` ends on either answer: the page left `/search`, or
+ * the slot carries a terminal state. A hit that navigated is then waited to
+ * `load`, so the page read below is the one it arrived at.
+ */
+async function searchOutcome(page) {
+  await waitForSearchOutcome(page, 15000);
+  if (!new URL(page.url()).pathname.startsWith("/search")) {
+    await page
+      .waitForURL((u) => !u.pathname.startsWith("/search"), { timeout: 15000 })
+      .catch(() => {});
+  }
+}
 
 /** Load a URL and give the page's own script time to answer. */
 async function open(browser, origin, path) {
@@ -94,21 +116,20 @@ async function open(browser, origin, path) {
 /**
  * Search `q` and report where the visitor ended up.
  *
- * The wait is on the URL LEAVING `/search/`, not on a selector and not on a
- * fixed sleep: resolution is a fan-out of conditional fetches, so its duration
- * is a property of the corpus. A query that resolves navigates; one that does
- * not stays, and staying is the answer for the miss cases rather than a
- * timeout to be swallowed. 15s is far above the §8 budget (two requests,
- * < 300ms p75) and far below anything that would mask a hang.
+ * The wait is on the search's OUTCOME (`searchOutcome`), not on a fixed
+ * sleep: resolution is a fan-out of conditional fetches, so its duration is a
+ * property of the corpus. A query that resolves navigates; one that does not
+ * stays and says so in its slot, and that terminal state is the answer for the
+ * miss cases rather than a timeout to be swallowed. 15s is far above the §8
+ * budget (two requests, < 300ms p75) and far below anything that would mask a
+ * hang.
  */
 async function search(browser, origin, q) {
   const v = await open(browser, origin, `/search/?q=${encodeURIComponent(q)}`);
   try {
-    await v.page
-      .waitForURL((u) => !u.pathname.startsWith("/search"), { timeout: 15000 })
-      .catch(() => {});
-    // The slot is read AFTER the navigation race so a miss, which never
-    // navigates, is read on the page that actually rendered it.
+    await searchOutcome(v.page);
+    // The slot is read AFTER the outcome so a miss, which never navigates, is
+    // read on the page that actually rendered it.
     const slot = await v.page.evaluate(() => {
       const el = document.getElementById("search-result");
       if (!el) return null;

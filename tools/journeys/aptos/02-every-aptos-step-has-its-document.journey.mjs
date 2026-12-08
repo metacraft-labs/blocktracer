@@ -28,8 +28,8 @@
 
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { visit, consoleMark, waitForConsoleLine, POSITION_ANSWERED, tickOf, waitForFacts }
-  from "../lib/probe.mjs";
+import { visit, consoleMark, waitForConsoleLine, POSITION_ANSWERED, tickOf, waitForFacts,
+  waitForLanding, waitForSharedView, SHARED_CALLTRACE } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "every-aptos-step-has-its-document";
@@ -152,7 +152,10 @@ export async function run({ browser, site, j }) {
     try {
       j.expect(live.settled && !live.timedOut,
         "LIVE: the session reached ready with live controls", `phase=${live.facts.phase}`);
-      // The engine's first stop arrives after `ready`; wait for a mark.
+      // The engine's first stop arrives after `ready`, and the served page already
+      // marks a row, so a mark alone does not say the landing has come: wait for its
+      // answer, painted (`waitForLanding`), and then for a mark.
+      await waitForLanding(live.page);
       let r = await live.page.evaluate(READ);
       for (let i = 0; i < 40 && r.marked !== 1; i++) {
         await live.page.waitForTimeout(250);
@@ -165,18 +168,62 @@ export async function run({ browser, site, j }) {
       // The live Call Trace renders a window of its rows, so the row is scrolled to:
       // the pane's own scroller is moved a screen at a time until a row naming the
       // frame's tick is in the DOM, as a visitor scrolling down to it would.
+      //
+      // A VISITOR LOOKS AT WHAT EACH SCROLL SHOWS BEFORE SCROLLING AGAIN, and so does
+      // this. The pane holds one section of the trace, and a scroll asks the engine
+      // for the section at the new offset; until it answers, the rows in the DOM are
+      // the previous section, translated to where they belong, above the visible
+      // area. Scrolling on a timer instead outran the engine on a loaded host
+      // (measured on gpu-server-002 at load 30–55, 5 of 8 runs red): the scroller
+      // passed the frame's offset (about row 76 of 278) at ~8 s while the first
+      // answer for any scroll came at ~12 s and was already for row ~180, so the
+      // row was never in the DOM (`row -1`); or a late section held it at index 7
+      // and the answer for the real offset removed it again before the click
+      // (`clicked null`, and a 30 s `scrollIntoViewIfNeeded` timeout).
+      //
+      // AND IT STARTS ONLY ONCE THE PANE HAS FOLLOWED THE LANDING. The first section
+      // answered for the landing's stop reveals the landing's call if the pane is
+      // scrolled away from it (`CalltraceVM`'s follow, once per stop), which would
+      // scroll it back to the top under the walk. A followed stop marks its row.
+      await waitForSharedView(live.page, `${SHARED_CALLTRACE}.event-selected`);
       let row = -1;
       for (let pass = 0; pass < 200 && row < 0; pass++) {
-        row = await live.page.evaluate((step) => {
-          const rows = [...document.querySelectorAll(".calltrace-call-line")];
-          const at = rows.findIndex((e) => e.getAttribute("data-rr-ticks") === String(step));
-          if (at >= 0) return at;
-          let sc = rows[0]?.parentElement;
-          while (sc && sc.scrollHeight <= sc.clientHeight + 1) sc = sc.parentElement;
-          if (sc) sc.scrollTop += Math.max(sc.clientHeight - 40, 40);
-          return -1;
+        // The section on screen covers the visible part of the scroller: its first
+        // row starts within a row of the top (the list sits 6 px inside the
+        // scroller's box, measured), and its last row reaches the bottom, or the end
+        // of the trace when the scroller is at its end (the slack is two rows'
+        // height). A stale section is far outside both: a screen or more above.
+        // Bounded: a section that never comes ends the walk and the assertion below
+        // says so.
+        const shown = await live.page.waitForFunction(() => {
+          const sc = document.querySelector(".isonim-calltrace .local-calltrace-view");
+          const rows = sc ? [...sc.querySelectorAll(".calltrace-call-line")] : [];
+          if (rows.length === 0) return false;
+          const box = sc.getBoundingClientRect();
+          const first = rows[0].getBoundingClientRect();
+          const last = rows[rows.length - 1].getBoundingClientRect();
+          const end = Math.min(box.bottom, box.top + sc.scrollHeight - sc.scrollTop);
+          return first.top <= box.top + first.height && last.bottom >= end - 2 * last.height;
+        }, null, { timeout: 20000, polling: 100 }).then(() => true, () => false);
+        if (!shown) {
+          j.note(`LIVE Call Trace walk ended at pass ${pass}: the pane did not show the ` +
+            "section it is scrolled to within 20 s");
+          break;
+        }
+        const step = await live.page.evaluate((tick) => {
+          const sc = document.querySelector(".isonim-calltrace .local-calltrace-view");
+          const rows = sc ? [...sc.querySelectorAll(".calltrace-call-line")] : [];
+          const at = rows.findIndex((e) => e.getAttribute("data-rr-ticks") === String(tick));
+          if (at >= 0) return { at, moved: false };
+          if (!sc || sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 1) return { at, moved: false };
+          sc.scrollTop += Math.max(sc.clientHeight - 40, 40);
+          return { at, moved: true };
         }, frame.step);
-        if (row < 0) await live.page.waitForTimeout(100);
+        row = step.at;
+        if (row < 0 && !step.moved) {
+          j.note(`LIVE Call Trace walk ended at pass ${pass}: the scroller is at the end of the trace`);
+          break;
+        }
       }
       j.expect(row >= 0, "LIVE: the Call Trace shows that frame's row",
         `step ${frame.step}, row ${row}`);

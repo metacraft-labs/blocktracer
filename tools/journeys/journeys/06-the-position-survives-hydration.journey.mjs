@@ -112,7 +112,7 @@
 // claim on the page, after a real bundle has run in a real browser, and the two
 // have already disagreed once about this exact control.
 
-import { visit, visitWithoutScript } from "../lib/probe.mjs";
+import { visit, visitWithoutScript, waitForLanding, waitForFacts } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 import { judgeFrame, FRAME_ASSERTIONS } from "../lib/frame.mjs";
 
@@ -258,15 +258,23 @@ async function hydratedArm(browser, site, j, subject, arm) {
       `${arm}: the session reached \`ready\` with live controls, so hydration ran`,
       `phase=${live.facts.phase} live=${live.facts.controlsLive} inert=${live.facts.controlsInert}`,
     );
-    j.countIs(
-      live.pageErrors.length,
-      0,
-      `${arm}: no uncaught page errors${
-        live.pageErrors.length ? `: ${live.pageErrors.join(" | ")}` : ""
-      }`,
-    );
 
-    judgeFrame(j, arm, live.facts);
+    // THE HYDRATED FRAME IS THE LANDING, PAINTED — not the facts at `ready`.
+    // `ready` is published with the controls, before the landing's own answer
+    // is rendered, so `live.facts` could still be the SERVED frame: "the
+    // position survives hydration" was then the served page judged under the
+    // hydrated label (codetracer-pm
+    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // Waited for: the landing's tick on `data-step` (`waitForLanding`), and the
+    // first live reveal (`data-reveal-seq`, which the exporter does not write),
+    // since "the marked line is on screen" is a statement about the scroll that
+    // reveal performs. Neither wait asks for the mark itself — that is the
+    // verdict — and both fall through on timeout so the judgement below reads
+    // what was there.
+    await waitForLanding(live.page);
+    const hydrated = (await waitForFacts(live.page, (f) => (f.revealSeq ?? 0) >= 1, 15000)).facts;
+
+    judgeFrame(j, arm, hydrated);
 
     // ── THE PLAYHEAD, ON BOTH FRAMES, UNGUARDED ────────────────────────────
     //
@@ -277,7 +285,7 @@ async function hydratedArm(browser, site, j, subject, arm) {
     // on this page, by this function, moments earlier. That is journey 02's
     // argument for the marked line, and the control it needs.
     judgePlayhead(j, `${arm}-SERVED`, served);
-    judgePlayhead(j, arm, live.facts);
+    judgePlayhead(j, arm, hydrated);
 
     // ── §7.0 ITSELF, AND IT IS NO LONGER AN IMPLICATION ───────────────────
     //
@@ -300,6 +308,16 @@ async function hydratedArm(browser, site, j, subject, arm) {
       `${arm}-SERVED: the pre-hydration frame marks the position, so hydration has something to keep`,
       `step ${served.step}/${served.totalSteps}, marked=${served.marked}, ` +
         `on screen=${served.markedShown}, line ${served.markedNumber} of ${served.markedDoc}`,
+    );
+
+    // Read LAST, so it covers the landing and its paint and not only the
+    // instant `ready` was published.
+    j.countIs(
+      live.pageErrors.length,
+      0,
+      `${arm}: no uncaught page errors${
+        live.pageErrors.length ? `: ${live.pageErrors.join(" | ")}` : ""
+      }`,
     );
   } finally {
     await live.page.close();
