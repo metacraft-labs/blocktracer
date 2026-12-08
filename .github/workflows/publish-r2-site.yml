@@ -305,25 +305,42 @@ jobs:
         run: |
           set -uo pipefail
           fail=0
+          # WHAT THE EDGE SERVED, on every read. A red read-back must say what the host answered,
+          # not only that it differed: PR #130's first cycle failed the notice check and the same
+          # check passed minutes later, and the log could not say what had been served. So each
+          # read is ONE request whose headers and body both land in files: the line printed
+          # describes the very response that was judged. Diagnostics only; nothing here retries.
+          tmp=$(mktemp -d "${RUNNER_TEMP:-/tmp}/readback.XXXXXX") || exit 1
+          trap 'rm -rf "$tmp"' EXIT
+          # get URL: fetch once into $tmp/h (headers) and $tmp/b (body); $code is the final status.
+          get() { : >"$tmp/h"; : >"$tmp/b"; code=$(curl -s -D "$tmp/h" -o "$tmp/b" -w '%{http_code}' "$1"); }
+          # hdr NAME: the last value of that response header (a proxy's CONNECT block comes first), or `-`.
+          hdr() { tr -d '\r' <"$tmp/h" | awk -v k="$1" 'index(tolower($0), k ":") == 1 { v = substr($0, length(k) + 2); sub(/^[ \t]+/, "", v) } END { print (v == "" ? "-" : v) }'; }
+          edge() { echo "status=$code cf-cache-status=$(hdr cf-cache-status) age=$(hdr age)"; }
           # WHICH BUILD THE HOST SERVES, first: on the shared preview host a 200 on every page is
           # also what the previous pull request's tree answers. The query string keeps an edge
           # cache from answering for the origin.
-          got=$(curl -s "https://$HOST/build-id.txt?run=$RUN_ID")
+          get "https://$HOST/build-id.txt?run=$RUN_ID"
+          echo "build-id.txt: $(edge) last-modified=$(hdr last-modified)"
+          got=$(cat "$tmp/b")
           want=$(cat site/build-id.txt)
           echo "serving:   $got"
           [ "$got" = "$want" ] || { echo "::error::$HOST does not serve this run's build-id.txt"; fail=1; }
           if [ "$EVENT" = pull_request ]; then
-            if curl -s "https://$HOST/?run=$RUN_ID" | grep -q "data-preview-pr=\"$PR\" data-preview-sha=\"$PR_SHA\""; then
+            get "https://$HOST/?run=$RUN_ID"
+            seen=$(grep -oE 'data-preview-pr="[^"]*" data-preview-sha="[^"]*"' "$tmp/b" | paste -sd ' ' -)
+            echo "/: $(edge) last-modified=$(hdr last-modified) notice-served=${seen:-<none>}"
+            if grep -q "data-preview-pr=\"$PR\" data-preview-sha=\"$PR_SHA\"" "$tmp/b"; then
               echo "preview notice: names #$PR at $PR_SHA"
             else
-              echo "::error::$HOST/ does not carry the notice naming #$PR at $PR_SHA"; fail=1
+              echo "::error::$HOST/ does not carry the notice naming #$PR at $PR_SHA (served: ${seen:-<none>})"; fail=1
             fi
           fi
           # Every page the staging read-back checks; this host serves the same flake target.
           for p in / /chains/ /ethereum-mainnet/ /ethereum-sepolia/ /solana-mainnet/ /starknet-mainnet/ /flow-mainnet/ /sui/ /aztec/ \
                    /registry/chains.v1.json /replay-engine/worker.js; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "https://$HOST$p")
-            echo "$code $p"; [ "$code" = 200 ] || fail=1
+            get "https://$HOST$p"
+            echo "$code $p cf-cache-status=$(hdr cf-cache-status) age=$(hdr age)"; [ "$code" = 200 ] || fail=1
           done
           # THE TRACED TRANSACTIONS and the container a debug page loads, checked by hash — a 200
           # on a page is not a trace. See r2-staging.yml for the provenance of each and for why
@@ -332,7 +349,8 @@ jobs:
           sep=/ethereum-sepolia/tx/0xd1cb815416be0a366e436cfba12bc145610fac1a635d29d85147252ea4fdcc97
           sol=/solana-mainnet/tx/21oYXApz8CkSt9NCv3LL1o1BBYEZqck34Adgk9sgj6suHm6jfR1FLvWrcpAx2TivZ7unwL7BSjPAHnz5JSSXNGQn
           for p in "$tx/" "$tx/debug/" "$sep/" "$sep/debug/" "$sol/" "$sol/debug/"; do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "https://$HOST$p"); echo "$code $p"; [ "$code" = 200 ] || fail=1
+            get "https://$HOST$p"
+            echo "$code $p cf-cache-status=$(hdr cf-cache-status) age=$(hdr age)"; [ "$code" = 200 ] || fail=1
           done
           ct=$(curl -s "https://$HOST$tx/debug/" | grep -oE '/t/[a-z0-9/]+/trace\.ct' | sed -n 1p)
           sum=$(curl -s -H 'Accept-Encoding: br' "https://$HOST$ct" | sha256sum | cut -c1-16)
