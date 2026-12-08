@@ -2372,7 +2372,6 @@ proc applyStop(h: Hydration; ticks: uint64; file: string; line: int) =
   # opened by its tab (`openedDoc`) is shown until the session steps, the way a
   # debugger follows execution.
   h.openedDoc = ""
-  h.session.applyPosition(ticks, file, line)
   # §6.3: "`t` updates on **every** navigation via `history.replaceState`".
   # The COORDINATE, so a share link from a hydrated session lands where the
   # session is rather than where it was served.
@@ -2390,8 +2389,20 @@ proc applyStop(h: Hydration; ticks: uint64; file: string; line: int) =
   # COMPOSED HERE, PUBLISHED BY THE PAINT. See `Hydration.pendingQuery`: the
   # path and the line are in hand at the stop and nowhere else, but the address
   # bar must not name a position the screen is not yet showing.
+  #
+  # AND COMPOSED BEFORE THE STORE MOVES, because the store moving can paint.
+  # `applyPosition` writes the position in one batch, and the batch's flush
+  # runs `goLive`'s re-render effect synchronously (it reads the stop loader's
+  # state, which the move changes). That paint draws the new `data-step` and
+  # mark. With the query composed after `applyPosition`, that paint published
+  # nothing and the address bar waited for `renderAfterMove`'s paint, which
+  # waits for the values: 72–579 ms on every step measured on
+  # `aztec-testnet-frames/0x00689495…`, plus however long the main thread is
+  # held in between (handling one 2.5 MB flow message held it 5–10 s there).
+  # Composed first, whichever paint shows the position also publishes it.
   h.pendingQuery = positionQuery(h.base.traceContentHash, int(ticks),
     (if file.len > 0 and line > 0: "src:" & file & ":" & $line else: ""))
+  h.session.applyPosition(ticks, file, line)
   h.renderAfterMove()
 
 proc requestPosition(h: Hydration) =
