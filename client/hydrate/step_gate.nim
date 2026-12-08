@@ -61,10 +61,20 @@ const
     ## by `tests/tdebugpanes.nim` rather than trusted.
 
   HeldClickMs* = 10_000
-    ## How long a held click waits for the session before it is let go.
+    ## How long a held click waits, WITH NO STEP IN FLIGHT, before it is let go.
     ##
-    ## A click is held only while a move is arriving, which on the slowest
-    ## engine measured is well under this. A click still held after it was made
+    ## While a step the page asked for is still unanswered the click waits for
+    ## it however long that takes: the engine is demonstrably working, and the
+    ## SDK would drop the click if it were sent. Measured with the replies
+    ## spaced 600 ms apart: the `next` from 8 to 671 is answered after 32
+    ## program-output events, ~20 s after its stop was painted, and a click
+    ## made at the stop lapsed at 10 s with its step never sent — journey 13's
+    ## walk "stopped advancing" there, which is how Z1's restore went red on a
+    ## slow runner. A fixed limit on that wait is a limit a slower engine
+    ## reaches; a click is never lost behind a move that is still arriving.
+    ## (A session that dies clears the gate in `hydrate.fail`.)
+    ##
+    ## What this limit is for is the other kind of hold. A click still held after it was made
     ## on a control the session cannot act on at all — a toolbar painted live
     ## a moment before the session reached a boundary — and firing it whenever
     ## the session next became able to would be a move nobody asked for at
@@ -140,12 +150,15 @@ proc offer*(g: var StepGate; action: DebugAction; vmAccepts: bool):
   g.queued.add (g.lastId, action)
   (false, g.lastId)
 
-proc expire*(g: var StepGate; heldId: int) =
-  ## Let a held click go, if it is still held. See `HeldClickMs`.
+proc expire*(g: var StepGate; heldId: int): bool =
+  ## `HeldClickMs` after a click was held: let it go, unless a step is still
+  ## in flight, in which case it stays held and this returns true — the caller
+  ## asks again `HeldClickMs` later. See `HeldClickMs`.
   for i, q in g.queued:
     if q.id == heldId:
+      if g.stepInFlight: return true
       g.queued.delete(i)
-      return
+      return false
 
 proc take*(g: var StepGate; vmAccepts: proc(a: DebugAction): bool):
     tuple[found: bool, action: DebugAction] =

@@ -112,14 +112,21 @@
 // claim on the page, after a real bundle has run in a real browser, and the two
 // have already disagreed once about this exact control.
 
-import { visit, visitWithoutScript, waitForLanding, waitForFacts } from "../lib/probe.mjs";
+import {
+  visit,
+  visitWithoutScript,
+  waitForLanding,
+  waitForFacts,
+  gestureAnswered,
+  SHARED_VIEW_MOUNT_MS,
+} from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 import { judgeFrame, FRAME_ASSERTIONS } from "../lib/frame.mjs";
 
 export const id = "position-survives-hydration";
 export const claim = "A visitor still sees the execution position after the session goes live.";
 export const spec = "Page-Descriptions.md §7.0 ('No state renders less than the pre-hydration page') — BlockTracer";
-export const assertions = 3 + 2 * (FRAME_ASSERTIONS + 7);
+export const assertions = 3 + 2 * (FRAME_ASSERTIONS + 11);
 export const needsEngine = true;
 
 /**
@@ -211,6 +218,48 @@ export async function run({ browser, site, j }) {
 
   await hydratedArm(browser, site, j, synthetic[0], "HYDRATED");
   await hydratedArm(browser, site, j, realCaptures[0], "HYDRATED-REAL");
+}
+
+/**
+ * The live call-trace row whose coordinate is step 0, or null.
+ *
+ * Waited for first: the live call trace replaces the served one only once its
+ * reply has frames, and journey 09 measured that arriving seconds after
+ * `ready` on a loaded runner. The row is located by its `data-step`, and the
+ * click goes to its `.call-text` link — the same target journey 09 presses.
+ */
+async function zeroRowOf(page) {
+  const CT_LIVE = ".calltrace-call-line";
+  // A shared row names its coordinate as `data-step` or `data-rr-ticks`
+  // (journey 09's `step(r)`), so both are read.
+  const stepOf = async (row) =>
+    (await row.getAttribute("data-step")) ?? (await row.getAttribute("data-rr-ticks"));
+  await page
+    .waitForFunction(
+      (sel) =>
+        [...document.querySelectorAll(sel)].some(
+          (r) => (r.getAttribute("data-step") ?? r.getAttribute("data-rr-ticks")) === "0",
+        ),
+      CT_LIVE,
+      { timeout: SHARED_VIEW_MOUNT_MS },
+    )
+    .catch(() => {});
+  const rows = page.locator(CT_LIVE);
+  const n = await rows.count();
+  for (let i = 0; i < n; i++) {
+    const row = rows.nth(i);
+    if ((await stepOf(row)) !== "0") continue;
+    await row.scrollIntoViewIfNeeded().catch(() => {});
+    if (!(await row.isVisible())) continue;
+    const link = row.locator(".call-text");
+    const target = (await link.count()) > 0 ? link.first() : row;
+    return {
+      index: i,
+      label: ((await row.textContent()) ?? "").trim().replace(/\s+/g, " ").slice(0, 60),
+      click: () => target.click(),
+    };
+  }
+  return null;
 }
 
 /**
@@ -309,6 +358,55 @@ async function hydratedArm(browser, site, j, subject, arm) {
       `step ${served.step}/${served.totalSteps}, marked=${served.marked}, ` +
         `on screen=${served.markedShown}, line ${served.markedNumber} of ${served.markedDoc}`,
     );
+
+    // ── AND AT STEP 0, WHICH NO LANDING REACHES ANY MORE ──────────────────
+    //
+    // The header's own lesson, applied to the arm that proves it: "when a fix
+    // turns on a comparison against a constant, that constant is the value the
+    // tests must include". `projectControls` stopped reading `step > 0` as
+    // "positioned", and `PH2/a-session-at-tick-zero-has-no-position-again`
+    // puts that sentinel back. It SURVIVED on every run since 2026-10-16,
+    // because by the time either reading above is taken the engine has
+    // answered with a step that is not 0 — measured today, step 5 of 1315 on
+    // the demo arm and step 1 of 790 on the chain arm. The two `step 0`
+    // landings this header records are gone (codetracer-pm
+    // issues/2026-12-07-blocktracer-hydration-moves-an-ordinary-visit-off-the-served-landing-position.md),
+    // and with them the only subject the sentinel was ever wrong on.
+    //
+    // So the session is TAKEN to step 0, by the gesture a visitor uses: the
+    // call-trace row whose `data-step` is 0 (the trace's first frame, which
+    // journey 09 also jumps to). The engine then reports 0 — a position, at
+    // the value the sentinel reads as silence — and the playhead is judged by
+    // the same function as both readings above: tick 1 of 48, 0 elapsed. The
+    // sentinel draws no playhead there at all.
+    //
+    // NOT the settle state `known-survivors.json` named as the closer — a
+    // reading held in the window between hydration and the engine's first
+    // answer. That window is milliseconds long and its length is the engine's,
+    // so a reading inside it is a race the harness would have to win by
+    // withholding replies; step 0 is a position the page keeps until it is
+    // moved, and the gesture that reaches it is one this suite already drives.
+    //
+    // The row and the answer are CONTROLS, asserted rather than assumed: a
+    // subject with no row at step 0, or a click the engine did not answer,
+    // would otherwise leave the playhead judged at the landing, where it is
+    // right with or without the defect.
+    const zeroRow = await zeroRowOf(live.page);
+    j.expect(
+      zeroRow !== null,
+      `${arm}-AT-STEP-0: CONTROL: a call-trace row on screen names step 0`,
+      zeroRow ? `row "${zeroRow.label}" at index ${zeroRow.index}` : "no live row names step 0",
+    );
+    const atZero = zeroRow
+      ? await gestureAnswered(live.page, () => zeroRow.click(), { budgetMs: 30000 })
+      : { tick: null, painted: false, facts: hydrated };
+    j.expect(
+      atZero.tick !== null && Number(atZero.tick) === 0 && atZero.painted &&
+        Number(atZero.facts.step) === 0,
+      `${arm}-AT-STEP-0: CONTROL: the engine answered the row and the page stands at step 0`,
+      `answered tick ${atZero.tick}, painted=${atZero.painted}, data-step ${atZero.facts.step}`,
+    );
+    judgePlayhead(j, `${arm}-AT-STEP-0`, atZero.facts);
 
     // Read LAST, so it covers the landing and its paint and not only the
     // instant `ready` was published.
