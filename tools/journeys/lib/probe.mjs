@@ -1337,10 +1337,28 @@ export async function waitForControl(page, action, budgetMs = SHARED_VIEW_MOUNT_
  * (the end of a trace) runs out its budget and returns `tick: null` with the
  * facts as they stand, so "did not move" stays a RESULT the caller judges.
  */
+/**
+ * The delay `JOURNEY_MESSAGE_GAP_MS` adds to an answer that is N replies long.
+ *
+ * A wall-clock budget written for unspaced replies is not a budget for spaced
+ * ones: the knob delays EVERY reply, so a gesture whose answer queues behind
+ * the move before it waits for that move's whole tail. Measured at 600 ms on
+ * the demo: the `next` from step 8 to 671 is answered behind 32 program-output
+ * events, ~20 s after its stop was painted, and a click made at that stop is
+ * (correctly) held by the page until then — longer than the 15 s a gesture had.
+ * The walk then read a held click as "the session stopped advancing", and the
+ * click fired afterwards, under the next reading. The budget grows by the delay
+ * the knob itself induces and by nothing else, so an unset knob leaves every
+ * budget exactly as it was.
+ */
+export const KNOB_REPLIES = 50;
+export const knobDelayMs = (replies = KNOB_REPLIES) =>
+  Math.max(0, Number(process.env.JOURNEY_MESSAGE_GAP_MS ?? "0") || 0) * replies;
+
 export async function gestureAnswered(
   page,
   act,
-  { budgetMs = 15000, paintMs = 8000, url = true, control = null } = {},
+  { budgetMs = 15000 + knobDelayMs(), paintMs = 8000, url = true, control = null } = {},
 ) {
   // `control`: the `data-action` the gesture drives. The product turns its
   // controls `.off` while a move is still being applied, and a click or chord
