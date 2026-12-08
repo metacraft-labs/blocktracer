@@ -531,6 +531,7 @@ async function main() {
   let browser = null;
   let failures = 0;
   let checks = 0;
+  let notRun = 0;
   const report = { artefact: site.root, hydrated: true, provenance: site.provenance, engine: site.engine, engineIdentity: engineId, bundleIdentity: bundleId, journeys: [] };
 
   try {
@@ -654,7 +655,21 @@ async function main() {
       console.log(renderJourney(j, declared));
       checks += j.total;
 
-      if (ledgered) {
+      // A miscounted or colliding journey is red even when unjudged: those are
+      // defects in the journey, and the host did not cause them.
+      if (j.unjudged && countOk && namesOk) {
+        // NOT a pass and NOT a failure: see `Journey.notRun`. Counted apart, so
+        // the run can exit 2 (DID NOT RUN) when nothing else is red.
+        notRun += 1;
+        report.journeys.push({
+          id: mod.id,
+          verdict: "not-run",
+          reason: j.unjudged,
+          assertions: j.total,
+          declared: declared ?? null,
+          records: j.records,
+        });
+      } else if (ledgered) {
         const entry = ledger[mod.id];
         if (green) {
           console.log(
@@ -724,7 +739,8 @@ async function main() {
 
   console.log(`${checks} assertion(s) across ${report.journeys.length} journey(s)`);
   console.log(
-    `  ${green} green, ${red} red, ${ledgeredRed} ledgered red, ${skipped} skipped`,
+    `  ${green} green, ${red} red, ${ledgeredRed} ledgered red, ${skipped} skipped` +
+      (notRun ? `, ${notRun} not run` : ""),
   );
 
   // ---- THE UNCAUGHT-ERROR GATE ------------------------------------------
@@ -790,6 +806,11 @@ async function main() {
   if (failures > 0) {
     console.log("RESULT: FAILED");
     process.exitCode = 1;
+    return;
+  }
+  if (notRun > 0) {
+    console.log(`RESULT: DID NOT RUN — ${notRun} journey(s) could not judge their subjects on this host`);
+    process.exitCode = 2;
     return;
   }
   console.log("  Every journey not in the ledger reaches its claim on the artefact CI");

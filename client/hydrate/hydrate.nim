@@ -3910,6 +3910,12 @@ proc hydrate() =
     let verdict = deadlineVerdict(h.watch, ReplayEngineBase, EngineDeadlineMs,
                                   totalSteps = h.base.controls.totalSteps)
     h.fail(verdict.sentence)
+    # The stage the deadline found, on the root beside the sentence. Only this
+    # path writes it, so its presence means "the page stopped waiting" and its
+    # value says whether anything had gone wrong (`osEngineNotLoaded`,
+    # `osRefused`) or the engine was still working when the time ran out.
+    # The journeys read it to tell a slow host from a broken session.
+    h.ui.root.setAttribute("data-engine-deadline-stage", ($verdict.stage).cstring)
     h.session.debugger.failStart(verdict.kind,
       "no answer within " & $EngineDeadlineMs & " ms (" & $verdict.stage & ")"))
 
