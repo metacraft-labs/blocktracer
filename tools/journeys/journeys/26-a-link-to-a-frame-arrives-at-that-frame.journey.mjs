@@ -72,7 +72,7 @@
  * spec: Debugger-Integration.md §6.0a, §6.3 — BlockTracer
  */
 
-import { visit } from "../lib/probe.mjs";
+import { visit, SHARED_VIEW_MOUNT_MS } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-link-to-a-frame-arrives-at-that-frame";
@@ -309,10 +309,28 @@ export async function run({ browser, site, j }) {
     // producer at 2.3–2.7 s. So the wait is for the producer to change, which is
     // the event actually being waited on — the same conflation, one pane over,
     // is what this whole journey was flapping on.
+    //
+    // AND FOR THE MARK, NOT ONLY THE ROWS. The live producer writes its rows
+    // first and the landing frame's mark after them (`selectLandingFrame`,
+    // `holdPinnedFrame`), so a read taken when the first rows appear can judge
+    // "exactly one row marked" before the mark has been written (codetracer-pm
+    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // Waited for: rows, one mark, and that mark on the named anchor. Bounded by
+    // the shared-view mount tolerance; on a timeout the last reading is kept,
+    // so the assertions below print what was there.
+    const deadline = Date.now() + SHARED_VIEW_MOUNT_MS;
     let live = await readLiveRows(opened.page);
-    for (let i = 0; i < 120 && live.rows.length === 0; i++) {
+    const arrived = (l) =>
+      l.rows.length > 0 && l.markedCount === 1 && l.rows[l.markedIndex]?.anchor === target.anchor;
+    // HELD, NOT GLIMPSED: the arrival must read true three polls running. A
+    // pin applied and then released (the SDK's follow re-marking the innermost
+    // frame a render later) shows the anchor for a moment, and a loop that
+    // stopped on the first matching sample would read that moment as green.
+    let held = arrived(live) ? 1 : 0;
+    while (held < 3 && Date.now() < deadline) {
       await opened.page.waitForTimeout(250);
       live = await readLiveRows(opened.page);
+      held = arrived(live) ? held + 1 : 0;
     }
     await opened.page.close();
     survived.push({ target, live });

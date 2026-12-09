@@ -782,6 +782,31 @@ type
     nextFrom*: int
     fromHeight*, toHeight*: int   ## the block range this page actually covers
 
+proc latestBlocks*(r: DataRoot, info: ChainInfo, n: int): seq[BlockRow] =
+  ## The newest `n` blocks, by count — for the chain overview, which is rewritten
+  ## on every publish and so is not on the list pages' grid.
+  let refs = blockRefsNewestFirst(info.store, info.session)
+  var indexed: seq[string]
+  for b in refs: indexed.add b.hash
+  for b in refs:
+    if result.len >= n: break
+    let d = readBlockDetail(r, info, b.hash)
+    result.add BlockRow(hash: d.hash, height: d.height, parentHash: d.parentHash,
+                        parentIndexed: d.parentHash in indexed,
+                        txCount: d.transactions.len)
+
+func gridTop*(height, size: int): int =
+  ## The top height of the grid cell holding `height`.
+  (height div size) * size + size - 1
+
+proc gridRange(refs: seq[BlockRef], fromHeight, size: int): tuple[lo, top: int] =
+  ## The heights a list page covers: from the head down to its cell's bottom for
+  ## the first page (`fromHeight < 0`), else exactly the cell `fromHeight` is in.
+  let top = if fromHeight >= 0: fromHeight
+            elif refs.len > 0: refs[0].height
+            else: -1
+  (lo: (max(top, 0) div size) * size, top: top)
+
 proc blocksFrom*(r: DataRoot, info: ChainInfo, fromHeight: int,
                  size = BlockPageSize): BlockPage =
   ## One page of blocks, walking backwards from `fromHeight` inclusive.
@@ -790,23 +815,30 @@ proc blocksFrom*(r: DataRoot, info: ChainInfo, fromHeight: int,
   ## asks for. Only the page's own block details are read — the ordering comes
   ## from the generation's height map, which is one object per epoch — so the
   ## cost of page N does not grow with N.
+  ##
+  ## ── ALIGNED CURSORS (Rendering-And-Delivery §4.4, amended 2026-12-03) ──
+  ##
+  ## Every page but the first covers ONE GRID CELL of heights,
+  ## `[k*size, k*size + size - 1]`, and is addressed by the cell's top, so
+  ## `/blocks/from/H` always has `H mod size == size - 1` and its content is
+  ## fixed once the chain has passed it. The first page runs from the head down
+  ## to the bottom of the head's cell. A cell with no indexed block is never
+  ## linked: `nextFrom` is the top of the next lower cell that has one.
   let refs = blockRefsNewestFirst(info.store, info.session)
   var indexed: seq[string]
   for b in refs: indexed.add b.hash
-  var taken = 0
+  let range = gridRange(refs, fromHeight, size)
   for b in refs:
-    if fromHeight >= 0 and b.height > fromHeight: continue
-    if taken < size:
-      let d = readBlockDetail(r, info, b.hash)
-      result.rows.add BlockRow(hash: d.hash, height: d.height,
-                               parentHash: d.parentHash,
-                               parentIndexed: d.parentHash in indexed,
-                               txCount: d.transactions.len)
-      inc taken
-    else:
+    if b.height > range.top: continue
+    if b.height < range.lo:
       result.hasMore = true
-      result.nextFrom = b.height
+      result.nextFrom = gridTop(b.height, size)
       break
+    let d = readBlockDetail(r, info, b.hash)
+    result.rows.add BlockRow(hash: d.hash, height: d.height,
+                             parentHash: d.parentHash,
+                             parentIndexed: d.parentHash in indexed,
+                             txCount: d.transactions.len)
 
 # ── transactions ─────────────────────────────────────────────────────────
 
@@ -1099,19 +1131,41 @@ proc txRow*(r: DataRoot, info: ChainInfo, hash: string): TxRow =
   if result.fromAddr.len == 0 and v.roles.len > 0:
     result.fromAddr = v.roles[0].address
 
+proc latestTxs*(r: DataRoot, info: ChainInfo, n: int): seq[TxRow] =
+  ## The newest transactions, whole blocks at a time until at least `n` — the
+  ## overview's count-based view, for the reason `latestBlocks` gives.
+  for b in blockRefsNewestFirst(info.store, info.session):
+    if result.len >= n: break
+    for h in readBlockDetail(r, info, b.hash).transactions:
+      result.add txRow(r, info, h)
+
 proc txsFrom*(r: DataRoot, info: ChainInfo, fromHeight: int,
               size = TxPageSize): TxPage =
   ## One page of transactions, in block order, walking backwards from
   ## `fromHeight` inclusive. Blocks are taken whole — see `TxPageSize`.
+  ##
+  ## ── ALIGNED TO THE BLOCK GRID (Rendering-And-Delivery §4.4) ────────────
+  ##
+  ## The same cells `blocksFrom` uses, so the cursor stays a block number
+  ## (Static-Site-Architecture §2.2) and a sealed page never changes: a page
+  ## holds EVERY transaction of the blocks in its cell, so its length varies,
+  ## bounded by `size` blocks times the chain's per-block maximum (225 on Aztec
+  ## mainnet). A cell whose blocks carry no transaction is never linked —
+  ## `nextFrom` skips to the top of the next lower cell that has one — so a
+  ## quiet stretch costs no empty pages.
   result.fromHeight = -1
   result.toHeight = -1
-  for b in blockRefsNewestFirst(info.store, info.session):
-    if fromHeight >= 0 and b.height > fromHeight: continue
-    if result.rows.len >= size:
-      result.hasMore = true
-      result.nextFrom = b.height
-      break
+  let refs = blockRefsNewestFirst(info.store, info.session)
+  let range = gridRange(refs, fromHeight, size)
+  for b in refs:
+    if b.height > range.top: continue
     let d = readBlockDetail(r, info, b.hash)
+    if b.height < range.lo:
+      if d.transactions.len > 0:
+        result.hasMore = true
+        result.nextFrom = gridTop(b.height, size)
+        break
+      continue
     if result.toHeight < 0: result.toHeight = d.height
     result.fromHeight = d.height
     for h in d.transactions:
@@ -1502,9 +1556,7 @@ proc addressSegmentPaths*(r: DataRoot, info: ChainInfo,
                                                   paths: seq[string]] =
   ## The generation's segment list for an address. ONE read, whatever the
   ## length of the history.
-  let res = info.store.getJson(
-    addressIndexPath(info.slug, info.generation, address,
-                     info.session.identifierEncoding))
+  let res = info.store.getJson(addressIndexPathFor(info.session, address))
   if not res.found:
     return (false,
       address & " has no history in generation " & info.generation &

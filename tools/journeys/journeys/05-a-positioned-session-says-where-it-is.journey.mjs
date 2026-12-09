@@ -48,6 +48,14 @@ export const claim =
 export const spec = "Page-Descriptions.md §7.0, §14.1a — BlockTracer";
 export const assertions = 7;
 
+/**
+ * The engine, held in flight (journey 26's `HOLD_ENGINE`), so the served frame
+ * is the state read and not a window to beat. The position facts (`v.facts`) and the statement are read in two evaluates; held, both are of the same rendering, where before the repaint could land between them. Read at `load` with nothing
+ * held, hydration repaints the panes from the live engine ~2.3–2.7 s later, and
+ * on a slow runner that repaint can overtake the read (codetracer-pm issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ */
+const HOLD_ENGINE = ["**/replay-engine/**"];
+
 export async function run({ browser, site, j }) {
   const all = await transactions(site.root);
   const sessions = all.filter((t) => landingOf(t.phase) === "session");
@@ -75,7 +83,7 @@ export async function run({ browser, site, j }) {
 
   const seen = [];
   for (const t of sessions) {
-    const v = await visit(browser, site.origin, t.debugPath);
+    const v = await visit(browser, site.origin, t.debugPath, { holdRoutes: HOLD_ENGINE });
     try {
       // "says where it is" — either mark, or statement. The statement is read as
       // RENDERED text and is required to name the step the session publishes,

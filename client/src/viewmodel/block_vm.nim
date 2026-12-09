@@ -19,7 +19,7 @@
 ## chain the generation indexed, and the two disagreeing is exactly the state a
 ## user needs to be told about rather than navigated through.
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
@@ -67,22 +67,26 @@ type
     degradation*: Memo[ChainDegradation]
 
 proc load*(vm: BlockVM; blockHash: string) =
-  vm.hash.val = blockHash
-  vm.loaded.val = true
-  if not vm.registry.hasSession.val:
-    vm.outcome.val = roNotFound
-    vm.reason.val = "no chain is open"
-    vm.detail.val = BlockDetail()
-    return
-  let r = blockDetail(vm.store, vm.registry.session.val, blockHash)
-  vm.outcome.val = r.outcome
-  case r.outcome
-  of roFound:
-    vm.detail.val = r.detail
-    vm.reason.val = ""
-  else:
-    vm.detail.val = BlockDetail()
-    vm.reason.val = r.reason
+  # One update: an observer never sees the new hash or outcome beside the
+  # previous block's detail. The body reads only signals, which are current
+  # inside a batch.
+  batch proc() =
+    vm.hash.val = blockHash
+    vm.loaded.val = true
+    if not vm.registry.hasSession.val:
+      vm.outcome.val = roNotFound
+      vm.reason.val = "no chain is open"
+      vm.detail.val = BlockDetail()
+      return
+    let r = blockDetail(vm.store, vm.registry.session.val, blockHash)
+    vm.outcome.val = r.outcome
+    case r.outcome
+    of roFound:
+      vm.detail.val = r.detail
+      vm.reason.val = ""
+    else:
+      vm.detail.val = BlockDetail()
+      vm.reason.val = r.reason
 
 proc createBlockVM*(store: ObjectStore; registry: ChainRegistryVM;
                     chain: ChainVM): BlockVM =

@@ -29,7 +29,7 @@
 // written here, because the defect that seeded this layer survived 115 cases
 // whose fixture supplied the position they asserted back.
 
-import { visit, readFacts } from "../lib/probe.mjs";
+import { visit, waitForLanding, gestureAnswered } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-recording-with-no-source-still-shows-its-instructions";
@@ -38,6 +38,9 @@ export const claim =
 export const spec = "Page-Descriptions.md §7.0, §14 — BlockTracer";
 export const assertions = 13;
 export const needsEngine = true;
+
+/** The replay engine, held in flight, so the page stays the SERVED frame. */
+const HOLD_ENGINE = ["**/replay-engine/**"];
 
 export async function run({ browser, site, j }) {
   const all = await transactions(site.root);
@@ -61,7 +64,16 @@ export async function run({ browser, site, j }) {
 
   const seen = [];
   for (const t of noSource) {
-    const v = await visit(browser, site.origin, t.debugPath);
+    // THE SERVED FRAME, HELD STILL. These counts are claims about the served
+    // frame (see 9. below), and they used to be read off an ordinary visit with
+    // no settle — while the bundle was booting and could repaint the pane
+    // between the facts `visit` returned and the pane read here, joining a step
+    // from one rendering to a marked row from another (codetracer-pm
+    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // The engine is now held in flight (journey 26's `HOLD_ENGINE`), so no
+    // stop is ever applied, and the step, the mark and the rows are read in ONE
+    // evaluate below.
+    const v = await visit(browser, site.origin, t.debugPath, { holdRoutes: HOLD_ENGINE });
     try {
       const pane = await v.page.evaluate(() => {
         const shown = (e) =>
@@ -72,7 +84,13 @@ export async function run({ browser, site, j }) {
         const cur = document.querySelector(".src.instr .srcline.cur");
         const caption = document.querySelector(".instrcap");
         const reason = document.querySelector(".srcnone .empty-overlay");
+        const root = document.querySelector(".dbg");
         return {
+          // The page's own account of where it is, from the SAME rendering as
+          // the rows and the mark below.
+          step: root?.getAttribute("data-step") ?? null,
+          totalSteps: root?.getAttribute("data-total-steps") ?? null,
+          marked: document.querySelectorAll(".srcline.cur").length,
           rowsShown: rows.length,
           // The rows' own text, so "shows a program counter" is judged on what
           // is painted rather than on a class being present.
@@ -90,7 +108,7 @@ export async function run({ browser, site, j }) {
           reasonText: shown(reason) ? (reason.innerText ?? "").trim() : "",
         };
       });
-      seen.push({ t, facts: v.facts, pane });
+      seen.push({ t, facts: pane, pane });
     } finally {
       await v.page.close();
     }
@@ -239,7 +257,11 @@ export async function run({ browser, site, j }) {
     // hydrated pane that marked nothing there would render less than the page it
     // replaced — which §7.0 forbids, and which is what happens if the engine's
     // zero-based tick is used as a step ordinal without conversion.
-    const before = live.facts;
+    //
+    // `before` is the LANDING, answered and painted (`waitForLanding`): the
+    // facts at `ready` can still be the served frame, and the landing's own late
+    // paint then passed for the step's.
+    const before = (await waitForLanding(live.page)).facts;
     j.countIs(
       before.marked,
       1,
@@ -248,16 +270,16 @@ export async function run({ browser, site, j }) {
       })`,
     );
 
-    await live.page.click('[data-action="step-forward"]');
-    // A predicate, never a sleep — journey 03's rule, for its reason: a step
-    // that moves nothing must time out with what it saw, not lose a race.
-    const deadline = Date.now() + 15000;
-    let after = before;
-    while (Date.now() < deadline) {
-      after = await readFacts(live.page);
-      if (after.step !== before.step || after.markedNumber !== before.markedNumber) break;
-      await live.page.waitForTimeout(200);
-    }
+    // THE STEP'S OWN ANSWER, attributed (`gestureAnswered`): a line repeating
+    // the tick the page already reported is a landing echo and does not end
+    // the wait, and the click waits for step-forward to be live, since a click
+    // on an `.off` control is dropped. A step that moves nothing times out and
+    // returns what it saw — journey 03's rule. The URL is not judged here.
+    const { facts: after } = await gestureAnswered(
+      live.page,
+      () => live.page.click('[data-action="step-forward"]'),
+      { url: false, control: "step-forward" },
+    );
     j.expect(
       after.markedNumber !== null && after.markedNumber !== before.markedNumber,
       "a step moves the mark to the next instruction",

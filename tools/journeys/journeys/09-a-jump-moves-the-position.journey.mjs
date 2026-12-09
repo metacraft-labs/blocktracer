@@ -80,11 +80,13 @@
 import {
   visit,
   readFacts,
-  consoleMark,
-  waitForConsoleLine,
-  POSITION_ANSWERED,
-  tickOf,
   waitForFacts,
+  gestureAnswered,
+  waitForLanding,
+  waitForShown,
+  urlNames,
+  SHARED_EVENTLOG,
+  SHARED_VIEW_MOUNT_MS,
 } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
@@ -283,63 +285,55 @@ const servedNavRows = (page, url) =>
   }, url);
 
 /**
- * Click, then wait for THE ENGINE TO ANSWER, then for the panes to carry it.
+ * Click, then wait for THE ENGINE TO ANSWER THIS CLICK, then for the panes AND
+ * the address bar to carry it.
  *
  * IT USED TO WAIT FOR THE DOM TO DIFFER, and journey 03's correction applies
  * unchanged: that cannot tell "the engine has not answered yet" from "the
- * engine answered and the jump landed where we already were" — a row for the
- * current position, a jump to the top of a range already at its top. The first
- * is a wait; the second is a RESULT. Treated alike, a no-move jump spun the
- * full 15s and handed back the reading it started with, so the journey judged a
- * stale `before` as an `after`.
+ * engine answered and the jump landed where we already were". The wait is "the
+ * engine answered this gesture"; whether anything moved is left to the
+ * assertions.
  *
- * `[PIPELINE] updateDebuggerPosition` is emitted on every stop whether or not
- * anything moved, and names the tick. The wait is now "the engine answered this
- * gesture"; whether anything moved is left to the assertions.
+ * ATTRIBUTED, AND THE URL BY ITS TICK (`gestureAnswered`). This took the FIRST
+ * `updateDebuggerPosition` after the click, and then waited for `urlQuery` to
+ * differ from `before`'s. Both can be satisfied by the LANDING rather than the
+ * jump: `ready` is published before the landing's own answer, so its late line
+ * was the "answer" and its late `t=` write (one paint after the panes,
+ * `Hydration.pendingQuery`) was the "advanced" coordinate — the CONTROL then
+ * passed on a click that had not been answered, and the verdicts read the
+ * landing (codetracer-pm issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ * Now a line repeating the tick the page already reported does not end the
+ * wait, and the address bar must name the answered tick (`urlNames`; step 0
+ * carries no `t=`, and this journey's call-trace target IS step 0).
+ *
+ * THIS CANNOT TURN A REAL DEFECT GREEN. A product that never writes the
+ * coordinate runs the bounded wait out and the CONTROL compares the queries
+ * exactly as before; an unanswered click returns the facts as they stand.
  */
-async function jump(page, index, selector, before) {
+async function jump(page, index, selector) {
   await page.evaluate(
     ({ sel, i }) => document.querySelectorAll(sel)[i].scrollIntoView({ block: "center" }),
     { sel: selector, i: index },
   );
-  const mark = consoleMark(page);
   // A shared call-trace row is a container whose link is `.call-text`; a
   // shared event-log row is itself the control (`role="button"`).
   const row = page.locator(selector).nth(index);
   const link = row.locator(".call-text");
-  await ((await link.count()) > 0 ? link.first() : row).click();
-  const answered = await waitForConsoleLine(page, POSITION_ANSWERED, {
-    sinceIndex: mark,
-    budgetMs: 15000,
-  });
-  const tick = tickOf(answered);
-  if (tick !== null) {
-    await waitForFacts(page, (f) => f.step === tick, 8000);
-  }
-  // AND THEN WAIT FOR THE URL, WHICH IS A SEPARATE WRITE FROM THE STEP.
-  //
-  // `before` was already threaded into this helper by all three call sites and
-  // never read — the wait it was passed for was never written. The two waits
-  // above settle the console line and the STEP; the history entry that carries
-  // the time coordinate is written by the app independently, so reading the
-  // facts straight after the step lands can observe the OLD query. That is
-  // exactly what `CONTROL: the … click reached the engine (the time coordinate
-  // advanced)` has been reporting intermittently: on #106 the event-log arm saw
-  // `?v=1&c=…:1 -> ?v=1&c=…:1`, on #111 BOTH arms saw an unchanged query
-  // (`?v=1&t=5&…:13` on both sides) — while the assertions straight after them
-  // passed, `data-step 5 -> 0` and the mark moving. The session HAD moved; only
-  // the read was early. #108, on the same subject bytes, was green.
-  //
-  // THIS CANNOT TURN A REAL DEFECT GREEN, which is the property that makes it
-  // the right fix. The assertion still compares `after.urlQuery` with
-  // `before.urlQuery`; a product that never writes the coordinate still reds,
-  // just after a bounded wait instead of a race. `waitForFacts` returns
-  // `{facts, reached}` and never throws, so a timeout stays a red assertion
-  // rather than becoming a thrown journey.
-  const want = before?.urlQuery;
-  if (want === undefined) return readFacts(page);
-  const settled = await waitForFacts(page, (f) => f.urlQuery !== want, 5000);
-  return settled.facts;
+  const target = (await link.count()) > 0 ? link.first() : row;
+  return (await gestureAnswered(page, () => target.click())).facts;
+}
+
+/**
+ * The LANDING, answered and painted in full — `data-step` at its tick and the
+ * address bar naming it — so a `before` taken from it is not overtaken by the
+ * landing's own late writes (`waitForLanding`; the `t=` follows one paint
+ * later). A landing whose URL never carries the tick falls through after the
+ * bounded wait, and the CONTROL that compares the queries judges what it sees.
+ */
+async function landed(page) {
+  const { tick } = await waitForLanding(page);
+  if (tick === null) return readFacts(page);
+  return (await waitForFacts(page, (f) => f.step === tick && urlNames(f, tick), 8000)).facts;
 }
 
 export async function run({ browser, site, j }) {
@@ -375,10 +369,9 @@ export async function run({ browser, site, j }) {
       "the session reached `ready` with live controls, so there are rows to click",
       `phase=${live.facts.phase} live=${live.facts.controlsLive}`,
     );
-    // A row click that threw inside the bundle would leave the panes standing and
-    // the page looking merely unresponsive; the page's own uncaught exceptions
-    // are the only record (probe.mjs's header, Traps §3).
-    j.countIs(live.pageErrors.length, 0, "no uncaught page errors while the session came up");
+    // The landing, painted, before anything here is read or clicked: `ready`
+    // is published with the controls, not with the landing's own answer.
+    await landed(page);
 
     // THE LIVE PATH RAN, AND THE EXPORT IS NOT ANSWERING FOR IT. See
     // `servedNavRows`. This is the assertion that would have failed for the
@@ -509,8 +502,11 @@ export async function run({ browser, site, j }) {
       ctTarget ? `row "${ctTarget.label}" names step ${ctTarget.step}` : "none found",
     );
 
-    const ctBefore = live.facts;
-    const ctAfter = ctTarget ? await jump(page, ctTarget.index, CT_LIVE, ctBefore) : ctBefore;
+    // RE-READ HERE, not `live.facts`: those were taken at `ready`, before the
+    // landing's own answer and up to a 45s call-trace wait ago, so "before" was
+    // the served frame and a landing still being painted counted as the jump.
+    const ctBefore = await readFacts(page);
+    const ctAfter = ctTarget ? await jump(page, ctTarget.index, CT_LIVE) : ctBefore;
 
     // CONTROL ON THE GESTURE. Not the verdict — the proof that the click reached
     // the engine, so that a red verdict below is a statement about the product
@@ -558,10 +554,10 @@ export async function run({ browser, site, j }) {
       return { ok: true, pane: pane.id };
     });
     // The shared Event Log view mounts when its tab is shown and draws its
-    // rows once it has measured its viewport, so wait for them, bounded.
-    await page
-      .waitForFunction((ev) => document.querySelectorAll(ev).length > 0, EV_LIVE, { timeout: 8000 })
-      .catch(() => {});
+    // rows once it has measured its viewport — ATTACHED rows are empty until
+    // then, so the wait is for one RENDERED, with the mount budget rather than
+    // 8s (a loaded runner mounts a shared view well after that).
+    await waitForShown(page, SHARED_EVENTLOG, SHARED_VIEW_MOUNT_MS);
 
     const ev = await readRows(page, EV_LIVE);
     j.atLeast(
@@ -629,7 +625,7 @@ export async function run({ browser, site, j }) {
     );
 
     const evBefore = await readFacts(page);
-    const evAfter = evTarget ? await jump(page, evTarget.index, EV_LIVE, evBefore) : evBefore;
+    const evAfter = evTarget ? await jump(page, evTarget.index, EV_LIVE) : evBefore;
 
     const survived = await page.evaluate(() => globalThis.__btDocumentToken ?? null);
     j.expect(
@@ -661,6 +657,13 @@ export async function run({ browser, site, j }) {
       "the event-log jump moved the mark, and it is on screen",
       `${positionOf(evBefore)} -> ${positionOf(evAfter)}, on screen=${evAfter.markedShown}`,
     );
+
+    // A row click that threw inside the bundle would leave the panes standing and
+    // the page looking merely unresponsive; the page's own uncaught exceptions
+    // are the only record (probe.mjs's header, Traps §3). Read LAST, so it
+    // covers the whole session — the landing and both jumps — and not only the
+    // instant `ready` was published.
+    j.countIs(live.pageErrors.length, 0, "no uncaught page errors while the session came up");
   } finally {
     await page.close();
   }
@@ -702,16 +705,10 @@ async function realArm(browser, site, j, subject) {
       "REAL: the session reached `ready` with live controls",
       `phase=${live.facts.phase} live=${live.facts.controlsLive}`,
     );
-    // Reworded rather than prefixed — see `nameCollisions` in lib/harness.mjs:
-    // an assertion whose text CONTAINS a sibling's disarms every mutation arm
-    // aimed at the shorter one.
-    j.countIs(
-      live.pageErrors.length,
-      0,
-      "REAL: the chain session came up with no uncaught page errors",
-    );
-
-    const before = await readFacts(page);
+    // `before` is the LANDING, answered and painted (`landed`): read straight
+    // after `ready` it could be the served frame, and the landing's late paint
+    // then passed for the jump.
+    const before = await landed(page);
     j.countIs(before.marked, 1, "REAL: exactly one line carries the position mark");
     j.expect(
       before.markedShown,
@@ -846,7 +843,7 @@ async function realArm(browser, site, j, subject) {
       target ? `row "${target.label}" names step ${target.step}` : "none found",
     );
 
-    const after = target ? await jump(page, target.index, NAV_LIVE, before) : before;
+    const after = target ? await jump(page, target.index, NAV_LIVE) : before;
     j.expect(
       after.urlQuery !== before.urlQuery,
       "REAL: CONTROL — the click reached the engine (the time coordinate advanced)",
@@ -903,9 +900,8 @@ async function realArm(browser, site, j, subject) {
       tab.click();
       return { ok: true, pane: pane.id };
     });
-    await page
-      .waitForFunction((ev) => document.querySelectorAll(ev).length > 0, EV_LIVE, { timeout: 8000 })
-      .catch(() => {});
+    // Rendered rows, within the mount budget — see the demo arm's same wait.
+    await waitForShown(page, SHARED_EVENTLOG, SHARED_VIEW_MOUNT_MS);
 
     const evReal = await readRows(page, EV_LIVE);
     j.note(
@@ -916,6 +912,16 @@ async function realArm(browser, site, j, subject) {
       evReal.shown,
       1,
       "REAL: the EVENT LOG has rows on screen too, and they are its own engine reply",
+    );
+
+    // Read LAST, so it covers the landing, the jump and the tab — see the demo
+    // arm. Reworded rather than prefixed — see `nameCollisions` in
+    // lib/harness.mjs: an assertion whose text CONTAINS a sibling's disarms
+    // every mutation arm aimed at the shorter one.
+    j.countIs(
+      live.pageErrors.length,
+      0,
+      "REAL: the chain session came up with no uncaught page errors",
     );
   } finally {
     await page.close();

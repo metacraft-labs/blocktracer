@@ -21,6 +21,51 @@ import ./paths
 import ./decode
 import ./session
 
+# ---------------------------------------------------------------------------
+# Generation-scoped objects a root LISTS, possibly under an earlier generation
+# (Static-Site-Architecture §2.1, amended 2026-12-02). A reader resolves them
+# through the listing and falls back to the computed per-generation path, which
+# is where every generation published before the amendment keeps them.
+# ---------------------------------------------------------------------------
+
+proc addressIndexPathFor*(session: ChainSession, address: string): string =
+  ## The address index this generation lists for `address`, or — for a root
+  ## that lists none for it — the path it would have under this generation.
+  result = listedAddressIndexPath(session.root.addrPaths, session.chain, address,
+                                  session.identifierEncoding)
+  if result.len == 0:
+    result = addressIndexPath(session.chain, session.generation, address,
+                              session.identifierEncoding)
+
+proc readTxState*(store: ObjectStore, session: ChainSession, txHash: string,
+                  height = -1): JsonResponse =
+  ## The `{canonical, finality, …}` state of one transaction in this generation.
+  ##
+  ## When the root lists per-epoch shards, the transaction's shard is the one
+  ## for `epochOf(height)`; a caller that does not know the height lets this
+  ## read the transaction's facts for it (one read). Otherwise the
+  ## per-transaction object, as every older generation publishes it.
+  var shards = initTable[int, string]()
+  for p in session.root.txstatePaths:
+    let e = txStateShardEpoch(p)
+    if e >= 0: shards[e] = p
+  if shards.len > 0:
+    var h = height
+    if h < 0:
+      let f = store.getJson(txFactsPath(session.chain, txHash, session.identifierEncoding))
+      if f.found and f.error.len == 0 and f.node.kind == JObject:
+        let o = f.node{"order"}
+        if o != nil and o.kind == JObject: h = o{"height"}.getInt(-1)
+    if h >= 0 and epochOf(h) in shards:
+      let s = store.getJson(shards[epochOf(h)])
+      if not s.found or s.error.len > 0: return s
+      let key = txStateKey(session.identifierEncoding, txHash)
+      let st = s.node{"states"}{key}
+      if st == nil or st.kind != JObject: return JsonResponse(found: false)
+      return JsonResponse(found: true, node: st)
+  store.getJson(txStatePath(session.chain, session.generation, txHash,
+                            session.identifierEncoding))
+
 type
   ReadOutcome* = enum
     roFound = "found"
@@ -244,7 +289,8 @@ proc transaction*(store: ObjectStore, session: ChainSession,
   except ContractDecodeError as e:
     return TransactionResult(outcome: roMalformed, reason: e.msg)
 
-  let st = store.getJson(txStatePath(session.chain, session.generation, txHash, session.identifierEncoding))
+  let st = store.readTxState(session, txHash,
+    if v.facts.order.kind == tokBlockIndex: v.facts.order.obHeight else: -1)
   if st.found and st.error.len == 0 and st.node.kind == JObject:
     v.hasState = true
     v.canonical = st.node{"canonical"}.getBool

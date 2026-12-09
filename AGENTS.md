@@ -27,8 +27,8 @@ flake-pinned `wrangler pages deploy`:
 |--------|---------------|---------------|
 | `live` | `blocktracer` | — (production) |
 | `staging` | — (served from R2 at `staging.blocktracer.org` by `r2-staging.yml`; the `blocktracer-staging` Pages deploy was retired 2026-10-25) | — |
-| `dev` | `blocktracer-dev` | — |
-| any PR | `blocktracer-dev` | `<head-ref>.blocktracer-dev.pages.dev` |
+| `dev` | — (served from R2 at `dev.blocktracer.org`, bucket `blocktracer-dev`, by `deploy.yml` → `publish-r2-site.yml`; the `blocktracer-dev` Pages deploy was retired 2026-12-03, when the site passed Pages' 20,000-file cap) | — |
+| same-repo PR | — (R2 at `preview.blocktracer.org`, bucket `blocktracer-preview`: ONE slot every PR shares; `/build-id.txt` names the PR and commit it shows. Fork PRs do not publish) | — |
 
 **blocktracer.org is the `blocktracer` Pages project in the table above** — the
 apex is a custom domain on it, added out-of-band, and the `live` branch is its
@@ -298,8 +298,18 @@ H1 decides the per-view answer from the two built trees and writes
 `review-prompt.mjs` render it into every view's block through
 `tools/capture/lib/provenance.mjs`, so a reviewer is told which build is in
 front of them. H2 asserts that every class the shipped bundle adds has a rule in
-the stylesheet those pages inline — it currently FAILS on `.copybtn`, `.copied`
-and `.copyfailed`, which is `reviews/QUEUED-DECISIONS.md` Q23.
+the stylesheet those pages load, resolved the way a browser does: the page's
+inline `<style>`, and the targets of its `<link rel="stylesheet">` read from the
+same built tree (a whole-site export links `/_a/<hash>.css`). It is NOT RUN only
+when no built page carries either, and a linked target the tree does not hold
+FAILS. `tools/capture/check-hydration-divergence-selftest.mjs` drives each of
+those arms. (Until 2026-12-07 it read only an inline `<style>`, so it reported
+NOT RUN on every linked-stylesheet tree.) `.copybtn`, `.copied` and
+`.copyfailed`, which it first found undrawn (`reviews/QUEUED-DECISIONS.md` Q23),
+are drawn by `styles.nim`. The one class it excuses, `.lm_tab_busy`, is listed
+in `UNSTYLED_BY_DESIGN` with the attribute the bundle would put it on
+(`data-ct-panel-content="Calltrace"`), and H2 FAILS if any page in either built
+tree carries that attribute, so the excuse cannot outlive its reason.
 
 **Before writing a sentence, a comment or a finding that names a build-dependent
 mechanism, check which build you mean.** An explanation naming a mechanism is a
@@ -497,8 +507,10 @@ properties the storage model rests on rather than the volume it carries:
   a skip optimisation, and answering it from a listing's ETag would replace the
   byte comparison with a digest of it. (The historic ranges contain none of these
   at all: `ingest-range.mjs` never replays, so `tracesPublished` is 0.)
-- the **pointers**, `current.json` last of all — a handful of objects whose write
-  order is the visibility contract.
+- **`current.json`**, last of all — the one write whose order is the visibility
+  contract. The other pointers (rank 90) USED to be here too; since 2026-12-05
+  they go up as one batch at their rank, which still lands them after every lower
+  rank and before the flip — the only order §2.2 asks of them.
 
 **`--refresh` compares ETags, and calibrates rather than assuming.** A listing
 already carries an ETag which for a single-part PUT is the object's MD5, so the
@@ -536,6 +548,35 @@ Both publishers were run over the same three trees into two buckets, and the
 buckets came out **identical — same 1875 keys, same ETag, same size for every
 one** — which is the check that batching did not change a single skip decision.
 Uploaded/skipped/refreshed counts matched at every stage.
+
+### …and a whole SITE is not a delta (Publishing-And-Caching §2.6)
+
+The table above is a chain delta: ~1,700 objects in a few dozen directories. A
+deploy publishes the whole site — 21,165 objects on 2026-12-04, nearly all of them
+one `index.html` per directory — and `listingPrefixes`' rule ("a directory with
+fewer than 8 keys is listed key by key") turned that into **28,553 single-key
+listings, one `aws` process each, before the first upload**. Run 47370444679
+(promotion #123, the first R2 dev/preview publish) sat in Publish for 3 h 49 min,
+printing nothing, until a promotion cancelled it.
+
+| | what changed |
+|---|---|
+| listing | at most 64 prefixes per chain: above that, coarsened to the deepest directory depth that fits, never past depth 1 and never `""`. 28,553 → 186 on that tree. A delta under the budget lists exactly what it did |
+| concurrency | `listMetaMany` / `getMany` run up to `--parallelism` (16) `aws` processes at once, each writing to a FILE (a pipe nobody drains blocks its writer at 64 KiB); a listing that fails raises rather than reading as an empty store |
+| site-level keys | settled once per run: the first chain's cycle uploads/compares `t/**`, `idx/**` and the site's pages, and the other ten don't ask again (they used to re-read all 384 `/t/**` objects each) |
+| transfer | the bulk `cp` runs with `max_concurrent_requests = 64` and `multipart_threshold = 64MB`, through a temporary `AWS_CONFIG_FILE`; a profile that already has an `s3 =` block is left alone |
+| visibility | each phase on stderr; the workflow's Publish step has its own 30-minute timeout |
+
+Measured on arch against a local MinIO, the real 21,165-file tree, invoked as the
+workflow invokes it (`--refresh`), counting every `aws` process through a wrapper:
+
+| run | before | after |
+|---|---|---|
+| first publish, empty bucket | stopped at 15 min: 1,508 processes (1,425 single-key listings), 2,381 of 21,165 objects in the bucket, ~0.6 s a process | 184 s, 724 processes |
+| re-publish, unchanged | — | 104 s, 829 processes (384 of them the `/t/**` byte compares) |
+
+The bucket the new publisher wrote was compared with the tree: **all 21,165 keys,
+every size, every ETag equal to the file's MD5**, nothing missing, nothing extra.
 
 ## 2. isonim architecture
 

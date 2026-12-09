@@ -1,0 +1,361 @@
+name: Publish the site to an R2 environment (reusable)
+
+# DEV AND PR PREVIEWS ON R2 — operator ruling 2026-12-03. Called by deploy.yml for a push to
+# `dev` (bucket blocktracer-dev, dev.blocktracer.org) and for a same-repository pull request
+# (bucket blocktracer-preview, preview.blocktracer.org).
+#
+# WHY NOT PAGES. Cloudflare Pages accepts at most 20,000 files per deployment. Since d9cb5be
+# ("feat(solana): staging publishes ten slots, not one") the site builds 23,258, and the
+# blocktracer-dev Pages deploy failed at its file-budget step (run 46867301287, PR #118). The
+# operator has also ruled that the site carries every chain's entire history, so any Pages-bound
+# build of it is a dead end. R2 has neither the file cap nor the 25 MiB per-file cap.
+#
+# THE SHAPE IS r2-staging.yml's: a read-only `check-edge`, then `blocktracer-publish` with the
+# lease, then reading the result back over HTTPS. What this adds to it:
+#   * the pre-upload gates the Pages deploy runs and staging does not — every page's
+#     assets resolve (check-assets.mjs), and the staged bytes are the ones this commit builds
+#     (check-freshness.mjs `verify --dir`);
+#   * `/build-id.txt`, read back, so "which commit is this host serving" is a fact. It matters
+#     most for the preview host, which every pull request shares (see deploy.yml).
+#
+# check-freshness.mjs `verify --origin` (F6) is NOT run here, deliberately: its critical set
+# includes a `.ct` container, which the publisher stores brotli with `Content-Encoding: br`, and
+# `fetch` decodes that transparently — so F6 would compare the decoded container with the stored
+# bytes and fail on a correct publish. The read-back below compares the container as stored, by
+# asking for brotli (r2-staging.yml, run 40135420848).
+#
+# EDGE CONFIG IS NOT CREATED HERE. The buckets, custom domains and index rewrite rules are
+# declared in metacraft-labs/infra terraform/cloudflare/metacraft-prod (metacraft-dev-guidelines
+# managing-web-site-content.md §4). `check-edge` fails, naming what is missing, and never writes.
+#
+# CREDENTIALS. The same derived S3 credential staging uses (account R2 write, from
+# CLOUDFLARE_API_TOKEN). A fork's pull request never reaches this workflow: deploy.yml calls it
+# only when the head repository is this one, and `guard` below refuses again in case a caller
+# forgets. A fork PR gets no secrets from `pull_request` anyway; the guard keeps it off the
+# self-hosted runner too.
+
+on:
+  workflow_call:
+    inputs:
+      bucket:
+        description: "R2 bucket to publish into. Must be declared in infra; check-edge refuses otherwise."
+        required: true
+        type: string
+      host:
+        description: "Custom domain the bucket is served at, read back over HTTPS."
+        required: true
+        type: string
+      environment:
+        description: "GitHub deployment environment name (dev / preview)."
+        required: true
+        type: string
+      flake-target:
+        description: "Flake package to build; its result/ is the complete site."
+        required: false
+        default: "site-staging"
+        type: string
+      produced-target:
+        description: "Flake package holding the produced recordings, for check-freshness.mjs --produced."
+        required: false
+        default: "all-produced-recordings"
+        type: string
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: true
+      CLOUDFLARE_ACCOUNT_ID:
+        required: true
+      R2_ENDPOINT:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Refuse a pull request from a fork
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$EVENT" = pull_request ] && [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "::error::a pull request from $HEAD_REPO must not publish with this repository's R2 credential"
+            exit 1
+          fi
+          echo "ok: $EVENT from ${HEAD_REPO:-$REPO}"
+
+  check-edge:
+    needs: guard
+    runs-on: ["self-hosted", "linux", "x64"]
+    timeout-minutes: 15
+    steps:
+      - name: Bucket, custom domain and index rewrite exist for the host (read-only)
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          BUCKET: ${{ inputs.bucket }}
+          HOST: ${{ inputs.host }}
+          ZONE_NAME: blocktracer.org
+        run: |
+          set -euo pipefail
+          # GET only. Nothing in this step may create or edit a Cloudflare object.
+          get() {
+            local out
+            out=$(curl -sS -H "Authorization: Bearer $CF_TOKEN" "$1")
+            if ! jq -e '.success' >/dev/null <<<"$out"; then
+              echo "::error::GET $1 failed: $(jq -c '.errors' <<<"$out" 2>/dev/null || echo unparseable)" >&2
+              return 1
+            fi
+            printf '%s' "$out"
+          }
+          A="https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT"
+          Z0="https://api.cloudflare.com/client/v4/zones"
+          fix="Declare it in metacraft-labs/infra terraform/cloudflare/metacraft-prod; this workflow never creates edge config."
+          missing=0
+
+          if get "$A/r2/buckets/$BUCKET" >/dev/null; then
+            echo "bucket: present ($BUCKET)"
+          else
+            echo "::error::bucket $BUCKET is missing. $fix"; missing=1
+          fi
+
+          domains=$(get "$A/r2/buckets/$BUCKET/domains/custom" || echo '{}')
+          if jq -e --arg d "$HOST" \
+               '[.result.domains[]? | select(.domain == $d and .enabled == true)] | length == 1' \
+               >/dev/null <<<"$domains"; then
+            echo "custom domain: present and enabled ($HOST)"
+          else
+            echo "::error::custom domain $HOST is missing or disabled on $BUCKET. $fix"; missing=1
+          fi
+
+          ZONE=$(get "$Z0?name=$ZONE_NAME" | jq -r '.result[0].id // empty')
+          [ -n "$ZONE" ] || { echo "::error::zone $ZONE_NAME not found"; exit 1; }
+          EP=$(get "$Z0/$ZONE/rulesets/phases/http_request_transform/entrypoint")
+          n=$(jq --arg h "http.host eq \"$HOST\"" \
+                '[.result.rules[] | select(.enabled and .action == "rewrite" and (.expression | contains($h)))] | length' \
+                <<<"$EP")
+          if [ "$n" -eq 2 ]; then
+            echo "index rewrite: 2 enabled rules for $HOST"
+          else
+            echo "::error::expected 2 enabled index rewrite rules for $HOST, found $n. $fix"; missing=1
+          fi
+
+          [ "$missing" -eq 0 ] || { echo "::error::edge config for $HOST is incomplete; refusing to publish"; exit 1; }
+
+  publish:
+    needs: check-edge
+    runs-on: ["self-hosted", "linux", "x64"]
+    timeout-minutes: 300
+    # ONE WRITER PER BUCKET, NEVER CANCELLED MID-PUBLISH. deploy.yml's own concurrency group is
+    # per branch or PR; every pull request shares the preview bucket, so it is serialised here.
+    # A publish cut off anyway (a runner shutdown, deploy.yml's cancel-in-progress) leaves a
+    # lease, which the next run breaks — see "Publish".
+    concurrency:
+      group: publish-r2-${{ inputs.bucket }}
+      cancel-in-progress: false
+    environment:
+      name: ${{ inputs.environment }}
+      url: https://${{ inputs.host }}/
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the site
+        env:
+          FLAKE_TARGET: ${{ inputs.flake-target }}
+        run: nix build ".#${FLAKE_TARGET}"
+      - name: Stage a clean, writable publish dir
+        run: |
+          set -euo pipefail
+          rm -rf site; cp -rL result site; chmod -R u+w site
+          echo "staged $(find site -type f | wc -l) files, $(du -sh site | cut -f1)"
+          # The count per top-level directory, as the Pages budget step printed it. Nothing is
+          # gated on it here: R2 has no file cap. It is the number that will grow with history.
+          find site -mindepth 1 -maxdepth 1 -type d | while read -r d; do
+            printf '%8d  %s\n' "$(find "$d" -type f | wc -l)" "${d#site/}"
+          done | sort -rn | awk 'NR <= 20'
+      - name: Vendor the replay engine into the publish dir
+        env:
+          ENGINE_BASE: ${{ vars.REPLAY_ENGINE_BASE || 'https://web-codetracer.pages.dev' }}
+        run: |
+          set -euo pipefail
+          mkdir -p .deploy
+          nix develop .#ci --command bash client/hydrate/fetch-engine.sh site/replay-engine "$ENGINE_BASE" \
+            .deploy/engine-fetch.json
+      - name: Verify every asset a published page asks for was published
+        # deploy-cloudflare-pages.yml's step of the same name, and the reasons there.
+        run: nix develop .#ci --command node tools/deploy/check-assets.mjs --dir site --require-traces
+      - name: Verify the bytes about to be uploaded are the ones this commit builds
+        # deploy-cloudflare-pages.yml's "Record what this commit built" and "Verify the bytes
+        # about to be uploaded", as one step.
+        env:
+          PRODUCED_TARGET: ${{ inputs.produced-target }}
+        run: |
+          set -euo pipefail
+          produced=()
+          if [ -n "$PRODUCED_TARGET" ]; then
+            produced=(--produced "$(nix build --no-link --print-out-paths ".#${PRODUCED_TARGET}")")
+          fi
+          nix develop .#ci --command node tools/deploy/check-freshness.mjs record \
+            --built result --staged site \
+            --engine-fetch .deploy/engine-fetch.json \
+            ${produced[@]+"${produced[@]}"} \
+            --out .deploy/freshness.json
+          nix develop .#ci --command node tools/deploy/check-freshness.mjs verify \
+            --manifest .deploy/freshness.json --dir site
+      - name: Stamp the published tree with what built it
+        # After the freshness gate, for the reason deploy-cloudflare-pages.yml gives: the stamp is
+        # made at deploy time and has no built counterpart.
+        env:
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          SOURCE: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref_name }}
+          BUCKET: ${{ inputs.bucket }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          built_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          jq -n --arg commit "$COMMIT_SHA" --arg source "$SOURCE" --arg bucket "$BUCKET" \
+                --arg repository "$REPOSITORY" --arg runId "$RUN_ID" --arg runAttempt "$RUN_ATTEMPT" \
+                --arg builtAt "$built_at" \
+                '{commit: $commit, shortCommit: $commit[0:8], source: $source, bucket: $bucket,
+                  repository: $repository, runId: $runId, runAttempt: $runAttempt, builtAt: $builtAt}' \
+                >site/build-info.json
+          printf 'builtFrom %s source=%s bucket=%s run=%s attempt=%s at=%s\n' \
+            "$COMMIT_SHA" "$SOURCE" "$BUCKET" "$RUN_ID" "$RUN_ATTEMPT" "$built_at" >site/build-id.txt
+          cat site/build-id.txt
+      - name: Say on the preview's home page which pull request it shows
+        # THE PREVIEW HOST IS ONE SLOT EVERY PULL REQUEST SHARES (deploy.yml's header), so a
+        # visitor must be told whose preview this is: a notice at the top of `/` naming the pull
+        # request and its commit, linked to both. Home page only: stamping every page would make
+        # every preview rewrite all of them under --refresh. Injected here, after the freshness
+        # gate, for the reason the stamp is. The read-back asserts the served page carries it.
+        if: github.event_name == 'pull_request'
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          [[ "$PR" =~ ^[0-9]+$ && "$COMMIT_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::unexpected PR number or sha"; exit 1; }
+          notice="<div role=\"note\" data-preview-pr=\"$PR\" data-preview-sha=\"$COMMIT_SHA\" style=\"padding:8px 16px;background:#fff3cd;color:#3d2e00;font:14px/1.4 system-ui,sans-serif;border-bottom:1px solid #e0c36a\">Preview of the last published pull request: <a href=\"https://github.com/$REPOSITORY/pull/$PR\">#$PR</a> at <a href=\"https://github.com/$REPOSITORY/commit/$COMMIT_SHA\"><code>${COMMIT_SHA:0:8}</code></a>. The next pull request to publish replaces it.</div>"
+          # `perl` through the `.#ci` shell, as this job already runs node and the engine fetch: the NixOS runners
+          # have none on PATH (run 47349060713 died here, exit 127; flake.nix's `perl` entry in the
+          # `ci` shell gives the earlier case). `nix develop --command` keeps the caller's
+          # environment, so NOTICE still reaches perl.
+          NOTICE="$notice" nix develop .#ci --command perl -0pi -e 's/(<body\b[^>]*>)/$1$ENV{NOTICE}/ or die "no <body> in index.html\n"' site/index.html
+          grep -c "data-preview-pr=\"$PR\"" site/index.html
+      # The S3 credential is derived from the Cloudflare API token, as r2-staging.yml derives it
+      # (R2's documented S3 view of an API token: access key = the token's id, secret = sha256 of
+      # its value). R2_ACCESS_KEY_ID is scoped to the production bucket and is not used here.
+      - name: Publish
+        # Bounded on its own. Run 47370444679 sat here for 3 h 49 min printing nothing,
+        # making one `aws` process per directory, until a promotion cancelled it. The
+        # publisher now lists a bounded set of prefixes, runs its calls concurrently and
+        # prints each phase on stderr; measured against a local MinIO with the 21,165-file
+        # tree, a first publish took ~3 min and a no-change republish ~2. Thirty minutes
+        # is far past that and still fails a regression by name, in this step.
+        timeout-minutes: 30
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AWS_DEFAULT_REGION: auto
+          ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          BUCKET: ${{ inputs.bucket }}
+        run: |
+          set -euo pipefail
+          case "$BUCKET" in
+            blocktracer|blocktracer-staging)
+              echo "::error::$BUCKET is not a dev or preview bucket; this workflow never writes it"; exit 1 ;;
+          esac
+          tid=$(curl -sS -H "Authorization: Bearer $CF_TOKEN" \
+                  "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/tokens/verify" | jq -r '.result.id // empty')
+          [ -n "$tid" ] || { echo "::error::the API token reports no id; cannot derive its S3 credentials"; exit 1; }
+          secret=$(printf '%s' "$CF_TOKEN" | sha256sum | cut -d' ' -f1)
+          echo "::add-mask::$tid"; echo "::add-mask::$secret"
+          export AWS_ACCESS_KEY_ID="$tid" AWS_SECRET_ACCESS_KEY="$secret"
+          # A LEASE PRESENT NOW IS STALE: only this workflow writes this bucket, and the job's
+          # concurrency group runs one publish at a time (r2-staging.yml, run 40129234648).
+          for k in $(nix develop .#ci --command aws s3 ls "s3://$BUCKET/_leases/" \
+                       --endpoint-url "$ENDPOINT" 2>/dev/null | awk '{print $4}'); do
+            echo "breaking stale lease _leases/$k"
+            nix develop .#ci --command aws s3 rm "s3://$BUCKET/_leases/$k" --endpoint-url "$ENDPOINT"
+          done
+          nix develop .#ci --command nim c --hints:off -d:release \
+            -o:blocktracer-publish src/blocktracer_publish.nim
+          # --refresh: the tree is republished as its content changes (and, for previews, as the
+          # pull request it shows changes), so every key whose bytes differ is superseded.
+          nix develop .#ci --command ./blocktracer-publish \
+            --tree site --backend s3 --bucket "$BUCKET" --endpoint "$ENDPOINT" --refresh
+      - name: Read it back over HTTPS
+        env:
+          HOST: ${{ inputs.host }}
+          RUN_ID: ${{ github.run_id }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          fail=0
+          # WHAT THE EDGE SERVED, on every read. A red read-back must say what the host answered,
+          # not only that it differed: PR #130's first cycle failed the notice check and the same
+          # check passed minutes later, and the log could not say what had been served. So each
+          # read is ONE request whose headers and body both land in files: the line printed
+          # describes the very response that was judged. Diagnostics only; nothing here retries.
+          tmp=$(mktemp -d "${RUNNER_TEMP:-/tmp}/readback.XXXXXX") || exit 1
+          trap 'rm -rf "$tmp"' EXIT
+          # get URL: fetch once into $tmp/h (headers) and $tmp/b (body); $code is the final status.
+          get() { : >"$tmp/h"; : >"$tmp/b"; code=$(curl -s -D "$tmp/h" -o "$tmp/b" -w '%{http_code}' "$1"); }
+          # hdr NAME: the last value of that response header (a proxy's CONNECT block comes first), or `-`.
+          hdr() { tr -d '\r' <"$tmp/h" | awk -v k="$1" 'index(tolower($0), k ":") == 1 { v = substr($0, length(k) + 2); sub(/^[ \t]+/, "", v) } END { print (v == "" ? "-" : v) }'; }
+          edge() { echo "status=$code cf-cache-status=$(hdr cf-cache-status) age=$(hdr age)"; }
+          # WHICH BUILD THE HOST SERVES, first: on the shared preview host a 200 on every page is
+          # also what the previous pull request's tree answers. The query string keeps an edge
+          # cache from answering for the origin.
+          get "https://$HOST/build-id.txt?run=$RUN_ID"
+          echo "build-id.txt: $(edge) last-modified=$(hdr last-modified)"
+          got=$(cat "$tmp/b")
+          want=$(cat site/build-id.txt)
+          echo "serving:   $got"
+          [ "$got" = "$want" ] || { echo "::error::$HOST does not serve this run's build-id.txt"; fail=1; }
+          if [ "$EVENT" = pull_request ]; then
+            get "https://$HOST/?run=$RUN_ID"
+            seen=$(grep -oE 'data-preview-pr="[^"]*" data-preview-sha="[^"]*"' "$tmp/b" | paste -sd ' ' -)
+            echo "/: $(edge) last-modified=$(hdr last-modified) notice-served=${seen:-<none>}"
+            if grep -q "data-preview-pr=\"$PR\" data-preview-sha=\"$PR_SHA\"" "$tmp/b"; then
+              echo "preview notice: names #$PR at $PR_SHA"
+            else
+              echo "::error::$HOST/ does not carry the notice naming #$PR at $PR_SHA (served: ${seen:-<none>})"; fail=1
+            fi
+          fi
+          # Every page the staging read-back checks; this host serves the same flake target.
+          for p in / /chains/ /ethereum-mainnet/ /ethereum-sepolia/ /solana-mainnet/ /starknet-mainnet/ /flow-mainnet/ /sui/ /aztec/ \
+                   /registry/chains.v1.json /replay-engine/worker.js; do
+            get "https://$HOST$p"
+            echo "$code $p cf-cache-status=$(hdr cf-cache-status) age=$(hdr age)"; [ "$code" = 200 ] || fail=1
+          done
+          # THE TRACED TRANSACTIONS and the container a debug page loads, checked by hash — a 200
+          # on a page is not a trace. See r2-staging.yml for the provenance of each and for why
+          # this asks for brotli and avoids `head`.
+          tx=/ethereum-mainnet/tx/0xf6998cac9f5d2843729743b866bdc4b09bd119774bbec5e56f69f8819f2b71aa
+          sep=/ethereum-sepolia/tx/0xd1cb815416be0a366e436cfba12bc145610fac1a635d29d85147252ea4fdcc97
+          sol=/solana-mainnet/tx/21oYXApz8CkSt9NCv3LL1o1BBYEZqck34Adgk9sgj6suHm6jfR1FLvWrcpAx2TivZ7unwL7BSjPAHnz5JSSXNGQn
+          for p in "$tx/" "$tx/debug/" "$sep/" "$sep/debug/" "$sol/" "$sol/debug/"; do
+            get "https://$HOST$p"
+            echo "$code $p cf-cache-status=$(hdr cf-cache-status) age=$(hdr age)"; [ "$code" = 200 ] || fail=1
+          done
+          ct=$(curl -s "https://$HOST$tx/debug/" | grep -oE '/t/[a-z0-9/]+/trace\.ct' | sed -n 1p)
+          sum=$(curl -s -H 'Accept-Encoding: br' "https://$HOST$ct" | sha256sum | cut -c1-16)
+          echo "container ${ct:-<none>} sha256 $sum"
+          want=$( [ -n "$ct" ] && [ -f "site$ct" ] && sha256sum "site$ct" | cut -c1-16 || echo none)
+          echo "published sha256 $want"
+          [ -n "$ct" ] && [ "$sum" = "$want" ] || { echo "::error::the debug page does not load the container this job published"; fail=1; }
+          [ "$fail" -eq 0 ] || { echo "::error::$HOST does not answer every page"; exit 1; }

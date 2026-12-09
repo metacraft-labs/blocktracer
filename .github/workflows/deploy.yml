@@ -1,27 +1,41 @@
 name: Deploy
 
-# Thin caller for metacraft-labs/blocktracer. Maps each branch / PR onto its OWN
-# Cloudflare Pages PROJECT (one project per environment — the model that makes
-# custom subdomains actually serve their branch; see the header of
-# deploy-cloudflare-pages.yml):
+# Thin caller for metacraft-labs/blocktracer. Maps each branch / PR onto where it is served:
 #
-#   live    -> project blocktracer          (production branch `live`)
-#   staging -> project blocktracer-staging   (production branch `staging`)
-#   dev     -> project blocktracer-dev       (production branch `dev`)
-#   PR      -> project blocktracer-dev        -> native preview alias
-#              <head-ref>.blocktracer-dev.pages.dev
+#   live    -> Cloudflare Pages project `blocktracer`        (job `deploy`)
+#   staging -> nothing here: R2, staging.blocktracer.org      (r2-staging.yml; the
+#              blocktracer-staging Pages deploy was retired 2026-10-25)
+#   dev     -> R2 bucket `blocktracer-dev`, dev.blocktracer.org         (job `deploy-r2`)
+#   PR      -> R2 bucket `blocktracer-preview`, preview.blocktracer.org (job `deploy-r2`),
+#              same-repository pull requests only
 #
-# Each project's production branch is configured on the project itself (via
-# wrangler at creation time by the parent/operator), so deploying
-# `live`/`staging`/`dev` to its matching project publishes a PRODUCTION
-# deployment; a PR (any non-`dev` branch) deployed to the dev project is a
-# preview.
+# DEV AND PREVIEWS LEFT PAGES ON 2026-12-03 (operator ruling). Pages accepts at most 20,000
+# files per deployment; since d9cb5be the site builds 23,258, and the blocktracer-dev deploy
+# failed at its file-budget step (run 46867301287, PR #118). The site is to carry every chain's
+# entire history, so no Pages-bound build of it has a future. There is no Pages verification
+# period for dev as staging had: a Pages deploy of this tree cannot succeed, so keeping it
+# beside R2 would only keep a red job. The blocktracer-dev Pages project is left in place,
+# undeployed, as blocktracer-staging's was. The edge config for both hosts is declared in
+# metacraft-labs/infra terraform/cloudflare/metacraft-prod; publish-r2-site.yml checks it
+# read-only and refuses to publish without it.
 #
-# This is the Cloudflare PAGES deploy, and it is the ONLY thing that publishes
-# any BlockTracer host, blocktracer.org included. DEPLOY.md's R2 delta-publisher
-# is an unexecuted plan — no bucket, no custom domain, no secrets, no workflow —
-# so nothing here is "separate from" a second path, because there is no second
-# path. The existing ci.yml (Nim conformance tests) is untouched.
+# THE PREVIEW HOST IS ONE SLOT, SHARED BY EVERY PULL REQUEST. The last preview to publish is
+# what preview.blocktracer.org serves. A notice at the top of its home page names that pull
+# request's number and commit, and /build-id.txt records them.
+# A per-PR copy of a tree that carries every chain's whole history is not affordable, and a
+# per-PR host needs edge machinery that has not been measured. The next step is a preview that
+# carries only the software and reads chain data from dev (codetracer-pm
+# spec/BlockTracer/Deployment-And-Operations.md §6c.4). Nothing is cleaned up when a pull
+# request closes: the next preview supersedes it.
+#
+# A FORK'S PULL REQUEST DOES NOT PUBLISH. `deploy-r2` runs only when the head repository is
+# this one, and publish-r2-site.yml refuses again. `pull_request` gives a fork no secrets in
+# any case; this also keeps a fork's code off the self-hosted runners. Never move this file
+# to `pull_request_target`.
+#
+# `live`'s Pages deploy and its apex are a separate matter: blocktracer.org is served from the
+# `blocktracer` R2 bucket, written by publish-r2.yml (docs/PRODUCTION-DATA-PLANE.md). The
+# existing ci.yml (Nim conformance tests) is untouched.
 #
 # ── THE CI VERDICT GATE ────────────────────────────────────────────────────
 #
@@ -61,10 +75,9 @@ name: Deploy
 #     finding nothing to complain about, and `deploy-gate-decide-selftest.mjs` — run
 #     by `ci.yml`'s `deploy-gates` job — asserts the wiring in this very file.
 #
-# PREVIEWS ARE NOT GATED. A `pull_request` deploy goes to the blocktracer-dev
-# project as a native preview and is invisible to a visitor; gating it would
-# cost the fastest feedback in the repository and protect nothing. The
-# one-project-per-environment mapping above is untouched.
+# PREVIEWS ARE NOT GATED. A `pull_request` deploy goes to the preview host,
+# which no visitor is sent to; gating it would cost the fastest feedback in the
+# repository and protect nothing.
 #
 # INTERACTION WITH `deploy-requeue.yml`: a refusal ends this run as `failure`,
 # and the watchdog never retries a `failure` (its D2). So a refused deploy is
@@ -143,42 +156,53 @@ jobs:
     # campaign keeps finding, one that passes by not running. The publish
     # happens only on an explicit `true` written by the decision function.
     #
-    # NOT ON A PUSH TO `staging`. Staging is served from R2 (staging.blocktracer.org,
-    # .github/workflows/r2-staging.yml), verified from the staging branch at 8ea939c, and the
-    # operator retired the blocktracer-staging Pages deploy on 2026-10-25. The project itself is
-    # left in place; `dev`, `live` and PR previews still deploy to Pages.
+    # ONLY A PUSH TO `live`. Staging is served from R2 (r2-staging.yml; its Pages deploy was
+    # retired 2026-10-25), and dev and PR previews are served from R2 by `deploy-r2` below
+    # (2026-12-03). The blocktracer-staging and blocktracer-dev projects are left in place.
     if: >-
       needs.ci-verdict.outputs.publish == 'true'
-      && !(github.event_name == 'push' && github.ref_name == 'staging')
+      && github.event_name == 'push' && github.ref_name == 'live'
     uses: ./.github/workflows/deploy-cloudflare-pages.yml
     permissions:
       contents: read
       deployments: write
       pull-requests: write
     with:
-      # Branch -> per-environment Pages project. Pushes to live/staging go to
-      # their own project; dev pushes and all PRs go to the dev project (PRs
-      # land as native previews there).
-      project-name: >-
-        ${{ (github.event_name == 'push' && github.ref_name == 'live') && 'blocktracer'
-         || (github.event_name == 'push' && github.ref_name == 'staging') && 'blocktracer-staging'
-         || 'blocktracer-dev' }}
-      # `live` builds `default`; every other deploy builds `site-staging`, which is
-      # `default` plus the chains cleared for staging and not for production.
-      # Chain-Expansion's environment target: only Aztec goes to production, and
-      # every other chain ships to staging. Today that means `ethereum-mainnet`
-      # and `ethereum-sepolia` among others, their containers produced inside the
-      # build (flake.nix, tools/chain/nix/eth.nix) rather than committed. `live` must stay `default` until a per-chain
-      # promotion decision says otherwise.
-      flake-target: >-
-        ${{ (github.event_name == 'push' && github.ref_name == 'live') && 'default'
-         || 'site-staging' }}
-      # Every deploy needs the generated fixture recordings as F4's source of
-      # container bytes: the checkout contains inputs, not committed containers.
-      # Staging and previews also need the other chains' produced captures.
-      produced-target: >-
-        ${{ (github.event_name == 'push' && github.ref_name == 'live') && 'fixture-recordings'
-         || 'all-produced-recordings' }}
+      project-name: blocktracer
+      # `live` builds `default`: only the chains cleared for production
+      # (Chain-Expansion's environment target). It must stay `default` until a
+      # per-chain promotion decision says otherwise.
+      flake-target: default
+      # The generated fixture recordings are F4's source of container bytes: the
+      # checkout contains inputs, not committed containers.
+      produced-target: fixture-recordings
     secrets:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  # DEV AND PR PREVIEWS, ON R2. See the header. Behind the same gate as `deploy`, for the same
+  # three reasons; the gate publishes every pull request (G1), so previews stay ungated.
+  deploy-r2:
+    needs: ci-verdict
+    if: >-
+      needs.ci-verdict.outputs.publish == 'true'
+      && ((github.event_name == 'push' && github.ref_name == 'dev')
+          || (github.event_name == 'pull_request'
+              && github.event.pull_request.head.repo.full_name == github.repository))
+    uses: ./.github/workflows/publish-r2-site.yml
+    permissions:
+      contents: read
+      deployments: write
+    with:
+      bucket: ${{ github.event_name == 'push' && 'blocktracer-dev' || 'blocktracer-preview' }}
+      host: ${{ github.event_name == 'push' && 'dev.blocktracer.org' || 'preview.blocktracer.org' }}
+      environment: ${{ github.event_name == 'push' && 'dev' || 'preview' }}
+      # `site-staging` is `default` plus the chains cleared for staging and not for production,
+      # and `all-produced-recordings` their produced captures — what dev and previews built on
+      # Pages.
+      flake-target: site-staging
+      produced-target: all-produced-recordings
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}

@@ -2464,7 +2464,11 @@ suite "the boundary: who knows about each half of the seam":
     # 9 AND NOT 7 (2026-11-07): `search_vm.nim` reads the session's declaration to try
     # each spelling of a query only where a chain writes identifiers that way, and
     # `test_chain_viewmodels.nim` writes Sui's base58 declaration into its test tree.
-    ck expectedLen("declaration", "client") == 9
+    # 7 AND NOT 9 (2026-12-03): `address_vm.nim` and `chain_vm.nim` stopped building
+    # sharded paths themselves — they ask the Client SDK (`addressIndexPathFor`,
+    # `readTxState`), which resolves through the generation root's listing because
+    # those objects are now carried forward under earlier generations.
+    ck expectedLen("declaration", "client") == 7
     # 3 AND NOT 2: `tools/chain/snapshot-contract-selftest.mjs` joined when §5.6's
     # declaration became reachable. The member is in §5.2b's census now, so the
     # census check names it — and its §15 asserts the SHAPE of the reader's one
@@ -2759,4 +2763,6 @@ suite "the boundary: who knows about each half of the seam":
 # Recorder-Move CXP-MOVE-7), one more `ck fileExists(...)` by the same arithmetic.
 # 923 -> 925: `search_vm.nim` and `test_chain_viewmodels.nim` joined the
 # `declaration`/`client` census (2026-11-07), one `ck fileExists(...)` each.
-expectCount(925)
+# 925 -> 923 (2026-12-03): `address_vm.nim` and `chain_vm.nim` left the same census —
+# they ask the Client SDK for the listed path now — one `ck fileExists(...)` each.
+expectCount(923)

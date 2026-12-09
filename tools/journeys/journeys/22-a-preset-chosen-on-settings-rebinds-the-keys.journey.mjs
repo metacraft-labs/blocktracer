@@ -45,7 +45,13 @@
 // control that proves the page was still live and still steppable at that
 // moment, so a green cannot be a dead page.
 
-import { visit, readFacts } from "../lib/probe.mjs";
+import {
+  visit,
+  readFacts,
+  waitForLanding,
+  waitForControl,
+  gestureAnswered,
+} from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-preset-chosen-on-settings-rebinds-the-keys";
@@ -197,7 +203,25 @@ export async function run({ browser, site, j }) {
 
     const beforeChords = live.shownChords;
     await sp.click(`input[data-kb="preset"][value="${target}"]`);
-    await sp.waitForTimeout(300);
+    // THE CHOICE'S TWO EFFECTS, waited for and not slept on: the chosen panel
+    // shown and the choice stored. A fixed 300 ms here was a guess about how
+    // fast the settings script runs. Bounded, and the assertions below read
+    // whatever the page holds if it never gets there.
+    await sp
+      .waitForFunction(
+        (t) =>
+          document.querySelector(`[data-kb-panel="${t}"]`)?.offsetParent != null &&
+          (() => {
+            try {
+              return JSON.parse(localStorage.getItem("bt.ui") || "{}").keymap === t;
+            } catch (_) {
+              return false;
+            }
+          })(),
+        target,
+        { timeout: 15000, polling: 100 },
+      )
+      .catch(() => {});
     const after = await readSettings(sp);
 
     j.expect(
@@ -243,25 +267,36 @@ export async function run({ browser, site, j }) {
     // route reads. A new context would be a fresh browser profile and would
     // silently test the default preset instead — which would pass the positive
     // assertion below and prove nothing.
-    const dp = await ctx.newPage();
-    await dp.goto(site.origin + subject.debugPath, { waitUntil: "load", timeout: 45000 });
-    // Settle on the same condition journey 20 uses, so "there is something a
-    // chord could step" is established before any key is pressed.
-    const deadline = Date.now() + 60000;
-    let facts = await readFacts(dp);
-    while (Date.now() < deadline && !(facts.phase === "ready" && facts.controlsLive > 0)) {
-      await dp.waitForTimeout(300);
-      facts = await readFacts(dp);
-    }
+    //
+    // Through `visit`, in this context, so the page carries the console buffer
+    // the waits below attribute the engine's answers with.
+    const opened = await visit(browser, site.origin, subject.debugPath, {
+      context: ctx,
+      // Settle on the same condition journey 20 uses, so "there is something a
+      // chord could step" is established before any key is pressed.
+      settle: (f) => f.phase === "ready" && f.controlsLive > 0,
+    });
+    const dp = opened.page;
+    const facts = opened.facts;
     j.expect(
-      facts.phase === "ready" && facts.controlsLive > 0,
+      opened.settled,
       "the session reached `ready` with live controls, so there is something a chord could step",
       `phase=${facts.phase} live=${facts.controlsLive}`,
     );
 
+    // AND THE KEY THAT WILL BE PRESSED HAS SOMETHING TO ACT ON. `ready` says
+    // SOME control is live, not this one, and a chord for a control that still
+    // carries `.off` is dropped without a trace (`canAct`) — which reads as
+    // "the chord did not step". The landing is waited for too, so the press's
+    // answer cannot be confused with the landing's late one. CI job
+    // 145171954994 went red here with `step 1 -> 1, marked 1 -> 1`.
+    const landed = await waitForLanding(dp);
+    await waitForControl(dp, stepAction);
+
     // THE VERDICT. The chosen preset's key steps the session.
-    const beforePress = facts;
-    const afterNew = await pressAndSettle(dp, newChord, beforePress, 20000);
+    const beforePress = landed.facts;
+    const afterNew = (await gestureAnswered(dp, () => dp.keyboard.press(newChord), { budgetMs: 20000 }))
+      .facts;
     j.expect(
       moved(afterNew, beforePress),
       `the chord the chosen preset spells (${newChord}) stepped the session`,
@@ -272,8 +307,11 @@ export async function run({ browser, site, j }) {
     //
     // Its control is the assertion immediately above: the page demonstrably
     // steps on a key press at this moment, so a non-move here is the binding
-    // being absent and not the session being dead.
-    const beforeOld = await readFacts(dp);
+    // being absent and not the session being dead. Its baseline is the
+    // positive press's answer painted IN FULL, address bar included
+    // (`gestureAnswered`), so a late `t=` from that press cannot land inside
+    // this window and read as the old chord moving the session.
+    const beforeOld = afterNew;
     const afterOld = await pressAndSettle(dp, oldChord, beforeOld, 4000);
     j.expect(
       !moved(afterOld, beforeOld),

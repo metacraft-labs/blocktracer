@@ -586,7 +586,7 @@ jobs:
       # They are all offline and toolchain-free, which is why they belong in
       # THIS job rather than behind the Nix runner.
       - name: Does the replay verdict rule bite? (which outcome a driver run is)
-        # 116 assertions over thirteen cases of recorded driver output. The three
+        # 122 assertions over fourteen cases of recorded driver output. The three
         # that have already
         # cost something are pinned as fixtures: a non-zero exit that is a
         # divergence and not a refusal, a refusal whose name was `unknown`
@@ -658,7 +658,7 @@ jobs:
         run: node tools/chain/backfill-bodies-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 266 assertions, and the reason it is offline is the reason it
+        # ING-3, 269 assertions, and the reason it is offline is the reason it
         # exists. A 400-block mainnet backfill exited 0 reporting "0 divergent,
         # 0 refused" and a sample of 61 mainnet transactions were all at index
         # 0 — so the refusal path has NEVER FIRED in a real run and every
@@ -1133,7 +1133,7 @@ jobs:
         run: node tools/chain/starknet-producer-selftest.mjs
 
       - name: Does the Solana producer state its chain's facts, and do its committed inputs hold?
-        # 14 assertions, host-independent: every arm is offline and needs only node.
+        # 15 assertions, host-independent: every arm is offline and needs only node.
         #
         # The Solana producer's fee / compute-unit / cost-unit vector, the fee payer as
         # sender, the first non-ComputeBudget program as target, and the committed window's
@@ -1150,7 +1150,9 @@ jobs:
         # places a precompile by the accounts a transaction carries, since a precompile
         # writes no invoke log. One refuses to publish a capture that read from a source
         # whose redistribution terms are not recorded (sol-source-terms.json), and publishes
-        # the same capture once they are. Traced rows need the recorder and are
+        # the same capture once they are. One reads a window's address history back from
+        # parts written under the 1024 KB file ceiling, refusing a duplicate address or a
+        # missing part. Traced rows need the recorder and are
         # built by `nix build .#sol-capture-tree`.
         run: node tools/chain/solana-producer-selftest.mjs
 
@@ -1310,6 +1312,16 @@ jobs:
         # everything could not pass them all, and the suite reconciles its tally
         # against `BASE_ARMS`.
         run: node tools/chain/follow-to-tip-selftest.mjs
+
+      - name: Does the site path withhold what the terms forbid, and seal its history?
+        # 42 arms, host-independent: a stub node and body store on loopback, no network.
+        #
+        # Chain-Data-Ingestion §4.8 on the site path: the delta withholds every row whose
+        # content derives from a body the node did not serve (`withheld-no-terms`), even
+        # when the archive mirror wrongly holds its container; the audit refuses, exit 65,
+        # a tree that publishes one. §6.2 ⑤: the history backfill lists every transaction
+        # as a named row, seals only a contiguous range from one rollup, and resumes.
+        run: node tools/chain/site-publish-selftest.mjs
 
       - name: Does the committed `.ct` corpus reading still describe this corpus?
         # The companion of the step above: that one proves the gate decides, this
@@ -1521,6 +1533,15 @@ jobs:
           nix develop .#ci --command bash -c '
             nim c -r --hints:off src/blocktracer_demo_gen.nim --out:demo-site &&
             nim c -r --hints:off src/blocktracer_validate.nim demo-site'
+
+      - name: Publisher releases its lease on SIGTERM
+        # Publishing-And-Caching §2.5: a stopped or timed-out publish must not
+        # wedge its chain. A stand-in `aws` blocks mid-publish; SIGKILL is the
+        # negative control. Reuses the demo-site the step above generated.
+        run: |
+          nix develop .#ci --command bash -c '
+            nim c --hints:off --warnings:off -o:blocktracer-publish src/blocktracer_publish.nim &&
+            tests/publish-sigterm-selftest.sh ./blocktracer-publish demo-site'
 
       - name: Determinism — regenerate and diff
         # BOTH HALVES INSIDE THE SHELL, and the `diff` is why this step is being
@@ -1844,6 +1865,20 @@ jobs:
         # view added to views.mjs cannot land without its block.
         run: node tools/capture/check-brief.mjs
 
+      - name: Does H2 find the stylesheet a page loads, and can it go red?
+        # verify_hydration_adds_no_class_the_page_cannot_draw, the half that
+        # needs no build. H2 of `check-hydration-divergence.mjs` reported NOT
+        # RUN (exit 0) on every run once the pages linked their stylesheet
+        # instead of inlining it (codetracer-pm issue 2026-11-26). This drives
+        # every arm of its stylesheet resolution over trees it writes itself:
+        # inline, linked (root-absolute, relative, both together) PASS; an
+        # undrawn class and a linked target the tree does not hold FAIL; a page
+        # with neither is NOT RUN. It also drives the UNSTYLED_BY_DESIGN guard:
+        # an excused class whose element a built page carries FAILS. Against
+        # the inline-only reader, 13 of its 17 arms fail; with the guard
+        # removed, 4 do.
+        run: node tools/capture/check-hydration-divergence-selftest.mjs
+
       # ── VD.2 — the foundations pass ───────────────────────────────────────
       # These need neither Nim nor a browser either: both are decisions over
       # client/src/design_system/web.tokens.json and the Layer 2 sources. The
@@ -2138,16 +2173,27 @@ jobs:
         # expects.
         #
         # Exit 1 is H1 or H2 failing. A NOT RUN assertion prints
-        # `NO VERDICT` and exits 0, so this step gates H1 only while H2 cannot
-        # find its stylesheet. And exit 0 alone would also be green over an H1
-        # that never ran (a tree judged stale or missing), which is the silent
-        # state this step exists to end — so H1's own pass line is required.
+        # `NO VERDICT` and exits 0, and exit 0 alone would be green over an
+        # assertion that never ran (a tree judged stale or missing), which is
+        # the silent state this step exists to end — so each assertion's own
+        # pass line is required.
+        #
+        # H2 IS REQUIRED TOO, AND THAT IS NEW. It reported NOT RUN here on
+        # every run once the pages linked their stylesheet instead of inlining
+        # it, so this step gated H1 alone (codetracer-pm issue 2026-11-26). It
+        # now reads the stylesheet the way a browser does, and this is the one
+        # place in CI where a fresh bundle and a built tree are both present,
+        # so a NOT RUN H2 here is the same silence coming back.
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/hydration-divergence.txt"
           nix run .#capture-env -- node tools/capture/check-hydration-divergence.mjs | tee "$out"
           if ! grep -q '^✓ H1 ' "$out"; then
             echo "::error title=H1 did not run::check-hydration-divergence.mjs exited 0 without measuring H1, so the committed map was not compared with the built trees. Its NOT RUN line above says why."
+            exit 1
+          fi
+          if ! grep -q '^✓ H2 ' "$out"; then
+            echo "::error title=H2 did not run::check-hydration-divergence.mjs exited 0 without measuring H2, so the classes the bundle adds were not checked against the stylesheet the pages load. Its NOT RUN line above says why."
             exit 1
           fi
 

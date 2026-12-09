@@ -108,7 +108,7 @@
 // The three-file demo bundle is read and reported, and asserted only in that it
 // must still be one row.
 
-import { visit } from "../lib/probe.mjs";
+import { visit, waitForLanding, waitForStable } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-long-file-list-fits-on-one-row";
@@ -122,8 +122,12 @@ export const spec =
 // into failure lists and the verdicts are taken over those lists afterwards.
 // Counting per subject would make the declared number a function of the corpus,
 // which is how an arm that stopped running goes unnoticed.
-export const assertions = 11;
-export const needsEngine = false;
+//
+// 13 since the LIVE arm came back: its two controls (it ran on every subject,
+// and the overflow it exists for was in front of it) are the two added.
+export const assertions = 13;
+// The served arm holds the engine back and needs none; the live arm needs one.
+export const needsEngine = true;
 
 // The three desktop widths the debugger is judged at. 1440 and 1920 are
 // `capture/views.mjs`'s `laptop` and `wide`; 1280 is added here because it is
@@ -227,6 +231,8 @@ const readStrip = (page) =>
       const pane = paneBody ? rectOf(paneBody) : null;
       const openHeight = Math.round(listBox.height);
       const capped = strip.scrollHeight > strip.clientHeight;
+      // Read while OPEN: closing the menu puts the list back into one row.
+      const contentOpen = strip.scrollHeight;
       // The marked file is still named while the list is open — a menu that
       // dropped the mark would leave the reader with no "you are here" at all.
       const markedShownWhileOpen = shown(panel.querySelector(".srctab.on"));
@@ -246,6 +252,12 @@ const readStrip = (page) =>
         bodyRestored: Math.round(rectOf(srcBody).top - bodyBefore.top),
         // THE OVERLAY. Over the source, and inside the pane it belongs to.
         overSource: listBox.top < bodyAfter.bottom && listBox.bottom > bodyAfter.top,
+        // THE CASE THE LIVE ARM EXISTS FOR: the list holds more than the pane
+        // has room for under the strip, so a menu that was not bounded by its
+        // pane would drop out of it. Read off the list's content height, not
+        // off any declaration that bounds it.
+        outgrowsRoom:
+          pane !== null && contentOpen > Math.floor(pane.bottom - rowAfter.bottom),
         insidePane:
           pane === null
             ? false
@@ -274,23 +286,105 @@ const readStrip = (page) =>
     };
   });
 
+/**
+ * The pane, read once it is laid out — on BOTH sides of hydration.
+ *
+ * THIS USED TO READ AT `load` with no settle, so each reading landed wherever
+ * hydration had got to: the served pane, the pane mid-rewrite (`renderPanes`
+ * replaces the editor's markup on the landing stop), or the hydrated one. One
+ * reading caught on the wrong side is enough, and CI job 145171954994 went red
+ * on "the open file list is drawn over the source … counted 1", green on the
+ * re-run over the same bytes (codetracer-pm
+ * issues/2026-12-05-blocktracer-preset-chord-and-file-list-journeys-went-red-on-a-slow-runner.md).
+ *
+ * So each side is read deliberately, never whichever one a race delivers:
+ *
+ *   SERVED — the engine is held in flight (journey 26's `HOLD_ENGINE`), so the
+ *   pane is the static page's, every time.
+ *
+ *   LIVE — the session has landed: the engine's first position is on the page
+ *   and in the address bar (`waitForLanding`). This is the side that was RED,
+ *   deterministically, before the menu was fitted to its pane: on two chain
+ *   captures the live pane lands in the instruction listing below two source
+ *   notices, the strip sits low in a scrolled pane, and the open list dropped
+ *   159px out of the pane's bottom (codetracer-pm
+ *   issues/2026-12-05-blocktracer-open-file-list-overflows-the-live-code-pane.md).
+ *
+ * Then the fonts, and the pane's geometry — its scroll offset included, since
+ * the landing's reveal scrolls it — reading the same three times.
+ */
+const HOLD_ENGINE = ["**/replay-engine/**"];
+
+const paneGeometry = (page) =>
+  page.evaluate(() => {
+    const box = (e) => {
+      if (!e) return null;
+      const r = e.getBoundingClientRect();
+      return [Math.round(r.top), Math.round(r.left), Math.round(r.width), Math.round(r.height)];
+    };
+    const panel = [...document.querySelectorAll(".srcdoc")].find((p) => p.checkVisibility());
+    const pane = panel?.closest(".lm_content");
+    return {
+      pane: box(pane),
+      scrollTop: pane ? Math.round(pane.scrollTop) : null,
+      src: box(panel?.querySelector(".src")),
+      strip: box(panel?.querySelector(".srctabs")),
+    };
+  });
+
+async function openSettled(browser, site, path, viewport, side) {
+  const v = await visit(browser, site.origin, path, {
+    viewport,
+    ...(side === "served" ? { holdRoutes: HOLD_ENGINE } : {}),
+  });
+  let landed = true;
+  if (side === "live") landed = (await waitForLanding(v.page)).reached;
+  await v.page.evaluate(() => document.fonts.ready.then(() => true));
+  await waitForStable(v.page, paneGeometry);
+  return { v, landed };
+}
+
 export async function run({ browser, site, j }) {
   const all = await transactions(site.root);
   const sessions = all.filter((t) => landingOf(t.phase) === "session" && t.hasSource);
   j.subjects(sessions, 1, "sessions whose Code pane holds SOURCE");
 
   const readings = [];
-  for (const t of sessions) {
-    for (const viewport of WIDTHS) {
-      const v = await visit(browser, site.origin, t.debugPath, { viewport });
-      try {
-        const m = await readStrip(v.page);
-        readings.push({ t, viewport, m });
-      } finally {
-        await v.page.close();
+  for (const side of ["served", "live"]) {
+    for (const t of sessions) {
+      for (const viewport of WIDTHS) {
+        const { v, landed } = await openSettled(browser, site, t.debugPath, viewport, side);
+        try {
+          const m = landed ? await readStrip(v.page) : { error: "the live session never landed" };
+          readings.push({ t, viewport, side, m });
+        } finally {
+          await v.page.close();
+        }
       }
     }
   }
+
+  // THE LIVE ARM RAN, on every subject the served one did. A live side that
+  // never landed reads as `error` and would otherwise just shrink `ok`.
+  const liveRead = readings.filter((r) => r.side === "live" && !r.m.error);
+  j.countIs(
+    liveRead.length,
+    sessions.length * WIDTHS.length,
+    "CONTROL: the live arm read a landed session at every subject and width",
+  );
+  // AND THE OVERFLOW IT EXISTS FOR WAS IN FRONT OF IT: at least one live
+  // reading whose list holds more than the pane has room for under its strip.
+  // Without one, "inside the pane" below is true of a corpus that never posed
+  // the question.
+  const tight = liveRead.filter((r) => r.m.opened?.outgrowsRoom);
+  for (const r of tight.slice(0, 2)) {
+    j.note(`tight: ${r.t.debugPath} @${r.viewport.width} (live) — the list outgrows the room under its strip`);
+  }
+  j.atLeast(
+    tight.length,
+    1,
+    "SUBJECTS: live readings where the open list holds more than the pane has room for under the strip",
+  );
 
   // CONTROL, BEFORE ANY VERDICT. Every count below is `x.length === 0`, and an
   // empty reading set satisfies all of them; so is a set whose every panel
@@ -298,7 +392,7 @@ export async function run({ browser, site, j }) {
   // asserted to be more than one per reading, so the size of what was judged is
   // on the record rather than assumed.
   const broken = readings.filter((r) => r.m.error);
-  for (const r of broken) j.note(`${r.t.debugPath} @${r.viewport.width}: ${r.m.error}`);
+  for (const r of broken) j.note(`${r.t.debugPath} @${r.viewport.width} (${r.side}): ${r.m.error}`);
   const tabsSeen = readings.reduce((n, r) => n + (r.m.tabCount ?? 0), 0);
   j.atLeast(
     tabsSeen,
@@ -329,7 +423,7 @@ export async function run({ browser, site, j }) {
   const multiRow = ok.filter((r) => r.m.rows !== 1);
   for (const r of multiRow) {
     j.note(
-      `${r.t.debugPath} @${r.viewport.width}: the tab strip occupies ${r.m.rows} rows ` +
+      `${r.t.debugPath} @${r.viewport.width} (${r.side}): the tab strip occupies ${r.m.rows} rows ` +
         `(${r.m.stripHeight}px) for ${r.m.documents.length} documents`,
     );
   }
@@ -339,7 +433,7 @@ export async function run({ browser, site, j }) {
   const lost = ok.filter((r) => !(r.m.atLeftEdge && r.m.atMiddle && r.m.atRightEdge));
   for (const r of lost) {
     j.note(
-      `${r.t.debugPath} @${r.viewport.width}: the marked tab "${r.m.activePath}" is outside the ` +
+      `${r.t.debugPath} @${r.viewport.width} (${r.side}): the marked tab "${r.m.activePath}" is outside the ` +
         `strip's visible extent (left ${r.m.atLeftEdge}, middle ${r.m.atMiddle}, right ${r.m.atRightEdge})`,
     );
   }
@@ -353,7 +447,7 @@ export async function run({ browser, site, j }) {
   //    panel marks two, and `lib/frame.mjs` takes the first of them.
   const mismarked = ok.filter((r) => r.m.markedCount !== 1);
   for (const r of mismarked) {
-    j.note(`${r.t.debugPath} @${r.viewport.width}: ${r.m.markedCount} tabs marked`);
+    j.note(`${r.t.debugPath} @${r.viewport.width} (${r.side}): ${r.m.markedCount} tabs marked`);
   }
   j.countIs(mismarked.length, 0, "exactly one tab is marked in the visible panel");
 
@@ -365,7 +459,7 @@ export async function run({ browser, site, j }) {
   }
   for (const { r, missing } of unreachable) {
     j.note(
-      `${r.t.debugPath} @${r.viewport.width}: ${missing.length} document(s) no tab links to — ` +
+      `${r.t.debugPath} @${r.viewport.width} (${r.side}): ${missing.length} document(s) no tab links to — ` +
         missing.slice(0, 3).join(", "),
     );
   }
@@ -379,7 +473,7 @@ export async function run({ browser, site, j }) {
   const noOpener = many.filter((r) => !r.m.hasOpener);
   for (const r of noOpener) {
     j.note(
-      `${r.t.debugPath} @${r.viewport.width}: ${r.m.documents.length} documents and no control ` +
+      `${r.t.debugPath} @${r.viewport.width} (${r.side}): ${r.m.documents.length} documents and no control ` +
         "to open the whole list",
     );
   }
@@ -400,7 +494,7 @@ export async function run({ browser, site, j }) {
   );
   for (const r of deadOpener) {
     j.note(
-      `${r.t.debugPath} @${r.viewport.width}: opening the list gave ` +
+      `${r.t.debugPath} @${r.viewport.width} (${r.side}): opening the list gave ` +
         `${r.m.opened ? `${r.m.opened.shownWhileOpen}/${r.m.tabCount} tabs over ${r.m.opened.rowsOpen} rows, ` +
           `marked file ${r.m.opened.markedShownWhileOpen ? "still named" : "NOT named"}, ` +
           `back to ${r.m.opened.rowsAfterClosing} row(s)` : "nothing"}`,
@@ -432,7 +526,7 @@ export async function run({ browser, site, j }) {
   );
   for (const r of displaced) {
     j.note(
-      `${r.t.debugPath} @${r.viewport.width}: opening the list moved the source ` +
+      `${r.t.debugPath} @${r.viewport.width} (${r.side}): opening the list moved the source ` +
         `${r.m.opened ? `${r.m.opened.bodyMoved}px and grew the row by ${r.m.opened.rowGrew}px ` +
           `(${r.m.opened.bodyRestored}px still off after closing)` : "— it does not open"}`,
     );
@@ -459,7 +553,7 @@ export async function run({ browser, site, j }) {
   );
   for (const r of notOverlaid) {
     j.note(
-      `${r.t.debugPath} @${r.viewport.width}: the open list is ` +
+      `${r.t.debugPath} @${r.viewport.width} (${r.side}): the open list is ` +
         `${r.m.opened ? `${r.m.opened.overSource ? "over the source" : "NOT over the source"}, ` +
           `${r.m.opened.insidePane ? "inside the pane" : "OUTSIDE the pane"}` : "absent"}`,
     );

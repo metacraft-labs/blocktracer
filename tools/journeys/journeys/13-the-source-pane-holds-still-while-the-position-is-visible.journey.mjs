@@ -124,6 +124,8 @@ import {
   visitWithoutScript,
   readFacts,
   waitForFacts,
+  waitForLanding,
+  gestureAnswered,
 } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
@@ -181,24 +183,19 @@ const MIN_STEPS = 10;
  */
 async function stepOnce(page, before) {
   const revealBefore = before.revealSeq ?? null;
-  await page.click('[data-action="step-forward"]');
-  // THE SESSION ADVANCED, and here the DOM difference is the right question
-  // rather than the wrong one. `moved` is this walk's TERMINATION condition —
-  // the demo recording ends after about thirteen steps and a fixed count
-  // clicked seventeen times at a trace that had stopped — so "did the position
-  // change" is exactly what is being asked, not a proxy for "has the engine
-  // answered". The sibling journeys' step waits were converted; this one is
-  // left, deliberately, because its subject is different.
-  const deadline = Date.now() + 15000;
-  let moved = false;
-  while (Date.now() < deadline) {
-    const after = await readFacts(page);
-    if (after.step !== before.step || after.markedNumber !== before.markedNumber) {
-      moved = true;
-      break;
-    }
-    await page.waitForTimeout(150);
-  }
+  // THE SESSION ADVANCED — asked of the engine's ANSWER, attributed. `moved`
+  // is this walk's TERMINATION condition (the demo recording ends after about
+  // thirteen steps), and it used to be "`data-step` or the mark differs from
+  // before", which a landing that was still being painted also satisfied: the
+  // first step's reading was then the landing's, not the step's. The answer is
+  // now the gesture's own (`gestureAnswered`), and a step that is not answered
+  // inside the budget is "did not move", as before.
+  const { tick } = await gestureAnswered(page, () => page.click('[data-action="step-forward"]'), {
+    url: false,
+    control: "step-forward",
+  });
+  const now = await readFacts(page);
+  const moved = tick !== null && (now.step !== before.step || now.markedNumber !== before.markedNumber);
   // THE REVEAL IS NOW WAITED FOR, and it used to be slept through.
   //
   // This was `waitForTimeout(120)` under the note "the reveal runs inside the
@@ -279,16 +276,14 @@ function destinationWasOnScreen(topBefore, docBefore, after) {
  */
 async function stillAnswers(page) {
   const before = await readFacts(page);
-  await page.click('[data-action="step-backward"]');
-  const deadline = Date.now() + 15000;
-  while (Date.now() < deadline) {
-    const after = await readFacts(page);
-    if (after.step !== before.step || after.markedNumber !== before.markedNumber) {
-      return { answered: true, facts: after, from: before.step };
-    }
-    await page.waitForTimeout(150);
-  }
-  return { answered: false, facts: await readFacts(page), from: before.step };
+  // ATTRIBUTED, so a late answer to the last forward step cannot be read as
+  // this backward one's reply (`gestureAnswered`).
+  const { tick, facts } = await gestureAnswered(
+    page,
+    () => page.click('[data-action="step-backward"]'),
+    { url: false, control: "step-backward" },
+  );
+  return { answered: tick !== null, facts, from: before.step };
 }
 
 async function walk(page, maxSteps) {
@@ -551,20 +546,28 @@ async function arm(browser, site, j, subject, rendering) {
   });
   const page = live.page;
   try {
-    const hs = live.facts.sourceScroll;
+    // THE HYDRATED LANDING, PAINTED. `ready` is published before the landing's
+    // own answer is painted, so the facts at `ready` can still be the served
+    // frame — and then "the hydrated landing" below was the served pane, its
+    // offset compared with itself. Waited for: the landing's answer on the DOM,
+    // and at least one live reveal (`data-reveal-seq`, which the exporter does
+    // not write).
+    await waitForLanding(page);
+    const landed = (await waitForFacts(page, (f) => (f.revealSeq ?? 0) >= 1, 15000)).facts;
+    const hs = landed.sourceScroll;
     j.expect(
       !!hs && hs.scrollable === true && hs.inView === true,
       `${tag}COMPOSE: and the hydrated landing puts the position on screen too`,
       hs
-        ? `${live.facts.markedDoc} line ${live.facts.markedNumber} at ${hs.fromTop}px, scrollTop ${hs.top}`
+        ? `${landed.markedDoc} line ${landed.markedNumber} at ${hs.fromTop}px, scrollTop ${hs.top}`
         : "no scroller found from the marked line after hydration",
     );
 
     // Which of the three cases this landing is, decided from the served reading
     // and the hydrated one, and then the rule for that case.
-    const sameDoc = !!ss && !!hs && served.markedDoc !== null && served.markedDoc === live.facts.markedDoc;
+    const sameDoc = !!ss && !!hs && served.markedDoc !== null && served.markedDoc === landed.markedDoc;
     const wouldShow =
-      sameDoc && destinationWasOnScreen(ss.top, served.markedDoc, live.facts) === true;
+      sameDoc && destinationWasOnScreen(ss.top, served.markedDoc, landed) === true;
     const held = !!hs && !!ss && hs.top === ss.top;
 
     // THE ESCAPE DISJUNCT IS GONE, AND THE CONDITION IT ABSORBED IS ASSERTED.
@@ -602,7 +605,7 @@ async function arm(browser, site, j, subject, rendering) {
     let why;
     let ok;
     if (!sameDoc) {
-      why = `the session landed in a different document (${served.markedDoc} -> ${live.facts.markedDoc}), so the served offset means nothing and the pane MUST move`;
+      why = `the session landed in a different document (${served.markedDoc} -> ${landed.markedDoc}), so the served offset means nothing and the pane MUST move`;
       ok = !held;
     } else if (!wouldShow) {
       why = `same document, but the landing position is not visible at the served offset ${ss.top}, so the pane MUST move`;
@@ -626,7 +629,7 @@ async function arm(browser, site, j, subject, rendering) {
     // demonstrate either behaviour: "it did not move" is vacuously true of
     // something that cannot move, and that is precisely the false green this
     // journey would produce if it read the wrong element. Asserted, not assumed.
-    const at0 = live.facts.sourceScroll;
+    const at0 = landed.sourceScroll;
     j.expect(
       !!at0 && at0.scrollable === true,
       `${tag}INSTRUMENT: the source pane has a scroller, so "it did not move" is a fact and not a vacuity`,

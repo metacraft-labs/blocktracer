@@ -44,7 +44,7 @@
 ## `signedOut()` is therefore the constructor's initial state and not an error
 ## state.
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 type
@@ -79,20 +79,26 @@ type
       ## zero that §14 keeps insisting on elsewhere.
 
 proc setQuota*(vm: AccountVM; remaining, limit, resetSeconds: int) =
-  vm.quotaRemaining.val = remaining
-  vm.quotaLimit.val = limit
-  vm.resetSeconds.val = resetSeconds
+  # One update: a remaining count is never shown against the previous limit.
+  batch proc() =
+    vm.quotaRemaining.val = remaining
+    vm.quotaLimit.val = limit
+    vm.resetSeconds.val = resetSeconds
 
 proc signIn*(vm: AccountVM; tier: QuotaTier) =
-  vm.signedIn.val = true
-  vm.tier.val = tier
+  # One update: a signed-in account never shows the anonymous tier.
+  batch proc() =
+    vm.signedIn.val = true
+    vm.tier.val = tier
 
 proc signOut*(vm: AccountVM) =
-  vm.signedIn.val = false
-  vm.tier.val = qtAnonymous
-  vm.quotaRemaining.val = 0
-  vm.quotaLimit.val = 0
-  vm.resetSeconds.val = 0
+  # One update: a signed-out account never shows the previous tier or quota.
+  batch proc() =
+    vm.signedIn.val = false
+    vm.tier.val = qtAnonymous
+    vm.quotaRemaining.val = 0
+    vm.quotaLimit.val = 0
+    vm.resetSeconds.val = 0
 
 proc createAccountVM*(): AccountVM =
   withViewModel proc(dispose: proc()): AccountVM =

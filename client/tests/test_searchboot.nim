@@ -247,6 +247,25 @@ suite "the index path still works, and is unchanged by the encoding":
     ck parseMeta("").prefixLen == 0
     ck parseMeta("7|0|x").prefixLen == 0
 
+  test "S2: a delta layer over the base — a shard in a delta is asked for, base first":
+    # Rendering-And-Delivery §4.4: a continuous publish adds shards under
+    # `/idx/hash/{v}/{dir}/`, and a release folds them. A hash a tick added is
+    # findable before the release only if the browser asks the delta too.
+    let m = parseMeta("1|4|2b0f,0000|d-g7:2b0f,beef;d-g8:beef")
+    ck m.deltas.len == 2 and m.deltas[1].dir == "d-g8"
+    ck m.shardIsPublished("beef")                 # only in deltas
+    ck m.shardPaths("2b0f") == @["/idx/hash/1/2b0f.bin", "/idx/hash/1/d-g7/2b0f.bin"]
+    ck m.shardPaths("beef") == @["/idx/hash/1/d-g7/beef.bin", "/idx/hash/1/d-g8/beef.bin"]
+    let probe: IndexProbe = (encoding: "hex", identifier: "0xbeef12",
+                             payload: "beef12", encodings: @["hex"])
+    let plan = m.indexPlanFor(@[probe])
+    ck plan.requests.len == 2 and plan.unpublished == 0
+    # The three-field descriptor every published index carries today still reads.
+    ck parseMeta("7|4|2b0f").deltas.len == 0 and parseMeta("7|4|2b0f").prefixLen == 4
+    # MUTATION BITE: without the delta layer the same hash is reported unpublished.
+    let base = parseMeta("1|4|2b0f,0000")
+    ck not base.shardIsPublished("beef")
+
   test "the hash index's DEPTH is published, and is NOT the object tree's shard width":
     # Recorded rather than assumed, because the two are four characters wide today
     # and look alike. The index's depth is published per build; the object tree's
@@ -784,5 +803,5 @@ suite "an Aptos ledger version resolves to its transaction; a Sui digest still r
     ck not isHashLike(shapesOf("7881330395"))
 
 echo "assertion count: ", asserted
-doAssert asserted == 297,
-  "assertion count is " & $asserted & ", expected 297 — a case was added or removed."
+doAssert asserted == 304,
+  "assertion count is " & $asserted & ", expected 304 — a case was added or removed."

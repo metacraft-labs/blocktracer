@@ -38,7 +38,7 @@
 ## mismatch that was found, and showing it for a trace nobody validated would
 ## make the banner mean two different things — after which it means neither.
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
@@ -82,11 +82,14 @@ type
       ## `replay_status.integrityFor` is where the two are ranked.
 
 proc setTrace*(vm: DivergenceVM; r: ResolvedTrace) =
-  vm.trace.val = r
-  vm.hasTrace.val = true
-  # A new trace is a new verdict; an expanded comparison from the previous one
-  # would be showing the wrong mismatch.
-  vm.comparisonOpen.val = false
+  # One update, so the new verdict is never shown with the comparison that
+  # was open on the previous one.
+  batch proc() =
+    vm.trace.val = r
+    vm.hasTrace.val = true
+    # A new trace is a new verdict; an expanded comparison from the previous
+    # one would be showing the wrong mismatch.
+    vm.comparisonOpen.val = false
 
 proc toggleComparison*(vm: DivergenceVM) =
   vm.comparisonOpen.val = not vm.comparisonOpen.val

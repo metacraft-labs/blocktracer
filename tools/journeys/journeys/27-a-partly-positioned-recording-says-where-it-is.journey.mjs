@@ -74,7 +74,7 @@
 // §7 asks for and §6.0a does not touch: wherever the session IS, the pane says
 // where that is.
 
-import { visit, visitWithoutScript } from "../lib/probe.mjs";
+import { visit, visitWithoutScript, waitForLanding, waitForFacts } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-partly-positioned-recording-says-where-it-is";
@@ -196,6 +196,21 @@ export async function run({ browser, site, j }) {
       }`,
     );
 
+    // THE LIVE PANE, PAINTED — not the served one still on screen. `ready` is
+    // published before the landing's own answer is painted, and the served
+    // frame marks one row (the SERVED control above), so a read at `ready`
+    // could judge every LIVE assertion below green over the SERVED pane. Waited
+    // for: the landing's answer on the DOM, and a live reveal
+    // (`data-reveal-seq`, which the exporter does not write). Bounded; on a
+    // timeout the read below is of whatever is there, and judged as such
+    // (codetracer-pm
+    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    const landed = await waitForLanding(live.page);
+    await waitForFacts(
+      live.page,
+      (f) => f.step === landed.tick && (f.revealSeq ?? 0) >= 1,
+      15000,
+    );
     const where = await live.page.evaluate(READ_WHERE);
     j.note(
       `LIVE: step ${where.step}/${where.totalSteps}, ${where.rowsShown} rows on screen, ` +

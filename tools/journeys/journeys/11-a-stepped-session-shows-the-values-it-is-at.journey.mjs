@@ -71,7 +71,16 @@
 // them the exporter's. The claim holds on both kinds of recording, and until
 // now it had only ever been asked of one.
 
-import { visit, readFacts } from "../lib/probe.mjs";
+import {
+  visit,
+  readFacts,
+  waitForSharedView,
+  waitForLanding,
+  waitForValuesSettled,
+  gestureAnswered,
+  SHARED_STATE,
+  SHARED_VIEW_MOUNT_MS,
+} from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-stepped-session-shows-the-values-it-is-at";
@@ -135,6 +144,13 @@ const TIMED_OUT_NOTE =
   "The replay engine did not answer with values for this position.";
 
 async function settledReading(page, timeoutMs = 15000) {
+  // THE PANE'S OWN TERMINAL STATE FIRST, then quiet. A quiet period alone is
+  // satisfied by a pane that has not started changing yet — the pending note,
+  // or the served `.strow` rows before the landing is painted — and the latter
+  // made `stale` count 1 on a correct build (codetracer-pm
+  // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+  // On timeout this falls through to the reading, which the verdicts judge.
+  await waitForValuesSettled(page, timeoutMs);
   const deadline = Date.now() + timeoutMs;
   let facts = await readFacts(page);
   let seen = JSON.stringify(reading(facts));
@@ -173,18 +189,24 @@ async function servedPane(browser, origin, path) {
  * as a difference in the product.
  */
 async function walk(page) {
+  // THE LANDING READING IS TAKEN OF THE PAINTED LANDING. `ready` precedes the
+  // landing's own answer, so a reading there could still be the served pane —
+  // byte-identical to `served.text`, a false `stale`. The caller has already
+  // waited for the shared State view to mount; this waits for the landing's
+  // answer on the DOM, and `settledReading` for the values that follow it.
+  await waitForLanding(page);
   const readings = [await settledReading(page)];
   for (let i = 0; i < WALK; i++) {
-    const before = await readFacts(page);
-    await page.click('[data-action="step-forward"]');
-    // A predicate, never a sleep. The POSITION first — a fixed sleep is how a
-    // suite comes to measure the machine it runs on — and then the pane, which
-    // the engine answers one round trip behind it.
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {
-      if ((await readFacts(page)).step !== before.step) break;
-      await page.waitForTimeout(150);
-    }
+    // ATTRIBUTED, and on a LIVE control. "`data-step` differs" was satisfied by
+    // a late landing answer, and a click on an `.off` control is dropped
+    // without a trace. The position first, then the pane, which the engine
+    // answers one round trip behind it (`settledReading`). A step that is not
+    // answered (the end of the trace) is a reading at the same position, as
+    // before, and the positions control counts it.
+    await gestureAnswered(page, () => page.click('[data-action="step-forward"]'), {
+      url: false,
+      control: "step-forward",
+    });
     readings.push(await settledReading(page));
   }
   return readings;
@@ -217,10 +239,15 @@ export async function run({ browser, site, j }) {
   });
   const page = live.page;
   try {
+    // THE SHARED STATE VIEW MOUNTS AFTER `ready`, and until it does the pane on
+    // screen is the served one. No fallback: a session that never mounts is
+    // kept as the subject and fails here by name (as c2f779bd, journey 25).
+    const mounted = live.settled && (await waitForSharedView(page, SHARED_STATE));
     j.expect(
-      live.settled && !live.timedOut,
+      live.settled && !live.timedOut && mounted,
       "the session went live, so the Values pane on screen is the bundle's to write",
-      `phase=${live.facts.phase} live=${live.facts.controlsLive}`,
+      `phase=${live.facts.phase} live=${live.facts.controlsLive}, ` +
+        `shared State view ${mounted ? "mounted" : `not mounted within ${SHARED_VIEW_MOUNT_MS} ms`}`,
     );
 
     // NON-VACUITY, and the reason it is stated as a count. Comparing a live
@@ -380,10 +407,13 @@ async function realArm(browser, site, j, subject) {
   });
   const page = live.page;
   try {
+    // The shared State view, waited for as in the demo arm.
+    const mounted = live.settled && (await waitForSharedView(page, SHARED_STATE));
     j.expect(
-      live.settled && !live.timedOut,
+      live.settled && !live.timedOut && mounted,
       "REAL: the chain capture's session went live, so its Values pane is the bundle's",
-      `phase=${live.facts.phase} live=${live.facts.controlsLive}`,
+      `phase=${live.facts.phase} live=${live.facts.controlsLive}, ` +
+        `shared State view ${mounted ? "mounted" : `not mounted within ${SHARED_VIEW_MOUNT_MS} ms`}`,
     );
 
     // NON-VACUITY, in the form this subject supports. The demo arm counts

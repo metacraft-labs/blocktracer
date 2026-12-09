@@ -54,14 +54,29 @@
 // length of their recording and capped, because hydrating one costs a worker
 // and an 18 MB wasm.
 
-import { visit, readFacts } from "../lib/probe.mjs";
+import {
+  visit,
+  readFacts,
+  consoleMark,
+  waitForConsoleLine,
+  POSITION_ANSWERED,
+  LOCALS_ANSWERED,
+  tickOf,
+  waitForValuesSettled,
+  waitForSharedView,
+  waitForLanding,
+  gestureAnswered,
+  SHARED_STATE,
+  SHARED_CALLTRACE,
+  SHARED_VIEW_MOUNT_MS,
+} from "../lib/probe.mjs";
 import { transactions } from "../lib/corpus.mjs";
 
 export const id = "a-session-shows-the-values-it-landed-on";
 export const claim =
   "A visitor who opens a transaction sees the values at the position it opened at, without stepping — the same values returning to that position shows.";
 export const spec = "Page-Descriptions.md §7.0, §8 — BlockTracer";
-export const assertions = 9;
+export const assertions = 10;
 export const needsEngine = true;
 
 /**
@@ -219,7 +234,17 @@ async function settledOrDeadlinePassed(page, readingNote, graceMs = 4000) {
   // 8000 is the product's constant; the grace covers scheduler slop on a
   // loaded runner. Re-settling after it distinguishes "still pending" from
   // "pending forever".
-  await page.waitForTimeout(8000 + graceMs);
+  //
+  // POLLED, NOT SLEPT. The wait's job is only that a pane STILL reading is
+  // read after the deadline; a pane that leaves the sentence earlier has
+  // answered, and its answer is what is then settled and read. So the poll
+  // ends as soon as the note is no longer the reading note, and a pane that
+  // keeps it is still read only once the whole 8000 + grace has passed.
+  const deadline = Date.now() + 8000 + graceMs;
+  while (Date.now() < deadline) {
+    if ((await page.evaluate(READ)).note !== readingNote) break;
+    await page.waitForTimeout(200);
+  }
   return settled(page);
 }
 
@@ -244,6 +269,19 @@ async function settledOrDeadlinePassed(page, readingNote, graceMs = 4000) {
  * by name. The reason is threaded back to the caller so it reaches the journal
  * rather than disappearing into an empty set.
  */
+/**
+ * The console index just past the first position line at or after `from` that
+ * names `tick` — the attributed answer — so the Values reply is looked for
+ * after it, not taken from the previous position.
+ */
+function positionLineIndex(page, from, tick) {
+  const buf = page.__ctConsole;
+  for (let i = from; i < buf.length; i += 1) {
+    if (POSITION_ANSWERED(buf[i].text) && tickOf(buf[i].text) === tick) return i + 1;
+  }
+  return from;
+}
+
 async function gesture(page, action) {
   const before = await page.evaluate(READ);
   const sel = `[data-action="${action}"]:not(.off)`;
@@ -252,20 +290,39 @@ async function gesture(page, action) {
   // than being waited for. The handle is deliberately not kept.
   if ((await page.$(sel)) === null)
     return { moved: false, reading: before, why: `no enabled ${action} control` };
-  try {
-    await page.click(sel, { timeout: 15000 });
-  } catch (e) {
+  //
+  // THE ANSWER IS ATTRIBUTED, and then the Values reply after it (codetracer-pm
+  // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+  // "`data-step` differs" was satisfied by the first render of the stop, while
+  // the Values pane still held the previous position's rows or its pending
+  // sentence; `gestureAnswered` waits for the control to be live and accepts
+  // only a position line naming a different tick, and the pane is then
+  // waited for through its own `updateLocals` and its own terminal state. A
+  // gesture not answered within 25 s falls through: `returned` is then judged
+  // on whether the step is the landing's, as before.
+  let clickError = null;
+  const mark = consoleMark(page);
+  const { tick } = await gestureAnswered(
+    page,
+    () =>
+      page.click(sel, { timeout: 15000 }).catch((e) => {
+        clickError = e;
+      }),
+    { budgetMs: 25000, url: false, control: action },
+  );
+  if (clickError !== null) {
     return {
       moved: false,
       reading: before,
-      why: `${action} never became clickable: ${String(e).split("\n")[0]}`,
+      why: `${action} never became clickable: ${String(clickError).split("\n")[0]}`,
     };
   }
-  const deadline = Date.now() + 25000;
-  while (Date.now() < deadline) {
-    const now = await page.evaluate(READ);
-    if (now.step !== before.step) break;
-    await page.waitForTimeout(200);
+  if (tick !== null) {
+    await waitForConsoleLine(page, LOCALS_ANSWERED, {
+      sinceIndex: positionLineIndex(page, mark, tick),
+      budgetMs: 15000,
+    });
+    await waitForValuesSettled(page);
   }
   // SETTLED THE SAME WAY THE LANDING WAS, and this asymmetry is what made the
   // comparison wrong rather than the product.
@@ -304,6 +361,7 @@ export async function run({ browser, site, j }) {
   j.subjects(candidates, 1, "sessions that carry a container to replay");
 
   const seen = [];
+  const mounts = [];
   for (const t of candidates) {
     // `phase === "ready"` is published by `goLive`, which renders the CONTROLS
     // and deliberately not the panes — so this settles the arrival and the
@@ -316,6 +374,32 @@ export async function run({ browser, site, j }) {
         j.note(`SKIPPED (never went live): ${t.debugPath} — ${v.facts.engineNotice || "no notice"}`);
         continue;
       }
+      // THE LIVE PANES, MOUNTED, AT THE ANSWERED LANDING. `READ` falls back to
+      // the served `.strow` and `.ctview.def .ctrow` rows until the shared
+      // views mount, which is after `ready`; a landing read in that gap is the
+      // exporter's pane compared with a live one on the way back (codetracer-pm
+      // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+      // No fallback: a session whose views never mount keeps its place and is
+      // named by the mount CONTROL below.
+      const stateMounted = await waitForSharedView(v.page, SHARED_STATE, SHARED_VIEW_MOUNT_MS);
+      const traceMounted = await waitForSharedView(v.page, SHARED_CALLTRACE, SHARED_VIEW_MOUNT_MS);
+      const mounted = stateMounted && traceMounted;
+      if (mounted) {
+        await waitForLanding(v.page);
+        // THE LANDING'S VALUES REPLY, as the gesture path waits for its own:
+        // the pane receives more than one reply per position, and a reading
+        // taken at the first can catch it back on "Reading the values…".
+        // Bounded; a reply that never comes is what the deadline read below
+        // is for.
+        await waitForConsoleLine(v.page, LOCALS_ANSWERED, { sinceIndex: 0, budgetMs: 15000 });
+        await waitForValuesSettled(v.page);
+      } else
+        j.note(
+          `${t.debugPath}: ${[!stateMounted && SHARED_STATE, !traceMounted && SHARED_CALLTRACE]
+            .filter(Boolean)
+            .join(" and ")} never mounted`,
+        );
+      mounts.push({ t, mounted });
       const landing = await settledOrDeadlinePassed(v.page, READING_NOTE);
 
       // A DEADLINE IS NOT A READING OF THIS COORDINATE, so it is not compared
@@ -379,6 +463,18 @@ export async function run({ browser, site, j }) {
       await v.page.close();
     }
   }
+
+  // ── THE READINGS ARE THE LIVE PANES' ──────────────────────────────────────
+  //
+  // Every session that went live mounted both shared views before its landing
+  // was read, so no reading below is the exporter's rows under a live label.
+  const unmounted = mounts.filter((m) => !m.mounted);
+  j.countIs(
+    unmounted.length,
+    0,
+    `CONTROL: every live session mounted the shared Values and Call Trace views before its landing was read` +
+      (unmounted.length === 0 ? "" : `; never mounted: ${unmounted.map((m) => m.t.debugPath).join(", ")}`),
+  );
 
   // ── 0. WHAT THE ENGINE ACTUALLY SERVED ────────────────────────────────────
   //

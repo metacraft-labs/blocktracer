@@ -58,6 +58,7 @@ task test, "Run the conformance + publisher + Client SDK test suites":
   exec "node tools/fixtures/check-recordings-policy.mjs"
   exec "node tools/fixtures/prepare-recordings.mjs"
   exec "nim c -r --hints:off tests/tcontract.nim"
+  exec "nim c -r --hints:off tests/tepochshards.nim"
   exec "nim c -r --hints:off tests/tpublish.nim"
   # M12a: the consumer-side conformance suite for @blocktracer/client. It needs
   # no debugger on the Nim path — the handoff to the CodeTracer Embed SDK is a

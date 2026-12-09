@@ -175,7 +175,7 @@
 // survived there. A fix that had blanket-removed `cursor:copy` passes the first
 // arm and reddens this one.
 
-import { visit } from "../lib/probe.mjs";
+import { visit, waitForSharedView, waitForShown, SHARED_CALLTRACE } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-clickable-surface-shows-the-hand";
@@ -574,8 +574,6 @@ export async function run({ browser, site, j }) {
       "the session reached `ready` with live controls, so the rows on screen are the engine's",
       `phase=${live.facts.phase} live=${live.facts.controlsLive}`,
     );
-    j.countIs(live.pageErrors.length, 0, "no uncaught page errors while the cursor surfaces were measured");
-
     // THE PRECONDITION FOR THE WHOLE ARM. If hydration did not turn the rows
     // into anchors then they are not clickable, and "a clickable row shows a
     // hand" would be a claim about nothing — passing here while the product
@@ -592,42 +590,40 @@ export async function run({ browser, site, j }) {
     // three SUBJECTS floors failed together. The panes were not lost; they
     // were not written yet.
     //
-    // The predicate is the precondition itself and the budget is bounded, so a
-    // build that really does lose its anchors still fails here after 15s with
-    // the same sentence and the same count.
-    //
-    // AND THE LIVE ROWS ARE NOT ALWAYS ANCHORS NOW. Once the session is live
-    // the Call Trace and Event Log rows are CodeTracer's shared views
-    // (Shared-DOM-Front-Ends Q6, `hydrate.mountSharedPanes`): a call is chosen
-    // on its `.call-text`, an event on its `.eventLog-row`. Those are the
-    // click surfaces this arm measures when they are mounted, and the served
-    // anchors when they are not.
-    await page
-      .waitForFunction(
-        (call) => document.querySelectorAll(`a.ctrow,a.evrow,${call}`).length > 0,
-        SHARED_CALL,
-        { timeout: 15000 },
-      )
-      .catch(() => {});
+    // THE LIVE ROWS ARE CODETRACER'S SHARED VIEWS. Once the session is live
+    // the Call Trace and Event Log rows are mounted in place of the served
+    // ones (Shared-DOM-Front-Ends Q6, `hydrate.mountSharedPanes`): a call is
+    // chosen on its `.call-text`, an event on its `.eventLog-row`. Those are
+    // the click surfaces this arm measures, and it waits for THEM — the wait
+    // used to accept any served `a.ctrow` too, which is on screen from the
+    // first byte, so it ended at once and the arm measured rows the mount was
+    // about to replace (codetracer-pm
+    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // There is no fallback to the served rows: a session that never mounts
+    // fails the CONTROL below by name, after `SHARED_VIEW_MOUNT_MS`.
+    await waitForSharedView(page, SHARED_CALLTRACE);
     const rowKinds = await page.evaluate(([call, event]) => ({
       rows: document.querySelectorAll(".ctrow,.evrow").length,
       anchors: document.querySelectorAll("a.ctrow,a.evrow").length,
       mounted: document.querySelectorAll(`${call},${event}`).length,
     }), [SHARED_CALL, SHARED_EVENT]);
-    const mounted = rowKinds.mounted > 0;
     // NOT `anchors === rows`. The aggregate `Self cost` view renders
     // `div.ctrow.d0.flat` rows on purpose — a function is not a frame, those
     // rows jump nowhere, and they are correctly not anchors. What has to hold is
     // that hydration produced SOME anchors, because otherwise there is no click
     // for this journey to describe and every assertion below is about nothing.
+    //
+    // MOUNTED ROWS ONLY. It used to count served anchors as well, and those are
+    // on the page before hydration has done anything, so the CONTROL passed
+    // over the export's rows — the flaw c2f779bd removed from journey 25.
     j.atLeast(
-      rowKinds.anchors + rowKinds.mounted,
+      rowKinds.mounted,
       1,
-      "CONTROL: hydration turned navigation rows into anchors or mounted the shared rows, so there is a click to describe",
+      "CONTROL: the live session mounted CodeTracer's shared rows in place of the served ones, so there is a click to describe",
     );
 
     // ── the call trace, the surface the visitor named ────────────────────
-    const ct = await cursorsAtCentre(page, mounted ? SHARED_CALL : "a.ctrow");
+    const ct = await cursorsAtCentre(page, SHARED_CALL);
     j.note(`call trace: ${shape(ct)}`);
     judge(j, ct, "call-trace rows", "pointer");
 
@@ -658,13 +654,22 @@ export async function run({ browser, site, j }) {
       tab.click();
       return { ok: true, pane: pane.id };
     });
-    await page.waitForTimeout(400);
-    j.note(`event log: ${opened.ok ? `opened ${opened.pane}` : opened.why}`);
-
-    const ev = await cursorsAtCentre(
-      page,
-      (await page.evaluate((e) => !!document.querySelector(e), SHARED_EVENT)) ? SHARED_EVENT : "a.evrow",
+    // WAIT FOR THE ROWS THAT WILL BE COUNTED, SHOWN. The shared Event Log
+    // writes its rows after it measures a visible viewport, which it has only
+    // once the tab is chosen, and the engine answers that window a round trip
+    // later. This was a fixed 400 ms followed by a choice between the mounted
+    // rows and the served `a.evrow` by which existed at that instant; on a
+    // slow runner neither did (the mount had removed the served rows, the
+    // mounted ones were not written yet) and the arm counted 0 (CI job
+    // 144911465337). No fallback: rows that never show fail the SUBJECTS floor
+    // below by name.
+    const evShown = await waitForShown(page, SHARED_EVENT);
+    j.note(
+      `event log: ${opened.ok ? `opened ${opened.pane}` : opened.why}` +
+        (evShown ? "" : `; no ${SHARED_EVENT} was shown within the mount budget`),
     );
+
+    const ev = await cursorsAtCentre(page, SHARED_EVENT);
     j.note(`event log rows: ${shape(ev)}`);
     judge(j, ev, "event-log rows", "pointer");
 
@@ -712,6 +717,9 @@ export async function run({ browser, site, j }) {
       0,
       "no clickable surface measured on the hydrated page computes a plus-rendering cursor",
     );
+    // AFTER THE MEASUREMENTS, so it covers them: an error thrown by a mount
+    // happens after `ready`, and read at `ready` this was a count of nothing.
+    j.countIs(live.pageErrors.length, 0, "no uncaught page errors while the cursor surfaces were measured");
 
     // ── THE ROLE INVENTORY, WHICH IS WHAT KEEPS THE SWEEP HONEST ─────────
     //
@@ -824,26 +832,21 @@ async function realArm(browser, site, j, subject) {
     }, site.origin + subject.debugPath);
     // The engine's rows are either the anchors that replaced the export's, or
     // the shared views mounted in their place (see the hydrated arm).
-    const answered = await page
-      .waitForFunction(
-        ([n, call]) =>
-          document.querySelector(call) !== null ||
-          document.querySelectorAll(".ctrow").length !== n,
-        [servedCt, SHARED_CALL],
-        { timeout: 15000 },
-      )
-      .then(() => true)
-      .catch(() => false);
-    const realMounted = await page.evaluate((call) => !!document.querySelector(call), SHARED_CALL);
+    //
+    // THE MOUNT, AND ONLY THE MOUNT. The wait used to end on the shared view OR
+    // on the served row count changing, and a pane rewrite before the mount
+    // changes the count; its 15 s was also a third of what a loaded runner is
+    // measured to need for this event (`SHARED_VIEW_MOUNT_MS`).
+    const answered = await waitForSharedView(page, SHARED_CALLTRACE);
     const rows = await cursorsAtCentre(
       page,
-      realMounted ? `${SHARED_CALL},${SHARED_EVENT}` : ".ctrow,.evrow",
+      answered ? `${SHARED_CALL},${SHARED_EVENT}` : ".ctrow,.evrow",
     );
     j.note(
       `REAL rows: ${shape(rows)}` +
         (answered
           ? ` (the engine's answer replaced the export's ${servedCt} call-trace row(s))`
-          : ` (the navigation feed did not answer within 15s; these are the export's ${servedCt} call-trace row(s))`),
+          : ` (the shared Call Trace did not mount within the budget; these are the export's ${servedCt} call-trace row(s))`),
     );
     judge(j, rows, "REAL: navigation rows on a chain capture", "pointer");
   } finally {
