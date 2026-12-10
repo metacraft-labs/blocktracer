@@ -1607,7 +1607,8 @@ a.lm_title{display:block;line-height:inherit}
    where a name would have been. */
 .fv.m-after .fvto{color:var(--bt-text-muted)}
 /* THE POSITION HEAD — the same affordance as `.srcline.cur`, for the pane that
-   has no line to hang it on.
+   has no line to hang it on, and drawn above the rows of every positioned pane
+   besides: a source-level session can arrive where its document has no row.
 
    Every real chain transaction on this site lands on `srcUnverified`, and until
    this rule that pane drew two paragraphs and no position mark at all: the one
@@ -1634,10 +1635,10 @@ a.lm_title{display:block;line-height:inherit}
 
    `border-left` on the element rather than an absolutely positioned child,
    which is what `.ntbar`/`.rnbar` need and this does not: nothing else claims
-   this edge. The head is a BLOCK ABOVE the listing rather than a row inside it,
-   so it shares an edge with nothing — and the rows below it carry no branch
-   claim in any case, because an instruction listing makes none
-   (`instruction_listing.nim`, "What is NOT claimed"). */
+   this edge. The head is a BLOCK ABOVE the rows rather than a row inside it,
+   so it shares an edge with nothing — not with an instruction listing, whose
+   rows make no branch claim (`instruction_listing.nim`, "What is NOT
+   claimed"), and not with source rows, whose claims are drawn inside each row. */
 .srcpos{display:flex;align-items:baseline;gap:var(--bt-space-xs);
   padding:var(--bt-density-cell-y) var(--bt-density-cell-x);
   background:var(--bt-mark-position-surface);

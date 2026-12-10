@@ -395,7 +395,8 @@ proc renderAnnotations*(annotations: seq[LineAnnotation];
           raw chip(a)
 
 proc renderPositionHead(pos: DebugControlsPane): string =
-  ## THE POSITION, FOR A PANE THAT HAS NO LINE TO PUT IT ON.
+  ## THE POSITION IN WORDS — and the only statement of it on a pane that has no
+  ## line to put it on.
   ##
   ## `renderSource` below has two outputs and until now only one of them could
   ## say where the session is standing. A source-level pane says it with
@@ -431,6 +432,16 @@ proc renderPositionHead(pos: DebugControlsPane): string =
   ## are no rows at all, which is a state the route keeps — a transaction whose
   ## trace has not been recorded, and any recording whose instruction stream the
   ## tree does not publish.
+  ##
+  ## AND ON THE SOURCE-LEVEL OUTPUT AS WELL, which it was not. `.srcline.cur`
+  ## needs a published row AT the position, and a live session can arrive where
+  ## the published document has none — a terminal position past the program's
+  ## last line is the ordinary case. That pane was positioned, marked no row and
+  ## stated no position anywhere in it. So `renderSource` draws this head first
+  ## on all three of its outputs, and where a row IS marked the two state one
+  ## coordinate through two channels, exactly as the listing does. They do not
+  ## drift apart on a live page: `moveSourceMark` rewrites the row's mark and
+  ## this head's numbers in the same pass.
   ##
   ## It reads `DebugControlsPane` rather than taking a step of its own, so there
   ## is ONE producer of the coordinate and two renderings of it. §7.1's "from one
@@ -1439,7 +1450,14 @@ proc renderSource*(p: EditorPane; pos = DebugControlsPane()): string =
     # that one, which is what `.fv.now` and `.ntnow` have always shown before
     # any segment was targeted. Nothing a reader could see without operating the
     # removed control is different.
-    return rung & cause & attribution & wrap
+    #
+    # THE POSITION HEAD FIRST, as on the other two outputs: before the notes,
+    # the tab strip and the rows. A source-level session can arrive where the
+    # published document has no row, and then `.srcline.cur` marks nothing — the
+    # head is what still says where the session is. Its own guard keeps it off a
+    # pane with no position, so an unpositioned or fetching session renders
+    # exactly what it did before.
+    return renderPositionHead(pos) & rung & cause & attribution & wrap
 
   # ── the instruction listing's own chrome ──────────────────────────────────
   #

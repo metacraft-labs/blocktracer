@@ -2957,7 +2957,13 @@ suite "the current line is marked, and a branch claim cannot take the mark":
     # row's cell now carries the `tabindex`/`autofocus`/`aria-label` triple that
     # opens the pane at the position on a page with no script. The total is the
     # invariant; the split below is what changed.
-    check occurrences(html, "<span class=\"p\"") == rowCount
+    #
+    # PLUS ONE that is not a row's: the position head's glyph cell, above the
+    # document, now that a positioned source-level pane draws the head too. It
+    # is `aria-hidden` (the sentence beside it carries the meaning) and is
+    # counted exactly, on its own, so the row total stays what it was.
+    check occurrences(html, "<span class=\"p\" aria-hidden=\"true\">▶</span>") == 1
+    check occurrences(html, "<span class=\"p\"") == rowCount + 1
     # …and exactly one of them is inked, and it is the one that is focusable.
     # The other 132 hold a space and carry no attribute at all.
     check occurrences(html, "<span class=\"p\" tabindex=\"-1\" " &
@@ -3030,7 +3036,12 @@ suite "the current line is marked, and a branch claim cannot take the mark":
     # "does not represent the current item", and asserting the 107 is what
     # distinguishes "one row is marked current" from "the renderer stopped
     # emitting the attribute and one row happens to match".
-    check occurrences(html, "aria-current=\"true\"") == 1
+    #
+    # TWO on the page, and they are the row and the position head — one
+    # coordinate in two channels, as on the instruction listing. The head is
+    # counted on its own, so the other one can only be the row named below.
+    check occurrences(html, "aria-current=\"true\"") == 2
+    check occurrences(html, "<div class=\"srcpos\" aria-current=\"true\">") == 1
     # 132, up from 107, for the same reason `class="srcline"` went 108 -> 133.
     check occurrences(html, "aria-current=\"false\"") == rowCount - 1
     check ("id=\"L-src-shield-nr-32\" data-line=\"32\" " &
@@ -3169,10 +3180,16 @@ suite "the pane with no line to mark still says where the session is":
     check "128" notin a
     check "208" notin a
 
-  test "MUTATION BITE: a SOURCE-level pane draws the line, never the head":
-    # The two outputs are exclusive. A pane that can mark a line marks the
-    # line; adding the head there would be a second position mark on one page,
-    # disagreeing with the first the moment either moved.
+  test "MUTATION BITE: a SOURCE-level pane draws the line AND the head":
+    # These two outputs USED to be exclusive: "a pane that can mark a line
+    # marks the line", with the head kept off it as a second mark that could
+    # disagree with the first. That left a source-level session arriving where
+    # its document has no row with no statement of its position at all — the
+    # next suite. So the head is drawn here too, and a pane that CAN mark its
+    # line carries both channels, as the listing always has: each exactly once,
+    # from one producer, the head above the rows. A live page cannot let them
+    # disagree either: `moveSourceMark` moves the row's mark and rewrites the
+    # head's numbers in the same pass.
     var pane = EditorPane(
       availability: srcSourceLevel, activeIndex: 0,
       documents: @[newSourceDocument(
@@ -3180,14 +3197,129 @@ suite "the pane with no line to mark still says where the session is":
         readFile(clientRoot / "fixtures" / "demo-session" / "src" / "shield.nr"))])
     focus(pane, "src/shield.nr", 32)
     let html = dbgc.renderSource(pane, positioned(128, 208))
-    check "srcpos" notin html
-    check occurrences(html, "aria-current=\"true\"") == 1
-    check occurrences(html, "<span class=\"p\" tabindex=\"-1\"") == 1
-    check occurrences(html, ">▶</span>") == 1
-    # The twin, through the same call: strip the documents and the SAME
-    # controls now produce the head. So "no head" above is about the pane's
-    # availability and not about the controls being ignored.
+    # The row, exactly as before.
+    check occurrences(html, "<span class=\"p\" tabindex=\"-1\" " &
+                            "autofocus=\"autofocus\" aria-label=\"the session " &
+                            "is stopped on line 32\">▶</span>") == 1
+    check ("id=\"L-src-shield-nr-32\" data-line=\"32\" aria-current=\"true\"") in
+          html
+    # The head, once, above the rows, stating the controls' coordinate.
+    check occurrences(html, "<div class=\"srcpos\" aria-current=\"true\">") == 1
+    check occurrences(html, "<span class=\"p\" aria-hidden=\"true\">▶</span>") == 1
+    check ("The session is stopped at step <span class=\"num\">128</span> of " &
+           "<span class=\"num\">208</span>") in html
+    check html.find("class=\"srcpos\"") < html.find("class=\"srcline")
+    # …and nothing else on the pane claims to be current or draws the glyph.
+    check occurrences(html, "aria-current=\"true\"") == 2
+    check occurrences(html, ">▶</span>") == 2
+    # The twin, through the same call: the SAME pane with no position in its
+    # controls keeps its row and draws no head. So the head above is the
+    # controls' position, not something the source-level pane always emits.
+    let unpositioned = dbgc.renderSource(pane, DebugControlsPane())
+    check "srcpos" notin unpositioned
+    check occurrences(unpositioned, "aria-current=\"true\"") == 1
+    check occurrences(unpositioned, ">▶</span>") == 1
+    # …and the head is still the no-source pane's too.
     check "srcpos" in dbgc.renderSource(unverifiedPane(), positioned(128, 208))
+
+suite "a SOURCE-level pane states the position even where no row can carry it":
+  ## `renderSource`'s source-level output said where the session stands with
+  ## `.srcline.cur` and nothing else. That mark needs a published row AT the
+  ## position, and a live session can arrive where the published document has
+  ## none — a terminal position past the program's last line is the ordinary
+  ## case. Such a pane was positioned, marked no row, and stated no position:
+  ## the no-source and instruction-listing outputs both drew
+  ## `renderPositionHead`, and this one did not.
+  ##
+  ## Driven through the renderer with a pane built in place, so the state is
+  ## reached without an engine: the document is the demo fixture's own
+  ## `shield.nr`, and the position is one line past its end.
+
+  let shieldText = readFile(
+    clientRoot / "fixtures" / "demo-session" / "src" / "shield.nr")
+
+  proc sourcePane(line: int): EditorPane =
+    result = EditorPane(availability: srcSourceLevel, activeIndex: 0,
+                        documents: @[newSourceDocument("src/shield.nr", "noir",
+                                                       shieldText)])
+    focus(result, "src/shield.nr", line)
+
+  proc arrivedAt(step, total: int): DebugControlsPane =
+    DebugControlsPane(step: step, totalSteps: total, positioned: true)
+
+  proc headOf(step, total: int): string =
+    ## The head's sentence, spelled exactly — the two `.num` cells the hydrated
+    ## `moveSourceMark` rewrites on every step, inside the one `.srcposlabel`.
+    "<span class=\"srcposlabel\">The session is stopped at step " &
+      "<span class=\"num\">" & $step & "</span> of " &
+      "<span class=\"num\">" & $total & "</span></span>"
+
+  let rows = sourcePane(32).documents[0].lines.len
+
+  test "the subject: a positioned source-level pane with no row at the position":
+    # Nothing below means anything unless the pane really is in the state the
+    # defect lives in: source-level, with rows, and none of them current.
+    let pane = sourcePane(rows + 1)
+    check pane.availability == srcSourceLevel
+    check rows > 0
+    check pane.currentLine == rows + 1
+    var current = 0
+    for ln in pane.documents[0].lines:
+      if ln.current: inc current
+    check current == 0
+
+  test "the pane states the arrived step, and marks no row it does not have":
+    let html = dbgc.renderSource(sourcePane(rows + 1), arrivedAt(1314, 1315))
+    check occurrences(html, "<div class=\"srcpos\" aria-current=\"true\">") == 1
+    check occurrences(html, "<span class=\"p\" aria-hidden=\"true\">▶</span>") == 1
+    check occurrences(html, headOf(1314, 1315)) == 1
+    # The document is still drawn whole, and no row claims to be current: the
+    # sentence is not standing in for a mark that is merely hidden.
+    check occurrences(html, "class=\"srcline") == rows
+    check "class=\"srcline cur" notin html
+    check occurrences(html, "aria-current=\"true\"") == 1
+
+  test "the head comes FIRST: before the notes, the tab strip and the rows":
+    # The order the other two outputs already use. Every note a source-level
+    # pane can carry is switched on, so the head is placed against all of them
+    # and not only against the rows.
+    var pane = sourcePane(rows + 1)
+    pane.positionedSteps = 86
+    pane.positionedOf = 459
+    pane.coverageNote = "The other steps ran in code no source resolved for."
+    pane.attributionNote = "Lines marked ? are attributed by the compiler."
+    let html = dbgc.renderSource(pane, arrivedAt(458, 459))
+    check html.startsWith("<div class=\"srcpos\" aria-current=\"true\">")
+    let head = html.find("class=\"srcpos\"")
+    let rung = html.find("class=\"srcrung atsource\"")
+    let cause = html.find("class=\"srccause\"")
+    let attribution = html.find("class=\"srcattr\"")
+    let wrap = html.find("class=\"srcwrap\"")
+    check head >= 0 and rung > head and cause > rung
+    check attribution > cause and wrap > attribution
+    check html.find("class=\"srcline") > wrap
+    check occurrences(html, headOf(458, 459)) == 1
+
+  test "MUTATION BITE: the numbers are the session's, tick zero included":
+    # A head that hard-coded the subject's figures would satisfy every arm
+    # above. Tick 0 is the recording's first step and a real position.
+    for (step, total) in [(7, 41), (0, 41), (1314, 1315)]:
+      let html = dbgc.renderSource(sourcePane(rows + 1), arrivedAt(step, total))
+      check occurrences(html, headOf(step, total)) == 1
+      check occurrences(html, "<span class=\"num\">") == 2
+
+  test "CONTROL: no head is invented for a session with no position":
+    # The guard is `renderPositionHead`'s own and it is kept: not positioned,
+    # or no total to state, draws nothing — and a caller passing no controls
+    # gets the pane it always got.
+    for pos in [DebugControlsPane(),
+                DebugControlsPane(step: 1314, totalSteps: 1315, positioned: false),
+                DebugControlsPane(step: 1314, totalSteps: 0, positioned: true)]:
+      let html = dbgc.renderSource(sourcePane(rows + 1), pos)
+      check "srcpos" notin html
+      check occurrences(html, "class=\"srcline") == rows
+    check "srcpos" notin dbgc.renderSource(sourcePane(rows + 1))
+    check "srcpos" notin dbgc.renderSource(sourcePane(32))
 
 suite "M8b — availability decides the landing, not a preference":
 
