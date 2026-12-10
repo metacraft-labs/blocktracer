@@ -245,6 +245,39 @@ const ARMS = [
     journey: "stepping-moves-the-position",
     assertion: "the session's reported step advanced",
   },
+  {
+    id: "PC1/the-live-caption-states-the-next-step",
+    why:
+      "Have the live session's in-place mark move write the caption one step ahead:" +
+      " 'The session is stopped at step N+1 of M' while the engine's" +
+      " `ct/complete-move` arrived at N and `data-step` and the marked row both stand" +
+      " at N. Journey 05 used to pass this, three ways at once: it judged only the" +
+      " served frame; a marked row short-circuited the caption check, so a wrong" +
+      " number beside a valid mark was never read; and without a mark the caption" +
+      " only had to CONTAIN the page's own `data-step` as a substring. The live" +
+      " caption is now parsed and its numbers compared with the tick the engine" +
+      " arrived at, read off the worker's wire.",
+    file: join(CLIENT, "hydrate", "hydrate.nim"),
+    find: `                   ($pos.step).cstring, ($pos.totalSteps).cstring)`,
+    replace: `                   ($(pos.step + 1)).cstring, ($pos.totalSteps).cstring)`,
+    journey: "a-positioned-session-says-where-it-is",
+    assertion: "every number a shown caption states is the engine's arrived tick, or the recording's total",
+  },
+  {
+    id: "PC2/the-served-caption-states-the-next-step",
+    why:
+      "Have the exporter render the position caption one step ahead of the frame it" +
+      " is drawn in: 'step 1 of 235' on a served frame that publishes step 0 and" +
+      " marks row 0. A visitor reads it until the engine arrives. The live session" +
+      " rewrites the caption's numbers in place (`moveSourceMark`), so a live-only" +
+      " check cannot see this producer; the served caption is held to its own" +
+      " frame's published position, numerically and whether or not a row is marked.",
+    file: join(CLIENT, "src", "components", "debugger.nim"),
+    find: `        span(class = "num"): text $pos.step`,
+    replace: `        span(class = "num"): text $(pos.step + 1)`,
+    journey: "a-positioned-session-says-where-it-is",
+    assertion: "every number a served caption states is the step its frame publishes, or the total",
+  },
   // `J/the-locals-reply-is-discarded-again` MOVED TO CODETRACER, 2026-10-29. The code it mutated
   // (`client/hydrate/live_*.nim`, or the landing call in `hydrate.nim`)
   // was removed when the live session became the Embed SDK's
