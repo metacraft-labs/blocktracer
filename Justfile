@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# TWENTY-NINE suites — 122 + 18 + 19 + 24 + 24 + 57 + 269 + 33 + 162 + 53 + 118 + 221 + 83 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 56 + 25 + 15 + 34 + 42 = 1645 counted assertions —
+# THIRTY suites — 122 + 18 + 19 + 24 + 24 + 57 + 270 + 33 + 162 + 53 + 118 + 221 + 83 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 56 + 25 + 15 + 34 + 42 + 31 = 1677 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -671,6 +671,11 @@ chain-selftest:
     # every row derived from a non-node body, the audit refuses a tree that publishes
     # one — and the history backfill's named rows, seal and refusals.
     node tools/chain/site-publish-selftest.mjs
+    # Offline: a `#!/bin/sh` stub plays the replay driver and each arena's runtime
+    # is a one-commit git checkout. The re-record tool installs all or nothing,
+    # refuses a moved chain fact and a runtime whose revision it cannot read, and
+    # names the runtime that produced the bytes. Ran nowhere until #112.
+    node tools/chain/rerecord-snapshot-selftest.mjs
 
 # ── RECORD the one container a current reader can open ─────────────────────
 #
@@ -1017,6 +1022,19 @@ ct-corpus-read:
 # the others are not vacuous.
 ct-corpus-selftest:
     node tools/chain/ct-corpus-census.mjs --selftest
+
+# Thirty-one arms over a stub driver: the tool installs all or nothing, refuses a chain
+# fact that moved and a runtime whose revision it cannot read, and records which runtime
+# produced the bytes. Also a line of `chain-selftest`, where its count is cross-checked.
+# Does the re-record tool decide, and refuse what it must?
+rerecord-snapshot-selftest:
+    node tools/chain/rerecord-snapshot-selftest.mjs
+
+# Eight arms over synthetic trees. `tools/capture/lib/server.mjs` and the journeys'
+# origin probes send the header this module answers with every `trace.ct`.
+# Is a stored container's Content-Encoding read from its manifest, and only there?
+stored-encoding-selftest:
+    node tools/lib/stored-encoding-selftest.mjs
 
 # ── §5's member census, as the spec's own tables ───────────────────────────
 #

@@ -463,6 +463,17 @@ jobs:
         # is a list.
         run: node tools/capture/build-freshness-selftest.mjs
 
+      - name: Is a stored container's encoding read from its manifest, and only there?
+        # 8 assertions over synthetic trees, pure node. `tools/lib/stored-encoding.mjs`
+        # decides the `Content-Encoding` the capture server and the journeys' origin
+        # probes send with a `trace.ct`, which is stored brotli: `br` when the manifest
+        # beside it says so, and nothing for `identity`, an empty value, a missing or
+        # unparseable manifest, or any file that is not `trace.ct`. Get it wrong and the
+        # engine is handed brotli bytes with no header and reports a corrupt container.
+        #
+        # Named by no recipe and no job until #112, so it had never run in CI.
+        run: node tools/lib/stored-encoding-selftest.mjs
+
       - name: Does the deploy watchdog refuse the four worlds it must refuse?
         # `deploy-requeue.yml` spends a scarce shared runner pool with no human
         # in the loop, so the arms that matter are the REFUSALS: a genuine
@@ -658,7 +669,7 @@ jobs:
         run: node tools/chain/backfill-bodies-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 269 assertions, and the reason it is offline is the reason it
+        # ING-3, 270 assertions, and the reason it is offline is the reason it
         # exists. A 400-block mainnet backfill exited 0 reporting "0 divergent,
         # 0 refused" and a sample of 61 mainnet transactions were all at index
         # 0 — so the refusal path has NEVER FIRED in a real run and every
@@ -1323,11 +1334,29 @@ jobs:
         # as a named row, seals only a contiguous range from one rollup, and resumes.
         run: node tools/chain/site-publish-selftest.mjs
 
+      - name: Does the re-record tool install all or nothing, and refuse a runtime it cannot name?
+        # 31 assertions, host-independent: a `#!/bin/sh` stub plays the replay driver and
+        # each arena's runtime is a one-commit git checkout, so node, sh and git suffice.
+        #
+        # THE SUITE EXISTED AND NOTHING RAN IT, AGAIN (#112) — no recipe, no step, no
+        # registry entry, and `node` on the file ran nothing because it only EXPORTED its
+        # suite. It rotted twice with nobody watching. The tool began refusing a runtime
+        # whose revision it cannot read, which every arena tripped before its first
+        # replay. And the stub wrote its container header with `printf '\x..'`, which
+        # dash — this runner's `/bin/sh` — prints as literal text, so the "container" it
+        # installed was not one. Both are fixed in the suite; the refusal has its own arm.
+        #
+        # WHAT IT PROTECTS is a write to the committed corpus: every container is
+        # replaced or none is, a replay that disagrees about a chain fact is a moved
+        # subject and refused, and each re-recorded row names the runtime that produced
+        # its bytes, because every `/t/**` address derives from that revision.
+        run: node tools/chain/rerecord-snapshot-selftest.mjs
+
       - name: Does the committed `.ct` corpus reading still describe this corpus?
-        # The companion of the step above: that one proves the gate decides, this
-        # one runs it. `tools/chain/ct-corpus.json` declares the populations, their
-        # producers and the remedy for each; `tools/chain/measurements/ct-corpus.json`
-        # is the reading.
+        # The companion of the `ct-corpus-census-selftest.mjs` step: that one proves
+        # the gate decides, this one runs it. `tools/chain/ct-corpus.json` declares the
+        # populations, their producers and the remedy for each;
+        # `tools/chain/measurements/ct-corpus.json` is the reading.
         #
         # EXIT 2 IS NOT A FAILURE HERE, and the step says so rather than letting
         # GitHub render it as one. The tool is three-state like every other

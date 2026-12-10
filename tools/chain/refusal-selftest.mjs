@@ -1672,6 +1672,13 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // THE SITE PATH'S TERMS GATE AND THE HISTORY BACKFILL, offline (stub HTTP on
     // loopback), so its `BASE_ARMS` is its total. Chain-Data-Ingestion §4.8 and §6.2 ⑤.
     ['site-publish-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE RE-RECORD TOOL'S ALL-OR-NOTHING INSTALL AND ITS REFUSALS, offline (a `#!/bin/sh`
+    // stub plays the driver), so its `BASE_ARMS` is its total. The ingest-to-site join's
+    // omission again (#112): no entry here, no `ci.yml` step, no line in the recipe body —
+    // and `node` on the file ran nothing, because it only EXPORTED its suite. So when the
+    // tool began refusing a runtime whose revision it cannot read, the suite failed its
+    // first assertion and crashed on its fifth, and no gate was there to see it.
+    ['rerecord-snapshot-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
   ];
   const terms = [];
   for (const [file, re] of declared) {
@@ -1700,7 +1707,7 @@ test('the recipe\'s declared assertion total is the one the suites declare');
                    'NINE', 'TEN', 'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', 'FIFTEEN',
                    'SIXTEEN', 'SEVENTEEN', 'EIGHTEEN', 'NINETEEN', 'TWENTY', 'TWENTY-ONE',
                    'TWENTY-TWO', 'TWENTY-THREE', 'TWENTY-FOUR', 'TWENTY-FIVE', 'TWENTY-SIX',
-                   'TWENTY-SEVEN', 'TWENTY-EIGHT', 'TWENTY-NINE'];
+                   'TWENTY-SEVEN', 'TWENTY-EIGHT', 'TWENTY-NINE', 'THIRTY'];
     const statedWord = m[1];
     const stated = m[2].split(' + ').map(Number);
     const statedTotal = Number(m[3]);
@@ -2011,7 +2018,10 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
 //   +1  a TWENTY-NINTH suite joined `chain-selftest` — `site-publish-selftest`, the site
 //       path's terms gate and the history backfill (Chain-Data-Ingestion §4.8, §6.2 ⑤,
 //       2026-12-03) — at the same single assertion.
-expectCount(269);
+//   +1  a THIRTIETH suite joined `chain-selftest` — `rerecord-snapshot-selftest`, the re-record
+//       tool's all-or-nothing install and its refusals, which no recipe and no job had ever
+//       run (#112) — at the same single assertion.
+expectCount(270);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);
