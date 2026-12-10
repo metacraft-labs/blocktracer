@@ -445,6 +445,7 @@ export async function run({ browser, site, j }) {
   const captioned = arrived.filter((s) => s.caption.shown);
   const wrong = [];
   for (const s of captioned) {
+    // The total is the export's, because a hydration defect can move the live page's total but not the published tree.
     const why = captionDisagreement(s.caption, s.arrived, s.t.totalSteps);
     if (why !== null) wrong.push(`${s.t.txPath}: ${why}`);
   }
