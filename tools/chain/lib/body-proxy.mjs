@@ -156,6 +156,31 @@ async function loadAztec(runtime) {
 }
 
 /**
+ * How many public calls a NODE-SERVED body makes, decided from the body and not from a crash.
+ *
+ * `inspect` answers this for a body the FILE STORE served, because the proxy decodes those.
+ * A body the node still holds never passes through the proxy's decoder: the driver fetches
+ * it itself. So a producer that replays node-served bodies had no measurement of the public
+ * half, and `follow-chain.mjs` learned "there is none" by reading the driver's TypeError
+ * (`looksLikePrivateOnlyCrash`). That label was right on the 2026-12-10 mainnet row
+ * 0x24836097… (decoded: `forPublic` undefined, `numberOfPublicCalls()` 0), but it is an
+ * inference, and any crash with the same wording on a transaction that DOES have a public
+ * half would have been published as private-only.
+ *
+ * `Tx.schema` is how the driver itself parses this exact `getTxByHash` answer, and
+ * `numberOfPublicCalls()` is upstream's guarded accessor, the one `inspect` uses. Loaded once
+ * per runtime. The returned function THROWS when the body does not parse; the caller decides
+ * what an unparseable body means, which is not "private-only".
+ *
+ * @param {string} runtime an `aztec-avm-runtime` checkout with `replay/node_modules`
+ * @returns {Promise<(json: object) => Promise<number>>}
+ */
+export async function nodeBodyPublicCalls(runtime) {
+  const { Tx } = await loadAztec(runtime);
+  return async (json) => (await Tx.schema.parseAsync(json)).numberOfPublicCalls();
+}
+
+/**
  * Start the proxy.
  *
  * @param {object} o
