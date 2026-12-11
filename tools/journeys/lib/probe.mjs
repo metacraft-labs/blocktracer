@@ -35,6 +35,7 @@
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
+import { cpus, loadavg } from "node:os";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const captureRequire = createRequire(pathToFileURL(join(HERE, "..", "..", "capture", "package.json")));
@@ -683,6 +684,9 @@ export const readFacts = (page) =>
       paneTitles: [...document.querySelectorAll(".lm_title")].map((e) => e.textContent.trim()),
       reasonText: text(".reason"),
       engineNotice: text("#dbg-engine-failure") ?? "",
+      // Set by the product's engine deadline only (`hydrate.nim`): the opening
+      // stage it found. See `deadlineStageIsWork` for how a journey reads it.
+      engineDeadlineStage: root?.getAttribute("data-engine-deadline-stage") ?? "",
       positionNotice: text("#dbg-position-notice") ?? "",
 
       // ---- rendered vs DOM text; see the header ------------------------------
@@ -983,6 +987,87 @@ export async function visit(
     settled,
     timedOut,
   };
+}
+
+// ---------------------------------------------------------------------------
+// BRINGING A SESSION UP: live, or the product's own verdict, and nothing else
+//
+// A session that is opening ends in one of two states the product writes
+// itself: LIVE (`phase=ready` with live controls), or GIVEN UP, when its engine
+// deadline (`EngineDeadlineMs`, 45 s, `client/hydrate/hydrate.nim`) passes
+// first and the page says why in `#dbg-engine-failure`, with the opening stage
+// it found in `data-engine-deadline-stage`. `comeUp` waits for one of the two
+// and reports which. It does not race the product with a clock of its own:
+// `visit`'s 60 s settle bound did, and a session still being painted live at
+// 61.8 s (measured: the 130-frame Starknet session at half a core) read as one
+// that never came up.
+//
+// A DEADLINE THAT FOUND THE ENGINE STILL WORKING IS NOT A VERDICT ON THE
+// SESSION. Stages `osDownloadingTrace` .. `osPositioning` mean the engine was
+// reached, nothing was refused, and it had not finished. On a starved host
+// that is the expected reading, not a defect: measured on arch (32 CPUs), the
+// deepest Starknet session is live in 16.3 s unloaded, 53.0 s capped at one
+// core, and given up at `osOpeningTrace` at half a core; the CI runner that
+// went red ran the engine arm 5-10x slower than its green runs. Such a subject
+// is UNJUDGED (`outcome: "slow-host"`), and the journey says DID NOT RUN.
+// `osEngineNotLoaded` and `osRefused` are things that went wrong, and so is a
+// deadline that never wrote its verdict: those are `outcome: "failed"`.
+//
+// COME_UP_BOUND_MS is a hang guard, not a budget. The budget is the product's
+// 45 s; the guard only has to outlive it plus the paint that follows, which
+// took up to 17 s on a starved host (61.8 s from navigation, above). 180 s is
+// three times the longest terminal state measured.
+export const COME_UP_BOUND_MS = 180000;
+
+/** Deadline stages in which the engine was reached and was still working. */
+const WORKING_STAGES = new Set([
+  "osDownloadingTrace",
+  "osStartingEngine",
+  "osHandshaking",
+  "osOpeningTrace",
+  "osPositioning",
+]);
+
+/** True when the product's deadline found the engine still working. */
+export function deadlineStageIsWork(stage) {
+  return WORKING_STAGES.has(stage);
+}
+
+/**
+ * Open a debug route and wait for the session to come up, or for the product
+ * to give up. Returns `visit`'s result plus `outcome` ("live" | "slow-host" |
+ * "failed"), `ms` from navigation to that state, and `why` (one line).
+ */
+export async function comeUp(browser, origin, path, opts = {}) {
+  const t0 = Date.now();
+  const isLive = (f) => f.phase === "ready" && f.controlsLive > 0;
+  const v = await visit(browser, origin, path, {
+    settleMs: COME_UP_BOUND_MS,
+    ...opts,
+    settle: (f) => isLive(f) || f.engineDeadlineStage !== "" || f.engineNotice !== "",
+  });
+  const ms = Date.now() - t0;
+  const f = v.facts;
+  const host = `load ${loadavg()[0].toFixed(1)} on ${cpus().length} CPUs`;
+  let outcome;
+  let why;
+  if (isLive(f)) {
+    outcome = "live";
+    why = `live after ${(ms / 1000).toFixed(1)} s (${host})`;
+  } else if (deadlineStageIsWork(f.engineDeadlineStage)) {
+    outcome = "slow-host";
+    why =
+      `the product's engine deadline passed at ${f.engineDeadlineStage} with nothing refused, ` +
+      `${(ms / 1000).toFixed(1)} s after navigation (${host})`;
+  } else {
+    outcome = "failed";
+    why = f.engineDeadlineStage
+      ? `the product gave up at ${f.engineDeadlineStage}: ${f.engineNotice.slice(0, 160)}`
+      : f.engineNotice
+        ? `the engine failed: ${f.engineNotice.slice(0, 160)}`
+        : `neither live nor given up after ${(ms / 1000).toFixed(1)} s, past the product's own deadline (phase=${f.phase}, ${host})`;
+  }
+  return { ...v, outcome, ms, why };
 }
 
 // ---------------------------------------------------------------------------
@@ -1337,10 +1422,28 @@ export async function waitForControl(page, action, budgetMs = SHARED_VIEW_MOUNT_
  * (the end of a trace) runs out its budget and returns `tick: null` with the
  * facts as they stand, so "did not move" stays a RESULT the caller judges.
  */
+/**
+ * The delay `JOURNEY_MESSAGE_GAP_MS` adds to an answer that is N replies long.
+ *
+ * A wall-clock budget written for unspaced replies is not a budget for spaced
+ * ones: the knob delays EVERY reply, so a gesture whose answer queues behind
+ * the move before it waits for that move's whole tail. Measured at 600 ms on
+ * the demo: the `next` from step 8 to 671 is answered behind 32 program-output
+ * events, ~20 s after its stop was painted, and a click made at that stop is
+ * (correctly) held by the page until then — longer than the 15 s a gesture had.
+ * The walk then read a held click as "the session stopped advancing", and the
+ * click fired afterwards, under the next reading. The budget grows by the delay
+ * the knob itself induces and by nothing else, so an unset knob leaves every
+ * budget exactly as it was.
+ */
+export const KNOB_REPLIES = 50;
+export const knobDelayMs = (replies = KNOB_REPLIES) =>
+  Math.max(0, Number(process.env.JOURNEY_MESSAGE_GAP_MS ?? "0") || 0) * replies;
+
 export async function gestureAnswered(
   page,
   act,
-  { budgetMs = 15000, paintMs = 8000, url = true, control = null } = {},
+  { budgetMs = 15000 + knobDelayMs(), paintMs = 8000, url = true, control = null } = {},
 ) {
   // `control`: the `data-action` the gesture drives. The product turns its
   // controls `.off` while a move is still being applied, and a click or chord

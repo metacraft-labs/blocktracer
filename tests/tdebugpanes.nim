@@ -1779,12 +1779,28 @@ suite "a step control drawn live acts when clicked":
   test "a held click expires, and a stopped session forgets what it held":
     var g: StepGate
     let held = g.offer(daContinue, vmAccepts = false)
-    g.expire(held.heldId)
+    check not g.expire(held.heldId)
     check not g.hasQueued
     g.noteRequest(stepRequest(7))
     discard g.offer(daStepForward, vmAccepts = true)
     g.clear()
     check not g.hasQueued and not g.stepInFlight
+
+  test "a held click does not lapse while the step before it is still arriving":
+    # Measured under JOURNEY_MESSAGE_GAP_MS=600: a `next` answered ~20 s after
+    # its stop was painted, behind 32 output events. The click made at the stop
+    # must survive every `HeldClickMs` that passes while that step is unanswered.
+    var g: StepGate
+    g.noteRequest(stepRequest(17))
+    let held = g.offer(daStepForward, vmAccepts = true)
+    check not held.now
+    check g.expire(held.heldId)          # 10 s: still in flight, ask again
+    check g.expire(held.heldId)          # 20 s: still in flight
+    check g.hasQueued
+    g.noteAnswer(stepResponse(17))
+    let t = g.take(proc(a: DebugAction): bool = true)
+    check t.found and t.action == daStepForward
+    check not g.expire(held.heldId)      # a released click has nothing to lapse
 
   test "requests that are not steps are not waited for":
     var g: StepGate

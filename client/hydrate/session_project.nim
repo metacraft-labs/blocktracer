@@ -1018,8 +1018,20 @@ proc projectControls*(vm: DebugControlsVM; step, total: int;
   result.positioned = engineReported or served.positioned
 
 proc projectReplayPanes*(s: LiveSession; base: DebugSessionView;
-                         island: string): DebugSessionView =
+                         island: string; live = true): DebugSessionView =
   ## The served session, with the five replay panes replaced by the live ones.
+  ##
+  ## `live` is whether the page has BOUND the gestures that act on the toolbar
+  ## (`hydrate.goLive`), and the controls are drawn live only when it has. The
+  ## engine's first stop is painted before that: `goLive` waits for the
+  ## `threads` reply, which arrives after the landing's `stopped` event, so a
+  ## toolbar drawn live from that paint offered a click with no listener
+  ## behind it. Measured with the replies spaced 600 ms apart: step-forward
+  ## drawn live at the landing, clicked, and no request ever sent — the click
+  ## reached `.dbgctl` before its listener existed. On a fast machine the gap is
+  ## a few milliseconds; on a loaded CI runner it was the first click of
+  ## journey 13's walk, every time it went red. A control drawn live acts when
+  ## clicked (Debugger-Integration §10.3), so until it can, it is drawn inert.
   ##
   ## `base` is what the page was SERVED — identity, metadata, integrity,
   ## languages, the container path. Hydration owns none of that and must not
@@ -1067,7 +1079,7 @@ proc projectReplayPanes*(s: LiveSession; base: DebugSessionView;
   # tick 128.
   result.controls = projectControls(
     s.controls, int(s.store.debugger.val.rrTicks), base.controls.totalSteps,
-    live = true,
+    live = live,
     engineReported = s.arrived,
     served = base.controls)
   result.integrity =

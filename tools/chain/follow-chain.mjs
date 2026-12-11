@@ -104,9 +104,9 @@ import { join, resolve } from 'node:path';
 import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers }
   from './lib/replay.mjs';
 import { assertRefusalsAreClosed, refuseNotFirstInBlock,
-         refuseBodyNotSoughtFromStore, looksLikePrivateOnlyCrash,
+         refuseBodyNotSoughtFromStore,
          chainPublishedNoPublicExecution } from './lib/refusal.mjs';
-import { startBodyProxy } from './lib/body-proxy.mjs';
+import { startBodyProxy, nodeBodyPublicCalls } from './lib/body-proxy.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat } from './lib/snapshot-format.mjs';
@@ -446,6 +446,16 @@ async function main() {
   /** The store's own tallies, named apart from the node's. A run that recovered nothing
    *  still reports zeros, because "this source was up and was never needed" and "this
    *  source was never asked" are different facts and a missing key states neither. */
+  // THE BODY'S SHAPE, read before a replay is spent on it. See `decideFromShape` below.
+  // Without a runtime nothing is replayed, so nothing needs it. A loader that fails leaves
+  // the follower replaying every body and filing whatever the driver does as what it is.
+  let publicCallsOf = null;
+  if (!dryRun && runtime) {
+    try { publicCallsOf = await nodeBodyPublicCalls(runtime); }
+    catch (e) { log({ event: 'body-shape', state: 'unavailable', why: e.message,
+                      consequence: 'no transaction is decided private-only this run' }); }
+  }
+
   const bodyStoreStats = () => (proxy ? {
     bodyStore: {
       recovered: bodiesFromStore,
@@ -556,6 +566,7 @@ async function main() {
       const bodyRetained = !!byHash && !byHash.__err;
       let bodySource = 'node';
       let storeOutcome = null;
+      let storePublicCalls = null;
       if (!bodyRetained) {
         // Inside the window by arithmetic and pruned in fact — at THE NODE. That is an
         // observation about the node's mempool and it is not, by itself, a statement
@@ -570,6 +581,7 @@ async function main() {
         // body once and caches it, so the replay a moment later pays nothing for this.
         const ans = await proxy.inspect(c.txHash);
         storeOutcome = ans.outcome;
+        storePublicCalls = ans.publicCalls;
         if (ans.outcome !== 'verified') {
           // NOT recorded as permanent here. `absent` is the store saying it holds no
           // such body; `unavailable` is the store being unreachable, which says nothing
@@ -606,45 +618,50 @@ async function main() {
       // every replay. `replayTransaction` names it in the row only when the driver actually
       // wrote bundles into it — see `sourceBundleCount` there.
       const srcRel = `sources/${c.txHash}.json`;
-      const decided = await replayTransaction({
-        // THROUGH THE PROXY when one is up: it answers `getTxByHash` from the file store
-        // and forwards everything else, so a body the node has pruned is transparent to
-        // the driver — and the proxy is also the one choke point pacing the endpoint,
-        // which `aztec-testnet.drpc.org` makes necessary at 12 req/s sustained.
-        nodeBin, runtime, url: replayUrl, txHash: c.txHash,
-        ctPath: join(snapDir, ctRel), ctRelative: ctRel,
-        sourcesPath: join(snapDir, srcRel), sourcesRelative: srcRel,
-        avm, ctWriter, compactThreshold,
-      });
-
-      // ── A PRIVATE-ONLY TRANSACTION IS NOT A REFUSAL, AND THIS PRODUCER COULD NOT SAY SO ──
+      // ── A PRIVATE-ONLY TRANSACTION IS DECIDED FROM ITS BODY, BEFORE ANY REPLAY ─────────
       //
-      // `ingest-range.mjs` decides this from `publicCalls === 0`, which it knows BEFORE it
-      // replays. This producer does not decode the body first — it replays and reads the
-      // outcome — so the only discriminator it has is the crash, and that is exactly what
-      // `looksLikePrivateOnlyCrash` is for: upstream's
-      // `getPublicCallRequestsWithCalldata()` reads `data.forPublic.nonRevertibleAccumulatedData`
-      // and `forPublic` is `undefined` when there is no public half.
+      // This producer used to replay first and reclassify the crash: upstream reads
+      // `data.forPublic.nonRevertibleAccumulatedData`, `forPublic` is `undefined` when there
+      // is no public half, and `looksLikePrivateOnlyCrash(decided)` turned that TypeError into
+      // `private-only`, keeping `refusal` and `detail` on the row as "evidence". That is an
+      // inference from an exception, and it has two costs. Any TypeError with the same
+      // wording on a transaction that DOES have a public half is silently published as "the
+      // chain never published this execution". And the private-only row carries a refusal
+      // class and a crash message that are not about it.
       //
-      // `lib/refusal.mjs` says in its own header that the signature lives there so "the
-      // producer side, this tool and the selftest share one spelling". The producer side
-      // never adopted it, so this producer filed these as `runtime-refused` — durability
-      // REPAIRABLE — which tells a reader that a better runtime would trace a transaction
-      // that has no public execution at all and never will. That is the same defect
-      // `migrate-refusal-reasons.mjs` was written to correct on seven committed rows.
+      // MEASURED 2026-12-10: mainnet 0x24836097… (block 85566), filed by the production
+      // follower as private-only with `refusal: "TypeError"` and that detail. Its body,
+      // decoded with the pinned runtime: `forPublic` undefined, `numberOfPublicCalls()` 0.
+      // The label was right and the reasoning was not.
       //
-      // MEASURED, not hypothesised: a 5-minute arm against live aztec-mainnet on
-      // 2026-11-17 caught `0x071fd9017ef499ae…` in block 32671 with a node-served body and
-      // filed it `refused` / `runtime-refused`, detail "Cannot read properties of undefined
-      // (reading 'nonRevertibleAccumulatedData')". The predicate matches that row exactly.
-      //
-      // `refusal` and `detail` STAY, for the reason the migration keeps them: they are the
-      // evidence for this decision, and every reader of the bare `refusal` field is guarded
-      // by `outcome === 'refused'` so nothing miscounts them.
-      if (decided.outcome === 'refused' && looksLikePrivateOnlyCrash(decided)) {
-        delete decided.refusalReason;
-        Object.assign(decided, chainPublishedNoPublicExecution({ blockNumber: c.blockNumber }));
+      // So the count is read from the body: the store's answer when the store served it
+      // (`inspect` decodes it), the node's `getTxByHash` answer otherwise. Zero is
+      // `private-only` with no replay, no `refusal` and no `detail`. A body this producer
+      // cannot read the shape of is REPLAYED, and whatever the driver does is filed as what
+      // it is, a crash included. `ingest-range.mjs` has decided it this way all along.
+      let publicCalls = null;
+      if (bodySource === 'store') publicCalls = storePublicCalls ?? null;
+      else if (publicCallsOf) {
+        try { publicCalls = await publicCallsOf(byHash); }
+        catch (e) {
+          log({ event: 'body-shape', state: 'unreadable', tx: c.txHash, block: c.blockNumber,
+                why: `${e?.constructor?.name ?? 'Error'}: ${String(e?.message ?? e).split('\n')[0]}`,
+                consequence: 'replayed; its outcome is whatever the driver does' });
+        }
       }
+      const decided = publicCalls === 0
+        ? { replayed: false, publicCalls: 0,
+            ...chainPublishedNoPublicExecution({ blockNumber: c.blockNumber }) }
+        : await replayTransaction({
+            // THROUGH THE PROXY when one is up: it answers `getTxByHash` from the file store
+            // and forwards everything else, so a body the node has pruned is transparent to
+            // the driver — and the proxy is also the one choke point pacing the endpoint,
+            // which `aztec-testnet.drpc.org` makes necessary at 12 req/s sustained.
+            nodeBin, runtime, url: replayUrl, txHash: c.txHash,
+            ctPath: join(snapDir, ctRel), ctRelative: ctRel,
+            sourcesPath: join(snapDir, srcRel), sourcesRelative: srcRel,
+            avm, ctWriter, compactThreshold,
+          });
 
       const row = {
         txHash: c.txHash,

@@ -39,7 +39,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { startBodyProxy, TX_BY_HASH } from './lib/body-proxy.mjs';
+import { startBodyProxy, nodeBodyPublicCalls, TX_BY_HASH } from './lib/body-proxy.mjs';
 import { bareHash } from './backfill-bodies.mjs';
 
 const argv = process.argv.slice(2);
@@ -342,13 +342,38 @@ try {
   }
 
   await proxy.close();
+
+  // ── 3. a node-served body's public half, read from the body ───────────────────────────
+  //
+  // `follow-chain.mjs` decides `private-only` with this BEFORE it replays a body the node
+  // served. It used to replay and relabel the driver's TypeError, an inference from an
+  // exception (mainnet 0x24836097…, 2026-12-10). Both of the runtime's own `getTxByHash`
+  // answers are judged: the replay fixture has a public half, the private-only one has none.
+  test('a node-served body is judged by its shape: zero public calls is private-only');
+  {
+    const publicCallsOf = await nodeBodyPublicCalls(runtime);
+    const privFixture = JSON.parse(await readFile(
+      join(runtime, 'replay/fixtures/testnet_private_only_tx.json'), 'utf8'));
+    const privBody = privFixture.calls.find((c) => c.method === TX_BY_HASH)?.result;
+    ck('SUBJECTS: the runtime commits a private-only `getTxByHash` answer to judge',
+       !!privBody && typeof privBody === 'object');
+    ck('a private-only body makes zero public calls, read without replaying it',
+       privBody ? (await publicCallsOf(privBody)) === 0 : false);
+    ck('CONTROL: the replay fixture, which has a public half, reads as more than zero',
+       (await publicCallsOf(recorded.result)) === subject.numberOfPublicCalls()
+         && subject.numberOfPublicCalls() > 0);
+    let threw = false;
+    try { await publicCallsOf({ ...recorded.result, data: undefined }); } catch { threw = true; }
+    ck('a body that does not parse THROWS: it is not read as zero, so it cannot become '
+       + 'private-only', threw);
+  }
 } finally {
   await store.close();
   await upstream.close();
   await rm(dir, { recursive: true, force: true });
 }
 
-expectCount(32);
+expectCount(36);
 console.error(failed === 0
   ? '\nPASS — the seam serves bodies, refuses misses, forwards the rest and stops when banned'
   : `\nFAIL — ${failed} assertion(s)`);

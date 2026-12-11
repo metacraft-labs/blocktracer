@@ -89,6 +89,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join, resolve } from "node:path";
+import { hostname, cpus, loadavg } from "node:os";
 
 // ── IS THIS FILE BEING RUN, OR MERELY LOADED? ─────────────────────────────
 //
@@ -1367,16 +1368,17 @@ const ARMS = [
     find: `  result.positioned = engineReported or served.positioned`,
     replace: `  result.positioned = step > 0`,
     journey: "position-survives-hydration",
-    // LEFT ON THE `HYDRATED` ARM, AND THE OTHER ONE WAS TRIED. The defect is
-    // `positioned = step > 0`, so it bites only where the step IS zero, and
-    // the obvious repair was to point this at `HYDRATED-REAL` — the chain
-    // capture whose SERVED frame stands at step 0 of 790. Measured: it
-    // survives there too, and the reading says why — `step 1 of 790 names
-    // tick 1 of 48 — drew 48 ticks, playhead on 1 (1 marked)`. By the time
-    // either arm reads, the engine has reported and the step is 1, so the
-    // sentinel is true on both. Moving the target buys nothing, so it stays
-    // where it was and the gap is registered in `known-survivors.json`.
-    assertion: "HYDRATED: the playhead is on the tick the session's own step names",
+    // AIMED AT STEP 0, BECAUSE THAT IS THE ONLY STEP THE DEFECT IS WRONG AT.
+    // `step > 0` bites only where the step IS zero, and neither landing is
+    // there any more — measured, the demo arm lands at step 5 of 1315 and the
+    // chain arm at step 1 of 790 — so aimed at either landing's playhead this
+    // SURVIVED on every run from 2026-10-16 to 2026-12-08 (registered in
+    // `known-survivors.json` until then). Journey 06 now takes each session to
+    // step 0 by clicking the call-trace row that names it, waits for the engine
+    // to answer 0, and judges the playhead there. Measured on 384f1105 with
+    // this mutation: `step 0 of 1315 names tick 1 of 48 — drew 48 ticks,
+    // playhead on 0 (0 marked)`, against `playhead on 1 (1 marked)` without it.
+    assertion: "HYDRATED-AT-STEP-0: the playhead is on the tick the session's own step names",
   },
 
   // ── THE CURSOR SWEEP'S NEW ROLES (journey 12) ────────────────────────────
@@ -1877,7 +1879,47 @@ let queryMode = false;
 // the two could drift and every check would still pass. Whatever is wrong with
 // this function is wrong in both directions at once, which is the property that
 // makes the proof in `selftest-verdict-test.sh` worth having.
-const shardOf = (arms, s) => arms.filter((_, i) => i % s.of === s.i - 1);
+//
+// BY MEASURED COST, NOT BY STRIDE, since 2026-12-08. The stride spread the
+// expensive arms but not their COST: at 8 shards its slices ranged from 18 to
+// 58 minutes of median arm time, and shard 5 — K, P, R, Z1, SC3, PH2, FJ2 —
+// was cut off at 150 minutes on two slow runners (codetracer-pm
+// issues/2026-12-08-blocktracer-journeys-bite-shard-5-exceeds-its-150-minute-bound-on-slow-runners-and-z1-does-not-restore-green.md).
+// Now each arm carries its median seconds from `arm-costs.json`, and the arms
+// are dealt longest-first to whichever shard holds the least so far (ties to
+// the earlier arm and the lower shard, so the slice is a pure function of the
+// list and the table). An arm the table does not name yet weighs the table's
+// median, so a new arm is placed as a typical one until it is measured.
+//
+// Still one expression of the slice, used by `main` and `--list-shard` alike,
+// and still a partition by construction: every arm is dealt to exactly one
+// shard. `selftest-verdict-test.sh` probe 5 proves that over the real list.
+const ARM_COSTS = (() => {
+  try {
+    return JSON.parse(readFileSync(join(HERE, "arm-costs.json"), "utf8")).seconds ?? {};
+  } catch {
+    return {};
+  }
+})();
+const typicalCost = (() => {
+  const v = Object.values(ARM_COSTS).filter((x) => x > 0).sort((a, b) => a - b);
+  return v.length ? v[Math.floor(v.length / 2)] : 1;
+})();
+export const armCost = (id) => (ARM_COSTS[id] > 0 ? ARM_COSTS[id] : typicalCost);
+const shardOf = (arms, s) => {
+  const order = arms
+    .map((a, i) => ({ a, i, cost: armCost(a.id) }))
+    .sort((x, y) => y.cost - x.cost || x.i - y.i);
+  const load = new Array(s.of).fill(0);
+  const dealt = new Map();
+  for (const { a, i, cost } of order) {
+    let k = 0;
+    for (let j = 1; j < s.of; j++) if (load[j] < load[k]) k = j;
+    load[k] += cost;
+    dealt.set(i, k);
+  }
+  return arms.filter((_, i) => dealt.get(i) === s.i - 1);
+};
 
 const journalPath = shard
   ? JOURNAL.replace(/\.json$/, `.shard-${shard.i}of${shard.of}.json`)
@@ -3178,7 +3220,14 @@ async function main() {
   }
   if (shard) {
     arms = shardOf(arms, shard);
-    log(`--shard ${shard.i}/${shard.of}: running ${arms.length} of ${ARMS.length} arm(s)`);
+    log(`--shard ${shard.i}/${shard.of}: running ${arms.length} of ${ARMS.length} arm(s), ` +
+      `~${Math.round(arms.reduce((t, a) => t + armCost(a.id), 0) / 60)} min by arm-costs.json`);
+    // THE HOST, so a slow shard is attributable. The same arms on the same tree
+    // have run 3-9x slower from one run to the next, the rebuilds (pure CPU)
+    // included, and a journal that names the machine and its load is the only
+    // record that can say which runner that was.
+    journal.host = { name: hostname(), cpus: cpus().length, loadavg: loadavg().map((x) => +x.toFixed(2)) };
+    log(`  host ${journal.host.name}: ${journal.host.cpus} cpu(s), load ${journal.host.loadavg.join(" ")}`);
     log(`  A SHARD IS NOT A RUN. Its verdict is about the arms it holds, and the`);
     log(`  suite's claim is the full set — \`--combine ${shard.of}\` makes it, or says`);
     log(`  which shard is missing.`);
@@ -3197,7 +3246,7 @@ async function main() {
   // is killed is named in the journal, beside how long its neighbours took.
   const recordArm = (arm, verdict, startedAt) => {
     const seconds = Math.round((Date.now() - startedAt) / 1000);
-    journal.arms.push({ id: arm.id, journey: arm.journey, verdict, seconds });
+    journal.arms.push({ id: arm.id, journey: arm.journey, verdict, seconds, load1: +loadavg()[0].toFixed(2) });
     journal.lastArmStarted = null;
     writeJournal();
     return seconds;

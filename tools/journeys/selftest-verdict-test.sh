@@ -271,8 +271,9 @@ echo "=== probe 5: the SHARDING partitions the arm list, exactly ==="
 # slices with, so this is a proof about what runs and not about a model of it.
 # THIS NUMBER TRACKS `ci.yml`'s MATRIX, and a proof taken over a different
 # partition than the one CI runs is a proof about nothing CI does. It moved 4 ->
-# 8 with the matrix; if the matrix moves again, this moves with it.
-SH=8
+# 8 with the matrix, and 8 -> 12 when the slices became cost-weighted; if the
+# matrix moves again, this moves with it.
+SH=12
 rm -f "$LOGS"/shard-*
 all="$LOGS/all-arms"
 node tools/journeys/selftest.mjs --list-arms | sort > "$all"
