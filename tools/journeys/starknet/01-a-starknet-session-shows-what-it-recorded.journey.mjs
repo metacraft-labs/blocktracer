@@ -38,7 +38,7 @@
 // site the main suite judges: `node tools/journeys/run.mjs --set starknet`.
 
 import {
-  visit,
+  comeUp,
   readFacts,
   consoleMark,
   waitForConsoleLine,
@@ -190,16 +190,26 @@ export async function run({ browser, site, j }) {
   const errorJumps = [];
   let errorReturnsMatch = 0;
 
+  // Sessions the HOST kept from coming up (`comeUp`'s "slow-host": the
+  // product's engine deadline found the engine still opening them, nothing
+  // refused). Each claim below quantifies over every session, so with one of
+  // them unseen the journey cannot judge the claim, and it says DID NOT RUN.
+  const unjudged = [];
+  const cameUp = [];
+
   for (const t of sessions) {
-    const live = await visit(browser, site.origin, t.debugPath, {
-      settle: (f) => f.phase === "ready" && f.controlsLive > 0,
-    });
+    const live = await comeUp(browser, site.origin, t.debugPath);
     const page = live.page;
     try {
       pageErrors += live.pageErrors.length;
       // A session that never came up is counted by the first verdict below;
       // walking it would only time out on a control that is not live.
-      if (!live.settled || live.timedOut) continue;
+      if (live.outcome !== "live") {
+        if (live.outcome === "slow-host") unjudged.push(`${t.hash.slice(0, 10)}: ${live.why}`);
+        else cameUp.push(`${t.hash.slice(0, 10)} did not: ${live.why}`);
+        continue;
+      }
+      cameUp.push(`${t.hash.slice(0, 10)} ${live.why}`);
       ready += 1;
       let facts = await readFacts(page);
 
@@ -284,7 +294,11 @@ export async function run({ browser, site, j }) {
   }
 
   const n = sessions.length;
+  if (unjudged.length > 0) {
+    j.notRun(`${unjudged.length} of ${n} sessions never came up on this host: ${unjudged.join("; ")}`);
+  }
   j.countIs(ready, n, "every Starknet session came up live");
+  j.note(`time to live: ${cameUp.join("; ")}`);
   j.countIs(pageErrors, 0, "no uncaught page errors in any Starknet session");
   j.countIs(feltsShown, n, "every Starknet session draws its calldata felts, each with a value");
   j.countIs(stringsShown, n, "every Starknet session draws its contract and class hash arguments");

@@ -696,30 +696,30 @@ test('the gate is in the write path, not beside it');
        /import \{ recountSnapshot \} from '\.\/lib\/recount\.mjs'/.test(followSrc)
          && !/function recount\s*\(/.test(followSrc));
 
-    // ── BOTH PRODUCERS MUST AGREE THAT PRIVATE-ONLY IS NOT A REFUSAL ──────────────────
+    // ── BOTH PRODUCERS DECIDE PRIVATE-ONLY FROM THE BODY, NEVER FROM A CRASH ──────────
     //
-    // `lib/refusal.mjs` says the `looksLikePrivateOnlyCrash` signature lives there so
-    // "the producer side, this tool and the selftest share one spelling".
     // `ingest-range.mjs` decides it from `publicCalls === 0`, which it knows before it
-    // replays; `follow-chain.mjs` replays first, so the crash IS its only discriminator
-    // and it filed these as `runtime-refused` — durability REPAIRABLE — until it adopted
-    // the predicate. Measured on a live aztec-mainnet arm, 2026-11-17: one node-served
-    // body in block 32671 filed exactly that way.
-    ck('`follow-chain.mjs` imports the private-only signature rather than re-spelling it',
-       /looksLikePrivateOnlyCrash/.test(followSrc)
+    // replays. `follow-chain.mjs` used to replay first and relabel the driver's TypeError
+    // (`looksLikePrivateOnlyCrash(decided)`), keeping `refusal` and `detail` on the row.
+    // That is an inference from an exception: any TypeError with that wording on a
+    // transaction WITH a public half would have been published as "the chain never
+    // published this execution". Measured on production 2026-12-10: mainnet 0x24836097…
+    // came out private-only with `refusal: "TypeError"`; its body, decoded, has
+    // `numberOfPublicCalls()` 0. `body-proxy-selftest.mjs` judges the shape reader itself.
+    ck('`follow-chain.mjs` reads the node-served body\'s shape with the shared reader',
+       /import \{[^}]*\bnodeBodyPublicCalls\b[^}]*\} from '\.\/lib\/body-proxy\.mjs'/.test(followSrc)
          && /chainPublishedNoPublicExecution/.test(followSrc));
-    const privOnlyArm = /if \(decided\.outcome === 'refused' && looksLikePrivateOnlyCrash\(decided\)\)[\s\S]{0,400}?\}/
+    const shapeArm = /const decided = publicCalls === 0\s*\?[\s\S]{0,300}?: await replayTransaction\(/
       .exec(followSrc)?.[0] ?? '';
-    ck('control: that producer-side reclassification is found',
-       /looksLikePrivateOnlyCrash\(decided\)/.test(privOnlyArm));
-    ck('…and it is GUARDED by `outcome === \'refused\'`, so a traced row cannot be relabelled',
-       /decided\.outcome === 'refused' &&/.test(privOnlyArm));
-    ck('…and it drops `refusalReason`, because the closed set is a set of things WE did',
-       /delete decided\.refusalReason/.test(privOnlyArm));
-    bite('mutation: the same arm without the `refused` guard is RED, which is what stops it '
-         + 'relabelling a replayed row',
-         !/decided\.outcome === 'refused' &&/
-            .test(privOnlyArm.replace(/decided\.outcome === 'refused' && /, '')));
+    ck('control: the shape decision is found, and it stands IN FRONT of the replay',
+       shapeArm.length > 0 && /chainPublishedNoPublicExecution/.test(shapeArm));
+    ck('…and a private-only row it writes carries no `refusal` and no `detail`',
+       shapeArm.length > 0 && !/\brefusal\b|\bdetail\b/.test(shapeArm));
+    ck('`follow-chain.mjs` no longer relabels a crash as private-only',
+       !/looksLikePrivateOnlyCrash/.test(followSrc.replace(/\/\/.*$/gm, '')));
+    bite('mutation: the old crash-relabelling arm, put back, is RED',
+         /looksLikePrivateOnlyCrash/.test((followSrc + "\nif (decided.outcome === 'refused' && "
+           + 'looksLikePrivateOnlyCrash(decided)) {}').replace(/\/\/.*$/gm, '')));
 
     // ── A DEAD ENDPOINT MUST NOT EXIT LIKE A QUIET CHAIN ─────────────────────────────
     //

@@ -2100,7 +2100,9 @@ proc paint(h: Hydration) =
     else:
       discard h.session.selectLandingFrame("")
   h.holdPinnedFrame()
-  var view = projectReplayPanes(h.session, h.base, h.ui.island)
+  # `live = h.live`: the toolbar is drawn live only once `goLive` has bound the
+  # gestures that act on it. See `projectReplayPanes`.
+  var view = projectReplayPanes(h.session, h.base, h.ui.island, live = h.live)
   # A FILE THE READER OPENED IS DRAWN AS THE ACTIVE ONE. The pane carries rows
   # for its active document only (`renderSource`), so the tab a reader chose is
   # shown by rendering with it active rather than by uncovering rows that were
@@ -2601,7 +2603,10 @@ proc invoke(h: Hydration; action: DebugAction) =
   if now:
     h.dispatch(action)
   else:
-    afterMs(HeldClickMs, proc() = h.steps.expire(heldId))
+    # Asked again while a step is still in flight; see `HeldClickMs`.
+    proc lapse() =
+      if h.steps.expire(heldId): afterMs(HeldClickMs, lapse)
+    afterMs(HeldClickMs, lapse)
 
 proc gotoTicks(h: Hydration; ticks: int; onRefused: proc() = nil;
                onSettled: proc() = nil) =
@@ -2880,7 +2885,7 @@ proc applyKeymap(h: Hydration; id: KeymapId) =
   let dc = h.ui.controls.querySelector(".dc")
   if dc != nil:
     dc.replaceWith(panes.renderControls(
-      projectReplayPanes(h.session, h.base, h.ui.island).controls,
+      projectReplayPanes(h.session, h.base, h.ui.island, live = h.live).controls,
       h.keymap).cstring)
   h.paintShortcuts()
 
@@ -3905,6 +3910,12 @@ proc hydrate() =
     let verdict = deadlineVerdict(h.watch, ReplayEngineBase, EngineDeadlineMs,
                                   totalSteps = h.base.controls.totalSteps)
     h.fail(verdict.sentence)
+    # The stage the deadline found, on the root beside the sentence. Only this
+    # path writes it, so its presence means "the page stopped waiting" and its
+    # value says whether anything had gone wrong (`osEngineNotLoaded`,
+    # `osRefused`) or the engine was still working when the time ran out.
+    # The journeys read it to tell a slow host from a broken session.
+    h.ui.root.setAttribute("data-engine-deadline-stage", ($verdict.stage).cstring)
     h.session.debugger.failStart(verdict.kind,
       "no answer within " & $EngineDeadlineMs & " ms (" & $verdict.stage & ")"))
 
