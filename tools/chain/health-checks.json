@@ -747,8 +747,8 @@
     {
       "outcome": "pruned",
       "refusalReason": "withheld-no-terms",
-      "statedBy": "tools/chain/lib/refusal.mjs CONDITIONS body-only-from-no-terms-source; tools/chain/site-publish.mjs delta",
-      "justification": "The node pruned the body, which is why the only copy is the file store's, and Chain-Data-Ingestion.md §4.8 forbids publishing anything traceable only to that store. So the outcome is `pruned`, as for any body the node no longer serves, and the member says why the store's copy was not used."
+      "statedBy": "tools/chain/lib/refusal.mjs CONDITIONS body-only-from-no-terms-source; tools/chain/lib/refusal.mjs withholdNoTerms",
+      "justification": "The node pruned the body, which is why the only copy is a store's, and Chain-Data-Ingestion.md §8.2 forbids publishing anything traceable only to a store whose terms are ambiguous. So the outcome is `pruned`, as for any body the node no longer serves, and the member says why the store's copy was not used. No Aztec producer reaches it since the Aztec TxFileStore was cleared on 2026-12-16 (§4.8)."
     }
   ],
   "reasonMemberJoints": [

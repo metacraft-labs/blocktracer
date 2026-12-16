@@ -435,10 +435,16 @@ export async function startBodyProxy({
   /** POST a batch upstream, paced, with the throttle discipline. Returns the parsed array
    *  and the response headers, or `{ throttled: true }`. */
   async function postUpstream(requests) {
+    // THE SLOT IS RESERVED BEFORE THE WAIT, NOT AFTER IT. Read-wait-then-write let every
+    // caller arriving during one wait compute the same slot and fire together, so N
+    // concurrent replays (`ingest-range.mjs --redecide --concurrency N`) sent N batches per
+    // gap instead of one. Reserving synchronously makes the pace a property of the proxy,
+    // whatever the number of clients behind it.
     if (minGapMs > 0) {
-      const wait = lastCallAt + minGapMs - Date.now();
+      const slot = Math.max(Date.now(), lastCallAt + minGapMs);
+      lastCallAt = slot;
+      const wait = slot - Date.now();
       if (wait > 0) await sleep(wait);
-      lastCallAt = Date.now();
     }
     stats.upstreamBatches++;
     stats.upstreamCalls += requests.length;

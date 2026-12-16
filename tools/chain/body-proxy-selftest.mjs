@@ -145,8 +145,10 @@ const store = service(({ url, log }, res) => {
 
 /** The node. Answers, or throttles, depending on `mode`. */
 let mode = 'ok';
+const upstreamArrivals = [];
 const upstream = service(({ body, log }, res) => {
   const reqs = JSON.parse(body);
+  upstreamArrivals.push(Date.now());
   log.push(reqs.map((r) => r.method));
   if (mode === 'throttle') {
     res.writeHead(429, { 'retry-after': '2465' });
@@ -343,6 +345,34 @@ try {
 
   await proxy.close();
 
+  // ── 2b. the pace holds under CONCURRENT clients ───────────────────────────────────────
+  //
+  // `ingest-range.mjs --redecide --concurrency N` puts N replays behind one proxy, and the
+  // proxy's `rps` is the only thing between them and a 41-minute ban. The pacing used to
+  // read the last slot, sleep, then write it, so every caller arriving during one sleep
+  // took the same slot: N concurrent batches left together.
+  test('concurrent clients share one pace: batches leave at most one per gap');
+  {
+    mode = 'ok';
+    const paced = await startBodyProxy({
+      upstreamUrl, runtime,
+      storeBase: storeUrl, storeBasePath: 'aztec-1-1-0xdeadbeef',
+      bodyDir: join(dir, 'bodies'), rps: 20, attempts: 2,
+    });
+    upstreamArrivals.length = 0;
+    const N = 8;
+    await Promise.all(Array.from({ length: N }, (_, i) => post(paced.url, [
+      { jsonrpc: '2.0', id: 100 + i, method: 'aztec_getBlockNumber', params: [i] }])));
+    const gaps = upstreamArrivals.slice(1).map((t, i) => t - upstreamArrivals[i]);
+    ck(`all ${N} concurrent batches reached the node (${upstreamArrivals.length})`,
+       upstreamArrivals.length === N);
+    // 20 rps is a 50 ms gap; 40 ms leaves room for timer jitter and nothing else. The old
+    // read-sleep-write pacing measured gaps of 0–2 ms here.
+    ck(`no two left closer than the gap (min ${Math.min(...gaps)} ms, want >= 40)`,
+       gaps.length === N - 1 && Math.min(...gaps) >= 40);
+    await paced.close();
+  }
+
   // ── 3. a node-served body's public half, read from the body ───────────────────────────
   //
   // `follow-chain.mjs` decides `private-only` with this BEFORE it replays a body the node
@@ -373,7 +403,7 @@ try {
   await rm(dir, { recursive: true, force: true });
 }
 
-expectCount(36);
+expectCount(38);
 console.error(failed === 0
   ? '\nPASS — the seam serves bodies, refuses misses, forwards the rest and stops when banned'
   : `\nFAIL — ${failed} assertion(s)`);
