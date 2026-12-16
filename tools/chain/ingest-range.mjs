@@ -95,6 +95,8 @@
 //                 and the ENOENT path faults. history-undecided: first-in-block history rows
 //                 `not-attempted` or `withheld-no-terms`.
 //   --limit       select only the first N rows (oldest first): the measured trial
+//   --max-load5   start a row only while the host's 5-minute load average is below L
+//                 (a shared host's co-tenant bound); a row in flight is never interrupted
 //   --no-merge    ingest ONLY this range's snapshot, not the union — the
 //                 demonstration of what whole-chain generation maps do
 //   --no-publish  fetch and ingest, stop before the object store
@@ -116,7 +118,7 @@ import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
 import { REDECIDED_FORMAT, sealRedecidedSet, RedecidedSetRefused,
-  REDECIDE_SELECTIONS, pendingRedecision }
+  REDECIDE_SELECTIONS, pendingRedecision, admitWhenLoadBelow }
   from './lib/redecided-set.mjs';
 import { readSealedHistory, assertSameRollup } from './site-publish.mjs';
 import { rollupIdentity } from './backfill-history.mjs';
@@ -1255,11 +1257,12 @@ async function runRedecide(nodeInfoAtStart) {
   const select = arg('select', 'generic-error');
   const concurrency = Math.max(1, Number(arg('concurrency', '1')));
   const limit = Math.max(0, Number(arg('limit', '0')));
+  const maxLoad5 = Number(arg('max-load5', '0'));
   const sel = REDECIDE_SELECTIONS[select];
   if (!input || !out || !sel) {
     console.error('usage: --redecide --input SNAPDIR --out SETDIR --runtime R '
       + `[--select ${Object.keys(REDECIDE_SELECTIONS).join('|')}] [--concurrency N] `
-      + '[--replay-rps R] [--limit N] [--from N --to M]');
+      + '[--replay-rps R] [--limit N] [--from N --to M] [--max-load5 L]');
     return 2;
   }
   if (existsSync(join(out, 'SEALED.json'))) {
@@ -1357,6 +1360,9 @@ async function runRedecide(nodeInfoAtStart) {
     while (queue.length && !stoppedBy) {
       if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
       if (proxy.storeThrottled) { stoppedBy = 'body-store-unreachable-this-run'; break; }
+      await admitWhenLoadBelow(maxLoad5, { stop: () => stoppedBy !== null,
+        onWait: (load5) => progress(`load-wait (load5 ${load5.toFixed(1)} >= ${maxLoad5})`) });
+      if (!queue.length || stoppedBy) break;
       const i = queue.shift();
       const work = structuredClone(set.transactions[i]);
       const r = await decideRow(work, ctx);
