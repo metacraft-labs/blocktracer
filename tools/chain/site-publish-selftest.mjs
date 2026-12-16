@@ -19,6 +19,8 @@ import { fileURLToPath } from 'node:url';
 import { computeDelta, auditTree, readSealedHistory, InputRefused, isNodeSourced }
   from './site-publish.mjs';
 import { backfillHistory, HistoryRefused } from './backfill-history.mjs';
+import { deletionList, walkTxCursors, v5BlockCursors, DeletionListRefused }
+  from './v5-deletion-list.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -157,6 +159,66 @@ test('§9.1 — the published range is one chain: seam, holes and forks are refu
   bite('mutation: a check over block NUMBERS alone passes the broken seam above',
        ((bs) => bs.every((b, i) => i === 0 || b.number === bs[i - 1].number + 1))(
          [7, 8, 9, 10].map(block).map((b) => b.number === 9 ? { ...b, archiveRoot: h(7777) } : b)));
+}
+
+test('D10 — the v5 deletion list: every rendered page of the retired generation, minus v6');
+{
+  const S = 'aztec-testnet', G = 'rtestnet0001';
+  const hashOf = (n) => `0x${n.toString(16).padStart(64, 'a')}`;
+  const TX = [hashOf(9001), hashOf(9002), hashOf(9003)];
+  const store = (over = {}) => {
+    const heights = {}; for (let n = 1; n <= 60; n++) heights[n] = hashOf(n);
+    const files = {
+      [`/d/${S}/g/${G}/root.json`]: { chain: S, generation: G, maps: { height:
+        [`d/${S}/g/${G}/height/0.json`], addr: [], txstate: TX.map((t) =>
+          `d/${S}/g/${G}/txstate/${t.slice(2, 6)}/${t}.json`) } },
+      [`/d/${S}/g/${G}/summary.json`]: { counters: { blocks: 60, transactions: 3 } },
+      [`/d/${S}/g/${G}/height/0.json`]: { heights },
+      ...over,
+    };
+    return async (p) => files[p] ?? null;
+  };
+  const keep = [`${S}/block/${hashOf(60)}/index.html`, `${S}/txs/from/40/index.html`];
+  const ok = await deletionList({ getJson: store(), slug: S, generation: G,
+    txCursors: [40, 12], keep });
+  ck('CONTROL: 60 block pages, 3 tx + 3 debug pages, 2 block cursors and 2 tx cursors, '
+     + 'minus the 2 pages v6 overwrites',
+     ok.summary.total === 59 + 3 + 3 + 2 + 1 && ok.summary.overwrittenByV6 === 2);
+  ck('…the block cursors follow the v5 rule (head − 25k, down to ≥ 1)',
+     v5BlockCursors(60).join() === '35,10' && v5BlockCursors(99092)[0] === 99067
+       && v5BlockCursors(99092).at(-1) === 17);
+  ck('…a page the v6 render overwrites is not in the list',
+     !ok.keys.includes(keep[0]) && !ok.keys.includes(keep[1]));
+  ck('…and the keys are page objects, sorted', ok.keys.every((k) => k.endsWith('/index.html'))
+     && ok.keys.join() === [...ok.keys].sort().join());
+  const refused = async (over, extra = {}) => {
+    try { await deletionList({ getJson: store(over), slug: S, generation: G,
+      txCursors: [40, 12], keep, ...extra }); return false; }
+    catch (e) { return e instanceof DeletionListRefused; }
+  };
+  ck('a generation with address maps is refused, not half-listed',
+     await refused({ [`/d/${S}/g/${G}/root.json`]: { chain: S, generation: G,
+       maps: { height: [], addr: ['x'], txstate: [] } } }));
+  ck('a root that names another generation is refused',
+     await refused({ [`/d/${S}/g/${G}/root.json`]: { chain: S, generation: 'r2', maps: {} } }));
+  const gap = {}; for (let n = 1; n <= 60; n++) if (n !== 30) gap[n] = hashOf(n);
+  ck('a height map with a hole is refused',
+     await refused({ [`/d/${S}/g/${G}/height/0.json`]: { heights: gap } }));
+  ck('counts that disagree with the summary are refused',
+     await refused({ [`/d/${S}/g/${G}/summary.json`]: { counters: { blocks: 60, transactions: 4 } } }));
+  ck('tx cursors that do not strictly decrease are refused', await refused({}, { txCursors: [12, 40] }));
+  const pages = { [`/${S}/txs/`]: `<a href="/${S}/txs/from/40">older</a>`,
+    [`/${S}/txs/from/40`]: `<a href="/${S}/txs/from/12">older</a><a href="/${S}/txs/">newer</a>`,
+    [`/${S}/txs/from/12`]: `<a href="/${S}/txs/from/40">newer</a>` };
+  ck('the walk follows the older links to the end',
+     (await walkTxCursors(async (p) => pages[p] ?? null, S)).join() === '40,12');
+  let broke = false;
+  try { await walkTxCursors(async (p) => (p.endsWith('/12') ? null : pages[p]), S); }
+  catch (e) { broke = e instanceof DeletionListRefused; }
+  ck('a walk that meets an unserved page is refused', broke);
+  bite('mutation: ignoring --keep would list a page the v6 render overwrites',
+       (await deletionList({ getJson: store(), slug: S, generation: G, txCursors: [40, 12],
+         keep: [] })).keys.includes(keep[0]));
 }
 
 test('L3 — the audit reads the TREE against the follower\'s own snapshot');
@@ -309,7 +371,7 @@ test('⑤ an interrupted backfill resumes without re-fetching what it saved');
 
 server.close();
 rmSync(tmp, { recursive: true, force: true });
-const BASE_ARMS = 49;
+const BASE_ARMS = 61;
 const EXPECTED = BASE_ARMS;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

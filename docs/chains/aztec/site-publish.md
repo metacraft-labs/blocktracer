@@ -221,11 +221,24 @@ chain:
 5. **Delete the v5 pages** from a reviewed deletion list (D10). It is generated from
    the v5 generation's own maps, not from listing the bucket:
    - `/<slug>/block/<v5 hash>` and `/<slug>/tx/<v5 hash>` (`/debug` too);
-   - every `/<slug>/blocks/from/H` and `/txs/from/H` with H **above the v6 head**
-     (v5 heights reach 99,092 / 102,690; v6 heights collide below that and are
-     overwritten by the v6 render);
+   - **every** v5 `/<slug>/blocks/from/H` and `/txs/from/H` that the v6 render does
+     not rewrite. **Corrected 2026-12-16:** this said "H above the v6 head", on the
+     assumption that v6 pages overwrite v5 ones below it. They do not: v5's block
+     cursors are head-relative (head − 25k: 99,067 … 17 on testnet), v6's are aligned
+     (P2), so no v5 cursor is a v6 cursor, and the transaction cursors depend on
+     per-block counts in the same way;
    - v5-only address pages and segments. Protocol-contract addresses such as
-     `0x…0003` survive the redeployment and are re-rendered.
+     `0x…0003` survive the redeployment and are re-rendered. (Both v5 generations have
+     an empty `maps.addr`, so there are none.)
+
+   **Tool:** `tools/chain/v5-deletion-list.mjs` writes the list and deletes nothing.
+   Block, transaction and debug pages come from the generation's height and txstate
+   maps; block cursors come from the v5 rule; transaction cursors come from walking the
+   served "older" links, which must happen **before the flip** (`--txs-cursors-out`, then
+   `--txs-cursors` afterwards). Every key in the opening pack's `_pack/pages.txt`
+   (`--keep`) is removed from the list, because those pages are overwritten. Measured on
+   `rtestnet0001` with an empty `--keep`: 154,904 keys (99,092 block, 25,421 tx,
+   25,421 debug, 3,963 block-list and 1,007 tx-list pages); a 25-key sample all 200.
 
    The v5 **data plane** (`d/<slug>/g/r…0001/**`, `t/**`) is kept and unreferenced;
    reclaiming it is a separate decision. The deletion is the third enumerated
