@@ -20,7 +20,8 @@ import { readFileSync, writeFileSync, existsSync, readdirSync, renameSync } from
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { TRACED_OUTCOMES } from './refusal.mjs';
+import { TRACED_OUTCOMES, classifyRefusal } from './refusal.mjs';
+import { GENERIC_ERROR_CLASSES } from './replay.mjs';
 
 export const REDECIDED_FORMAT = 'blocktracer/redecided-set@1';
 export const REDECIDED_SEAL_FORMAT = 'blocktracer/redecided-seal@1';
@@ -144,3 +145,59 @@ export function readSealedRedecidedSet(dir) {
   }
   return { set, seal, dir };
 }
+
+// ── which rows, and what a row waits as (shared by ingest-range --redecide and the delta) ──
+
+/** WHICH ROWS a re-decide run is for (`ingest-range.mjs --redecide --select`). Every pick
+ *  goes through `isRedecidable`, the predicate the site delta refuses a set with, so a run
+ *  cannot select a row the delta would then refuse. */
+export const REDECIDE_SELECTIONS = Object.freeze({
+  'generic-error': {
+    side: 'follower',
+    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'follower')
+      && GENERIC_ERROR_CLASSES.includes(t.refusal),
+  },
+  'history-undecided': {
+    side: 'history',
+    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'history'),
+  },
+});
+
+/** Fields that are a previous run's JUDGEMENT about a row, beyond the ones `decideRow`
+ *  clears: who recorded it and what it concluded. A re-decided row carries none of them;
+ *  the previous verdict is kept, whole, under `redecided.from`. */
+const PRIOR_VERDICT_FIELDS = ['replayed', 'recordedBy', 'replayedAt', 'replayMs', 'kind',
+  'bodyRetained', 'withheldFromPublication'];
+
+export function pendingRedecision(t, select, where) {
+  const row = { ...t };
+  for (const k of PRIOR_VERDICT_FIELDS) delete row[k];
+  delete row.storeOutcome; delete row.storeReason;
+  // The old verdict's own words go too: `refusal: 'Error'` beside `not-attempted` would
+  // still publish the crash being re-decided. They are kept, whole, under `redecided.from`.
+  delete row.refusal; delete row.detail;
+  return {
+    ...row,
+    outcome: 'not-attempted',
+    ...classifyRefusal({
+      condition: 'historic-range-not-replayed', where,
+      narrative: `This transaction is first in block ${t.blockNumber}. Its earlier verdict `
+        + `(${t.refusalReason ?? t.outcome}${t.refusal ? `, ${t.refusal}` : ''}) is being `
+        + `re-decided on the current runtime and the run has not reached it yet.` }),
+    redecided: {
+      select,
+      from: { outcome: t.outcome ?? null, refusalReason: t.refusalReason ?? null,
+              refusal: t.refusal ?? null, recordedBy: t.recordedBy ?? null,
+              bodySource: t.bodySource ?? null,
+              detail: typeof t.detail === 'string' ? t.detail.slice(0, 300) : null },
+    },
+  };
+}
+
+/** A follower row that a re-decide run exists for and that no joined set has answered yet.
+ *  The site delta publishes it as `pendingRedecision(t, 'generic-error', …)` and not as the
+ *  generic `runtime-refused` verdict the old runtime gave it (Chain-Data-Ingestion §6.2 ⑥):
+ *  that verdict is the thing being re-decided, and publishing it would state as the chain's
+ *  answer what is known to be one runtime revision's crash. */
+export const awaitsRedecision = (t) => REDECIDE_SELECTIONS['generic-error'].pick(t);
+

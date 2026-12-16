@@ -43,7 +43,8 @@ import { createHash } from 'node:crypto';
 
 import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES }
   from './lib/refusal.mjs';
-import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused }
+import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused, awaitsRedecision,
+  pendingRedecision }
   from './lib/redecided-set.mjs';
 import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason }
   from './lib/snapshot-format.mjs';
@@ -224,6 +225,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     }
   }
   const replaced = [];
+  const awaiting = [];
   /** The re-decided row for `t`, if a set holds one; refuses a row the set may not replace. */
   const redecide = (t, side) => {
     const r = replacement.get(t.txHash);
@@ -277,6 +279,16 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     if (fromHistory.has(t0.blockNumber)) continue;
     const r = redecide(t0, 'follower');
     if (r) { takeRedecided(r); continue; }
+    // A ROW WAITING FOR RE-DECISION (§6.2 ⑥) publishes as `not-attempted`, the placeholder
+    // the re-decide run itself writes, and not as the generic `runtime-refused (Error)` an
+    // old runtime revision recorded: that verdict is the thing under re-decision. A later
+    // tick that joins the row's sealed set (`--redecided`) replaces it with the answer.
+    if (awaitsRedecision(t0)) {
+      rows.push(pendingRedecision(t0, 'generic-error', 'site-publish.mjs delta (awaiting '
+        + 're-decision)'));
+      awaiting.push(t0.txHash);
+      continue;
+    }
     if (TRACED_OUTCOMES.includes(t0.outcome)) {
       const ct = join(capDir, `${t0.txHash}.ct`);
       if (!existsSync(ct)) { firstPending = Math.min(firstPending, t0.blockNumber); }
@@ -348,6 +360,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     // of the manifest format sees an answer rather than an absent field.
     withheld: [],
     redecided: replaced.filter((h) => keptHashes.has(h)),
+    // Rows published as waiting for re-decision: answered by a later `--redecided` set.
+    awaitingRedecision: awaiting.filter((h) => keptHashes.has(h)).length,
     pending: firstPending === Infinity ? null
       : { fromBlock: firstPending, note: 'a trace has not reached the archive' },
     changed: head !== baseHead,

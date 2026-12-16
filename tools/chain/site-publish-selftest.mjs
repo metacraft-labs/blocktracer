@@ -327,6 +327,46 @@ const redecidedRow = (n, tx, extra = {}) => traced(n, tx, { bodySource: 'store',
      throwsAs(() => readSealedRedecidedSet(openDir), RedecidedSetRefused));
 }
 
+test('a row WAITING for re-decision publishes as not-attempted, not as its old verdict (§6.2 ⑥)');
+{
+  // The follower as it lies on testnet: the generic-Error row is first in block, and a
+  // runtime-refused row whose runtime NAMED its refusal sits beside it as the control.
+  const NAMED = h(20);
+  const fw = { ...follower, blocks: [10, 11, 12, 13, 14].map(block),
+    transactions: [...follower.transactions.map((t) => (t.txHash === RR
+      ? { ...t, firstInBlock: true } : t)),
+    { txHash: NAMED, blockNumber: 14, txIndexInBlock: 0, firstInBlock: true, revertCode: 0,
+      outcome: 'refused', refusalReason: 'runtime-refused', reason: 'HydrationDidNotConverge',
+      refusal: 'HydrationDidNotConverge', detail: 'named by the runtime',
+      recordedBy: 'abd5aade' }] };
+  const inRR = fw.transactions.find((t) => t.txHash === RR);
+  ck('vacuity: the input row IS runtime-refused (Error), first in block',
+     inRR.refusalReason === 'runtime-refused' && inRR.refusal === 'Error' && inRR.firstInBlock);
+  const d = computeDelta({ follower: fw, mirrorDir: mirror, instance: 'aztec-testnet' });
+  const r = d.snapshot.transactions.find((t) => t.txHash === RR);
+  ck('the waiting row publishes not-attempted, and the reason says it is being re-decided',
+     r.outcome === 'not-attempted' && r.refusalReason === 'not-attempted'
+     && /being re-decided/.test(r.reason));
+  ck('…without the old verdict\'s words at the top level (no refusal, no detail)',
+     r.refusal === undefined && r.detail === undefined && r.recordedBy === undefined);
+  ck('…which it keeps, whole, under redecided.from',
+     r.redecided?.select === 'generic-error' && r.redecided.from.refusalReason
+     === 'runtime-refused' && r.redecided.from.refusal === 'Error'
+     && r.redecided.from.recordedBy === '238a3a5b');
+  ck('…and the manifest counts it as awaiting re-decision', d.manifest.awaitingRedecision === 1);
+  const n = d.snapshot.transactions.find((t) => t.txHash === NAMED);
+  ck('control: a runtime-refused row the runtime NAMED keeps its verdict',
+     n.outcome === 'refused' && n.refusalReason === 'runtime-refused'
+     && n.refusal === 'HydrationDidNotConverge');
+  const ds = computeDelta({ follower: fw, mirrorDir: mirror, instance: 'aztec-testnet',
+    redecided: [readSealedRedecidedSet(makeSet([redecidedRow(13, RR)]))] });
+  ck('a later tick joining its sealed set replaces the waiting row with the answer',
+     ds.snapshot.transactions.find((t) => t.txHash === RR).outcome === 'replayed'
+     && ds.manifest.redecided.join() === RR && ds.manifest.awaitingRedecision === 0);
+  ck('…and the follower\'s live snapshot is untouched', JSON.stringify(follower) === followerBytes
+     && fw.transactions.find((t) => t.txHash === RR).refusal === 'Error');
+}
+
 test('L3 — the audit reads the TREE against the snapshots as they lie on disk');
 {
   const tree = join(tmp, 'tree');
@@ -579,6 +619,12 @@ const MUTANTS = [
    'lib/refusal.mjs',
    `      condition: 'historic-range-not-replayed',\n      where: where ?? 'lib/refusal.mjs historicStoreBodyNotReplayed',`,
    `      condition: 'body-only-from-no-terms-source',\n      where: where ?? 'lib/refusal.mjs historicStoreBodyNotReplayed',`],
+  ['a row waiting for re-decision publishes its old runtime-refused verdict',
+   'site-publish.mjs', '    if (awaitsRedecision(t0)) {', '    if (false) {'],
+  ['the waiting placeholder keeps the old verdict\'s refusal and detail',
+   'lib/redecided-set.mjs', '  delete row.refusal; delete row.detail;\n', ''],
+  ['every runtime-refused row is taken as waiting, a named refusal included',
+   'lib/redecided-set.mjs', '      && GENERIC_ERROR_CLASSES.includes(t.refusal),', ','],
 ];
 if (!IN_MUTANT) {
   test('falsifying mutations: each rewrite of the shipped source reddens this suite');
@@ -606,7 +652,7 @@ if (!IN_MUTANT) {
 server.close();
 rmSync(tmp, { recursive: true, force: true });
 // 85 behaviour arms plus one per source mutation (12). A mutant run counts the 85 only.
-const BASE_ARMS = 97;
+const BASE_ARMS = 108;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
