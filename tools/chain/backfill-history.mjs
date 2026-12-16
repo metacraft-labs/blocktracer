@@ -8,12 +8,16 @@
 // ── WHAT EACH HISTORIC TRANSACTION BECOMES ─────────────────────────────────────────────
 //
 // Block headers and `txEffects` never prune, so every block and every transaction is
-// listed. What prunes is the transaction BODY, so no historic transaction is traced, and
-// each one is a NAMED row — never omitted (ING-3):
+// listed. What prunes is the transaction BODY, so this pass traces nothing, and each
+// transaction is a NAMED row — never omitted (ING-3):
 //
 //   index > 0                       not-first-in-block
 //   node still serves the body      not-attempted (historic-range-not-replayed)
-//   body only in the no-terms store withheld-no-terms (Chain-Data-Ingestion §4.8)
+//   body in the TxFileStore         not-attempted (historic-range-not-replayed), bodySource
+//                                   `store`: replayable, and replayed by the re-decide
+//                                   pass (`ingest-range.mjs --redecide`, §6.2 ⑥). The store
+//                                   was cleared for publication 2026-12-16 (§4.8); before
+//                                   that this row was `withheld-no-terms`
 //   no body anywhere                body-unavailable (the store was asked and said no)
 //   store could not be asked        body-source-unreachable
 //
@@ -38,7 +42,8 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { refuseNotFirstInBlock, refuseBodyUnavailable, refuseBodySourceUnreachable,
-         classifyRefusal, withholdNoTerms, assertRefusalsAreClosed } from './lib/refusal.mjs';
+         classifyRefusal, historicStoreBodyNotReplayed, assertRefusalsAreClosed }
+  from './lib/refusal.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
 import { costVectorForRow, executionsForRow } from './lib/producer-facts.mjs';
@@ -141,9 +146,8 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, chain 
     const { status, bytes } = await fetchBody(eff.txHash);
     const ans = classify(eff.txHash, status, bytes);
     if (ans.outcome === 'verified') {
-      return { ...withholdNoTerms({ ...base, bodySource: 'store' },
-                                  { where: 'backfill-history.mjs' }),
-               observedAt: base.observedAt, storeOutcome: 'verified' };
+      return { ...base, ...historicStoreBodyNotReplayed({ blockNumber: n,
+                                                          where: 'backfill-history.mjs' }) };
     }
     if (ans.outcome === 'unavailable') {
       return { ...base, storeOutcome: ans.outcome, ...refuseBodySourceUnreachable({

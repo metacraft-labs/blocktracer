@@ -6,40 +6,45 @@
 // Owners: Chain-Data-Ingestion §6.2 ③ and §4.8; Publishing-And-Caching §2.5. The design
 // study is docs/chains/aztec/site-publish.md §2–§3.
 //
-// ── THE TERMS RULE, ON THE SITE PATH ────────────────────────────────────────────────────
+// ── THE STORE IS CLEARED; PROVENANCE STAYS, AND SO DOES THE AUDIT ───────────────────────
 //
-// Chain-Data-Ingestion §4.8: no artifact traceable ONLY to the keyless TxFileStore may be
-// published until the operator answers the terms question. The follower records which
-// source served each body as `bodySource` (`node` | `store`); an absent field counts as the
-// store. The rule is enforced in three layers that do not trust each other:
+// Chain-Data-Ingestion §4.8, as amended 2026-12-16: the operator cleared the keyless Aztec
+// TxFileStore for fetching, mirroring and publication. A store-sourced body publishes
+// exactly like a node-sourced one. From 2026-12-02 until then this file withheld every
+// store-only row as `withheld-no-terms`; that gate is gone. What each layer does now:
 //
-//   L1  the ingest publish script never archives a non-`node` container (infra);
-//   L2  `delta` takes containers ONLY from the L1-gated archive mirror, and rewrites every
-//       row whose content derives from a non-`node` body as `withheld-no-terms`, keeping
-//       only what the node's BLOCK supplies;
-//   L3  `audit` reads the BUILT TREE and the follower's OWN snapshot — a different source
-//       from L1 and L2 — and refuses (exit 65) if any published trace or traced row maps to
-//       a transaction that is not `bodySource: node` there.
+//   L1  the ingest publish script archives every capture, whatever its `bodySource` (infra);
+//   L2  `delta` takes containers only from the archive mirror, or from a sealed re-decided
+//       set's own directory (§6.2 ⑥), and publishes each row as recorded, `bodySource`
+//       included as provenance;
+//   L3  `audit` reads the BUILT TREE against the snapshots as they lie on disk — the
+//       follower's own and any sealed history — and refuses (exit 65) if a published trace
+//       or traced row names a transaction neither records.
 //
 // ── usage ───────────────────────────────────────────────────────────────────────────────
 //
 //   node tools/chain/site-publish.mjs delta --snapshot SNAPDIR --mirror DIR --instance I
-//        --out DIR [--history HISTDIR]... [--from-block N] [--base MANIFEST] [--slug S]
+//        --out DIR [--history HISTDIR]... [--redecided SETDIR]... [--from-block N]
+//        [--base MANIFEST] [--slug S]
 //   node tools/chain/site-publish.mjs audit --tree DIR --snapshot SNAPDIR --chain SLUG
+//        [--history HISTDIR]...
 //
 // `delta` writes OUT/snap/{snapshot.json, ct/, sources/} — a snapshot `blocktracer-chain-
 // ingest` reads — and OUT/manifest.json, which says what is new relative to --base (the
-// manifest of the last published tick), what was withheld, and what is pending because its
-// container has not reached the archive yet.
+// manifest of the last published tick), which rows a re-decided set replaced, and what is
+// pending because its container has not reached the archive yet.
 //
-// Exit codes: 0 ok; 2 usage; 65 the terms audit refused (EX_DATAERR); 66 an input refused.
+// Exit codes: 0 ok; 2 usage; 65 the tree audit refused (EX_DATAERR); 66 an input refused.
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readdirSync,
          statSync, renameSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { withholdNoTerms, assertRefusalsAreClosed, TRACED_OUTCOMES } from './lib/refusal.mjs';
+import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES }
+  from './lib/refusal.mjs';
+import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused }
+  from './lib/redecided-set.mjs';
 import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason }
   from './lib/snapshot-format.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
@@ -47,13 +52,14 @@ import { recountSnapshot } from './lib/recount.mjs';
 export class InputRefused extends Error {
   constructor(msg) { super(msg); this.name = 'InputRefused'; this.exitCode = 66; }
 }
-export class TermsAuditFailed extends Error {
+export class TreeAuditFailed extends Error {
   constructor(problems) {
-    super(`${problems.length} published artifact(s) are not traceable to a node-served `
-      + `body, and Chain-Data-Ingestion §4.8 forbids publishing them:\n  `
+    super(`${problems.length} published trace(s) name a transaction that neither the `
+      + `follower's own snapshot nor a sealed history records, and Chain-Data-Ingestion `
+      + `§6.2 ③ refuses the publish:\n  `
       + problems.slice(0, 20).join('\n  ')
       + (problems.length > 20 ? `\n  … and ${problems.length - 20} more` : ''));
-    this.name = 'TermsAuditFailed';
+    this.name = 'TreeAuditFailed';
     this.problems = problems;
     this.exitCode = 65;
   }
@@ -62,18 +68,13 @@ export class TermsAuditFailed extends Error {
 const readJson = (p) => JSON.parse(readFileSync(p, 'utf8'));
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 
-/** Only `node` is outside the gate. An absent field is the store (§4.8 via §8.2: an
- *  unanswered provenance question resolves to "no"). */
-export const isNodeSourced = (row) => row?.bodySource === 'node';
-
-/** Does this row carry anything DERIVED FROM ITS BODY? A traced row does (container,
- *  effects, recording), and so does a refusal the runtime raised while replaying the body.
- *  A row that never had a body — not first in block, pruned before anyone asked — has
- *  nothing to withhold, whatever its `bodySource` says. */
-export function carriesBodyDerivedContent(row) {
-  if (TRACED_OUTCOMES.includes(row?.outcome)) return true;
-  return row?.container != null || row?.effects != null || row?.recording != null
-    || row?.refusal != null;
+/** A history row sealed `withheld-no-terms` before the store was cleared (2026-12-16) is
+ *  published as what it now is: held in the store, not replayed yet (§4.8, §6.2 ⑤). The
+ *  sealed file is never edited; the delta's OUTPUT row is the one that changes. */
+export function republishWithheldHistoryRow(t) {
+  if (t?.refusalReason !== 'withheld-no-terms') return t;
+  return { ...t, ...historicStoreBodyNotReplayed({ blockNumber: t.blockNumber,
+    where: 'site-publish.mjs delta (history sealed before the store was cleared)' }) };
 }
 
 /** The sealed history snapshot (backfill-history.mjs) must be the one that was sealed. */
@@ -158,7 +159,7 @@ export function assertContiguous(blocks) {
  *
  * @returns {{snapshot: object, copies: Array<[string,string]>, manifest: object}}
  */
-export function computeDelta({ follower, history = null, mirrorDir, instance,
+export function computeDelta({ follower, history = null, redecided = [], mirrorDir, instance,
                                fromBlock = 0, base = null, slug = '' }) {
   const histories = (Array.isArray(history) ? history : history ? [history] : []);
   for (const hs of histories) assertSameRollup(hs, follower, 'history and follower disagree');
@@ -195,29 +196,73 @@ export function computeDelta({ follower, history = null, mirrorDir, instance,
     blocks.set(b.number, b);
   }
 
-  // Containers come ONLY from the archive mirror (L2). A node-sourced traced row whose
-  // container is not there yet is PENDING: the archive publish has not drained it. The
-  // tick then publishes only up to the block below the first pending one, so a listing
-  // never shows a transaction whose trace arrives a tick later as untraced.
+  // THE RE-DECIDED SETS (§6.2 ⑥), indexed by transaction. A transaction in two sets is
+  // two answers to one question, and neither wins by order.
+  const sets = (Array.isArray(redecided) ? redecided : [redecided]).filter(Boolean);
+  const replacement = new Map();
+  for (const { set, dir } of sets) {
+    for (const t of set.transactions ?? []) {
+      if (replacement.has(t.txHash)) {
+        throw new RedecidedSetRefused(`${t.txHash} is in two re-decided sets `
+          + `(${replacement.get(t.txHash).dir} and ${dir})`);
+      }
+      replacement.set(t.txHash, { row: t, dir });
+    }
+  }
+  const replaced = [];
+  /** The re-decided row for `t`, if a set holds one; refuses a row the set may not replace. */
+  const redecide = (t, side) => {
+    const r = replacement.get(t.txHash);
+    if (!r) return null;
+    replacement.delete(t.txHash);
+    if (!isRedecidable(t, side)) {
+      throw new RedecidedSetRefused(`${r.dir}: ${t.txHash} would replace the ${side}'s `
+        + `row ${t.outcome}/${t.refusalReason ?? '-'}, which a re-decided set may not replace `
+        + `(Chain-Data-Ingestion §6.2 ⑥). The whole set is refused`);
+    }
+    if (r.row.blockNumber !== t.blockNumber || r.row.txIndexInBlock !== t.txIndexInBlock) {
+      throw new RedecidedSetRefused(`${r.dir}: ${t.txHash} is at ${r.row.blockNumber}/`
+        + `${r.row.txIndexInBlock} in the set and ${t.blockNumber}/${t.txIndexInBlock} in the `
+        + `${side}'s snapshot. The whole set is refused`);
+    }
+    replaced.push(t.txHash);
+    return r;
+  };
+
+  // Containers come ONLY from the archive mirror (L2), or for a re-decided row from its
+  // sealed set. A traced row whose container is not in the mirror yet is PENDING: the
+  // archive publish has not drained it. The tick then publishes only up to the block below
+  // the first pending one, so a listing never shows a transaction whose trace arrives a
+  // tick later as untraced.
   const capDir = join(mirrorDir, 'captures', instance);
   const rows = [];
   const copies = [];
-  const withheld = [];
   let firstPending = Infinity;
+  const takeRedecided = ({ row, dir }) => {
+    if (TRACED_OUTCOMES.includes(row.outcome)) {
+      const ct = join(dir, 'ct', `${row.txHash}.ct`);
+      copies.push([ct, `ct/${row.txHash}.ct`]);
+      const src = join(dir, 'sources', `${row.txHash}.json`);
+      if (existsSync(src)) copies.push([src, `sources/${row.txHash}.json`]);
+      rows.push({ ...row, container: `ct/${row.txHash}.ct`, containerBytes: statSync(ct).size });
+    } else {
+      rows.push(row);
+    }
+  };
   for (const hs of histories) {
     for (const t of hs.transactions ?? []) {
-      if (fromHistory.has(t.blockNumber)) rows.push(t);
+      if (!fromHistory.has(t.blockNumber)) continue;
+      const r = redecide(t, 'history');
+      if (r) takeRedecided(r);
+      else rows.push(republishWithheldHistoryRow(t));
     }
   }
   for (const t0 of follower.transactions ?? []) {
     if (t0.blockNumber < fromBlock) continue;
     // A height the follower does not hold a block for is the history's, rows included.
     if (fromHistory.has(t0.blockNumber)) continue;
-    if (!isNodeSourced(t0) && carriesBodyDerivedContent(t0)) {
-      rows.push(withholdNoTerms(t0, { where: 'site-publish.mjs delta' }));
-      withheld.push(t0.txHash);
-      continue;
-    }
+    const r = redecide(t0, 'follower');
+    if (r) { takeRedecided(r); continue; }
     if (TRACED_OUTCOMES.includes(t0.outcome)) {
       const ct = join(capDir, `${t0.txHash}.ct`);
       if (!existsSync(ct)) { firstPending = Math.min(firstPending, t0.blockNumber); }
@@ -230,6 +275,15 @@ export function computeDelta({ follower, history = null, mirrorDir, instance,
       continue;
     }
     rows.push(t0);
+  }
+
+  // A set row that matched no published row replaces nothing, and a set that says more than
+  // it can apply is a set built against some other input.
+  if (replacement.size) {
+    const [h, { dir }] = replacement.entries().next().value;
+    throw new RedecidedSetRefused(`${dir}: ${replacement.size} row(s) match no row of the `
+      + `follower above ${fromBlock} or of a joined history (first: ${h}). The whole set is `
+      + `refused`);
   }
 
   const readyTo = firstPending === Infinity
@@ -274,9 +328,12 @@ export function computeDelta({ follower, history = null, mirrorDir, instance,
     transactions: keptRows.length,
     newBlocks: keptBlocks.filter((b) => b.number > baseHead).map((b) => b.number).sort((a, b) => a - b),
     newTransactions: keptRows.filter((t) => t.blockNumber > baseHead).map((t) => t.txHash),
-    withheld: withheld.filter((h) => keptHashes.has(h)),
+    // Nothing is withheld for terms any longer (§4.8, 2026-12-16). Kept, empty, so a reader
+    // of the manifest format sees an answer rather than an absent field.
+    withheld: [],
+    redecided: replaced.filter((h) => keptHashes.has(h)),
     pending: firstPending === Infinity ? null
-      : { fromBlock: firstPending, note: 'a node-sourced trace has not reached the archive' },
+      : { fromBlock: firstPending, note: 'a trace has not reached the archive' },
     changed: head !== baseHead,
   };
   return { snapshot, copies: keptCopies, manifest };
@@ -317,12 +374,21 @@ function hasTracedExecution(n) {
 
 /**
  * Every trace manifest under `t/**` that belongs to `chain`, and every traced overlay row
- * under `d/<chain>/`, must name a transaction the follower's own snapshot records as
- * `bodySource: node`. Returns the problems; empty means the tree may be published.
+ * under `d/<chain>/`, must name a transaction that the follower's own snapshot, or a sealed
+ * history the delta joined, RECORDS. Returns the problems; empty means the tree may be
+ * published.
+ *
+ * Which body source served it no longer matters (§4.8, 2026-12-16). What still matters is
+ * that the tree, which is the ingest's and the render's output, cannot publish a trace for a
+ * transaction the pipeline never recorded — a stale tree, a wrong mirror, another chain's
+ * captures — and this reads the INPUTS as they lie on disk, not the delta's output, so a
+ * defect in the delta cannot vouch for itself.
  */
-export function auditTree({ treeDir, follower, chain }) {
-  const nodeRows = new Set((follower.transactions ?? [])
-    .filter(isNodeSourced).map((t) => String(t.txHash).toLowerCase()));
+export function auditTree({ treeDir, follower, histories = [], chain }) {
+  const recorded = new Set();
+  for (const s of [follower, ...histories]) {
+    for (const t of s?.transactions ?? []) recorded.add(String(t.txHash).toLowerCase());
+  }
   const problems = [];
   let manifests = 0, tracedRows = 0;
   for (const p of walkFiles(join(treeDir, 't'))) {
@@ -330,9 +396,9 @@ export function auditTree({ treeDir, follower, chain }) {
     const m = readJson(p);
     if (m.chain !== chain) continue;
     manifests++;
-    if (!nodeRows.has(String(m.tx).toLowerCase())) {
-      problems.push(`${p.slice(treeDir.length + 1)}: trace of ${m.tx}, which is not a `
-        + `node-sourced row in the follower's snapshot`);
+    if (!recorded.has(String(m.tx).toLowerCase())) {
+      problems.push(`${p.slice(treeDir.length + 1)}: trace of ${m.tx}, which no follower or `
+        + `history row records`);
     }
   }
   for (const p of walkFiles(join(treeDir, 'd', chain))) {
@@ -342,12 +408,12 @@ export function auditTree({ treeDir, follower, chain }) {
     const j = JSON.parse(raw);
     if (!hasTracedExecution(j) || typeof j.tx !== 'string') continue;
     tracedRows++;
-    if (!nodeRows.has(j.tx.toLowerCase())) {
-      problems.push(`${p.slice(treeDir.length + 1)}: traced row for ${j.tx}, which is not `
-        + `a node-sourced row in the follower's snapshot`);
+    if (!recorded.has(j.tx.toLowerCase())) {
+      problems.push(`${p.slice(treeDir.length + 1)}: traced row for ${j.tx}, which no `
+        + `follower or history row records`);
     }
   }
-  return { problems, manifests, tracedRows, nodeSourced: nodeRows.size };
+  return { problems, manifests, tracedRows, recorded: recorded.size };
 }
 
 // ── the CLI ────────────────────────────────────────────────────────────────────────────
@@ -364,6 +430,10 @@ function parseArgs(argv) {
   return o;
 }
 
+/** Every value of a repeatable flag, in order. */
+const repeated = (argv, flagName) => argv.flatMap((x, i) => (x === flagName && i + 1 < argv.length
+  ? [argv[i + 1]] : []));
+
 function loadFollower(dir) {
   const p = join(dir, 'snapshot.json');
   const s = readJson(p);
@@ -377,33 +447,37 @@ export function main(argv) {
   if (cmd === 'delta') {
     if (!a.snapshot || !a.mirror || !a.instance || !a.out) {
       console.error('usage: delta --snapshot DIR --mirror DIR --instance I --out DIR '
-        + '[--history DIR]... [--from-block N] [--base MANIFEST]');
+        + '[--history DIR]... [--redecided DIR]... [--from-block N] [--base MANIFEST]');
       return 2;
     }
     const follower = loadFollower(a.snapshot);
     // REPEATABLE: the history below the follower, then any sealed fill of its holes.
-    const historyDirs = rest.flatMap((x, i) => (x === '--history' && i + 1 < rest.length
-      ? [rest[i + 1]] : []));
+    const historyDirs = repeated(rest, '--history');
     const history = historyDirs.length
       ? historyDirs.map((dir) => readSealedHistory(dir).snap) : null;
+    const redecided = repeated(rest, '--redecided').map((dir) => readSealedRedecidedSet(dir));
     const base = a.base && existsSync(a.base) ? readJson(a.base) : null;
-    const d = computeDelta({ follower, history, mirrorDir: a.mirror, instance: a.instance,
+    const d = computeDelta({ follower, history, redecided, mirrorDir: a.mirror,
+                             instance: a.instance,
                              fromBlock: Number(a['from-block'] ?? 0), base,
                              slug: typeof a.slug === 'string' ? a.slug : '' });
     writeDelta(a.out, d);
     console.log(JSON.stringify({ ...d.manifest, newTransactions: d.manifest.newTransactions.length,
-                                 newBlocks: d.manifest.newBlocks.length }));
+                                 newBlocks: d.manifest.newBlocks.length,
+                                 redecided: d.manifest.redecided.length }));
     return 0;
   }
   if (cmd === 'audit') {
     if (!a.tree || !a.snapshot || !a.chain) {
-      console.error('usage: audit --tree DIR --snapshot SNAPDIR --chain SLUG');
+      console.error('usage: audit --tree DIR --snapshot SNAPDIR --chain SLUG [--history DIR]...');
       return 2;
     }
-    const r = auditTree({ treeDir: a.tree, follower: loadFollower(a.snapshot), chain: a.chain });
+    const histories = repeated(rest, '--history').map((dir) => readSealedHistory(dir).snap);
+    const r = auditTree({ treeDir: a.tree, follower: loadFollower(a.snapshot), histories,
+                          chain: a.chain });
     console.log(JSON.stringify({ manifests: r.manifests, tracedRows: r.tracedRows,
-                                 nodeSourced: r.nodeSourced, problems: r.problems.length }));
-    if (r.problems.length) throw new TermsAuditFailed(r.problems);
+                                 recorded: r.recorded, problems: r.problems.length }));
+    if (r.problems.length) throw new TreeAuditFailed(r.problems);
     return 0;
   }
   console.error('usage: site-publish.mjs delta|audit …');
