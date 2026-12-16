@@ -252,10 +252,16 @@ generation's entries for the slug, and the pages they resolve to are deleted in 
 A delta layer over them would answer prefix searches with v5 hashes whose pages are gone.
 So the opening rewrites the index's base shards: every other chain's entries kept as
 stored, this slug's replaced by the v6 generation's, and `meta.json` with no deltas for
-this slug. **Not yet built:** `static-export`'s pack mode only appends a delta layer
-(`--hash-meta`), and the whole-site `buildGlobalHashIndex` needs every chain's data,
-which the opening's view does not hold. Step 2 needs a mode that rebuilds one slug's
-entries over the stored base shards.
+this slug. **Tool:** `static-export --rebuild-hash-index <slug> --data <view>
+--hash-store <mirror of the store's idx/hash/> --out <dir>`. It reads every stored entry
+(the base and every delta layer) and refuses a shard the descriptor names but the mirror
+lacks. It drops the slug's stored entries, adds the slug's entries from the same route
+set the opening render uses, and writes through the release's own index writer. Every
+key it wrote is listed in `<dir>/_hashidx/keys.txt`, to pass to `blocktracer-publish`'s
+`--declared-globals` and `--overwrite-pages`. The base shards are overwritten, as a
+release overwrites them. Tested in `client/tests/test_render_pack.nim`: the output is
+byte-identical to a release over the same content, and the release's own index is
+unchanged by the refactor.
 
 **Preconditions for step 2:**
 
@@ -272,6 +278,16 @@ entries over the stored base shards.
     read *mainnet* until 2026-11-13;
   - (b) every captured row there carries `recordedBy` (R3);
   - (c) `provenance.runtimeCommit` against the store's `l3-29bd9cfd5b`.
+
+**The generic-`Error` rows (decided 2026-12-16).** About 36.6k rows are
+`runtime-refused` with a generic `Error`: 24,969 testnet and 11,184 mainnet decode errors
+from runtime `238a3a5b`, plus 298 and 149 ENOENT path faults. **The opening publishes them
+as they stand.** The decode rows carry no `bodySource`, so §3's gate publishes them as
+`withheld-no-terms`. There is no re-run and no re-decide tooling. The runtime is already
+`abd5aade`, which decodes the same bodies, and the infra `293df42f` fixed the path fault.
+If the store's terms are clarified later, the re-run is its own task: online, from the
+file store's bodies and the node's historic state, about 37 h testnet and 19 h mainnet at
+8 in parallel.
 
 **Generation keys.** Because the v5 pages are dropped, generation-keys.md's
 proposals 2–4 are **no longer a prerequisite** for the render. Its proposal 1, a
