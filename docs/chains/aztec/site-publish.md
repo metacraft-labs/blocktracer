@@ -221,11 +221,24 @@ chain:
 5. **Delete the v5 pages** from a reviewed deletion list (D10). It is generated from
    the v5 generation's own maps, not from listing the bucket:
    - `/<slug>/block/<v5 hash>` and `/<slug>/tx/<v5 hash>` (`/debug` too);
-   - every `/<slug>/blocks/from/H` and `/txs/from/H` with H **above the v6 head**
-     (v5 heights reach 99,092 / 102,690; v6 heights collide below that and are
-     overwritten by the v6 render);
+   - **every** v5 `/<slug>/blocks/from/H` and `/txs/from/H` that the v6 render does
+     not rewrite. **Corrected 2026-12-16:** this said "H above the v6 head", on the
+     assumption that v6 pages overwrite v5 ones below it. They do not: v5's block
+     cursors are head-relative (head − 25k: 99,067 … 17 on testnet), v6's are aligned
+     (P2), so no v5 cursor is a v6 cursor, and the transaction cursors depend on
+     per-block counts in the same way;
    - v5-only address pages and segments. Protocol-contract addresses such as
-     `0x…0003` survive the redeployment and are re-rendered.
+     `0x…0003` survive the redeployment and are re-rendered. (Both v5 generations have
+     an empty `maps.addr`, so there are none.)
+
+   **Tool:** `tools/chain/v5-deletion-list.mjs` writes the list and deletes nothing.
+   Block, transaction and debug pages come from the generation's height and txstate
+   maps; block cursors come from the v5 rule; transaction cursors come from walking the
+   served "older" links, which must happen **before the flip** (`--txs-cursors-out`, then
+   `--txs-cursors` afterwards). Every key in the opening pack's `_pack/pages.txt`
+   (`--keep`) is removed from the list, because those pages are overwritten. Measured on
+   `rtestnet0001` with an empty `--keep`: 154,904 keys (99,092 block, 25,421 tx,
+   25,421 debug, 3,963 block-list and 1,007 tx-list pages); a 25-key sample all 200.
 
    The v5 **data plane** (`d/<slug>/g/r…0001/**`, `t/**`) is kept and unreferenced;
    reclaiming it is a separate decision. The deletion is the third enumerated
@@ -236,7 +249,13 @@ chain:
 **Preconditions for step 2:**
 
 - the `refusalName` fix (generic `Error` is not a name), which is not on `agents`;
-- `site.fromBlock` pinned at the first post-deploy poll;
+- `site.fromBlock` = **the follower's first block**: 69,224 testnet, 60,302 mainnet, read
+  from each `snapshot.json` on 2026-12-16. It is the seam: history is 1..fromBlock−1 (§9)
+  and the follower supplies fromBlock onwards, so any later value leaves a hole that
+  ruling B forbids and the delta refuses (§9.1);
+- the follower's own holes filled before the step-2 render: testnet 75,210–75,211 and
+  mainnet 73,248, each by `backfill-history.mjs` over those heights into its own sealed
+  directory, passed to the delta as a further `--history`;
 - **three read-only checks on the host:**
   - (a) one rollup identity in `snapshot.json` above the floor; the testnet instance
     read *mainnet* until 2026-11-13;
@@ -496,6 +515,11 @@ Aztec's finalized height lags the tip by **37 blocks on mainnet and 127 on testn
 | tip / finalized, 2026-12-02 ~12:30Z | 73,991 / 73,954 | 92,090 / 91,963 |
 | block rate | ~1,994/day (43 s) | ~2,248/day (38 s) |
 
+**Measured 2026-12-16** from each follower's `snapshot.json`: the first blocks are
+**69,224** (testnet) and **60,302** (mainnet), so the history ranges are 1..69,223 and
+1..60,301. The followers' own ranges have holes, testnet 75,210–75,211 and mainnet
+73,248, which a sealed backfill of those heights fills (below).
+
 A node only serves its canonical rollup's blocks. So **v6 history is heights
 1..(follower's first block − 1)**, and the backfill asserts the rollup identity at
 its first and last block. The follower's first blocks are not measured here: read
@@ -538,7 +562,12 @@ It adds:
 The history must not be merged into the follower's live `snapshot.json`, which is
 rewritten in full on every catch (10.6 MB today; over 100 MB with history). The site
 delta joins the two, and refuses on an identity mismatch or a broken seam:
-`parent(first follower block)` must equal `hash(last history block)`.
+`parent(first follower block)` must equal `hash(last history block)`. Precisely, as
+`assertContiguous` in `site-publish.mjs` checks it: the published range has every height
+from its lowest block to its head, and each block's `parentArchiveRoot` is the
+`archiveRoot` of the block below. That one rule covers the seam, a hole on either side and
+a spliced fork. `--history` repeats: the history below the follower, then a sealed backfill
+of each hole in the follower's own range, never an edit to its live snapshot.
 
 ### 9.3 Size, time and cost
 
@@ -610,7 +639,7 @@ description, and it links to each owner's normative rules:
 | D1 | read gated containers back from the ingest bucket | **accepted** |
 | D3 | `withheld-no-terms` as a twelfth refusal member, also for history | **accepted** (extended to §9) |
 | D4 | durable timer stops (`enable = false`, not `systemctl stop`) | **accepted** |
-| D5 | `site.fromBlock` = the first post-deploy poll, pinned by hand | **accepted** |
+| D5 | `site.fromBlock` = the follower's first block (69,224 testnet, 60,302 mainnet), pinned by hand. **Amended 2026-12-16:** v1 said "the first post-deploy poll", which predates ruling B; with history 1..first−1 (§9) the seam is the follower's first block | **accepted** |
 | D6 | P1 and P2: head-independent block pages and aligned list cursors (client change) | yes. Without them every tick re-renders O(chain) pages |
 | D7 | M2 and M4: txstate and the address index carried forward instead of re-minted (data-contract change) | yes. Without it every tick re-PUTs O(transactions) objects |
 | D8 | S1 and S2: sitemap index and hash-index delta layer | yes. S1 also fixes a live protocol violation |

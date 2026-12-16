@@ -24,7 +24,7 @@
 // ── usage ───────────────────────────────────────────────────────────────────────────────
 //
 //   node tools/chain/site-publish.mjs delta --snapshot SNAPDIR --mirror DIR --instance I
-//        --out DIR [--history HISTDIR] [--from-block N] [--base MANIFEST] [--slug S]
+//        --out DIR [--history HISTDIR]... [--from-block N] [--base MANIFEST] [--slug S]
 //   node tools/chain/site-publish.mjs audit --tree DIR --snapshot SNAPDIR --chain SLUG
 //
 // `delta` writes OUT/snap/{snapshot.json, ct/, sources/} — a snapshot `blocktracer-chain-
@@ -112,22 +112,82 @@ export function assertSameRollup(a, b, what) {
 }
 
 /**
+ * THE PUBLISHED RANGE IS ONE CHAIN, OR NOTHING IS PUBLISHED (§9.1).
+ *
+ * Every height from the lowest published block to the head is present, and each block's
+ * `parentArchiveRoot` is the `archiveRoot` of the block below it. That covers the history/
+ * follower seam (`parent(fromBlock) = archive(fromBlock − 1)`), a hole inside either side,
+ * and a history spliced from another fork. A block missing either root cannot be linked, and
+ * is refused rather than waved through: an unchecked link is how a broken seam would pass.
+ */
+export function assertContiguous(blocks) {
+  const nums = [...blocks.keys()].sort((a, b) => a - b);
+  if (nums.length === 0) return;
+  const missing = [];
+  for (let n = nums[0]; n <= nums[nums.length - 1] && missing.length < 10; n++) {
+    if (!blocks.has(n)) missing.push(n);
+  }
+  if (missing.length) {
+    throw new InputRefused(`the published range ${nums[0]}..${nums[nums.length - 1]} is not `
+      + `contiguous: no block at ${missing.join(', ')}${missing.length === 10 ? ', …' : ''}. `
+      + `Fill the hole with a sealed history (backfill-history.mjs over those heights, `
+      + `passed as another --history) before publishing`);
+  }
+  for (let i = 1; i < nums.length; i++) {
+    const b = blocks.get(nums[i]), p = blocks.get(nums[i - 1]);
+    if (!b.parentArchiveRoot || !p.archiveRoot) {
+      throw new InputRefused(`block ${b.number}: cannot check its link to block ${p.number} `
+        + `(parentArchiveRoot ${b.parentArchiveRoot ?? 'absent'}, archiveRoot `
+        + `${p.archiveRoot ?? 'absent'})`);
+    }
+    if (b.parentArchiveRoot !== p.archiveRoot) {
+      throw new InputRefused(`block ${b.number}'s parentArchiveRoot ${b.parentArchiveRoot} is `
+        + `not block ${p.number}'s archiveRoot ${p.archiveRoot}: the range is not one chain`);
+    }
+  }
+}
+
+/**
  * The DELTA. Pure over its inputs except for reading containers from the mirror.
+ *
+ * `history` is one sealed history snapshot, or a list of them. Each contributes the blocks
+ * below `fromBlock` AND the blocks the follower does not hold: a follower that missed a
+ * height (a restart, a poll that skipped it) is filled from a sealed backfill of that
+ * height, never by editing the follower's live snapshot. Where both hold a height, their
+ * hashes must agree.
  *
  * @returns {{snapshot: object, copies: Array<[string,string]>, manifest: object}}
  */
 export function computeDelta({ follower, history = null, mirrorDir, instance,
                                fromBlock = 0, base = null, slug = '' }) {
-  if (history) assertSameRollup(history, follower, 'history and follower disagree');
+  const histories = (Array.isArray(history) ? history : history ? [history] : []);
+  for (const hs of histories) assertSameRollup(hs, follower, 'history and follower disagree');
 
   const blocks = new Map();
   const historyTo = fromBlock - 1;
-  if (history) {
-    for (const b of history.blocks ?? []) if (b.number < fromBlock) blocks.set(b.number, b);
+  const followerHeights = new Set((follower.blocks ?? []).map((b) => b.number));
+  // Heights each history supplies, and the history blocks by height for the overlap check.
+  // A Map, not `blocks.find` per follower block: 69k history x 46k follower blocks was a
+  // quadratic scan.
+  const fromHistory = new Set();
+  const historyBlock = new Map();
+  for (const hs of histories) {
+    for (const b of hs.blocks ?? []) {
+      const prior = historyBlock.get(b.number);
+      if (prior && prior.hash !== b.hash) {
+        throw new InputRefused(`block ${b.number}: two histories disagree (${prior.hash} vs `
+          + `${b.hash})`);
+      }
+      historyBlock.set(b.number, b);
+      if (b.number < fromBlock || !followerHeights.has(b.number)) {
+        blocks.set(b.number, b);
+        fromHistory.add(b.number);
+      }
+    }
   }
   for (const b of follower.blocks ?? []) {
     if (b.number < fromBlock) continue;
-    const h = history?.blocks?.find?.((x) => x.number === b.number);
+    const h = historyBlock.get(b.number);
     if (h && h.hash !== b.hash) {
       throw new InputRefused(`block ${b.number}: history has ${h.hash}, follower has `
         + `${b.hash}`);
@@ -144,11 +204,15 @@ export function computeDelta({ follower, history = null, mirrorDir, instance,
   const copies = [];
   const withheld = [];
   let firstPending = Infinity;
-  for (const t of history?.transactions ?? []) {
-    if (t.blockNumber < fromBlock) rows.push(t);
+  for (const hs of histories) {
+    for (const t of hs.transactions ?? []) {
+      if (fromHistory.has(t.blockNumber)) rows.push(t);
+    }
   }
   for (const t0 of follower.transactions ?? []) {
     if (t0.blockNumber < fromBlock) continue;
+    // A height the follower does not hold a block for is the history's, rows included.
+    if (fromHistory.has(t0.blockNumber)) continue;
     if (!isNodeSourced(t0) && carriesBodyDerivedContent(t0)) {
       rows.push(withholdNoTerms(t0, { where: 'site-publish.mjs delta' }));
       withheld.push(t0.txHash);
@@ -172,6 +236,7 @@ export function computeDelta({ follower, history = null, mirrorDir, instance,
     ? Math.max(-1, ...blocks.keys()) : firstPending - 1;
   const keptBlocks = [...blocks.values()].filter((b) => b.number <= readyTo)
     .sort((a, b) => b.number - a.number);
+  assertContiguous(new Map(keptBlocks.map((b) => [b.number, b])));
   const keptRows = rows.filter((t) => t.blockNumber <= readyTo);
   const keptHashes = new Set(keptRows.map((t) => t.txHash));
   const keptCopies = copies.filter(([, rel]) => {
@@ -188,7 +253,7 @@ export function computeDelta({ follower, history = null, mirrorDir, instance,
     // ingest names the published chain after `provenance.chain`, and the
     // follower for `aztec-mainnet` publishes the site's `aztec`.
     provenance: { ...follower.provenance, ...(slug ? { chain: slug } : {}),
-      firstCapturedAt: history?.provenance?.capturedAt ?? follower.provenance?.firstCapturedAt },
+      firstCapturedAt: histories[0]?.provenance?.capturedAt ?? follower.provenance?.firstCapturedAt },
     blocks: keptBlocks,
     transactions: keptRows,
   };
@@ -201,7 +266,7 @@ export function computeDelta({ follower, history = null, mirrorDir, instance,
     format: 'blocktracer/site-delta@1',
     instance,
     fromBlock,
-    historyTo: history ? historyTo : null,
+    historyTo: histories.length ? historyTo : null,
     head,
     headHash: keptBlocks[0]?.hash ?? null,
     base: base ? { head: baseHead, generation: base.generation ?? null } : null,
@@ -312,11 +377,15 @@ export function main(argv) {
   if (cmd === 'delta') {
     if (!a.snapshot || !a.mirror || !a.instance || !a.out) {
       console.error('usage: delta --snapshot DIR --mirror DIR --instance I --out DIR '
-        + '[--history DIR] [--from-block N] [--base MANIFEST]');
+        + '[--history DIR]... [--from-block N] [--base MANIFEST]');
       return 2;
     }
     const follower = loadFollower(a.snapshot);
-    const history = a.history ? readSealedHistory(a.history).snap : null;
+    // REPEATABLE: the history below the follower, then any sealed fill of its holes.
+    const historyDirs = rest.flatMap((x, i) => (x === '--history' && i + 1 < rest.length
+      ? [rest[i + 1]] : []));
+    const history = historyDirs.length
+      ? historyDirs.map((dir) => readSealedHistory(dir).snap) : null;
     const base = a.base && existsSync(a.base) ? readJson(a.base) : null;
     const d = computeDelta({ follower, history, mirrorDir: a.mirror, instance: a.instance,
                              fromBlock: Number(a['from-block'] ?? 0), base,
