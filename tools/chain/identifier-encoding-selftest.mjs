@@ -741,9 +741,13 @@ test('exactly the expected files know about each half of the seam');
   // files that may compute an index KEY is as load-bearing as the set that may compute a
   // shard PATH.
   ck('four files under src/ derive a §5 index key', sizeOf('indexKey').src.length === 4);
-  ck('three under client/ — the classifier, the browser bundle and the index\'s one '
-     + 'writer — and one under tools/',
-     sizeOf('indexKey').client.length === 3 && sizeOf('indexKey').tools.length === 1);
+  // FIVE AND NOT THREE under client/ (2026-12-16): #139 moved the index's entries and
+  // writer out of `static_export.nim` into `hash_index.nim`, which the release and the
+  // opening's one-chain rebuild both call; the release keeps keying its delta layer, and
+  // `test_render_pack.nim` writes a stored index with a delta shard.
+  ck('five under client/ — the classifier, the browser bundle, the release, the index\'s '
+     + 'writer and the render-pack suite — and one under tools/',
+     sizeOf('indexKey').client.length === 5 && sizeOf('indexKey').tools.length === 1);
 }
 
 test('the §5 index key is ONE derivation, reached from both sides');
