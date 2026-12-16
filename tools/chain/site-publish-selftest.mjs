@@ -128,6 +128,37 @@ test('the history join: one rollup, one hash per height, base-relative newness')
        instance: 'aztec-testnet', fromBlock: 0 }), InputRefused));
 }
 
+test('§9.1 — the published range is one chain: seam, holes and forks are refused');
+{
+  const hist = (nums, edit = (b) => b) => ({ format: SNAPSHOT_FORMAT,
+    provenance: { ...prov, kind: 'history-backfill' }, blocks: nums.map(block).map(edit),
+    transactions: [] });
+  const run = (f, history, fromBlock) => () => computeDelta({ follower: f, history,
+    mirrorDir: mirror, instance: 'aztec-testnet', fromBlock });
+  // CONTROL: history 7..9 meets the follower at 10, every link holds.
+  ck('CONTROL: a history that ends at fromBlock − 1 and links to it is accepted',
+     !throwsAs(run(follower, hist([7, 8, 9]), 10), InputRefused));
+  ck('a history that stops short of the seam (a gap at 9) is refused',
+     throwsAs(run(follower, hist([7, 8]), 10), InputRefused));
+  ck('a history whose last block is not the follower\'s parent is refused',
+     throwsAs(run(follower, hist([7, 8, 9], (b) => b.number === 9
+       ? { ...b, archiveRoot: h(7777) } : b), 10), InputRefused));
+  const holed = { ...follower, blocks: follower.blocks.filter((b) => b.number !== 11),
+    transactions: follower.transactions.filter((t) => t.blockNumber !== 11) };
+  ck('a hole inside the follower\'s own range is refused',
+     throwsAs(run(holed, null, 0), InputRefused));
+  const filled = computeDelta({ follower: holed, history: [hist([7, 8, 9]), hist([11])],
+    mirrorDir: mirror, instance: 'aztec-testnet', fromBlock: 10 });
+  ck('…and a second sealed history over the hole fills it, so the range is whole',
+     filled.snapshot.blocks.map((b) => b.number).join() === '13,12,11,10,9,8,7');
+  ck('a block that cannot be linked (no archive roots) is refused, not waved through',
+     throwsAs(run(follower, hist([7, 8, 9], (b) => b.number === 9
+       ? { ...b, archiveRoot: undefined } : b), 10), InputRefused));
+  bite('mutation: a check over block NUMBERS alone passes the broken seam above',
+       ((bs) => bs.every((b, i) => i === 0 || b.number === bs[i - 1].number + 1))(
+         [7, 8, 9, 10].map(block).map((b) => b.number === 9 ? { ...b, archiveRoot: h(7777) } : b)));
+}
+
 test('L3 — the audit reads the TREE against the follower\'s own snapshot');
 {
   const tree = join(tmp, 'tree');
@@ -278,7 +309,7 @@ test('⑤ an interrupted backfill resumes without re-fetching what it saved');
 
 server.close();
 rmSync(tmp, { recursive: true, force: true });
-const BASE_ARMS = 42;
+const BASE_ARMS = 49;
 const EXPECTED = BASE_ARMS;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
