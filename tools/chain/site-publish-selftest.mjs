@@ -25,7 +25,8 @@ import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
 import { computeDelta, auditTree, readSealedHistory, InputRefused } from './site-publish.mjs';
-import { sealRedecidedSet, readSealedRedecidedSet, RedecidedSetRefused, REDECIDED_FORMAT }
+import { sealRedecidedSet, readSealedRedecidedSet, RedecidedSetRefused, REDECIDED_FORMAT,
+  admitWhenLoadBelow }
   from './lib/redecided-set.mjs';
 import { backfillHistory, HistoryRefused } from './backfill-history.mjs';
 import { deletionList, walkTxCursors, v5BlockCursors, DeletionListRefused }
@@ -367,6 +368,24 @@ test('a row WAITING for re-decision publishes as not-attempted, not as its old v
      && fw.transactions.find((t) => t.txHash === RR).refusal === 'Error');
 }
 
+test('--max-load5: a re-decide worker starts a row only while load5 is below the bound');
+{
+  const seq = (...v) => { let i = 0; return () => [0, v[Math.min(i++, v.length - 1)], 0]; };
+  const slept = [];
+  const sleep = async (ms) => { slept.push(ms); };
+  ck('load5 above the bound: the worker waits until it falls below',
+     await admitWhenLoadBelow(20, { loadavg: seq(25, 21, 20, 19), sleep, pollMs: 5 }) === 3
+     && slept.length === 3);
+  ck('load5 below the bound: admitted at once',
+     await admitWhenLoadBelow(20, { loadavg: seq(13), sleep }) === 0);
+  ck('no bound (0): never waits, whatever the load',
+     await admitWhenLoadBelow(0, { loadavg: seq(999), sleep }) === 0);
+  ck('a stopped run stops waiting', await admitWhenLoadBelow(20,
+    { loadavg: seq(99), sleep, stop: () => slept.length >= 5 }) === 2);
+  ck('vacuity: the real os.loadavg is read (an unreachable bound admits at once)',
+     await admitWhenLoadBelow(Number.MAX_VALUE) === 0);
+}
+
 test('L3 — the audit reads the TREE against the snapshots as they lie on disk');
 {
   const tree = join(tmp, 'tree');
@@ -625,6 +644,12 @@ const MUTANTS = [
    'lib/redecided-set.mjs', '  delete row.refusal; delete row.detail;\n', ''],
   ['every runtime-refused row is taken as waiting, a named refusal included',
    'lib/redecided-set.mjs', '      && GENERIC_ERROR_CLASSES.includes(t.refusal),', ','],
+  ['--max-load5 admits a worker whatever the load',
+   'lib/redecided-set.mjs', '  for (let load5 = loadavg()[1]; load5 >= maxLoad5 && !stop(); load5 = loadavg()[1]) {',
+   '  for (let load5 = 0; false; ) {'],
+  ['--max-load5 reads the 1-minute load, not the 5-minute one',
+   'lib/redecided-set.mjs', '  for (let load5 = loadavg()[1]; load5 >= maxLoad5 && !stop(); load5 = loadavg()[1]) {',
+   '  for (let load5 = loadavg()[0]; load5 >= maxLoad5 && !stop(); load5 = loadavg()[0]) {'],
 ];
 if (!IN_MUTANT) {
   test('falsifying mutations: each rewrite of the shipped source reddens this suite');
@@ -652,7 +677,7 @@ if (!IN_MUTANT) {
 server.close();
 rmSync(tmp, { recursive: true, force: true });
 // 85 behaviour arms plus one per source mutation (12). A mutant run counts the 85 only.
-const BASE_ARMS = 108;
+const BASE_ARMS = 115;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

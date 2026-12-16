@@ -19,6 +19,7 @@
 import { readFileSync, writeFileSync, existsSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { loadavg as osLoadavg } from 'node:os';
 
 import { TRACED_OUTCOMES, classifyRefusal } from './refusal.mjs';
 import { GENERIC_ERROR_CLASSES } from './replay.mjs';
@@ -200,4 +201,22 @@ export function pendingRedecision(t, select, where) {
  *  that verdict is the thing being re-decided, and publishing it would state as the chain's
  *  answer what is known to be one runtime revision's crash. */
 export const awaitsRedecision = (t) => REDECIDE_SELECTIONS['generic-error'].pick(t);
+
+/** ADMISSION ON A SHARED HOST: a re-decide worker starts its next row only while the host's
+ *  five-minute load average is below `maxLoad5` (`ingest-range.mjs --redecide --max-load5`).
+ *  It waits, polling, while the load is at or above it, and returns how many polls it waited
+ *  (0 when admitted at once, or when no bound is set). A row already replaying is never
+ *  interrupted: the bound throttles starts, which is what a co-tenant's lane needs. */
+export async function admitWhenLoadBelow(maxLoad5, { loadavg = osLoadavg, pollMs = 30_000,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), stop = () => false,
+  onWait = () => {} } = {}) {
+  if (!(maxLoad5 > 0)) return 0;
+  let waits = 0;
+  for (let load5 = loadavg()[1]; load5 >= maxLoad5 && !stop(); load5 = loadavg()[1]) {
+    if (waits === 0) onWait(load5);
+    waits++;
+    await sleep(pollMs);
+  }
+  return waits;
+}
 
