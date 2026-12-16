@@ -246,6 +246,17 @@ chain:
    rendered pages of a retired generation".
 6. **Enable** `site.enable` for the chain, and incremental ticks take over.
 
+**The hash index at the opening (decided 2026-12-16): rebuilt, not layered.** The
+global hash index (`/idx/hash/…`, Search-And-Routing §5) still carries the v5
+generation's entries for the slug, and the pages they resolve to are deleted in step 5.
+A delta layer over them would answer prefix searches with v5 hashes whose pages are gone.
+So the opening rewrites the index's base shards: every other chain's entries kept as
+stored, this slug's replaced by the v6 generation's, and `meta.json` with no deltas for
+this slug. **Not yet built:** `static-export`'s pack mode only appends a delta layer
+(`--hash-meta`), and the whole-site `buildGlobalHashIndex` needs every chain's data,
+which the opening's view does not hold. Step 2 needs a mode that rebuilds one slug's
+entries over the stored base shards.
+
 **Preconditions for step 2:**
 
 - the `refusalName` fix (generic `Error` is not a name), which is not on `agents`;
