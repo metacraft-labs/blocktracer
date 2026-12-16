@@ -34,6 +34,7 @@
 //
 // usage:
 //   node tools/chain/backfill-history.mjs --url NODE --out DIR --from 1 --to N
+//   node tools/chain/backfill-history.mjs --url NODE --out DIR --heights FILE   (re-fetch)
 //        [--network testnet|mainnet] [--config REF | --store-base URL]
 //        [--expect-rollup 0x…] [--concurrency 4] [--checkpoint 500] [--chain SLUG]
 
@@ -77,9 +78,22 @@ async function pool(items, width, worker) {
  * two boundaries; the CLI wires them to HTTP and the selftest to stub servers.
  * `fetchBody` resolves to `{status, bytes}` (status 0 for a transport failure).
  */
-export async function backfillHistory({ rpc, fetchBody, outDir, from, to, chain = '',
-                                        endpoint = '', expectRollup = '', concurrency = 4,
-                                        checkpoint = 500, log = () => {} }) {
+export async function backfillHistory({ rpc, fetchBody, outDir, from, to, heights = null,
+                                        chain = '', endpoint = '', expectRollup = '',
+                                        concurrency = 4, checkpoint = 500, log = () => {} }) {
+  // HEIGHTS MODE (`--heights FILE`): a CANONICAL RE-FETCH of named heights, not a range.
+  // The follower records blocks above finality and never re-checks them, so a block a reorg
+  // replaced stays in its snapshot; `site-publish.mjs delta` publishes this snapshot's block
+  // and rows at those heights instead of the follower's (provenance.kind
+  // `canonical-refetch`). Sealed when every named height is present. Links are checked by the
+  // delta, against the blocks around each height.
+  const list = heights ? [...new Set(heights)].sort((a, b) => a - b) : null;
+  if (list) {
+    if (list.length === 0 || list.some((n) => !Number.isInteger(n) || n < 1)) {
+      throw new HistoryRefused('--heights names no valid block height');
+    }
+    from = list[0]; to = list[list.length - 1];
+  }
   const stats = { rpcCalls: 0, storeCalls: 0, startedAt: Date.now() };
   const call = async (m, p) => { stats.rpcCalls++; return rpc(m, p); };
 
@@ -98,7 +112,7 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, chain 
   }
   const snap = existsSync(snapPath) ? JSON.parse(readFileSync(snapPath, 'utf8')) : {
     format: SNAPSHOT_FORMAT,
-    provenance: { kind: 'history-backfill', chain, endpoint, ...rollup,
+    provenance: { kind: list ? 'canonical-refetch' : 'history-backfill', chain, endpoint, ...rollup,
                   nodeVersion: info0?.nodeVersion ?? '' },
     captures: [], blocks: [], transactions: [],
   };
@@ -161,7 +175,9 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, chain 
   }
 
   const todo = [];
-  for (let n = from; n <= to; n++) if (!known.has(n)) todo.push(n);
+  for (const n of list ?? Array.from({ length: to - from + 1 }, (_, i) => from + i)) {
+    if (!known.has(n)) todo.push(n);
+  }
   let sinceCheckpoint = 0;
   for (let k = 0; k < todo.length; k += checkpoint) {
     const slice = todo.slice(k, k + checkpoint);
@@ -205,12 +221,14 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, chain 
       + `at the end; nothing is sealed`);
   }
 
-  const heights = snap.blocks.map((b) => b.number).filter((n) => n >= from && n <= to);
-  const contiguous = heights.length === to - from + 1;
-  // Parent links: block n's parentArchiveRoot is block n-1's archiveRoot.
+  const present = snap.blocks.map((b) => b.number).filter((n) => n >= from && n <= to);
+  const contiguous = list ? list.every((n) => known.has(n))
+    : present.length === to - from + 1;
+  // Parent links: block n's parentArchiveRoot is block n-1's archiveRoot. A height list is
+  // not a chain; its links are the delta's to check.
   const byNum = new Map(snap.blocks.map((b) => [b.number, b]));
   const broken = [];
-  for (let n = from + 1; n <= to; n++) {
+  for (let n = from + 1; n <= to && !list; n++) {
     const b = byNum.get(n), p = byNum.get(n - 1);
     if (b && p && b.parentArchiveRoot !== p.archiveRoot) broken.push(n);
   }
@@ -229,7 +247,8 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, chain 
   };
   if (contiguous && broken.length === 0) {
     writeFileSync(join(outDir, 'SEALED.json'), JSON.stringify({
-      format: 'blocktracer/history-seal@1', range: [from, to], rollup,
+      format: 'blocktracer/history-seal@1', range: [from, to], ...(list ? { heights: list } : {}),
+      rollup,
       sha256: sha256(bytes), sealedAt: new Date().toISOString(),
       blocks: snap.blocks.length, transactions: snap.transactions.length,
     }, null, 2) + '\n');
@@ -243,10 +262,15 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, chain 
 async function cli(argv) {
   const arg = (k, d) => { const i = argv.indexOf(`--${k}`); return i >= 0 ? argv[i + 1] : d; };
   const url = arg('url'), out = arg('out');
+  const heightsFile = arg('heights');
+  const heights = heightsFile
+    ? readFileSync(heightsFile, 'utf8').split(/\s+/).filter(Boolean).map(Number) : null;
+  // In heights mode `from`/`to` are derived from the list; the flags are not read.
   const from = Number(arg('from', 1)), to = Number(arg('to'));
-  if (!url || !out || !Number.isInteger(from) || !Number.isInteger(to) || to < from) {
-    console.error('usage: --url NODE --out DIR --from N --to M [--network N] [--config REF '
-      + '| --store-base URL] [--expect-rollup 0x…] [--concurrency 4] [--checkpoint 500]');
+  if (!url || !out || (!heights && (!Number.isInteger(from) || !Number.isInteger(to) || to < from))) {
+    console.error('usage: --url NODE --out DIR (--from N --to M | --heights FILE) [--network N] '
+      + '[--config REF | --store-base URL] [--expect-rollup 0x…] [--concurrency 4] '
+      + '[--checkpoint 500]');
     return 2;
   }
   let id = 0;
@@ -286,7 +310,7 @@ async function cli(argv) {
     } catch { return { status: 0, bytes: null }; }
   };
   const report = await backfillHistory({
-    rpc, fetchBody, outDir: out, from, to, chain: arg('chain', ''), endpoint: url,
+    rpc, fetchBody, outDir: out, from, to, heights, chain: arg('chain', ''), endpoint: url,
     expectRollup: arg('expect-rollup', ''), concurrency: Number(arg('concurrency', 4)),
     checkpoint: Number(arg('checkpoint', 500)),
     log: (o) => console.error(`backfill-history: ${JSON.stringify({ at: new Date().toISOString(), ...o })}`),

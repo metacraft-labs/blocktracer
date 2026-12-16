@@ -172,7 +172,15 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   // quadratic scan.
   const fromHistory = new Set();
   const historyBlock = new Map();
+  // A CANONICAL RE-FETCH (`backfill-history.mjs --heights`, provenance.kind
+  // `canonical-refetch`) supersedes the follower at its heights: the follower recorded
+  // those blocks above finality and a reorg replaced them, so the node's canonical block
+  // and its rows are published instead, and the follower's are not. Every other history
+  // only fills heights below `fromBlock` or heights the follower does not hold, and a
+  // disagreement with the follower is refused. `assertContiguous` below proves the result.
+  const canonical = new Set();
   for (const hs of histories) {
+    const isCanon = hs.provenance?.kind === 'canonical-refetch';
     for (const b of hs.blocks ?? []) {
       const prior = historyBlock.get(b.number);
       if (prior && prior.hash !== b.hash) {
@@ -180,14 +188,20 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
           + `${b.hash})`);
       }
       historyBlock.set(b.number, b);
-      if (b.number < fromBlock || !followerHeights.has(b.number)) {
+      if (isCanon) canonical.add(b.number);
+      if (isCanon || b.number < fromBlock || !followerHeights.has(b.number)) {
         blocks.set(b.number, b);
         fromHistory.add(b.number);
       }
     }
   }
+  const superseded = [];
   for (const b of follower.blocks ?? []) {
     if (b.number < fromBlock) continue;
+    if (canonical.has(b.number)) {
+      if (historyBlock.get(b.number).hash !== b.hash) superseded.push(b.number);
+      continue;
+    }
     const h = historyBlock.get(b.number);
     if (h && h.hash !== b.hash) {
       throw new InputRefused(`block ${b.number}: history has ${h.hash}, follower has `
@@ -321,6 +335,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     instance,
     fromBlock,
     historyTo: histories.length ? historyTo : null,
+    // Heights where the follower's block was not canonical and a re-fetch replaced it.
+    superseded: superseded.sort((a, b) => a - b),
     head,
     headHash: keptBlocks[0]?.hash ?? null,
     base: base ? { head: baseHead, generation: base.generation ?? null } : null,

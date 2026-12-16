@@ -456,6 +456,51 @@ test('⑤ the history backfill lists every transaction as a named row, and seals
   ck('a sealed directory is never extended', again.code !== 0 && /already sealed/.test(again.se));
 }
 
+test('⑤ a reorged follower block is replaced by a canonical re-fetch, never by an edit');
+{
+  // The follower recorded block 12 above finality; a reorg replaced it, so its block 13
+  // does not link. The node's canonical 12 is what `block()` builds.
+  const orphan = { ...block(12), hash: h(5512), archiveRoot: h(5612) };
+  const ORPHAN_TX = h(77);
+  const reorged = { ...follower, blocks: [10, 11, 13].map(block).concat([orphan]),
+    transactions: [...follower.transactions.filter((t) => t.blockNumber !== 12),
+      { txHash: ORPHAN_TX, blockNumber: 12, txIndexInBlock: 1, revertCode: 0,
+        outcome: 'not-first-in-block', refusalReason: 'not-first-in-block', reason: 'i1' }] };
+  ck('CONTROL: the follower with a reorged block is refused (13 does not link to 12)',
+     throwsAs(() => computeDelta({ follower: reorged, mirrorDir: mirror,
+       instance: 'aztec-testnet' }), InputRefused));
+  const plain = { format: SNAPSHOT_FORMAT, provenance: { ...prov, kind: 'history-backfill' },
+    blocks: [block(12)], transactions: [] };
+  ck('an ordinary history at that height is refused: it disagrees with the follower',
+     throwsAs(() => computeDelta({ follower: reorged, history: [plain], mirrorDir: mirror,
+       instance: 'aztec-testnet' }), InputRefused));
+  // The re-fetch, through the CLI against the stub node: heights mode, sealed.
+  const out = join(tmp, 'canonical');
+  writeFileSync(join(tmp, 'heights.txt'), '12\n');
+  const r = await runCli(out, ['--heights', join(tmp, 'heights.txt')]);
+  let rep = {};
+  try { rep = JSON.parse(r.so); } catch { /* reported below */ }
+  const seal = existsSync(join(out, 'SEALED.json'))
+    ? JSON.parse(readFileSync(join(out, 'SEALED.json'), 'utf8')) : {};
+  ck(`--heights re-fetches exactly the named heights and seals (${r.code})`,
+     r.code === 0 && rep.sealed === true && rep.blocks === 1 && seal.heights?.join() === '12');
+  const { snap: canon } = readSealedHistory(out);
+  ck('…as a canonical-refetch snapshot', canon.provenance.kind === 'canonical-refetch');
+  let d = { snapshot: { blocks: [], transactions: [] }, manifest: { superseded: [] } };
+  try {
+    d = computeDelta({ follower: reorged, history: [canon], mirrorDir: mirror,
+      instance: 'aztec-testnet' });
+  } catch (e) { console.log(`  (delta refused: ${e.message})`); }
+  const b12 = d.snapshot.blocks.find((b) => b.number === 12);
+  ck('the delta publishes the canonical block, and the range is one chain',
+     b12?.hash === h(1012) && d.manifest.superseded.join() === '12');
+  ck('…with the canonical block\'s rows, not the orphan\'s',
+     !d.snapshot.transactions.some((t) => t.txHash === ORPHAN_TX)
+       && d.snapshot.transactions.filter((t) => t.blockNumber === 12).length
+          === canon.transactions.length);
+  ck('the follower\'s snapshot object is not edited', reorged.blocks.some((b) => b.hash === h(5512)));
+}
+
 test('⑤ a node whose rollup changes mid-run seals nothing');
 {
   const out = join(tmp, 'history-flip');
@@ -527,6 +572,9 @@ const MUTANTS = [
   ['the seal does not cover container bytes',
    'lib/redecided-set.mjs',
    '    if (sha256(readFileSync(join(dir, rel))) !== seal.files[rel]) {', '    if (false) {'],
+  ['a canonical re-fetch is treated as an ordinary history (no supersede)',
+   'site-publish.mjs', `    const isCanon = hs.provenance?.kind === 'canonical-refetch';`,
+   '    const isCanon = false;'],
   ['the history backfill withholds a store-held body again',
    'lib/refusal.mjs',
    `      condition: 'historic-range-not-replayed',\n      where: where ?? 'lib/refusal.mjs historicStoreBodyNotReplayed',`,
@@ -557,8 +605,8 @@ if (!IN_MUTANT) {
 
 server.close();
 rmSync(tmp, { recursive: true, force: true });
-// 78 behaviour arms plus one per source mutation (11). A mutant run counts the 78 only.
-const BASE_ARMS = 89;
+// 85 behaviour arms plus one per source mutation (12). A mutant run counts the 85 only.
+const BASE_ARMS = 97;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
