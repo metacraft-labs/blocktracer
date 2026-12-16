@@ -16,7 +16,7 @@
 ## `ci/test/client-sdk-boundary.sh` fails the build when a declared consumer
 ## does — the mirror of the same rule the Embed SDK enforces one layer down.
 
-import std/[algorithm, strutils]
+import std/[algorithm, sets, strutils]
 import blocktracer_client
 export TraceAvailability, OutcomeOverall, ExecutionEnding, BlockDetail, Role, Cost
 # The read seam itself, so a consumer of THIS module can hand `newDataRoot` a
@@ -747,13 +747,12 @@ proc nextBlockHash*(r: DataRoot, info: ChainInfo, height: int): string =
   canonicalBlockAt(r, info, height + 1)
 
 proc blocks*(r: DataRoot, info: ChainInfo): seq[BlockRow] =
-  var indexed: seq[string]
-  for b in blockRefsNewestFirst(info.store, info.session): indexed.add b.hash
-  for h in indexed:
-    let d = readBlockDetail(r, info, h)
+  let w = blockWalk(info.store, info.session)
+  for b in w.refs:
+    let d = readBlockDetail(r, info, b.hash)
     result.add BlockRow(hash: d.hash, height: d.height,
                         parentHash: d.parentHash,
-                        parentIndexed: d.parentHash in indexed,
+                        parentIndexed: d.parentHash in w.hashes,
                         txCount: d.transactions.len)
 
 const
@@ -785,14 +784,12 @@ type
 proc latestBlocks*(r: DataRoot, info: ChainInfo, n: int): seq[BlockRow] =
   ## The newest `n` blocks, by count — for the chain overview, which is rewritten
   ## on every publish and so is not on the list pages' grid.
-  let refs = blockRefsNewestFirst(info.store, info.session)
-  var indexed: seq[string]
-  for b in refs: indexed.add b.hash
-  for b in refs:
+  let w = blockWalk(info.store, info.session)
+  for b in w.refs:
     if result.len >= n: break
     let d = readBlockDetail(r, info, b.hash)
     result.add BlockRow(hash: d.hash, height: d.height, parentHash: d.parentHash,
-                        parentIndexed: d.parentHash in indexed,
+                        parentIndexed: d.parentHash in w.hashes,
                         txCount: d.transactions.len)
 
 func gridTop*(height, size: int): int =
@@ -824,12 +821,12 @@ proc blocksFrom*(r: DataRoot, info: ChainInfo, fromHeight: int,
   ## fixed once the chain has passed it. The first page runs from the head down
   ## to the bottom of the head's cell. A cell with no indexed block is never
   ## linked: `nextFrom` is the top of the next lower cell that has one.
-  let refs = blockRefsNewestFirst(info.store, info.session)
-  var indexed: seq[string]
-  for b in refs: indexed.add b.hash
-  let range = gridRange(refs, fromHeight, size)
-  for b in refs:
-    if b.height > range.top: continue
+  # O(page), not O(chain): the walk is built once per generation (`blockWalk`),
+  # the cell is found by binary search, and a parent is a set lookup.
+  let w = blockWalk(info.store, info.session)
+  let range = gridRange(w.refs, fromHeight, size)
+  for i in w.firstAtOrBelow(range.top) ..< w.refs.len:
+    let b = w.refs[i]
     if b.height < range.lo:
       result.hasMore = true
       result.nextFrom = gridTop(b.height, size)
@@ -837,7 +834,7 @@ proc blocksFrom*(r: DataRoot, info: ChainInfo, fromHeight: int,
     let d = readBlockDetail(r, info, b.hash)
     result.rows.add BlockRow(hash: d.hash, height: d.height,
                              parentHash: d.parentHash,
-                             parentIndexed: d.parentHash in indexed,
+                             parentIndexed: d.parentHash in w.hashes,
                              txCount: d.transactions.len)
 
 # ── transactions ─────────────────────────────────────────────────────────
@@ -1155,10 +1152,10 @@ proc txsFrom*(r: DataRoot, info: ChainInfo, fromHeight: int,
   ## quiet stretch costs no empty pages.
   result.fromHeight = -1
   result.toHeight = -1
-  let refs = blockRefsNewestFirst(info.store, info.session)
-  let range = gridRange(refs, fromHeight, size)
-  for b in refs:
-    if b.height > range.top: continue
+  let w = blockWalk(info.store, info.session)   # see `blocksFrom`
+  let range = gridRange(w.refs, fromHeight, size)
+  for i in w.firstAtOrBelow(range.top) ..< w.refs.len:
+    let b = w.refs[i]
     let d = readBlockDetail(r, info, b.hash)
     if b.height < range.lo:
       if d.transactions.len > 0:
