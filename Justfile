@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# TWENTY-NINE suites — 122 + 18 + 19 + 24 + 24 + 57 + 269 + 33 + 162 + 53 + 118 + 221 + 83 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 56 + 25 + 15 + 34 + 42 = 1645 counted assertions —
+# THIRTY suites — 122 + 18 + 19 + 24 + 24 + 57 + 270 + 33 + 162 + 53 + 118 + 221 + 83 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 56 + 25 + 15 + 34 + 115 + 15 = 1734 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -671,6 +671,9 @@ chain-selftest:
     # every row derived from a non-node body, the audit refuses a tree that publishes
     # one — and the history backfill's named rows, seal and refusals.
     node tools/chain/site-publish-selftest.mjs
+    # Offline: the follower re-checks its block record at finality and replaces a block a
+    # reorg replaced, with its rows re-decided (lib/finality.mjs).
+    node tools/chain/follower-finality-selftest.mjs
 
 # ── RECORD the one container a current reader can open ─────────────────────
 #

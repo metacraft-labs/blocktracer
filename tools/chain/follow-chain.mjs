@@ -113,6 +113,7 @@ import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat } from './lib/snapshot-fo
 // §5.3's six facts, stated by the producer that knows them rather than by the reader.
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
+import { reconcileFinalized } from './lib/finality.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (name, fallback) => {
@@ -887,7 +888,19 @@ async function main() {
         added++;
         if (added % 100 === 0) heartbeat('backfill', { block: n, added });
       }
-      if (added) {
+      // ── 3b. RE-CHECK WHAT HAS FINALIZED SINCE THE LAST TICK (lib/finality.mjs) ──────
+      // The record above reaches the proposed tip, and a reorg or a pruned epoch can replace
+      // a block there. Each newly finalized height is compared with the node; a replaced
+      // block is swapped for the canonical one and its rows re-decided.
+      const rec = await reconcileFinalized(snap, {
+        finalized,
+        getBlock: (n, full) => rpc('node_getBlock', full ? [n, { includeTransactions: true }] : [n]),
+        seen, log,
+      });
+      for (const r of rec.replaced) {
+        knownBlocks.set(r.number, snap.blocks.find((b) => b.number === r.number));
+      }
+      if (added || rec.replaced.length) {
         snap.blocks.sort((a, b) => b.number - a.number);
         // EXTENDING THE BLOCK RECORD IS ALSO A CAPTURE, so the moment and the window move
         // with it. Updating these only on a catch left the snapshot claiming it was read

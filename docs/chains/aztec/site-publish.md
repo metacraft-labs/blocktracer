@@ -12,6 +12,10 @@ deployed.**
   - **(C)** the architecture is written into the specs.
 
   It keeps D1, D3, D4 and D5 as accepted, and replaces D2 with §8.
+- **Operator decision 2026-12-16:** BlockTracer may fetch from the Aztec TxFileStore
+  and publish what it derives from it (Chain-Data-Ingestion §4.8, as amended). §3's
+  store-only gate is removed, D3 is amended, §5's generic-`Error` rows are re-decided,
+  and §9.2's history rows are replayed.
 
 **Read first:** [`README.md`](README.md) and
 [`../../AZTEC-NETWORK-GENERATIONS.md`](../../AZTEC-NETWORK-GENERATIONS.md). The spec
@@ -160,28 +164,37 @@ Two further rules:
 (`publisher.nim:536`), which lists the **whole bucket** (386,502 objects at the
 2026-11-02 publish). Scope it to the prefixes it confirms.
 
-## 3. Excluding filestore-sourced captures, and proving it
+## 3. Store-sourced captures: published, with provenance (decided 2026-12-16)
 
-**The rule:** nothing traceable *only* to the TxFileStore may be published
-(Chain-Data-Ingestion §4.8 / §8.2). The follower records the source on each row as
-`bodySource`. A row without the field counts as `store`.
+**The rule now:** a body from the TxFileStore is publishable exactly like one from the
+node (Chain-Data-Ingestion §4.8, operator decision 2026-12-16). From 2026-12-02 until
+then the site path withheld anything traceable only to the store, in three layers; the
+**store-only gate is gone from all three**, and what each layer still checks is below.
+The follower still records `bodySource` (`node` | `store`) on every row, and every
+layer carries it through as provenance.
 
-| layer | where | guarantee |
+| layer | where | guarantee now |
 |---|---|---|
-| L1, exists | ingest publish script, `default.nix:597-640` | A non-`node` capture is never archived, and neither is its row. It is listed in `withheldFromPublication` |
-| L2, new | `site-publish.mjs delta` | Containers come only from the L1-gated mirror. A non-`node` row keeps only the fields the node's **block** supplies (`txHash`, `blockNumber`, `txIndexInBlock`, `revertCode`, `transactionFee`), as the named outcome **`withheld-no-terms`** (D3). Everything replay-derived is dropped |
-| L3, new | `site-publish.mjs audit`, before any write | Every `t/**` container and every traced overlay row in the **tree** must map to a `bodySource == "node"` row in the follower's **own** `snapshot.json`. Otherwise exit 65 and nothing is published. It reads a different source from L1, so a defect in L1 cannot vouch for itself |
+| L1 | ingest publish script (infra, `services/blocktracer-ingest/default.nix`) | Every capture is archived, whatever its `bodySource`; the archived row keeps the field. `withheldFromPublication` is gone from the observation record |
+| L2 | `site-publish.mjs delta` | Containers come only from the archive mirror, or from a sealed re-decided set's own directory (§5). A row is published as the follower recorded it, `bodySource` included. A history row sealed `withheld-no-terms` before the decision is published as `not-attempted` (`historic-range-not-replayed`) until a re-decided set replaces it |
+| L3 | `site-publish.mjs audit`, before any write | Every `t/**` container and every traced overlay row of the chain in the **tree** must map to a transaction row in the follower's **own** `snapshot.json`, or in a sealed history the delta joined. Otherwise exit 65 and nothing is published. It still reads a different source from L2: the tree, against the inputs as they lie on disk |
 
 **Proof before shipping:**
 
-- fixture tests with three rows: `node`, `store`, and unlabelled, plus a mirror
-  wrongly holding the `store` container;
-- the infra deployment check runs the same three rows end to end;
-- post-publish, `blocktracer_site_traces_total` must equal the node-sourced captured
-  count above the floor.
+- fixture tests with three rows, `node`, `store` and unlabelled: all three now publish
+  their trace and keep their `bodySource`, each with a falsifying mutation (re-adding
+  the gate withholds the store row; dropping the field loses the provenance);
+- L3 with a planted trace for a transaction neither the follower nor the history
+  records, refused with exit 65, and its negative control;
+- the infra deployment check (`tests/blocktracer-ingest-deployment.nix`) asserts, on both
+  renderings of the drain, that no capture is skipped on `bodySource` and that `captured`
+  is not filtered on it. It is a source-shape check; the end-to-end proof is the first
+  deployed tick archiving the store-sourced captures the old gate left waiting;
+- post-publish, `blocktracer_site_traces_total` must equal the captured count above
+  the floor.
 
-**History rows (§9) use the same member.** For transactions before the follower
-started, the only body that exists is the store's.
+**History rows (§9).** For transactions before the follower started, the only body
+that exists is the store's, and they are now replayed from it (§9.2).
 
 ## 4. Spec amendments
 
@@ -221,11 +234,24 @@ chain:
 5. **Delete the v5 pages** from a reviewed deletion list (D10). It is generated from
    the v5 generation's own maps, not from listing the bucket:
    - `/<slug>/block/<v5 hash>` and `/<slug>/tx/<v5 hash>` (`/debug` too);
-   - every `/<slug>/blocks/from/H` and `/txs/from/H` with H **above the v6 head**
-     (v5 heights reach 99,092 / 102,690; v6 heights collide below that and are
-     overwritten by the v6 render);
+   - **every** v5 `/<slug>/blocks/from/H` and `/txs/from/H` that the v6 render does
+     not rewrite. **Corrected 2026-12-16:** this said "H above the v6 head", on the
+     assumption that v6 pages overwrite v5 ones below it. They do not: v5's block
+     cursors are head-relative (head − 25k: 99,067 … 17 on testnet), v6's are aligned
+     (P2), so no v5 cursor is a v6 cursor, and the transaction cursors depend on
+     per-block counts in the same way;
    - v5-only address pages and segments. Protocol-contract addresses such as
-     `0x…0003` survive the redeployment and are re-rendered.
+     `0x…0003` survive the redeployment and are re-rendered. (Both v5 generations have
+     an empty `maps.addr`, so there are none.)
+
+   **Tool:** `tools/chain/v5-deletion-list.mjs` writes the list and deletes nothing.
+   Block, transaction and debug pages come from the generation's height and txstate
+   maps; block cursors come from the v5 rule; transaction cursors come from walking the
+   served "older" links, which must happen **before the flip** (`--txs-cursors-out`, then
+   `--txs-cursors` afterwards). Every key in the opening pack's `_pack/pages.txt`
+   (`--keep`) is removed from the list, because those pages are overwritten. Measured on
+   `rtestnet0001` with an empty `--keep`: 154,904 keys (99,092 block, 25,421 tx,
+   25,421 debug, 3,963 block-list and 1,007 tx-list pages); a 25-key sample all 200.
 
    The v5 **data plane** (`d/<slug>/g/r…0001/**`, `t/**`) is kept and unreferenced;
    reclaiming it is a separate decision. The deletion is the third enumerated
@@ -233,15 +259,78 @@ chain:
    rendered pages of a retired generation".
 6. **Enable** `site.enable` for the chain, and incremental ticks take over.
 
+**The hash index at the opening (decided 2026-12-16): rebuilt, not layered.** The
+global hash index (`/idx/hash/…`, Search-And-Routing §5) still carries the v5
+generation's entries for the slug, and the pages they resolve to are deleted in step 5.
+A delta layer over them would answer prefix searches with v5 hashes whose pages are gone.
+So the opening rewrites the index's base shards: every other chain's entries kept as
+stored, this slug's replaced by the v6 generation's, and `meta.json` with no deltas for
+this slug. **Tool:** `static-export --rebuild-hash-index <slug> --data <view>
+--hash-store <mirror of the store's idx/hash/> --out <dir>`. It reads every stored entry
+(the base and every delta layer) and refuses a shard the descriptor names but the mirror
+lacks. It drops the slug's stored entries, adds the slug's entries from the same route
+set the opening render uses, and writes through the release's own index writer. Every
+key it wrote is listed in `<dir>/_hashidx/keys.txt`, to pass to `blocktracer-publish`'s
+`--declared-globals` and `--overwrite-pages`. The base shards are overwritten, as a
+release overwrites them. Tested in `client/tests/test_render_pack.nim`: the output is
+byte-identical to a release over the same content, and the release's own index is
+unchanged by the refactor.
+
 **Preconditions for step 2:**
 
 - the `refusalName` fix (generic `Error` is not a name), which is not on `agents`;
-- `site.fromBlock` pinned at the first post-deploy poll;
+- `site.fromBlock` = **the follower's first block**: 69,224 testnet, 60,302 mainnet, read
+  from each `snapshot.json` on 2026-12-16. It is the seam: history is 1..fromBlock−1 (§9)
+  and the follower supplies fromBlock onwards, so any later value leaves a hole that
+  ruling B forbids and the delta refuses (§9.1);
+- the follower's own holes filled before the step-2 render: testnet 75,210–75,211 and
+  mainnet 73,248, each by `backfill-history.mjs` over those heights into its own sealed
+  directory, passed to the delta as a further `--history`;
 - **three read-only checks on the host:**
   - (a) one rollup identity in `snapshot.json` above the floor; the testnet instance
     read *mainnet* until 2026-11-13;
   - (b) every captured row there carries `recordedBy` (R3);
   - (c) `provenance.runtimeCommit` against the store's `l3-29bd9cfd5b`.
+
+**The generic-`Error` rows (re-decided; amended 2026-12-16).** About 36.6k rows are
+`runtime-refused` with a generic `Error`: 24,969 testnet and 11,184 mainnet decode errors
+from runtime `238a3a5b`, plus 298 and 149 ENOENT path faults from `abd5aade` before infra
+`293df42f`. The morning's decision published them as they stand; with the store cleared
+they are **re-decided** instead (Chain-Data-Ingestion §6.2 ⑥). `ingest-range.mjs
+--redecide` replays exactly those transactions on the current runtime (`abd5aade`), with
+bodies from the store and prestate from the public node's
+`getPublicDataWitness(parentBlock, …)`, and writes a **sealed re-decided set**. The site
+delta (`--redecided DIR`) takes each of its rows in place of the follower's row for the
+same transaction, and refuses the whole set if any row it would replace is not
+`runtime-refused`. The follower's live `snapshot.json` is never rewritten. **Open first,
+re-run after** (operator decision, 2026-12-16): until its set is joined, a row waiting for
+re-decision (first in block, `runtime-refused`, a generic error class) is published by the
+delta as `not-attempted`, with the re-decide run's own placeholder sentence, its old verdict
+kept under `redecided.from`, and no top-level `refusal` or `detail`; the manifest counts
+these rows as `awaitingRedecision`. A row whose runtime named its refusal keeps its verdict.
+This needs no flag. Run: testnet first, after a measured concurrency trial.
+
+**The trial, measured 2026-12-16 on high-mem** (testnet, `builds.slice`, user
+`blocktracer`, runtime `abd5aade`, `--replay-rps 4`, host load 170–256 on 32 cores from CI
+VMs and builds):
+
+| workers (CPU quota) | rows | wall | tx/min | median replay | upstream calls/s | 429s |
+|---|---|---|---|---|---|---|
+| 1 | 3 | 160 s | 1.1 | 50 s | 0.31 | 0 |
+| 4 (400%) | 32 | 506 s | 3.8 | 77 s | 0.96 | 0 |
+| 8 (800%) | 64 | 813 s | 4.7 | 102 s | 1.31 | 0 |
+
+Each replay makes about 15–17 node calls and is CPU-bound (about one core for its whole
+duration), so the public RPC is not the limit: 8 workers used 1.3 calls/s against the
+~12 req/s budget. The host's CPU is: doubling the workers raised throughput by a quarter.
+Of the 99 decode-error rows, 65 replayed, 15 are `private-only`, 16
+`l1-to-l2-message-unseedable`, 2 `runtime-refused` (`NodeUnreachable`) and 1
+`ModuleRefusedReplay`; none is a generic `Error`. 4 ENOENT rows: 1 replayed, 3
+`private-only`. The followers' polling held its baseline (poll gap p50 73–79 s; longest
+poll-or-heartbeat silence 89 s against 191 s in the six hours before), and
+`BlockTracerIngestNotPolling` did not fire. **At the measured 4.7 tx/min the full batch is
+about 90 h testnet (25,267 rows) and 40 h mainnet (11,333 rows)**, not the 37 h / 19 h
+estimated from an uncontended median.
 
 **Generation keys.** Because the v5 pages are dropped, generation-keys.md's
 proposals 2–4 are **no longer a prerequisite** for the render. Its proposal 1, a
@@ -496,29 +585,52 @@ Aztec's finalized height lags the tip by **37 blocks on mainnet and 127 on testn
 | tip / finalized, 2026-12-02 ~12:30Z | 73,991 / 73,954 | 92,090 / 91,963 |
 | block rate | ~1,994/day (43 s) | ~2,248/day (38 s) |
 
+**Measured 2026-12-16** from each follower's `snapshot.json`: the first blocks are
+**69,224** (testnet) and **60,302** (mainnet), so the history ranges are 1..69,223 and
+1..60,301. The followers' own ranges have holes, testnet 75,210–75,211 and mainnet
+73,248, which a sealed backfill of those heights fills (below).
+
 A node only serves its canonical rollup's blocks. So **v6 history is heights
 1..(follower's first block − 1)**, and the backfill asserts the rollup identity at
 its first and last block. The follower's first blocks are not measured here: read
 them from each `snapshot.json` (expected ~49k testnet, ~62k mainnet, from the start
 dates). The estimates below take the whole range 1..tip, as the upper bound.
 
-### 9.2 What each historic transaction becomes
+### 9.2 What each historic transaction becomes (amended 2026-12-16)
 
-The bodies are pruned from the node, so **nothing is traced and every transaction is
-listed as a named row.** The tool assigns members from the existing closed set, plus
-D3:
+The bodies are pruned from the node, but the store holds them and may now be
+published from (§3), so **a first-in-block historic transaction is replayed** from the
+store's body against the node's state at its parent block, as the follower replays
+one. The backfill and the replay are two passes: `backfill-history.mjs` lists and
+seals, and `ingest-range.mjs --redecide` over the sealed history writes a re-decided
+set (§5).
 
-| condition | member |
-|---|---|
-| index > 0 | `not-first-in-block` (`transaction-index-is-not-zero`) |
-| index 0, body in the TxFileStore (one HEAD; checking presence is ingesting, which §4.8 allows) | **`withheld-no-terms`** (condition `node-pruned-store-has-no-terms`) |
-| index 0, store does not hold it | `body-unavailable` (`node-pruned-and-store-does-not-hold-it`) |
-| store unreachable | `body-source-unreachable` |
+| condition | after the backfill | after the re-decide |
+|---|---|---|
+| index > 0 | `not-first-in-block` (`transaction-index-is-not-zero`) | unchanged |
+| index 0, body in the TxFileStore (one HEAD) | `not-attempted` (`historic-range-not-replayed`). A history sealed before the decision says `withheld-no-terms` (`node-pruned-store-has-no-terms`); the delta publishes it as `not-attempted` | **a trace** (`replayed` / `divergent`), or the member the replay names (`runtime-refused`, `artifact-unresolvable`, …); `prestate-unavailable` if the node does not serve the parent block's state |
+| index 0, store does not hold it | `body-unavailable` (`node-pruned-and-store-does-not-hold-it`) | unchanged |
+| store unreachable | `body-source-unreachable` | asked again |
+
+**How far back the public node answers prestate, measured 2026-12-16 from arch.**
+`node_getPublicDataWitness(h, 0x1)` answers at **every height back to block 1 on both
+chains** (`aztec-testnet.drpc.org`, tip 115,912; `aztec.drpc.org`, tip 92,932):
+heights 1, 2, 3, 100, 5,000, 20,000, 40,000 and 60,000 each answered, the answer
+changes with the height (so the height is honoured, not ignored), 8 repeats at one
+height agree byte for byte, and a height past the tip is refused (`Unknown block`,
+code 26). So **no historic first-in-block row is `prestate-unavailable` by depth**:
+the whole of history 1..69,223 testnet and 1..60,301 mainnet is replayable, subject to
+the replay itself. The member is still assigned per row, from what the replay meets.
+
+**Replayed, not only probed.** `ingest-range.mjs --redecide --select history-undecided`
+over a sealed 4-row sample per chain (store bodies, the public node, runtime `abd5aade`):
+testnet blocks 158, 4,950, 9,788 and 27,494 all replayed with every effect matched,
+reading prestate at 157, 4,949, 9,787 and 27,493; mainnet blocks 5,015, 20,011 and
+58,000 replayed the same way, and 40,000 is `runtime-refused` (`HydrationDidNotConverge`,
+a member the mainnet follower also records), not a depth limit.
 
 The block fields (hash, parent, transactions, revert code, fee) come from
-`node_getBlock`, which is archival and never pruned. If the terms question is
-answered, these rows become replayable from the store via `--refresh`. Replay would
-still need historic prestate, which is ING-5 and not this study.
+`node_getBlock`, which is archival and never pruned.
 
 **Tool: `backfill-history.mjs`, the successor to `backfill-blocks.mjs`.** It keeps
 that tool's two rules:
@@ -538,7 +650,12 @@ It adds:
 The history must not be merged into the follower's live `snapshot.json`, which is
 rewritten in full on every catch (10.6 MB today; over 100 MB with history). The site
 delta joins the two, and refuses on an identity mismatch or a broken seam:
-`parent(first follower block)` must equal `hash(last history block)`.
+`parent(first follower block)` must equal `hash(last history block)`. Precisely, as
+`assertContiguous` in `site-publish.mjs` checks it: the published range has every height
+from its lowest block to its head, and each block's `parentArchiveRoot` is the
+`archiveRoot` of the block below. That one rule covers the seam, a hole on either side and
+a spliced fork. `--history` repeats: the history below the follower, then a sealed backfill
+of each hole in the follower's own range, never an edit to its live snapshot.
 
 ### 9.3 Size, time and cost
 
@@ -608,9 +725,9 @@ description, and it links to each owner's normative rules:
 | | question | recommendation |
 |---|---|---|
 | D1 | read gated containers back from the ingest bucket | **accepted** |
-| D3 | `withheld-no-terms` as a twelfth refusal member, also for history | **accepted** (extended to §9) |
+| D3 | `withheld-no-terms` as a twelfth refusal member, also for history | **accepted** (extended to §9). **Amended 2026-12-16:** the member stays in the closed set, but no Aztec row is published under it: the store is cleared (§3), and history rows sealed with it publish as `not-attempted` until re-decided (§9.2) |
 | D4 | durable timer stops (`enable = false`, not `systemctl stop`) | **accepted** |
-| D5 | `site.fromBlock` = the first post-deploy poll, pinned by hand | **accepted** |
+| D5 | `site.fromBlock` = the follower's first block (69,224 testnet, 60,302 mainnet), pinned by hand. **Amended 2026-12-16:** v1 said "the first post-deploy poll", which predates ruling B; with history 1..first−1 (§9) the seam is the follower's first block | **accepted** |
 | D6 | P1 and P2: head-independent block pages and aligned list cursors (client change) | yes. Without them every tick re-renders O(chain) pages |
 | D7 | M2 and M4: txstate and the address index carried forward instead of re-minted (data-contract change) | yes. Without it every tick re-PUTs O(transactions) objects |
 | D8 | S1 and S2: sitemap index and hash-index delta layer | yes. S1 also fixes a live protocol violation |

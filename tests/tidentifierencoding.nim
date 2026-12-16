@@ -2508,7 +2508,11 @@ suite "the boundary: who knows about each half of the seam":
     # registry row at all — that is the whole point of keying per identifier
     # SHAPE — so its population is asserted separately from the other two.
     ck expectedLen("indexKey", "src") == 4
-    ck expectedLen("indexKey", "client") == 3
+    # FIVE AND NOT THREE (2026-12-16): #139 moved the index's entries and writer
+    # out of `static_export.nim` into `hash_index.nim`, which the release and the
+    # opening's one-chain rebuild both call; the release keeps keying its delta
+    # layer, and `test_render_pack.nim` writes a stored index with a delta shard.
+    ck expectedLen("indexKey", "client") == 5
     ck expectedLen("indexKey", "tools") == 1
     # EVERY expected entry carries the REASON it is one. An allowlist whose
     # entries say nothing is a list nobody reviews.
@@ -2765,4 +2769,6 @@ suite "the boundary: who knows about each half of the seam":
 # `declaration`/`client` census (2026-11-07), one `ck fileExists(...)` each.
 # 925 -> 923 (2026-12-03): `address_vm.nim` and `chain_vm.nim` left the same census —
 # they ask the Client SDK for the listed path now — one `ck fileExists(...)` each.
-expectCount(923)
+# 923 -> 925 (2026-12-16): `hash_index.nim` and `test_render_pack.nim` joined the
+# `indexKey` census (#139 moved the index writer out of `static_export.nim`).
+expectCount(925)

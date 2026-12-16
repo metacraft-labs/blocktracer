@@ -324,8 +324,10 @@ const CONDITIONS = Object.freeze({
   // A JavaScript built-in class (`Error`, `TypeError`, …) on the driver's stderr: it threw
   // and named nothing. See `GENERIC_ERROR_CLASSES` in lib/replay.mjs.
   'runtime-threw-generic-class': 'runtime-threw-unnamed',
-  // The node pruned the body and the only copy is the keyless store's, whose terms forbid
-  // publication (Chain-Data-Ingestion §4.8). Reached only from site-publish.mjs.
+  // The node pruned the body and the only copy is a store whose terms are ambiguous, so
+  // §8.2 forbids publishing anything derived from it. NO AZTEC PRODUCER REACHES THIS ANY
+  // LONGER: the operator cleared the Aztec TxFileStore on 2026-12-16 (Chain-Data-Ingestion
+  // §4.8, as amended). The member stays for the next source whose terms are ambiguous.
   'body-only-from-no-terms-source': 'withheld-no-terms',
   'runtime-named-refusal': null,
 });
@@ -630,9 +632,10 @@ export const BLOCK_SUPPLIED_FIELDS = Object.freeze(
    // (lib/producer-facts.mjs `costVectorForRow`, `executionsForRow`).
    'cost', 'executions', 'effectVisible', 'firstInBlock']);
 
-/** Chain-Data-Ingestion §4.8: nothing traceable ONLY to the keyless file store may be
- *  published. A row whose body came from there (`bodySource !== 'node'`; an absent field
- *  counts as the store) is published as this member, keeping only what the block supplies.
+/** Chain-Data-Ingestion §8.2: nothing traceable ONLY to a store whose terms are ambiguous
+ *  may be published. A row whose body came only from such a store is published as this
+ *  member, keeping only what the block supplies. NO AZTEC PATH CALLS THIS since the Aztec
+ *  TxFileStore was cleared on 2026-12-16 (§4.8, as amended); it stays for the next source.
  *
  *  Not a refusal by the runtime and not a statement about the chain: the transaction may
  *  well have been traced, and the trace is exactly what may not be published. */
@@ -653,6 +656,33 @@ export function withholdNoTerms(row, { where } = {}) {
         + `so nothing derived from its copy is published here (Chain-Data-Ingestion §4.8). `
         + `The transaction's hash, block, position, revert code and fee come from the `
         + `node's block and are shown; its execution is not.`,
+    }),
+  };
+}
+
+/** A HISTORIC first-in-block transaction whose body the keyless store holds (verified
+ *  against its own key) and whose replay has not run yet. Chain-Data-Ingestion §6.2 ⑤: the
+ *  backfill lists and seals, and the replay reaches the site as a re-decided set (⑥).
+ *
+ *  This is `not-attempted` because it is exactly that: the body is held, the node serves
+ *  the parent block's state (measured back to block 1 on both Aztec chains, 2026-12-16),
+ *  and nothing but the pass that has not run stands between the row and a trace. It is
+ *  also what a history row sealed `withheld-no-terms` before the store was cleared is
+ *  published as (`site-publish.mjs delta`). */
+export function historicStoreBodyNotReplayed({ blockNumber, where }) {
+  return {
+    outcome: 'not-attempted',
+    bodySource: 'store',
+    storeOutcome: 'verified',
+    ...classifyRefusal({
+      condition: 'historic-range-not-replayed',
+      where: where ?? 'lib/refusal.mjs historicStoreBodyNotReplayed',
+      narrative:
+        `This transaction is first in block ${blockNumber}, in this generation's history `
+        + `before the follower started. The node no longer serves its body, and the keyless `
+        + `transaction file store does: its copy was fetched and verified against the `
+        + `transaction hash. So it can be re-executed from published data; the replay of `
+        + `this history has not reached it yet, so no trace is shown.`,
     }),
   };
 }
