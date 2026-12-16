@@ -115,8 +115,8 @@ import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
-import { GENERIC_ERROR_CLASSES } from './lib/replay.mjs';
-import { REDECIDED_FORMAT, isRedecidable, sealRedecidedSet, RedecidedSetRefused }
+import { REDECIDED_FORMAT, sealRedecidedSet, RedecidedSetRefused,
+  REDECIDE_SELECTIONS, pendingRedecision }
   from './lib/redecided-set.mjs';
 import { readSealedHistory, assertSameRollup } from './site-publish.mjs';
 import { rollupIdentity } from './backfill-history.mjs';
@@ -1243,48 +1243,9 @@ function treeStats(dir) {
 
 // ── --redecide: a sealed re-decided set (Chain-Data-Ingestion §6.2 ⑥) ───────
 //
-// WHICH ROWS. The predicate that says a row MAY be replaced is `isRedecidable`, the same
-// function the site delta refuses a set with, so this cannot select a row the delta would
-// then refuse. `--select` narrows it to the population a run is for.
-export const REDECIDE_SELECTIONS = Object.freeze({
-  'generic-error': {
-    side: 'follower',
-    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'follower')
-      && GENERIC_ERROR_CLASSES.includes(t.refusal),
-  },
-  'history-undecided': {
-    side: 'history',
-    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'history'),
-  },
-});
-
-/** Fields that are a previous run's JUDGEMENT about a row, beyond the ones `decideRow`
- *  clears: who recorded it and what it concluded. A re-decided row carries none of them;
- *  the previous verdict is kept, whole, under `redecided.from`. */
-const PRIOR_VERDICT_FIELDS = ['replayed', 'recordedBy', 'replayedAt', 'replayMs', 'kind',
-  'bodyRetained', 'withheldFromPublication'];
-
-function placeholderFor(t, select) {
-  const row = { ...t };
-  for (const k of PRIOR_VERDICT_FIELDS) delete row[k];
-  delete row.storeOutcome; delete row.storeReason;
-  return {
-    ...row,
-    outcome: 'not-attempted',
-    ...classifyRefusal({
-      condition: 'historic-range-not-replayed', where: 'ingest-range.mjs --redecide',
-      narrative: `This transaction is first in block ${t.blockNumber}. Its earlier verdict `
-        + `(${t.refusalReason ?? t.outcome}${t.refusal ? `, ${t.refusal}` : ''}) is being `
-        + `re-decided on the current runtime and the run has not reached it yet.` }),
-    redecided: {
-      select,
-      from: { outcome: t.outcome ?? null, refusalReason: t.refusalReason ?? null,
-              refusal: t.refusal ?? null, recordedBy: t.recordedBy ?? null,
-              bodySource: t.bodySource ?? null,
-              detail: typeof t.detail === 'string' ? t.detail.slice(0, 300) : null },
-    },
-  };
-}
+// WHICH ROWS and the PLACEHOLDER a row waits as: `REDECIDE_SELECTIONS` and
+// `pendingRedecision` (lib/redecided-set.mjs), shared with the site delta, which publishes a
+// row still waiting under the same placeholder (Chain-Data-Ingestion §6.2 ⑥).
 
 const isOpen = (t) => t.outcome === 'not-attempted';
 
@@ -1345,7 +1306,7 @@ async function runRedecide(nodeInfoAtStart) {
       provenance: { chain: p.chain ?? chain, l1ChainId: p.l1ChainId, rollupVersion: p.rollupVersion,
                     rollupAddress: p.rollupAddress, kind: 'redecided-set' },
       createdAt: new Date().toISOString(),
-      transactions: rows.map((t) => placeholderFor(t, select)),
+      transactions: rows.map((t) => pendingRedecision(t, select, 'ingest-range.mjs --redecide')),
     };
     say(`selected ${selected} row(s) by ${select}${limit ? `, taking the first ${rows.length}` : ''}`);
   }

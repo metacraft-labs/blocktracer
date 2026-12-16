@@ -302,8 +302,13 @@ bodies from the store and prestate from the public node's
 `getPublicDataWitness(parentBlock, …)`, and writes a **sealed re-decided set**. The site
 delta (`--redecided DIR`) takes each of its rows in place of the follower's row for the
 same transaction, and refuses the whole set if any row it would replace is not
-`runtime-refused`. The follower's live `snapshot.json` is never rewritten. Run: testnet
-first, after a measured concurrency trial.
+`runtime-refused`. The follower's live `snapshot.json` is never rewritten. **Open first,
+re-run after** (operator decision, 2026-12-16): until its set is joined, a row waiting for
+re-decision (first in block, `runtime-refused`, a generic error class) is published by the
+delta as `not-attempted`, with the re-decide run's own placeholder sentence, its old verdict
+kept under `redecided.from`, and no top-level `refusal` or `detail`; the manifest counts
+these rows as `awaitingRedecision`. A row whose runtime named its refusal keeps its verdict.
+This needs no flag. Run: testnet first, after a measured concurrency trial.
 
 **The trial, measured 2026-12-16 on high-mem** (testnet, `builds.slice`, user
 `blocktracer`, runtime `abd5aade`, `--replay-rps 4`, host load 170–256 on 32 cores from CI
