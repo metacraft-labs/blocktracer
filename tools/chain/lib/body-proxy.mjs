@@ -272,7 +272,7 @@ export async function startBodyProxy({
       timedOut = false;
       let retryAfterMs = 0;
       try {
-        const r = await fetch(url, { signal: AbortSignal.timeout(storeTimeoutMs) });
+        const r = await fetch(url, { signal: AbortSignal.timeout(storeTimeoutMs), redirect: 'error' });
         status = r.status;
         if (status === 200) bytes = Buffer.from(await r.arrayBuffer());
         if (status === 429 || status === 503) {

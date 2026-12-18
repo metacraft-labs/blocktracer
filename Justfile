@@ -587,6 +587,7 @@ chain-selftest:
     bash tools/chain/watch-chain-selftest.sh
     node tools/chain/calltrace-fold-selftest.mjs
     node tools/chain/backfill-bodies-selftest.mjs
+    node tools/chain/aztec-network-config-selftest.mjs
     node tools/chain/refusal-selftest.mjs
     node tools/chain/coverage-contiguity-selftest.mjs
     node tools/chain/identifier-encoding-selftest.mjs

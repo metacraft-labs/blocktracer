@@ -122,6 +122,8 @@ import { REDECIDED_FORMAT, sealRedecidedSet, RedecidedSetRefused,
   from './lib/redecided-set.mjs';
 import { readSealedHistory, assertSameRollup } from './site-publish.mjs';
 import { rollupIdentity } from './backfill-history.mjs';
+import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
+  from './lib/aztec-network-config.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (name, dflt) => {
@@ -239,8 +241,8 @@ const storeTimeoutMs = Math.max(1000, Number(arg('store-timeout-ms', '30000')));
 // chain is ADDED to the store's existing rows rather than replacing them. See
 // the block beside `treeDir`.
 const registrySeed = arg('registry-seed', '');
-const configRef = arg('config',
-  'https://raw.githubusercontent.com/AztecProtocol/networks/main/network_config.json');
+const configRef = arg('config', PINNED_NETWORK_CONFIG);
+const allowStoreHosts = allowStoreHostsFromArgv(argv);
 
 // `!from` REFUSED HEIGHT ZERO, which is the one height a genesis-to-tip pass
 // starts at. The guard means "were numbers supplied", so it has to ask that
@@ -781,19 +783,17 @@ async function openReplaySession() {
   // ── where the bodies come from ────────────────────────────────────────────
   //
   // DERIVED, NEVER PASTED — the rule `backfill-bodies.mjs` states at length. The
-  // base URL is `txCollectionFileStoreUrls` out of `AztecProtocol/networks`, and
+  // base URL is `txCollectionFileStoreUrls` out of the pinned `AztecProtocol/networks` copy
+  // (lib/aztec-network-config.mjs, hosts allow-listed), and
   // the path segment beneath it is computed from THIS node's own answer, so a
   // store location cannot silently drift onto a different deployment from the one
   // the hashes came from.
   let base = bodyStore;
   if (!base) {
     try {
-      const res = await fetch(configRef);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const cfg = await res.json();
-      base = cfg?.[network]?.txCollectionFileStoreUrls?.[0] ?? '';
+      base = storeBases(await readNetworkConfig(configRef), network, { allowHosts: allowStoreHosts })[0] ?? '';
     } catch (e) {
-      return { ok: false, problems: [`could not read ${configRef}: ${e.message}. `
+      return { ok: false, problems: [`could not use ${configRef}: ${e.message}. `
         + `Pass --body-store <url> to name the transaction file store directly.`] };
     }
   }
