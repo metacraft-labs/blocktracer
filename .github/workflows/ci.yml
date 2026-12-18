@@ -1228,7 +1228,7 @@ jobs:
         run: node tools/chain/classification-selftest.mjs
 
       - name: Does the Aptos producer state its chain's facts and refuse a broken window?
-        # 56 assertions, host-independent: every arm is offline and needs only node.
+        # 80 assertions, host-independent: every arm is offline and needs only node.
         #
         # The Aptos producer's identity, ordering and prestate declarations, its fee as
         # gas used × unit price in octas with the storage refund as its own signed entry,
@@ -1239,7 +1239,9 @@ jobs:
         # versions, a pruned window and a foreign recording are refused; and the REST
         # transcript's keys and its replay misses; and the source provider's offline parts
         # (the package registry and source map read from BCS, the specification syntax it may
-        # change, and what a row says for a verified and an unverified module). Recorded rows,
+        # change, and what a row says for a verified and an unverified module); and the
+        # endpoint-horizon probe's ladder, its reading of a 410, its bounded age search and
+        # its 5% tolerance rule, judged against the committed reading. Recorded rows,
         # and compiling published source, need a container or the aptos CLI and are run by
         # `just aptos-capture` from the committed transcript.
         run: node tools/chain/aptos-producer-selftest.mjs

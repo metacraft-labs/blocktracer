@@ -28,6 +28,11 @@
 //       from BCS, the compiler versions read from a module, the specification syntax it
 //       may change and how, and what a row says for a verified and an unverified module.
 //       Compiling and comparing need the aptos CLI and run in `just aptos-capture`
+//   §8  the endpoint-horizon probe's offline parts (`aptos-horizon-probe.mjs`): its ladder,
+//       the classification of an answer (a 410 is "pruned" only with the node's own code),
+//       the bounded age search, and the comparison rule with its 5% tolerance — a rung
+//       inside the window that stops being served fails by name, a boundary rung does not,
+//       the archive has no boundary. The live reading is `just aptos-horizon`
 //
 // Every arm that asserts a refusal or a distinction has a control beside it that takes
 // the other branch, so the arm measures the rule and not the fixture
@@ -52,6 +57,9 @@ import {
   decodeSourceMap, rewriteSpecStatement, inlineSpecStatements, specRegions,
 } from './lib/aptos-source.mjs';
 import { gzipSync } from 'node:zlib';
+import {
+  LADDER, TOLERANCE, classifyAnswer, compareReadings, searchBlockAtTime, validateLadder,
+} from './aptos-horizon-probe.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -403,10 +411,139 @@ test('§7 the source provider, offline');
      none.resolved === false && none.reason.includes('no source was published'));
 }
 
+test('§8 the endpoint-horizon probe, offline');
+{
+  // The ladder.
+  ck('the ladder is usable: unique names, ages strictly older, one fixed rung near genesis',
+     validateLadder(LADDER).length === 0 && LADDER.at(-1).version === 1_000_000);
+  const badLadder = validateLadder([{ name: '1d', ageSeconds: 86400 }, { name: '1d', ageSeconds: 3600 },
+                                    { name: 'g', version: 0 }]);
+  ck('CONTROL: a ladder with a repeated name, an age out of order and a version 0 is refused, naming each',
+     badLadder.length === 3);
+
+  // The answers. The 410 body is mainnet's own, read on 2026-12-18.
+  const pruned410 = JSON.stringify({ error_code: 'version_pruned',
+    message: 'Ledger version(1000000) has been pruned', oldest_ledger_version: '8407625310',
+    oldest_block_height: '1236123481', archival_endpoint: 'https://archive.mainnet.aptoslabs.com/v1' });
+  ck('a 200 is served', classifyAnswer(200, '{"type":"0x1::account::Account"}').outcome === 'served');
+  const p = classifyAnswer(410, pruned410);
+  ck('a 410 version_pruned is pruned, with the node\'s oldest version and the archive it names',
+     p.outcome === 'pruned' && p.oldestLedgerVersion === '8407625310'
+     && p.archivalEndpoint === 'https://archive.mainnet.aptoslabs.com/v1');
+  ck('a 410 block_pruned is pruned', classifyAnswer(410, '{"error_code":"block_pruned"}').outcome === 'pruned');
+  ck('CONTROL: a 410 without the node\'s pruning code is an error, never a pruned verdict',
+     classifyAnswer(410, '<html>gone</html>').outcome === 'error'
+     && classifyAnswer(410, '{"error_code":"something_else"}').outcome === 'error');
+  ck('a 404 version_not_found is absent (what the control must be answered)',
+     classifyAnswer(404, '{"error_code":"version_not_found"}').outcome === 'absent');
+  ck('CONTROL: a 429 is an error, so a rate limit is never read as a verdict',
+     classifyAnswer(429, '{"error_code":"rate_limited"}').outcome === 'error');
+
+  // The age search, over a synthetic chain whose block rate quadruples at height 5e8 —
+  // interpolation alone is wrong across the knee, so the bound and the bisection step are
+  // what is exercised. The chain is a function, not a mock of a server: the search takes a
+  // header reader, and this is one.
+  const tsAt = (hgt) => (hgt <= 5e8 ? hgt * 1e6 : 5e8 * 1e6 + (hgt - 5e8) * 0.25e6);
+  let reads = 0;
+  const hdr = async (hgt) => { reads++; return { height: hgt, timestampUs: tsAt(hgt), version: hgt * 3 }; };
+  const lo = { height: 1, timestampUs: tsAt(1), version: 3 };
+  const hi = { height: 1_200_000_000, timestampUs: tsAt(1_200_000_000), version: 3_600_000_000 };
+  let within = true;
+  let maxReads = 0;
+  for (const target of [1e13, 3e14, 4.99e14, 5.2e14, 6.7e14]) {
+    reads = 0;
+    const b = await searchBlockAtTime(hdr, lo, hi, target, 600e6);
+    within = within && Math.abs(b.timestampUs - target) <= 600e6;
+    maxReads = Math.max(maxReads, reads);
+  }
+  ck(`the age search lands within its tolerance on both sides of a rate change, in at most 16 reads (${maxReads})`,
+     within && maxReads <= 16);
+  let refusedBound = null;
+  try { await searchBlockAtTime(hdr, lo, hi, 4.99e14, 1, 1); } catch (e) { refusedBound = e.message; }
+  ck('CONTROL: a search that runs out of reads throws rather than returning a block at the wrong age',
+     refusedBound !== null && refusedBound.includes('after 1 reads'));
+  let refusedRange = null;
+  try { await searchBlockAtTime(hdr, lo, hi, 1e18, 600e6); } catch (e) { refusedRange = e.message; }
+  ck('CONTROL: a target outside the known interval is refused', refusedRange?.includes('outside') === true);
+
+  // The comparison. One pruning endpoint (window ≥ 1000 versions) and one archive.
+  const ep = () => ({
+    name: 'public', url: 'https://n', measuredAt: '2026-12-18T00:00:00Z',
+    window: { selfReportedOldest: 9000, consistent: true, lowerBound: 1000, upperBound: 1020,
+              prunedAt: 8980, servedAnswer: { outcome: 'served' }, prunedAnswer: { outcome: 'pruned' } },
+    control: { refused: true, status: 404 },
+    rungs: [{ name: '1d', askedAt: 9900, depth: 100, outcome: 'served' },
+            { name: '7d', askedAt: 9300, depth: 700, outcome: 'served' },
+            { name: '14d', askedAt: 8600, depth: 1400, outcome: 'pruned', status: 410 }],
+  });
+  const arc = () => ({
+    name: 'archive', url: 'https://a', measuredAt: '2026-12-18T00:00:00Z',
+    window: { selfReportedOldest: 0, consistent: true, lowerBound: 10000, upperBound: 10000,
+              prunedAt: null, servedAnswer: { outcome: 'served' }, prunedAnswer: null },
+    control: { refused: true, status: 404 },
+    rungs: [{ name: '7d', askedAt: 9300, depth: 700, outcome: 'served' },
+            { name: 'genesis+1M', askedAt: 9, depth: 9991, outcome: 'served' }],
+  });
+  const reading = (mutate = () => {}) => {
+    const r = { endpoints: [ep(), arc()] };
+    mutate(r.endpoints[0], r.endpoints[1]);
+    return r;
+  };
+  const base = reading();
+  const same = compareReadings(base, reading());
+  ck('an unchanged reading holds, with nothing to note', same.problems.length === 0 && same.notes.length === 0);
+  const inside = compareReadings(base, reading((e) => { e.rungs[1].outcome = 'pruned'; e.rungs[1].status = 410; }));
+  ck('a rung inside the window, served then and pruned now, fails by name: the horizon shrank',
+     inside.problems.length === 1 && inside.problems[0].includes('rung 7d') && inside.problems[0].includes('shrank'));
+  const boundary = compareReadings(base, reading((e) => {
+    e.rungs[1].outcome = 'pruned'; e.rungs[1].status = 410; e.rungs[1].depth = 960;
+  }));
+  ck('CONTROL: the same flip at a boundary rung (depth now ≥ 95% of the window) is a note, not a failure',
+     boundary.problems.length === 0 && boundary.notes.length === 1 && boundary.notes[0].includes('boundary'));
+  const shrank = compareReadings(base, reading((e) => { e.window.lowerBound = 900; }));
+  ck(`a window that shrank by 10% fails (tolerance ${TOLERANCE * 100}%)`,
+     shrank.problems.length === 1 && shrank.problems[0].includes('window shrank'));
+  ck('CONTROL: a window that moved by 3% holds — the public horizon moves daily by design',
+     compareReadings(base, reading((e) => { e.window.lowerBound = 970; })).problems.length === 0);
+  const lost = compareReadings(base, reading((e, a) => {
+    a.rungs[1].outcome = 'pruned'; a.rungs[1].status = 410;
+  }));
+  // 9991 of a 10,000-version window is past the 95% boundary line, as genesis+1M is on the
+  // real archive: only the archive's no-boundary rule can fail this rung.
+  ck('the archive losing history fails by name, though the rung is as deep as its whole window',
+     lost.problems.length === 1 && lost.problems[0].includes('archive: rung genesis+1M'));
+  ck('a control answered 200 fails, even with every rung unchanged',
+     compareReadings(base, reading((e) => { e.control = { refused: false, status: 200 }; })).problems.length === 1);
+  ck('a self-report the endpoint\'s own answers contradict fails',
+     compareReadings(base, reading((e) => { e.window.consistent = false; })).problems.length === 1);
+  const errored = compareReadings(base, reading((e) => {
+    e.rungs[0].outcome = 'error'; e.rungs[0].status = 429;
+  }));
+  ck('a rung answered with an error fails as not measured, never as served or pruned',
+     errored.problems.length === 1 && errored.problems[0].includes('not measured: answered 429'));
+  ck('an endpoint the fresh reading lacks fails',
+     compareReadings(base, { endpoints: [ep()] }).problems.some((x) => x.includes('archive was not measured')));
+  const grew = compareReadings(base, reading((e) => { e.rungs[2].outcome = 'served'; }));
+  ck('a rung far past the committed window that is served now fails: the reading under-states reach',
+     grew.problems.length === 1 && grew.problems[0].includes('re-record'));
+  const grewEdge = compareReadings(base, reading((e) => { e.rungs[2].outcome = 'served'; e.rungs[2].depth = 1050; }));
+  ck('CONTROL: the same rung inside the tolerance of the window is a note',
+     grewEdge.problems.length === 0 && grewEdge.notes.length === 1);
+
+  // The committed reading itself.
+  const committed = JSON.parse(readFileSync(new URL('./measurements/aptos-endpoint-horizon.json',
+    import.meta.url), 'utf8'));
+  const archive = committed.endpoints.find((x) => x.name === 'archive');
+  ck('the committed reading: every endpoint\'s control refused and self-report confirmed, and the '
+     + 'archive served every rung',
+     committed.endpoints.length === 3 && committed.endpoints.every((x) => x.control.refused && x.window.consistent)
+     && archive.rungs.length === LADDER.length && archive.rungs.every((r) => r.outcome === 'served'));
+}
+
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 56) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 56 — a case was added, removed or skipped.`);
+if (asserted !== 80) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 80 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);

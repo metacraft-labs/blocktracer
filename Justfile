@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY suites — 122 + 18 + 19 + 24 + 24 + 57 + 270 + 33 + 162 + 53 + 118 + 221 + 83 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 56 + 25 + 15 + 34 + 115 + 15 = 1734 counted assertions —
+# THIRTY suites — 122 + 18 + 19 + 24 + 24 + 57 + 270 + 33 + 162 + 53 + 118 + 221 + 83 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 80 + 25 + 15 + 34 + 115 + 15 = 1758 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -648,8 +648,9 @@ chain-selftest:
     # unit price in octas with the storage refund signed, the sponsored fee payer, the
     # entry-function payload), the CLI's own mismatch sentence read back into the one
     # fact that differed, rows carrying their ledger version with the protocol's
-    # transactions as system transactions, and the REST transcript. Rows with a
-    # recording need a container and are exercised by `just aptos-capture`.
+    # transactions as system transactions, and the REST transcript; and the endpoint-
+    # horizon probe's ladder, answer classification, age search and tolerance rule. Rows
+    # with a recording need a container and are exercised by `just aptos-capture`.
     node tools/chain/aptos-producer-selftest.mjs
     # Offline and toolchain-free: Recorder-Solana CXP-SOL-5's accounting (four populations,
     # divergent and unchecked counted against the yield, T2 read from the listings) and
@@ -2074,6 +2075,18 @@ journeys-aptos APTOS_TREE=".aptos-capture/tree":
 # Needs the network, so it is not in `chain-selftest`; its verdict logic is.
 sui-horizon *ARGS:
     node tools/chain/sui-horizon-probe.mjs {{ARGS}}
+
+# How far back does each Aptos REST endpoint (the public fullnode, the public API host,
+# the keyless archive) serve the state a replay reads at V−1, and is that still what the
+# committed reading says? tools/chain/aptos-horizon-probe.mjs maps a ladder of ages
+# (1 h … 2 y, and version 1,000,000) to versions against the archive, asks each endpoint
+# for state there, brackets each endpoint's self-reported oldest version, and requires a
+# version past the head to be refused. Exit 1 names a rung inside the window that stopped
+# being served, or a window that shrank by more than 5%. `--record` re-takes
+# tools/chain/measurements/aptos-endpoint-horizon.json. Needs the network (~80 paced
+# requests), so it is not in `chain-selftest`; its verdict logic is.
+aptos-horizon *ARGS:
+    node tools/chain/aptos-horizon-probe.mjs {{ARGS}}
 
 # Publish a generated tree into a local object-store directory (M8 delta publisher).
 # Idempotent + resumable: re-run to upload only new objects and flip current.json.
