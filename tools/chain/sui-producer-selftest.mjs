@@ -25,12 +25,42 @@
 //       verification sentence names what a mismatch becomes
 //   §8  the union of windows: both windows' history, in any order, and a refusal where
 //       the windows disagree
+//   §9  package identity from the executed record: every package object in
+//       the committed transcripts decoded and re-encoded byte for byte, the decoded facts
+//       against what GraphQL reported for five of them, and the packages three real
+//       transactions entered, taken from what their traces stepped into
+//
+// §9's inputs, and why each is what it is. No mock: the package bytes are the committed
+// transcripts' own `objectBcs` (what `sui replay` read). The GraphQL side is
+// `measurements/sui-package-identity.json`, a reading `sui-package-identity-check.mjs
+// --record` took from the mainnet service; it is committed so the comparison runs offline.
+// The executed record is `measurements/sui-entered-modules.json`: per transaction, the
+// modules its trace's steps landed in, as the served tree produced from these same
+// transcripts publishes them (`--record-entered` says how). It is a STAND-IN FOR THE
+// TRACE'S FRAMES, because the containers are not committed: read from staging.blocktracer.org
+// at the `measuredAt` the fixture states, which served the tree `r2-staging.yml` builds from
+// the fixture's `deployedCommit` (the site exposes no build id, so that commit is the staging
+// branch's tip at the time; the transcripts, `nix/sui.nix` and the producer are unchanged
+// between it and this tree). The producer publishes exactly the path-table entries a step's
+// `path_id` names, so the list is the trace's own record passed through, not a second
+// judgement — but it is not independent of the trace, and the arms claim only what that
+// allows: that `enteredPackages` maps executed module paths to identities the transcript's
+// own `objectBcs` holds, and that the count follows the executed record. What it cannot
+// show: a module entered only through a native function (it has no step), and a frame's
+// `version_id`/`module.address` pair as the recorder writes it (paths carry the storage id
+// only). Three inputs are BUILT, each from real
+// decoded packages, and the arm says so: a truncated and an extended object (the decoder's
+// controls), a module map put out of order, and frames carrying a storage id and a runtime
+// id (the record above has storage ids only, so the frame form is exercised on frames
+// written from it). No committed transaction entered exactly one package — every traced one
+// steps into 0x1 and 0x2 — so the one-package control of the plan is a two-package one.
 //
 // Every arm that asserts a refusal or a distinction has a control beside it that takes
 // the other branch, so the arm measures the rule and not the fixture
 // (spec/Testing/Verification-Harness-Traps.md).
 
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -42,6 +72,11 @@ import { ACQUISITION_FORMAT, effectsFacts, main as produce } from './produce-sui
 import { compareReadings } from './sui-horizon-probe.mjs';
 import { mergeWindows } from './merge-sui-windows.mjs';
 import { isTipDependent, requestKey, startTranscriptServer } from './sui-graphql-transcript.mjs';
+import {
+  compareFacts, decodeObjectBcs, encodePackageObject, enteredPackages, linkedDependency,
+  normalizeId, packageFacts, packagesFromTranscript,
+} from './lib/sui-packages.mjs';
+import { ENTERED, READING as IDENTITY_READING, TRANSCRIPTS } from './sui-package-identity-check.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -376,10 +411,190 @@ test('§8 the union of separately captured windows');
      threw(() => mergeWindows([a, { dir: '/e', snap: win(90, 90, { provenance: { identity: { name: 'x' } } }) }])));
 }
 
+test('§9 package identity from the executed record');
+{
+  const W1 = '28845372-28845373';
+  const W2 = '336000001';
+  const threw = (f, re) => { try { f(); return false; } catch (e) { return re.test(e.message); } };
+  // Every object read, decoded, and every package re-encoded to the exact bytes it came from.
+  const reads = { packages: 0, identical: 0, notPackages: 0 };
+  let aPackage = null;
+  let aMoveObject = null;
+  for (const w of [W1, W2]) {
+    const dir = join(TRANSCRIPTS, w, 'calls');
+    for (const f of readdirSync(dir).sort()) {
+      for (const o of JSON.parse(readFileSync(join(dir, f), 'utf8')).response?.data?.multiGetObjects ?? []) {
+        if (o?.objectBcs == null) continue;
+        const raw = Buffer.from(o.objectBcs, 'base64');
+        const p = decodeObjectBcs(raw);
+        if (p.kind !== 'package') { reads.notPackages++; aMoveObject ??= raw; continue; }
+        reads.packages++;
+        if (encodePackageObject(p).equals(raw)) reads.identical++;
+        if (normalizeId(o.address) === normalizeId('0x2')) aPackage ??= raw;
+      }
+    }
+  }
+  ck(`every package object the transcripts hold decodes and re-encodes to its own bytes — `
+     + `${reads.identical} of ${reads.packages}`, reads.packages === 65 && reads.identical === 65);
+  ck('CONTROL: the Move objects beside them are "not a package", not a refusal and not a '
+     + `package — ${reads.notPackages}`, reads.notPackages === 125
+     && decodeObjectBcs(aMoveObject).kind === 'not-a-package');
+  ck('CONTROL: the same package one byte short is refused (built: the 0x2 read, truncated)',
+     threw(() => decodeObjectBcs(aPackage.subarray(0, aPackage.length - 1)), /past the end/));
+  ck('CONTROL: the same package with one byte appended is refused (built)',
+     threw(() => decodeObjectBcs(Buffer.concat([aPackage, Buffer.from([0])])), /trailing/));
+  const swapped = decodeObjectBcs(aPackage);
+  [swapped.modules[0], swapped.modules[1]] = [swapped.modules[1], swapped.modules[0]];
+  ck('CONTROL: a module map out of canonical order is refused, as Sui\'s decoder refuses it (built)',
+     threw(() => decodeObjectBcs(encodePackageObject(swapped)), /strictly increasing/));
+
+  // The decoder against a second reader: GraphQL's facts for five of these packages.
+  const reading = JSON.parse(readFileSync(IDENTITY_READING, 'utf8'));
+  const pk = { [W1]: packagesFromTranscript(join(TRANSCRIPTS, W1)),
+               [W2]: packagesFromTranscript(join(TRANSCRIPTS, W2)) };
+  const at = (w, id, v) => (pk[w].get(normalizeId(id)) ?? []).find((p) => p.version === v);
+  const agree = reading.packages.map((r) => compareFacts(
+    packageFacts(at(r.window, r.reported.storageId, r.reported.version)), r.reported));
+  ck(`the decoded identity equals GraphQL's — modules, bytes, version, original id, linkage, `
+     + `type origins — for all ${reading.packages.length}, a system and an upgraded one among them`,
+     reading.packages.length === 5 && agree.every((d) => d.length === 0)
+     && reading.packages.some((r) => r.reported.storageId === normalizeId('0x2'))
+     && reading.packages.some((r) => r.reported.originalId !== r.reported.storageId));
+  const flipped = packageFacts(at(W1, '0x2', 18));
+  const victim = flipped.modules[3];
+  const tampered = at(W1, '0x2', 18).modules.find((m) => m.name === victim.name).bytes;
+  const copy = Buffer.from(tampered); copy[copy.length - 1] ^= 1;
+  victim.sha256 = createHash('sha256').update(copy).digest('hex');
+  const caught = compareFacts(flipped, reading.packages.find((r) => r.reported.version === 18).reported);
+  ck(`CONTROL: one module byte flipped disagrees with GraphQL, naming the module — ${caught}`,
+     caught.length === 1 && caught[0] === `module ${victim.name}: bytes differ`);
+
+  // Entered packages, from the executed record.
+  const entered = JSON.parse(readFileSync(ENTERED, 'utf8')).transactions;
+  // A refusal here is reported by the arm that asked, not thrown through the suite.
+  const ids = (digest) => {
+    const t = entered.find((x) => x.digest === digest);
+    try { return enteredPackages(t.steppedModules, pk[t.window]); } catch (e) {
+      console.error(`        ${digest}: ${e.message}`);
+      return [];
+    }
+  };
+  const short = (ps) => ps.map((p) => `${p.storageId}@${p.version}`).sort();
+  const three = ids('7kNEFFsobc3oH824ZVH3LSg4UXwrdryugq4xDX69MxHH');
+  ck(`a transaction that entered three packages yields three identities (7kNEFFso…: `
+     + `0x1, 0x2, 0x9f6d…) — ${three.length}`,
+     JSON.stringify(short(three)) === JSON.stringify([normalizeId('0x1') + '@25',
+       normalizeId('0x2') + '@60',
+       '0x9f6de0f9c1333cecfafed4fd51ecf445d237a6295bd6ae88754821c8f8189789@1']));
+  const two = ids('GG3hLxMhGMyTFNPGYcydRHFFc5oxEe77VJgimhJoppAQ');
+  ck(`CONTROL: one that entered only the system packages yields two (GG3hLxMh…) — ${two.length}`,
+     JSON.stringify(short(two)) === JSON.stringify([normalizeId('0x1') + '@25',
+                                                    normalizeId('0x2') + '@60']));
+  const nine = ids('9oiUKpnpedmGr5WRHsEMptJjGsqsuzYjLpZjZjZqXyL4');
+  const entryCalls = new Set(['0xa5b1b7a4cc8a765b422f41b8cfbc43553574f5731abdfa038df8d3cce09efec9']);
+  ck(`the set comes from the execution, not the entry call: 9oiUKpnp…'s commands call one `
+     + `package and it entered ${nine.length}`,
+     nine.length === 6 && nine.filter((p) => entryCalls.has(p.storageId)).length === 1);
+
+  // Every traced transaction's executed record, not three picked ones: every module it
+  // stepped into is one the transcript fetched (`enteredPackages` refuses a package the
+  // transcript holds no object for, and a module the package does not contain).
+  const all = new Map();
+  const counts = [];
+  let modulesStepped = 0;
+  let untraced = 0;
+  let unresolved = 0;
+  for (const t of entered) {
+    if (t.steppedModules.length === 0) { untraced++; continue; }
+    modulesStepped += t.steppedModules.length;
+    let ps;
+    try { ps = enteredPackages(t.steppedModules, pk[t.window]); } catch (e) {
+      console.error(`        ${t.digest}: ${e.message}`);
+      unresolved++;
+      continue;
+    }
+    counts.push({ n: ps.length, sys: ps.filter((p) => ['0x1', '0x2'].map(normalizeId)
+      .includes(p.storageId)).length });
+    for (const p of ps) all.set(`${p.storageId}@${p.version}`, p);
+  }
+  const ent = [...all.values()];
+  const kinds = { system: ent.filter((p) => p.system).length,
+                  upgraded: ent.filter((p) => !p.system && p.originalId !== p.storageId).length,
+                  atOne: ent.filter((p) => !p.system && p.version === 1).length };
+  ck(`every module ${counts.length} traced transactions stepped into (${modulesStepped}) is a `
+     + `module of a package the transcript fetched — ${ent.length} packages: ${kinds.system} `
+     + `system, ${kinds.upgraded} upgraded, ${kinds.atOne} at version 1`,
+     unresolved === 0 && counts.length === 23 && untraced === 2 && modulesStepped === 376
+     && ent.length === 26 && kinds.system === 4 && kinds.upgraded === 9 && kinds.atOne === 13);
+  // DeepBook (0xdee9@16, module clob): a real package and module, which the other window's
+  // transcript fetched and this one's never did.
+  const elsewhere = normalizeId('0xdee9');
+  ck('CONTROL: a module path into a package the transcript never fetched is refused (built: '
+     + 'GG3hLxMh\'s record plus 0xdee9::clob, which only the other window fetched)',
+     !pk[W2].has(elsewhere) && pk[W1].has(elsewhere)
+     && threw(() => enteredPackages([...entered.find((x) => x.digest.startsWith('GG3h'))
+       .steppedModules, `${elsewhere}/bytecode/clob.mvb`], pk[W2]), /holds no package object/));
+  // Why the plan's one-package control is a two-package one: asserted, not only stated.
+  ck(`every traced transaction enters both 0x1 and 0x2, so none enters exactly one package — `
+     + `fewest ${Math.min(...counts.map((c) => c.n))}`,
+     counts.length === 23 && counts.every((c) => c.sys === 2 && c.n >= 2)
+     && Math.min(...counts.map((c) => c.n)) === 2);
+  const only2 = enteredPackages(entered.find((x) => x.digest.startsWith('GG3h')).steppedModules
+    .filter((m) => m.startsWith(normalizeId('0x2'))), pk[W2]);
+  ck('CONTROL: the same count over GG3hLxMh\'s record with its 0x1 steps removed is one, so two is '
+     + `the record's and not a floor of the function (built) — ${only2.length}`,
+     only2.length === 1 && only2[0].storageId === normalizeId('0x2'));
+
+  // Upgrades: the storage id that ran, its original id, and the linkage that names it.
+  const upgraded = ids('3kksHv67Hcx8sJsdMRRXUCT6B7m3wg4ELS7dWbbi5LA6')
+    .find((p) => p.storageId.startsWith('0x04e20ddf'));
+  const ORIGINAL = '0x8d97f1cd6ac663735be08d1d2b6d02a159e711586461306ce60a2b7a6a565a9e';
+  ck('an upgraded package entered (3kksHv67…, 0x04e2…@2) carries original id ≠ storage id',
+     upgraded?.version === 2 && upgraded.originalId === ORIGINAL
+     && upgraded.storageId !== upgraded.originalId);
+  const linker = nine.find((p) => p.storageId.startsWith('0xa5b1'));
+  const link = linker === undefined ? null : linkedDependency(linker, ORIGINAL);
+  ck('the linkage table of a package entered beside it resolves the original id to the storage '
+     + 'id that ran (9oiUKpnp…: 0xa5b1…@9 links 0x8d97… at 0x04e2…@2, which it entered)',
+     link?.storageId === upgraded?.storageId && link.version === 2
+     && nine.some((p) => p.storageId === link.storageId));
+  const byOriginal = at(W1, ORIGINAL, 1);
+  const differing = byOriginal.modules.filter((m) => (upgraded?.modules ?? [])
+    .find((u) => u.name === m.name)?.sha256 !== m.sha256).length;
+  ck(`CONTROL: keying by the original id — the frame's module address — resolves version 1, `
+     + `whose bytes are not the bytes that ran (${differing} module(s) differ)`,
+     byOriginal.version === 1 && differing > 0);
+
+  // The frame form: storage id in `version_id`, runtime id in `module.address` (built from
+  // 3kksHv67's executed modules and the decoded original id).
+  const runIn = at(W1, '0x04e20ddf36af412a4096f9014f4a565af9e812db9a05cc40254846cf6ed0ad91', 2);
+  const mod = runIn.modules[0].name;
+  const frame = { module: { address: ORIGINAL, name: mod }, version_id: runIn.storageId };
+  const resolved = (() => { try { return enteredPackages([frame], pk[W1])[0]; } catch (e) { return e.message; } })();
+  ck(`a frame resolves by its version_id to the version that ran${resolved === runIn ? '' : ` — ${resolved}`}`,
+     resolved === runIn && runIn.originalId === ORIGINAL);
+  ck('CONTROL: a frame with no version_id is refused, never resolved by its module address',
+     threw(() => enteredPackages([{ module: frame.module }], pk[W1]), /carries no version_id/));
+  ck('CONTROL: a frame whose runtime id is not the package\'s original id is refused',
+     threw(() => enteredPackages([{ ...frame, module: { address: runIn.storageId, name: mod } }],
+                                 pk[W1]), /whose original id is/));
+  ck('CONTROL: a module the package does not contain is refused, not counted',
+     threw(() => enteredPackages([`${runIn.storageId}/bytecode/no_such_module.mvb`], pk[W1]),
+           /does not contain/));
+  // A system package at two versions: the union of both windows holds 0x2@18 and 0x2@60.
+  const both = new Map(pk[W2]);
+  both.set(normalizeId('0x2'), [...pk[W1].get(normalizeId('0x2')), ...pk[W2].get(normalizeId('0x2'))]);
+  const sys = [`${normalizeId('0x2')}/bytecode/tx_context.mvb`];
+  ck('CONTROL: a system package held at two versions is refused unless the version is named, '
+     + 'and named it resolves that one (built: both windows\' 0x2)',
+     threw(() => enteredPackages(sys, both), /say which one/)
+     && enteredPackages(sys, both, { versionOf: () => 60 })[0].version === 60);
+}
+
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 52) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 52 — a case was added, removed or skipped.`);
+if (asserted !== 74) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 74 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);
