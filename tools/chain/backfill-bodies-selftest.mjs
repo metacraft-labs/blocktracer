@@ -172,7 +172,10 @@ function run(extra = []) {
     // let two cases silently run against the default, and both of their mutations
     // stopped biting without either of them failing loudly.
     const p = spawn(process.execPath, [
-      TOOL, ...extra, '--url', NODE_URL, '--config', CONFIG, '--network', 'mainnet',
+      // The mock store is on loopback, which the store allow-list refuses unless the
+      // command line admits it (lib/aztec-network-config.mjs).
+      TOOL, ...extra, '--url', NODE_URL, '--config', CONFIG, '--allow-store-host', '127.0.0.1',
+      '--network', 'mainnet',
       '--from', '10', '--to', '20', '--quiet',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';

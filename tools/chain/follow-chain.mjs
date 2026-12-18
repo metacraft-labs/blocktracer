@@ -114,6 +114,8 @@ import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat } from './lib/snapshot-fo
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { reconcileFinalized } from './lib/finality.mjs';
+import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
+  from './lib/aztec-network-config.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (name, fallback) => {
@@ -172,13 +174,14 @@ const runtime = arg('runtime');
 // `body-gone` event. When the runtime pin can parse these bodies, recovery begins with
 // no further change here.
 //
-// DERIVED, NEVER PASTED. The base URL comes from `txCollectionFileStoreUrls` in
-// `AztecProtocol/networks`' `network_config.json`; the path segment beneath it is
+// DERIVED, NEVER PASTED. The base URL comes from `txCollectionFileStoreUrls` in the PINNED
+// copy of `AztecProtocol/networks`' `network_config.json` (lib/aztec-network-config.mjs:
+// a vendored file at a recorded commit, hosts allow-listed); the path segment beneath it is
 // computed from THIS node's own `node_getNodeInfo`, so the store location cannot drift
 // onto a deployment the hashes did not come from.
 const network = arg('network', chain === 'aztec-testnet' ? 'testnet' : 'mainnet');
-const configRef = arg('config',
-  'https://raw.githubusercontent.com/AztecProtocol/networks/main/network_config.json');
+const configRef = arg('config', PINNED_NETWORK_CONFIG);
+const allowStoreHosts = allowStoreHostsFromArgv(argv);
 const bodyStore = arg('body-store', '');
 const noBodyStore = flag('no-body-store');
 const replayRps = Math.max(1, Number(arg('replay-rps', 6)));
@@ -397,12 +400,11 @@ async function main() {
     let why = '';
     if (!base) {
       try {
-        const res = await fetch(configRef);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        base = (await res.json())?.[network]?.txCollectionFileStoreUrls?.[0] ?? '';
+        // A refused host throws here and leaves the follower node-only: fail closed.
+        base = storeBases(await readNetworkConfig(configRef), network, { allowHosts: allowStoreHosts })[0] ?? '';
         if (!base) why = `${configRef} declares no txCollectionFileStoreUrls for ${network}`;
       } catch (e) {
-        why = `could not read ${configRef}: ${e.message}`;
+        why = `could not use ${configRef}: ${e.message}`;
       }
     }
     let basePath = '';
