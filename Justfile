@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY suites — 122 + 18 + 19 + 24 + 24 + 57 + 270 + 33 + 162 + 53 + 118 + 221 + 104 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 80 + 25 + 15 + 34 + 115 + 15 = 1779 counted assertions —
+# THIRTY suites — 122 + 18 + 19 + 24 + 24 + 57 + 270 + 33 + 162 + 53 + 118 + 221 + 104 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 104 + 25 + 15 + 34 + 115 + 15 = 1803 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -2094,6 +2094,18 @@ sui-horizon *ARGS:
 # requests), so it is not in `chain-selftest`; its verdict logic is.
 aptos-horizon *ARGS:
     node tools/chain/aptos-horizon-probe.mjs {{ARGS}}
+
+# Aptos mainnet's five yield windows: chosen by the rule in tools/chain/lib/aptos-windows.mjs
+# (four fractions of the chain's elapsed time and one day back, ten blocks each), counted
+# against the keyless archive (user / system / other transactions and the distinct entry
+# modules), and the archive's anonymous rate limit read over one window's fetch set and
+# over the committed capture transcript's replay reads. Writes
+# tools/chain/measurements/aptos-yield-windows.json after every phase; `--resume` finishes a
+# phase a rate limit stopped without re-selecting the windows. Needs the network, so it is
+# not in `chain-selftest`; the selection rule and the committed pin are
+# (`aptos-producer-selftest.mjs` §9).
+aptos-yield-windows *ARGS:
+    node tools/chain/aptos-yield-windows.mjs {{ARGS}}
 
 # Publish a generated tree into a local object-store directory (M8 delta publisher).
 # Idempotent + resumable: re-run to upload only new objects and flip current.json.

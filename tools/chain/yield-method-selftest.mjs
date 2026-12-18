@@ -42,8 +42,8 @@
 //       rather than inheriting Sui's, and a Move figure pooled from an accepted Sui reading
 //       and an accepted Aptos reading is refused by `Y-ONE-CHAIN` alone, under `move` and
 //       under an invented key no producer declares. The Aptos reading
-//       is a STAND-IN derived from Sui's, because Aptos has no committed reading or pinned
-//       windows yet; it is justified where it is built
+//       is a STAND-IN derived from Sui's over Aptos's pinned windows, because Aptos has no
+//       committed reading yet; it is justified where it is built
 //
 // OFFLINE AND TOOLCHAIN-FREE, which is what qualifies it for `chain-selftest`: it reads
 // files already in this repository and runs `node`. It reaches no network and spawns
@@ -643,18 +643,18 @@ test('§9 a yield figure is one chain\'s: Sui and Aptos apart, and no Move figur
 
   // ── an Aptos figure, and the two kept apart ─────────────────────────────────────────
   //
-  // A STAND-IN, and the one constructed reading in this section. Aptos has no committed
-  // reading and no pinned windows yet: its five windows are a later step of the Aptos
-  // milestone. So the Aptos reading is Sui's reading rekeyed to `aptos-mainnet`, moved to
-  // Aptos ledger versions, with two transactions of one window moved from replayed to
-  // refused so that its figure differs from Sui's; and its pinned entry is planted in a
-  // copy of the method. Nothing here claims an Aptos yield. The arm checks that two
+  // A STAND-IN, and the one constructed reading in this section. Aptos has pinned windows
+  // (block heights, `pinned['aptos-mainnet']`) and no committed reading yet: replaying them
+  // is a later step of the Aptos milestone. So the Aptos reading is Sui's reading rekeyed
+  // to `aptos-mainnet` and moved onto Aptos's pinned windows, with two transactions of one
+  // window moved from replayed to refused so that its figure differs from Sui's; and Sui's
+  // pinned entry, carrying those windows, is planted in a copy of the method, because the
+  // real Aptos entry declares no replay provenance until a reading exists. Nothing here claims an Aptos yield. The arm checks that two
   // well-formed chains' readings are each accepted, and the control after it pools the
   // same two.
   const SUI = readJson('tools/chain/measurements/sui-replay-yield.json');
   const suiPinned = pinnedFor('sui', METHOD);
-  const APTOS_WINDOWS = [[1000000, 1000001], [500000000, 500000001], [3000000000, 3000000001],
-                         [7881330395, 7881330396], [8500000000, 8500000001]];
+  const APTOS_WINDOWS = clone(pinnedFor('aptos-mainnet', METHOD)?.windows ?? []);
   const reyield = (doc) => {
     for (const k of Object.keys(doc.totals)) {
       doc.totals[k] = doc.windows.reduce((s, w) => s + (w[k] ?? 0), 0);

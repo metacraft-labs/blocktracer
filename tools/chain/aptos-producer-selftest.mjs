@@ -33,6 +33,12 @@
 //       the bounded age search, and the comparison rule with its 5% tolerance — a rung
 //       inside the window that stops being served fails by name, a boundary rung does not,
 //       the archive has no boundary. The live reading is `just aptos-horizon`
+//   §9  the yield windows' selection rule (`lib/aptos-windows.mjs`): the five targets from a
+//       fixed head, the exact first-block search, the bracket a pin is held to, the window
+//       census; then the committed pin in `yield-method.json` held to the committed
+//       evidence (`measurements/aptos-yield-windows.json`), with a one-block shift as the
+//       control, and the pin's expectation, which is undeclared rather than copied from
+//       another chain's. The live reading is `node tools/chain/aptos-yield-windows.mjs`
 //
 // Every arm that asserts a refusal or a distinction has a control beside it that takes
 // the other branch, so the arm measures the rule and not the fixture
@@ -60,6 +66,10 @@ import { gzipSync } from 'node:zlib';
 import {
   LADDER, TOLERANCE, classifyAnswer, compareReadings, searchBlockAtTime, validateLadder,
 } from './aptos-horizon-probe.mjs';
+import {
+  BLOCKS_PER_WINDOW, FRACTIONS, RECENT_AGE_SECONDS, bracketsTarget, firstBlockAtOrAfter,
+  targetTimesUs, transactionClass, windowCensus, windowFrom,
+} from './lib/aptos-windows.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -540,10 +550,165 @@ test('§8 the endpoint-horizon probe, offline');
      && archive.rungs.length === LADDER.length && archive.rungs.every((r) => r.outcome === 'served'));
 }
 
+test('§9 the yield windows: chosen by a rule, before their contents were read');
+{
+  // THE TARGETS, from a fixed head. Block 1 of mainnet and the archive's head as read on
+  // 2026-12-18; the literals are the rule worked by hand, so a changed constant reddens.
+  const G = 1665609760857472;
+  const H = 1797604252181431;
+  const t = targetTimesUs(G, H);
+  const span = H - G;
+  ck('five targets from a fixed head: four fractions of the elapsed time, then one day back',
+     t.length === 5 && FRACTIONS.length === 4
+     && t.map((x) => x.targetUs).join() === [G + Math.floor(0.02 * span), G + Math.floor(0.25 * span),
+       G + Math.floor(0.5 * span), G + Math.floor(0.75 * span), H - 86_400_000_000].join()
+     && RECENT_AGE_SECONDS === 86_400 && BLOCKS_PER_WINDOW === 10);
+  ck('…the first target precedes 2023 and the recent one is one day before the head',
+     t[0].targetUs < Date.UTC(2023, 0, 1) * 1000 && H - t[4].targetUs === 86_400e6);
+  let young = null;
+  try { targetTimesUs(G, G + 86_400e6); } catch (e) { young = e.message; }
+  let backwards = null;
+  try { targetTimesUs(H, G); } catch (e) { backwards = e.message; }
+  ck('CONTROL: a chain one day old (recent target before the last fraction) and a head before '
+     + 'genesis are refused, not given windows',
+     young?.includes('too young') === true && backwards !== null);
+
+  // THE SEARCH, over the synthetic chain of §8 (block rate quadruples at 5e8). The answer is
+  // checked against the chain's own inverse, so "first" is exact, not approximate.
+  const tsAt = (hgt) => (hgt <= 5e8 ? hgt * 1e6 : 5e8 * 1e6 + (hgt - 5e8) * 0.25e6);
+  const firstAt = (T) => (T <= 5e14 ? Math.ceil(T / 1e6) : 5e8 + Math.ceil((T - 5e14) / 0.25e6));
+  let reads = 0;
+  const hdr = async (hgt) => { reads++; return { height: hgt, timestampUs: tsAt(hgt) }; };
+  const lo = { height: 1, timestampUs: tsAt(1) };
+  const hi = { height: 1_200_000_000, timestampUs: tsAt(1_200_000_000) };
+  let exact = true;
+  let maxReads = 0;
+  for (const T of [1.5e13 + 0.5, 3e14 + 0.25, 4.999999e14 + 0.7, 5.2e14 + 0.1, 6.7e14 + 0.3]) {
+    reads = 0;
+    const r = await firstBlockAtOrAfter(hdr, lo, hi, T);
+    exact = exact && r.block.height === firstAt(T) && bracketsTarget(r.predecessor, r.block, T);
+    maxReads = Math.max(maxReads, reads);
+  }
+  ck(`the search finds the exact first block on both sides of a rate change, in at most 64 reads (${maxReads})`,
+     exact && maxReads <= 64);
+  const onBlock = await firstBlockAtOrAfter(hdr, lo, hi, tsAt(777_000_000));
+  const justAfter = await firstBlockAtOrAfter(hdr, lo, hi, tsAt(777_000_000) + 1);
+  ck('CONTROL: a target equal to a block\'s timestamp is that block; one microsecond later is the next',
+     onBlock.block.height === 777_000_000 && justAfter.block.height === 777_000_001);
+  let exhausted = null;
+  try { await firstBlockAtOrAfter(hdr, lo, hi, 6.7e14 + 0.3, 2); } catch (e) { exhausted = e.message; }
+  ck('CONTROL: a search that runs out of reads throws rather than returning a block that may not be first',
+     exhausted?.includes('after 2 reads') === true);
+  const s = { height: 101, timestampUs: 1000 };
+  const p = { height: 100, timestampUs: 990 };
+  ck('the bracket holds for a predecessor before the target and a start at or after it',
+     bracketsTarget(p, s, 995) && bracketsTarget(p, s, 1000));
+  ck('CONTROL: …and fails for a start one block late, one block early, or with a gap',
+     !bracketsTarget(p, s, 990) && !bracketsTarget(p, s, 1001)
+     && !bracketsTarget({ height: 99, timestampUs: 990 }, s, 995));
+  ck('a window is ten consecutive blocks from its start', windowFrom(500).join() === '500,509');
+
+  // THE CENSUS of a window's blocks.
+  const ms = { type: 'multisig_payload',
+               transaction_payload: { type: 'entry_function_payload', function: '0xAB::m::f' } };
+  const blocks = [{
+    first_version: '10', last_version: '15',
+    transactions: [
+      sysTx('block_metadata_transaction', 10, h('1')),
+      userTx({ version: 11, hash: h('2') }),
+      userTx({ version: 12, hash: h('3'), fn: '0x1::coin::transfer' }),
+      { ...userTx({ version: 13, hash: h('4') }), payload: ms },
+      { ...userTx({ version: 14, hash: h('7') }), payload: { type: 'script_payload', code: {} } },
+      sysTx('state_checkpoint_transaction', 15, h('8')),
+    ],
+  }, { first_version: '16', last_version: '17',
+       transactions: [sysTx('block_epilogue_transaction', 16, h('9')), sysTx('mystery_transaction', 17, h('a'))] }];
+  const c = windowCensus(blocks);
+  ck('a census counts every transaction by class, and the payload kinds of the user ones',
+     c.transactions === 8 && c.user === 4 && c.system === 3 && c.other === 1
+     && c.payloadKinds.entry_function_payload === 2 && c.payloadKinds.multisig_payload === 1
+     && c.payloadKinds.script_payload === 1);
+  ck('…and the distinct ENTRY modules, a multisig read through and a script naming none',
+     c.distinctEntryModules === 3
+     && JSON.stringify(Object.keys(c.entryModules)) === '["0x1::aptos_account","0x1::coin","0xab::m"]');
+  let gap = null;
+  try { windowCensus([{ ...blocks[0], transactions: blocks[0].transactions.slice(0, 5) }]); } catch (e) { gap = e.message; }
+  ck('CONTROL: a block holding fewer transactions than its versions span is refused, not counted',
+     gap?.includes('span 6 versions and hold 5') === true);
+  ck('CONTROL: an unknown transaction type is "other", never silently "system"',
+     transactionClass({ type: 'mystery_transaction' }) === 'other'
+     && transactionClass({ type: 'validator_transaction' }) === 'system');
+
+  // THE COMMITTED PIN, held to the committed evidence without the network.
+  const M = JSON.parse(readFileSync(new URL('./measurements/aptos-yield-windows.json', import.meta.url), 'utf8'));
+  const method = JSON.parse(readFileSync(new URL('./yield-method.json', import.meta.url), 'utf8'));
+  const pin = method.pinned['aptos-mainnet'];
+  const recomputed = targetTimesUs(M.genesis.timestampUs, M.head.timestampUs);
+  ck('the measurement recorded the rule\'s own constants, and its targets recompute from its head',
+     JSON.stringify(M.rule.fractions) === JSON.stringify(FRACTIONS)
+     && M.rule.recentAgeSeconds === RECENT_AGE_SECONDS && M.rule.blocksPerWindow === BLOCKS_PER_WINDOW
+     && recomputed.map((x) => x.targetUs).join() === M.windows.map((w) => w.targetUs).join());
+  ck('every window starts at the first block at or after its target, by the two recorded headers',
+     M.windows.length === 5
+     && M.windows.every((w, i) => bracketsTarget(w.predecessor, w.start, recomputed[i].targetUs)
+       && w.window.join() === windowFrom(w.start.height).join()));
+  const pinIsMeasured = (pn) => pn !== undefined && pn.blocksPerWindow === BLOCKS_PER_WINDOW
+    && JSON.stringify(pn.windows) === JSON.stringify(M.windows.map((w) => w.window));
+  ck('the pinned windows in yield-method.json are exactly the measured ones', pinIsMeasured(pin));
+  ck('CONTROL: a pin whose third window starts one block later is not the measured set',
+     !pinIsMeasured({ ...pin, windows: pin.windows.map((w, i) => (i === 2 ? [w[0] + 1, w[1] + 1] : w)) }));
+  const shifted = M.windows.map((w, i) => (i === 2 ? { ...w, start: { ...w.start, height: w.start.height + 1 } } : w));
+  ck('CONTROL: a pin moved by one block no longer brackets its target',
+     !shifted.every((w, i) => bracketsTarget(w.predecessor, w.start, recomputed[i].targetUs)));
+  // THE THREE REQUIREMENTS, from the committed horizon reading, not restated.
+  const horizon = JSON.parse(readFileSync(new URL('./measurements/aptos-endpoint-horizon.json',
+    import.meta.url), 'utf8'));
+  const pub = horizon.endpoints.find((x) => x.name === 'public-fullnode');
+  const depth = (w) => Number(M.head.ledgerVersion) - Number(w.start.firstVersion);
+  const spansRequirements = (ws) => ws.some((w) => w.start.timestampUs < Date.UTC(2023, 0, 1) * 1000)
+    && ws.some((w) => depth(w) > pub.window.upperBound)
+    && ws.some((w) => depth(w) < pub.window.lowerBound);
+  ck(`the set has a window before 2023, one past the public node's window (≥ ${pub.window.upperBound} `
+     + 'versions deep) and one inside it', spansRequirements(M.windows));
+  ck('CONTROL: without its pre-2023 window, or without its recent one, the set fails the requirements',
+     !spansRequirements(M.windows.slice(1)) && !spansRequirements(M.windows.slice(0, 4)));
+  const totalsAdd = (doc) => ['transactions', 'user', 'system', 'other'].every((k) =>
+    doc.totals[k] === doc.windows.reduce((n, w) => n + w.census[k], 0))
+    && doc.windows.every((w) => w.census.transactions === w.census.user + w.census.system + w.census.other);
+  ck('the census totals are the sum of the windows, column by column', totalsAdd(M));
+  const moved = JSON.parse(JSON.stringify(M));
+  moved.windows[1].census.user += 1; moved.windows[1].census.system -= 1;
+  ck('CONTROL: one transaction moved from system to user in one window breaks the column sums',
+     !totalsAdd(moved));
+
+  // THE EXPECTATION. `Y-EXPECTED-VARIABLE` asks for a prediction declared before the reading,
+  // and the method's why says no chain inherits another's answer. The pin first carried
+  // Sui's `endpoint-retention`, which against an archive serving every version predicts
+  // nothing that is not already measured. So the entry declares none until one is decided,
+  // and a declaration copied verbatim from another chain's entry is refused here. A
+  // paraphrased copy cannot be told apart mechanically; this arm catches the verbatim one.
+  const others = Object.entries(method.pinned).filter(([k]) => k !== 'aptos-mainnet').map(([, v]) => v);
+  const ownExpectation = (pn) => (pn.expectationDeclaredInAdvance === false
+    ? pn.expectedDominantVariable === null && pn.expectedOn === undefined
+      && Array.isArray(pn.expectationNotDeclaredBecause) && pn.expectationNotDeclaredBecause.length > 0
+    : method.expectedVariableVocabulary.includes(pn.expectedDominantVariable)
+      && typeof pn.expectedOn === 'string' && Array.isArray(pn.expectationReasoning)
+      && others.every((o) => o.expectedOn !== pn.expectedOn
+        && JSON.stringify(o.expectationReasoning) !== JSON.stringify(pn.expectationReasoning)));
+  ck('the pin declares no expectation yet, so Y-EXPECTED-VARIABLE reads NOT MEASURED, not a copy',
+     ownExpectation(pin) && pin.expectationDeclaredInAdvance === false);
+  const sui = method.pinned.sui;
+  ck('CONTROL: Sui\'s declaration copied verbatim, or "not declared" with a variable set, is refused',
+     !ownExpectation({ ...pin, expectedDominantVariable: sui.expectedDominantVariable,
+                       expectationDeclaredInAdvance: true, expectedOn: sui.expectedOn,
+                       expectationReasoning: sui.expectationReasoning })
+     && !ownExpectation({ ...pin, expectedDominantVariable: 'endpoint-retention' }));
+}
+
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 80) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 80 — a case was added, removed or skipped.`);
+if (asserted !== 104) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 104 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);
