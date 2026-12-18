@@ -29,6 +29,11 @@
 //       the committed transcripts decoded and re-encoded byte for byte, the decoded facts
 //       against what GraphQL reported for five of them, and the packages three real
 //       transactions entered, taken from what their traces stepped into
+//   §10 source resolution: each entered package's provider, outcome and revision —
+//       a system package at the manifest revision of its epoch's protocol, its bytes tied
+//       to that protocol's compiled snapshot, an upgraded registered package at the version
+//       that ran, an unregistered one `not found` with its reason — and the one fetch path's
+//       refusals
 //
 // §9's inputs, and why each is what it is. No mock: the package bytes are the committed
 // transcripts' own `objectBcs` (what `sui replay` read). The GraphQL side is
@@ -55,6 +60,22 @@
 // written from it). No committed transaction entered exactly one package — every traced one
 // steps into 0x1 and 0x2 — so the one-package control of the plan is a two-package one.
 //
+// §10's inputs. The plan and the answers it was made from are
+// `measurements/sui-source-plan.json`, written by `sui-source-plan.mjs --record`: the snapshot
+// manifest's entries for the protocols used and the ones beside them (and 28–30, around 29,
+// which has a snapshot directory and no manifest entry), the full list of protocols the
+// manifest holds, the compiled snapshot's per-module SHA-256 for each protocol used, and
+// MVR's answers verbatim (reduced to the fields read). Every arm re-plans from those answers
+// and the committed transcripts, so it measures `lib/sui-source.mjs` and not the fixture's
+// own verdicts. BUILT inputs, each said in its arm: Bridge (0xb) as a package identity, since
+// no committed transaction entered it; a registry answer moved to GitLab or given a `..`
+// path, since every repository MVR named here is on GitHub; and the fetch-path arms, which
+// run `fetchLimited` against a STUB transport and resolver. The stub is justified because
+// what those arms test — a redirect not followed, a body cut off mid-stream, an address
+// refused before the request — needs a server that misbehaves on demand, and the suite is
+// offline; the stub returns standard `Response` objects, so `fetchLimited`'s own reading of
+// status, headers and the body stream is what runs.
+//
 // Every arm that asserts a refusal or a distinction has a control beside it that takes
 // the other branch, so the arm measures the rule and not the fixture
 // (spec/Testing/Verification-Harness-Traps.md).
@@ -77,6 +98,11 @@ import {
   normalizeId, packageFacts, packagesFromTranscript,
 } from './lib/sui-packages.mjs';
 import { ENTERED, READING as IDENTITY_READING, TRANSCRIPTS } from './sui-package-identity-check.mjs';
+import {
+  classifyLicence, fetchLimited, fetchPackageFiles, gitBlobId, mvrSourcePlan, OUTCOMES, republicationFor,
+  systemSourcePlan,
+} from './lib/sui-source.mjs';
+import { enteredIdentities, PLAN, planFor, replan } from './sui-source-plan.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -591,10 +617,201 @@ test('§9 package identity from the executed record');
      && enteredPackages(sys, both, { versionOf: () => 60 })[0].version === 60);
 }
 
+test('§10 source resolution: provider, outcome and revision per package entered');
+{
+  const plan = JSON.parse(readFileSync(PLAN, 'utf8'));
+  const { entries } = enteredIdentities();
+  const entry = (id, v) => entries.find((e) => e.pkg.storageId === normalizeId(id) && e.pkg.version === v);
+  const S1 = entry('0x1', 4); const S2 = entry('0x2', 18);
+  const S3 = entry('0x1', 25); const S4 = entry('0x2', 60);
+  const rev = (p) => plan.snapshot.entries[String(p)]?.git_revision;
+
+  // System packages: the protocol comes from the transaction's checkpoint, the revision from
+  // the manifest entry for exactly that protocol.
+  const sys = [S1, S2, S3, S4].map((e) => ({ e, p: planFor(e, plan) }));
+  ck(`a system package maps to the manifest revision of its epoch's protocol — 0x1@4 and 0x2@18 `
+     + `ran under ${[...S1.protocols]} (${rev(38)?.slice(0, 8)}), 0x1@25 and 0x2@60 under `
+     + `${[...S3.protocols]} (${rev(138)?.slice(0, 8)})`,
+     sys.every(({ e, p }) => p.outcome === 'located' && p.provider === 'framework-snapshot'
+       && p.protocolVersion === [...e.protocols][0] && p.source.revision === rev(p.protocolVersion))
+     && [...S1.protocols][0] === 38 && [...S2.protocols][0] === 38
+     && [...S3.protocols][0] === 138 && [...S4.protocols][0] === 138
+     && sys[0].p.source.path === 'crates/sui-framework/packages/move-stdlib'
+     && sys[1].p.source.path === 'crates/sui-framework/packages/sui-framework');
+  const adjacent = [37, 39, 137, 139].map((p) => systemSourcePlan(S1.pkg, p, plan.snapshot.entries));
+  ck('CONTROL: the adjacent protocols (37, 39, 137, 139) map the same package to other revisions',
+     adjacent.every((a) => a.found) && new Set([rev(38), rev(138), ...adjacent.map((a) => a.source.revision)]).size === 6);
+
+  // The snapshot pre-check: the chain's bytes for the version that ran equal the compiled
+  // snapshot of the protocol, module for module, before anything is compiled.
+  ck('the chain\'s module bytes equal the framework snapshot\'s for the protocol, for all four '
+     + `system packages entered (${sys.map(({ p }) => p.snapshotCheck?.modules).join(' + ')} modules)`,
+     sys.every(({ p }) => p.snapshotCheck?.equal === true)
+     && sys.map(({ p }) => p.snapshotCheck.modules).join() === '11,50,22,68');
+  const crossed = planFor({ ...S1, protocols: new Set([138]) }, plan);
+  ck(`CONTROL: 0x1@4 against protocol 138's snapshot is the version-mismatch outcome, naming the `
+     + `modules — ${crossed.outcome}, ${crossed.differences?.length} difference(s)`,
+     crossed.outcome === 'snapshot-bytes-differ' && crossed.found === false
+     && crossed.reason === OUTCOMES['snapshot-bytes-differ'].reason
+     && crossed.differences.includes('module vector: bytes differ'));
+
+  // Protocol 29: a snapshot directory, and no manifest entry.
+  const missing = systemSourcePlan(S1.pkg, 29, plan.snapshot.entries);
+  ck('a protocol with no manifest entry (29: a snapshot directory, no entry) is `no-manifest-entry`, '
+     + 'naming the nearest lower protocol rather than taking its revision',
+     !plan.snapshot.protocols.includes(29) && plan.snapshot.snapshotDirectories.includes(29)
+     && missing.outcome === 'no-manifest-entry' && missing.found === false
+     && missing.nearestLowerProtocol === 28 && missing.source === undefined);
+  ck('CONTROL: protocol 28, which has an entry, is located',
+     plan.snapshot.protocols.includes(28) && systemSourcePlan(S1.pkg, 28, plan.snapshot.entries).found);
+  const bridge = { storageId: normalizeId('0xb'), version: 1, system: true, modules: [] };
+  ck('a system package the protocol\'s entry does not list is `not-in-manifest` (built: Bridge, 0xb, '
+     + 'at protocol 38, before Bridge existed)',
+     systemSourcePlan(bridge, 38, plan.snapshot.entries).outcome === 'not-in-manifest');
+  ck('CONTROL: Bridge at protocol 138 is listed, and located',
+     systemSourcePlan(bridge, 138, plan.snapshot.entries).source?.path === 'crates/sui-framework/packages/bridge');
+
+  // The Move Registry: the version that ran, never the latest.
+  const others = entries.filter((e) => !e.pkg.system).map((e) => ({ e, p: planFor(e, plan) }));
+  const deep = others.find(({ e }) => e.pkg.storageId.startsWith('0xcaf6ba05'));
+  ck(`an MVR-registered upgraded package resolves the revision of the version that ran — `
+     + `${deep?.p.registryName}@${deep?.e.pkg.version}: ${deep?.p.source?.revision}`,
+     deep.e.pkg.version === 2 && deep.e.pkg.originalId !== deep.e.pkg.storageId
+     && deep.p.outcome === 'located' && deep.p.source.revision === 'v2.0.0'
+     && deep.p.source.repository === 'https://github.com/MystenLabs/deepbookv3');
+  const upgradedLocated = others.filter(({ e, p }) => p.found && e.pkg.version > 1);
+  const latestDiffers = upgradedLocated.filter(({ p }) => {
+    const l = plan.mvr.latest[p.registryName];
+    return l.version !== undefined && l.git_info?.tag !== p.source.revision;
+  });
+  const onLatest = mvrSourcePlan(deep.e.pkg, { name: deep.p.registryName,
+                                               atVersion: plan.mvr.latest['@deepbook/core'] });
+  ck(`CONTROL: the latest answer differs for ${latestDiffers.length} of ${upgradedLocated.length} `
+     + 'upgraded located packages (deepbook v9, clmm v16, move-stl v6; integer-mate is still at the '
+     + 'version that ran), and given in place of the version that ran it is refused, not used',
+     latestDiffers.length === 3 && upgradedLocated.length === 4
+     && plan.mvr.latest['@deepbook/core'].git_info.tag === 'v9.0.0'
+     && onLatest.outcome === 'registry-version-mismatch' && onLatest.source === undefined);
+
+  const unregistered = others.filter(({ p }) => p.outcome === 'not-registered');
+  ck(`an unregistered package is not found, with its reason — ${unregistered.length} of `
+     + `${others.length}, among them the upgraded 0x04e2…@2`,
+     unregistered.length === 11 && others.length === 22
+     && unregistered.every(({ p }) => p.found === false
+       && p.reason === 'not found: not registered in the Move Registry')
+     && unregistered.some(({ e }) => e.pkg.storageId.startsWith('0x04e20ddf')));
+  ck('CONTROL: a registered package is not `not-registered`: the reverse resolution decides, '
+     + 'not the package\'s shape (0xcaf6…@2, upgraded like 0x04e2…@2)',
+     deep.p.outcome !== 'not-registered' && plan.mvr.reverse[deep.e.pkg.storageId] === '@deepbook/core'
+     && plan.mvr.reverse[normalizeId('0x04e20ddf36af412a4096f9014f4a565af9e812db9a05cc40254846cf6ed0ad91')] === undefined);
+  const noGit = others.filter(({ p }) => p.outcome === 'no-git-info');
+  ck(`a registered package with no git_info for the version that ran is not found, with that reason `
+     + `— ${noGit.length}`, noGit.length === 7 && noGit.every(({ p }) => !p.found && p.registryName));
+  const withGit = { ...plan.mvr.answers['@aftermath/ifixed-v2/1'],
+                    git_info: plan.mvr.answers['@deepbook/core/2'].git_info };
+  ck('CONTROL: the same registered package with a git_info is located (built: @aftermath/ifixed-v2@1 '
+     + 'given deepbook\'s git_info), so the missing field is what decides',
+     mvrSourcePlan(entry('0x4b4703a7581781d74a4c7b0fb0836b2a67f34f1a377fb81aab6f5cad29d78760', 1).pkg,
+                   { name: '@aftermath/ifixed-v2', atVersion: withGit }).found);
+
+  // Only GitHub is fetched, and an answer cannot point the fetch elsewhere.
+  const answer = (repository_url, path = 'packages/deepbook') => ({
+    ...plan.mvr.answers['@deepbook/core/2'], git_info: { repository_url, path, tag: 'v2.0.0' } });
+  const gitlab = mvrSourcePlan(deep.e.pkg, { name: '@deepbook/core', atVersion: answer('https://gitlab.com/MystenLabs/deepbookv3') });
+  ck('a non-GitHub host is refused: "repository host not supported" (built: the deepbook answer moved to GitLab)',
+     gitlab.outcome === 'host-not-supported' && gitlab.found === false
+     && gitlab.reason.includes('repository host not supported'));
+  ck('CONTROL: the same answer on github.com is located',
+     mvrSourcePlan(deep.e.pkg, { name: '@deepbook/core', atVersion: answer('https://github.com/MystenLabs/deepbookv3.git') }).found);
+  ck('a traversal in the path or the repository is refused, not fetched (built: `../..`, `github.com/x/..`)',
+     mvrSourcePlan(deep.e.pkg, { name: '@deepbook/core', atVersion: answer('https://github.com/MystenLabs/deepbookv3', '../../etc') }).outcome === 'unsafe-location'
+     && mvrSourcePlan(deep.e.pkg, { name: '@deepbook/core', atVersion: answer('https://github.com/MystenLabs/..') }).outcome === 'unsafe-location');
+
+  // The version check on its own: the registry's answer names the storage id that ran (so the
+  // address check passes) and another version. Built, because MVR answered consistently here;
+  // without this arm the address check masks a removed version check (the latest-answer
+  // control above differs in both fields).
+  const v2 = plan.mvr.answers['@deepbook/core/2'];
+  const wrongVersion = mvrSourcePlan(deep.e.pkg, { name: '@deepbook/core', atVersion: { ...v2, version: 9 } });
+  ck('an answer with the right package address and another version is refused (built: deepbook\'s '
+     + 'v2 answer relabelled version 9)',
+     normalizeId(v2.package_address) === deep.e.pkg.storageId
+     && wrongVersion.outcome === 'registry-version-mismatch' && wrongVersion.source === undefined
+     && wrongVersion.answered.version === 9);
+  ck('CONTROL: the same answer with the version that ran is located',
+     mvrSourcePlan(deep.e.pkg, { name: '@deepbook/core', atVersion: { ...v2 } }).outcome === 'located');
+  // And the address check on its own, the other way round: the version that ran, and the
+  // package's ORIGINAL id (another storage id of the same package) as the address.
+  const wrongAddress = mvrSourcePlan(deep.e.pkg, { name: '@deepbook/core',
+                                                   atVersion: { ...v2, package_address: deep.e.pkg.originalId } });
+  ck('an answer with the version that ran and another package address is refused (built: deepbook\'s '
+     + 'v2 answer naming its original id)',
+     deep.e.pkg.originalId !== deep.e.pkg.storageId && Number(v2.version) === deep.e.pkg.version
+     && wrongAddress.outcome === 'registry-version-mismatch' && wrongAddress.source === undefined);
+
+  // A registry name goes into a request path, so it must be in MVR's grammar.
+  const badName = mvrSourcePlan(deep.e.pkg, { name: '@deepbook/../../v1/x', atVersion: v2 });
+  ck('a registry name outside MVR\'s grammar is refused before it is used (built: `@deepbook/../../v1/x`)',
+     badName.outcome === 'unsafe-location' && /not a Move Registry name/.test(badName.detail));
+  ck('CONTROL: every name MVR actually answered here is in the grammar, and plans past the check',
+     Object.values(plan.mvr.reverse).every((n) => mvrSourcePlan(deep.e.pkg, { name: n, atVersion: null })
+       .outcome === 'registry-version-mismatch'));
+
+  // The one fetch path, against a stub transport (see the header).
+  const publicDns = async () => [{ address: '185.199.108.133', family: 4 }];
+  const stream = (chunks) => new ReadableStream({ start(c) { for (const x of chunks) c.enqueue(x); c.close(); } });
+  const serve = (res) => async () => res;
+  const refused = async (f, re) => { try { await f(); return false; } catch (e) { return re.test(e.message); } };
+  const raw = 'https://raw.githubusercontent.com/o/r/0000000000000000000000000000000000000000/Move.toml';
+  ck('fetchLimited refuses http:, a host off the allow-list and a host resolving to a private address',
+     await refused(() => fetchLimited(raw.replace('https:', 'http:'), { resolve: publicDns }), /not https/)
+     && await refused(() => fetchLimited('https://gitlab.com/x', { resolve: publicDns }), /allow-list/)
+     && await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '169.254.169.254' }] }), /non-public/));
+  ck('fetchLimited refuses a redirect instead of following it',
+     await refused(() => fetchLimited(raw, { resolve: publicDns,
+       fetchImpl: serve(new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/' } })) }), /redirects/));
+  ck('fetchLimited cuts a body off while it streams, past the limit, with no length declared',
+     await refused(() => fetchLimited(raw, { maxBytes: 10, resolve: publicDns,
+       fetchImpl: serve(new Response(stream([new Uint8Array(6), new Uint8Array(6)]))) }), /while streaming/));
+  const ok = await fetchLimited(raw, { maxBytes: 12, resolve: publicDns,
+    fetchImpl: serve(new Response(stream([new Uint8Array(6), new Uint8Array(6)]))) });
+  ck('CONTROL: the same body at the limit is returned whole', ok.length === 12);
+
+  // Every fetched file is bound to the blob id its tree names (stub transport, as above).
+  const toml = Buffer.from('[package]\nname = "p"\n');
+  const tree = [{ path: 'p/Move.toml', mode: '100644', blobId: gitBlobId(toml) }];
+  const pkgFetch = (served) => fetchPackageFiles({ owner: 'o', repo: 'r', commit: '0'.repeat(40), path: 'p',
+    entries: tree, resolve: publicDns, fetchImpl: serve(new Response(served)) });
+  ck('a served file whose bytes are not the blob its tree names is refused',
+     await refused(() => pkgFetch(Buffer.from('[package]\nname = "q"\n')), /not the blob/));
+  const bound = await pkgFetch(toml);
+  ck('CONTROL: the blob\'s own bytes are accepted', bound.files.length === 1 && bound.files[0].path === 'Move.toml');
+
+  // Republication: a repository with no licence file is republished only once a build proves it.
+  const cetus = plan.licences['CetusProtocol/cetus-contracts@f7f62b49b74cf4da948c325f210638d73cdefac7'];
+  ck('a repository with no licence file is `only-if-proved-by-build` (cetus-contracts), as is an '
+     + 'unrecognised text',
+     cetus.file === null && cetus.republication === 'only-if-proved-by-build'
+     && republicationFor(cetus) === 'only-if-proved-by-build'
+     && republicationFor(classifyLicence('All rights reserved.')) === 'only-if-proved-by-build');
+  ck('CONTROL: an MIT repository is `licence-permits` (move-stl), recorded and re-derived',
+     Object.entries(plan.licences).every(([, l]) => l.republication === republicationFor(l))
+     && republicationFor(plan.licences['CetusProtocol/move-stl@0681fec63a310ae753d03a06f7c05d3e2925bb09'])
+       === 'licence-permits');
+
+  // The recorded plan re-derives from its answers; a planted revision does not.
+  ck(`the committed plan re-derives from the recorded answers and the transcripts (${plan.packages.length} packages)`,
+     replan(plan).length === 0 && plan.packages.length === 26);
+  const planted = JSON.parse(JSON.stringify(plan));
+  planted.packages.find((r) => r.storageId.startsWith('0xcaf6ba05')).source.revision = 'v9.0.0';
+  ck('CONTROL: a plan whose deepbook row names the latest revision is caught',
+     replan(planted).some((d) => d.includes('revision v2.0.0, recorded v9.0.0')));
+}
+
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 74) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 74 — a case was added, removed or skipped.`);
+if (asserted !== 106) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 106 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);
