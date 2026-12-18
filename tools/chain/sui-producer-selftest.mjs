@@ -34,6 +34,12 @@
 //       to that protocol's compiled snapshot, an upgraded registered package at the version
 //       that ran, an unregistered one `not found` with its reason — and the one fetch path's
 //       refusals
+//   §11 source verification: compiled modules against the bytes that ran, per module and per
+//       package; a mismatch discards the whole bundle (with a matching bundle in the same run
+//       as its control); a flipped chain byte turns a verified module into a mismatch; the
+//       build tree is the plan's files and same-commit local dependencies, under the one
+//       named build profile. Its real-compile arms (§11b) run only when SUI_BIN names a `sui`
+//       binary, are counted apart, and otherwise report NOT MEASURED
 //
 // §9's inputs, and why each is what it is. No mock: the package bytes are the committed
 // transcripts' own `objectBcs` (what `sui replay` read). The GraphQL side is
@@ -81,7 +87,7 @@
 // (spec/Testing/Verification-Harness-Traps.md).
 
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -103,6 +109,12 @@ import {
   systemSourcePlan,
 } from './lib/sui-source.mjs';
 import { enteredIdentities, PLAN, planFor, replan } from './sui-source-plan.mjs';
+import {
+  BUILD_PROFILES, compareModules, localDependencyPath, packageVerdict, rederive, suiVersion, verifyBundle,
+} from './lib/sui-verify.mjs';
+import {
+  checkReading, FIXTURE_DIR, FIXTURE_EXPECTED, fixtureBundle, READING as VERIFY_READING,
+} from './sui-source-verify.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -808,10 +820,226 @@ test('§10 source resolution: provider, outcome and revision per package entered
      replan(planted).some((d) => d.includes('revision v2.0.0, recorded v9.0.0')));
 }
 
+test('§11 source verification: compiled modules against the bytes that ran');
+{
+  // The bytes that ran are the committed transcripts' own (0x1@25 and 0x1@4, both decoded
+  // by `sui-packages.mjs`). The compiler is replaced by a STUB in these arms: a process seam
+  // that writes chosen module bytes where `sui move build` writes its output. That is
+  // justified because what is tested here is everything AROUND the compiler — the
+  // comparison, the per-package precedence, the rule that a mismatch discards the whole
+  // bundle, the staging of the plan's files and local dependencies — and a real compile of
+  // the framework needs its sources from the network. The real compiler is exercised below
+  // (counted apart) when SUI_BIN names one.
+  const chainOf = (id, v) => enteredIdentities().entries
+    .find((e) => e.pkg.storageId === normalizeId(id) && e.pkg.version === v).pkg.modules
+    .map((m) => ({ name: m.name, bytes: m.bytes }));
+  const std25 = chainOf('0x1', 25);
+  const std4 = chainOf('0x1', 4);
+  const scratch = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'sui-verify-selftest-'));
+
+  // A plan-shaped bundle written from literals, and a stub compiler that "builds" `emit`.
+  const toml = (name, deps = '') => Buffer.from(`[package]\nname = "${name}"\n${deps}`);
+  const memBundle = (path, files) => {
+    const byPath = new Map(Object.entries(files).map(([p, b]) => [p, Buffer.from(b)]));
+    return { path, read: (p) => byPath.get(p) ?? null,
+             files: [...byPath].map(([p, b]) => ({ path: p, size: b.length,
+               sha256: createHash('sha256').update(b).digest('hex') })) };
+  };
+  const stub = (emit, code = 0) => {
+    const calls = [];
+    const runImpl = async (file, args) => {
+      const dir = args[args.indexOf('--path') + 1];
+      const dep = join(dir, '..', 'move-stdlib', 'Move.toml');
+      calls.push({ file, args, dir, depToml: existsSync(dep) ? readFileSync(dep, 'utf8') : null });
+      const name = /name = "([^"]+)"/.exec(readFileSync(join(dir, 'Move.toml'), 'utf8'))[1];
+      const out = join(dir, 'build', name, 'bytecode_modules');
+      mkdirSync(join(out, 'dependencies', 'Dep'), { recursive: true });
+      for (const m of emit) writeFileSync(join(out, `${m.name}.mv`), m.bytes);
+      writeFileSync(join(out, 'dependencies', 'Dep', 'not_root.mv'), Buffer.from([1]));
+      return { code, signal: null, stdout: '', stderr: code ? 'error[E01001]: planted' : '' };
+    };
+    return { runImpl, calls };
+  };
+  const verify = (emit, extra = {}) => {
+    const s = stub(emit, extra.code ?? 0);
+    return verifyBundle({ bundle: extra.bundle ?? memBundle('p', { 'Move.toml': toml('Std') }),
+                          chainModules: extra.chain ?? std25, sui: '/nonexistent/sui',
+                          scratch, runImpl: s.runImpl, resolveLocal: extra.resolveLocal })
+      .then((v) => ({ v, calls: s.calls }));
+  };
+
+  // The control: the bytes that ran, "compiled" back. Every module verified, bundle kept.
+  const same = await verify(std25);
+  ck(`a build whose modules equal the bytes that ran verifies every module and keeps the bundle — `
+     + `0x1@25, ${same.v.counts.byteEqual}/${same.v.counts.onChain}, root modules only (the `
+     + 'dependency directory is not compared)',
+     same.v.outcome === 'verified' && same.v.bundle === 'verified' && same.v.counts.byteEqual === 22
+     && same.v.counts.built === 22 && same.v.modules.every((m) => m.displayable === true)
+     && same.calls.length === 1 && same.v.profile === 'default');
+
+  // Anti-vacuity: the same build against chain bytes with ONE byte changed.
+  const at = 100;
+  const mutated = std25.map((m, i) => (i === 3
+    ? { name: m.name, bytes: Buffer.from(m.bytes.map((x, j) => (j === at ? x ^ 0x01 : x))) } : m));
+  const flipped = await verify(std25, { chain: mutated });
+  const hit = flipped.v.modules.find((m) => m.name === std25[3].name);
+  ck(`ANTI-VACUITY: one byte of one chain module flipped (${std25[3].name}, offset ${at}) turns that `
+     + 'verified module into a mismatch at that offset, and the package into a discarded mismatch',
+     hit.outcome === 'mismatch' && hit.firstDifference === at && flipped.v.outcome === 'mismatch'
+     && flipped.v.bundle === 'discarded' && flipped.v.counts.byteEqual === 21);
+
+  // test_a_module_bytes_mismatch_discards_the_bundle, with a matching bundle in the same run.
+  const swapped = std25.map((m) => (m.name === 'vector' ? std4.find((x) => x.name === 'vector') : m));
+  const [matching, mismatching] = await Promise.all([verify(std25), verify(swapped)]);
+  const vec = mismatching.v.modules.find((m) => m.name === 'vector');
+  ck('test_a_module_bytes_mismatch_discards_the_bundle: a build whose `vector` is 0x1@4\'s, against '
+     + `0x1@25, is a mismatch and its WHOLE bundle is discarded — the ${mismatching.v.counts.byteEqual} `
+     + 'modules whose own bytes matched are not displayable either',
+     vec.outcome === 'mismatch' && mismatching.v.outcome === 'mismatch'
+     && mismatching.v.bundle === 'discarded' && mismatching.v.counts.byteEqual === 21
+     && mismatching.v.modules.every((m) => m.displayable === false));
+  ck('CONTROL (same run): the matching bundle beside it is verified and displayable',
+     matching.v.outcome === 'verified' && matching.v.modules.every((m) => m.displayable === true));
+
+  // Missing on either side, and the precedence between outcomes.
+  const lacking = await verify(std25.slice(1));
+  const extra = await verify([...std25, { name: 'planted', bytes: std25[0].bytes }]);
+  ck(`a module the build did not produce is \`missing-in-build\` (${std25[0].name}), and one the `
+     + 'package that ran does not have is `missing-on-chain` (planted); both discard the bundle',
+     lacking.v.outcome === 'missing-in-build' && lacking.v.bundle === 'discarded'
+     && lacking.v.modules.find((m) => m.name === std25[0].name).outcome === 'missing-in-build'
+     && extra.v.outcome === 'missing-on-chain' && extra.v.bundle === 'discarded'
+     && extra.v.modules.find((m) => m.name === 'planted').outcome === 'missing-on-chain');
+  const both = packageVerdict(compareModules(std25, swapped.slice(1)));
+  ck('a mismatch outranks a missing module in the package outcome; the module rows keep both',
+     both.outcome === 'mismatch' && both.counts.missingInBuild === 1 && both.counts.mismatch === 1);
+
+  // A failed build, and a tree that cannot be staged: nothing to compare, nothing shown.
+  const failedBuild = await verify([], { code: 1 });
+  ck('a compiler that exits non-zero with no output is `build-failed` for every module that ran, '
+     + 'and its log is kept',
+     failedBuild.v.outcome === 'build-failed' && failedBuild.v.counts.onChain === 22
+     && failedBuild.v.modules.every((m) => m.outcome === 'build-failed' && !m.displayable)
+     && /planted/.test(failedBuild.v.build.log));
+  const depToml = toml('Sui', '[dependencies]\nMoveStdlib = { local = "../move-stdlib" }\n');
+  const sui = memBundle('crates/fw/sui', { 'Move.toml': depToml, 'sources/a.move': 'module 0x2::a;' });
+  const noDep = await verify(std25, { bundle: sui });
+  ck('a `local` dependency nothing supplies is `build-failed` naming it, and the compiler is not run',
+     noDep.v.outcome === 'build-failed' && noDep.calls.length === 0
+     && /MoveStdlib \(\.\.\/move-stdlib\)/.test(noDep.v.build.reason)
+     && noDep.v.dependencies.unresolved[0].path === 'crates/fw/move-stdlib');
+  const asked = [];
+  const withDep = await verify(std25, { bundle: sui, resolveLocal: async (p) => {
+    asked.push(p);
+    return p === 'crates/fw/move-stdlib' ? memBundle(p, { 'Move.toml': toml('MoveStdlib') }) : null;
+  } });
+  ck('CONTROL: supplied from the same repository and commit, it is staged at its relative path '
+     + '(../move-stdlib beside the package) and the build runs',
+     withDep.v.outcome === 'verified' && asked.join() === 'crates/fw/move-stdlib'
+     && withDep.calls[0]?.depToml === toml('MoveStdlib').toString()
+     && withDep.v.dependencies.local[0].name === 'MoveStdlib');
+  const altered = { ...memBundle('p', { 'Move.toml': toml('Std') }) };
+  altered.read = () => toml('Other');
+  const notPlan = await verify(std25, { bundle: altered });
+  ck('a source file whose bytes are not the ones the plan recorded is refused before any compile',
+     notPlan.v.outcome === 'build-failed' && notPlan.calls.length === 0
+     && /not the ones the plan recorded/.test(notPlan.v.build.reason));
+  ck('a `local` dependency that leaves the repository is refused; one inside it resolves',
+     (() => { try { localDependencyPath('a', '../../x'); return false; } catch { return true; } })()
+     && localDependencyPath('crates/fw/sui', '../move-stdlib') === 'crates/fw/move-stdlib');
+
+  // The profile is named, recorded, and the only one.
+  ck('the build runs under the one named profile, `default`, whose argv names the mainnet '
+     + 'environment and nothing else, and records it',
+     Object.keys(BUILD_PROFILES).join() === 'default'
+     && same.calls[0].args.slice(0, 2).join(' ') === 'move build'
+     && same.calls[0].args.slice(-2).join(' ') === '--build-env mainnet'
+     && same.v.build.argv.join(' ') === 'sui move build --path <package> --build-env mainnet');
+  ck('CONTROL: an unnamed profile is refused, not built',
+     await verifyBundle({ bundle: memBundle('p', { 'Move.toml': toml('Std') }), chainModules: std25,
+                          sui: 'x', scratch, profile: 'O3' }).then(() => false, (e) => /not a build profile/.test(e.message)));
+
+  // A recorded verdict re-derives from its hashes; a planted one does not.
+  const recorded = { ...mismatching.v };
+  ck('a recorded package verdict re-derives from its module hashes alone',
+     rederive(recorded).length === 0 && rederive({ ...same.v }).length === 0);
+  const lie = JSON.parse(JSON.stringify(mismatching.v));
+  lie.modules.find((m) => m.name === 'vector').outcome = 'verified';
+  lie.outcome = 'verified'; lie.bundle = 'verified';
+  ck('CONTROL: a recorded mismatch rewritten to `verified` is caught by its own hashes',
+     rederive(lie).some((d) => /vector: recorded verified, its hashes say mismatch/.test(d)));
+
+  // The committed reading is consistent with the plan and the transcripts: every chain hash
+  // is the transcript's, every verdict re-derives from its hashes, every source is the plan's.
+  const reading = existsSync(VERIFY_READING) ? JSON.parse(readFileSync(VERIFY_READING, 'utf8')) : null;
+  const planNow = JSON.parse(readFileSync(PLAN, 'utf8'));
+  const problems = reading === null ? ['no committed reading'] : checkReading(reading, planNow);
+  ck(`the committed verification reading re-derives from the transcripts and the plan `
+     + `(${reading?.packages.length ?? 0} package(s); ${problems.length} problem(s)`
+     + `${problems.length ? `: ${problems[0]}` : ''})`, reading !== null && problems.length === 0);
+  const forged = reading === null ? null : JSON.parse(JSON.stringify(reading));
+  const forgedRow = forged?.packages.find((p) => p.modules.some((m) => m.chainSha256));
+  if (forgedRow) forgedRow.modules.find((m) => m.chainSha256).chainSha256 = '0'.repeat(64);
+  ck('CONTROL: a reading whose recorded chain hash is not the transcript\'s is caught',
+     forged !== null && checkReading(forged, planNow).some((d) => /recorded chain bytes are not the transcript's/.test(d)));
+  rmSync(scratch, { recursive: true, force: true });
+}
+
+// ── REAL-COMPILE ARMS, COUNTED APART ───────────────────────────────────────────────────
+// With SUI_BIN naming a `sui` binary, the two-module fixture under fixtures/sui-verify/ is
+// compiled for real and compared with the bytes recorded for that compiler. These arms are
+// NOT in the declared count: a host without the binary reports them NOT MEASURED, which is
+// never a pass. The fixture has no dependencies at all, so the compile needs no network.
+let realAsserted = 0;
+let realFailed = 0;
+{
+  test('§11b real compile (SUI_BIN)');
+  const rk = (label, cond) => {
+    realAsserted++;
+    if (!cond) { realFailed++; console.error(`  FAIL  ${label}`); } else console.error(`  ok    ${label}`);
+  };
+  const SUI = process.env.SUI_BIN;
+  if (!SUI) {
+    console.error('  NOT MEASURED — SUI_BIN is not set, so no real compile ran (4 arms)');
+  } else {
+    const expected = JSON.parse(readFileSync(FIXTURE_EXPECTED, 'utf8'));
+    const version = await suiVersion(SUI);
+    const scratch = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'sui-verify-real-'));
+    const chain = expected.modules.map((m) => ({ name: m.name, bytes: Buffer.from(m.base64, 'base64') }));
+    rk(`the binary is the compiler the fixture was recorded with (${version} vs ${expected.compiler})`,
+       version === expected.compiler);
+    const [good, bad] = await Promise.all([
+      verifyBundle({ bundle: fixtureBundle(join(FIXTURE_DIR, 'tiny')), chainModules: chain, sui: SUI, scratch }),
+      verifyBundle({ bundle: fixtureBundle(join(FIXTURE_DIR, 'tiny-altered')), chainModules: chain, sui: SUI, scratch }),
+    ]);
+    rk(`a real compile of the fixture reproduces the recorded bytes: ${good.counts.byteEqual}/`
+       + `${good.counts.onChain} verified, bundle ${good.bundle}`,
+       good.outcome === 'verified' && good.counts.byteEqual === chain.length && chain.length === 2);
+    rk('test_a_module_bytes_mismatch_discards_the_bundle (real compile, same run): one constant '
+       + `changed in \`answer\` is a mismatch and discards the bundle, \`arith\` included — `
+       + `${bad.outcome}, ${bad.counts.byteEqual} byte-equal, bundle ${bad.bundle}`,
+       bad.outcome === 'mismatch' && bad.bundle === 'discarded'
+       && bad.modules.find((m) => m.name === 'answer').outcome === 'mismatch'
+       && bad.modules.find((m) => m.name === 'arith').outcome === 'verified'
+       && bad.modules.every((m) => m.displayable === false));
+    const oneByte = chain.map((m, i) => (i === 0
+      ? { name: m.name, bytes: Buffer.from(m.bytes.map((x, j) => (j === m.bytes.length - 1 ? x ^ 0x80 : x))) } : m));
+    const flippedReal = await verifyBundle({ bundle: fixtureBundle(join(FIXTURE_DIR, 'tiny')),
+                                             chainModules: oneByte, sui: SUI, scratch });
+    rk('ANTI-VACUITY (real compile): the same compile against the recorded bytes with their last '
+       + 'byte flipped is a mismatch',
+       flippedReal.outcome === 'mismatch' && flippedReal.bundle === 'discarded');
+    rmSync(scratch, { recursive: true, force: true });
+  }
+  if (realFailed) failed += realFailed;
+  console.error(`real-compile arms: ${SUI ? `${realAsserted} run, ${realFailed} failed` : 'NOT MEASURED'} `
+    + '(counted apart from the declared total)');
+}
+
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 106) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 106 — a case was added, removed or skipped.`);
+if (asserted !== 123) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 123 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);
