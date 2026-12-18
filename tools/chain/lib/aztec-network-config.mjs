@@ -13,9 +13,13 @@
 // checks that the file matches the recorded sha256 and that every store host it names
 // is allow-listed.
 //
-// TESTS keep `--config <file|url>` to point at their own configuration. A loopback test
-// store has to be admitted with an explicit `--allow-store-host 127.0.0.1`. The
-// configuration alone can never widen the allow-list.
+// TESTS keep `--config <file>` to point at their own configuration. A loopback test store
+// has to be admitted with an explicit `--allow-store-host 127.0.0.1`. The configuration
+// alone can never widen the allow-list.
+//
+// `--config` NAMES A FILE. A URL is refused unless the environment sets
+// BT_TEST_ALLOW_NETWORK_CONFIG_URL=1. That switch exists only for tests that serve a config over
+// HTTP; no deployed unit sets it, and without it a URL never leaves this process.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -32,9 +36,20 @@ export const PINNED_NETWORK_CONFIG =
 // Every host the pinned copy names in any network's `txCollectionFileStoreUrls`.
 export const STORE_HOSTS = Object.freeze(['aztec-labs-snapshots.com', 'aztec-snapshots.ipstake.eu']);
 
-/** The configuration at `ref`: a file path (the default is the pinned copy) or an http(s) URL. */
-export async function readNetworkConfig(ref = PINNED_NETWORK_CONFIG, { signal } = {}) {
-  if (/^https?:/i.test(ref)) {
+/** The test-only switch that lets `--config` name a URL. */
+export const CONFIG_URL_TEST_SWITCH = 'BT_TEST_ALLOW_NETWORK_CONFIG_URL';
+
+/**
+ * The configuration at `ref`: a file path (the default is the pinned copy). An http(s) URL
+ * is read only when `env[CONFIG_URL_TEST_SWITCH]` is '1'; otherwise it is refused before
+ * any request is made.
+ */
+export async function readNetworkConfig(ref = PINNED_NETWORK_CONFIG, { signal, env = process.env } = {}) {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(ref)) {
+    if (!/^https?:/i.test(ref) || env[CONFIG_URL_TEST_SWITCH] !== '1') {
+      throw new Error(`--config ${ref} is a URL; --config must name a file (the pinned copy is the `
+        + `default). A test that serves its config over HTTP sets ${CONFIG_URL_TEST_SWITCH}=1.`);
+    }
     const res = await fetch(ref, { signal, redirect: 'error' });
     if (!res.ok) throw new Error(`HTTP ${res.status} from ${ref}`);
     return await res.json();
