@@ -935,7 +935,7 @@ jobs:
         run: node tools/chain/chain-health-selftest.mjs
 
       - name: Is a yield figure counted by the method, or chosen after the fact?
-        # 83 assertions. What fraction of a chain's transactions actually trace is
+        # 104 assertions. What fraction of a chain's transactions actually trace is
         # the number that decides whether a chain ships, which makes it the number
         # most exposed to being chosen once the answer is known. The two committed
         # readings in `tools/chain/measurements/` were read by NOTHING before this
@@ -978,6 +978,15 @@ jobs:
         #     narrower than it reads — `privateOnly` is decided off a body the
         #     off-chain store served and the installed decoder parsed, and nothing
         #     anchors the chain's identity between two runs.
+        #   * ONE CHAIN PER FIGURE. Sui and Aptos are both Move, and a figure
+        #     pooled over them is an average neither chain has. `Y-ONE-CHAIN`
+        #     refuses a reading keyed by no chain, by several, by a family,
+        #     VM or recorder token the producers declare (`move`, `sui-move`),
+        #     or by a key no producer declares as a chain's (`suiaptos`).
+        #     Its control pools an accepted Sui reading and an accepted Aptos
+        #     stand-in under a pinned `move` entry, and that rule alone refuses
+        #     it. Aptos, which has no reading yet, is reported as having no
+        #     figure, never Sui's.
         #
         # Offline and toolchain-free like the eleven above it: it reads files
         # already in this repository and spawns nothing but `git ls-files`, whose

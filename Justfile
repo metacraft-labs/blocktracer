@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY suites — 122 + 18 + 19 + 24 + 24 + 57 + 270 + 33 + 162 + 53 + 118 + 221 + 83 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 80 + 25 + 15 + 34 + 115 + 15 = 1758 counted assertions —
+# THIRTY suites — 122 + 18 + 19 + 24 + 24 + 57 + 270 + 33 + 162 + 53 + 118 + 221 + 104 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 80 + 25 + 15 + 34 + 115 + 15 = 1779 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -418,6 +418,13 @@ test-runquota-bridge:
 # either artifact anchors the chain's IDENTITY, so a reset testnet reads as a
 # producer regression. Three of the five chain columns are sound; those two are
 # recorded rather than trusted.
+#
+# AND A FIGURE IS ONE CHAIN'S. Sui and Aptos are both Move, and a figure pooled
+# over them is an average neither has. `Y-ONE-CHAIN` refuses a reading keyed by
+# no chain, by several, by a family, VM or recorder token the producers
+# declare (`move`, `sui-move`), or by a key no producer declares as a chain's. The control pools an accepted Sui reading and an
+# accepted Aptos stand-in under a planted `move` pin, and that rule alone
+# refuses it; Aptos, with no reading yet, is reported as having no figure.
 #
 # THEY WERE REFERENCED BY NOTHING. Not by `just test`, not by any CI job, not
 # by `ci-coverage.sh` — whose enumeration covers `ci/test/*.sh` and
