@@ -6,8 +6,19 @@
 //        # offline: check the committed reading (hashes re-derive, chain bytes are the
 //        # transcripts', sources are the plan's)
 //   node tools/chain/sui-source-verify.mjs --sui <sui binary> [--only <id@version>]
-//        [--cache DIR] [--git-cache DIR] [--fetch-dependencies] [--profile default] [--keep]
+//        [--cache DIR] [--git-cache DIR] [--fetch-dependencies] [--keep]
 //        # compile and compare; writes measurements/sui-source-verify.json
+//   node tools/chain/sui-source-verify.mjs --sui <sui binary> --record-fixture [--profile P]
+//
+// ── PROFILES AND THE TWO RATES ────────────────────────────────────────────────────────
+//
+// Each package is compiled under the `default` profile, and under `v6` only when `default`
+// compiled and compared as a mismatch (`verifyPackage` in lib/sui-verify.mjs, whose header
+// says what each profile is). Both attempts are recorded, with the profile that matched and
+// the package's classification. The reading's `rates` and this script's output state the
+// verification rate twice — `default` alone, and `default` or `v6` — and the offline check
+// re-derives both from the attempts, so neither figure can be edited by hand without the
+// check going red.
 //
 // ── INPUTS ────────────────────────────────────────────────────────────────────────────
 //
@@ -51,8 +62,8 @@ import { fileURLToPath } from 'node:url';
 import { normalizeId } from './lib/sui-packages.mjs';
 import { fetchPackageFiles, gitTree, parseRepository, safeRepoPath } from './lib/sui-source.mjs';
 import {
-  BUILD_PROFILES, buildPackage, cgroupMemoryPeak, rederive, stageTree, suiVersion, VERIFY_FORMAT,
-  verifyBundle,
+  BUILD_PROFILES, buildPackage, cgroupMemoryPeak, CLASSIFICATIONS, publishableLog, rederivePackage, SECRET_LINE,
+  stageTree, suiVersion, verificationRates, VERIFY_FORMAT, verifyPackage,
 } from './lib/sui-verify.mjs';
 import { enteredIdentities, PLAN } from './sui-source-plan.mjs';
 
@@ -115,12 +126,12 @@ function localResolver({ row, plan, cache, fetchDependencies }) {
   };
 }
 
-/** One located plan row, compiled and compared. */
-export async function verifyRow({ row, plan, chainModules, cache, sui, profile, gitCache, keep,
+/** One located plan row, compiled and compared under `default`, then `v6` on a mismatch. */
+export async function verifyRow({ row, plan, chainModules, cache, sui, gitCache, keep,
                                   fetchDependencies, runImpl }) {
   const bundle = diskBundle(sourceDir(cache, row.source), row.source.path, row.files);
-  const v = await verifyBundle({
-    bundle, chainModules, sui, profile, keep, runImpl,
+  const v = await verifyPackage({
+    bundle, chainModules, sui, keep, runImpl,
     resolveLocal: localResolver({ row, plan, cache, fetchDependencies }),
     scratch: join(process.env.TMPDIR ?? tmpdir(), 'sui-verify'),
     moveHome: gitCache ?? undefined,
@@ -144,6 +155,34 @@ export function chainModulesByKey() {
 export function checkReading(reading, plan, chain = chainModulesByKey()) {
   const out = [];
   if (reading.format !== VERIFY_FORMAT) out.push(`format ${reading.format}, expected ${VERIFY_FORMAT}`);
+  if (JSON.stringify(reading.profiles) !== JSON.stringify(BUILD_PROFILES)) {
+    out.push('the reading\'s profiles are not the named build profiles');
+  }
+  if (JSON.stringify(reading.classifications) !== JSON.stringify(CLASSIFICATIONS)) {
+    out.push('the reading\'s classifications are not the named classifications');
+  }
+  // The reading is published; a host path in it (a build log, a cache) is a leak.
+  // Matched anywhere in a string, not only at its start: a log line repeats a command line.
+  const text = JSON.stringify(reading);
+  const hostPath = /(?:^|[^A-Za-z0-9_.<>-])\/(?:home|tmp|run|var|nix|Users|root|sys)\/[^\s"]*/.exec(text);
+  if (hostPath) out.push(`the reading contains a host path (${hostPath[0].slice(0, 60)}…)`);
+  // Key material: the scratch HOME's throwaway client key must never reach the reading.
+  // Each string is tested line by line, the way `publishableLog` scrubs it.
+  const strings = [];
+  JSON.stringify(reading, (_, v) => { if (typeof v === 'string') strings.push(v); return v; });
+  if (strings.some((v) => v.split('\n').some((l) => SECRET_LINE.test(l)))) {
+    out.push('the reading contains key material (a recovery phrase, a keypair line or a private key)');
+  }
+  // A cgroup path names host-local units.
+  const cgroup = /[A-Za-z0-9@_.-]+\.(?:slice|scope)\//.exec(text);
+  if (cgroup) out.push(`the reading contains a cgroup path (${cgroup[0].slice(0, 60)}…)`);
+  // The rates' denominators are the plan's: every located package recorded, and the plan's
+  // not-located rows exactly, so neither figure can be taken over a subset.
+  const planNotLocated = plan.packages.filter((r) => r.outcome !== 'located')
+    .map((r) => ({ storageId: r.storageId, version: r.version, planOutcome: r.outcome }));
+  if (JSON.stringify(reading.notLocated) !== JSON.stringify(planNotLocated)) {
+    out.push('the reading\'s not-located packages are not the plan\'s');
+  }
   const located = new Map(plan.packages.filter((r) => r.outcome === 'located').map((r) => [keyOf(r), r]));
   const seenKeys = new Set();
   for (const p of reading.packages) {
@@ -155,23 +194,53 @@ export function checkReading(reading, plan, chain = chainModulesByKey()) {
     if (planned.source.commit !== p.source.commit || planned.source.path !== p.source.path) {
       out.push(`${k}: compiled ${p.source.commit}:${p.source.path}, the plan located ${planned.source.commit}:${planned.source.path}`);
     }
-    if (!Object.hasOwn(BUILD_PROFILES, p.profile)) out.push(`${k}: profile '${p.profile}' is not a named profile`);
+    if (!Object.hasOwn(CLASSIFICATIONS, p.classification)) {
+      out.push(`${k}: classification '${p.classification}' is not a named classification`);
+    }
+    for (const a of p.attempts ?? []) {
+      if (!Object.hasOwn(BUILD_PROFILES, a.profile)) out.push(`${k}: profile '${a.profile}' is not a named profile`);
+    }
     const ran = chain.get(k);
     if (ran === undefined) { out.push(`${k}: no transcript holds the package that ran`); continue; }
     const ranSha = new Map(ran.map((m) => [m.name, sha256(m.bytes)]));
-    for (const m of p.modules) {
-      if (m.chainSha256 !== undefined && ranSha.get(m.name) !== m.chainSha256) {
-        out.push(`${k}: module ${m.name}'s recorded chain bytes are not the transcript's`);
+    for (const a of p.attempts ?? []) {
+      for (const m of a.modules) {
+        if (m.chainSha256 !== undefined && ranSha.get(m.name) !== m.chainSha256) {
+          out.push(`${k}: ${a.profile}: module ${m.name}'s recorded chain bytes are not the transcript's`);
+        }
+      }
+      const onChain = a.modules.filter((m) => m.chainSha256 !== undefined).map((m) => m.name).sort();
+      if (onChain.join() !== [...ranSha.keys()].sort().join()) {
+        out.push(`${k}: ${a.profile}: the reading's chain modules are not the package's (${onChain.length} vs ${ranSha.size})`);
       }
     }
-    const onChain = p.modules.filter((m) => m.chainSha256 !== undefined).map((m) => m.name).sort();
-    if (onChain.join() !== [...ranSha.keys()].sort().join()) {
-      out.push(`${k}: the reading's chain modules are not the package's (${onChain.length} vs ${ranSha.size})`);
+    for (const d of rederivePackage(p)) out.push(`${k}: ${d}`);
+  }
+  for (const k of located.keys()) if (!seenKeys.has(k)) out.push(`${k}: located in the plan, not in the reading`);
+  // Both rates, re-derived from the attempts; a figure that is not the attempts' is forged.
+  const want = verificationRates(reading.packages, (reading.notLocated ?? []).length);
+  for (const way of ['defaultOnly', 'defaultOrV6']) {
+    const got = reading.rates?.[way];
+    for (const [f, n] of Object.entries(want[way])) {
+      if (got?.[f] !== n) out.push(`rate ${way}.${f}: recorded ${got?.[f]}, the attempts say ${n}`);
     }
-    for (const d of rederive(p)) out.push(`${k}: ${d}`);
   }
   return out;
 }
+
+/** The two rates as one line each, for the CLI. */
+export const rateLines = (rates) => [
+  `verification rate, default only:   ${rates.defaultOnly.verified}/${rates.defaultOnly.located} located `
+    + `(${rates.defaultOnly.verified}/${rates.defaultOnly.entered} entered)`,
+  `verification rate, default or v6:  ${rates.defaultOrV6.verified}/${rates.defaultOrV6.located} located `
+    + `(${rates.defaultOrV6.verified}/${rates.defaultOrV6.entered} entered)`,
+];
+
+/** One line per attempt of a package, for the CLI. */
+const attemptLines = (p) => p.attempts.map((a) => `${p.storageId.slice(0, 10)}…@${p.version} ${a.profile} `
+  + `${a.outcome}: ${a.counts.byteEqual}/${a.counts.onChain} byte-equal, built ${a.counts.built}`
+  + `${a.build?.binaryVersions ? ` (bytecode v${a.build.binaryVersions.join(',')})` : ''}`
+  + `${a.build?.reason ? ` — ${a.build.reason}` : ''}`);
 
 // ── THE SELFTEST'S REAL-COMPILE FIXTURE ───────────────────────────────────────────────
 
@@ -210,7 +279,7 @@ async function recordFixture(sui, profile) {
     const staged = await stageTree(join(work, 'tree'), bundle, async () => null);
     const b = await buildPackage({ sui, packageDir: staged.packageDir, profile,
                                    home: join(work, 'home'), moveHome: join(work, 'move-home') });
-    if (!b.ok) { console.error(b.stderrTail); return 1; }
+    if (!b.ok) { console.error(publishableLog(b.stderrTail, { work, sui })); return 1; }
     writeAtomic(FIXTURE_EXPECTED, {
       note: 'The modules `sui move build` produced from ./tiny under the named profile, with the '
         + 'compiler named. Written by `node tools/chain/sui-source-verify.mjs --sui <sui> --record-fixture`.',
@@ -243,16 +312,22 @@ export async function main(argv = process.argv.slice(2)) {
     const reading = JSON.parse(readFileSync(READING, 'utf8'));
     const problems = checkReading(reading, plan);
     for (const p of reading.packages) {
-      const c = p.counts;
-      console.error(`${p.storageId.slice(0, 10)}…@${p.version} ${p.profile} ${p.outcome} `
-        + `${c.byteEqual}/${c.onChain} byte-equal (built ${c.built}) bundle ${p.bundle}`);
+      for (const l of attemptLines(p)) console.error(l);
+      console.error(`  => ${p.classification} (matched: ${p.matchedProfile ?? 'none'}), bundle ${p.bundle}`);
+    }
+    // The re-derived rates are printed, not the recorded ones: a forged figure shows as a
+    // PROBLEM below, and the line above it is what the attempts support.
+    for (const l of rateLines(verificationRates(reading.packages, (reading.notLocated ?? []).length))) {
+      console.error(l);
     }
     for (const p of problems) console.error(`PROBLEM: ${p}`);
     return problems.length ? 1 : 0;
   }
 
-  const profile = arg(argv, '--profile') ?? 'default';
-  if (argv.includes('--record-fixture')) return recordFixture(sui, profile);
+  // `--profile` chooses the fixture's profile only: a package is always compiled `default`
+  // first, and `v6` only on a mismatch, so a profile cannot be chosen per package.
+  if (argv.includes('--record-fixture')) return recordFixture(sui, arg(argv, '--profile') ?? 'default');
+  if (argv.includes('--profile')) { console.error('--profile applies to --record-fixture only'); return 2; }
   const cache = arg(argv, '--cache') ?? join(process.env.TMPDIR ?? tmpdir(), 'sui-src-cache');
   const gitCache = arg(argv, '--git-cache');
   const only = arg(argv, '--only');
@@ -266,7 +341,7 @@ export async function main(argv = process.argv.slice(2)) {
   for (const row of rows) {
     const chainModules = chain.get(keyOf(row));
     if (chainModules === undefined) throw new Error(`${keyOf(row)}: no transcript holds the package that ran`);
-    const r = await verifyRow({ row, plan, chainModules, cache, sui, profile, gitCache,
+    const r = await verifyRow({ row, plan, chainModules, cache, sui, gitCache,
                                 keep: argv.includes('--keep'),
                                 fetchDependencies: argv.includes('--fetch-dependencies') });
     r.compiler = version;
@@ -277,13 +352,16 @@ export async function main(argv = process.argv.slice(2)) {
                 memoryPeakBytes: peak?.peakBytes ?? null };
     }
     done.push(r);
-    const c = r.counts;
-    console.error(`${r.storageId.slice(0, 10)}…@${r.version} ${profile} ${r.outcome}: ${c.byteEqual}/${c.onChain} `
-      + `byte-equal, built ${c.built}${r.build.reason ? ` — ${r.build.reason}` : ''}`);
-    if (r.build.log) console.error(r.build.log);
+    for (const l of attemptLines(r)) console.error(l);
+    console.error(`  => ${r.classification} (matched: ${r.matchedProfile ?? 'none'}), bundle ${r.bundle}`);
+    for (const a of r.attempts) if (a.build.log) console.error(a.build.log);
   }
   const kept = (reading?.packages ?? []).filter((p) => !done.some((d) => keyOf(d) === keyOf(p)));
   const order = new Map(plan.packages.map((r, i) => [keyOf(r), i]));
+  const packages = [...kept, ...done].sort((a, b) => order.get(keyOf(a)) - order.get(keyOf(b)));
+  const notLocated = plan.packages.filter((r) => r.outcome !== 'located')
+    .map((r) => ({ storageId: r.storageId, version: r.version, planOutcome: r.outcome }));
+  const rates = verificationRates(packages, notLocated.length);
   const out = {
     format: VERIFY_FORMAT,
     measuredAt: new Date().toISOString(),
@@ -291,12 +369,16 @@ export async function main(argv = process.argv.slice(2)) {
     profiles: BUILD_PROFILES,
     rule: 'a module is verified only when its compiled bytes equal the bytes that ran; a package '
       + 'with any module not verified (or missing on either side, or a failed build) has its whole '
-      + 'bundle discarded',
-    packages: [...kept, ...done].sort((a, b) => order.get(keyOf(a)) - order.get(keyOf(b))),
-    notLocated: plan.packages.filter((r) => r.outcome !== 'located')
-      .map((r) => ({ storageId: r.storageId, version: r.version, planOutcome: r.outcome })),
+      + 'bundle discarded under that profile. Profile v6 is tried only after a default mismatch, '
+      + 'every attempt is kept, and the rate is stated both ways',
+    classifications: CLASSIFICATIONS,
+    rates,
+    notes: reading?.notes ?? [],
+    packages,
+    notLocated,
   };
   writeAtomic(READING, out);
+  for (const l of rateLines(rates)) console.error(l);
   return 0;
 }
 

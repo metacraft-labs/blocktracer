@@ -33,7 +33,8 @@
 //
 // A Sui package records no compiler version and no build settings, so the only honest
 // procedure is to compile with a NAMED profile, record which, and let the measured
-// verification rate say what that costs. `BUILD_PROFILES` holds exactly one today:
+// verification rate say what that costs. `BUILD_PROFILES` holds exactly two, tried in
+// `PROFILE_ORDER`:
 //
 //   default   `sui move build --build-env mainnet`: the compiler's own defaults, the
 //             package's Move.toml exactly as published, and its dependency graph resolved
@@ -44,9 +45,22 @@
 //             the result depend on whichever configuration the host happened to generate.
 //             The packages verified here all ran on mainnet.
 //
-// No other setting is tried. A package that does not reproduce under `default` is reported
-// as such; adding a profile is a decision to record, not a search to run until the bytes
-// match (a search over settings would eventually "verify" by construction).
+//   v6        `default` plus the environment variable `MOVE_BYTECODE_VERSION=6`, which the
+//             Move compiler reads to choose the bytecode version it writes. Packages
+//             published while the chain's framework wrote version 6 do not reproduce under a
+//             compiler that writes version 7 by default: every module then differs from the
+//             byte after the magic (the version word) onward. Tried ONLY for a package whose
+//             `default` build compiled and compared as a `mismatch` — never first, never
+//             after a verified build, and never after a build that failed or a module that
+//             went missing (those are not what a version word explains).
+//
+// Both attempts are kept in the package's result (`attempts`), so the `default` mismatch
+// stays on the record beside the `v6` verdict, and the reading states the verification
+// rate BOTH ways — `default` alone, and `default` or `v6` — so a second profile cannot
+// silently inflate the figure (`verificationRates`). No other setting is tried: adding a
+// profile is a decision to record, not a search to run until the bytes match (a search over
+// settings would eventually "verify" by construction). A package that still differs under
+// `v6` is classified (`CLASSIFICATIONS`), not searched further.
 //
 // ── THE BUILD TREE ────────────────────────────────────────────────────────────────────
 //
@@ -79,8 +93,11 @@ import { moveTomlDependencies, safeRepoPath } from './sui-source.mjs';
 
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
-/** The verification reading's own format tag. */
-export const VERIFY_FORMAT = 'blocktracer/sui-source-verify@1';
+/**
+ * The verification reading's own format tag. @2: each package records its `attempts` (one per
+ * profile tried) and its `classification`, and the reading states `rates` both ways.
+ */
+export const VERIFY_FORMAT = 'blocktracer/sui-source-verify@2';
 
 /** Per-module outcomes, closed. */
 export const MODULE_OUTCOMES = Object.freeze({
@@ -98,12 +115,48 @@ export const MODULE_OUTCOMES = Object.freeze({
 export const PACKAGE_PRECEDENCE = Object.freeze(
   ['build-failed', 'mismatch', 'missing-in-build', 'missing-on-chain', 'verified']);
 
-/** The named build profiles. See the header for why there is one. */
+/** The named build profiles. See the header for why there are two and when each runs. */
 export const BUILD_PROFILES = Object.freeze({
   default: Object.freeze({
     args: Object.freeze(['--build-env', 'mainnet']),
+    env: Object.freeze({}),
     description: 'compiler defaults; Move.toml as published; dependencies resolved for Sui mainnet',
+    tried: 'always',
   }),
+  v6: Object.freeze({
+    args: Object.freeze(['--build-env', 'mainnet']),
+    env: Object.freeze({ MOVE_BYTECODE_VERSION: '6' }),
+    description: 'default, writing Move bytecode version 6',
+    tried: 'only when the default build compiled and its comparison is a mismatch',
+  }),
+});
+
+/** The order profiles are tried in; each after the first only on the previous one's mismatch. */
+export const PROFILE_ORDER = Object.freeze(['default', 'v6']);
+
+/**
+ * What a package's attempts amount to, closed. Decided by `classify`, in this order:
+ *
+ *   verified                    the `default` build reproduces every module
+ *   verified-v6                 `default` was a mismatch and the `v6` build reproduces every module
+ *   not-reproduced-named-address-0x0
+ *                               a built module names itself at 0x0 where the module that ran
+ *                               names its published address: the package's Move.toml binds its
+ *                               own named address to 0x0, and the self address is part of every
+ *                               module's bytes, so no compiler setting can reproduce it
+ *   not-reproduced-compiler-era `v6` wrote bytecode version 6 (the chain's) and the lengths or
+ *                               bytes still differ: the package came from an older compiler
+ *   not-reproduced              anything else (a failed build, a missing module, a `default`
+ *                               mismatch whose `v6` build did not write version 6)
+ *
+ * Only the two `verified*` classifications keep the bundle.
+ */
+export const CLASSIFICATIONS = Object.freeze({
+  verified: 'reproduced under the default profile',
+  'verified-v6': 'not reproduced under default; reproduced under v6',
+  'not-reproduced-named-address-0x0': 'not reproduced (named address 0x0): the build names the package at 0x0, the chain at its published address',
+  'not-reproduced-compiler-era': 'not reproduced (compiler era): v6 writes the chain\'s bytecode version and the modules still differ',
+  'not-reproduced': 'not reproduced',
 });
 
 /** The compiler's time bound per build, below the 600 s a unit is given. */
@@ -317,6 +370,8 @@ export async function buildPackage({ sui, packageDir, profile = 'default', home,
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
+    // The profile's own variables last, so nothing above can override them.
+    ...p.env,
   };
   const t0 = Date.now();
   const r = await runImpl(sui, args, { cwd: packageDir, env, timeoutMs });
@@ -328,8 +383,34 @@ export async function buildPackage({ sui, packageDir, profile = 'default', home,
     : [];
   const stderrTail = `${r.stdout ?? ''}${r.stderr ?? ''}`.split('\n').slice(-40).join('\n');
   return { ok: r.code === 0 && modules.length > 0, argv: ['sui', ...args.slice(0, 2), '--path', '<package>', ...p.args],
-           ms, exitCode: r.code, signal: r.signal ?? null, stderrTail, modules, packageName: name };
+           env: { ...p.env }, ms, exitCode: r.code, signal: r.signal ?? null, stderrTail, modules, packageName: name };
 }
+
+/**
+ * A compiler log fit for a published reading. The log names the scratch directory and the
+ * compiler binary's host path (a failed process's message repeats its command line), so both
+ * are replaced, by `<build>` and `sui`. And the CLI, finding no client configuration in its
+ * scratch HOME, generates one with a fresh keypair and prints that key's address and SECRET
+ * RECOVERY PHRASE: the key is throwaway and lives only in scratch, but a recovery phrase is
+ * never published, so those lines are dropped.
+ */
+export function publishableLog(text, { work, sui }) {
+  let out = String(text);
+  if (work) out = out.split(work).join('<build>');
+  if (sui) out = out.split(sui).join('sui');
+  return out.split('\n')
+    .filter((l) => !SECRET_LINE.test(l))
+    .join('\n');
+}
+
+/**
+ * A line that carries, or announces, key material: the CLI's "Generated new keypair" and
+ * "Secret Recovery Phrase" lines, a bracketed list of 12 to 24 lowercase words (the shape the
+ * CLI prints a BIP-39 phrase in, should its wording change), and an encoded Sui private key
+ * (`suiprivkey1…`, the keystore's export form). `publishableLog` drops such lines, and the
+ * offline check refuses a reading that still holds one.
+ */
+export const SECRET_LINE = /recovery phrase|generated new keypair|mnemonic|suiprivkey1|\[\s*(?:[a-z]+\s+){11,23}[a-z]+\s*\]/i;
 
 /** The default process seam: run `file` with stdin closed and a deadline. */
 export function runProcess(file, args, { cwd, env, timeoutMs }) {
@@ -396,17 +477,93 @@ export async function verifyBundle({ bundle, chainModules, resolveLocal = async 
     }
     const b = await buildPackage({ sui, packageDir: staged.packageDir, profile, runImpl, timeoutMs,
                                    home: join(work, 'home'), moveHome: moveHome ?? join(work, 'move-home') });
-    const build = { ran: true, argv: b.argv, ms: b.ms, exitCode: b.exitCode, signal: b.signal,
-                    packageName: b.packageName, modulesBuilt: b.modules.length };
+    // The bytecode versions the build wrote, read from the modules themselves: what `v6`
+    // is classified by (see `classify`), and recorded because the built bytes are not.
+    const binaryVersions = [...new Set(b.modules.map((m) => selfOf(m.bytes)?.binaryVersion ?? null))]
+      .sort((x, y) => (x ?? -1) - (y ?? -1));
+    const build = { ran: true, argv: b.argv, env: b.env, ms: b.ms, exitCode: b.exitCode, signal: b.signal,
+                    packageName: b.packageName, modulesBuilt: b.modules.length, binaryVersions };
     if (!b.ok) {
       return { profile, ...packageVerdict(buildFailedRows(chainModules)),
-               build: { ...build, reason: 'the compiler failed or produced no module', log: b.stderrTail },
+               build: { ...build, reason: 'the compiler failed or produced no module',
+                        log: publishableLog(b.stderrTail, { work, sui }) },
                dependencies };
     }
     return { profile, ...packageVerdict(compareModules(chainModules, b.modules)), build, dependencies };
   } finally {
+    // The scratch HOME holds the client configuration and keystore the CLI generates on its
+    // first run, with a fresh private key. Nothing reads it afterwards, so it goes even when
+    // `keep` asks for the build tree to stay.
+    rmSync(join(work, 'home'), { recursive: true, force: true });
     if (!keep) rmSync(work, { recursive: true, force: true });
   }
+}
+
+/** The all-zero address a Move.toml's `name = "0x0"` binds a package to before publication. */
+export const ZERO_ADDRESS = `0x${'0'.repeat(64)}`;
+
+/**
+ * A package's classification from its attempts (`[{ profile, outcome, modules, build }]`, in
+ * the order tried). See `CLASSIFICATIONS` for the order the rules are applied in. Reads only
+ * recorded fields — module outcomes, the self-address diagnosis on mismatching rows, and the
+ * bytecode versions a build wrote — so a committed reading re-derives it offline.
+ */
+export function classify(attempts) {
+  const hit = attempts.find((a) => a.outcome === 'verified');
+  if (hit) return hit.profile === 'default' ? 'verified' : `verified-${hit.profile}`;
+  const zeroSelf = attempts.some((a) => a.modules.some((m) => m.outcome === 'mismatch'
+    && m.selfAddress?.built === ZERO_ADDRESS && m.selfAddress?.chain !== ZERO_ADDRESS));
+  if (zeroSelf) return 'not-reproduced-named-address-0x0';
+  const v6 = attempts.find((a) => a.profile === 'v6');
+  if (v6 && v6.outcome === 'mismatch' && v6.build?.ran
+      && JSON.stringify(v6.build.binaryVersions) === '[6]') return 'not-reproduced-compiler-era';
+  return 'not-reproduced';
+}
+
+/** The package-level fields that follow from its attempts. */
+function packageOf(attempts) {
+  const matched = attempts.find((a) => a.outcome === 'verified');
+  return {
+    matchedProfile: matched ? matched.profile : null,
+    classification: classify(attempts),
+    outcome: attempts[attempts.length - 1].outcome,
+    bundle: matched ? 'verified' : 'discarded',
+  };
+}
+
+/**
+ * Verify one located bundle under the profiles in `PROFILE_ORDER`: `default` first, and the
+ * next profile only when the previous one compiled and compared as a `mismatch`. Takes
+ * `verifyBundle`'s arguments except `profile`. Returns
+ * `{ attempts: [verdict…], matchedProfile, classification, outcome, bundle }`, every attempt
+ * kept, so a `default` mismatch stays in the result beside the `v6` verdict.
+ */
+export async function verifyPackage(args) {
+  if (Object.hasOwn(args, 'profile')) throw new Error('verifyPackage chooses its own profiles');
+  const attempts = [];
+  for (const profile of PROFILE_ORDER) {
+    const prev = attempts[attempts.length - 1];
+    if (prev !== undefined && prev.outcome !== 'mismatch') break;
+    attempts.push(await verifyBundle({ ...args, profile }));
+  }
+  return { attempts, ...packageOf(attempts) };
+}
+
+/**
+ * The verification rate, both ways, over a reading's packages: how many verify under
+ * `default` alone, and how many under `default` or `v6`, each out of the located packages
+ * and out of every package entered (`entered` = located + the plan's not-located ones).
+ */
+export function verificationRates(packages, notLocatedCount) {
+  const located = packages.length;
+  const entered = located + notLocatedCount;
+  const defaultOnly = packages.filter((p) => p.attempts?.[0]?.profile === 'default'
+    && p.attempts[0].outcome === 'verified').length;
+  const defaultOrV6 = packages.filter((p) => (p.attempts ?? []).some((a) => a.outcome === 'verified')).length;
+  return {
+    defaultOnly: { verified: defaultOnly, located, entered },
+    defaultOrV6: { verified: defaultOrV6, located, entered },
+  };
 }
 
 /**
@@ -432,6 +589,51 @@ export function rederive(pkg) {
   }
   if (pkg.modules.some((r) => r.displayable !== v.modules[0].displayable)) {
     diffs.push('a module\'s displayable flag disagrees with its bundle');
+  }
+  return diffs;
+}
+
+/**
+ * Re-derive a recorded package (`{ attempts, matchedProfile, classification, outcome, bundle }`)
+ * offline: every attempt from its hashes (`rederive`), the order the profiles were tried in
+ * (`default` first; each later one only after a `mismatch`; none after a verified one), and the
+ * package-level fields from the attempts. Returns the sentences that differ.
+ */
+export function rederivePackage(pkg) {
+  const diffs = [];
+  const attempts = pkg.attempts;
+  if (!Array.isArray(attempts) || attempts.length === 0) return ['the package records no attempt'];
+  attempts.forEach((a, i) => {
+    if (a.profile !== PROFILE_ORDER[i]) {
+      diffs.push(`attempt ${i + 1}: profile '${a.profile}', the order says '${PROFILE_ORDER[i] ?? 'none'}'`);
+    }
+    if (i > 0 && attempts[i - 1].outcome !== 'mismatch') {
+      diffs.push(`attempt ${i + 1} (${a.profile}) ran after a ${attempts[i - 1].outcome}; it runs only after a mismatch`);
+    }
+    for (const d of rederive(a)) diffs.push(`${a.profile}: ${d}`);
+    if (a.build?.ran) {
+      const env = BUILD_PROFILES[a.profile]?.env;
+      if (env && JSON.stringify(a.build.env ?? {}) !== JSON.stringify(env)) {
+        diffs.push(`${a.profile}: built with env ${JSON.stringify(a.build.env)}, the profile's is ${JSON.stringify(env)}`);
+      }
+      // The recorded versions are a measurement (the built bytes are not committed), but a
+      // mismatching module's own diagnosis names the version it was built at, and the two
+      // must agree.
+      const named = [...new Set(a.modules.filter((m) => m.binaryVersion).map((m) => m.binaryVersion.built))];
+      const omitted = named.filter((v) => !(a.build.binaryVersions ?? []).includes(v));
+      if (omitted.length) {
+        diffs.push(`${a.profile}: modules were built at version ${omitted.join(', ')}, which the build's `
+          + `recorded versions [${a.build.binaryVersions ?? 'none'}] omit`);
+      }
+    }
+  });
+  const last = attempts[attempts.length - 1];
+  if (last.outcome === 'mismatch' && attempts.length < PROFILE_ORDER.length) {
+    diffs.push(`the last attempt (${last.profile}) is a mismatch, and ${PROFILE_ORDER[attempts.length]} was not tried`);
+  }
+  const want = packageOf(attempts);
+  for (const [k, v] of Object.entries(want)) {
+    if (pkg[k] !== v) diffs.push(`${k}: recorded ${pkg[k]}, its attempts say ${v}`);
   }
   return diffs;
 }

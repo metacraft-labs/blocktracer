@@ -37,8 +37,11 @@
 //   §11 source verification: compiled modules against the bytes that ran, per module and per
 //       package; a mismatch discards the whole bundle (with a matching bundle in the same run
 //       as its control); a flipped chain byte turns a verified module into a mismatch; the
-//       build tree is the plan's files and same-commit local dependencies, under the one
-//       named build profile. Its real-compile arms (§11b) run only when SUI_BIN names a `sui`
+//       build tree is the plan's files and same-commit local dependencies, under two named
+//       build profiles: `v6` (bytecode version 6) is tried only after a `default` mismatch,
+//       both attempts are kept, the rate is stated both ways and re-derived (a forged figure
+//       is caught), and a package `v6` still does not reproduce is classified (compiler era;
+//       named address 0x0). Its real-compile arms (§11b) run only when SUI_BIN names a `sui`
 //       binary, are counted apart, and otherwise report NOT MEASURED
 //
 // §9's inputs, and why each is what it is. No mock: the package bytes are the committed
@@ -110,7 +113,8 @@ import {
 } from './lib/sui-source.mjs';
 import { enteredIdentities, PLAN, planFor, replan } from './sui-source-plan.mjs';
 import {
-  BUILD_PROFILES, compareModules, localDependencyPath, packageVerdict, rederive, suiVersion, verifyBundle,
+  BUILD_PROFILES, CLASSIFICATIONS, compareModules, localDependencyPath, packageVerdict, PROFILE_ORDER, rederive,
+  publishableLog, rederivePackage, suiVersion, verificationRates, verifyBundle, verifyPackage, ZERO_ADDRESS,
 } from './lib/sui-verify.mjs';
 import {
   checkReading, FIXTURE_DIR, FIXTURE_EXPECTED, fixtureBundle, READING as VERIFY_READING,
@@ -948,16 +952,141 @@ test('§11 source verification: compiled modules against the bytes that ran');
      (() => { try { localDependencyPath('a', '../../x'); return false; } catch { return true; } })()
      && localDependencyPath('crates/fw/sui', '../move-stdlib') === 'crates/fw/move-stdlib');
 
-  // The profile is named, recorded, and the only one.
-  ck('the build runs under the one named profile, `default`, whose argv names the mainnet '
-     + 'environment and nothing else, and records it',
-     Object.keys(BUILD_PROFILES).join() === 'default'
+  // The profiles are named, recorded, and exactly two.
+  ck('the build runs under a named profile, recorded: `default`, whose argv names the mainnet '
+     + 'environment and nothing else, and `v6`, which is `default`\'s argv plus '
+     + 'MOVE_BYTECODE_VERSION=6 and nothing else — no third profile',
+     Object.keys(BUILD_PROFILES).join() === 'default,v6' && PROFILE_ORDER.join() === 'default,v6'
      && same.calls[0].args.slice(0, 2).join(' ') === 'move build'
      && same.calls[0].args.slice(-2).join(' ') === '--build-env mainnet'
-     && same.v.build.argv.join(' ') === 'sui move build --path <package> --build-env mainnet');
+     && same.v.build.argv.join(' ') === 'sui move build --path <package> --build-env mainnet'
+     && JSON.stringify(BUILD_PROFILES.v6.args) === JSON.stringify(BUILD_PROFILES.default.args)
+     && JSON.stringify(BUILD_PROFILES.default.env) === '{}'
+     && JSON.stringify(BUILD_PROFILES.v6.env) === '{"MOVE_BYTECODE_VERSION":"6"}');
   ck('CONTROL: an unnamed profile is refused, not built',
      await verifyBundle({ bundle: memBundle('p', { 'Move.toml': toml('Std') }), chainModules: std25,
                           sui: 'x', scratch, profile: 'O3' }).then(() => false, (e) => /not a build profile/.test(e.message)));
+
+  // ── The second profile, `v6`: tried only after a `default` mismatch ──────────────────
+  // A stub that answers per profile: `byEnv(env)` returns the modules (and exit code) the
+  // "compiler" writes for that environment, and every call's environment is kept.
+  const stubByEnv = (byEnv) => {
+    const calls = [];
+    const runImpl = async (file, args, opts) => {
+      const dir = args[args.indexOf('--path') + 1];
+      calls.push({ args, env: { ...opts.env } });
+      const { emit, code = 0 } = byEnv(opts.env);
+      const name = /name = "([^"]+)"/.exec(readFileSync(join(dir, 'Move.toml'), 'utf8'))[1];
+      const out = join(dir, 'build', name, 'bytecode_modules');
+      mkdirSync(out, { recursive: true });
+      for (const m of emit) writeFileSync(join(out, `${m.name}.mv`), m.bytes);
+      return { code, signal: null, stdout: '', stderr: code ? 'error[E01001]: planted' : '' };
+    };
+    return { runImpl, calls };
+  };
+  const vp = async (byEnv, chain = std25) => {
+    const s = stubByEnv(byEnv);
+    const r = await verifyPackage({ bundle: memBundle('p', { 'Move.toml': toml('Std') }), chainModules: chain,
+                                    sui: '/nonexistent/sui', scratch, runImpl: s.runImpl });
+    return { r, calls: s.calls };
+  };
+  const isV6 = (env) => env.MOVE_BYTECODE_VERSION === '6';
+  // Byte 4 is the low byte of the version word after the magic (a1 1c eb 0b); the chain's
+  // 0x1@4 modules are version 6, so this makes the bytes a version-7 compiler would start with.
+  const asVersion = (mods, v) => mods.map((m) => { const b = Buffer.from(m.bytes); b[4] = v; return { name: m.name, bytes: b }; });
+  // Version-6 bytes that are not the chain's: two modules' bytes exchanged, so each still
+  // decodes (and names version 6) and neither is the module that ran under its name.
+  const crossed = (mods) => mods.map((m, i) => (i < 2 ? { name: m.name, bytes: mods[1 - i].bytes } : m));
+  const argvOf = (c) => c.args.map((a, i) => (c.args[i - 1] === '--path' ? '<package>' : a)).join(' ');
+
+  const v6Ctl = await vp(() => ({ emit: std25 }));
+  ck('CONTROL: a package `default` verifies is compiled once — `v6` is not tried — and records '
+     + 'one attempt, matched by `default`, classified `verified`',
+     v6Ctl.calls.length === 1 && v6Ctl.r.attempts.length === 1 && v6Ctl.r.matchedProfile === 'default'
+     && v6Ctl.r.classification === 'verified' && v6Ctl.r.bundle === 'verified'
+     && v6Ctl.calls[0].env.MOVE_BYTECODE_VERSION === undefined);
+  const v6Hit = await vp((env) => ({ emit: isV6(env) ? std25 : swapped }));
+  ck('after a `default` mismatch, `v6` is tried second with MOVE_BYTECODE_VERSION=6 and the same '
+     + 'argv; the `default` mismatch stays in the result as attempt 1 (bundle discarded), and the '
+     + 'package is matched by `v6`, classified `verified-v6`, its bundle kept',
+     v6Hit.calls.length === 2 && v6Hit.calls[0].env.MOVE_BYTECODE_VERSION === undefined
+     && v6Hit.calls[1].env.MOVE_BYTECODE_VERSION === '6'
+     && argvOf(v6Hit.calls[0]) === argvOf(v6Hit.calls[1])
+     && v6Hit.r.attempts.map((a) => `${a.profile}:${a.outcome}:${a.bundle}`).join()
+       === 'default:mismatch:discarded,v6:verified:verified'
+     && v6Hit.r.matchedProfile === 'v6' && v6Hit.r.classification === 'verified-v6'
+     && v6Hit.r.bundle === 'verified' && v6Hit.r.attempts[1].build.env.MOVE_BYTECODE_VERSION === '6');
+  const [v6Failed, v6Lacking] = await Promise.all([
+    vp(() => ({ emit: [], code: 1 })), vp(() => ({ emit: std25.slice(1) }))]);
+  ck('`v6` is not tried after a `default` build that failed or a module missing from the build — '
+     + 'only a mismatch is what a version word explains — and both are `not-reproduced`',
+     v6Failed.calls.length === 1 && v6Failed.r.attempts.length === 1 && v6Failed.r.classification === 'not-reproduced'
+     && v6Lacking.calls.length === 1 && v6Lacking.r.attempts[0].outcome === 'missing-in-build'
+     && v6Lacking.r.classification === 'not-reproduced' && v6Lacking.r.bundle === 'discarded');
+
+  // Compiler era: the chain's 0x1@4 is version 6. `default` writes version 7; `v6` writes 6
+  // and the bytes still differ (two modules exchanged), which is the classification's whole rule.
+  const era = await vp((env) => ({ emit: isV6(env) ? crossed(std4) : asVersion(std4, 7) }), std4);
+  ck(`COMPILER ERA: \`default\` writes version 7 against the chain's 6 (a mismatch from byte 4); `
+     + '`v6` writes version 6 and the modules still differ — recorded as '
+     + `\`${era.r.classification}\`, both attempts kept, bundle ${era.r.bundle}`,
+     era.r.attempts.length === 2 && era.r.attempts[0].outcome === 'mismatch'
+     && era.r.attempts[0].modules.every((m) => m.firstDifference === 4 && m.binaryVersion?.built === 7)
+     && JSON.stringify(era.r.attempts[0].build.binaryVersions) === '[7]'
+     && era.r.attempts[1].outcome === 'mismatch' && JSON.stringify(era.r.attempts[1].build.binaryVersions) === '[6]'
+     && era.r.attempts[1].modules.every((m) => m.binaryVersion === undefined)
+     && era.r.classification === 'not-reproduced-compiler-era' && era.r.matchedProfile === null
+     && era.r.bundle === 'discarded');
+  const eraCtl = await vp(() => ({ emit: asVersion(std4, 7) }), std4);
+  ck('CONTROL: a `v6` build that still writes version 7 is NOT the compiler era (the setting did not '
+     + `take): \`${eraCtl.r.classification}\``,
+     eraCtl.r.attempts.length === 2 && JSON.stringify(eraCtl.r.attempts[1].build.binaryVersions) === '[7]'
+     && eraCtl.r.classification === 'not-reproduced');
+
+  // Named address 0x0: deepbook@2's modules as they ran, with their self address rewritten to
+  // 0x0 — what a Move.toml binding the package's own name to "0x0" compiles to.
+  const deepbook = enteredIdentities().entries.find((e) => e.pkg.storageId.startsWith('0xcaf6ba05')
+    && e.pkg.version === 2).pkg;
+  const dbChain = deepbook.modules.map((m) => ({ name: m.name, bytes: m.bytes }));
+  const selfBytes = Buffer.from(deepbook.storageId === deepbook.originalId ? deepbook.storageId.slice(2)
+    : deepbook.originalId.slice(2), 'hex');
+  const atZero = (mods) => mods.map((m) => {
+    const b = Buffer.from(m.bytes);
+    for (let i = b.indexOf(selfBytes); i >= 0; i = b.indexOf(selfBytes, i + 32)) b.fill(0, i, i + 32);
+    return { name: m.name, bytes: b };
+  });
+  const zero = await vp((env) => ({ emit: isV6(env) ? atZero(dbChain) : asVersion(atZero(dbChain), 7) }), dbChain);
+  ck(`NAMED ADDRESS 0x0: deepbook@2 built at self address 0x0 under both profiles (\`v6\` writing `
+     + `version 6) is \`${zero.r.classification}\`, ahead of the compiler era — no compiler setting `
+     + 'changes a self address',
+     zero.r.attempts.length === 2 && JSON.stringify(zero.r.attempts[1].build.binaryVersions) === '[6]'
+     && zero.r.attempts[1].modules.some((m) => m.selfAddress?.built === ZERO_ADDRESS)
+     && zero.r.classification === 'not-reproduced-named-address-0x0' && zero.r.bundle === 'discarded');
+
+  // The rate, both ways, over these four: `default` verifies 1, `default` or `v6` verifies 2.
+  const four = [v6Ctl.r, v6Hit.r, era.r, zero.r];
+  const rates4 = verificationRates(four, 3);
+  ck('the verification rate is stated both ways — default only 1/4 located (1/7 entered), '
+     + `default or v6 2/4 (2/7) — got ${JSON.stringify(rates4)}`,
+     JSON.stringify(rates4) === JSON.stringify({ defaultOnly: { verified: 1, located: 4, entered: 7 },
+                                                 defaultOrV6: { verified: 2, located: 4, entered: 7 } }));
+  ck('a package result re-derives offline from its attempts: the order tried, each attempt from its '
+     + 'hashes, the profile that matched and the classification',
+     four.every((r) => rederivePackage(r).length === 0)
+     && Object.keys(CLASSIFICATIONS).includes(era.r.classification));
+  const v6AfterOk = JSON.parse(JSON.stringify(v6Ctl.r));
+  v6AfterOk.attempts.push({ ...JSON.parse(JSON.stringify(v6Ctl.r.attempts[0])), profile: 'v6' });
+  v6AfterOk.matchedProfile = 'default';
+  ck('CONTROL: a recorded `v6` attempt after a `default` that verified is caught (v6 runs only after a mismatch)',
+     rederivePackage(v6AfterOk).some((d) => /ran after a verified; it runs only after a mismatch/.test(d)));
+  const relabelled = JSON.parse(JSON.stringify(era.r));
+  relabelled.classification = 'not-reproduced';
+  const promoted = JSON.parse(JSON.stringify(v6Hit.r));
+  promoted.matchedProfile = 'default'; promoted.classification = 'verified';
+  ck('CONTROL: a classification rewritten (compiler era → not-reproduced), and a `v6` match '
+     + 'relabelled as `default`, are each caught by the attempts',
+     rederivePackage(relabelled).some((d) => /classification: recorded not-reproduced, its attempts say not-reproduced-compiler-era/.test(d))
+     && rederivePackage(promoted).some((d) => /matchedProfile: recorded default, its attempts say v6/.test(d)));
 
   // A recorded verdict re-derives from its hashes; a planted one does not.
   const recorded = { ...mismatching.v };
@@ -978,10 +1107,50 @@ test('§11 source verification: compiled modules against the bytes that ran');
      + `(${reading?.packages.length ?? 0} package(s); ${problems.length} problem(s)`
      + `${problems.length ? `: ${problems[0]}` : ''})`, reading !== null && problems.length === 0);
   const forged = reading === null ? null : JSON.parse(JSON.stringify(reading));
-  const forgedRow = forged?.packages.find((p) => p.modules.some((m) => m.chainSha256));
-  if (forgedRow) forgedRow.modules.find((m) => m.chainSha256).chainSha256 = '0'.repeat(64);
+  const forgedRow = forged?.packages.find((p) => p.attempts[0].modules.some((m) => m.chainSha256));
+  if (forgedRow) forgedRow.attempts[0].modules.find((m) => m.chainSha256).chainSha256 = '0'.repeat(64);
   ck('CONTROL: a reading whose recorded chain hash is not the transcript\'s is caught',
      forged !== null && checkReading(forged, planNow).some((d) => /recorded chain bytes are not the transcript's/.test(d)));
+  // Both rates are in the committed reading, and the offline check re-derives each.
+  const r0 = reading?.rates;
+  ck(`the committed reading states the rate both ways — default only ${r0?.defaultOnly?.verified}/`
+     + `${r0?.defaultOnly?.located}, default or v6 ${r0?.defaultOrV6?.verified}/${r0?.defaultOrV6?.located} — `
+     + 'and both equal what its attempts give',
+     reading !== null && JSON.stringify(r0)
+       === JSON.stringify(verificationRates(reading.packages, reading.notLocated.length)));
+  const forgeRate = (way) => {
+    const f = JSON.parse(JSON.stringify(reading));
+    f.rates[way].verified += 1;
+    return checkReading(f, planNow);
+  };
+  ck('CONTROL: a reading whose `default only` rate is raised by one is caught',
+     reading !== null && forgeRate('defaultOnly').some((d) => /^rate defaultOnly\.verified: recorded/.test(d)));
+  ck('CONTROL: a reading whose `default or v6` rate is raised by one is caught',
+     reading !== null && forgeRate('defaultOrV6').some((d) => /^rate defaultOrV6\.verified: recorded/.test(d)));
+  const subset = reading === null ? null : JSON.parse(JSON.stringify(reading));
+  if (subset) { subset.packages.pop(); subset.notLocated.pop(); subset.rates = verificationRates(subset.packages, subset.notLocated.length); }
+  ck('CONTROL: a reading whose rates are consistent but taken over a subset (a located package '
+     + 'dropped, a not-located row dropped) is caught: the denominators are the plan\'s',
+     subset !== null && checkReading(subset, planNow).some((d) => /located in the plan, not in the reading/.test(d))
+     && checkReading(subset, planNow).some((d) => /not-located packages are not the plan's/.test(d)));
+  const leakyWith = (log) => {
+    const f = JSON.parse(JSON.stringify(reading));
+    f.packages[0].attempts[0].build.log = log;
+    return checkReading(f, planNow);
+  };
+  ck('CONTROL: a reading whose build log carries a host path mid-line (a failed command line), a '
+     + 'cgroup path, the throwaway client key\'s recovery phrase (by its label or by its bracketed '
+     + '12-word shape) or an encoded private key, is caught — and a log scrubbed by '
+     + '`publishableLog` is not',
+     reading !== null
+     && leakyWith('Command failed: /home/someone/bin/sui move build').some((d) => /contains a host path/.test(d))
+     && leakyWith('  secret recovery phrase : [a b c]').some((d) => /recovery phrase/.test(d))
+     && leakyWith(`[${'abandon '.repeat(11)}about]`).some((d) => /key material/.test(d))
+     && leakyWith(`exported ${'suiprivkey1'}qq0000`).some((d) => /key material/.test(d))
+     && leakyWith('memory.peak of user.slice/user-1000.slice/x').some((d) => /cgroup path/.test(d))
+     && leakyWith(publishableLog('Command failed: /home/someone/bin/sui move build\n'
+       + '  secret recovery phrase : [a b c]\nCreated "/w/x/home/.sui/client.yaml"',
+     { work: '/w/x', sui: '/home/someone/bin/sui' })).length === 0);
   rmSync(scratch, { recursive: true, force: true });
 }
 
@@ -1038,8 +1207,8 @@ let realFailed = 0;
 
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 123) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 123 — a case was added, removed or skipped.`);
+if (asserted !== 138) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 138 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);
