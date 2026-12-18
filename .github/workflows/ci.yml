@@ -994,7 +994,7 @@ jobs:
         run: node tools/chain/yield-method-selftest.mjs
 
       - name: Does the committed `.ct` corpus census refuse a corpus that moved?
-        # 20 arms on every host. The actual Git-index census checks that the
+        # 22 arms on every host. The actual Git-index census checks that the
         # committed population stays zero. Disposable Git-index headers exercise
         # classification, and explicit non-empty comparison inputs exercise
         # every detector without pretending a header is a readable container.

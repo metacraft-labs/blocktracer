@@ -149,17 +149,26 @@ export function askReader(reader, abs) {
  * workspace. A different workspace's build must never grade this corpus just
  * because it happens to live above this checkout on one developer's machine.
  * Without a workspace marker, retain the ordinary immediate-sibling layout.
+ *
+ * `ceiling` stops the search for a workspace marker at that directory, the way
+ * GIT_CEILING_DIRECTORIES stops git's repository discovery
+ * (https://git-scm.com/docs/git#Documentation/git.txt-codeGITCEILINGDIRECTORIEScode).
+ * The selftest builds its fixture trees under the temporary directory, and a
+ * temporary directory placed inside a workspace checkout (as agent hosts do, to
+ * keep scratch data on disk) would otherwise lend every fixture that workspace's
+ * marker, so a "standalone" fixture would not be standalone.
  */
-export function findReader(root = REPO_ROOT) {
+export function findReader(root = REPO_ROOT, { ceiling = null } = {}) {
   if (process.env.CT_PRINT && existsSync(process.env.CT_PRINT)) return process.env.CT_PRINT;
   const start = resolve(root);
+  const stop = ceiling === null ? null : resolve(ceiling);
   let boundary = dirname(start);
   for (let dir = start;; dir = dirname(dir)) {
     if (existsSync(join(dir, 'repro-workspace.toml'))) {
       boundary = dir;
       break;
     }
-    if (dirname(dir) === dir) break;
+    if (dir === stop || dirname(dir) === dir) break;
   }
   for (let dir = start;; dir = dirname(dir)) {
     const p = join(dir, 'codetracer-trace-format-nim', 'ct-print');
