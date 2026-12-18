@@ -1246,7 +1246,8 @@ jobs:
         run: node tools/chain/classification-selftest.mjs
 
       - name: Does the Aptos producer state its chain's facts and refuse a broken window?
-        # 104 assertions, host-independent: every arm is offline and needs only node.
+        # 134 assertions, host-independent: every arm is offline and needs only node (the
+        # fetch phase's arms run against a stub upstream on loopback).
         #
         # The Aptos producer's identity, ordering and prestate declarations, its fee as
         # gas used × unit price in octas with the storage refund as its own signed entry,
@@ -1263,7 +1264,10 @@ jobs:
         # windows' selection rule (five targets from a fixed head, the exact first-block
         # search, the window census), with the pinned windows held to the committed
         # measurement's bracketing headers and a one-block shift refused, and the pin's
-        # expected dominant variable left undeclared rather than copied from Sui's. Recorded rows,
+        # expected dominant variable left undeclared rather than copied from Sui's; and the
+        # fetch phase: the record proxy's pacer, its jittered backoff on a 429 and a 5xx, its
+        # total-wait ceiling, a restart served from the cache, the module reads derived from
+        # the CLI's state keys, the per-window progress file and the disk floor. Recorded rows,
         # and compiling published source, need a container or the aptos CLI and are run by
         # `just aptos-capture` from the committed transcript.
         run: node tools/chain/aptos-producer-selftest.mjs

@@ -3,7 +3,8 @@
 //
 //   node tools/chain/aptos-producer-selftest.mjs
 //
-// Offline and toolchain-free: no network, no recorder, no `ct-print`, no aptos CLI.
+// Offline and toolchain-free: no network (§10's stub upstream is on loopback), no recorder,
+// no `ct-print`, no aptos CLI.
 // Everything is driven from literals shaped exactly as Aptos's REST API (`/v1/blocks/
 // by_height/{h}?with_transactions=true`) and `aptos move replay` write them — field names
 // and nesting copied from mainnet block 1,158,421,321 read on 2026-11-03. A row WITH a
@@ -39,12 +40,22 @@
 //       evidence (`measurements/aptos-yield-windows.json`), with a one-block shift as the
 //       control, and the pin's expectation, which is undeclared rather than copied from
 //       another chain's. The live reading is `node tools/chain/aptos-yield-windows.mjs`
+//   §10 the fetch phase (`aptos-rest-transcript.mjs` record mode, `lib/aptos-fetch.mjs`)
+//       against a STUB upstream on loopback (its header says why): the pacer's rate, a 429
+//       retried after growing jittered waits, `retry-after`, 5xx counted apart, another 4xx
+//       kept as an answer, the total-wait ceiling failing loudly, a restart served from the
+//       cache, the module reads derived from the CLI's state keys (held to the committed
+//       capture), the per-window progress file, and the disk floor
 //
 // Every arm that asserts a refusal or a distinction has a control beside it that takes
 // the other branch, so the arm measures the rule and not the fixture
 // (spec/Testing/Verification-Harness-Traps.md).
 
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:http';
+import { performance } from 'node:perf_hooks';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -56,8 +67,10 @@ import {
 import { derivedRecordingId } from './lib/aptos-rest.mjs';
 import { ACQUISITION_FORMAT, REPLAY_MISMATCH, main as produce } from './produce-aptos-snapshot.mjs';
 import {
-  decodeBody, encodeBody, isTipDependent, requestKey, startTranscriptServer,
+  backoffDelay, createPacer, decodeBody, encodeBody, isTipDependent, requestKey, retryAfterMs,
+  startTranscriptServer,
 } from './aptos-rest-transcript.mjs';
+import { decodeStateKey, fetchWindow, loadedModules, stateVersionOf } from './lib/aptos-fetch.mjs';
 import {
   artifactFromResolution, compilationMetadata, compilerErrorLocations, decodePackageRegistry,
   decodeSourceMap, rewriteSpecStatement, inlineSpecStatements, specRegions,
@@ -78,6 +91,7 @@ const ck = (label, cond) => {
   if (!cond) { failed++; console.error(`  FAIL  ${label}`); } else console.error(`  ok    ${label}`);
 };
 const test = (name) => console.error(`\n${name}`);
+const sleepMs = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
 const A = `0x${'a'.repeat(64)}`;
 const B = `0x${'b'.repeat(64)}`;
@@ -290,7 +304,7 @@ test('§5 the REST transcript');
                                                            'x-aptos-chain-id': '1' } });
   };
   const rec = await startTranscriptServer({ mode: 'record', dir, upstream: 'http://upstream.invalid',
-                                            fetchImpl: fakeUpstream, minGapMs: 0 });
+                                            fetchImpl: fakeUpstream, pacing: false });
   await (await fetch(`${rec.url}/v1`, { headers: { accept: 'application/json' } })).text();
   await rec.close();
   const rep = await startTranscriptServer({ mode: 'replay', dir });
@@ -705,10 +719,406 @@ test('§9 the yield windows: chosen by a rule, before their contents were read')
      && !ownExpectation({ ...pin, expectedDominantVariable: 'endpoint-retention' }));
 }
 
+test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk floor');
+{
+  // THE STUB UPSTREAM, and why there is one. These arms are about how the record proxy
+  // treats a rate-limited endpoint over time: the spacing of its requests, the waits after
+  // a 429, a server that answers 5xx, a restart. The archive cannot be made to answer a
+  // 429, a 503 or a slow answer on demand, its limit is per IP and shared with every other
+  // run on this host, and a test that spent its budget would be a test that stalls the
+  // next capture. So the upstream is a real HTTP server on loopback with a SCRIPT: per
+  // path, the statuses it answers in turn and how long it takes, and a log of the instant
+  // every request arrived, which is what the arms read. The proxy, its pacer, its retries
+  // and the fetch driver run unmodified against it.
+  const stubUpstream = async (script = {}) => {
+    const arrivals = [];
+    const seen = new Map();
+    const server = createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', async () => {
+        arrivals.push({ t: performance.now(), path: req.url, accept: req.headers.accept });
+        const n = seen.get(req.url) ?? 0;
+        seen.set(req.url, n + 1);
+        const route = Object.entries(script).find(([prefix]) => req.url.startsWith(prefix))?.[1];
+        const step = typeof route === 'function' ? route(req.url, n, Buffer.concat(chunks))
+          : Array.isArray(route) ? route[Math.min(n, route.length - 1)] : null;
+        const { status = 200, body = `{"path":${JSON.stringify(req.url)}}`, delayMs = 0,
+                headers = {} } = step ?? {};
+        if (delayMs) await sleepMs(delayMs);
+        res.writeHead(status, { 'content-type': 'application/json', 'x-aptos-chain-id': '1', ...headers });
+        res.end(body);
+      });
+    });
+    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+    return { url: `http://127.0.0.1:${server.address().port}`, arrivals,
+             close: () => new Promise((ok) => { server.closeAllConnections(); server.close(ok); }) };
+  };
+  const gaps = (xs) => xs.slice(1).map((x, i) => x.t - xs[i].t);
+  const scratch = () => mkdtempSync(join(tmpdir(), 'aptos-fetch-selftest-'));
+  const ask = async (url, path, init = {}) => {
+    const r = await fetch(`${url}${path}`, init);
+    return { status: r.status, text: await r.text() };
+  };
+
+  // ── PACING ──────────────────────────────────────────────────────────────────────────
+  // Eight distinct reads fired at once; at 300 a minute the bucket hands out one token per
+  // 200 ms, so the upstream may see them no closer than that. The bounds allow what the
+  // event loop can shift a single arrival by on a loaded host (a quarter of a gap; measured
+  // 36 ms with 24 copies of this suite at once) and a tenth of the rate over the run; the
+  // control's unpaced figures are two orders of magnitude past them.
+  const paced = async (pacing) => {
+    const up = await stubUpstream();
+    const dir = scratch();
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing,
+                                            ratePerMinute: 300 });
+    await Promise.all([...Array(8).keys()].map((i) => ask(p.url, `/v1/blocks/by_height/${i}`)));
+    await p.close();
+    await up.close();
+    rmSync(dir, { recursive: true, force: true });
+    const g = gaps(up.arrivals);
+    return { n: up.arrivals.length, minGap: Math.min(...g),
+             perMinute: ((up.arrivals.length - 1) / (up.arrivals.at(-1).t - up.arrivals[0].t)) * 60_000 };
+  };
+  const on = await paced(true);
+  ck(`the pacer never exceeds its rate: 8 requests at 300/min, closest two ${on.minGap.toFixed(0)} ms `
+     + `apart, ${on.perMinute.toFixed(1)}/min overall`,
+     on.n === 8 && on.minGap >= 150 && on.perMinute <= 330);
+  const off = await paced(false);
+  ck(`CONTROL: with the pacer off the same requests exceed that rate (closest ${off.minGap.toFixed(0)} ms, `
+     + `${off.perMinute.toFixed(0)}/min)`, off.n === 8 && off.minGap < 150 && off.perMinute > 330);
+  {
+    // The bucket itself, on a clock it does not own: burst 3, then one per second.
+    let t = 0;
+    const slept = [];
+    const pc = createPacer({ ratePerMinute: 60, burst: 3, now: () => t,
+                             sleepFn: async (ms) => { slept.push(ms); t += ms; } });
+    const at = [];
+    for (let i = 0; i < 6; i++) { await pc.acquire(); at.push(t); }
+    ck('the token bucket allows its burst, then exactly its rate',
+       at.join() === '0,0,0,1000,2000,3000');
+  }
+
+  // ── BACKOFF ─────────────────────────────────────────────────────────────────────────
+  const retried = async (backoff, script, random) => {
+    const up = await stubUpstream(script);
+    const dir = scratch();
+    const logLines = [];
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false,
+      retry: { baseMs: 40, capMs: 2_000, maxWaitMs: 60_000, backoff }, random,
+      log: (m) => logLines.push(m) });
+    const r = await ask(p.url, '/v1/blocks/by_height/5');
+    const s = await p.close();
+    await up.close();
+    const kept = readdirSync(join(dir, 'calls'));
+    rmSync(dir, { recursive: true, force: true });
+    return { r, s, arrivals: up.arrivals, kept, logLines };
+  };
+  const four429 = { '/v1/blocks': [{ status: 429 }, { status: 429 }, { status: 429 }, { status: 429 },
+                                   { status: 200, body: '{"ok":1}' }] };
+  const draws = [0.9, 0.8, 0.9, 0.95];
+  let di = 0;
+  const b = await retried(true, four429, () => draws[di++ % draws.length]);
+  const waits = b.s.waits.map((w) => w.ms);
+  const ga = gaps(b.arrivals);
+  ck(`a 429 is retried after growing, jittered waits and then succeeds — waits [${waits}] ms, `
+     + `${b.s.rateLimited} 429s`,
+     b.r.status === 200 && b.r.text === '{"ok":1}' && b.s.rateLimited === 4
+     && waits.join() === [36, 64, 144, 304].join()
+     && ga.every((g, i) => g >= waits[i] - 2) && b.kept.length === 1);
+  {
+    // Full jitter: each wait is a uniform draw below a ceiling that doubles to the cap.
+    const ws = [...Array(12).keys()].map((k) => backoffDelay({ attempt: k, baseMs: 100, capMs: 1_000 }));
+    const hi = [...Array(12).keys()].map((k) => backoffDelay({ attempt: k, baseMs: 100, capMs: 1_000,
+                                                               random: () => 0.999999 }));
+    ck('every wait is below its doubling ceiling, the ceiling stops at the cap, and a '
+       + 'retry-after is a floor',
+       ws.every((w, k) => w >= 0 && w < Math.min(1_000, 100 * 2 ** k))
+       && hi.slice(4).every((w) => w === 999)
+       && backoffDelay({ attempt: 0, baseMs: 100, capMs: 1_000, retryAfterMs: 2_000 }) === 2_000
+       && retryAfterMs('3') === 3_000 && retryAfterMs(null) === 0);
+  }
+  const tight = await retried(false, four429, Math.random);
+  const burst = tight.arrivals.at(-1).t - tight.arrivals[0].t;
+  ck(`CONTROL: with backoff off the stub's log is a tight retry burst — 5 requests in ${burst.toFixed(0)} ms`,
+     tight.r.status === 200 && tight.arrivals.length === 5 && burst < 36);
+  const ra = await retried(true, { '/v1/blocks': [{ status: 429, headers: { 'retry-after': '1' } },
+                                                  { status: 200 }] }, () => 0);
+  ck(`a retry-after is honoured: the retry came ${gaps(ra.arrivals)[0].toFixed(0)} ms after the 429`,
+     ra.r.status === 200 && gaps(ra.arrivals)[0] >= 995);
+  const fivexx = await retried(true, { '/v1/blocks': [{ status: 503 }, { status: 502 }, { status: 200 }] },
+                               () => 0.5);
+  ck('a 5xx is retried the same way and counted apart from the 429s',
+     fivexx.r.status === 200 && fivexx.s.serverErrors === 2 && fivexx.s.rateLimited === 0
+     && fivexx.arrivals.length === 3 && fivexx.kept.length === 1);
+  const four00 = await retried(true, { '/v1/blocks': [{ status: 400, body: '{"error":"bad"}' },
+                                                      { status: 200 }] }, () => 0.5);
+  ck('CONTROL: any other 4xx is an answer — asked once, passed through and kept',
+     four00.r.status === 400 && four00.arrivals.length === 1 && four00.kept.length === 1
+     && four00.s.rateLimited === 0 && four00.s.serverErrors === 0);
+
+  // ── THE CEILING ─────────────────────────────────────────────────────────────────────
+  const ceiling = async (script) => {
+    const up = await stubUpstream(script);
+    const dir = scratch();
+    const logLines = [];
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false,
+      retry: { baseMs: 100, capMs: 100, maxWaitMs: 300 }, random: () => 0.999,
+      log: (m) => logLines.push(m) });
+    const r = await ask(p.url, '/v1/blocks/by_height/9');
+    const s = await p.close();
+    await up.close();
+    const kept = readdirSync(join(dir, 'calls')).length;
+    rmSync(dir, { recursive: true, force: true });
+    return { r, s, n: up.arrivals.length, kept, logLines };
+  };
+  const forever = await ceiling({ '/v1/blocks': [{ status: 429 }] });
+  ck(`the total-wait ceiling fails loudly: 502 naming it, a GAVE UP line, ${forever.n} upstream `
+     + 'request(s), a counted failure, nothing kept',
+     forever.r.status === 502 && /GAVE UP .*ceiling 300 ms/.test(forever.r.text)
+     && forever.logLines.some((l) => /FAILED .*GAVE UP/.test(l)) && forever.s.failures === 1
+     && forever.n === 4 && forever.kept === 0);
+  const recovers = await ceiling({ '/v1/blocks': [{ status: 429 }, { status: 429 }, { status: 200 }] });
+  ck('CONTROL: under the same ceiling, an upstream that recovers in time is answered',
+     recovers.r.status === 200 && recovers.s.failures === 0 && recovers.kept === 1);
+
+  // ── ONE ASK PER REQUEST, AND ONE PAUSE FOR ALL ──────────────────────────────────────
+  // `within` turns a hang into a failed arm rather than a stalled suite.
+  const within = (ms, pr) => Promise.race([pr, sleepMs(ms).then(() => 'HUNG')]);
+  {
+    const up = await stubUpstream({ '/v1/blocks/by_height/7': [{ delayMs: 150 }] });
+    const dir = scratch();
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false });
+    const [x, y] = await Promise.all([ask(p.url, '/v1/blocks/by_height/7'),
+                                      ask(p.url, '/v1/blocks/by_height/7')]);
+    const [u, v] = await Promise.all([ask(p.url, '/v1/blocks/by_height/1'),
+                                      ask(p.url, '/v1/blocks/by_height/2')]);
+    await p.close();
+    await up.close();
+    rmSync(dir, { recursive: true, force: true });
+    const n = (re) => up.arrivals.filter((a) => re.test(a.path)).length;
+    ck('two identical reads in flight together are asked upstream once, and both are answered',
+       x.status === 200 && x.text === y.text && n(/by_height\/7$/) === 1);
+    ck('CONTROL: two different reads in flight together are each asked',
+       u.status === 200 && v.status === 200 && n(/by_height\/[12]$/) === 2);
+  }
+  {
+    // Two clients joined to one ask that gives up: neither may hang, the failure is one
+    // failure, and nothing is kept — so a restart asks again instead of replaying a 502.
+    const up = await stubUpstream({ '/v1/blocks': [{ status: 429 }] });
+    const dir = scratch();
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false,
+      retry: { baseMs: 100, capMs: 100, maxWaitMs: 300 }, random: () => 0.999 });
+    const both = await within(5_000, Promise.all([ask(p.url, '/v1/blocks/by_height/9'),
+                                                  ask(p.url, '/v1/blocks/by_height/9')]));
+    const s = await p.close();
+    await up.close();
+    const kept = readdirSync(join(dir, 'calls')).length;
+    const up2 = await stubUpstream();
+    const p2 = await startTranscriptServer({ mode: 'record', dir, upstream: up2.url, pacing: false });
+    const again = await ask(p2.url, '/v1/blocks/by_height/9');
+    await p2.close();
+    await up2.close();
+    rmSync(dir, { recursive: true, force: true });
+    ck('when a shared ask gives up, every client joined to it is answered 502 (none hangs), '
+       + 'the failure is counted once, and nothing is kept',
+       Array.isArray(both) && both.every((r) => r.status === 502 && /GAVE UP/.test(r.text))
+       && s.failures === 1 && up.arrivals.length === 4 && kept === 0);
+    ck('CONTROL: a restart asks the given-up request again and keeps its answer',
+       again.status === 200 && up2.arrivals.length === 1);
+  }
+  {
+    // The limit is per IP: while one request waits out a 429, a different one must not
+    // reach the upstream either. With the wait at 399 ms, the second read (asked 50 ms
+    // after the first) arrives only after the first's retry.
+    const pause = async (first429) => {
+      const up = await stubUpstream({ '/v1/blocks/by_height/3': first429
+        ? [{ status: 429 }, { status: 200 }] : [{ status: 200 }] });
+      const dir = scratch();
+      const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false,
+        retry: { baseMs: 400, capMs: 400 }, random: () => 0.999 });
+      const one = ask(p.url, '/v1/blocks/by_height/3');
+      await sleepMs(50);
+      const two = ask(p.url, '/v1/blocks/by_height/4');
+      await Promise.all([one, two]);
+      await p.close();
+      await up.close();
+      rmSync(dir, { recursive: true, force: true });
+      const t4 = up.arrivals.find((a) => a.path.endsWith('/4')).t;
+      return { order: up.arrivals.map((a) => a.path.at(-1)).join(''), dt: t4 - up.arrivals[0].t };
+    };
+    const held = await pause(true);
+    ck(`a backoff pauses every request: the other read arrived ${held.dt.toFixed(0)} ms after `
+       + `the 429, after its retry (order ${held.order})`, held.order === '334' && held.dt >= 390);
+    const free = await pause(false);
+    ck(`CONTROL: with no 429 the other read is not held (${free.dt.toFixed(0)} ms)`,
+       free.order === '34' && free.dt < 300);
+  }
+
+  // ── RESTART ─────────────────────────────────────────────────────────────────────────
+  {
+    const dir = scratch();
+    const paths = ['/v1/blocks/by_height/1', '/v1/blocks/by_height/2', '/v1/accounts/0x1/module/m'];
+    const run = async () => {
+      const up = await stubUpstream();
+      const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false });
+      const answers = [];
+      for (const q of paths) answers.push(await ask(p.url, q));
+      await p.close();
+      await up.close();
+      return { answers, n: up.arrivals.length };
+    };
+    const first = await run();
+    const again = await run();
+    ck('CONTROL: a fresh cache asks the upstream for every request', first.n === paths.length);
+    ck('a restart on the same directory re-serves it with zero upstream requests, byte for byte',
+       again.n === 0 && JSON.stringify(again.answers) === JSON.stringify(first.answers));
+    ck('…and every answer was written whole: no partial file is left behind',
+       !existsSync(join(dir, '.partial'))
+       && readdirSync(join(dir, 'calls')).every((f) => f.endsWith('.json')));
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // ── WHAT THE FETCH PHASE ASKS FOR ────────────────────────────────────────────────────
+  {
+    // Every module the recorder fetched in the committed capture is a module the CLI's own
+    // state reads loaded at the same version: the superset the fetch phase relies on.
+    const T = new URL('../../fixtures/chain-inputs/aptos-mainnet/1158421321-1158421323/calls/',
+                      import.meta.url);
+    const recs = readdirSync(T).map((f) => JSON.parse(readFileSync(new URL(f, T), 'utf8')));
+    const versions = recs.filter((r) => /^\/v1\/transactions\?start=/.test(r.request.path))
+      .map((r) => /start=(\d+)/.exec(r.request.path)[1]);
+    let covered = versions.length > 0;
+    let entered = 0;
+    for (const v of versions) {
+      const loaded = new Set(loadedModules(recs, v)
+        .map((m) => `/v1/accounts/0x${m.address}/module/${m.name}?ledger_version=${stateVersionOf(v)}`));
+      const fetched = recs.filter((r) => r.request.path.includes('/module/')
+        && r.request.path.endsWith(`?ledger_version=${stateVersionOf(v)}`));
+      entered += fetched.length;
+      covered &&= fetched.every((r) => loaded.has(r.request.path) && r.request.accept === '*/*');
+    }
+    ck(`the committed capture's ${entered} recorder module reads over ${versions.length} transactions `
+       + 'are each a module its state reads loaded, at the same version', covered && entered > 100);
+    const resourceKey = recs.map((r) => r.request.body
+      && JSON.parse(Buffer.from(r.request.body, 'base64').toString('utf8')).key)
+      .filter(Boolean).map(decodeStateKey);
+    ck('CONTROL: not every state key is a module — resources and table items decode as "other"',
+       resourceKey.some((k) => k.kind === 'other') && resourceKey.some((k) => k.kind === 'code'));
+  }
+
+  // ── THE DRIVER: a window end to end, its progress file, and the disk floor ─────────────
+  {
+    // A mainnet-shaped window of one block: two user transactions between a block
+    // metadata and a state checkpoint, served by the stub, and a stand-in for the CLI that
+    // makes the one state read a replay of each would: the module `0x1::coin`.
+    const coinKey = `00${'0'.repeat(62)}01${(1 + 32 + 1 + 4).toString(16).padStart(2, '0')}00`
+      + `${'0'.repeat(62)}01${'04'}${Buffer.from('coin').toString('hex')}`;
+    const blk = (h, first, txs) => JSON.stringify({ block_height: String(h), block_hash: h_(h),
+      block_timestamp: '1000', first_version: String(first),
+      last_version: String(first + txs.length - 1), transactions: txs });
+    function h_(n) { return `0x${String(n).padStart(64, '0')}`; }
+    const script = {
+      '/v1/blocks/by_height/99?': [{ body: blk(99, 10, []) }],
+      '/v1/blocks/by_height/100?': [{ body: blk(100, 11, [sysTx('block_metadata_transaction', 11, h('1')),
+        userTx({ version: 12, hash: h('2') }), userTx({ version: 13, hash: h('3') }),
+        sysTx('state_checkpoint_transaction', 14, h('4'))]) }],
+      '/v1/accounts/0x1/resource/': [{ status: 200, body: Buffer.from([0]) }],
+      '/v1/accounts/': [{ body: '{"bytecode":"0xa11ceb0b"}' }],
+      '/v1/experimental/': [{ body: Buffer.from([1, 2, 3]) }],
+      '/v1': [{ body: JSON.stringify({ chain_id: 1, ledger_version: '20', oldest_ledger_version: '0',
+                                       block_height: '200', oldest_block_height: '0',
+                                       ledger_timestamp: '1' }) }],
+    };
+    // `exit(version, attempt)` says how the stand-in ends; by default it succeeds.
+    const fakeCli = (calls, exit = () => ({ code: 0, log: '' })) => async ({ base, version }) => {
+      calls.push(version);
+      const attempt = calls.filter((v) => v === version).length;
+      const r = await fetch(`${base}/v1/experimental/state_values/raw?ledger_version=${version - 1}`,
+        { method: 'POST', headers: { accept: 'application/x-bcs', 'content-type': 'application/json' },
+          body: JSON.stringify({ key: coinKey }) });
+      await r.arrayBuffer();
+      return exit(version, attempt);
+    };
+    const drive = async (root, freeBytes, cliCalls, exit) => {
+      const up = await stubUpstream(script);
+      const r = await fetchWindow({ window: [100, 100], root, upstream: up.url, runReplay: fakeCli(cliCalls, exit),
+        freeBytes, minFreeBytes: 80e9, proxyOptions: { pacing: false } });
+      await up.close();
+      return { r, arrivals: up.arrivals };
+    };
+    ck('a state key naming a module decodes to its address and name',
+       JSON.stringify(decodeStateKey(coinKey)) === JSON.stringify({ kind: 'code', address: '0'.repeat(63) + '1',
+                                                                    name: 'coin' }));
+
+    const root = scratch();
+    const calls1 = [];
+    const low = await drive(root, () => 79e9, calls1);
+    ck('the disk floor stops the run before any work: 79 GB free under an 80 GB floor, no '
+       + 'transaction run and no upstream request',
+       low.r.stopped === 'disk-floor' && calls1.length === 0 && low.r.completed === 0
+       && low.arrivals.length === 0);
+    const calls2 = [];
+    const ok = await drive(root, () => 81e9, calls2);
+    const modReq = ok.arrivals.filter((x) => x.path.includes('/module/coin'));
+    ck('CONTROL: above the floor every user transaction is replayed, and the recorder\'s module '
+       + 'read is asked as it will be asked — `*/*`, at V−1',
+       ok.r.stopped === null && calls2.join() === '12,13' && ok.r.completed === 2
+       && modReq.map((x) => `${x.path} ${x.accept}`).join('|')
+         === [11, 12].map((v) => `/v1/accounts/0x${'0'.repeat(63)}1/module/coin?ledger_version=${v} */*`).join('|'));
+    const progress = JSON.parse(readFileSync(join(root, '100-100.progress.json'), 'utf8'));
+    ck('the progress file names each completed transaction',
+       Object.keys(progress.done).join() === '12,13' && progress.done['12'].outcome === 'replayed');
+    const calls3 = [];
+    const resumed = await drive(root, () => 81e9, calls3);
+    ck('a restart skips the completed transactions and reaches no upstream at all',
+       calls3.length === 0 && resumed.r.skipped === 2 && resumed.arrivals.length === 0);
+    rmSync(root, { recursive: true, force: true });
+
+    // A CLI that gave up on a slow read, in words no pattern knows: its attempt still drew a
+    // new answer, so it is run again rather than marked complete with its reads unfinished.
+    const root2 = scratch();
+    const calls4 = [];
+    const flaky = await drive(root2, () => 81e9, calls4,
+      (v, attempt) => (attempt === 1 ? { code: 1, log: 'some new wording of a timeout' } : { code: 0, log: '' }));
+    ck('a failed attempt that drew new answers is run again, and only then marked complete',
+       calls4.join() === '12,12,13,13' && flaky.r.outcomes.replayed === 2);
+    rmSync(root2, { recursive: true, force: true });
+    const root3 = scratch();
+    const calls5 = [];
+    const broken = await drive(root3, () => 81e9, calls5, () => ({ code: 1, log: 'unsupported payload' }));
+    const p3 = JSON.parse(readFileSync(join(root3, '100-100.progress.json'), 'utf8'));
+    ck('CONTROL: a failure that repeats with nothing new to read is recorded as `cli-failed`, '
+       + 'once rerun, with its log — not retried forever',
+       calls5.join() === '12,12,13,13' && broken.r.outcomes['cli-failed'] === 2
+       && /unsupported payload/.test(p3.failures['12']));
+    rmSync(root3, { recursive: true, force: true });
+
+    // A recorder read the proxy gave up on: the driver stops, and the transaction is NOT
+    // named complete, so a rerun asks for it again. (The CONTROL above, against a healthy
+    // upstream, completes the same window.)
+    const root4 = scratch();
+    const up4 = await stubUpstream({ [`/v1/accounts/0x${'0'.repeat(63)}1/module/`]: [{ status: 429 }],
+                                     ...script });
+    let thrown = null;
+    try {
+      await fetchWindow({ window: [100, 100], root: root4, upstream: up4.url, runReplay: fakeCli([]),
+        minFreeBytes: 0, proxyOptions: { pacing: false, random: () => 0.999,
+                                         retry: { baseMs: 10, capMs: 10, maxWaitMs: 30 } } });
+    } catch (e) { thrown = e; }
+    await up4.close();
+    const p4 = JSON.parse(readFileSync(join(root4, '100-100.progress.json'), 'utf8'));
+    ck('a read the proxy gave up on stops the driver, and the transaction is not marked complete',
+       thrown !== null && /answered 502|gave up/.test(thrown.message)
+       && Object.keys(p4.done).length === 0 && p4.blocksFetched === true);
+    rmSync(root4, { recursive: true, force: true });
+  }
+}
+
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 104) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 104 — a case was added, removed or skipped.`);
+if (asserted !== 134) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 134 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);
