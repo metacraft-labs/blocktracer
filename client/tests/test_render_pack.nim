@@ -21,6 +21,7 @@ import ../../src/blocktracer/contract/hashshard
 import ../src/ssr
 import ../src/reader
 import ../src/viewutil
+import ../src/hash_index
 import ../../src/blocktracer/chain/ingest
 import ../../src/blocktracer/demo/generator
 
@@ -271,5 +272,84 @@ suite "the pack CLI: S2 delta shards make a tick's hashes findable before a rele
     check pack(work / "pack-again") == 0
     let meta = parseJson(readFile(work / "pack-again" / "idx" / "hash" / "meta.json"))
     check meta["deltas"].len == 1
+
+
+suite "the opening rebuilds one chain's hash index over the stored one (site-publish.md §5)":
+  # The pack suite above compiled the CLI into `work`; this reuses it.
+  let exe = work / "static_export"
+  let store = work / "hstore"
+  let chain = "aztec-mainnet"
+  let full = RenderDelta(chain: chain, prevHead: -1, prevFinalized: -1)
+  let rootA = newDataRoot(work / "A")
+  let rootB = newDataRoot(work / "B")
+  let aEntries = hashEntries(rootA, routesAffectedBy(rootA, full))
+  let bEntries = hashEntries(rootB, routesAffectedBy(rootB, full))
+  proc hx(c: string): string = "0x" & c.repeat(32)
+  let other = @[HashEntry(encoding: "hex", identifier: hx("ab"), chain: "zz-other", kind: hkTx),
+                HashEntry(encoding: "hex", identifier: hx("ba"), chain: "zz-other", kind: hkBlock)]
+  let stale = HashEntry(encoding: "hex", identifier: hx("cd"), chain: chain, kind: hkBlock)
+  let inDelta = HashEntry(encoding: "hex", identifier: hx("ef"), chain: "zz-other", kind: hkTx)
+  # THE STORED INDEX: the old generation of `chain` plus a retired hash of it, another
+  # chain, and one delta layer a continuous publish added on top.
+  writeGlobalHashIndex(store, aEntries & other & @[stale])
+  var meta = parseJson(readFile(store / "idx" / "hash" / "meta.json"))
+  let pl = meta["prefixLen"].getInt
+  let dp = hashPrefix("hex", inDelta.identifier, pl)
+  createDir(store / "idx" / "hash" / "1" / "d-gX")
+  writeFile(store / "idx" / "hash" / "1" / "d-gX" / dp & ".bin", encodeHashShard(@[inDelta], pl))
+  meta["deltas"] = %*[{"dir": "d-gX", "entryCount": 1, "shards": [dp]}]
+  writeFile(store / "idx" / "hash" / "meta.json", pretty(meta))
+  # WHAT A RELEASE WOULD WRITE for the same content: the other chain (base + delta
+  # folded) and the new generation of `chain`, through the release's own writer.
+  writeGlobalHashIndex(work / "expected", other & @[inDelta] & bEntries)
+  proc rebuild(storeDir, dest, c: string): int =
+    let (o, code) = execCmdEx(exe & " --rebuild-hash-index " & c & " --data " & work / "B" &
+      " --hash-store " & storeDir & " --out " & dest, workingDir = repo / "client")
+    if code != 0: checkpoint o
+    code
+  proc files(dir: string): seq[string] =
+    for f in walkDirRec(dir / "idx" / "hash"): result.add relativePath(f, dir)
+    result.sort()
+
+  test "CONTROL: the stored index holds the stale hash, the delta and the other chain":
+    let st = readStoredIndex(store)
+    check st.entries.anyIt(it.identifier == stale.identifier)
+    check st.entries.anyIt(it.identifier == inDelta.identifier)
+    check st.entries.anyIt(it.chain == "zz-other")
+
+  test "the rebuild writes exactly what a release over the same content writes":
+    check rebuild(store, work / "rebuilt", chain) == 0
+    check files(work / "rebuilt") == files(work / "expected")
+    for f in files(work / "expected"):
+      check readFile(work / "rebuilt" / f) == readFile(work / "expected" / f)
+
+  test "the retired hash is gone, the other chain and its delta entry are kept":
+    let st = readStoredIndex(work / "rebuilt")
+    check not st.entries.anyIt(it.identifier == stale.identifier)
+    check st.entries.anyIt(it.identifier == inDelta.identifier)
+    check st.entries.countIt(it.chain == "zz-other") == 3
+    check st.entries.countIt(it.chain == chain) == bEntries.len
+    check parseJson(readFile(work / "rebuilt" / "idx" / "hash" / "meta.json")){"deltas"} == nil
+
+  test "it lists the keys to publish":
+    let keys = readFile(work / "rebuilt" / "_hashidx" / "keys.txt").splitLines.filterIt(it.len > 0)
+    check "idx/hash/meta.json" in keys
+    check keys.len == files(work / "expected").len
+
+  test "a stored index with a missing shard is refused, not rebuilt from a partial read":
+    copyDir(store, work / "hstore-holed")
+    removeFile(work / "hstore-holed" / "idx" / "hash" / "1" / "d-gX" / dp & ".bin")
+    check rebuild(work / "hstore-holed", work / "rebuilt-holed", chain) != 0
+
+  test "a chain the data does not hold is refused rather than removed from the index":
+    check rebuild(store, work / "rebuilt-none", "no-such-chain") != 0
+
+  test "fresh entries may only name the chain being rebuilt":
+    expect ValueError:
+      discard replaceChainEntries(@[], chain, @[other[0]])
+
+  test "mutation: keeping the stored entries of the chain would keep the retired hash":
+    let kept = readStoredIndex(store).entries & bEntries
+    check kept.anyIt(it.identifier == stale.identifier)
 
 removeDir work

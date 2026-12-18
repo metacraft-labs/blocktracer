@@ -1,24 +1,36 @@
 #!/usr/bin/env node
-// site-publish-selftest.mjs — the site path's terms gate (L2, L3) and the history backfill,
-// each shown able to fail.
+// site-publish-selftest.mjs — the site path's delta (L2), the re-decided set (§6.2 ⑥), the
+// tree audit (L3) and the history backfill, each shown able to fail.
 //
-// Owners: Chain-Data-Ingestion §4.8 and §6.2 ③⑤; docs/chains/aztec/site-publish.md §3, §9.
+// Owners: Chain-Data-Ingestion §4.8 and §6.2 ③⑤⑥; docs/chains/aztec/site-publish.md §3, §9.
 //
 // The three-row fixture the study asks for: a `node` row, a `store` row and an UNLABELLED
-// row, plus an archive mirror that WRONGLY holds the store row's container. The backfill is
-// driven through its CLI against a stub node and a stub body store on real HTTP, so the
-// wiring from flags to requests is what is tested, not a function with the network removed.
+// row. Since the operator cleared the TxFileStore (2026-12-16) all three PUBLISH their trace
+// and keep their `bodySource`; the archive mirror holds all three containers, as L1 now
+// archives them. The backfill is driven through its CLI against a stub node and a stub body
+// store on real HTTP, so the wiring from flags to requests is what is tested, not a function
+// with the network removed.
+//
+// THE MUTATION ARMS ARE REAL SOURCE MUTATIONS (the last test): each copies tools/chain,
+// rewrites one needle in the shipped source, and runs this suite against the copy, which
+// must go red. A needle that is no longer in the source fails the arm rather than passing
+// it, so an arm a later edit made unkillable is reported, not counted.
 
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync }
+  from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawnSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
-import { computeDelta, auditTree, readSealedHistory, InputRefused, isNodeSourced }
-  from './site-publish.mjs';
+import { computeDelta, auditTree, readSealedHistory, InputRefused } from './site-publish.mjs';
+import { sealRedecidedSet, readSealedRedecidedSet, RedecidedSetRefused, REDECIDED_FORMAT,
+  admitWhenLoadBelow }
+  from './lib/redecided-set.mjs';
 import { backfillHistory, HistoryRefused } from './backfill-history.mjs';
+import { deletionList, walkTxCursors, v5BlockCursors, DeletionListRefused }
+  from './v5-deletion-list.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -32,6 +44,7 @@ const bite = (label, cond) => { asserted++; if (cond) console.log(`  bite  ${lab
   else { failed++; console.log(`  FAIL  ${label} (the mutation did not bite)`); } };
 const test = (name) => console.log(`\n── ${name} ──`);
 const throwsAs = (fn, cls) => { try { fn(); return false; } catch (e) { return e instanceof cls; } };
+const IN_MUTANT = process.env.SITE_PUBLISH_SELFTEST_MUTANT === '1';
 
 const tmp = mkdtempSync(join(tmpdir(), 'site-publish-selftest-'));
 const h = (n) => `0x${String(n).padStart(64, '0')}`;
@@ -45,7 +58,7 @@ const traced = (n, tx, extra) => ({ txHash: tx, blockNumber: n, txIndexInBlock: 
   recording: { steps: 9 }, recordedBy: 'abc', refusalReason: undefined, ...extra });
 
 const NODE = h(11), STORE = h(12), UNLAB = h(13), NFIB = h(14), STORE_REFUSED = h(15),
-  LATE = h(16);
+  LATE = h(16), RR = h(17), GHOST = h(18), HTX = h(19);
 const follower = {
   format: SNAPSHOT_FORMAT, provenance: prov, captures: [],
   blocks: [10, 11, 12, 13].map(block),
@@ -56,52 +69,55 @@ const follower = {
     { txHash: NFIB, blockNumber: 11, txIndexInBlock: 1, revertCode: 0, outcome:
       'not-first-in-block', refusalReason: 'not-first-in-block', reason: 'index 1' },
     { txHash: STORE_REFUSED, blockNumber: 12, txIndexInBlock: 0, revertCode: 0,
-      outcome: 'refused', refusalReason: 'runtime-refused', reason: 'r', refusal: 'Nope',
-      detail: 'derived from the store body', bodySource: 'store' },
+      outcome: 'refused', refusalReason: 'l1-to-l2-message-unseedable', reason: 'r',
+      refusal: 'Nope', detail: 'derived from the store body', bodySource: 'store' },
+    { txHash: RR, blockNumber: 13, txIndexInBlock: 0, revertCode: 0, outcome: 'refused',
+      refusalReason: 'runtime-refused', reason: 'Error', refusal: 'Error',
+      detail: 'Error: Value 0x7e23… is greater or equal to field modulus.',
+      recordedBy: '238a3a5b' },
   ],
 };
+const followerBytes = JSON.stringify(follower);
 const mirror = join(tmp, 'mirror');
 const cap = join(mirror, 'captures', 'aztec-testnet');
 mkdirSync(cap, { recursive: true });
-writeFileSync(join(cap, `${NODE}.ct`), 'NODE');
-writeFileSync(join(cap, `${NODE}.json`), '{}');
-writeFileSync(join(cap, `${STORE}.ct`), 'WRONGLY-ARCHIVED');   // L1 failed; L2 must hold
+for (const tx of [NODE, STORE, UNLAB]) {
+  writeFileSync(join(cap, `${tx}.ct`), `CT-${tx}`);
+  writeFileSync(join(cap, `${tx}.json`), '{}');
+}
 
-test('L2 — the delta publishes node-sourced traces and withholds the rest');
+test('L2 — the delta publishes every trace, node, store and unlabelled, with its provenance');
 {
   const d = computeDelta({ follower, mirrorDir: mirror, instance: 'aztec-testnet' });
   const row = (tx) => d.snapshot.transactions.find((t) => t.txHash === tx) ?? {};
-  ck('the node row keeps its trace', row(NODE).outcome === 'replayed'
-     && row(NODE).container === `ct/${NODE}.ct`);
-  ck('…and its container comes from the mirror', d.copies.some(([s]) => s.endsWith(`${NODE}.ct`)));
-  for (const [label, tx] of [['store', STORE], ['unlabelled', UNLAB],
-                             ['store-replayed refusal', STORE_REFUSED]]) {
+  for (const [label, tx, src] of [['node', NODE, 'node'], ['store', STORE, 'store'],
+                                  ['unlabelled', UNLAB, undefined]]) {
     const r = row(tx);
-    ck(`the ${label} row is withheld-no-terms, outcome pruned`,
-       r.refusalReason === 'withheld-no-terms' && r.outcome === 'pruned');
-    ck(`…and carries nothing derived from the body`, r.container === undefined
-       && r.effects === undefined && r.recording === undefined && r.refusal === undefined
-       && r.detail === undefined && r.recordedBy === undefined);
-    ck(`…and keeps what the block supplies`, r.txHash === tx && r.revertCode === 0);
+    ck(`the ${label} row keeps its trace`, r.outcome === 'replayed'
+       && r.container === `ct/${tx}.ct` && r.effects?.matched === 3 && r.recordedBy === 'abc');
+    ck(`…its container comes from the mirror`, d.copies.some(([s]) => s.endsWith(`${tx}.ct`)));
+    ck(`…and its bodySource is carried as recorded (${src})`, r.bodySource === src
+       && !('refusalReason' in r && r.refusalReason));
   }
-  ck('the store container the mirror WRONGLY holds is not copied',
-     !d.copies.some(([s]) => s.endsWith(`${STORE}.ct`)));
+  ck('a store-sourced refusal is published as the follower recorded it',
+     row(STORE_REFUSED).refusalReason === 'l1-to-l2-message-unseedable'
+     && row(STORE_REFUSED).detail === 'derived from the store body');
+  ck('no row anywhere is withheld-no-terms, and the manifest withholds nothing',
+     !d.snapshot.transactions.some((t) => t.refusalReason === 'withheld-no-terms')
+     && d.manifest.withheld.length === 0);
   ck('a row with no body-derived content is left as it is',
      row(NFIB).refusalReason === 'not-first-in-block');
-  ck('the manifest names the three withheld rows', d.manifest.withheld.length === 3);
   ck('nothing is pending, so every block is in', d.manifest.head === 13 && d.manifest.pending === null);
   ck('--slug renames the published chain, and only that',
      computeDelta({ follower, mirrorDir: mirror, instance: 'aztec-testnet', slug: 'aztec' })
        .snapshot.provenance.chain === 'aztec' && d.snapshot.provenance.chain === 'aztec-testnet');
-  bite('mutation: reading an absent bodySource as `node` would publish the unlabelled trace',
-       ((t) => t.bodySource === 'node' || t.bodySource === undefined)(follower.transactions[2])
-       && !isNodeSourced(follower.transactions[2]));
+  ck('the follower\'s snapshot is not modified by the delta', JSON.stringify(follower) === followerBytes);
 }
 
 test('L2 — a trace that has not reached the archive holds back its block and above');
 {
   const f = { ...follower, transactions: [...follower.transactions,
-    traced(12, LATE, { bodySource: 'node' })] };
+    traced(12, LATE, { bodySource: 'store' })] };
   const d = computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet' });
   ck('the head stops below the pending block', d.manifest.head === 11
      && d.manifest.pending?.fromBlock === 12);
@@ -128,36 +144,294 @@ test('the history join: one rollup, one hash per height, base-relative newness')
        instance: 'aztec-testnet', fromBlock: 0 }), InputRefused));
 }
 
-test('L3 — the audit reads the TREE against the follower\'s own snapshot');
+test('§9.1 — the published range is one chain: seam, holes and forks are refused');
+{
+  const hist = (nums, edit = (b) => b) => ({ format: SNAPSHOT_FORMAT,
+    provenance: { ...prov, kind: 'history-backfill' }, blocks: nums.map(block).map(edit),
+    transactions: [] });
+  const run = (f, history, fromBlock) => () => computeDelta({ follower: f, history,
+    mirrorDir: mirror, instance: 'aztec-testnet', fromBlock });
+  // CONTROL: history 7..9 meets the follower at 10, every link holds.
+  ck('CONTROL: a history that ends at fromBlock − 1 and links to it is accepted',
+     !throwsAs(run(follower, hist([7, 8, 9]), 10), InputRefused));
+  ck('a history that stops short of the seam (a gap at 9) is refused',
+     throwsAs(run(follower, hist([7, 8]), 10), InputRefused));
+  ck('a history whose last block is not the follower\'s parent is refused',
+     throwsAs(run(follower, hist([7, 8, 9], (b) => b.number === 9
+       ? { ...b, archiveRoot: h(7777) } : b), 10), InputRefused));
+  const holed = { ...follower, blocks: follower.blocks.filter((b) => b.number !== 11),
+    transactions: follower.transactions.filter((t) => t.blockNumber !== 11) };
+  ck('a hole inside the follower\'s own range is refused',
+     throwsAs(run(holed, null, 0), InputRefused));
+  const filled = computeDelta({ follower: holed, history: [hist([7, 8, 9]), hist([11])],
+    mirrorDir: mirror, instance: 'aztec-testnet', fromBlock: 10 });
+  ck('…and a second sealed history over the hole fills it, so the range is whole',
+     filled.snapshot.blocks.map((b) => b.number).join() === '13,12,11,10,9,8,7');
+  ck('a block that cannot be linked (no archive roots) is refused, not waved through',
+     throwsAs(run(follower, hist([7, 8, 9], (b) => b.number === 9
+       ? { ...b, archiveRoot: undefined } : b), 10), InputRefused));
+  bite('mutation: a check over block NUMBERS alone passes the broken seam above',
+       ((bs) => bs.every((b, i) => i === 0 || b.number === bs[i - 1].number + 1))(
+         [7, 8, 9, 10].map(block).map((b) => b.number === 9 ? { ...b, archiveRoot: h(7777) } : b)));
+}
+
+test('D10 — the v5 deletion list: every rendered page of the retired generation, minus v6');
+{
+  const S = 'aztec-testnet', G = 'rtestnet0001';
+  const hashOf = (n) => `0x${n.toString(16).padStart(64, 'a')}`;
+  const TX = [hashOf(9001), hashOf(9002), hashOf(9003)];
+  const store = (over = {}) => {
+    const heights = {}; for (let n = 1; n <= 60; n++) heights[n] = hashOf(n);
+    const files = {
+      [`/d/${S}/g/${G}/root.json`]: { chain: S, generation: G, maps: { height:
+        [`d/${S}/g/${G}/height/0.json`], addr: [], txstate: TX.map((t) =>
+          `d/${S}/g/${G}/txstate/${t.slice(2, 6)}/${t}.json`) } },
+      [`/d/${S}/g/${G}/summary.json`]: { counters: { blocks: 60, transactions: 3 } },
+      [`/d/${S}/g/${G}/height/0.json`]: { heights },
+      ...over,
+    };
+    return async (p) => files[p] ?? null;
+  };
+  const keep = [`${S}/block/${hashOf(60)}/index.html`, `${S}/txs/from/40/index.html`];
+  const ok = await deletionList({ getJson: store(), slug: S, generation: G,
+    txCursors: [40, 12], keep });
+  ck('CONTROL: 60 block pages, 3 tx + 3 debug pages, 2 block cursors and 2 tx cursors, '
+     + 'minus the 2 pages v6 overwrites',
+     ok.summary.total === 59 + 3 + 3 + 2 + 1 && ok.summary.overwrittenByV6 === 2);
+  ck('…the block cursors follow the v5 rule (head − 25k, down to ≥ 1)',
+     v5BlockCursors(60).join() === '35,10' && v5BlockCursors(99092)[0] === 99067
+       && v5BlockCursors(99092).at(-1) === 17);
+  ck('…a page the v6 render overwrites is not in the list',
+     !ok.keys.includes(keep[0]) && !ok.keys.includes(keep[1]));
+  ck('…and the keys are page objects, sorted', ok.keys.every((k) => k.endsWith('/index.html'))
+     && ok.keys.join() === [...ok.keys].sort().join());
+  const refused = async (over, extra = {}) => {
+    try { await deletionList({ getJson: store(over), slug: S, generation: G,
+      txCursors: [40, 12], keep, ...extra }); return false; }
+    catch (e) { return e instanceof DeletionListRefused; }
+  };
+  ck('a generation with address maps is refused, not half-listed',
+     await refused({ [`/d/${S}/g/${G}/root.json`]: { chain: S, generation: G,
+       maps: { height: [], addr: ['x'], txstate: [] } } }));
+  ck('a root that names another generation is refused',
+     await refused({ [`/d/${S}/g/${G}/root.json`]: { chain: S, generation: 'r2', maps: {} } }));
+  const gap = {}; for (let n = 1; n <= 60; n++) if (n !== 30) gap[n] = hashOf(n);
+  ck('a height map with a hole is refused',
+     await refused({ [`/d/${S}/g/${G}/height/0.json`]: { heights: gap } }));
+  ck('counts that disagree with the summary are refused',
+     await refused({ [`/d/${S}/g/${G}/summary.json`]: { counters: { blocks: 60, transactions: 4 } } }));
+  ck('tx cursors that do not strictly decrease are refused', await refused({}, { txCursors: [12, 40] }));
+  const pages = { [`/${S}/txs/`]: `<a href="/${S}/txs/from/40">older</a>`,
+    [`/${S}/txs/from/40`]: `<a href="/${S}/txs/from/12">older</a><a href="/${S}/txs/">newer</a>`,
+    [`/${S}/txs/from/12`]: `<a href="/${S}/txs/from/40">newer</a>` };
+  ck('the walk follows the older links to the end',
+     (await walkTxCursors(async (p) => pages[p] ?? null, S)).join() === '40,12');
+  let broke = false;
+  try { await walkTxCursors(async (p) => (p.endsWith('/12') ? null : pages[p]), S); }
+  catch (e) { broke = e instanceof DeletionListRefused; }
+  ck('a walk that meets an unserved page is refused', broke);
+  bite('mutation: ignoring --keep would list a page the v6 render overwrites',
+       (await deletionList({ getJson: store(), slug: S, generation: G, txCursors: [40, 12],
+         keep: [] })).keys.includes(keep[0]));
+}
+
+test('⑥ a sealed re-decided set replaces exactly its rows, and only rows it may replace');
+const histFor = (txs = []) => ({ format: SNAPSHOT_FORMAT,
+  provenance: { ...prov, kind: 'history-backfill' }, blocks: [7, 8, 9].map(block),
+  transactions: txs });
+const histWithheld = { txHash: HTX, blockNumber: 9, txIndexInBlock: 0, revertCode: 0,
+  transactionFee: '0x2', outcome: 'pruned', bodyRetained: false, bodySource: 'store',
+  storeOutcome: 'verified', refusalReason: 'withheld-no-terms', reason: 'no terms' };
+let setN = 0;
+/** A sealed set holding `rows`; a traced row gets a container in the set's own ct/. */
+const makeSet = (rows) => {
+  const dir = join(tmp, `set-${setN++}`);
+  mkdirSync(join(dir, 'ct'), { recursive: true });
+  for (const r of rows) {
+    if (r.outcome === 'replayed') writeFileSync(join(dir, 'ct', `${r.txHash}.ct`), `SET-${r.txHash}`);
+  }
+  writeFileSync(join(dir, 'snapshot.json'), JSON.stringify({ format: REDECIDED_FORMAT,
+    chain: 'aztec-testnet', provenance: prov, runtimeCommit: 'abd5aade', transactions: rows }));
+  sealRedecidedSet(dir);
+  return dir;
+};
+const redecidedRow = (n, tx, extra = {}) => traced(n, tx, { bodySource: 'store',
+  recordedBy: 'abd5aade', redecided: { from: 'runtime-refused' }, ...extra });
+{
+  const setDir = makeSet([redecidedRow(13, RR)]);
+  const set = readSealedRedecidedSet(setDir);
+  const d = computeDelta({ follower, redecided: [set], mirrorDir: mirror, instance: 'aztec-testnet' });
+  const r = d.snapshot.transactions.find((t) => t.txHash === RR);
+  ck('the runtime-refused row is replaced by the re-decided trace', r.outcome === 'replayed'
+     && r.recordedBy === 'abd5aade' && r.refusalReason === undefined && r.bodySource === 'store');
+  ck('…its container comes from the set\'s own sealed directory',
+     d.copies.some(([src, rel]) => src === join(setDir, 'ct', `${RR}.ct`) && rel === `ct/${RR}.ct`));
+  ck('…the manifest names exactly that row', d.manifest.redecided.join() === RR);
+  ck('…every other row is the follower\'s', d.snapshot.transactions.length
+     === follower.transactions.length
+     && d.snapshot.transactions.find((t) => t.txHash === NODE).recordedBy === 'abc');
+  ck('…and the follower\'s live snapshot is untouched', JSON.stringify(follower) === followerBytes);
+
+  const refuses = (rows, extra = {}) => throwsAs(() => computeDelta({ follower,
+    redecided: [readSealedRedecidedSet(makeSet(rows))], mirrorDir: mirror,
+    instance: 'aztec-testnet', ...extra }), RedecidedSetRefused);
+  ck('a set row over a TRACED follower row refuses the whole set',
+     refuses([redecidedRow(13, RR), redecidedRow(10, NODE)]));
+  ck('a set row over a non-runtime-refused refusal refuses the whole set',
+     refuses([redecidedRow(12, STORE_REFUSED)]));
+  ck('a set row at another block than the follower\'s refuses the set',
+     refuses([redecidedRow(12, RR)]));
+  ck('a set row that matches no published row refuses the set',
+     refuses([redecidedRow(13, GHOST)]));
+  ck('one transaction in two sets refuses', throwsAs(() => computeDelta({ follower,
+    redecided: [set, readSealedRedecidedSet(makeSet([redecidedRow(13, RR)]))],
+    mirrorDir: mirror, instance: 'aztec-testnet' }), RedecidedSetRefused));
+
+  // HISTORY: a row sealed withheld-no-terms before the store was cleared.
+  const hist = histFor([histWithheld]);
+  const dh = computeDelta({ follower, history: hist, mirrorDir: mirror,
+    instance: 'aztec-testnet', fromBlock: 10 });
+  const hr = dh.snapshot.transactions.find((t) => t.txHash === HTX);
+  ck('a history row sealed withheld-no-terms publishes as not-attempted, store-held',
+     hr.refusalReason === 'not-attempted' && hr.outcome === 'not-attempted'
+     && hr.bodySource === 'store' && hr.storeOutcome === 'verified');
+  ck('…and the sealed history object itself is not edited', hist.transactions[0].refusalReason
+     === 'withheld-no-terms');
+  const dhr = computeDelta({ follower, history: hist, mirrorDir: mirror,
+    instance: 'aztec-testnet', fromBlock: 10,
+    redecided: [readSealedRedecidedSet(makeSet([redecidedRow(9, HTX)]))] });
+  ck('a re-decided set replaces a withheld history row with its trace',
+     dhr.snapshot.transactions.find((t) => t.txHash === HTX).outcome === 'replayed'
+     && dhr.manifest.redecided.join() === HTX);
+
+  // THE SEAL.
+  const tamper = makeSet([redecidedRow(13, RR)]);
+  writeFileSync(join(tamper, 'ct', `${RR}.ct`), 'SWAPPED');
+  ck('a container changed after sealing is refused',
+     throwsAs(() => readSealedRedecidedSet(tamper), RedecidedSetRefused));
+  const extra = makeSet([redecidedRow(13, RR)]);
+  writeFileSync(join(extra, 'ct', `${GHOST}.ct`), 'SMUGGLED');
+  ck('a file the seal does not cover is refused',
+     throwsAs(() => readSealedRedecidedSet(extra), RedecidedSetRefused));
+  const edited = makeSet([redecidedRow(13, RR)]);
+  writeFileSync(join(edited, 'snapshot.json'), readFileSync(join(edited, 'snapshot.json'), 'utf8') + ' ');
+  ck('rows changed after sealing are refused',
+     throwsAs(() => readSealedRedecidedSet(edited), RedecidedSetRefused));
+  const openDir = join(tmp, 'set-open');
+  mkdirSync(openDir, { recursive: true });
+  writeFileSync(join(openDir, 'snapshot.json'), JSON.stringify({ format: REDECIDED_FORMAT,
+    transactions: [{ ...follower.transactions[5], outcome: 'not-attempted',
+                     refusalReason: 'not-attempted' }] }));
+  ck('a set with a row still not-attempted cannot be sealed',
+     throwsAs(() => sealRedecidedSet(openDir), RedecidedSetRefused));
+  ck('an unsealed set is refused by the reader',
+     throwsAs(() => readSealedRedecidedSet(openDir), RedecidedSetRefused));
+}
+
+test('a row WAITING for re-decision publishes as not-attempted, not as its old verdict (§6.2 ⑥)');
+{
+  // The follower as it lies on testnet: the generic-Error row is first in block, and a
+  // runtime-refused row whose runtime NAMED its refusal sits beside it as the control.
+  const NAMED = h(20);
+  const fw = { ...follower, blocks: [10, 11, 12, 13, 14].map(block),
+    transactions: [...follower.transactions.map((t) => (t.txHash === RR
+      ? { ...t, firstInBlock: true } : t)),
+    { txHash: NAMED, blockNumber: 14, txIndexInBlock: 0, firstInBlock: true, revertCode: 0,
+      outcome: 'refused', refusalReason: 'runtime-refused', reason: 'HydrationDidNotConverge',
+      refusal: 'HydrationDidNotConverge', detail: 'named by the runtime',
+      recordedBy: 'abd5aade' }] };
+  const inRR = fw.transactions.find((t) => t.txHash === RR);
+  ck('vacuity: the input row IS runtime-refused (Error), first in block',
+     inRR.refusalReason === 'runtime-refused' && inRR.refusal === 'Error' && inRR.firstInBlock);
+  const d = computeDelta({ follower: fw, mirrorDir: mirror, instance: 'aztec-testnet' });
+  const r = d.snapshot.transactions.find((t) => t.txHash === RR);
+  ck('the waiting row publishes not-attempted, and the reason says it is being re-decided',
+     r.outcome === 'not-attempted' && r.refusalReason === 'not-attempted'
+     && /being re-decided/.test(r.reason));
+  ck('…without the old verdict\'s words at the top level (no refusal, no detail)',
+     r.refusal === undefined && r.detail === undefined && r.recordedBy === undefined);
+  ck('…which it keeps, whole, under redecided.from',
+     r.redecided?.select === 'generic-error' && r.redecided.from.refusalReason
+     === 'runtime-refused' && r.redecided.from.refusal === 'Error'
+     && r.redecided.from.recordedBy === '238a3a5b');
+  ck('…and the manifest counts it as awaiting re-decision', d.manifest.awaitingRedecision === 1);
+  const n = d.snapshot.transactions.find((t) => t.txHash === NAMED);
+  ck('control: a runtime-refused row the runtime NAMED keeps its verdict',
+     n.outcome === 'refused' && n.refusalReason === 'runtime-refused'
+     && n.refusal === 'HydrationDidNotConverge');
+  const ds = computeDelta({ follower: fw, mirrorDir: mirror, instance: 'aztec-testnet',
+    redecided: [readSealedRedecidedSet(makeSet([redecidedRow(13, RR)]))] });
+  ck('a later tick joining its sealed set replaces the waiting row with the answer',
+     ds.snapshot.transactions.find((t) => t.txHash === RR).outcome === 'replayed'
+     && ds.manifest.redecided.join() === RR && ds.manifest.awaitingRedecision === 0);
+  ck('…and the follower\'s live snapshot is untouched', JSON.stringify(follower) === followerBytes
+     && fw.transactions.find((t) => t.txHash === RR).refusal === 'Error');
+}
+
+test('--max-load5: a re-decide worker starts a row only while load5 is below the bound');
+{
+  const seq = (...v) => { let i = 0; return () => [0, v[Math.min(i++, v.length - 1)], 0]; };
+  const slept = [];
+  const sleep = async (ms) => { slept.push(ms); };
+  ck('load5 above the bound: the worker waits until it falls below',
+     await admitWhenLoadBelow(20, { loadavg: seq(25, 21, 20, 19), sleep, pollMs: 5 }) === 3
+     && slept.length === 3);
+  ck('load5 below the bound: admitted at once',
+     await admitWhenLoadBelow(20, { loadavg: seq(13), sleep }) === 0);
+  ck('no bound (0): never waits, whatever the load',
+     await admitWhenLoadBelow(0, { loadavg: seq(999), sleep }) === 0);
+  ck('a stopped run stops waiting', await admitWhenLoadBelow(20,
+    { loadavg: seq(99), sleep, stop: () => slept.length >= 5 }) === 2);
+  ck('vacuity: the real os.loadavg is read (an unreachable bound admits at once)',
+     await admitWhenLoadBelow(Number.MAX_VALUE) === 0);
+}
+
+test('L3 — the audit reads the TREE against the snapshots as they lie on disk');
 {
   const tree = join(tmp, 'tree');
   const put = (rel, obj) => { mkdirSync(dirname(join(tree, rel)), { recursive: true });
     writeFileSync(join(tree, rel), JSON.stringify(obj)); };
   put('t/aa/bb/one/manifest.json', { chain: 'aztec-testnet', tx: NODE });
-  put(`d/aztec-testnet/ts/1/0000/${NODE}.json`,
-      { chain: 'aztec-testnet', tx: NODE, trace: { availability: 'ready' } });
-  put(`d/aztec-testnet/ts/1/0000/${NFIB}.json`,
-      { chain: 'aztec-testnet', tx: NFIB, trace: { availability: 'absent' } });
-  put('t/cc/dd/other/manifest.json', { chain: 'aztec', tx: STORE });   // another chain
-  const clean = auditTree({ treeDir: tree, follower, chain: 'aztec-testnet' });
-  ck('negative control: a tree of node-sourced traces passes',
-     clean.problems.length === 0 && clean.manifests === 1 && clean.tracedRows === 1);
-
-  put('t/ee/ff/two/manifest.json', { chain: 'aztec-testnet', tx: STORE });
+  put('t/aa/bb/two/manifest.json', { chain: 'aztec-testnet', tx: STORE });
   put(`d/aztec-testnet/ts/1/0000/${UNLAB}.json`,
       { chain: 'aztec-testnet', tx: UNLAB, trace: { availability: 'divergent' } });
-  const dirty = auditTree({ treeDir: tree, follower, chain: 'aztec-testnet' });
-  ck('a planted store-sourced trace is found', dirty.problems.some((p) => p.includes(STORE)));
-  ck('a planted traced row for an unlabelled transaction is found',
-     dirty.problems.some((p) => p.includes(UNLAB)));
+  put(`d/aztec-testnet/ts/1/0000/${NFIB}.json`,
+      { chain: 'aztec-testnet', tx: NFIB, trace: { availability: 'absent' } });
+  put('t/cc/dd/other/manifest.json', { chain: 'aztec', tx: GHOST });   // another chain
+  const clean = auditTree({ treeDir: tree, follower, chain: 'aztec-testnet' });
+  ck('negative control: node, store and unlabelled traces the follower records all pass',
+     clean.problems.length === 0 && clean.manifests === 2 && clean.tracedRows === 1);
+
+  put('t/ee/ff/hist/manifest.json', { chain: 'aztec-testnet', tx: HTX });
+  const hist = histFor([histWithheld]);
+  ck('a history trace is refused when no history is given',
+     auditTree({ treeDir: tree, follower, chain: 'aztec-testnet' }).problems.length === 1);
+  ck('CONTROL: …and passes against the sealed history that records it',
+     auditTree({ treeDir: tree, follower, histories: [hist], chain: 'aztec-testnet' })
+       .problems.length === 0);
+
+  put('t/ee/ff/ghost/manifest.json', { chain: 'aztec-testnet', tx: GHOST });
+  put(`d/aztec-testnet/ts/1/0000/${GHOST}.json`,
+      { chain: 'aztec-testnet', tx: GHOST, trace: { availability: 'ready' } });
+  const dirty = auditTree({ treeDir: tree, follower, histories: [hist], chain: 'aztec-testnet' });
+  ck('a planted trace and traced row for an unrecorded transaction are both found',
+     dirty.problems.length === 2 && dirty.problems.every((p) => p.includes(GHOST)));
 
   const snapDir = join(tmp, 'follower');
   mkdirSync(snapDir, { recursive: true });
   writeFileSync(join(snapDir, 'snapshot.json'), JSON.stringify(follower));
+  const histDir = join(tmp, 'hist-sealed');
+  mkdirSync(histDir, { recursive: true });
+  const hb = JSON.stringify(hist);
+  writeFileSync(join(histDir, 'snapshot.json'), hb);
+  writeFileSync(join(histDir, 'SEALED.json'), JSON.stringify({
+    sha256: (await import('node:crypto')).createHash('sha256').update(hb).digest('hex') }));
   const r = spawnSync(process.execPath, [join(here, 'site-publish.mjs'), 'audit',
-    '--tree', tree, '--snapshot', snapDir, '--chain', 'aztec-testnet'], { encoding: 'utf8' });
+    '--tree', tree, '--snapshot', snapDir, '--history', histDir, '--chain', 'aztec-testnet'],
+    { encoding: 'utf8' });
   ck('the CLI refuses that tree with exit 65 and names the rule', r.status === 65
-     && /Chain-Data-Ingestion §4\.8/.test(r.stderr));
+     && /Chain-Data-Ingestion §6\.2 ③/.test(r.stderr) && r.stderr.includes(GHOST)
+     && !r.stderr.includes(HTX));
 }
 
 // ── the history backfill, through its CLI, against stub HTTP ────────────────────────────
@@ -222,21 +496,68 @@ test('⑤ the history backfill lists every transaction as a named row, and seals
   ck('every block, contiguous', rep.blocks === 6 && rep.contiguous === true);
   const m = rep.members ?? {};
   ck(`each historic transaction is a named member: ${JSON.stringify(m)}`,
-     m['not-first-in-block'] === 2 && m['withheld-no-terms'] === 1
-     && m['not-attempted'] === 1 && m['body-unavailable'] === 1
+     m['not-first-in-block'] === 2 && m['withheld-no-terms'] === undefined
+     && m['not-attempted'] === 2 && m['body-unavailable'] === 1
      && m['body-source-unreachable'] === 1);
   ck('the store was asked only for first-in-block bodies the node no longer serves',
      rep.storeCalls === 3);
   const { snap } = readSealedHistory(out);
   ck('the sealed snapshot reads back through the delta\'s own check', snap.blocks.length === 6);
   const w = snap.transactions.find((t) => t.txHash === TX.s);
-  ck('the store-only body is withheld and keeps no body-derived field',
-     w.refusalReason === 'withheld-no-terms' && w.container === undefined);
+  ck('the store-held body is not-attempted, store-sourced, and replayable',
+     w.refusalReason === 'not-attempted' && w.outcome === 'not-attempted'
+     && w.bodySource === 'store' && w.storeOutcome === 'verified' && w.container === undefined
+     && /can be re-executed/.test(w.reason));
   ck('a heartbeat per checkpoint is logged', (r.se.match(/"event":"heartbeat"/g) ?? []).length === 3);
   writeFileSync(join(out, 'snapshot.json'), readFileSync(join(out, 'snapshot.json'), 'utf8') + ' ');
   ck('an edited sealed history is refused by the delta', throwsAs(() => readSealedHistory(out), InputRefused));
   const again = await runCli(out);
   ck('a sealed directory is never extended', again.code !== 0 && /already sealed/.test(again.se));
+}
+
+test('⑤ a reorged follower block is replaced by a canonical re-fetch, never by an edit');
+{
+  // The follower recorded block 12 above finality; a reorg replaced it, so its block 13
+  // does not link. The node's canonical 12 is what `block()` builds.
+  const orphan = { ...block(12), hash: h(5512), archiveRoot: h(5612) };
+  const ORPHAN_TX = h(77);
+  const reorged = { ...follower, blocks: [10, 11, 13].map(block).concat([orphan]),
+    transactions: [...follower.transactions.filter((t) => t.blockNumber !== 12),
+      { txHash: ORPHAN_TX, blockNumber: 12, txIndexInBlock: 1, revertCode: 0,
+        outcome: 'not-first-in-block', refusalReason: 'not-first-in-block', reason: 'i1' }] };
+  ck('CONTROL: the follower with a reorged block is refused (13 does not link to 12)',
+     throwsAs(() => computeDelta({ follower: reorged, mirrorDir: mirror,
+       instance: 'aztec-testnet' }), InputRefused));
+  const plain = { format: SNAPSHOT_FORMAT, provenance: { ...prov, kind: 'history-backfill' },
+    blocks: [block(12)], transactions: [] };
+  ck('an ordinary history at that height is refused: it disagrees with the follower',
+     throwsAs(() => computeDelta({ follower: reorged, history: [plain], mirrorDir: mirror,
+       instance: 'aztec-testnet' }), InputRefused));
+  // The re-fetch, through the CLI against the stub node: heights mode, sealed.
+  const out = join(tmp, 'canonical');
+  writeFileSync(join(tmp, 'heights.txt'), '12\n');
+  const r = await runCli(out, ['--heights', join(tmp, 'heights.txt')]);
+  let rep = {};
+  try { rep = JSON.parse(r.so); } catch { /* reported below */ }
+  const seal = existsSync(join(out, 'SEALED.json'))
+    ? JSON.parse(readFileSync(join(out, 'SEALED.json'), 'utf8')) : {};
+  ck(`--heights re-fetches exactly the named heights and seals (${r.code})`,
+     r.code === 0 && rep.sealed === true && rep.blocks === 1 && seal.heights?.join() === '12');
+  const { snap: canon } = readSealedHistory(out);
+  ck('…as a canonical-refetch snapshot', canon.provenance.kind === 'canonical-refetch');
+  let d = { snapshot: { blocks: [], transactions: [] }, manifest: { superseded: [] } };
+  try {
+    d = computeDelta({ follower: reorged, history: [canon], mirrorDir: mirror,
+      instance: 'aztec-testnet' });
+  } catch (e) { console.log(`  (delta refused: ${e.message})`); }
+  const b12 = d.snapshot.blocks.find((b) => b.number === 12);
+  ck('the delta publishes the canonical block, and the range is one chain',
+     b12?.hash === h(1012) && d.manifest.superseded.join() === '12');
+  ck('…with the canonical block\'s rows, not the orphan\'s',
+     !d.snapshot.transactions.some((t) => t.txHash === ORPHAN_TX)
+       && d.snapshot.transactions.filter((t) => t.blockNumber === 12).length
+          === canon.transactions.length);
+  ck('the follower\'s snapshot object is not edited', reorged.blocks.some((b) => b.hash === h(5512)));
 }
 
 test('⑤ a node whose rollup changes mid-run seals nothing');
@@ -276,10 +597,88 @@ test('⑤ an interrupted backfill resumes without re-fetching what it saved');
        rep.rpcCalls < 2 + 6 + 4);
 }
 
+// ── falsifying mutations: the SHIPPED SOURCE, rewritten one needle at a time ─────────────
+//
+// Each arm copies tools/chain, applies one rewrite to a real file, and runs this suite against
+// the copy with SITE_PUBLISH_SELFTEST_MUTANT=1 (which skips this section). The suite must go
+// red. The needle is checked to be present exactly once BEFORE the rewrite, so an arm that a
+// later edit moved fails loudly instead of being silently unkillable.
+const MUTANTS = [
+  ['the store-only gate, re-added: a store or unlabelled trace is withheld again',
+   'site-publish.mjs', `    const r = redecide(t0, 'follower');`,
+   `    if (t0.bodySource !== 'node' && TRACED_OUTCOMES.includes(t0.outcome)) { rows.push({ txHash: t0.txHash, blockNumber: t0.blockNumber, txIndexInBlock: t0.txIndexInBlock, revertCode: t0.revertCode, outcome: 'pruned', bodySource: t0.bodySource ?? 'store', refusalReason: 'withheld-no-terms', reason: 'no terms' }); continue; }\n    const r = redecide(t0, 'follower');`],
+  ['the gate on UNLABELLED rows only (an absent bodySource read as the store)',
+   'site-publish.mjs', `    const r = redecide(t0, 'follower');`,
+   `    if (t0.bodySource === undefined && TRACED_OUTCOMES.includes(t0.outcome)) { rows.push({ txHash: t0.txHash, blockNumber: t0.blockNumber, txIndexInBlock: t0.txIndexInBlock, revertCode: t0.revertCode, outcome: 'pruned', refusalReason: 'withheld-no-terms', reason: 'no terms' }); continue; }\n    const r = redecide(t0, 'follower');`],
+  ['the delta drops bodySource from a published trace (provenance lost)',
+   'site-publish.mjs', 'const t = { ...t0, container:', 'const t = { ...t0, bodySource: undefined, container:'],
+  ['a re-decided set may replace ANY row',
+   'lib/redecided-set.mjs',
+   '  return !TRACED_OUTCOMES.includes(row?.outcome) && allowed.includes(row?.refusalReason);',
+   '  return true;'],
+  ['a re-decided row at another block is accepted',
+   'site-publish.mjs',
+   '    if (r.row.blockNumber !== t.blockNumber || r.row.txIndexInBlock !== t.txIndexInBlock) {',
+   '    if (false) {'],
+  ['a re-decided row that matches nothing is ignored',
+   'site-publish.mjs', '  if (replacement.size) {', '  if (false) {'],
+  ['the audit accepts a trace of an unrecorded transaction',
+   'site-publish.mjs', '    if (!recorded.has(String(m.tx).toLowerCase())) {', '    if (false) {'],
+  ['the audit ignores the sealed histories',
+   'site-publish.mjs', 'for (const s of [follower, ...histories])', 'for (const s of [follower])'],
+  ['a history row sealed withheld-no-terms is published as it stands',
+   'site-publish.mjs', `  if (t?.refusalReason !== 'withheld-no-terms') return t;`, '  return t;'],
+  ['the seal does not cover container bytes',
+   'lib/redecided-set.mjs',
+   '    if (sha256(readFileSync(join(dir, rel))) !== seal.files[rel]) {', '    if (false) {'],
+  ['a canonical re-fetch is treated as an ordinary history (no supersede)',
+   'site-publish.mjs', `    const isCanon = hs.provenance?.kind === 'canonical-refetch';`,
+   '    const isCanon = false;'],
+  ['the history backfill withholds a store-held body again',
+   'lib/refusal.mjs',
+   `      condition: 'historic-range-not-replayed',\n      where: where ?? 'lib/refusal.mjs historicStoreBodyNotReplayed',`,
+   `      condition: 'body-only-from-no-terms-source',\n      where: where ?? 'lib/refusal.mjs historicStoreBodyNotReplayed',`],
+  ['a row waiting for re-decision publishes its old runtime-refused verdict',
+   'site-publish.mjs', '    if (awaitsRedecision(t0)) {', '    if (false) {'],
+  ['the waiting placeholder keeps the old verdict\'s refusal and detail',
+   'lib/redecided-set.mjs', '  delete row.refusal; delete row.detail;\n', ''],
+  ['every runtime-refused row is taken as waiting, a named refusal included',
+   'lib/redecided-set.mjs', '      && GENERIC_ERROR_CLASSES.includes(t.refusal),', ','],
+  ['--max-load5 admits a worker whatever the load',
+   'lib/redecided-set.mjs', '  for (let load5 = loadavg()[1]; load5 >= maxLoad5 && !stop(); load5 = loadavg()[1]) {',
+   '  for (let load5 = 0; false; ) {'],
+  ['--max-load5 reads the 1-minute load, not the 5-minute one',
+   'lib/redecided-set.mjs', '  for (let load5 = loadavg()[1]; load5 >= maxLoad5 && !stop(); load5 = loadavg()[1]) {',
+   '  for (let load5 = loadavg()[0]; load5 >= maxLoad5 && !stop(); load5 = loadavg()[0]) {'],
+];
+if (!IN_MUTANT) {
+  test('falsifying mutations: each rewrite of the shipped source reddens this suite');
+  for (const [label, file, needle, repl] of MUTANTS) {
+    const root = mkdtempSync(join(tmpdir(), 'site-publish-mutant-'));
+    const chainCopy = join(root, 'tools', 'chain');
+    cpSync(here, chainCopy, { recursive: true });
+    const f = join(chainCopy, file);
+    const src = readFileSync(f, 'utf8');
+    const hits = src.split(needle).length - 1;
+    if (hits !== 1) {
+      bite(`${label} — NEEDLE FOUND ${hits} TIMES in ${file}; the arm is not testing anything`, false);
+      rmSync(root, { recursive: true, force: true });
+      continue;
+    }
+    writeFileSync(f, src.replace(needle, repl));
+    const r = spawnSync(process.execPath, [join(chainCopy, 'site-publish-selftest.mjs')],
+      { encoding: 'utf8', env: { ...process.env, SITE_PUBLISH_SELFTEST_MUTANT: '1' } });
+    const reds = (r.stdout.match(/^ {2}FAIL /gm) ?? []).length;
+    bite(`${label} (${reds} arm(s) red)`, r.status !== 0 && reds > 0);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 server.close();
 rmSync(tmp, { recursive: true, force: true });
-const BASE_ARMS = 42;
-const EXPECTED = BASE_ARMS;
+// 85 behaviour arms plus one per source mutation (12). A mutant run counts the 85 only.
+const BASE_ARMS = 115;
+const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
   console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`);

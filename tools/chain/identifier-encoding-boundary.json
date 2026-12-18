@@ -210,8 +210,8 @@
             "why": "`staticRoutes` places identifiers in ROUTES, which are key positions, while the lists it reads them from are object BODIES carrying display forms — so it needs the chain's declaration to key-form them"
           },
           {
-            "path": "client/src/static_export.nim",
-            "why": "the global index's one writer: it reads each chain's declaration back out of the tree it is exporting, so the index is keyed by what the producer published rather than by what this file assumes"
+            "path": "client/src/hash_index.nim",
+            "why": "the global index's entries and its one writer, moved out of `static_export.nim` verbatim (#139) so the whole-site release and the opening's one-chain rebuild write through one function: it reads each chain's declaration back out of the tree being exported, so the index is keyed by what the producer published rather than by what this file assumes"
           },
           {
             "path": "client/src/viewmodel/search_shapes.nim",
@@ -365,7 +365,15 @@
           },
           {
             "path": "client/src/static_export.nim",
-            "why": "the GLOBAL index's one writer: the only place that has seen every chain, and the only place that may write `/idx/hash/**`"
+            "why": "the GLOBAL index's release: the only place that has seen every chain, and the only caller that may write `/idx/hash/**`; its continuous-publish delta layer keys each entry through `hashPrefix` itself"
+          },
+          {
+            "path": "client/src/hash_index.nim",
+            "why": "the global index's entries and writer (`hashEntries`, `writeGlobalHashIndex`), moved out of `static_export.nim` (#139): it keys every entry through `identifierIndexKey` and shards it by `hashPrefix`, and the opening's one-chain rebuild over the stored index goes through it"
+          },
+          {
+            "path": "client/tests/test_render_pack.nim",
+            "why": "a test that WRITES a stored index with a delta layer, and so computes a delta shard's name with `hashPrefix` the way the writer does. Derives nothing for the product. Joined with #139."
           }
         ],
         "tools": [

@@ -77,6 +77,26 @@
 //                    one, by name.
 //
 //   --refetch     re-fetch a range the ledger already covers (the refresh path)
+//
+//   node tools/chain/ingest-range.mjs --redecide --input SNAPDIR --out SETDIR \
+//     --runtime R [--select generic-error|history-undecided] [--concurrency N] \
+//     [--replay-rps R] [--limit N] [--from N --to M] [--body-dir DIR]
+//
+//   --redecide    RE-DECIDE named rows instead of ingesting a range (Chain-Data-Ingestion
+//                 §6.2 ⑥): replay exactly the selected rows of SNAPDIR/snapshot.json (a
+//                 follower's, read once and never written, or a sealed history) through
+//                 the body proxy on the current runtime, N at a time behind ONE proxy whose
+//                 --replay-rps paces them all, and write a SEALED RE-DECIDED SET to SETDIR
+//                 (lib/redecided-set.mjs). Resumable: re-running continues SETDIR. Exit 0
+//                 sealed; 75 saved but not finished (throttle, store outage, --limit
+//                 reached nothing more); 66 the input or SETDIR refused.
+//   --select      generic-error: follower rows `runtime-refused` whose runtime class is a
+//                 JavaScript built-in (`Error`, `TypeError`, …) — the v5-era decode errors
+//                 and the ENOENT path faults. history-undecided: first-in-block history rows
+//                 `not-attempted` or `withheld-no-terms`.
+//   --limit       select only the first N rows (oldest first): the measured trial
+//   --max-load5   start a row only while the host's 5-minute load average is below L
+//                 (a shared host's co-tenant bound); a row in flight is never interrupted
 //   --no-merge    ingest ONLY this range's snapshot, not the union — the
 //                 demonstration of what whole-chain generation maps do
 //   --no-publish  fetch and ingest, stop before the object store
@@ -97,6 +117,11 @@ import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
+import { REDECIDED_FORMAT, sealRedecidedSet, RedecidedSetRefused,
+  REDECIDE_SELECTIONS, pendingRedecision, admitWhenLoadBelow }
+  from './lib/redecided-set.mjs';
+import { readSealedHistory, assertSameRollup } from './site-publish.mjs';
+import { rollupIdentity } from './backfill-history.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (name, dflt) => {
@@ -200,7 +225,9 @@ const replayMax = Math.max(0, Number(arg('replay-max', '0')));
 const replayRps = Number(arg('replay-rps', rps > 0 ? String(rps) : '6'));
 const network = arg('network', chain.includes('testnet') ? 'testnet' : 'mainnet');
 const bodyStore = arg('body-store', '');
-const bodyDir = arg('body-dir', join(stateDir, 'bodies'));
+// A re-decide keeps its mirrored bodies beside its set, not in a range state directory.
+const bodyDir = arg('body-dir', flag('redecide') && arg('out', '')
+  ? join(resolve(arg('out', '')), 'bodies') : join(stateDir, 'bodies'));
 // The body source's own patience, separate from the node's. It is a different host with a
 // different owner and — for Aztec — no failover at all (Chain-Data-Ingestion.md §4.8), so
 // "how long do we wait for a body" is not the same operator decision as "how fast may we
@@ -222,7 +249,9 @@ const configRef = arg('config',
 // reports `oldestHistoricBlockNumber: 1` — but that is a fact about the chain
 // and belongs in the caller's range, not in an argument check that cannot say
 // why it refused.
-if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from) {
+const redecideMode = flag('redecide');
+if (!redecideMode
+    && (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from)) {
   console.error('usage: --from N --to M [--url U] [--chain C] [--state DIR] …');
   process.exit(2);
 }
@@ -729,10 +758,9 @@ const recount = recountSnapshot;
 //
 // It is IDEMPOTENT over already-traced rows: a transaction that produced a
 // container is never replayed again, so a re-run costs only what it has left to do.
-async function replayRange(dir) {
-  const p = join(dir, 'snapshot.json');
-  const snap = JSON.parse(readFileSync(p, 'utf8'));
-  const t0 = Date.now();
+/** The toolchain, the body source and the proxy: everything a replay needs before its
+ *  first row. Shared by `replayRange` and `--redecide`. */
+async function openReplaySession() {
 
   // ── the toolchain, proved BEFORE anything is spent on it ──────────────────
   //
@@ -786,22 +814,189 @@ async function replayRange(dir) {
     log: (m) => say(`proxy: ${m}`),
   });
 
+  // A PACKAGED runtime has no `.git`; it stamps its pinned revision in `.runtime-commit`,
+  // which `follow-chain.mjs` already falls back to. Without the same fallback every row a
+  // nix-built run decided would claim no recorder version.
   const runtimeCommit = (() => {
     const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: runtime, encoding: 'utf8' });
-    return r.status === 0 ? r.stdout.trim() : '';
+    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+    const stamp = join(runtime, '.runtime-commit');
+    return existsSync(stamp) ? readFileSync(stamp, 'utf8').trim() : '';
   })();
 
-  const perTxMs = [];
-  let attempted = 0;
+  return { ok: true, pre, base, basePath, proxy, runtimeCommit };
+}
+
+/** Decide ONE first-in-block row in place: ask the store, then replay. Returns `{}`, or
+ *  `{ stop }` when the run must end (a throttled node, an unreachable store) — the row is
+ *  then left as it was found apart from its cleared judgement fields. */
+async function decideRow(t, ctx) {
+  const { proxy } = ctx;
+  // ── A RE-RUN RE-DECIDES, AND A STALE VERDICT MUST NOT SURVIVE IT ──────
+  //
+  // This loop is resumable, so a row reaching it may already carry the
+  // findings of an earlier attempt — a `refusal` class name, a `detail`, a
+  // `refusalReason`. `Object.assign` does not clear a key the new verdict
+  // fails to set, so without this a transaction reclassified from
+  // `runtime-refused` to `private-only` would keep the crash it was misfiled
+  // by, and one that came to be traced would keep the sentence saying it was
+  // not. Every field that is a JUDGEMENT is dropped; every field that is an
+  // OBSERVATION about the transaction — hash, block, index, revertCode, fee —
+  // is untouched, because those came from the chain and not from us.
+  for (const k of ['refusal', 'refusalReason', 'reason', 'detail',
+                   'storeOutcome', 'storeReason', 'container', 'containerBytes',
+                   'sourceBundles', 'effects', 'recording', 'artifacts',
+                   'skipped', 'roots', 'rootsAnyAgree', 'publicCalls']) {
+    delete t[k];
+  }
+
+  // ── ASK THE BODY BEFORE SPENDING A PROCESS ON IT ──────────────────────
+  //
+  // Two of the outcomes a transaction can have are decidable from the body
+  // alone, and both were previously reached the expensive way — by spawning
+  // the driver, letting it make a dozen node calls, and reading what it died
+  // of. The proxy has already fetched and decoded the body by the time either
+  // question is asked, so asking costs nothing that the replay would not have
+  // spent one moment later, and it saves the process, the calls and — in the
+  // second case — a crash that has to be INTERPRETED rather than measured.
+  const seen = await proxy.inspect(t.txHash);
+
+  // ── FOUR STORE OUTCOMES, AND THEY ARE NOT ONE FACT ────────────────────
+  //
+  // This was `if (seen.outcome !== 'verified')` into `refuseBodyUnavailable`
+  // for all four of `absent`, `mismatched`, `truncated` and `unavailable`.
+  // `backfill-bodies.mjs`'s own header states at length why that collapse is
+  // wrong — "one says the corpus has a hole, the other says the corpus lied",
+  // and `unavailable` "is a statement about the RUN, not about the corpus" —
+  // and this seam folded all of it back together at the one place where the
+  // answer is PUBLISHED. `body-unavailable` is declared durability
+  // `permanent`, so a store 503, a 429 or a TLS failure published "this
+  // transaction can never be re-executed" about a body the store holds.
+  if (seen.outcome === 'unavailable') {
+    // A STATEMENT ABOUT THE RUN. Repairable, and it says what to do about it.
+    Object.assign(t, refuseBodySourceUnreachable({
+      blockNumber: t.blockNumber,
+      storeOutcome: seen.outcome, storeReason: seen.reason,
+      where: 'ingest-range.mjs replayRange',
+    }), { storeOutcome: seen.outcome, storeReason: seen.reason });
+    ctx.storeUnreachable++;
+    // AND IT CAN END THE RUN, exactly as the node path's throttle does. The
+    // proxy sets this when the store asked for longer than the honoured wait
+    // or stopped answering altogether; continuing would meet the same host
+    // for every remaining key and write this reason onto the whole range.
+    if (proxy.storeThrottled) return { stop: 'body-store-unreachable-this-run' };
+    return {};
+  }
+
+  if (seen.outcome === 'mismatched') {
+    // ── "THE CORPUS LIED", AND IT IS AN ALARM HERE TOO ──────────────────
+    //
+    // A 200 whose leading 32 bytes are some other hash is a miss wearing a
+    // success, and it is the one failure the whole single-source trust model
+    // rests on catching: `Tx.toBuffer()` serialises `txHash` first, so on a
+    // correct payload those bytes ARE the key. `backfill-bodies.mjs` exits 1
+    // on it — "the exit code says whether the JOIN HELD" — and this seam
+    // filed it as `body-unavailable` and exited 0, so the mirroring tool
+    // treated it as a contradiction and the publishing path treated it as a
+    // pruned body. Two tools, one corpus, opposite verdicts.
+    //
+    // The row still gets an honest reason so the page is not blank, and the
+    // RUN is what fails: this is not a property of the transaction.
+    Object.assign(t, refuseBodyUnavailable({
+      blockNumber: t.blockNumber,
+      observedAs: `the keyless transaction file store answered a 200 for its key whose `
+        + `leading 32 bytes are a DIFFERENT transaction hash, which is not a body`,
+      // THE EVIDENCE FOR THE SECOND CLAUSE, PASSED IN RATHER THAN ASSUMED. This member
+      // is durability PERMANENT and `refuseBodyUnavailable` now refuses to write it
+      // without the store's own answer about this key — see
+      // `BodyUnavailableWithoutStoreEvidence`. The same value goes onto the row below,
+      // so the evidence outlives the run that gathered it.
+      storeOutcome: seen.outcome,
+      where: 'ingest-range.mjs replayRange',
+    }), { storeOutcome: seen.outcome, storeReason: seen.reason });
+    ctx.mismatchedBodies.push({ txHash: t.txHash, blockNumber: t.blockNumber,
+                            reason: seen.reason });
+    return {};
+  }
+
+  if (seen.outcome !== 'verified') {
+    // `absent` — the store answered 404 — or `truncated`, a 200 that is not a
+    // body. The node prunes bodies and the file store does not hold this one
+    // either, so nothing serves it. That is `body-unavailable`, permanent, and
+    // it is the ONE case where the old `pruned` sentence was right all along.
+    Object.assign(t, refuseBodyUnavailable({
+      blockNumber: t.blockNumber,
+      observedAs: `the keyless transaction file store — which serves bodies for the rest `
+        + `of this chain's history — answered ${seen.outcome} for its key too`,
+      // As above: the store's answer is the evidence for the permanent claim and is
+      // required by the producer rather than inferred from the branch it is in.
+      storeOutcome: seen.outcome,
+      where: 'ingest-range.mjs replayRange',
+    }), { storeOutcome: seen.outcome, storeReason: seen.reason });
+    return {};
+  }
+
+  if (seen.publicCalls === 0) {
+    // A PRIVATE-ONLY TRANSACTION, AND IT IS NOT A REFUSAL. There is no public
+    // execution to re-run: the private half ran in a wallet and only its
+    // effects were published. `private-only` carries a sentence and NO reason
+    // id, which is how `blocktracer_client/trace.nim` has always distinguished
+    // "the chain never published this execution" from "we declined it" — a
+    // distinction the producer side could not express until this outcome
+    // existed, so these rows used to be `runtime-refused` (repairable) off the
+    // back of a driver crash.
+    Object.assign(t, { bodyRetained: true, publicCalls: 0 },
+                  chainPublishedNoPublicExecution({ blockNumber: t.blockNumber }));
+    delete t.refusalReason;
+    return {};
+  }
+
+  ctx.attempted++;
+  const started = Date.now();
+  const ctRel = `ct/${t.txHash}.ct`;
+  const srcRel = `sources/${t.txHash}.json`;
+  const decided = await replayTransaction({
+    nodeBin, runtime, url: proxy.url, txHash: t.txHash,
+    ctPath: join(ctx.dir, ctRel), ctRelative: ctRel,
+    sourcesPath: join(ctx.dir, srcRel), sourcesRelative: srcRel,
+    avm, ctWriter, compactThreshold,
+  });
+  const ms = Date.now() - started;
+
+  // A THROTTLE THAT ARRIVED DURING THIS REPLAY IS NOT THIS TRANSACTION'S
+  // REFUSAL. The proxy answers a throttled call with a JSON-RPC error, the
+  // driver dies on it, and `decideOutcome` would file whatever class it named
+  // against a transaction that had done nothing wrong. So the proxy's own flag
+  // is consulted first and the row is left `not-attempted`, which is what it is.
+  if (proxy.throttled) {
+    ctx.attempted--;
+    return { stop: 'endpoint-throttled-this-run' };
+  }
+  ctx.perTxMs.push(ms);
+
+  // `recordedBy` is per ROW and not per snapshot: a range may be replayed over
+  // more than one runtime build, and `ingest.nim` derives `recorderVersion` from
+  // this field first. Same reason `follow-chain.mjs` stamps it.
+  Object.assign(t, { bodyRetained: true, recordedBy: ctx.runtimeCommit,
+                     replayedAt: new Date().toISOString(), replayMs: ms }, decided);
+  // A traced row must carry NO refusal reason — `auditRefusals` refuses the two
+  // statements folded together — and `decided` does not clear a key it does not
+  // set, so a placeholder's reason would survive onto a successful replay.
+  if (decided.replayed) { delete t.refusalReason; delete t.reason; delete t.detail; }
+  return {};
+}
+
+async function replayRange(dir) {
+  const p = join(dir, 'snapshot.json');
+  const snap = JSON.parse(readFileSync(p, 'utf8'));
+  const t0 = Date.now();
+
+  const session = await openReplaySession();
+  if (!session.ok) return session;
+  const { pre, base, basePath, proxy, runtimeCommit } = session;
+  const ctx = { proxy, dir, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
+                mismatchedBodies: [] };
   let stoppedBy = null;
-  // THE TWO STORE FACTS THAT REACH THE REPORT AND THE EXIT CODE. `storeOutcome` and
-  // `storeReason` were written onto rows and read by nothing — the review's finding, and
-  // a field with no consumer is a field nobody notices going wrong. These are the
-  // consumers: `storeUnreachable` is how much of the range is outstanding for want of a
-  // host, and `mismatchedBodies` is a corpus contradiction, which the driver turns into a
-  // non-zero exit the way `backfill-bodies.mjs` already does.
-  let storeUnreachable = 0;
-  const mismatchedBodies = [];
   mkdirSync(join(dir, 'ct'), { recursive: true });
   mkdirSync(join(dir, 'sources'), { recursive: true });
 
@@ -812,164 +1007,10 @@ async function replayRange(dir) {
     // at any age, which is the runtime's constraint and not a budget.
     if (!t.firstInBlock) continue;
     if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
-    if (replayMax > 0 && attempted >= replayMax) { stoppedBy = 'beyond-this-run-budget'; break; }
+    if (replayMax > 0 && ctx.attempted >= replayMax) { stoppedBy = 'beyond-this-run-budget'; break; }
 
-    // ── A RE-RUN RE-DECIDES, AND A STALE VERDICT MUST NOT SURVIVE IT ──────
-    //
-    // This loop is resumable, so a row reaching it may already carry the
-    // findings of an earlier attempt — a `refusal` class name, a `detail`, a
-    // `refusalReason`. `Object.assign` does not clear a key the new verdict
-    // fails to set, so without this a transaction reclassified from
-    // `runtime-refused` to `private-only` would keep the crash it was misfiled
-    // by, and one that came to be traced would keep the sentence saying it was
-    // not. Every field that is a JUDGEMENT is dropped; every field that is an
-    // OBSERVATION about the transaction — hash, block, index, revertCode, fee —
-    // is untouched, because those came from the chain and not from us.
-    for (const k of ['refusal', 'refusalReason', 'reason', 'detail',
-                     'storeOutcome', 'storeReason', 'container', 'containerBytes',
-                     'sourceBundles', 'effects', 'recording', 'artifacts',
-                     'skipped', 'roots', 'rootsAnyAgree', 'publicCalls']) {
-      delete t[k];
-    }
-
-    // ── ASK THE BODY BEFORE SPENDING A PROCESS ON IT ──────────────────────
-    //
-    // Two of the outcomes a transaction can have are decidable from the body
-    // alone, and both were previously reached the expensive way — by spawning
-    // the driver, letting it make a dozen node calls, and reading what it died
-    // of. The proxy has already fetched and decoded the body by the time either
-    // question is asked, so asking costs nothing that the replay would not have
-    // spent one moment later, and it saves the process, the calls and — in the
-    // second case — a crash that has to be INTERPRETED rather than measured.
-    const seen = await proxy.inspect(t.txHash);
-
-    // ── FOUR STORE OUTCOMES, AND THEY ARE NOT ONE FACT ────────────────────
-    //
-    // This was `if (seen.outcome !== 'verified')` into `refuseBodyUnavailable`
-    // for all four of `absent`, `mismatched`, `truncated` and `unavailable`.
-    // `backfill-bodies.mjs`'s own header states at length why that collapse is
-    // wrong — "one says the corpus has a hole, the other says the corpus lied",
-    // and `unavailable` "is a statement about the RUN, not about the corpus" —
-    // and this seam folded all of it back together at the one place where the
-    // answer is PUBLISHED. `body-unavailable` is declared durability
-    // `permanent`, so a store 503, a 429 or a TLS failure published "this
-    // transaction can never be re-executed" about a body the store holds.
-    if (seen.outcome === 'unavailable') {
-      // A STATEMENT ABOUT THE RUN. Repairable, and it says what to do about it.
-      Object.assign(t, refuseBodySourceUnreachable({
-        blockNumber: t.blockNumber,
-        storeOutcome: seen.outcome, storeReason: seen.reason,
-        where: 'ingest-range.mjs replayRange',
-      }), { storeOutcome: seen.outcome, storeReason: seen.reason });
-      storeUnreachable++;
-      // AND IT CAN END THE RUN, exactly as the node path's throttle does. The
-      // proxy sets this when the store asked for longer than the honoured wait
-      // or stopped answering altogether; continuing would meet the same host
-      // for every remaining key and write this reason onto the whole range.
-      if (proxy.storeThrottled) {
-        stoppedBy = 'body-store-unreachable-this-run';
-        break;
-      }
-      continue;
-    }
-
-    if (seen.outcome === 'mismatched') {
-      // ── "THE CORPUS LIED", AND IT IS AN ALARM HERE TOO ──────────────────
-      //
-      // A 200 whose leading 32 bytes are some other hash is a miss wearing a
-      // success, and it is the one failure the whole single-source trust model
-      // rests on catching: `Tx.toBuffer()` serialises `txHash` first, so on a
-      // correct payload those bytes ARE the key. `backfill-bodies.mjs` exits 1
-      // on it — "the exit code says whether the JOIN HELD" — and this seam
-      // filed it as `body-unavailable` and exited 0, so the mirroring tool
-      // treated it as a contradiction and the publishing path treated it as a
-      // pruned body. Two tools, one corpus, opposite verdicts.
-      //
-      // The row still gets an honest reason so the page is not blank, and the
-      // RUN is what fails: this is not a property of the transaction.
-      Object.assign(t, refuseBodyUnavailable({
-        blockNumber: t.blockNumber,
-        observedAs: `the keyless transaction file store answered a 200 for its key whose `
-          + `leading 32 bytes are a DIFFERENT transaction hash, which is not a body`,
-        // THE EVIDENCE FOR THE SECOND CLAUSE, PASSED IN RATHER THAN ASSUMED. This member
-        // is durability PERMANENT and `refuseBodyUnavailable` now refuses to write it
-        // without the store's own answer about this key — see
-        // `BodyUnavailableWithoutStoreEvidence`. The same value goes onto the row below,
-        // so the evidence outlives the run that gathered it.
-        storeOutcome: seen.outcome,
-        where: 'ingest-range.mjs replayRange',
-      }), { storeOutcome: seen.outcome, storeReason: seen.reason });
-      mismatchedBodies.push({ txHash: t.txHash, blockNumber: t.blockNumber,
-                              reason: seen.reason });
-      continue;
-    }
-
-    if (seen.outcome !== 'verified') {
-      // `absent` — the store answered 404 — or `truncated`, a 200 that is not a
-      // body. The node prunes bodies and the file store does not hold this one
-      // either, so nothing serves it. That is `body-unavailable`, permanent, and
-      // it is the ONE case where the old `pruned` sentence was right all along.
-      Object.assign(t, refuseBodyUnavailable({
-        blockNumber: t.blockNumber,
-        observedAs: `the keyless transaction file store — which serves bodies for the rest `
-          + `of this chain's history — answered ${seen.outcome} for its key too`,
-        // As above: the store's answer is the evidence for the permanent claim and is
-        // required by the producer rather than inferred from the branch it is in.
-        storeOutcome: seen.outcome,
-        where: 'ingest-range.mjs replayRange',
-      }), { storeOutcome: seen.outcome, storeReason: seen.reason });
-      continue;
-    }
-
-    if (seen.publicCalls === 0) {
-      // A PRIVATE-ONLY TRANSACTION, AND IT IS NOT A REFUSAL. There is no public
-      // execution to re-run: the private half ran in a wallet and only its
-      // effects were published. `private-only` carries a sentence and NO reason
-      // id, which is how `blocktracer_client/trace.nim` has always distinguished
-      // "the chain never published this execution" from "we declined it" — a
-      // distinction the producer side could not express until this outcome
-      // existed, so these rows used to be `runtime-refused` (repairable) off the
-      // back of a driver crash.
-      Object.assign(t, { bodyRetained: true, publicCalls: 0 },
-                    chainPublishedNoPublicExecution({ blockNumber: t.blockNumber }));
-      delete t.refusalReason;
-      continue;
-    }
-
-    attempted++;
-    const started = Date.now();
-    const ctRel = `ct/${t.txHash}.ct`;
-    const srcRel = `sources/${t.txHash}.json`;
-    const decided = await replayTransaction({
-      nodeBin, runtime, url: proxy.url, txHash: t.txHash,
-      ctPath: join(dir, ctRel), ctRelative: ctRel,
-      sourcesPath: join(dir, srcRel), sourcesRelative: srcRel,
-      avm, ctWriter, compactThreshold,
-    });
-    const ms = Date.now() - started;
-    perTxMs.push(ms);
-
-    // A THROTTLE THAT ARRIVED DURING THIS REPLAY IS NOT THIS TRANSACTION'S
-    // REFUSAL. The proxy answers a throttled call with a JSON-RPC error, the
-    // driver dies on it, and `decideOutcome` would file whatever class it named
-    // against a transaction that had done nothing wrong. So the proxy's own flag
-    // is consulted first and the row is left `not-attempted`, which is what it is.
-    if (proxy.throttled) {
-      stoppedBy = 'endpoint-throttled-this-run';
-      attempted--;
-      perTxMs.pop();
-      break;
-    }
-
-    // `recordedBy` is per ROW and not per snapshot: a range may be replayed over
-    // more than one runtime build, and `ingest.nim` derives `recorderVersion` from
-    // this field first. Same reason `follow-chain.mjs` stamps it.
-    Object.assign(t, { bodyRetained: true, recordedBy: runtimeCommit,
-                       replayedAt: new Date().toISOString(), replayMs: ms }, decided);
-    // A traced row must carry NO refusal reason — `auditRefusals` refuses the two
-    // statements folded together — and `decided` does not clear a key it does not
-    // set, so a placeholder's reason would survive onto a successful replay.
-    if (decided.replayed) { delete t.refusalReason; delete t.reason; delete t.detail; }
+    const r = await decideRow(t, ctx);
+    if (r.stop) { stoppedBy = r.stop; break; }
   }
 
   // Whatever the run did not reach keeps `not-attempted`, and the narrative names
@@ -1016,6 +1057,7 @@ async function replayRange(dir) {
   writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
   renameSync(tmp, p);
 
+  const { perTxMs, attempted, storeUnreachable, mismatchedBodies } = ctx;
   perTxMs.sort((a, b) => a - b);
   const outcomes = outcomeCounts(snap.transactions.filter((t) => t.firstInBlock));
   return {
@@ -1201,11 +1243,201 @@ function treeStats(dir) {
   return { files, bytes };
 }
 
+// ── --redecide: a sealed re-decided set (Chain-Data-Ingestion §6.2 ⑥) ───────
+//
+// WHICH ROWS and the PLACEHOLDER a row waits as: `REDECIDE_SELECTIONS` and
+// `pendingRedecision` (lib/redecided-set.mjs), shared with the site delta, which publishes a
+// row still waiting under the same placeholder (Chain-Data-Ingestion §6.2 ⑥).
+
+const isOpen = (t) => t.outcome === 'not-attempted';
+
+async function runRedecide(nodeInfoAtStart) {
+  const input = arg('input', '');
+  const out = arg('out', '');
+  const select = arg('select', 'generic-error');
+  const concurrency = Math.max(1, Number(arg('concurrency', '1')));
+  const limit = Math.max(0, Number(arg('limit', '0')));
+  const maxLoad5 = Number(arg('max-load5', '0'));
+  const sel = REDECIDE_SELECTIONS[select];
+  if (!input || !out || !sel) {
+    console.error('usage: --redecide --input SNAPDIR --out SETDIR --runtime R '
+      + `[--select ${Object.keys(REDECIDE_SELECTIONS).join('|')}] [--concurrency N] `
+      + '[--replay-rps R] [--limit N] [--from N --to M] [--max-load5 L]');
+    return 2;
+  }
+  if (existsSync(join(out, 'SEALED.json'))) {
+    throw new RedecidedSetRefused(`${out} is already sealed; a sealed set is never extended`);
+  }
+  mkdirSync(join(out, 'ct'), { recursive: true });
+  mkdirSync(join(out, 'sources'), { recursive: true });
+  const setPath = join(out, 'snapshot.json');
+
+  let set;
+  if (existsSync(setPath)) {
+    set = JSON.parse(readFileSync(setPath, 'utf8'));
+    if (set.format !== REDECIDED_FORMAT || set.select !== select) {
+      throw new RedecidedSetRefused(`${setPath} is a ${set.format} set for --select `
+        + `${set.select}; this run asked for ${select}. One directory, one selection`);
+    }
+    say(`resuming ${out}: ${set.transactions.filter(isOpen).length} of `
+      + `${set.transactions.length} row(s) still open`);
+  } else {
+    // READ ONCE, NEVER WRITTEN. A follower's snapshot is rewritten in full on every catch;
+    // this reads the bytes once and keeps their hash, so what was selected is stated.
+    const sealed = existsSync(join(input, 'SEALED.json'));
+    if (sel.side === 'history' && !sealed) {
+      throw new RedecidedSetRefused(`--select ${select} reads a SEALED history, and ${input} `
+        + `has no SEALED.json`);
+    }
+    const bytes = readFileSync(join(input, 'snapshot.json'), 'utf8');
+    const src = sealed ? readSealedHistory(input).snap : JSON.parse(bytes);
+    assertSameRollup({ provenance: rollupIdentity(nodeInfoAtStart) }, src,
+      `the node (${url}) and ${input} are different rollups`);
+    let rows = (src.transactions ?? []).filter(sel.pick)
+      .filter((t) => (!Number.isFinite(from) || t.blockNumber >= from)
+        && (!Number.isFinite(to) || t.blockNumber <= to))
+      .sort((a, b) => a.blockNumber - b.blockNumber || a.txIndexInBlock - b.txIndexInBlock);
+    const selected = rows.length;
+    if (limit > 0) rows = rows.slice(0, limit);
+    const p = src.provenance ?? {};
+    set = {
+      format: REDECIDED_FORMAT,
+      chain: p.chain ?? chain,
+      select,
+      input: { path: resolve(input), kind: sealed ? 'history' : 'follower',
+               sha256: sha(bytes), format: src.format ?? null, selected, limit: limit || null },
+      provenance: { chain: p.chain ?? chain, l1ChainId: p.l1ChainId, rollupVersion: p.rollupVersion,
+                    rollupAddress: p.rollupAddress, kind: 'redecided-set' },
+      createdAt: new Date().toISOString(),
+      transactions: rows.map((t) => pendingRedecision(t, select, 'ingest-range.mjs --redecide')),
+    };
+    say(`selected ${selected} row(s) by ${select}${limit ? `, taking the first ${rows.length}` : ''}`);
+  }
+
+  const save = () => {
+    assertRefusalsAreClosed(set.transactions);
+    writeFileSync(`${setPath}.tmp`, JSON.stringify(set, null, 1) + '\n');
+    renameSync(`${setPath}.tmp`, setPath);
+  };
+  save();
+
+  const session = await openReplaySession();
+  if (!session.ok) {
+    console.error(`ingest-range --redecide: refused before attempting anything:\n  `
+      + session.problems.join('\n  '));
+    return 2;
+  }
+  const { proxy, runtimeCommit } = session;
+  if (!runtimeCommit) {
+    await proxy.close();
+    throw new RedecidedSetRefused(`${runtime} names no revision (no git HEAD, no `
+      + `.runtime-commit): a re-decided row must say which recorder decided it`);
+  }
+  set.runtimeCommit = runtimeCommit;
+  const ctx = { proxy, dir: out, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
+                mismatchedBodies: [] };
+
+  // A POOL BEHIND ONE PROXY. Each worker decides a CLONE and swaps it in when finished, so
+  // a checkpoint taken while a replay is in flight saves that row as the placeholder it
+  // was, never half-decided.
+  const queue = set.transactions.map((t, i) => [t, i]).filter(([t]) => isOpen(t)).map(([, i]) => i);
+  const total = queue.length;
+  let decided = 0;
+  let stoppedBy = null;
+  const t0 = Date.now();
+  let lastSave = Date.now();
+  const progress = (event) => {
+    const el = (Date.now() - t0) / 1000;
+    const ms = [...ctx.perTxMs].sort((a, b) => a - b);
+    console.error(JSON.stringify({ event, decided, of: total, concurrency,
+      elapsedS: Math.round(el), txPerMin: el > 0 ? +(decided / el * 60).toFixed(2) : 0,
+      medianReplayMs: ms.length ? ms[Math.floor(ms.length / 2)] : null,
+      upstreamCallsPerS: el > 0 ? +(proxy.stats.upstreamCalls / el).toFixed(2) : 0,
+      rateLimited: proxy.stats.rateLimited, storeFaults: proxy.stats.storeFaults,
+      at: new Date().toISOString() }));
+  };
+  const worker = async () => {
+    while (queue.length && !stoppedBy) {
+      if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
+      if (proxy.storeThrottled) { stoppedBy = 'body-store-unreachable-this-run'; break; }
+      await admitWhenLoadBelow(maxLoad5, { stop: () => stoppedBy !== null,
+        onWait: (load5) => progress(`load-wait (load5 ${load5.toFixed(1)} >= ${maxLoad5})`) });
+      if (!queue.length || stoppedBy) break;
+      const i = queue.shift();
+      const work = structuredClone(set.transactions[i]);
+      const r = await decideRow(work, ctx);
+      if (r.stop) { stoppedBy = r.stop; break; }
+      // Every body on this path is the proxy's, and the proxy answers `getTxByHash` from
+      // the TxFileStore; the earlier source is kept under `redecided.from`.
+      work.bodySource = 'store';
+      work.redecided = { ...set.transactions[i].redecided, at: new Date().toISOString(),
+                         runtimeCommit };
+      set.transactions[i] = work;
+      decided++;
+      if (Date.now() - lastSave > 60_000) { lastSave = Date.now(); save(); progress('checkpoint'); }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, queue.length)) }, worker));
+  const proxyStats = { ...proxy.stats };
+  await proxy.close();
+  save();
+  progress(stoppedBy ? `stopped:${stoppedBy}` : 'done');
+
+  const open = set.transactions.filter(isOpen).length;
+  const summary = {
+    out, select, rows: set.transactions.length, decidedThisRun: decided, open, stoppedBy,
+    runtimeCommit, mismatchedBodies: ctx.mismatchedBodies,
+    outcomes: outcomeCounts(set.transactions),
+    refusals: refusalCounts(set.transactions).byReason,
+    perTxMs: (() => { const ms = [...ctx.perTxMs].sort((a, b) => a - b);
+      return ms.length ? { min: ms[0], median: ms[Math.floor(ms.length / 2)],
+        max: ms[ms.length - 1] } : null; })(),
+    wallS: Math.round((Date.now() - t0) / 1000),
+    proxy: proxyStats,
+  };
+  if (ctx.mismatchedBodies.length) {
+    // The store answered some key with another key's bytes: the corpus contradicted
+    // itself. Saved, never sealed, and the exit says so (as backfill-bodies.mjs does).
+    console.log(JSON.stringify({ ...summary, sealed: false }));
+    return 1;
+  }
+  if (open > 0) {
+    console.log(JSON.stringify({ ...summary, sealed: false }));
+    return 75;
+  }
+  // A refused or private-only row leaves no container worth sealing; a stray file from a
+  // driver that died mid-write is not a trace anybody decided.
+  const traced = new Set(set.transactions.filter((t) => t.outcome === 'replayed'
+    || t.outcome === 'divergent').map((t) => t.txHash));
+  for (const sub of ['ct', 'sources']) {
+    for (const f of readdirSync(join(out, sub))) {
+      const h = f.replace(/\.(ct|json)$/, '');
+      if (traced.has(h)) continue;
+      mkdirSync(join(out, 'untraced', sub), { recursive: true });
+      renameSync(join(out, sub, f), join(out, 'untraced', sub, f));
+    }
+  }
+  const seal = sealRedecidedSet(out);
+  console.log(JSON.stringify({ ...summary, sealed: true, seal: { sha256: seal.sha256,
+    files: Object.keys(seal.files).length } }));
+  return 0;
+}
+
 // ── main ────────────────────────────────────────────────────────────────────
 const started = Date.now();
 const report = { chain, endpoint: url, range: [from, to], rangeKey, startedAt: new Date().toISOString() };
 
 const nodeInfo = await rpc('node_getNodeInfo');
+// THE RE-DECIDE IS ITS OWN COMMAND. It shares the replay with the range path and nothing
+// else: no fetch, no ledger, no ingest, no publish.
+if (redecideMode && !isThrottle(nodeInfo) && !nodeInfo?.__err) {
+  try {
+    process.exit(await runRedecide(nodeInfo));
+  } catch (e) {
+    console.error(`ingest-range --redecide: ${e.name}: ${e.message}`);
+    process.exit(e.exitCode ?? 1);
+  }
+}
 // Tell a throttle apart from a refusal here too, and exit 3 for it — the code
 // the chunk driver retries — rather than 2, which means "this endpoint is not
 // usable" and should not be retried at all.

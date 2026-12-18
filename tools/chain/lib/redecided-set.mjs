@@ -1,0 +1,222 @@
+// redecided-set.mjs — the SEALED RE-DECIDED SET (Chain-Data-Ingestion §6.2 ⑥): rows that
+// replace named rows of a follower snapshot or a sealed history for exactly the listed
+// transactions, with their containers, under one seal.
+//
+// One module, read by both sides: `ingest-range.mjs --redecide` writes and seals a set,
+// `site-publish.mjs delta --redecided DIR` reads it. The seal's rules and the "may this row
+// be replaced" predicate live here ONCE, so the writer's selection and the reader's
+// acceptance cannot drift apart (Verification-Harness-Traps: one predicate, one function).
+//
+// Layout:
+//
+//   DIR/snapshot.json   { format: REDECIDED_FORMAT, chain, input, select, provenance,
+//                         runtimeCommit, transactions: [row…] }
+//   DIR/ct/<hash>.ct, DIR/sources/<hash>.json   for each traced row
+//   DIR/SEALED.json     { format: REDECIDED_SEAL_FORMAT, sha256, files: {rel: sha256}, … }
+//
+// A set is never edited after sealing; a different decision is a different set.
+
+import { readFileSync, writeFileSync, existsSync, readdirSync, renameSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { loadavg as osLoadavg } from 'node:os';
+
+import { TRACED_OUTCOMES, classifyRefusal } from './refusal.mjs';
+import { GENERIC_ERROR_CLASSES } from './replay.mjs';
+
+export const REDECIDED_FORMAT = 'blocktracer/redecided-set@1';
+export const REDECIDED_SEAL_FORMAT = 'blocktracer/redecided-seal@1';
+
+export class RedecidedSetRefused extends Error {
+  constructor(msg) { super(msg); this.name = 'RedecidedSetRefused'; this.exitCode = 66; }
+}
+
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+
+/**
+ * WHICH ROWS A RE-DECIDED SET MAY REPLACE, by the side the row comes from.
+ *
+ *   follower  `runtime-refused`: the runtime revision that recorded it is the thing that
+ *             was wrong (v5-era decode errors, a since-fixed path fault). A traced row, a
+ *             private-only row, or any other member is the follower's own current answer
+ *             and is never overwritten from outside it.
+ *   history   `not-attempted` (listed, not replayed) or `withheld-no-terms` (sealed before
+ *             the store was cleared on 2026-12-16): the history pass never replays, so
+ *             these are the rows the replay exists for.
+ */
+export const REDECIDABLE = Object.freeze({
+  follower: Object.freeze(['runtime-refused']),
+  history: Object.freeze(['not-attempted', 'withheld-no-terms']),
+});
+
+export function isRedecidable(row, side) {
+  const allowed = REDECIDABLE[side];
+  if (!allowed) throw new Error(`isRedecidable: unknown side ${side}`);
+  return !TRACED_OUTCOMES.includes(row?.outcome) && allowed.includes(row?.refusalReason);
+}
+
+/** Every file a sealed set must hold: each traced row's container, and its sources when
+ *  the row names them. */
+function requiredFiles(set) {
+  const need = [];
+  for (const t of set.transactions ?? []) {
+    if (TRACED_OUTCOMES.includes(t.outcome)) need.push(`ct/${t.txHash}.ct`);
+  }
+  return need;
+}
+
+function listFiles(dir) {
+  const out = [];
+  for (const sub of ['ct', 'sources']) {
+    const d = join(dir, sub);
+    if (!existsSync(d)) continue;
+    for (const f of readdirSync(d).sort()) out.push(`${sub}/${f}`);
+  }
+  return out;
+}
+
+/** Seal DIR. Refuses an already-sealed directory, a set with any row still undecided
+ *  (`not-attempted`), and a traced row whose container is not on disk. */
+export function sealRedecidedSet(dir, { sealedAt = new Date().toISOString() } = {}) {
+  const sealPath = join(dir, 'SEALED.json');
+  if (existsSync(sealPath)) throw new RedecidedSetRefused(`${dir} is already sealed`);
+  const bytes = readFileSync(join(dir, 'snapshot.json'));
+  const set = JSON.parse(bytes);
+  if (set.format !== REDECIDED_FORMAT) {
+    throw new RedecidedSetRefused(`${dir}/snapshot.json is ${set.format}, not ${REDECIDED_FORMAT}`);
+  }
+  const open = (set.transactions ?? []).filter((t) => t.outcome === 'not-attempted');
+  if (open.length) {
+    throw new RedecidedSetRefused(`${open.length} row(s) are still not-attempted (first: `
+      + `${open[0].txHash}); a set is sealed only when every row it lists is decided`);
+  }
+  const missing = requiredFiles(set).filter((rel) => !existsSync(join(dir, rel)));
+  if (missing.length) {
+    throw new RedecidedSetRefused(`traced row(s) with no container on disk: ${missing.slice(0, 5).join(', ')}`);
+  }
+  const files = {};
+  for (const rel of listFiles(dir)) files[rel] = sha256(readFileSync(join(dir, rel)));
+  const seal = {
+    format: REDECIDED_SEAL_FORMAT, sha256: sha256(bytes), files, sealedAt,
+    rows: set.transactions.length, chain: set.chain ?? null,
+    runtimeCommit: set.runtimeCommit ?? null,
+  };
+  writeFileSync(`${sealPath}.tmp`, JSON.stringify(seal, null, 1) + '\n');
+  renameSync(`${sealPath}.tmp`, sealPath);
+  return seal;
+}
+
+/** Read a sealed set, verifying the seal over the rows AND every file. */
+export function readSealedRedecidedSet(dir) {
+  const sealPath = join(dir, 'SEALED.json');
+  if (!existsSync(sealPath)) {
+    throw new RedecidedSetRefused(`${dir} has no SEALED.json: a re-decided set is joined only `
+      + `once ingest-range.mjs --redecide has decided every row and sealed it`);
+  }
+  const seal = JSON.parse(readFileSync(sealPath, 'utf8'));
+  if (seal.format !== REDECIDED_SEAL_FORMAT) {
+    throw new RedecidedSetRefused(`${sealPath} is ${seal.format}, not ${REDECIDED_SEAL_FORMAT}`);
+  }
+  const bytes = readFileSync(join(dir, 'snapshot.json'));
+  if (sha256(bytes) !== seal.sha256) {
+    throw new RedecidedSetRefused(`${dir}/snapshot.json does not match its seal; a sealed set `
+      + `is never edited, only re-made`);
+  }
+  const set = JSON.parse(bytes);
+  if (set.format !== REDECIDED_FORMAT) {
+    throw new RedecidedSetRefused(`${dir}/snapshot.json is ${set.format}, not ${REDECIDED_FORMAT}`);
+  }
+  const onDisk = listFiles(dir);
+  const sealed = Object.keys(seal.files ?? {});
+  const extra = onDisk.filter((f) => !(f in seal.files));
+  const absent = sealed.filter((f) => !onDisk.includes(f));
+  if (extra.length || absent.length) {
+    throw new RedecidedSetRefused(`${dir}: files differ from the seal (unsealed `
+      + `${extra.slice(0, 3).join(', ') || 'none'}; missing ${absent.slice(0, 3).join(', ') || 'none'})`);
+  }
+  for (const rel of sealed) {
+    if (sha256(readFileSync(join(dir, rel))) !== seal.files[rel]) {
+      throw new RedecidedSetRefused(`${dir}/${rel} does not match its seal`);
+    }
+  }
+  const unsealedContainer = requiredFiles(set).filter((rel) => !(rel in seal.files));
+  if (unsealedContainer.length) {
+    throw new RedecidedSetRefused(`${dir}: traced row(s) whose container the seal does not `
+      + `cover: ${unsealedContainer.slice(0, 3).join(', ')}`);
+  }
+  return { set, seal, dir };
+}
+
+// ── which rows, and what a row waits as (shared by ingest-range --redecide and the delta) ──
+
+/** WHICH ROWS a re-decide run is for (`ingest-range.mjs --redecide --select`). Every pick
+ *  goes through `isRedecidable`, the predicate the site delta refuses a set with, so a run
+ *  cannot select a row the delta would then refuse. */
+export const REDECIDE_SELECTIONS = Object.freeze({
+  'generic-error': {
+    side: 'follower',
+    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'follower')
+      && GENERIC_ERROR_CLASSES.includes(t.refusal),
+  },
+  'history-undecided': {
+    side: 'history',
+    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'history'),
+  },
+});
+
+/** Fields that are a previous run's JUDGEMENT about a row, beyond the ones `decideRow`
+ *  clears: who recorded it and what it concluded. A re-decided row carries none of them;
+ *  the previous verdict is kept, whole, under `redecided.from`. */
+const PRIOR_VERDICT_FIELDS = ['replayed', 'recordedBy', 'replayedAt', 'replayMs', 'kind',
+  'bodyRetained', 'withheldFromPublication'];
+
+export function pendingRedecision(t, select, where) {
+  const row = { ...t };
+  for (const k of PRIOR_VERDICT_FIELDS) delete row[k];
+  delete row.storeOutcome; delete row.storeReason;
+  // The old verdict's own words go too: `refusal: 'Error'` beside `not-attempted` would
+  // still publish the crash being re-decided. They are kept, whole, under `redecided.from`.
+  delete row.refusal; delete row.detail;
+  return {
+    ...row,
+    outcome: 'not-attempted',
+    ...classifyRefusal({
+      condition: 'historic-range-not-replayed', where,
+      narrative: `This transaction is first in block ${t.blockNumber}. Its earlier verdict `
+        + `(${t.refusalReason ?? t.outcome}${t.refusal ? `, ${t.refusal}` : ''}) is being `
+        + `re-decided on the current runtime and the run has not reached it yet.` }),
+    redecided: {
+      select,
+      from: { outcome: t.outcome ?? null, refusalReason: t.refusalReason ?? null,
+              refusal: t.refusal ?? null, recordedBy: t.recordedBy ?? null,
+              bodySource: t.bodySource ?? null,
+              detail: typeof t.detail === 'string' ? t.detail.slice(0, 300) : null },
+    },
+  };
+}
+
+/** A follower row that a re-decide run exists for and that no joined set has answered yet.
+ *  The site delta publishes it as `pendingRedecision(t, 'generic-error', …)` and not as the
+ *  generic `runtime-refused` verdict the old runtime gave it (Chain-Data-Ingestion §6.2 ⑥):
+ *  that verdict is the thing being re-decided, and publishing it would state as the chain's
+ *  answer what is known to be one runtime revision's crash. */
+export const awaitsRedecision = (t) => REDECIDE_SELECTIONS['generic-error'].pick(t);
+
+/** ADMISSION ON A SHARED HOST: a re-decide worker starts its next row only while the host's
+ *  five-minute load average is below `maxLoad5` (`ingest-range.mjs --redecide --max-load5`).
+ *  It waits, polling, while the load is at or above it, and returns how many polls it waited
+ *  (0 when admitted at once, or when no bound is set). A row already replaying is never
+ *  interrupted: the bound throttles starts, which is what a co-tenant's lane needs. */
+export async function admitWhenLoadBelow(maxLoad5, { loadavg = osLoadavg, pollMs = 30_000,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), stop = () => false,
+  onWait = () => {} } = {}) {
+  if (!(maxLoad5 > 0)) return 0;
+  let waits = 0;
+  for (let load5 = loadavg()[1]; load5 >= maxLoad5 && !stop(); load5 = loadavg()[1]) {
+    if (waits === 0) onWait(load5);
+    waits++;
+    await sleep(pollMs);
+  }
+  return waits;
+}
+
