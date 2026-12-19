@@ -661,9 +661,9 @@ jobs:
         # The tools used to read AztecProtocol/networks' network_config.json from the live
         # branch at every start, and that file picks the host bodies are fetched from. Now
         # they read a vendored copy at a recorded commit and refuse any store host off the
-        # allow-list (Chain-Data-Ingestion §4.4). Offline, 26 assertions; each refusal has
-        # its control, and one arm runs the real tool against a config naming an unlisted
-        # host.
+        # allow-list (Chain-Data-Ingestion §4.4). Offline; each refusal has its control,
+        # and one arm runs the real tool against a config naming an unlisted host.
+        # 26 assertions.
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
