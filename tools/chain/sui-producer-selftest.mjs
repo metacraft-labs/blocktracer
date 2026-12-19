@@ -33,11 +33,16 @@
 //       a system package at the manifest revision of its epoch's protocol, its bytes tied
 //       to that protocol's compiled snapshot, an upgraded registered package at the version
 //       that ran, an unregistered one `not found` with its reason — and the one fetch path's
-//       refusals, that it and git connect only to the address they validated, that git
-//       verifies against a system certificate bundle from a fixed list, never one the
-//       caller's environment names, that git's environment is an allowlist (checked with the
-//       real git as well), that it refuses the file transport, and that the tree cache's own
-//       configuration is rewritten before git reads it
+//       refusals: the egress proxy every transfer leaves through (a UNIX socket in a private
+//       directory; CONNECT to the allow-listed hosts on 443 only; every special-purpose
+//       address refused; one lookup, and the connection made to the address it checked, under a
+//       rebinding resolver too; no credential forwarded; a byte cap and a time cap on each
+//       tunnel), a fetch refused where its clients cannot be sandboxed, git's transfers
+//       configured with the egress bridge as their only proxy and every other git invocation
+//       with no transport at all, that git verifies against a system certificate bundle from a
+//       fixed list, never one the caller's environment names, that git's environment is an
+//       allowlist (checked with the real git as well), that it refuses the file transport, and
+//       that the tree cache's own configuration is rewritten before git reads it
 //   §11 source verification: compiled modules against the bytes that ran, per module and per
 //       package; a mismatch discards the whole bundle (with a matching bundle in the same run
 //       as its control); a flipped chain byte turns a verified module into a mismatch; the
@@ -62,8 +67,12 @@
 //       bubblewrap with the production argument list, and refused where no sandbox can be
 //       made. §11c makes that sandbox for real and observes, from inside, that no connection
 //       or name lookup succeeds, that the host's sockets and files are absent, what is
-//       writable and what the environment is; it needs bubblewrap and user namespaces, and is
-//       skipped by name as NOT MEASURED elsewhere. The real-compile arms (§11b) run only when
+//       writable and what the environment is; §11d makes the fetch clients' sandbox for real and
+//       observes that it is a new network namespace holding only `lo`, that no direct connection
+//       leaves it while the same exchange through the proxy does, and that the production fetch
+//       and git clients read local servers through the proxy and nothing when it refuses. Both
+//       need bubblewrap and user namespaces, and are skipped by name as NOT MEASURED elsewhere
+//       (§11d's git arms also need a Nix `git`). The real-compile arms (§11b) run only when
 //       SUI_BIN names a `sui` binary, are counted apart, and otherwise report NOT MEASURED
 //
 // §9's inputs, and why each is what it is. No mock: the package bytes are the committed
@@ -110,17 +119,20 @@
 // every later call), which is what a DNS name whose answers change can do between a
 // check and a connect.
 //
-// The production transport (`pinnedTransport`) is also run over REAL sockets: two plain-HTTP
-// servers this suite starts on loopback, on one port, at 127.0.0.1 and 127.0.0.2. That is not
-// a mock: the request goes through Node's HTTP client, the connection's `lookup` and the
-// kernel's TCP stack exactly as in production, and which server accepted it is the
-// observation. Two seams make it offline, each said where it is used: the client is
-// `http.request` on the servers' port rather than `https.request` on 443 (TLS is Node's own,
-// unchanged), and the address rule is narrowed to accept 127.0.0.1 alone, so that address
-// stands in for the public one a real check passes. The two arms that observe 127.0.0.2 are
-// skipped by name on macOS, which has no such address by default (see `secondLoopbackArm`).
-// The git arms record the argv and environment a STUB process runner is given, because the
-// pin and the trust store under test are arguments and variables; no git runs there.
+// The egress proxy (`startEgressProxy`) is also run over REAL sockets: two HTTPS servers this
+// suite starts on loopback, on one port, at 127.0.0.1 and 127.0.0.2, presenting a certificate
+// made for this suite (fixtures/egress-test/), and plain TCP listeners standing for an origin.
+// That is not a mock: the request goes through the fetch child's own client (CONNECT over the
+// proxy's UNIX socket, Node's TLS inside the tunnel), the proxy's lookup and the kernel's TCP
+// stack exactly as in production, and which server accepted it, and what bytes it received,
+// is the observation. Three seams make it offline, each said where it is used: the proxy's
+// address rule is narrowed to accept 127.0.0.1 alone, so that address stands in for the
+// public one a real check passes; its upstream port is the server's (the CONNECT still names
+// 443, and the allow-list is the production one); and the fetch client trusts the suite's CA
+// alone. The two arms that observe 127.0.0.2 are skipped by name on macOS, which has no such
+// address by default (see `secondLoopbackArm`). The git arms record the argv and environment a
+// STUB process runner is given, because the proxy setting and the trust store under test are
+// arguments and variables; no git runs there (§11d runs the real git through the proxy).
 //
 // §11's dependency arms fill the dependency cache through the production fetch
 // (`fetchIntoCache`) over a stub git and a stub transport serving two repositories built in
@@ -130,7 +142,7 @@
 // this suite. The compiler's git restriction is checked with the REAL git binary in that
 // environment: an https remote, a file:// remote and a plain path are each refused by git's
 // own transport check, which happens before any connection, and the same git with those
-// settings removed reading the file:// remote is the control. §11c runs REAL bubblewrap.
+// settings removed reading the file:// remote is the control. §11c and §11d run REAL bubblewrap.
 //
 // Every arm that asserts a refusal or a distinction has a control beside it that takes
 // the other branch, so the arm measures the rule and not the fixture
@@ -138,15 +150,16 @@
 
 import { execFile as execFileCb, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createServer as createHttpServer, request as httpRequest } from 'node:http';
-import { createServer as createNetServer } from 'node:net';
+import { createServer as createHttpsServer } from 'node:https';
+import { connect as netConnect, createServer as createNetServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import {
-  chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync,
-  writeFileSync,
+  chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync,
+  symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 
 import { graphqlUrlFor, inputVersionsOf } from './lib/sui-graphql.mjs';
 import {
@@ -162,10 +175,14 @@ import {
 } from './lib/sui-packages.mjs';
 import { ENTERED, READING as IDENTITY_READING, TRANSCRIPTS } from './sui-package-identity-check.mjs';
 import {
-  BARE_CONFIG, CA_BUNDLES, classifyLicence, fetchLimited, fetchPackageFiles, GIT_ENV_KEYS, GIT_PATH, GIT_SAFE_ARGS, gitBlobId,
-  gitObjectId, gitPinArgs, gitResolveRevision, gitTree, isNonPublicAddress, MIN_GIT_VERSION, pinnedGit, privateScratch,
-  mvrSourcePlan, OUTCOMES, pinnedTransport, republicationFor, systemSourcePlan,
+  BARE_CONFIG, CA_BUNDLES, classifyLicence, fetchLimited, fetchPackageFiles, GIT_ENV_KEYS, GIT_LOCAL_ARGS,
+  GIT_NO_PROMPT_ENV, GIT_PATH, GIT_PROXY_ARGS, GIT_SAFE_ARGS, gitBlobId, gitBinary, gitObjectId, gitResolveRevision, gitTree, isNonPublicAddress,
+  pinnedGit, privateScratch, mvrSourcePlan, OUTCOMES, republicationFor, systemSourcePlan,
 } from './lib/sui-source.mjs';
+import {
+  BRIDGE_PORT, CHILD_SCRIPT, EGRESS_HOSTS, egressArgv, egressSandbox, openEgress, startEgressProxy,
+} from './lib/egress-proxy.mjs';
+import { openTunnel, tunnelRequest } from './lib/egress-child.mjs';
 import { enteredIdentities, PLAN, planFor, replan } from './sui-source-plan.mjs';
 import {
   committedBindings, defaultDependencyCacheDir, dependencyCache, dependencyEntries, ensurePrivateDir, fetchIntoCache,
@@ -211,6 +228,55 @@ async function secondLoopbackArm(name, arm, { platform = PLATFORM, tally = skips
   log(`  SKIP  (${why}): ${name}`);
   return false;
 }
+
+// The selftest's own TLS identity (fixtures/egress-test/): a certificate for github.com,
+// raw.githubusercontent.com and mainnet.mvr.mystenlabs.com, signed by a CA made for this suite
+// alone and trusted only where an arm passes it explicitly (`trustPem`, `caBundles`). The CA's
+// key was discarded when the certificate was made, so nothing else can be signed by it; the
+// server key is public on purpose and identifies nothing outside these arms.
+const EGRESS_FIXTURES = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'fixtures', 'egress-test');
+const TEST_TLS = { key: readFileSync(join(EGRESS_FIXTURES, 'server-key.pem')),
+                   cert: readFileSync(join(EGRESS_FIXTURES, 'server.pem')) };
+const TEST_CA_FILE = join(EGRESS_FIXTURES, 'ca.pem');
+const TEST_CA = readFileSync(TEST_CA_FILE, 'utf8');
+
+/**
+ * The environment of every git this suite runs on the host itself (building fixture
+ * repositories, serving them, checking git's own refusals): `extra` over the library's
+ * `GIT_NO_PROMPT_ENV` (no terminal prompt, `/bin/false` as the askpass program, no system
+ * configuration) and an empty global configuration (`/dev/null`), and nothing of the caller's,
+ * so no `SSH_ASKPASS`, credential helper, proxy or `insteadOf` rewrite of the caller's applies
+ * (https://git-scm.com/docs/git#_environment_variables). None of these runs transfers over a
+ * network; the settings make sure that one that did by mistake could not stop to ask for, or
+ * use, a credential.
+ */
+const hostGitEnv = (extra = {}) => ({ ...GIT_NO_PROMPT_ENV, GIT_CONFIG_GLOBAL: '/dev/null', ...extra });
+
+/**
+ * Seams for a git read that must stay local: a resolver and an egress session that both
+ * refuse, so an object missing from a fixture cache fails here instead of reaching real DNS or
+ * the default egress session.
+ */
+const refuseDns = async (host) => { throw new Error(`test resolver refused ${host}: this read must stay local`); };
+const refusingEgress = Object.freeze({
+  git: async () => { throw new Error('test egress refused a git transfer: this read must stay local'); },
+  transport: async () => { throw new Error('test egress refused a fetch: this read must stay local'); },
+});
+const LOCAL_ONLY = Object.freeze({ resolve: refuseDns, egress: refusingEgress });
+
+/**
+ * `fetchLimited`'s transport over the proxy `px`, run IN THIS PROCESS by the fetch child's own
+ * client (`tunnelRequest`): CONNECT over the proxy's UNIX socket, TLS inside the tunnel, the
+ * selftest CA trusted. The sandboxed child runs the same function; the arms that need the
+ * sandbox itself are §11d's.
+ */
+const tunnelTransport = (px) => async (u, { method = 'GET', headers = {}, body } = {}) => {
+  const r = await tunnelRequest(px.socketPath, { url: u.href, method, headers, trustPem: TEST_CA,
+    body: body === undefined ? undefined : Buffer.from(body).toString('base64') });
+  const h = new Headers();
+  for (const [k, v] of r.headers) h.append(k, v);
+  return new Response(Readable.toWeb(r.body), { status: r.status, headers: h });
+};
 
 const A = `0x${'a'.repeat(64)}`;
 const B = `0x${'b'.repeat(64)}`;
@@ -879,10 +945,25 @@ test('§10 source resolution: provider, outcome and revision per package entered
   ck('the address rule refuses 203.0.113.0/24 (documentation)', allRefused(['203.0.113.0', '203.0.113.255']));
   ck('the address rule judges 64:ff9b::/96 by its IPv4 address: 127.0.0.1 and 10.0.0.1 refused; CONTROL: 8.8.8.8 accepted',
      allRefused(['64:ff9b::7f00:1', '64:ff9b::10.0.0.1']) && noneRefused(['64:ff9b::8.8.8.8', '64:ff9b::808:808']));
+  ck('the address rule refuses 64:ff9b:1::/48 (local-use IPv4/IPv6 translation, RFC 8215) whatever IPv4 address it '
+     + 'carries; CONTROL: the edge just outside and the global 64:ff9b::/96 with a public IPv4 address are accepted',
+     allRefused(['64:ff9b:1::', '64:ff9b:1::8.8.8.8', '64:ff9b:1:ffff:ffff:ffff:ffff:ffff'])
+     && noneRefused(['64:ff9b:2::', '64:ff9b::8.8.8.8']));
   ck('the address rule refuses 100::/64 (discard)', allRefused(['100::', '100::ffff:ffff:ffff:ffff']));
+  ck('the address rule refuses 100:0:0:1::/64 (dummy IPv6 prefix, RFC 9780); CONTROL: the edge just outside and a '
+     + 'public address are accepted',
+     allRefused(['100:0:0:1::', '100:0:0:1:ffff:ffff:ffff:ffff']) && noneRefused(['100:0:0:2::', '2606:50c0::1']));
   ck('the address rule refuses 2001::/23 (IETF protocol assignments)', allRefused(['2001::1', '2001:1ff:ffff::1'])
      && await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '2001::1', family: 6 }] }), /non-public/));
   ck('the address rule refuses 2001:db8::/32 (documentation)', allRefused(['2001:db8::', '2001:db8:ffff::1']));
+  ck('the address rule refuses 3fff::/20 (documentation, RFC 9637); CONTROL: the edge just outside and a public '
+     + 'address are accepted',
+     allRefused(['3fff::', '3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff'])
+     && await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '3fff::1', family: 6 }] }), /non-public/)
+     && noneRefused(['3fff:1000::', '2606:50c0::1']));
+  ck('the address rule refuses 5f00::/16 (SRv6 SIDs, RFC 9602); CONTROL: the edges just outside and a public '
+     + 'address are accepted',
+     allRefused(['5f00::', '5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff']) && noneRefused(['5eff:ffff::1', '5f01::', '2606:50c0::1']));
   ck('the address rule judges 2002::/16 (6to4) by its IPv4 address: 127.0.0.1 and 192.168.1.1 refused; CONTROL: 8.8.8.8 accepted',
      allRefused(['2002:7f00:1::', '2002:c0a8:101::1']) && noneRefused(['2002:808:808::1']));
   ck('the address rule reads any IPv6 spelling: expanded loopback, an IPv4-mapped address in hex, a zone id, '
@@ -891,7 +972,7 @@ test('§10 source resolution: provider, outcome and revision per package entered
   ck('CONTROL: public addresses next to every range are accepted (IPv4 and IPv6, the edges just outside)',
      noneRefused(['8.8.8.8', '185.199.108.133', '140.82.112.3', '100.63.255.255', '100.128.0.0', '172.32.0.1',
                   '192.0.3.0', '192.88.98.255', '198.20.0.0', '198.51.101.0', '203.0.114.0', '223.255.255.255',
-                  '2606:50c0::1', '2001:200::1', '2001:db9::1', '::ffff:8.8.8.8', '::ffff:808:808', '100:0:0:1::1',
+                  '2606:50c0::1', '2001:200::1', '2001:db9::1', '::ffff:8.8.8.8', '::ffff:808:808', '100:0:0:2::1',
                   'ff::1', '2a00:1450::1'])
      && (await fetchLimited(raw, { resolve: async () => [{ address: '2606:50c0::1', family: 6 }],
                                    transport: serve(new Response('x')) })).toString() === 'x');
@@ -940,15 +1021,19 @@ test('§10 source resolution: provider, outcome and revision per package entered
        { address: '185.199.108.133', family: 4 }, { address: '169.254.169.254', family: 4 }] }), /non-public/)
      && seen.length === 0);
 
-  // The production transport over real sockets (see the header): two loopback servers on one
-  // port, A on 127.0.0.1 and B on 127.0.0.2. The address rule is narrowed to accept A's
-  // address alone, so A stands in for the public address the check passes; the resolver
-  // answers A first and B afterwards. Only A may ever see the request. B is started only where
-  // the platform has 127.0.0.2; the two arms that observe B are skipped by name elsewhere, and
-  // the two that need only A run everywhere.
+  // The egress proxy over real sockets (see the header): two HTTPS servers on one port, A on
+  // 127.0.0.1 and B on 127.0.0.2, presenting the selftest certificate. `fetchLimited` reaches
+  // them only through a tunnel the proxy opens: its transport is the fetch child's own client
+  // (`tunnelRequest`, run here in-process, as the sandboxed child runs it), which speaks CONNECT
+  // over the proxy's UNIX socket and TLS inside the tunnel. The proxy's address rule is
+  // narrowed to accept A's address alone, so A stands in for the public address the check
+  // passes, and its upstream port is the servers' (the CONNECT still names 443); the proxy's
+  // resolver answers A first and B afterwards. Only A may ever see the request. B is started
+  // only where the platform has 127.0.0.2; the two arms that observe B are skipped by name
+  // elsewhere, and the two that need only A run everywhere.
   const hits = { a: [], b: [] };
   const listen = (host, port, tag) => new Promise((ok, bad) => {
-    const srv = createHttpServer((req, res) => {
+    const srv = createHttpsServer(TEST_TLS, (req, res) => {
       hits[tag].push(req.headers.host);
       if (req.url.endsWith('/redirect')) { res.writeHead(302, { location: 'http://127.0.0.2/' }); res.end(); return; }
       if (req.url.endsWith('/large')) { res.write(Buffer.alloc(8)); res.end(Buffer.alloc(8)); return; }
@@ -961,40 +1046,64 @@ test('§10 source resolution: provider, outcome and revision per package entered
   const srvA = await listen('127.0.0.1', 0, 'a');
   const port = srvA.address().port;
   const srvB = secondLoopbackSkip(PLATFORM) === null ? await listen('127.0.0.2', port, 'b') : null;
+  const proxyDir = privateScratch('sui-egress-selftest');
+  const onlyA = (a) => a === '127.0.0.1';
+  const proxyWith = (opts) => startEgressProxy({ dir: proxyDir, addressAllowed: onlyA, upstreamPort: port, log: () => {}, ...opts });
   try {
-    const local = pinnedTransport({ request: httpRequest, port });
-    const onlyA = (a) => a === '127.0.0.1';
-    // A failure is a red arm, not a crash: a transport that connected somewhere else fails here.
-    const attempt = (opts) => fetchLimited(raw, opts).catch((e) => Buffer.from(`error: ${e.cause?.message ?? e.message}`));
-    await secondLoopbackArm('over a real socket, a rebinding answer does not move the connection', async () => {
+    // A failure is a red arm, not a crash: a proxy that connected somewhere else fails here.
+    const attempt = (px, opts = {}) => fetchLimited(raw, { resolve: async () => [{ address: '127.0.0.1', family: 4 }],
+      addressAllowed: onlyA, transport: tunnelTransport(px), ...opts })
+      .catch((e) => Buffer.from(`error: ${e.cause?.message ?? e.message}`));
+    await secondLoopbackArm('over a real socket, a rebinding answer does not move the proxy\'s connection', async () => {
       const rbLocal = rebinding([{ address: '127.0.0.1', family: 4 }], [{ address: '127.0.0.2', family: 4 }]);
-      const gotRb = await attempt({ resolve: rbLocal, addressAllowed: onlyA, transport: local });
-      ck('over a real socket, a rebinding answer does not move the connection: the validated address '
+      const px = await proxyWith({ resolve: rbLocal });
+      const gotRb = await attempt(px);
+      await px.close();
+      ck('over a real socket, a rebinding answer does not move the proxy\'s connection: the validated address '
          + `served it, the rebound one saw nothing — A ${hits.a.length}, B ${hits.b.length}, body `
-         + `'${gotRb.toString()}', Host '${hits.a[0]}'`,
+         + `'${gotRb.toString()}', Host '${hits.a[0]}', ${rbLocal.calls} proxy lookup(s)`,
          gotRb.toString() === 'A' && hits.a.length === 1 && hits.b.length === 0
-         && hits.a[0] === `raw.githubusercontent.com:${port}` && rbLocal.calls === 1);
+         && hits.a[0] === 'raw.githubusercontent.com' && rbLocal.calls === 1
+         && px.tunnels.length === 1 && px.tunnels[0].address === '127.0.0.1');
     });
-    await secondLoopbackArm('CONTROL: a stable resolver fetches through the same transport, from the validated address', async () => {
+    await secondLoopbackArm('CONTROL: a stable resolver fetches through the same proxy, from the validated address', async () => {
       const [a0, b0] = [hits.a.length, hits.b.length];
-      const gotStable = await attempt({ resolve: async () => [{ address: '127.0.0.1', family: 4 }],
-                                        addressAllowed: onlyA, transport: local });
-      ck('CONTROL: a stable resolver fetches through the same transport, from the validated address',
+      const px = await proxyWith({ resolve: async () => [{ address: '127.0.0.1', family: 4 }] });
+      const gotStable = await attempt(px);
+      await px.close();
+      ck('CONTROL: a stable resolver fetches through the same proxy, from the validated address',
          gotStable.toString() === 'A' && hits.a.length === a0 + 1 && hits.b.length === b0);
     });
-    ck('over a real socket, a redirect is refused and a body past the limit is cut off while it streams',
+    const px = await proxyWith({ resolve: async () => [{ address: '127.0.0.1', family: 4 }] });
+    ck('over a real socket and through the proxy, a redirect is refused and a body past the limit is cut off while it streams',
        await refused(() => fetchLimited(raw.replace('Move.toml', 'redirect'), {
-         resolve: async () => [{ address: '127.0.0.1', family: 4 }], addressAllowed: onlyA, transport: local }), /redirects/)
+         resolve: async () => [{ address: '127.0.0.1', family: 4 }], addressAllowed: onlyA, transport: tunnelTransport(px) }), /redirects/)
        && await refused(() => fetchLimited(raw.replace('Move.toml', 'large'), { maxBytes: 12,
-         resolve: async () => [{ address: '127.0.0.1', family: 4 }], addressAllowed: onlyA, transport: local }), /while streaming/));
+         resolve: async () => [{ address: '127.0.0.1', family: 4 }], addressAllowed: onlyA, transport: tunnelTransport(px) }),
+       /while streaming/));
+    // TLS inside the tunnel is verified by the client: the same server is refused when the
+    // selftest CA is not the one trusted (Node's own roots then decide, and they do not hold it).
+    const hitsBefore = hits.a.length;
+    const untrusted = await tunnelRequest(px.socketPath, { url: raw }).then(() => 'accepted', (e) => e.code ?? e.message);
+    ck(`the fetch client verifies the server's certificate inside the tunnel: without the selftest CA trusted, the same `
+       + `server is refused (${untrusted}) and serves nothing`,
+       /CERT|certificate|UNABLE_TO|SELF_SIGNED/i.test(untrusted) && hits.a.length === hitsBefore);
+    await px.close();
+    // The caller's own check is narrowed to pass, so the refusal is the PROXY's.
     const before = hits.a.length;
-    ck('under the production address rule a loopback answer is refused and no connection is made',
-       await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '127.0.0.1', family: 4 }],
-                                               transport: local }), /non-public/)
-       && hits.a.length === before);
+    const strict = await startEgressProxy({ dir: proxyDir, upstreamPort: port, log: () => {},
+                                            resolve: async () => [{ address: '127.0.0.1', family: 4 }] });
+    const strictGot = await attempt(strict);
+    await strict.close();
+    ck('under the production address rule the PROXY refuses a loopback answer and no connection is made '
+       + `(the caller's own check narrowed to pass) — '${strictGot.toString()}'`,
+       /egress proxy refused CONNECT raw\.githubusercontent\.com:443.*non-public/.test(strictGot.toString())
+       && hits.a.length === before && strict.tunnels.length === 0
+       && strict.refusals.length === 1 && /non-public/.test(strict.refusals[0].reason));
   } finally {
     await new Promise((ok) => srvA.close(ok));
     if (srvB) await new Promise((ok) => srvB.close(ok));
+    rmSync(proxyDir, { recursive: true, force: true });
   }
 
   // The skip rule itself, with the platform forced through the seam and a tally of its own (so
@@ -1014,9 +1123,10 @@ test('§10 source resolution: provider, outcome and revision per package entered
        linux === true && ran === 1 && tally.count === 1 && lines.length === 1);
   }
 
-  // git: every invocation that reaches the network carries the pin for a validated address
-  // of github.com. A stub process runner records the argv git would be run with (no git runs
-  // and nothing leaves the host); the argv IS what is under test.
+  // git: every invocation that reaches the network is checked against a validated address of
+  // github.com first and is configured with the egress bridge as its only proxy; every other
+  // invocation has every transport refused. A stub process runner records the argv git would
+  // be run with (no git runs and nothing leaves the host); the argv IS what is under test.
   const gitCalls = [];
   const fakeGit = (version) => async (args) => {
     gitCalls.push(args);
@@ -1027,7 +1137,9 @@ test('§10 source resolution: provider, outcome and revision per package entered
     return { stdout: '' };
   };
   const networkCalls = () => gitCalls.filter((a) => a.includes('ls-remote') || a.includes('fetch'));
-  const pinOf = (a) => a.filter((x) => x.startsWith('http.curloptResolve='));
+  const localCalls = () => gitCalls.filter((a) => !(a.includes('ls-remote') || a.includes('fetch')));
+  // The value git uses for a key given more than once with `-c` is the last one.
+  const lastOf = (a, key) => a.filter((x) => x.startsWith(`${key}=`)).pop();
   const gitCache = mkdtempSync(join(tmpdir(), 'sui-git-pin-selftest-'));
   try {
     const gitRb = rebinding([{ address: '140.82.112.3', family: 4 }], [{ address: '127.0.0.1', family: 4 }]);
@@ -1038,32 +1150,51 @@ test('§10 source resolution: provider, outcome and revision per package entered
     // that repository's configuration, whose `url.*.insteadOf` can name another host.
     const inCache = (a) => { const i = a.indexOf('-C'); return i >= 0 && a[i + 1].startsWith(gitCache)
       && i < a.findIndex((x) => x === 'ls-remote' || x === 'fetch'); };
-    ck('gitTree runs ls-remote and fetch inside its own bare cache, with github.com:443 pinned to the '
-       + `address it validated, resolving once (rebinding resolver) — ${net.length} network call(s), pins `
-       + `${JSON.stringify(net.map(pinOf))}, ${gitRb.calls} resolution(s), in the cache: ${net.map(inCache)}`,
+    ck('gitTree runs ls-remote and fetch inside its own bare cache, each with the egress bridge as the proxy git '
+       + `uses (${JSON.stringify(net.map((a) => lastOf(a, 'http.proxy')))}, after GIT_SAFE's empty one) and no address `
+       + `pin, github.com checked once (rebinding resolver: ${gitRb.calls} resolution(s)), in the cache: ${net.map(inCache)}`,
        t.commit === 'c'.repeat(40) && net.length === 2 && gitRb.calls === 1
-       && net.every((a) => JSON.stringify(pinOf(a)) === '["http.curloptResolve=github.com:443:140.82.112.3"]'
+       && net.every((a) => lastOf(a, 'http.proxy') === `http.proxy=http://127.0.0.1:${BRIDGE_PORT}`
+                           && a.indexOf('http.proxy=') < a.indexOf(lastOf(a, 'http.proxy'))
+                           && !a.some((x) => x.startsWith('http.curloptResolve='))
                            && a.includes('http.sslVerify=true') && a.includes('http.followRedirects=false')
-                           && inCache(a)));
+                           && inCache(a))
+       && JSON.stringify(GIT_PROXY_ARGS) === JSON.stringify(['-c', `http.proxy=http://127.0.0.1:${BRIDGE_PORT}`]));
     gitCalls.length = 0;
     ck('gitTree is refused, and git reaches no network, when github.com resolves to a private address',
        await refused(() => gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache,
                                      runImpl: fakeGit('2.54.0'), resolve: async () => [{ address: '10.1.2.3', family: 4 }] }),
                      /non-public/)
        && networkCalls().length === 0);
+    // Every invocation that does not transfer has https refused too (`GIT_LOCAL_ARGS`, after
+    // GIT_SAFE), so it has no transport at all; REAL git refuses an https remote under it, by
+    // its own transport check, before it connects. The remote is the discard port on this
+    // host's loopback, so even a git that did not refuse would reach nothing off the host.
     gitCalls.length = 0;
-    const old = await refused(() => gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache,
-      runImpl: fakeGit('2.36.6'), resolve: async () => [{ address: '140.82.112.3', family: 4 }] }), /older than 2\.37\.0/);
-    const oldNet = networkCalls().length;
-    gitCalls.length = 0;
-    const atMin = await gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache,
-      runImpl: fakeGit('2.37.0'), resolve: async () => [{ address: '140.82.112.3', family: 4 }] });
-    ck('a git older than 2.37 is refused before any network call; CONTROL: 2.37.0 runs',
-       old && oldNet === 0 && atMin.commit === 'c'.repeat(40) && networkCalls().length === 2
-       && MIN_GIT_VERSION.join('.') === '2.37.0');
-    ck('the git pin brackets an IPv6 address and refuses anything that is not an address',
-       gitPinArgs('2606:50c0::1')[1] === 'http.curloptResolve=github.com:443:[2606:50c0::1]'
-       && (() => { try { gitPinArgs('evil.example'); return false; } catch { return true; } })());
+    await gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache,
+                    runImpl: fakeGit('2.54.0'), resolve: async () => [{ address: '140.82.112.3', family: 4 }] });
+    const gLocal = pinnedGit({});
+    const httpsLocal = await gLocal(['ls-remote', 'https://127.0.0.1:9/o/r']).then(() => 'read', (e) => String(e.stderr ?? e.message));
+    gLocal.dispose();
+    ck('every git invocation that does not transfer carries protocol.https.allow=never after GIT_SAFE, and real git '
+       + `refuses an https remote under it before connecting — '${httpsLocal.trim().split('\n').pop()}'; CONTROL: the `
+       + 'transfers (ls-remote, fetch) do not carry it',
+       localCalls().length > 0 && localCalls().every((a) => lastOf(a, 'protocol.https.allow') === 'protocol.https.allow=never')
+       && networkCalls().length === 2
+       && networkCalls().every((a) => lastOf(a, 'protocol.https.allow') === 'protocol.https.allow=always')
+       && JSON.stringify(GIT_LOCAL_ARGS) === JSON.stringify(['-c', 'protocol.https.allow=never'])
+       && /transport 'https' not allowed/.test(httpsLocal));
+    // Fail closed: the production runner (no process seam) with an egress session whose sandbox
+    // cannot be made refuses the transfer; no proxy is started and no git transfers.
+    const noSandbox = openEgress({ dir: () => { throw new Error('no proxy may be started'); },
+                                   sandbox: { platform: 'darwin' } });
+    const gitNoSandbox = await gitResolveRevision({ owner: 'o', repo: 'r', revision: 'v1', cacheDir: gitCache,
+      resolve: async () => [{ address: '140.82.112.3', family: 4 }], egress: noSandbox })
+      .then((c) => `resolved ${c}`, (e) => e.message);
+    ck('a git transfer through the production runner is REFUSED where the fetch clients cannot be sandboxed '
+       + `(here: darwin), before any git transfer or proxy starts — '${gitNoSandbox}'`,
+       /^fetch refused: the fetch clients cannot be sandboxed on darwin.*no other way out/.test(gitNoSandbox)
+       && noSandbox.proxy() === null);
 
     // The trust store: the caller's CA variables never reach git, and the bundle git verifies
     // against is the first of the fixed list that exists. The stub records the environment
@@ -1134,6 +1265,48 @@ test('§10 source resolution: provider, outcome and revision per package entered
        && realEnv.lines.includes('LANG=C') && realEnv.lines.includes('GIT_NO_REPLACE_OBJECTS=1')
        // git puts its own exec path ahead of the PATH it was given, for what it runs.
        && realEnv.lines.some((l) => l === `PATH=${GIT_PATH}` || (l.startsWith('PATH=') && l.endsWith(`:${GIT_PATH}`))));
+    // No prompt and no credential: every environment the library hands git sets
+    // GIT_TERMINAL_PROMPT=0, GIT_ASKPASS=/bin/false and GIT_CONFIG_NOSYSTEM=1 and carries no
+    // SSH_ASKPASS, whatever the caller's says; and real git, run through pinnedGit from such a
+    // caller, asked for a credential (`git credential fill`, which reads nothing from the
+    // network) answers none: the askpass program is /bin/false and terminal prompts are off.
+    const ASKING = { ...POLLUTED, GIT_TERMINAL_PROMPT: '1', GIT_ASKPASS: '/home/u/askpass', SSH_ASKPASS: '/home/u/ssh-askpass',
+                     GIT_CONFIG_NOSYSTEM: '0', GIT_CONFIG_GLOBAL: '/home/u/gitconfig' };
+    envCalls.length = 0;
+    await gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache, runImpl: envGit(),
+                    resolve: async () => [{ address: '140.82.112.3', family: 4 }], baseEnv: ASKING,
+                    exists: onlyBundle('/etc/ssl/certs/ca-certificates.crt') });
+    const credential = await (async () => {
+      const g = pinnedGit({ baseEnv: ASKING });
+      try {
+        await g(['-c', 'alias.ask=!printf \'protocol=https\\nhost=example.invalid\\n\\n\' | git credential fill', 'ask']);
+        return 'a credential was answered';
+      } catch (e) { return String(e.stderr ?? e.message); } finally { g.dispose(); }
+    })();
+    ck('every git environment the library builds refuses to prompt or read the caller\'s configuration — '
+       + 'GIT_TERMINAL_PROMPT=0, GIT_ASKPASS=/bin/false, GIT_CONFIG_NOSYSTEM=1, an empty scratch global configuration '
+       + `and no SSH_ASKPASS, over a caller that sets each otherwise (${envCalls.length} invocation(s)); real git asked for `
+       + `a credential through pinnedGit answers none ('${credential.trim().split('\n').join(' / ')}')`,
+       envCalls.length > 0 && envCalls.every((c) => c.env.GIT_TERMINAL_PROMPT === '0' && c.env.GIT_ASKPASS === '/bin/false'
+         && c.env.GIT_CONFIG_NOSYSTEM === '1' && !('SSH_ASKPASS' in c.env) && c.globalConfig === ''
+         && c.env.GIT_CONFIG_GLOBAL.startsWith(`${c.env.HOME}/`))
+       && JSON.stringify(GIT_NO_PROMPT_ENV) === JSON.stringify({ GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/bin/false', GIT_CONFIG_NOSYSTEM: '1' })
+       && /terminal prompts disabled/.test(credential) && /'\/bin\/false'/.test(credential) && !/\/home\/u\//.test(credential));
+    // The same for the git this suite runs on the host itself (`hostGitEnv`).
+    const hostCredential = (() => {
+      try {
+        execFileSync('git', ['credential', 'fill'], { input: 'protocol=https\nhost=example.invalid\n\n', timeout: 30_000,
+          env: hostGitEnv({ PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: gitCache }), stdio: ['pipe', 'pipe', 'pipe'] });
+        return 'a credential was answered';
+      } catch (e) { return String(e.stderr ?? e.message); }
+    })();
+    const hostEnv = hostGitEnv({ PATH: '/x' });
+    ck('every git this suite runs on the host has the same settings (hostGitEnv: GIT_TERMINAL_PROMPT=0, '
+       + 'GIT_ASKPASS=/bin/false, GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null, no SSH_ASKPASS), and real git '
+       + `under it asked for a credential answers none ('${hostCredential.trim().split('\n').join(' / ')}')`,
+       hostEnv.GIT_TERMINAL_PROMPT === '0' && hostEnv.GIT_ASKPASS === '/bin/false' && hostEnv.GIT_CONFIG_NOSYSTEM === '1'
+       && hostEnv.GIT_CONFIG_GLOBAL === '/dev/null' && !('SSH_ASKPASS' in hostEnv)
+       && /terminal prompts disabled/.test(hostCredential) && /'\/bin\/false'/.test(hostCredential));
     // git's file transport is refused for the module's own git, by its own transport check.
     const fileBare = join(gitCache, 'file-remote.git');
     const g2 = pinnedGit({});
@@ -1178,6 +1351,196 @@ test('§10 source resolution: provider, outcome and revision per package entered
        && !envCalls.some((c) => c.args.includes('ls-remote') || c.args.includes('fetch')));
   } finally {
     rmSync(gitCache, { recursive: true, force: true });
+  }
+
+  // ── The egress proxy itself, over real sockets ─────────────────────────────────────
+  // Each arm drives `startEgressProxy` with a raw client on its UNIX socket (`connectRaw`, or
+  // the fetch child's `openTunnel`), and a plain TCP listener on the host's loopback stands for
+  // the origin, so what the proxy forwards and to where is observed, not inferred. The seams
+  // are the production defaults except where an arm names one: the address rule is narrowed to
+  // accept 127.0.0.1 (`onlyLoop`) so the listener can stand for a public address, and the
+  // upstream port is the listener's. The allow-list and port 443 are always the production
+  // ones (`EGRESS_HOSTS`).
+  {
+    const eDir = privateScratch('sui-egress-selftest');
+    const origin = { conns: 0, got: [], mode: 'echo', size: 0 };
+    const originSrv = createNetServer((sock) => {
+      origin.conns++;
+      const mine = [];
+      origin.got.push(mine);
+      sock.on('error', () => {});
+      sock.on('data', (c) => {
+        mine.push(c);
+        if (origin.mode === 'echo') sock.write(c);
+        if (origin.mode === 'flood') sock.end(Buffer.alloc(origin.size, 0x41));
+      });
+    });
+    await new Promise((ok) => originSrv.listen(0, '127.0.0.1', ok));
+    const oPort = originSrv.address().port;
+    const loop = async () => [{ address: '127.0.0.1', family: 4 }];
+    const onlyLoop = (a) => a === '127.0.0.1';
+    const proxyAt = (opts = {}) => startEgressProxy({ dir: eDir, upstreamPort: oPort, log: () => {}, ...opts });
+    // A raw CONNECT: the request head (and any bytes after it) written as given, everything the
+    // proxy sends back collected until it closes, or until `ms` passes.
+    const connectRaw = (px, head, { after = '', ms = 1500 } = {}) => new Promise((ok) => {
+      const c = netConnect(px.socketPath);
+      const chunks = [];
+      const t0 = Date.now();
+      const done = () => { clearTimeout(timer); c.destroy(); ok({ text: Buffer.concat(chunks).toString('latin1'), ms: Date.now() - t0 }); };
+      const timer = setTimeout(done, ms);
+      c.on('data', (x) => chunks.push(x));
+      c.on('close', done);
+      c.on('error', done);
+      c.on('connect', () => c.write(`${head}\r\n\r\n${after}`));
+    });
+    try {
+      const px0 = await proxyAt();
+      const st = statSync(eDir);
+      const sockSt = statSync(px0.socketPath);
+      const openDir = join(eDir, 'open');
+      mkdirSync(openDir, { mode: 0o755 });
+      chmodSync(openDir, 0o755);
+      const openRefused = await startEgressProxy({ dir: openDir }).then(() => false, (e) => /not a private/.test(e.message));
+      ck('the proxy listens on a UNIX socket only, in a private directory (dir 0700, socket 0600), never a TCP port, and '
+         + 'refuses a directory others can read (0755)',
+         sockSt.isSocket() && (st.mode & 0o777) === 0o700 && (sockSt.mode & 0o777) === 0o600
+         && px0.socketPath === join(eDir, 'egress.sock') && openRefused);
+      await px0.close();
+
+      let lookups = 0;
+      const counting = async () => { lookups++; return loop(); };
+      const pxList = await proxyAt({ resolve: counting, addressAllowed: onlyLoop });
+      const offList = await connectRaw(pxList, 'CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443');
+      const ipHost = await connectRaw(pxList, 'CONNECT 127.0.0.1:443 HTTP/1.1');
+      ck('the proxy refuses a host off the allow-list (evil.example) and an address literal (127.0.0.1), with 403, the '
+         + `reason and a log record, and never resolves or connects — '${offList.text.split('\r\n')[1]}'`,
+         /^HTTP\/1\.1 403 /.test(offList.text) && /x-egress-refusal: host 'evil\.example' is not on the allow-list/.test(offList.text)
+         && /^HTTP\/1\.1 403 /.test(ipHost.text) && lookups === 0 && origin.conns === 0
+         && pxList.refusals.length === 2 && pxList.refusals[0].authority === 'evil.example:443');
+      const onList = await connectRaw(pxList, 'CONNECT github.com:443 HTTP/1.1', { after: 'ping' });
+      ck(`CONTROL: an allow-listed host on 443 is tunnelled to the address checked (200, the origin echoes '${
+        onList.text.split('\r\n\r\n')[1] ?? ''}')`,
+         /^HTTP\/1\.1 200 /.test(onList.text) && onList.text.endsWith('ping') && lookups === 1 && origin.conns === 1
+         && EGRESS_HOSTS.join() === 'raw.githubusercontent.com,mainnet.mvr.mystenlabs.com,github.com');
+      const badPort = await connectRaw(pxList, 'CONNECT github.com:22 HTTP/1.1');
+      const notConnect = await connectRaw(pxList, 'GET http://github.com/ HTTP/1.1\r\nHost: github.com');
+      ck('the proxy refuses a port that is not 443 and a request that is not CONNECT (a plain GET), connecting nowhere',
+         /^HTTP\/1\.1 403 .*\r\nx-egress-refusal: port 22 is not 443/s.test(badPort.text)
+         && /^HTTP\/1\.1 403 .*not a CONNECT/s.test(notConnect.text) && origin.conns === 1);
+      await pxList.close();
+
+      // Every special-purpose range, as the only answer, under the production address rule.
+      const SPECIAL = ['127.0.0.1', '10.1.2.3', '172.16.5.4', '192.168.1.1', '169.254.169.254', '100.64.0.1', '0.0.0.0',
+                       '192.0.2.7', '::1', 'fd00::1', 'fe80::1', '::ffff:10.0.0.1', '64:ff9b::7f00:1', 'ff02::1'];
+      const pxProd = await proxyAt({ resolve: async () => [{ address: SPECIAL[pxProd.refusals.length], family: 0 }] });
+      const specials = [];
+      for (const a of SPECIAL) specials.push([a, (await connectRaw(pxProd, 'CONNECT raw.githubusercontent.com:443 HTTP/1.1')).text]);
+      await pxProd.close();
+      ck(`under the production rule the proxy refuses every special-purpose answer (${SPECIAL.join(', ')}: loopback, `
+         + 'RFC 1918, the metadata address, link-local, CGN, this-network, documentation, ULA, IPv4-mapped, NAT64, multicast), '
+         + 'each 403 non-public, and connects to none',
+         specials.every(([, t]) => /^HTTP\/1\.1 403 .*non-public/s.test(t)) && pxProd.tunnels.length === 0
+         && pxProd.refusals.length === SPECIAL.length && origin.conns === 1);
+
+      // Rebinding: the first answer passes the rule and every later one is private. The proxy
+      // asks once and connects to that first answer; and an answer with a private address
+      // beside an allowed one is refused whole.
+      const rbProxy = rebinding([{ address: '127.0.0.1', family: 4 }], [{ address: '10.0.0.7', family: 4 }]);
+      const pxRb = await proxyAt({ resolve: rbProxy, addressAllowed: onlyLoop });
+      const rbGot = await connectRaw(pxRb, 'CONNECT github.com:443 HTTP/1.1', { after: 'ping' });
+      const pxMixed = await proxyAt({ resolve: async () => [{ address: '127.0.0.1', family: 4 }, { address: '169.254.169.254', family: 4 }],
+                                      addressAllowed: onlyLoop });
+      const mixed = await connectRaw(pxMixed, 'CONNECT github.com:443 HTTP/1.1');
+      ck(`a rebinding resolver (allowed, then 10.0.0.7) is asked ONCE by the proxy, which connects to the address it checked `
+         + `(${rbProxy.calls} lookup(s), tunnel to ${pxRb.tunnels.map((x) => x.address)}); an answer holding 169.254.169.254 `
+         + 'beside an allowed address is refused whole',
+         rbProxy.calls === 1 && /^HTTP\/1\.1 200 /.test(rbGot.text) && rbGot.text.endsWith('ping')
+         && pxRb.tunnels.length === 1 && pxRb.tunnels[0].address === '127.0.0.1'
+         && /^HTTP\/1\.1 403 .*non-public/s.test(mixed.text) && pxMixed.tunnels.length === 0);
+      await pxRb.close();
+      await pxMixed.close();
+
+      // No credential is forwarded: the CONNECT request's headers stay with the proxy, and the
+      // origin receives exactly the bytes the client sent through the tunnel.
+      const pxCred = await proxyAt({ resolve: loop, addressAllowed: onlyLoop });
+      const before = origin.got.length;
+      await connectRaw(pxCred, 'CONNECT github.com:443 HTTP/1.1\r\nProxy-Authorization: Basic dXNlcjpzZWNyZXQ=\r\n'
+        + 'Authorization: Bearer token-1', { after: 'ping' });
+      const seenByOrigin = Buffer.concat(origin.got[before] ?? []).toString('latin1');
+      ck(`the CONNECT request's headers, a Proxy-Authorization and an Authorization among them, are not forwarded: the `
+         + `origin received exactly the tunnelled bytes ('${seenByOrigin}')`,
+         origin.got.length === before + 1 && seenByOrigin === 'ping');
+      await pxCred.close();
+
+      // The byte cap, on the tunnelled bytes of both directions together.
+      const pxCap = await proxyAt({ resolve: loop, addressAllowed: onlyLoop, maxTunnelBytes: 1000 });
+      origin.mode = 'flood'; origin.size = 5000;
+      const flood = await connectRaw(pxCap, 'CONNECT github.com:443 HTTP/1.1', { after: 'x' });
+      origin.size = 900;
+      const under = await connectRaw(pxCap, 'CONNECT github.com:443 HTTP/1.1', { after: 'x' });
+      origin.mode = 'echo';
+      const body = (r) => r.text.split('\r\n\r\n').slice(1).join('\r\n\r\n');
+      ck(`the proxy cuts a tunnel off when its bytes pass the cap (1000; the origin sent 5000, the client got ${
+        body(flood).length}), and logs the cut`,
+         body(flood).length < 1000 && pxCap.cuts.length === 1 && /byte cap/.test(pxCap.cuts[0].reason));
+      ck(`CONTROL: a transfer under the cap (900 bytes) is tunnelled whole (${body(under).length}) and not cut`,
+         body(under).length === 900 && pxCap.cuts.length === 1);
+      await pxCap.close();
+
+      // The time cap, from the moment the connection was accepted.
+      const pxSlow = await proxyAt({ resolve: loop, addressAllowed: onlyLoop, tunnelTimeoutMs: 300 });
+      origin.mode = 'silent';
+      const idle = await connectRaw(pxSlow, 'CONNECT github.com:443 HTTP/1.1', { after: 'x', ms: 3000 });
+      const mute = await new Promise((ok) => {
+        const c = netConnect(pxSlow.socketPath);
+        const t0 = Date.now();
+        let text = '';
+        c.on('data', (x) => { text += x; });
+        c.on('close', () => ok({ text, ms: Date.now() - t0 }));
+        setTimeout(() => c.destroy(), 3000);
+      });
+      origin.mode = 'echo';
+      ck(`the proxy cuts a tunnel off at its time cap (300 ms: closed after ${idle.ms} ms) and refuses a client that sends `
+         + `no CONNECT before it (${mute.ms} ms, '${mute.text.split('\r\n')[0]}'), logging both`,
+         /^HTTP\/1\.1 200 /.test(idle.text) && idle.ms >= 250 && idle.ms < 2500 && mute.ms >= 250 && mute.ms < 2500
+         && /^HTTP\/1\.1 403 /.test(mute.text) && pxSlow.cuts.some((x) => /time cap/.test(x.reason))
+         && pxSlow.refusals.some((x) => /no CONNECT request before the deadline/.test(x.reason)));
+      const pxFast = await proxyAt({ resolve: loop, addressAllowed: onlyLoop, tunnelTimeoutMs: 5000 });
+      const quick = await openTunnel(pxFast.socketPath, 'github.com');
+      const echoed = await new Promise((ok) => { quick.once('data', (x) => ok(String(x))); quick.write('pong'); });
+      quick.destroy();
+      ck(`CONTROL: under a longer cap the same exchange completes through the fetch child's own tunnel client ('${echoed}') and is not cut`,
+         echoed === 'pong' && pxFast.cuts.length === 0);
+      await pxFast.close();
+      await pxSlow.close();
+
+      // Fail closed: wherever the sandbox cannot be made, `fetchLimited` through an egress session
+      // is refused before any proxy starts or any connection is made — never fetched directly.
+      const fetchVia = (sandbox) => {
+        const eg = openEgress({ dir: () => { throw new Error('no proxy may be started'); }, sandbox });
+        return fetchLimited(raw, { resolve: publicDns, transport: eg.transport })
+          .then(() => ({ message: 'fetched', eg }), (e) => ({ message: e.message, eg }));
+      };
+      const conns0 = origin.conns;
+      const closed = await Promise.all([
+        fetchVia({ platform: 'darwin' }),
+        fetchVia({ platform: 'linux', bwrap: null }),
+        fetchVia({ platform: 'linux', bwrap: 'bwrap' }),
+        fetchVia({ platform: 'linux', bwrap: '/bin/sh', node: '/bin/sh', closureOf: () => ({ refusal: "'/bin/sh' is not in the Nix store" }) }),
+        fetchVia({ platform: 'linux', bwrap: '/bin/sh', closureOf: () => ({ closure: [], executable: '/x' }),
+                   probe: async () => 'setting up uid map: Permission denied' }),
+      ]);
+      ck('fail closed: with no Linux, no bubblewrap named, bubblewrap by a relative name, a node outside the Nix store, or '
+         + 'namespaces bubblewrap cannot make, the fetch is REFUSED with the reason and no proxy or connection is made — '
+         + JSON.stringify(closed.map((c) => c.message.replace(/^fetch refused: the fetch clients cannot be sandboxed/, '…'))),
+         closed.every((c) => /^fetch refused: the fetch clients cannot be sandboxed/.test(c.message) && c.eg.proxy() === null)
+         && /on darwin/.test(closed[0].message) && /not named/.test(closed[1].message)
+         && /not an absolute path/.test(closed[2].message) && /not in the Nix store/.test(closed[3].message)
+         && /could not make the namespaces.*Permission denied/.test(closed[4].message) && origin.conns === conns0);
+    } finally {
+      await new Promise((ok) => originSrv.close(ok));
+      rmSync(eDir, { recursive: true, force: true });
+    }
   }
 
   // Republication: a repository with no licence file is republished only once a build proves it.
@@ -1538,7 +1901,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
   // Real git under exactly that environment: an https remote and a file remote are both refused
   // by git's own transport check, before any connection.
   const gitHome = mkdtempSync(join(scratch, 'git-home-'));
-  const gitEnvOffline = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: gitHome, ...compilerNetworkEnv(gitHome) };
+  const gitEnvOffline = hostGitEnv({ PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: gitHome, ...compilerNetworkEnv(gitHome) });
   const realGit = (args, env = gitEnvOffline) => new Promise((ok) => execFileCb('git', args, { env, timeout: 30_000 },
     (err, stdout, stderr) => ok({ code: err ? (err.code ?? 1) : 0, stdout: String(stdout), stderr: String(stderr) })));
   const https = await realGit(['ls-remote', 'https://github.com/MystenLabs/sui.git']);
@@ -1850,7 +2213,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
   // commit, and a tag of a tag naming the merge. A 40-hex revision may be either kind of
   // object: git checks a tag id out to the commit it names.
   const realGit = (cwd, args, input) => execFileSync('git', args, {
-    cwd, input, env: { PATH: process.env.PATH ?? '', HOME: cwd, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+    cwd, input, env: hostGitEnv({ PATH: process.env.PATH ?? '', HOME: cwd }),
   }).toString('latin1').trim();
   const realCache = mkdtempSync(join(scratch, 'real-git-'));
   const realBare = join(realCache, 'git', 'acme__fw.git');
@@ -1867,7 +2230,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
   const commitEnv = { GIT_AUTHOR_NAME: 'A', GIT_AUTHOR_EMAIL: 'a@example.com', GIT_AUTHOR_DATE: '1700000000 +0000',
                       GIT_COMMITTER_NAME: 'C', GIT_COMMITTER_EMAIL: 'c@example.com', GIT_COMMITTER_DATE: '1700000000 +0000' };
   const commitTree = (tree, parents, msg) => execFileSync('git', ['commit-tree', tree, ...parents.flatMap((p) => ['-p', p]), '-m', msg],
-    { cwd: realBare, env: { PATH: process.env.PATH ?? '', HOME: realBare, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...commitEnv } })
+    { cwd: realBare, env: hostGitEnv({ PATH: process.env.PATH ?? '', HOME: realBare, ...commitEnv }) })
     .toString().trim();
   const base = commitTree(rootT, [], 'base');
   const side = commitTree(rootT, [base], 'side');
@@ -1885,7 +2248,8 @@ test('§11 source verification: compiled modules against the bytes that ran');
   const tagTag = tagObj(tagMerge, 'tag', 'v2-again');
   const proveReal = async (rev) => {
     try {
-      const t = await gitTree({ owner: 'acme', repo: 'fw', revision: rev, path: 'pkg', cacheDir: realCache, proof: true });
+      const t = await gitTree({ owner: 'acme', repo: 'fw', revision: rev, path: 'pkg', cacheDir: realCache, proof: true,
+                                ...LOCAL_ONLY });
       const p = verifyTreeProof({ commit: rev, subdir: 'pkg', objects: t.proof });
       return { t, p, files: p.files.map((f) => f.path).join() };
     } catch (e) { return { error: e.message }; }
@@ -1923,7 +2287,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
   };
   const tagCache = dependencyCache(mkdtempSync(join(scratch, 'deps-tag-')));
   const tagStored = await fetchIntoCache({ cache: tagCache, repository: 'https://github.com/acme/fw', commit: tagSigned, subdir: 'pkg',
-    gitCacheDir: realCache, resolve: publicDns, transport: realServe }).then((x) => x, (e) => e.message);
+    gitCacheDir: realCache, resolve: publicDns, transport: realServe, egress: refusingEgress }).then((x) => x, (e) => e.message);
   const tagHit = tagCache.lookup('https://github.com/acme/fw', tagSigned, 'pkg');
   // And through the graph a build resolves: the reading's resolved row names the tag's id as
   // its commit (the manifest's revision) and the commit that tag reaches as `commitObject`.
@@ -1941,6 +2305,35 @@ test('§11 source verification: compiled modules against the bytes that ran');
      && tagHit?.commit === tagSigned && tagHit.commitObject === signed && tagHit.files.length === 3 && !tagHit.refused
      && tagGraph.ok === true && tagGraph.resolved.length === 1 && tagRow.commit === tagSigned && tagRow.commitObject === signed);
 
+  // fetchIntoCache hands the egress session it is given to both halves: the file fetches go
+  // through its `transport`, and a tree the bare cache lacks is transferred through its `git`
+  // (refused by this one), so no default egress session is needed and none is reached.
+  const viaEgress = [];
+  const recordingEgress = {
+    git: async (file, args) => { viaEgress.push(`git ${args.includes('fetch') ? 'fetch' : args.find((a) => !a.startsWith('-'))}`);
+      throw new Error('recording egress refused the git transfer'); },
+    transport: async (u) => { viaEgress.push(`fetch ${u.pathname}`); return realServe(u); },
+  };
+  const egressStored = await fetchIntoCache({ cache: dependencyCache(mkdtempSync(join(scratch, 'deps-egress-'))),
+    repository: 'https://github.com/acme/fw', commit: signed, subdir: 'pkg', gitCacheDir: realCache, resolve: publicDns,
+    egress: recordingEgress }).then((x) => x, (e) => e.message);
+  const storedFetches = viaEgress.splice(0);
+  const egressMissing = await fetchIntoCache({ cache: dependencyCache(mkdtempSync(join(scratch, 'deps-egress-'))),
+    repository: 'https://github.com/acme/fw', commit: 'e'.repeat(40), subdir: 'pkg',
+    gitCacheDir: mkdtempSync(join(scratch, 'bare-egress-')), resolve: publicDns, egress: recordingEgress })
+    .then((x) => String(x), (e) => e.message);
+  ck('fetchIntoCache takes an egress session and uses it for both halves: a cached tree\'s files are fetched through '
+     + `its transport (${storedFetches.length} fetch(es), ${egressStored === true ? 'stored' : egressStored}), and a tree `
+     + `missing from the bare cache is transferred through its git (${viaEgress.join(', ') || 'not reached'}: '${egressMissing}')`,
+     egressStored === true && storedFetches.length === 3 && storedFetches.every((x) => x.startsWith(`fetch /acme/fw/${signed}/pkg/`))
+     && viaEgress.length === 1 && viaEgress[0] === 'git fetch' && /recording egress refused the git transfer/.test(egressMissing));
+  // A local read of the fixture cache that misses stops at its own seams: an object the
+  // cache lacks is refused by the refusing resolver, before any DNS lookup or egress.
+  const absent = await gitTree({ owner: 'acme', repo: 'fw', revision: 'd'.repeat(40), path: 'pkg', cacheDir: realCache,
+                                 proof: true, ...LOCAL_ONLY }).then(() => 'read', (e) => e.message);
+  ck(`a fixture read whose commit is missing from the cache is refused by the test resolver, never looked up ('${absent}')`,
+     /test resolver refused github\.com: this read must stay local/.test(absent));
+
   // ── A link or a submodule where a package's files are taken from refuses the package ──
   const linkBlob = blobOf('../../elsewhere.move');
   const withSrc = (rows) => {
@@ -1956,11 +2349,12 @@ test('§11 source verification: compiled modules against the bytes that ran');
     ['040000', 'tree', srcT, 'sources']]), 'pkg']]), [], 'toml-link');
   const fetchVariant = (c) => fetchIntoCache({ cache: dependencyCache(mkdtempSync(join(scratch, 'deps-var-'))),
     repository: 'https://github.com/acme/fw', commit: c, subdir: 'pkg', gitCacheDir: realCache, resolve: publicDns,
-    transport: async (u) => { const m = /\/pkg\/(.*)$/.exec(u.pathname); const p = m && decodeURIComponent(m[1]);
+    egress: refusingEgress, transport: async (u) => { const m = /\/pkg\/(.*)$/.exec(u.pathname); const p = m && decodeURIComponent(m[1]);
       return Object.hasOwn(RF, p) ? new Response(RF[p]) : new Response('', { status: 404 }); } })
     .then((x) => (x === true ? 'stored' : String(x)), (e) => e.message);
   const proofOf = async (c) => {
-    const t = await gitTree({ owner: 'acme', repo: 'fw', revision: c, path: 'pkg', cacheDir: realCache, proof: true });
+    const t = await gitTree({ owner: 'acme', repo: 'fw', revision: c, path: 'pkg', cacheDir: realCache, proof: true,
+                              ...LOCAL_ONLY });
     try { verifyTreeProof({ commit: c, subdir: 'pkg', objects: t.proof }); return 'proved'; } catch (e) { return e.message; }
   };
   const [fLink, fSub, fToml, fOk] = await inOrder([linkC, subC, linkTomlC, okC], fetchVariant);
@@ -2464,6 +2858,202 @@ process.stdout.write(JSON.stringify(out));
   }
 }
 
+// ── §11d THE FETCH CLIENTS' SANDBOX, FOR REAL ──────────────────────────────────────────
+// bubblewrap itself, with the production argument list of the egress clients (`egressArgv`,
+// `egressSandbox`, `openEgress`), a Node from the Nix store and, for the git arms, the git on
+// PATH when it is a Nix store path (each bound by its own runtime closure, as in production).
+// No stub: the probe's observations are the kernel's answers inside the namespaces, and the
+// fetch and git arms run the production clients through the production proxy to servers this
+// suite starts on the host's loopback — an HTTPS server presenting the selftest certificate,
+// and git's own smart-HTTP server (`git http-backend`, https://git-scm.com/docs/git-http-backend)
+// behind it — with the proxy's seams set as §10's proxy arms set them (address rule narrowed to
+// 127.0.0.1, upstream port the server's). Nothing leaves the host. Skipped by name as NOT
+// MEASURED where bubblewrap, user namespaces or a Nix `node` are unavailable (the git arms also
+// without a Nix `git`), and with SUI_SELFTEST_REQUIRE_SANDBOX=1 such a run FAILS instead.
+test('§11d the fetch clients\' sandbox: no route out but the egress proxy, made by bubblewrap for real');
+{
+  const prereq = (() => {
+    if (PLATFORM !== 'linux') return { skip: `NOT MEASURED on ${PLATFORM}: bubblewrap needs Linux namespaces` };
+    const b = pinnedExecutable(process.env.SUI_SANDBOX_BWRAP, 'bubblewrap (SUI_SANDBOX_BWRAP)');
+    if (b.refusal) return { skip: `NOT MEASURED: ${b.refusal}` };
+    const node = [process.execPath, process.env.SUI_SANDBOX_PROBE_NODE]
+      .find((p) => { try { return p && realpathSync(p).startsWith('/nix/store/'); } catch { return false; } });
+    if (node === undefined) return { skip: 'NOT MEASURED: no node from the Nix store to run the clients with (SUI_SANDBOX_PROBE_NODE)' };
+    let git = null;
+    try { git = realpathSync(gitBinary()).startsWith('/nix/store/') ? gitBinary() : null; } catch { git = null; }
+    return { bwrap: b.path, node, git };
+  })();
+  const sandboxOpts = prereq.skip ? null : { bwrap: prereq.bwrap, node: prereq.node };
+  const sb = sandboxOpts ? await egressSandbox(sandboxOpts) : null;
+  const skipWhy = prereq.skip ?? (sb.refusal ? `NOT MEASURED: ${sb.refusal}` : null);
+  const ARMS = ['egress sandbox network namespace', 'egress sandbox route', 'egress sandbox fetch', 'egress sandbox fetch refused',
+                'egress sandbox git', 'egress sandbox git refused'];
+  const GIT_ARMS = ARMS.slice(4);
+  const skipArms = (names, why) => {
+    for (const a of names) { skips.count++; skips.names.push(a); console.error(`  SKIP  (${why}): ${a}`); }
+    if (process.env.SUI_SELFTEST_REQUIRE_SANDBOX === '1') {
+      failed++;
+      console.error(`  FAIL  SUI_SELFTEST_REQUIRE_SANDBOX=1, and ${names.length} egress sandbox arm(s) were NOT MEASURED (${why})`);
+    }
+  };
+  if (skipWhy) {
+    skipArms(ARMS, skipWhy);
+  } else {
+    const eDir = privateScratch('sui-egress-sandbox-selftest');
+    const probeDir = privateScratch('sui-egress-probe-selftest');
+    const FILE_URL = 'https://raw.githubusercontent.com/o/r/0000000000000000000000000000000000000000/Move.toml';
+    const onlyLoop = (a) => a === '127.0.0.1';
+    const loop = async () => [{ address: '127.0.0.1', family: 4 }];
+    const echo = createNetServer((sock) => { sock.on('error', () => {}); sock.on('data', (c) => sock.write(c)); });
+    await new Promise((ok) => echo.listen(0, '127.0.0.1', ok));
+    const echoPort = echo.address().port;
+    const httpsHits = [];
+    const site = createHttpsServer(TEST_TLS, (req, res) => { httpsHits.push(req.headers.host); res.end('SITE'); });
+    await new Promise((ok) => site.listen(0, '127.0.0.1', ok));
+    try {
+      // The probe: the network namespace it is in, the interfaces it has, a direct TCP connect
+      // to the host's echo listener and to TEST-NET-1, and the same exchange through the proxy
+      // with the fetch child's own tunnel client (bound in by `egressArgv`).
+      const probe = join(probeDir, 'probe.mjs');
+      writeFileSync(probe, `import net from 'node:net'; import os from 'node:os'; import fs from 'node:fs';
+const [where, port, socketPath, child] = process.argv.slice(2);
+const connect = (host, p) => new Promise((ok) => { const s = net.connect({ host, port: p, timeout: 3000 });
+  s.on('connect', () => { s.destroy(); ok('connected'); }); s.on('error', (e) => ok(e.code)); s.on('timeout', () => { s.destroy(); ok('timeout'); }); });
+const out = { netns: fs.readlinkSync('/proc/self/ns/net'), interfaces: Object.keys(os.networkInterfaces()).sort(),
+              direct: await connect('127.0.0.1', Number(port)) };
+if (where === 'inside') {
+  out.testnet = await connect('192.0.2.1', 443);
+  const { openTunnel } = await import(child);
+  out.viaProxy = await openTunnel(socketPath, 'github.com').then((t) => new Promise((ok) => {
+    t.once('data', (d) => { t.destroy(); ok(String(d)); }); t.write('ping'); }), (e) => 'error: ' + e.message);
+}
+process.stdout.write(JSON.stringify(out));
+`);
+      const pxProbe = await startEgressProxy({ dir: eDir, resolve: loop, addressAllowed: onlyLoop, upstreamPort: echoPort, log: () => {} });
+      const runNode = (file, args) => runProcess(file, args, { env: {}, timeoutMs: 60_000 });
+      const inside = await runNode(sb.bwrap, egressArgv({ closure: sb.closure, socketDir: pxProbe.dir, ro: [probeDir],
+        argv: [sb.node, probe, 'inside', String(echoPort), pxProbe.socketPath, CHILD_SCRIPT] }));
+      const outside = await runNode(sb.node, [probe, 'outside', String(echoPort), pxProbe.socketPath, CHILD_SCRIPT]);
+      await pxProbe.close();
+      const parse = (r) => { try { return JSON.parse(r.stdout); } catch { return { error: `${r.code}: ${r.stderr.trim().split('\n').pop()}` }; } };
+      const i = parse(inside);
+      const o = parse(outside);
+      const hostNs = readlinkSync('/proc/self/ns/net');
+      ck(`egress sandbox network namespace (ANTI-VACUITY): inside, the clients run in a NEW network namespace (${i.netns} `
+         + `vs this process's ${hostNs}) whose only interface is ${JSON.stringify(i.interfaces)}; CONTROL: the same probe outside `
+         + `is in this process's (${o.netns}, ${JSON.stringify(o.interfaces)})`,
+         typeof i.netns === 'string' && /^net:\[\d+\]$/.test(i.netns) && i.netns !== hostNs
+         && JSON.stringify(i.interfaces) === '["lo"]' && o.netns === hostNs);
+      ck(`egress sandbox route: inside, a direct TCP connect to a listener the host reaches fails (${i.direct}) and so does one to `
+         + `TEST-NET-1 (${i.testnet}); NEGATIVE CONTROL: the same exchange through the proxy's socket reaches that listener `
+         + `('${i.viaProxy}'), as the direct connect does outside (${o.direct})`,
+         i.direct !== undefined && i.direct !== 'connected' && i.testnet !== undefined && i.testnet !== 'connected'
+         && i.viaProxy === 'ping' && o.direct === 'connected' && pxProbe.tunnels.length === 1);
+
+      // The production fetch client in the sandbox, through the proxy, to the HTTPS server.
+      const egressFor = (proxy) => openEgress({ dir: () => eDir, sandbox: sandboxOpts, trustPem: TEST_CA,
+        proxy: { upstreamPort: site.address().port, log: () => {}, ...proxy } });
+      const egOk = egressFor({ resolve: loop, addressAllowed: onlyLoop });
+      const fetched = await fetchLimited(FILE_URL, { resolve: loop, addressAllowed: onlyLoop, transport: egOk.transport })
+        .then((b) => b.toString(), (e) => `error: ${e.message}`);
+      const okTunnels = (await egOk.proxy()).tunnels.map((x) => `${x.host}->${x.address} ${x.bytes}B`);
+      await egOk.close();
+      ck(`egress sandbox fetch: fetchLimited through the sandboxed Node client and the proxy reads the HTTPS server ('${fetched}', `
+         + `Host '${httpsHits[0]}'), over the one tunnel the proxy opened (${okTunnels.join(', ')})`,
+         fetched === 'SITE' && httpsHits.length === 1 && httpsHits[0] === 'raw.githubusercontent.com' && okTunnels.length === 1);
+      const egNo = egressFor({ resolve: loop });
+      const refusedFetch = await fetchLimited(FILE_URL, { resolve: loop, addressAllowed: onlyLoop, transport: egNo.transport })
+        .then((b) => `fetched ${b}`, (e) => e.message);
+      const noPx = await egNo.proxy();
+      await egNo.close();
+      ck(`egress sandbox fetch refused: the same fetch with the proxy under the production address rule fails ('${refusedFetch}') `
+         + 'and the server sees no request: the client has no other way to it',
+         /egress proxy refused CONNECT raw\.githubusercontent\.com:443.*non-public/.test(refusedFetch)
+         && httpsHits.length === 1 && noPx.tunnels.length === 0 && noPx.refusals.length === 1);
+
+      // git in the sandbox, through the bridge and the proxy, to git's own smart-HTTP server.
+      if (prereq.git === null) {
+        skipArms(GIT_ARMS, 'NOT MEASURED: the git on PATH is not a Nix store path, so its closure cannot be bound');
+      } else {
+        const gitRoot = privateScratch('sui-egress-gitsrv-selftest');
+        const gEnv = hostGitEnv({ PATH: process.env.PATH ?? '', HOME: gitRoot,
+                       GIT_AUTHOR_NAME: 'A', GIT_AUTHOR_EMAIL: 'a@example.com', GIT_AUTHOR_DATE: '1700000000 +0000',
+                       GIT_COMMITTER_NAME: 'C', GIT_COMMITTER_EMAIL: 'c@example.com', GIT_COMMITTER_DATE: '1700000000 +0000' });
+        const hg = (args, input) => execFileSync(prereq.git, args, { env: gEnv, input }).toString('latin1').trim();
+        const srvRepo = join(gitRoot, 'acme', 'pkg');
+        mkdirSync(srvRepo, { recursive: true });
+        hg(['init', '-q', '--bare', srvRepo]);
+        hg(['-C', srvRepo, 'config', 'uploadpack.allowFilter', 'true']);
+        hg(['-C', srvRepo, 'config', 'uploadpack.allowAnySHA1InWant', 'true']);
+        const blob = hg(['-C', srvRepo, 'hash-object', '-w', '--stdin'], '[package]\nname = "P"\n');
+        const pkgTree = hg(['-C', srvRepo, 'mktree'], `100644 blob ${blob}\tMove.toml\n`);
+        const rootTree = hg(['-C', srvRepo, 'mktree'], `040000 tree ${pkgTree}\tpkg\n`);
+        const commit = hg(['-C', srvRepo, 'commit-tree', rootTree, '-m', 'p']);
+        hg(['-C', srvRepo, 'tag', 'v1', commit]);
+        const backend = join(hg(['--exec-path']), 'git-http-backend');
+        const gitHits = [];
+        const gitSrv = createHttpsServer(TEST_TLS, (req, res) => {
+          const u = new URL(req.url, 'https://github.com');
+          gitHits.push(`${req.method} ${u.pathname}`);
+          const cgi = execFileCb(backend, [], { encoding: 'buffer', maxBuffer: 64 << 20, env: hostGitEnv({
+            GIT_PROJECT_ROOT: gitRoot, GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: u.pathname, QUERY_STRING: u.search.slice(1),
+            REQUEST_METHOD: req.method, CONTENT_TYPE: req.headers['content-type'] ?? '', REMOTE_ADDR: '127.0.0.1',
+            HTTP_CONTENT_ENCODING: req.headers['content-encoding'] ?? '', GIT_PROTOCOL: req.headers['git-protocol'] ?? '',
+            HOME: gitRoot }) }, (err, stdout) => {
+            const at = stdout.indexOf('\r\n\r\n');
+            if (err || at < 0) { res.writeHead(500); res.end(); return; }
+            let status = 200;
+            for (const line of stdout.subarray(0, at).toString('latin1').split('\r\n')) {
+              const k = line.slice(0, line.indexOf(':'));
+              const v = line.slice(line.indexOf(':') + 1).trim();
+              if (/^status$/i.test(k)) status = parseInt(v, 10); else res.setHeader(k, v);
+            }
+            res.writeHead(status);
+            res.end(stdout.subarray(at + 4));
+          });
+          req.pipe(cgi.stdin);
+        });
+        await new Promise((ok) => gitSrv.listen(0, '127.0.0.1', ok));
+        const gitCacheDir = privateScratch('sui-egress-gitcache-selftest');
+        const gitEgress = (proxy) => openEgress({ dir: () => eDir, sandbox: sandboxOpts,
+          proxy: { upstreamPort: gitSrv.address().port, log: () => {}, ...proxy } });
+        try {
+          const egGit = gitEgress({ resolve: loop, addressAllowed: onlyLoop });
+          const tree = await gitTree({ owner: 'acme', repo: 'pkg', revision: 'v1', path: 'pkg', cacheDir: gitCacheDir,
+            resolve: loop, addressAllowed: onlyLoop, caBundles: [TEST_CA_FILE], egress: egGit })
+            .catch((e) => ({ error: e.message }));
+          const gitTunnels = (await egGit.proxy())?.tunnels ?? [];
+          await egGit.close();
+          ck(`egress sandbox git: gitTree's ls-remote and tree fetch run in the sandbox and reach git's server through the bridge `
+             + `and the proxy (${gitTunnels.length} tunnel(s), server saw ${JSON.stringify(gitHits)}), answering the tag's commit `
+             + `and the package's tree (${tree.error ?? `${tree.commit?.slice(0, 12)}, ${tree.entries?.map((e) => e.path)}`})`,
+             tree.commit === commit && JSON.stringify(tree.entries?.map((e) => [e.path, e.blobId])) === JSON.stringify([['pkg/Move.toml', blob]])
+             && gitTunnels.length >= 2 && gitTunnels.every((x) => x.host === 'github.com' && x.address === '127.0.0.1')
+             && gitHits.some((h) => h === 'GET /acme/pkg/info/refs') && gitHits.some((h) => h === 'POST /acme/pkg/git-upload-pack'));
+          const hits0 = gitHits.length;
+          const egGitNo = gitEgress({ resolve: loop });
+          const noTree = await gitResolveRevision({ owner: 'acme', repo: 'pkg', revision: 'v1', cacheDir: gitCacheDir,
+            resolve: loop, addressAllowed: onlyLoop, caBundles: [TEST_CA_FILE], egress: egGitNo })
+            .then((c) => `resolved ${c}`, (e) => String(e.stderr ?? e.message).trim().split('\n').pop());
+          const noGitPx = await egGitNo.proxy();
+          await egGitNo.close();
+          ck(`egress sandbox git refused: the same listing with the proxy under the production address rule fails ('${noTree}') `
+             + 'and git\'s server sees no request',
+             !noTree.startsWith('resolved') && gitHits.length === hits0 && noGitPx.tunnels.length === 0
+             && noGitPx.refusals.length >= 1 && noGitPx.refusals.every((x) => /non-public/.test(x.reason)));
+        } finally {
+          await new Promise((ok) => gitSrv.close(ok));
+          for (const d of [gitRoot, gitCacheDir]) rmSync(d, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      await new Promise((ok) => echo.close(ok));
+      await new Promise((ok) => site.close(ok));
+      for (const d of [eDir, probeDir]) rmSync(d, { recursive: true, force: true });
+    }
+  }
+}
+
 // ── REAL-COMPILE ARMS, COUNTED APART ───────────────────────────────────────────────────
 // With SUI_BIN naming a `sui` binary, the two-module fixture under fixtures/sui-verify/ is
 // compiled for real and compared with the bytes recorded for that compiler. These arms are
@@ -2519,8 +3109,8 @@ let realFailed = 0;
 // cross-checks it against the Justfile header and ci.yml. Arms skipped by name on this
 // platform are added to what ran, never counted as passes.
 const skipped = skips.count;
-if (asserted + skipped !== 210) {
-  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 210 — a case was added, `
+if (asserted + skipped !== 237) {
+  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 237 — a case was added, `
     + 'removed or skipped without its name.');
   failed++;
 } else {

@@ -17,8 +17,9 @@
 //      its output with the transaction info the chain committed;
 //   5. for every module a recorded transaction entered, resolves the source its account
 //      published (`lib/aptos-source.mjs`): `0x1::code::PackageRegistry` at V−1 over the same
-//      REST URL, compiled by the same `aptos` CLI and kept only where the compiled bytes
-//      equal the chain's; when any module verifies, the recorder converts the same trace
+//      REST URL, compiled by the same `aptos` CLI inside the bubblewrap sandbox the producer's
+//      rebuild uses (`captureSources`; without a sandbox nothing is compiled and no source is
+//      resolved) and kept only where the compiled bytes equal the chain's; when any module verifies, the recorder converts the same trace
 //      again, so those modules' steps land on their source;
 //   6. hands the acquisition and every recording to `produce-aptos-snapshot.mjs`.
 //
@@ -60,7 +61,7 @@ import {
   blockHeader, blockWithTransactions, derivedRecordingId, ledgerInfo, restBaseFor,
 } from './lib/aptos-rest.mjs';
 import { isUserTransaction } from './lib/aptos-producer-facts.mjs';
-import { resolveSources } from './lib/aptos-source.mjs';
+import { aptosSandbox, captureSources } from './lib/aptos-rebuild.mjs';
 import { pruneTranscript, startTranscriptServer } from './aptos-rest-transcript.mjs';
 import {
   ARCHIVE, TRANSIENT_CLI, aptosReplayRunner, fetchWindow, freeBytesAt,
@@ -75,7 +76,7 @@ const USAGE = `usage: capture-aptos-range.mjs --recorder PATH --recorder-commit 
          --from N --to M [--node mainnet|URL] [--max N]
          [--work DIR] [--out DIR] [--ct-print PATH] [--positions-reader PATH]
          [--fixed-time ISO] [--transcript DIR [--prune-transcript] | --record DIR]
-         [--rate-per-min N] [--fresh] [--plan]
+         [--rate-per-min N] [--fresh] [--plan] [--aptos-closure FILE]
        capture-aptos-range.mjs --fetch-only --record ROOT [--aptos PATH | --no-replay]
          [--from N --to M] [--node URL] [--work DIR] [--rate-per-min N]
          [--max-wait-min N] [--min-free-gb N] [--free-path DIR]`;
@@ -283,6 +284,16 @@ async function main(argv) {
     // Registries and builds, shared by every transaction of the run: the window's
     // transactions mostly run on the same framework.
     const sourceCache = new Map();
+    // The sandbox the source resolution compiles in, made once (the producer's: the CLI's
+    // closure read-only, from `--aptos-closure` where `nix-store` cannot be asked).
+    let sandbox = null;
+    const sourceSandbox = () => {
+      if (sandbox === null) {
+        sandbox = aptosSandbox({ aptos: resolve(aptos),
+          closureFile: a.get('aptos-closure') ? resolve(a.get('aptos-closure')) : undefined });
+      }
+      return sandbox;
+    };
     for (const { tx, block } of planned) {
       const version = String(tx.version);
       const recDir = join(work, 'rec', version);
@@ -346,10 +357,14 @@ async function main(argv) {
         for (const d of readdirSync(replayDir).filter((x) => x.startsWith('0x'))) {
           rmSync(join(replayDir, d, 'source'), { recursive: true, force: true });
         }
-        const report = await resolveSources({
-          replayDir, version, base, aptos: resolve(aptos), work: join(work, 'source-builds'),
+        // Every compile runs in the same sandbox the producer's rebuild uses: the source is the
+        // chain's data. Without a sandbox nothing is compiled and no source is resolved.
+        const resolved = await captureSources({
+          isolation: sourceSandbox(), replayDir, version, base, work: join(work, 'source-builds'),
           cache: sourceCache, log: (m) => console.error(`version ${version}: ${m}`),
         });
+        const report = resolved.report ?? { modules: [] };
+        if (resolved.refusal) console.error(`version ${version}: ${resolved.refusal}`);
         const count = (o) => report.modules.filter((m) => m.outcome === o).length;
         console.error(`version ${version}: source verified for ${count('verified')} of `
           + `${report.modules.length} module(s) entered; ${count('source-not-published')} `
@@ -405,6 +420,12 @@ async function main(argv) {
       '--recorder-commit', recorderCommit, '--recorder-binary', resolve(recorder), '--out', out,
       ...(a.get('ct-print') ? ['--ct-print', a.get('ct-print')] : []),
       ...(a.get('positions-reader') ? ['--positions-reader', a.get('positions-reader')] : []),
+      // The producer rebuilds every verified module itself, from the registries this run's
+      // transcript holds and with the same CLI, in its sandbox; without a transcript it
+      // rebuilds nothing and publishes no source.
+      ...(transcriptDir ? ['--transcript', resolve(transcriptDir)] : []),
+      '--aptos', resolve(aptos),
+      ...(a.get('aptos-closure') ? ['--aptos-closure', resolve(a.get('aptos-closure'))] : []),
       ...recDirs.flatMap((d) => ['--rec', d])];
     const code = await runLogged(process.execPath, produce, join(work, 'produce.log'), process.env);
     process.stdout.write(readFileSync(join(work, 'produce.log'), 'utf8'));

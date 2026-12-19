@@ -145,6 +145,24 @@
     # that infra's resident follower actually runs (`services/blocktracer-ingest`
     # binds both). The fixtures want it frozen; the follower wants it current.
     #
+    # MOVED 2026-12-19 TO f12b2495 (aztec-avm-runtime `agents`): THE MERGE OF THE CONTRACT
+    # DEBUG-INFORMATION BINDING (79bf02fc) ONTO 539d347c, WHICH MAKES THE REPLAY REFUSE A FOREIGN
+    # NATIVE `bb` AND NAME A BODY IT CANNOT DECODE.
+    #   * 539d347c: the runtime's dev shell exported the diffsim's v5 oracle `bb` as BB_BINARY_PATH,
+    #     and an npm-installed bb.js 6.x honours that variable, so a replay started from that shell
+    #     decoded no transaction body ("proof_compression: BN254 point not on curve") and reported
+    #     each as `replay-node-unreachable`. The built `chain-runtime` ships no native `bb` and was
+    #     never affected (measured 2026-12-19: 26/26 bodies decode with it). 539d347c refuses such
+    #     a `bb` by name (`replay-foreign-bb-binary`) and keeps the body store's refusal as
+    #     `body-store-refused`.
+    #   * 79bf02fc: each resolved contract class carries its `binding` and `pin {name, version,
+    #     integrity}` (replay/src/artifact_resolution.ts, replay/tools/artifact_sources.mjs).
+    # The move is linear (c53f4ee4 -> 539d347c -> f12b2495). `replay/package*.json`, `ct-writer/`
+    # and `pins.json` are byte-identical, so `avmRuntimeNpmDepsHash` and the writer's inputs are
+    # unchanged. `replay/tools/body_store.mjs` changed in 539d347c (the guard call in
+    # `initializeReplayCrypto`), so `tools/chain/lib/runtime-pin.json`'s verifier sha256 moves with
+    # it (`just runtime-pin-update`), and so does the `chain-runtime` store path.
+    #
     # MOVED 2026-12-19 TO 0afa496b (aztec-avm-runtime `agents`), FOR L6 — EVERY PUBLIC
     # TRANSACTION OF A BLOCK REPLAYS (codetracer-pm Aztec-Live-Chain-Replay L6). The runtime
     # builds the intra-block overlay from the block body, so a transaction at index k > 0 is
@@ -222,7 +240,7 @@
     # `238a3a5b` is an ANCESTOR of 9e9ba381fd, and 9e9ba381fd is an ancestor of
     # 6c28eb93, so both moves are linear.
     aztec-avm-runtime = {
-      url = "github:metacraft-labs/aztec-avm-runtime/c53f4ee4417c9eca3534b754cd821435a52a179f";
+      url = "github:metacraft-labs/aztec-avm-runtime/f12b2495d71d1305bde505ac6f6ee76b3bf35f71";
       flake = false;
     };
     # THE HISTORICAL RUNTIME, AND IT IS PINNED SEPARATELY BECAUSE THE WIRE FORMAT
@@ -491,6 +509,10 @@
           cp -r ${./.} source
           chmod -R u+w source
           cd source
+          # SEC-958: before recording what the site publishes, prove a recording carries nothing
+          # from the environment that made it (a planted canary, a real nargo recording, and a
+          # mutant that must leak it). Producers run with PATH, HOME and TMPDIR only.
+          node tools/fixtures/recorder-env-canary-selftest.mjs
           node tools/fixtures/prepare-recordings.mjs --force
           mkdir -p $out
           node --input-type=module - "$out" <<'JS'
@@ -668,6 +690,14 @@
             # the same reason in the pointer-pin step. The pattern is "a tool a
             # script reaches for is a tool this file must name".
             perl
+            # `git` is DECLARED for the Sui source tooling's egress sandbox
+            # (`tools/chain/lib/egress-proxy.mjs`): its git transfers run
+            # inside bubblewrap with only git's own Nix runtime closure bound
+            # in, so the git on PATH must be a Nix store path, and a git the
+            # runner happens to carry outside the store is refused, which is
+            # what `sui-producer-selftest.mjs`'s sandboxed git arms would then
+            # report rather than measure.
+            git
           ] ++ lib.optionals stdenv.hostPlatform.isLinux [
             bubblewrap
           ]) ++ [ followerNodejs ];

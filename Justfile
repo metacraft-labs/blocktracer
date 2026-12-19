@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 309 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 210 + 47 + 15 + 36 + 24 + 134 + 25 + 15 + 34 + 170 + 24 + 9 = 2131 counted assertions —
+# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 309 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 237 + 47 + 15 + 36 + 24 + 251 + 25 + 15 + 34 + 170 + 24 + 9 = 2275 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -657,8 +657,12 @@ chain-selftest:
     # entry-function payload), the CLI's own mismatch sentence read back into the one
     # fact that differed, rows carrying their ledger version with the protocol's
     # transactions as system transactions, and the REST transcript; and the endpoint-
-    # horizon probe's ladder, answer classification, age search and tolerance rule. Rows
-    # with a recording need a container and are exercised by `just aptos-capture`.
+    # horizon probe's ladder, answer classification, age search and tolerance rule; and
+    # the producer's own rebuild of a verified module, with the rebuild injected: a
+    # substituted source map or source file is withheld, a rewritten report or a planted
+    # record does not get it accepted, and each accepted module gets a rebuild record. Rows
+    # with a recording need a container and are exercised by `just aptos-capture`; the
+    # rebuild with the real CLI in its sandbox is counted apart (APTOS_BIN).
     node tools/chain/aptos-producer-selftest.mjs
     # Offline and toolchain-free: Recorder-Solana CXP-SOL-5's accounting (four populations,
     # divergent and unchecked counted against the yield, T2 read from the listings) and
@@ -2045,14 +2049,34 @@ sui-capture RECORDER COMMIT OUT=".sui-capture/tree" *ARGS:
 # tools/chain/produce-aptos-snapshot.mjs over the lot. `--record DIR` writes the REST
 # conversation as a transcript, waiting out the public node's rate limit.
 #
+# THE TRANSCRIPT IS RECORDED BY DEFAULT. The producer publishes a module's verified source
+# only after rebuilding it itself from the package registries the capture read, which it
+# takes from the run's transcript; a run with no transcript publishes no source. So unless
+# ARGS names `--transcript` or `--record` itself (the two exclude each other), the recipe
+# adds `--record .aptos-range/run-<UTC time>-<pid>/transcript`, a directory created fresh
+# for this run (the creation fails rather than reuse one) and never shared with another.
+#
 #   just aptos-range ../codetracer-move-recorder/target/release/codetracer-move-recorder \
 #     $(git -C ../codetracer-move-recorder rev-parse HEAD) PATH/TO/aptos --from H --to H
 #
 # NOT in any gate: it needs the network, the recorder and the fork's CLI. Its offline
 # half is `aptos-producer-selftest.mjs` in `chain-selftest`.
 aptos-range RECORDER COMMIT APTOS *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    record=()
+    case " {{ARGS}} " in
+      *" --transcript "*|*" --record "*) ;;
+      *)
+        run=".aptos-range/run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+        mkdir -p .aptos-range
+        mkdir "$run"
+        mkdir "$run/transcript"
+        record=(--record "$run/transcript")
+        ;;
+    esac
     node tools/chain/capture-aptos-range.mjs --recorder {{RECORDER}} --recorder-commit {{COMMIT}} \
-      --positions-reader {{RECORDER}} --aptos {{APTOS}} {{ARGS}}
+      --positions-reader {{RECORDER}} --aptos {{APTOS}} "${record[@]}" {{ARGS}}
 
 # The same capture with NO network, from the committed REST transcript of mainnet blocks
 # 1,158,421,321..1,158,421,323 (fixtures/chain-inputs/aptos-mainnet/), served on loopback:
