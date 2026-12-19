@@ -79,7 +79,11 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import {
+  accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync,
+  statSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import { request as httpsRequest } from 'node:https';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -545,28 +549,89 @@ export const rawUrl = (owner, repo, commit, path) => `https://raw.githubusercont
   safeRevision(commit)}/${safeRepoPath(path).split('/').map(encodeURIComponent).join('/')}`;
 
 // git, run with no inherited configuration and no way to prompt, fetch blobs, follow a
-// redirect, go through a proxy or skip certificate verification. The environment variables
-// that would inject configuration (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG`),
-// select another repository and so its configuration (`GIT_DIR`, `GIT_COMMON_DIR`,
-// `GIT_WORK_TREE`), disable verification (`GIT_SSL_NO_VERIFY`), route through a proxy
+// redirect, go through a proxy or skip certificate verification. Its environment is an
+// ALLOWLIST (`gitEnv`): a scratch `HOME`, a fixed `PATH`, the C locale and the `GIT_*`
+// settings below, and nothing of the caller's. So no variable that would inject
+// configuration (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`), choose another repository or
+// object store (`GIT_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`),
+// replace objects (`GIT_REPLACE_REF_BASE`), run other helpers (`GIT_EXEC_PATH`,
+// `GIT_PROXY_COMMAND`, `GIT_SSH_COMMAND`), load code into git (`LD_PRELOAD`,
+// `LD_LIBRARY_PATH`), disable verification (`GIT_SSL_NO_VERIFY`), route through a proxy
 // (curl's `*_proxy`) or choose which certificate authorities are trusted (`GIT_SSL_CAINFO`,
-// `GIT_SSL_CAPATH`, OpenSSL's `SSL_CERT_FILE` and `SSL_CERT_DIR`, Nix's `NIX_SSL_CERT_FILE`,
-// curl's `CURL_CA_BUNDLE`) are dropped. The trust store git verifies github.com against is
-// chosen here instead, from `CA_BUNDLES` (`caBundleArgs`).
-const DROPPED_GIT_ENV = /^(GIT_CONFIG(_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+))?|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_SSL_NO_VERIFY|GIT_PROXY_COMMAND|GIT_SSL_CAINFO|GIT_SSL_CAPATH|SSL_CERT_FILE|SSL_CERT_DIR|NIX_SSL_CERT_FILE|CURL_CA_BUNDLE)$/;
+// `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `CURL_CA_BUNDLE`, …) reaches it. The trust store git
+// verifies github.com against is chosen here instead, from `CA_BUNDLES` (`caBundleArgs`), and
+// handed over with `-c`, which outranks every configuration file, the repository's included
+// (https://git-scm.com/docs/git-config#SCOPES).
 
-/** The environment git runs with, built from `base` (the caller's environment by default). */
-export function gitEnv(base = process.env) {
-  const env = { ...base, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
-                GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_ASKPASS: '/bin/false' };
-  for (const k of Object.keys(env)) {
-    if (DROPPED_GIT_ENV.test(k) || /^(https?|all|no)_proxy$/i.test(k)) delete env[k];
-  }
-  return env;
+/** The variables git runs with, each set here (see above). */
+export const GIT_ENV_KEYS = Object.freeze(['HOME', 'PATH', 'LANG', 'LC_ALL', 'GIT_TERMINAL_PROMPT',
+  'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_NO_LAZY_FETCH', 'GIT_NO_REPLACE_OBJECTS',
+  'GIT_ATTR_NOSYSTEM', 'GIT_ASKPASS']);
+
+/** The fixed `PATH` git runs with: it needs no helper outside its own exec path. */
+export const GIT_PATH = '/usr/bin:/bin';
+
+/**
+ * A fresh scratch HOME for one git session, holding an empty file that is its global
+ * configuration. `pinnedGit` makes one on first use and removes it (`dispose`); `gitTree` and
+ * `gitResolveRevision` dispose of theirs in a `finally`.
+ */
+export function makeGitHome() {
+  const home = mkdtempSync(join(tmpdir(), 'sui-git-home-'));
+  const config = join(home, 'gitconfig');
+  writeFileSync(config, '', { mode: 0o600 });
+  return { home, config };
 }
+
+/**
+ * The environment git runs with: the allowlist above, with `scratch` (`makeGitHome`) as its
+ * HOME, and nothing from `_base` (the caller's environment), which is accepted only so a
+ * caller can show that it does not reach git.
+ */
+export function gitEnv(_base, scratch) {
+  if (scratch === null || typeof scratch !== 'object' || typeof scratch.home !== 'string') {
+    throw new Error('gitEnv needs a scratch home (makeGitHome)');
+  }
+  const { home, config } = scratch;
+  return { HOME: home, PATH: GIT_PATH, LANG: 'C', LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0',
+           GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: config, GIT_NO_LAZY_FETCH: '1',
+           GIT_NO_REPLACE_OBJECTS: '1', GIT_ATTR_NOSYSTEM: '1', GIT_ASKPASS: '/bin/false' };
+}
+
+/**
+ * The git binary: the first `git` on the caller's PATH, as an absolute path, because git's own
+ * environment has the fixed `GIT_PATH` and not the caller's. Resolved once.
+ */
+let gitBinaryPath = null;
+export function gitBinary(pathVar = process.env.PATH ?? '') {
+  if (gitBinaryPath !== null) return gitBinaryPath;
+  for (const d of String(pathVar).split(':')) {
+    if (!d.startsWith('/')) continue;
+    const p = join(d, 'git');
+    try { accessSync(p, fsConstants.X_OK); if (statSync(p).isFile()) { gitBinaryPath = p; return p; } } catch { /* next */ }
+  }
+  throw new Error('git refused: no git on PATH');
+}
+
+/**
+ * The `-c` settings every git invocation carries. Every transport is refused but https
+ * (`protocol.allow=never`, `protocol.https.allow=always`), and the file and ext transports
+ * are named as refused too, so a repository-local setting cannot re-allow them; no credential
+ * helper, redirect, proxy or hook; certificate verification on.
+ */
 const GIT_SAFE = ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
+                  '-c', 'protocol.file.allow=never', '-c', 'protocol.ext.allow=never',
                   '-c', 'credential.helper=', '-c', 'http.followRedirects=false',
-                  '-c', 'http.sslVerify=true', '-c', 'http.proxy='];
+                  '-c', 'http.sslVerify=true', '-c', 'http.proxy=', '-c', 'core.hooksPath=/dev/null'];
+export const GIT_SAFE_ARGS = Object.freeze([...GIT_SAFE]);
+
+/**
+ * The whole configuration of a bare tree cache, as written here. `gitTree` writes it before
+ * every use, so a setting someone else wrote into the cache's `config` is gone before git
+ * reads it, and removes the files through which a repository borrows or rewrites objects
+ * (`objects/info/alternates`, `info/grafts`).
+ */
+export const BARE_CONFIG = '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n';
 
 /**
  * The system certificate bundles git may verify github.com against, in the order they are
@@ -613,8 +678,11 @@ export const parseGitVersion = (out) => {
   return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : null;
 };
 
-const defaultGitRun = (args, opts = {}) => run('git', args,
-  { env: gitEnv(), timeout: LIMITS.timeoutMs * 4, maxBuffer: 64 << 20, ...opts });
+// The environment is always the one `pinnedGit` hands over (`opts.env`); there is no default.
+const defaultGitRun = (args, opts = {}) => {
+  if (opts.env === undefined) throw new Error('git refused: no environment was given');
+  return run(gitBinary(), args, { timeout: LIMITS.timeoutMs * 4, maxBuffer: 256 << 20, ...opts });
+};
 
 /**
  * A git runner for `gitTree`: every invocation carries `GIT_SAFE` and runs with `gitEnv`
@@ -624,15 +692,21 @@ const defaultGitRun = (args, opts = {}) => run('git', args,
  * `fetchLimited`'s, so git connects only to the address that was checked. Refuses a git
  * older than `MIN_GIT_VERSION`, which would ignore the pin. `runImpl(args, opts)` is the
  * process seam (it is handed the environment as `opts.env`), `resolve` and
- * `addressAllowed` the DNS ones, `caBundles` and `exists` the trust-store ones.
+ * `addressAllowed` the DNS ones, `caBundles` and `exists` the trust-store ones. The runner's
+ * `dispose()` removes the scratch HOME it made (`makeGitHome`); a later call makes a new one.
  */
 export function pinnedGit({ runImpl = defaultGitRun, resolve, addressAllowed, baseEnv = process.env,
                             caBundles, exists } = {}) {
   let pin = null;
   let checked = null;
-  const env = gitEnv(baseEnv);
+  let scratch = null;
+  let env = null;
+  const envNow = () => {
+    if (env === null) { scratch = makeGitHome(); env = gitEnv(baseEnv, scratch); }
+    return env;
+  };
   const ensureVersion = () => (checked ??= (async () => {
-    const { stdout } = await runImpl(['--version'], { env });
+    const { stdout } = await runImpl(['--version'], { env: envNow() });
     const v = parseGitVersion(stdout);
     const ok = v !== null && (v[0] - MIN_GIT_VERSION[0] || v[1] - MIN_GIT_VERSION[1]
                               || v[2] - MIN_GIT_VERSION[2]) >= 0;
@@ -647,11 +721,89 @@ export function pinnedGit({ runImpl = defaultGitRun, resolve, addressAllowed, ba
       ...(resolve ? { resolve } : {}), ...(addressAllowed ? { addressAllowed } : {}) });
     return [...ca, ...gitPinArgs(address)];
   })());
-  return async (args, { network = false, ...opts } = {}) => {
+  const git = async (args, { network = false, ...opts } = {}) => {
     await ensureVersion();
     const extra = network ? await ensurePin() : [];
-    return runImpl([...GIT_SAFE, ...extra, ...args], { env, ...opts });
+    return runImpl([...GIT_SAFE, ...extra, ...args], { env: envNow(), ...opts });
   };
+  git.dispose = () => {
+    if (scratch !== null) rmSync(scratch.home, { recursive: true, force: true });
+    scratch = null;
+    env = null;
+  };
+  return git;
+}
+
+/** Git's id of an object of `type` with content `raw`: SHA-1 over `<type> <length>\0<raw>`. */
+export const gitObjectId = (type, raw) => createHash('sha1')
+  .update(Buffer.concat([Buffer.from(`${type} ${raw.length}\0`), raw])).digest('hex');
+
+/**
+ * The entries of a raw git tree object (`<mode> <name>\0<20-byte id>`, repeated, as
+ * `git cat-file tree` prints it; https://git-scm.com/book/en/v2/Git-Internals-Git-Objects), as a Map
+ * of name to `{ mode, id }`. Throws on a malformed tree or a name given twice.
+ */
+export function parseGitTree(raw) {
+  const out = new Map();
+  let p = 0;
+  while (p < raw.length) {
+    const sp = raw.indexOf(0x20, p);
+    const nul = sp < 0 ? -1 : raw.indexOf(0, sp);
+    if (sp < 0 || nul < 0 || nul + 21 > raw.length) throw new Error('a malformed git tree object');
+    const mode = raw.toString('latin1', p, sp);
+    const name = raw.toString('utf8', sp + 1, nul);
+    if (!/^[0-7]{5,6}$/.test(mode) || name === '' || out.has(name)) throw new Error('a malformed git tree object');
+    out.set(name, { mode, id: raw.subarray(nul + 1, nul + 21).toString('hex') });
+    p = nul + 21;
+  }
+  return out;
+}
+
+/** The bare tree cache of a repository under `cacheDir`, made ready for this module's git. */
+function bareCache(git, cacheDir, parsed) {
+  const bare = join(cacheDir, 'git', `${parsed.owner}__${parsed.repo}.git`);
+  return (async () => {
+    mkdirSync(bare, { recursive: true });
+    if (lstatSync(bare).isSymbolicLink() || !lstatSync(bare).isDirectory()) {
+      throw new Error(`git refused: the tree cache ${bare} is not a plain directory`);
+    }
+    await git(['init', '-q', '--bare', bare]);
+    // Only the configuration written here, whatever the cache held before (see BARE_CONFIG).
+    // Removed first and created exclusively, so the write never follows a link planted there.
+    rmSync(join(bare, 'config'), { force: true });
+    writeFileSync(join(bare, 'config'), BARE_CONFIG, { flag: 'wx', mode: 0o600 });
+    rmSync(join(bare, 'objects', 'info', 'alternates'), { force: true });
+    rmSync(join(bare, 'info', 'grafts'), { force: true });
+    return bare;
+  })();
+}
+
+/**
+ * The commit a named revision (a tag or a branch; a 40-hex commit is returned as it is) names
+ * NOW in `https://github.com/<owner>/<repo>`, asked of github.com through `pinnedGit`
+ * (`git ls-remote`), or null when the repository has no such ref. Nothing is cached: each call
+ * asks again, so a tag that was moved is seen as moved. The seams are `gitTree`'s.
+ */
+export async function gitResolveRevision({ owner, repo, revision, cacheDir, runImpl, resolve, addressAllowed,
+                                           baseEnv, caBundles, exists, git: given }) {
+  const rev = safeRevision(revision);
+  if (/^[0-9a-f]{40}$/.test(rev)) return rev;
+  const git = given ?? pinnedGit({ runImpl, resolve, addressAllowed, baseEnv, caBundles, exists });
+  // A runner made here is disposed of here (its scratch HOME removed); a given one is the caller's.
+  try { return await resolveWith(git, owner, repo, rev, cacheDir); } finally { if (given === undefined) git.dispose(); }
+}
+
+async function resolveWith(git, owner, repo, rev, cacheDir) {
+  const parsed = parseRepository(`https://github.com/${owner}/${repo}`);
+  const bare = await bareCache(git, cacheDir, parsed);
+  // Inside the bare cache, so the only repository configuration git reads is the one
+  // `bareCache` just wrote, not that of whatever repository the caller's directory is in.
+  const { stdout } = await git(['-C', bare, 'ls-remote', parsed.url, `refs/tags/${rev}`,
+                                `refs/tags/${rev}^{}`, `refs/heads/${rev}`], { network: true });
+  const refs = new Map(String(stdout).trim().split('\n').filter(Boolean)
+    .map((l) => l.split('\t')).map(([sha, ref]) => [ref, sha]));
+  const commit = refs.get(`refs/tags/${rev}^{}`) ?? refs.get(`refs/tags/${rev}`) ?? refs.get(`refs/heads/${rev}`) ?? null;
+  return commit !== null && /^[0-9a-f]{40}$/.test(commit) ? commit : null;
 }
 
 /**
@@ -663,29 +815,28 @@ export function pinnedGit({ runImpl = defaultGitRun, resolve, addressAllowed, ba
  * Returns `{ commit, treeId, entries: [{ path, blobId }], root: [{ path, blobId }] }`, or null
  * when the revision does not exist. `treeId` is git's id of the tree at `path` (null when git
  * does not answer one).
+ *
+ * With `proof: true` the result also carries `proof: { commit, trees }`: the raw commit object
+ * and every raw tree object from the commit's root tree down to `path`, and below `path` the
+ * trees of `sources/` (base64). Each object's id is its own hash, so the set proves, from the
+ * 40-hex commit id alone, which blob every package file is (`verifyTreeProof` in sui-deps.mjs).
  */
 export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, resolve, addressAllowed,
-                                baseEnv, caBundles, exists }) {
+                                baseEnv, caBundles, exists, proof = false }) {
   const git = pinnedGit({ runImpl, resolve, addressAllowed, baseEnv, caBundles, exists });
+  // The runner's scratch HOME is removed however the read ends.
+  try { return await gitTreeWith(git, { owner, repo, revision, path, cacheDir, proof }); } finally { git.dispose(); }
+}
+
+async function gitTreeWith(git, { owner, repo, revision, path, cacheDir, proof }) {
   const parsed = parseRepository(`https://github.com/${owner}/${repo}`);
   const url = parsed.url;
   const rev = safeRevision(revision);
   const sub = safeRepoPath(path, { allowEmpty: true });
-  const bare = join(cacheDir, 'git', `${parsed.owner}__${parsed.repo}.git`);
-  mkdirSync(bare, { recursive: true });
-  await git(['init', '-q', '--bare', bare]);
-  let commit = /^[0-9a-f]{40}$/.test(rev) ? rev : null;
-  if (commit === null) {
-    // Inside the bare cache, so the only repository configuration git reads is the one
-    // `init` just wrote, not that of whatever repository the caller's directory is in.
-    const { stdout } = await git(['-C', bare, 'ls-remote', url, `refs/tags/${rev}`,
-                                  `refs/tags/${rev}^{}`, `refs/heads/${rev}`], { network: true });
-    const refs = new Map(stdout.trim().split('\n').filter(Boolean)
-      .map((l) => l.split('\t')).map(([sha, ref]) => [ref, sha]));
-    commit = refs.get(`refs/tags/${rev}^{}`) ?? refs.get(`refs/tags/${rev}`)
-      ?? refs.get(`refs/heads/${rev}`) ?? null;
-    if (commit === null) return null;
-  }
+  const bare = await bareCache(git, cacheDir, parsed);
+  const commit = /^[0-9a-f]{40}$/.test(rev) ? rev
+    : await gitResolveRevision({ owner, repo, revision: rev, cacheDir, git });
+  if (commit === null) return null;
   try {
     await git(['-C', bare, 'cat-file', '-e', `${commit}^{commit}`]);
   } catch {
@@ -711,7 +862,42 @@ export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, 
   const root = await list([commit]);
   const { stdout: tid } = await git(['-C', bare, 'rev-parse', sub === '' ? `${commit}^{tree}` : `${commit}:${sub}`]);
   const treeId = /^[0-9a-f]{40}$/.test(String(tid).trim()) ? String(tid).trim() : null;
-  return { commit, treeId, entries, root };
+  if (!proof) return { commit, treeId, entries, root };
+
+  // The proof: raw objects, read with `cat-file <type> <id>` (which prints the object's
+  // content exactly), each checked against its id here so a cache that holds a different
+  // object under that id is caught before anything is stored.
+  const rawObject = async (type, id) => {
+    const { stdout } = await git(['-C', bare, 'cat-file', type, id], { encoding: 'buffer' });
+    const raw = Buffer.from(stdout);
+    if (gitObjectId(type, raw) !== id) throw new Error(`${url}@${commit}: the ${type} object ${id} is not that object`);
+    return raw;
+  };
+  const commitRaw = await rawObject('commit', commit);
+  const top = /^tree ([0-9a-f]{40})\n/.exec(commitRaw.subarray(0, 46).toString('latin1'));
+  if (top === null) throw new Error(`${url}@${commit}: the commit names no tree`);
+  const trees = {};
+  let count = 0;
+  const treeAt = async (id) => {
+    if (++count > LIMITS.maxTreeEntries) throw new Error(`${url}@${commit}: too many trees`);
+    const raw = await rawObject('tree', id);
+    trees[id] = raw.toString('base64');
+    return parseGitTree(raw);
+  };
+  let id = top[1];
+  let here = await treeAt(id);
+  for (const seg of sub === '' ? [] : sub.split('/')) {
+    const e = here.get(seg);
+    if (e === undefined || e.mode !== '40000') return null;
+    id = e.id;
+    here = await treeAt(id);
+  }
+  const below = async (t) => {
+    for (const e of t.values()) if (e.mode === '40000') await below(await treeAt(e.id));
+  };
+  const sources = here.get('sources');
+  if (sources !== undefined && sources.mode === '40000') await below(await treeAt(sources.id));
+  return { commit, treeId: id, entries, root, proof: { commit: commitRaw.toString('base64'), trees } };
 }
 
 /**

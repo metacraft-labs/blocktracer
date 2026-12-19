@@ -82,12 +82,32 @@
 // The compiler runs with its own `HOME` and `MOVE_HOME` under the scratch directory (or a
 // cache directory the caller names), so no host configuration enters the build and the
 // client configuration the CLI generates on first use stays in scratch. Its environment
-// leaves git no transport but `file` (`compilerNetworkEnv`): `sui move build` 1.81.1 has no
-// offline flag, so a dependency the resolution missed must fail the build rather than be
-// fetched. And the compiler runs in a network namespace of its own (`networkIsolation`:
-// `unshare --user --map-root-user --net`, no root needed), which holds only a loopback
-// interface that is down, so no client in the CLI reaches the network whether or not it honours
-// the environment. A host that cannot create one refuses the build before the compiler starts.
+// is set here in full (`PATH` is the compiler's own `bin`, `TMPDIR` the sandbox's `/tmp`)
+// and git refuses every transport (`compilerNetworkEnv`): `sui move build` 1.81.1 has no
+// offline flag, and with every dependency a `local` path it has no git transfer to make.
+//
+// And the compiler runs in a bubblewrap sandbox (`sandboxIsolation`, `sandboxArgv`), which
+// is what decides what it can reach, whether or not it honours the environment:
+//
+//   - every namespace bubblewrap can unshare is new (`--unshare-all`): the network namespace
+//     holds only a loopback interface that is down, so no TCP or UDP connection leaves it and
+//     no name server is reachable; a user namespace in which no further one can be made
+//     (`--disable-userns`); its own PID, IPC, UTS and cgroup namespaces;
+//   - the filesystem is a new, empty root holding only: the compiler's Nix runtime closure,
+//     read-only (`nix-store --query --requisites`, so its loader and libraries and nothing
+//     else of /nix/store); the build directory, read-only, with the package directory, HOME
+//     and MOVE_HOME read-write over it; a fresh tmpfs at /tmp; and its own /proc and a minimal
+//     /dev. No /etc, /run, /var, /usr, /home (beyond the path down to the build directory) or
+//     /nix/var is there, so the sockets under them — systemd-resolved, nscd, D-Bus, the
+//     container engines, the Nix daemon, agents, X11 and Wayland — do not exist inside;
+//   - the environment is cleared (`--clearenv`) and set from the list above; the session is
+//     new (`--new-session`), and the sandbox ends with this process (`--die-with-parent`).
+//
+// bubblewrap is found by an absolute path that the flake pins (`SUI_SANDBOX_BWRAP`, set by
+// the dev shells to nixpkgs' bubblewrap) or the caller names, never through PATH, and is
+// refused unless it is a read-only Nix store file or a root-owned one. A host where the
+// sandbox cannot be made (not Linux, no bubblewrap, a compiler outside the Nix store, user
+// namespaces disabled) refuses the build before the compiler starts.
 //
 // Limits, stated: the compiler is an external binary, so this module can bound its time
 // (`timeoutMs`) but not its memory; the caller runs it under a resource-limited unit.
@@ -95,14 +115,15 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 
-import { dependencyCache, resolveOfflineGraph } from './sui-deps.mjs';
+import {
+  defaultDependencyCacheDir, dependencyCache, dependencyEntries, resolveOfflineGraph, SYSTEM_DEPENDENCIES,
+} from './sui-deps.mjs';
 import { moduleSelfId } from './sui-packages.mjs';
-import { moveTomlDependencies, safeRepoPath } from './sui-source.mjs';
+import { safeRepoPath } from './sui-source.mjs';
 
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
@@ -261,16 +282,9 @@ export function packageVerdict(rows) {
 
 // ── THE BUILD TREE ────────────────────────────────────────────────────────────────────
 
-/** The `[package] name` of a Move.toml, or null. */
+/** The `[package] name` of a Move.toml (read as TOML, see `dependencyEntries`), or null. */
 export function movePackageName(text) {
-  let inPkg = false;
-  for (const raw of String(text).split('\n')) {
-    const line = raw.replace(/#.*$/, '').trim();
-    if (/^\[.*\]$/.test(line)) { inPkg = line === '[package]'; continue; }
-    const m = inPkg ? /^name\s*=\s*"([^"]+)"\s*$/.exec(line) : null;
-    if (m) return m[1];
-  }
-  return null;
+  return dependencyEntries(text).package.name;
 }
 
 /**
@@ -329,8 +343,11 @@ export async function stageTree(root, bundle, resolveLocal) {
     }
     const dir = stageFiles(root, b.path, b.files, b.read);
     const tomlBytes = b.read('Move.toml');
-    const deps = moveTomlDependencies(tomlBytes.toString('utf8'));
-    for (const [name, d] of Object.entries(deps)) {
+    // Read as TOML, every spelling of the dependency table included, so a `local` path in any
+    // of them is checked below; a manifest whose dependencies cannot all be read is refused.
+    const parsed = dependencyEntries(tomlBytes.toString('utf8'));
+    if (parsed.problems.length) throw new Error(`${b.path || '.'}: ${parsed.problems.join('; ')}`);
+    for (const { name, fields: d } of parsed.dependencies) {
       if (d.git) { git.push({ name, from: b.path, git: d.git, rev: d.rev ?? null, subdir: d.subdir ?? null }); continue; }
       if (d.local === undefined) continue;
       let p;
@@ -362,96 +379,211 @@ export async function stageTree(root, bundle, resolveLocal) {
 export const NO_ROUTE_PROXY = 'http://127.0.0.1:9';
 
 /**
- * The part of the compiler's environment that keeps it off the network, and the git
+ * The part of the compiler's environment that keeps git off every transport, and the git
  * configuration file it names, written into the compiler's scratch `home`:
  *
- *   GIT_ALLOW_PROTOCOL=file   git refuses every transport but `file` before connecting
+ *   GIT_ALLOW_PROTOCOL=''     an empty list: git refuses every transport before connecting
  *                             (https://git-scm.com/docs/git#Documentation/git.txt-GITALLOWPROTOCOL)
- *   GIT_CONFIG_GLOBAL         `<home>/.gitconfig`: `protocol.allow = never`,
- *                             `protocol.file.allow = always`, no credential helper
+ *   GIT_CONFIG_GLOBAL         `<home>/.gitconfig`: `protocol.allow = never` with no exception,
+ *                             no credential helper
  *   GIT_CONFIG_NOSYSTEM=1     no system configuration
  *   *_proxy                   `NO_ROUTE_PROXY`, and `no_proxy` empty
  *
- * Returns the variables; the caller's own environment is not consulted.
+ * The file transport is refused too: every dependency is a `local` path, which the compiler
+ * reads as a directory, so it has no git transfer to make. (Inside the sandbox there is no
+ * git binary at all; these settings are what a git would meet.) Returns the variables; the
+ * caller's own environment is not consulted.
  */
 export function compilerNetworkEnv(home) {
   mkdirSync(home, { recursive: true });
   const gitconfig = join(home, '.gitconfig');
-  writeFileSync(gitconfig, '[protocol]\n\tallow = never\n[protocol "file"]\n\tallow = always\n'
-    + '[credential]\n\thelper =\n');
+  writeFileSync(gitconfig, '[protocol]\n\tallow = never\n[credential]\n\thelper =\n');
   return {
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: gitconfig,
-    GIT_ALLOW_PROTOCOL: 'file',
+    GIT_ALLOW_PROTOCOL: '',
     http_proxy: NO_ROUTE_PROXY, https_proxy: NO_ROUTE_PROXY, all_proxy: NO_ROUTE_PROXY,
     HTTP_PROXY: NO_ROUTE_PROXY, HTTPS_PROXY: NO_ROUTE_PROXY, ALL_PROXY: NO_ROUTE_PROXY,
     no_proxy: '', NO_PROXY: '',
   };
 }
 
-/** What `compilerNetworkEnv` sets, as recorded with a build (no host path). */
+/** What bounds a compile, as recorded with a build (no host path). */
 export const COMPILER_NETWORK = Object.freeze({
-  gitAllowProtocol: 'file', gitProtocolAllow: 'never', gitFileProtocolAllow: 'always', proxy: NO_ROUTE_PROXY,
+  gitAllowProtocol: '', gitProtocolAllow: 'never', proxy: NO_ROUTE_PROXY,
+  sandbox: 'bubblewrap: every namespace new (network: loopback only, down; no nested user namespace); '
+    + 'a new root holding the compiler\'s Nix closure read-only, the build directory read-only with the '
+    + 'package, HOME and MOVE_HOME read-write, a fresh /tmp, /proc and /dev; environment cleared and set',
 });
 
-/**
- * The command prefix that starts the compiler in a new user and network namespace:
- * unprivileged (the user namespace maps the caller to root inside it, which is what lets it
- * create the network namespace), and with no interface but a loopback that is down, so every
- * connect fails (https://man7.org/linux/man-pages/man1/unshare.1.html,
- * https://man7.org/linux/man-pages/man7/network_namespaces.7.html).
- */
-export const NETNS_PREFIX = Object.freeze(['unshare', '--user', '--map-root-user', '--net', '--']);
+// ── THE SANDBOX ───────────────────────────────────────────────────────────────────────
 
-/** A namespace probe: whether `unshare` can create the namespace on this host. */
-function probeNetns() {
+/**
+ * The bubblewrap options every sandboxed run starts with (bwrap(1),
+ * https://github.com/containers/bubblewrap): every namespace new, a user namespace in which
+ * no further one can be created, all capabilities dropped, a new session, the sandbox killed
+ * with its parent, and the environment cleared.
+ */
+export const SANDBOX_FLAGS = Object.freeze(['--unshare-all', '--unshare-user', '--disable-userns',
+  '--cap-drop', 'ALL', '--die-with-parent', '--new-session', '--clearenv']);
+
+/** A Nix store path (`/nix/store/<32 base-32 chars>-<name>`), and what follows it. */
+const STORE_PATH = /^(\/nix\/store\/[0-9a-df-np-sv-z]{32}-[^/\s]+)(\/.*)?$/;
+
+/** Where `nix-store` is looked for when the caller names none: multi-user Nix, then NixOS. */
+export const NIX_STORE_CANDIDATES = Object.freeze(['/nix/var/nix/profiles/default/bin/nix-store',
+  '/run/current-system/sw/bin/nix-store']);
+
+const plainPath = (p) => typeof p === 'string' && p.startsWith('/') && !/[\0\n]/.test(p);
+
+/**
+ * The bubblewrap argument list that runs `argv` with only `closure` and `ro` visible read-only
+ * and `rw` read-write, `env` as its whole environment, in `cwd`. Each path is bound at its own
+ * name. The order is bubblewrap's order of mounting: /proc, /dev and the /tmp tmpfs first, so
+ * a bind below /tmp lands on the new tmpfs, then the read-only binds, then the read-write ones
+ * over them.
+ */
+export function sandboxArgv({ closure, ro = [], rw = [], env = {}, cwd, argv }) {
+  const a = [...SANDBOX_FLAGS];
+  for (const [k, v] of Object.entries(env)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new Error(`'${k}' is not an environment variable name`);
+    a.push('--setenv', k, String(v));
+  }
+  a.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp');
+  for (const [flag, list] of [['--ro-bind', closure], ['--ro-bind', ro], ['--bind', rw]]) {
+    for (const p of list) {
+      if (!plainPath(p)) throw new Error(`'${p}' is not an absolute path to bind`);
+      a.push(flag, p, p);
+    }
+  }
+  if (cwd !== undefined) {
+    if (!plainPath(cwd)) throw new Error(`'${cwd}' is not an absolute directory`);
+    a.push('--chdir', cwd);
+  }
+  return [...a, '--', ...argv];
+}
+
+/**
+ * `{ path }`, the real path of an executable named by an absolute path that nobody but root
+ * can change — a Nix store file with no write bit, or a root-owned file, writable only by
+ * root, in a root-owned directory writable only by root — or `{ refusal }`. `what` names it.
+ */
+export function pinnedExecutable(path, what) {
+  if (typeof path !== 'string' || path === '') return { refusal: `${what} is not named` };
+  if (!plainPath(path)) return { refusal: `${what} '${path}' is not an absolute path` };
+  let real;
+  let st;
+  try { real = realpathSync(path); st = statSync(real); } catch { return { refusal: `${what} '${path}' does not exist` }; }
+  if (!st.isFile() || !(st.mode & 0o111)) return { refusal: `${what} '${path}' is not an executable file` };
+  if (STORE_PATH.test(real)) {
+    if (st.mode & 0o222) return { refusal: `${what} '${path}' is a Nix store file that is writable` };
+    return { path: real };
+  }
+  const d = statSync(dirname(real));
+  if (st.uid !== 0 || (st.mode & 0o022) || d.uid !== 0 || (d.mode & 0o022)) {
+    return { refusal: `${what} '${path}' is neither in the Nix store nor a root-owned file only root can change` };
+  }
+  return { path: real };
+}
+
+/**
+ * The Nix runtime closure of `executable`: `{ closure: [store paths], executable: real path }`
+ * from `nix-store --query --requisites` (https://nix.dev/manual/nix/latest/command-ref/nix-store/query),
+ * or `{ refusal }` when the executable is not in the Nix store or the query cannot be made.
+ * `nixStore` names nix-store (default: `SUI_SANDBOX_NIX_STORE`, then `NIX_STORE_CANDIDATES`),
+ * checked by `pinnedExecutable`; `run` is the process seam.
+ */
+export function storeClosure(executable, { nixStore = process.env.SUI_SANDBOX_NIX_STORE, run = execFileSync } = {}) {
+  let real;
+  try { real = realpathSync(String(executable)); } catch { return { refusal: `'${executable}' does not exist` }; }
+  const m = STORE_PATH.exec(real);
+  if (m === null) return { refusal: `'${executable}' is not in the Nix store, so its runtime closure cannot be listed` };
+  const ns = pinnedExecutable(nixStore ?? NIX_STORE_CANDIDATES.find((p) => existsSync(p)), 'nix-store');
+  if (ns.refusal) return { refusal: `the runtime closure cannot be listed: ${ns.refusal}` };
+  let out;
   try {
-    execFileSync(NETNS_PREFIX[0], [...NETNS_PREFIX.slice(1), 'true'], { stdio: 'ignore', timeout: 10_000 });
+    // Run by its checked real path, under the name it was called by: Nix installs `nix-store`
+    // as a link to one `nix` binary that dispatches on its argv[0].
+    out = run(ns.path, ['--query', '--requisites', m[1]], { encoding: 'utf8', timeout: 60_000, argv0: 'nix-store',
+      env: { PATH: '/usr/bin:/bin', ...(process.env.HOME ? { HOME: process.env.HOME } : {}) },
+      stdio: ['ignore', 'pipe', 'pipe'] });
+  } catch (e) { return { refusal: `nix-store --query --requisites ${m[1]} failed: ${String(e.message).split('\n')[0]}` }; }
+  const paths = String(out).split('\n').filter(Boolean);
+  if (paths.length === 0 || !paths.every((p) => STORE_PATH.test(p) && STORE_PATH.exec(p)[2] === undefined)
+      || !paths.includes(m[1])) {
+    return { refusal: `nix-store did not answer a closure of ${m[1]}` };
+  }
+  return { closure: [...new Set(paths)].sort(), executable: real };
+}
+
+/** Whether bubblewrap can make the sandbox: `executable --version` inside it exits 0. */
+function probeSandbox({ bwrap, closure, executable }) {
+  try {
+    execFileSync(bwrap, sandboxArgv({ closure, env: { PATH: dirname(executable) }, argv: [executable, '--version'] }),
+      { env: {}, stdio: ['ignore', 'ignore', 'pipe'], timeout: 30_000 });
     return true;
-  } catch { return false; }
+  } catch (e) { return String(e.stderr || e.message).trim().split('\n').pop(); }
 }
 
 /**
- * How the compiler is kept off the network on this host: `{ kind: 'netns', prefix }`, or
- * `{ refusal }` when it cannot be (not Linux, or user namespaces are disabled or restricted,
- * as Ubuntu's AppArmor default does). `platform` and `probe` are the seams. The environment
- * settings of `compilerNetworkEnv` apply as well; they are not a substitute, because a client
- * that ignores the proxy variables would still connect.
+ * How the compiler `sui` is sandboxed on this host: `{ kind: 'bwrap', bwrap, closure,
+ * executable }`, or `{ refusal }` when it cannot be (not Linux; bubblewrap not named, or not
+ * a pinned executable; `sui` outside the Nix store; bubblewrap unable to make the namespaces,
+ * as where user namespaces are disabled or restricted, which Ubuntu's AppArmor default does).
+ * `bwrap` defaults to `SUI_SANDBOX_BWRAP`, which the flake's dev shells set; `platform`,
+ * `closureOf` and `probe` are the seams. The environment settings of `compilerNetworkEnv`
+ * apply as well; they are not a substitute, because a client that ignores the proxy variables
+ * would still connect.
  */
-export function networkIsolation({ platform = process.platform, probe = probeNetns } = {}) {
+export function sandboxIsolation({ sui, platform = process.platform, bwrap = process.env.SUI_SANDBOX_BWRAP,
+                                   nixStore, closureOf = storeClosure, probe = probeSandbox } = {}) {
   if (platform !== 'linux') {
-    return { refusal: `the compiler cannot be started without network access on ${platform} `
-      + '(no unprivileged network namespace)' };
+    return { refusal: `the compiler cannot be sandboxed on ${platform}: bubblewrap needs Linux namespaces` };
   }
-  if (!probe()) {
-    return { refusal: `'${NETNS_PREFIX.slice(0, -1).join(' ')}' failed: this host does not allow an `
-      + 'unprivileged network namespace, so the compiler cannot be started without network access' };
+  const b = pinnedExecutable(bwrap, 'bubblewrap (SUI_SANDBOX_BWRAP, or --bwrap)');
+  if (b.refusal) return { refusal: `the compiler cannot be sandboxed: ${b.refusal}` };
+  const c = closureOf(sui, nixStore === undefined ? {} : { nixStore });
+  if (c.refusal) return { refusal: `the compiler cannot be sandboxed: ${c.refusal}` };
+  const ok = probe({ bwrap: b.path, closure: c.closure, executable: c.executable });
+  if (ok !== true) {
+    return { refusal: `bubblewrap could not make the sandbox on this host (${ok}), so the compiler is not started` };
   }
-  return { kind: 'netns', prefix: [...NETNS_PREFIX] };
+  return { kind: 'bwrap', bwrap: b.path, closure: c.closure, executable: c.executable };
 }
 
-/** The isolation used when the process seam is replaced: the namespace, assumed, not probed. */
-export const ASSUMED_NETNS = Object.freeze({ kind: 'netns', prefix: Object.freeze([...NETNS_PREFIX]) });
+/**
+ * The sandbox used when the process seam is replaced: bubblewrap's arguments are built as for a
+ * real run, assumed rather than probed, with an empty closure and the compiler as named.
+ */
+export const ASSUMED_SANDBOX = Object.freeze({ kind: 'bwrap', bwrap: '/nonexistent/bwrap',
+  closure: Object.freeze([]), executable: null, assumed: true });
 
-let hostIsolation = null;
-/** `networkIsolation()` for the real process seam (probed once), `ASSUMED_NETNS` for a stub. */
-const defaultIsolation = (runImpl) => (runImpl === runProcess ? (hostIsolation ??= networkIsolation()) : ASSUMED_NETNS);
+const hostIsolation = new Map();
+/** `sandboxIsolation()` for the real process seam (made once per compiler), `ASSUMED_SANDBOX` for a stub. */
+const defaultIsolation = (runImpl, sui) => {
+  if (runImpl !== runProcess) return ASSUMED_SANDBOX;
+  if (!hostIsolation.has(sui)) hostIsolation.set(sui, sandboxIsolation({ sui }));
+  return hostIsolation.get(sui);
+};
 
 /**
- * Run `sui move build` for `packageDir` with a named profile. Returns
- * `{ ok, argv, ms, exitCode, signal, stderrTail, modules: [{ name, bytes }] }`; the modules are
- * the ROOT package's own (`build/<name>/bytecode_modules/*.mv`, not its `dependencies/`).
- * `runImpl(file, args, opts)` is the process seam (a promise of `{ code, signal, stdout,
- * stderr }`); the default runs the binary with stdin closed.
+ * Run `sui move build` for `packageDir` with a named profile, inside the sandbox
+ * (`isolation`, as `sandboxIsolation`; refused when it is not one). `buildRoot` is the build
+ * directory, visible read-only (default: the package directory); the package directory,
+ * `home` and `moveHome` are read-write. Returns `{ ok, argv, ms, exitCode, signal, stderrTail,
+ * modules: [{ name, bytes }] }`; the modules are the ROOT package's own
+ * (`build/<name>/bytecode_modules/*.mv`, not its `dependencies/`). `runImpl(file, args, opts)`
+ * is the process seam (a promise of `{ code, signal, stdout, stderr }`); it is handed
+ * bubblewrap and its arguments, the compiler's environment among them as `--setenv` pairs.
  */
-export async function buildPackage({ sui, packageDir, profile = 'default', home, moveHome,
+export async function buildPackage({ sui, packageDir, profile = 'default', home, moveHome, buildRoot,
                                      timeoutMs = BUILD_TIMEOUT_MS, runImpl = runProcess, isolation }) {
   const p = BUILD_PROFILES[profile];
   if (p === undefined) throw new Error(`'${profile}' is not a build profile`);
-  const iso = isolation ?? defaultIsolation(runImpl);
-  if (iso.refusal || iso.kind !== 'netns' || !Array.isArray(iso.prefix) || iso.prefix.length === 0) {
-    throw new Error(`the compiler was not started: ${iso.refusal ?? 'no network isolation'}`);
+  const iso = isolation ?? defaultIsolation(runImpl, sui);
+  if (iso.refusal || iso.kind !== 'bwrap' || typeof iso.bwrap !== 'string' || !Array.isArray(iso.closure)) {
+    throw new Error(`the compiler was not started: ${iso.refusal ?? 'no sandbox'}`);
   }
   const name = movePackageName(readFileSync(join(packageDir, 'Move.toml'), 'utf8'));
   if (name === null) throw new Error(`${packageDir}/Move.toml names no package`);
@@ -461,18 +593,22 @@ export async function buildPackage({ sui, packageDir, profile = 'default', home,
   }
   mkdirSync(home, { recursive: true });
   mkdirSync(moveHome, { recursive: true });
+  const exe = iso.executable ?? sui;
   const args = ['move', 'build', '--path', packageDir, ...p.args];
+  // The whole environment the compiler sees: nothing is inherited (`--clearenv`).
   const env = {
-    PATH: process.env.PATH ?? '/usr/bin:/bin',
+    PATH: dirname(exe),
     HOME: home,
     MOVE_HOME: moveHome,
-    TMPDIR: process.env.TMPDIR ?? tmpdir(),
+    TMPDIR: '/tmp',
     ...compilerNetworkEnv(home),
     // The profile's own variables last, so nothing above can override them.
     ...p.env,
   };
+  const argv = sandboxArgv({ closure: iso.closure, ro: [buildRoot ?? packageDir], rw: [packageDir, home, moveHome],
+                             env, cwd: packageDir, argv: [exe, ...args] });
   const t0 = Date.now();
-  const r = await runImpl(iso.prefix[0], [...iso.prefix.slice(1), sui, ...args], { cwd: packageDir, env, timeoutMs });
+  const r = await runImpl(iso.bwrap, argv, { cwd: packageDir, env: {}, timeoutMs });
   const ms = Date.now() - t0;
   const out = join(packageDir, 'build', name, 'bytecode_modules');
   const modules = existsSync(out)
@@ -493,10 +629,10 @@ export async function buildPackage({ sui, packageDir, profile = 'default', home,
  * RECOVERY PHRASE: the key is throwaway and lives only in scratch, but a recovery phrase is
  * never published, so those lines are dropped.
  */
-export function publishableLog(text, { work, sui }) {
+export function publishableLog(text, { work, sui, also = [] }) {
   let out = String(text);
   if (work) out = out.split(work).join('<build>');
-  if (sui) out = out.split(sui).join('sui');
+  for (const p of [...also, sui]) if (p) out = out.split(p).join('sui');
   return out.split('\n')
     .filter((l) => !SECRET_LINE.test(l))
     .join('\n');
@@ -550,7 +686,11 @@ export async function suiVersion(sui, runImpl = runProcess) {
  *                 cache for a dependency it lacks, through the pinned path (`fetchIntoCache`);
  *                 without it, the cache must already hold the whole graph
  *   compilerVersion  `sui --version`'s answer, which decides the implicit framework dependencies
- *   isolation     as `networkIsolation()` (the default for the real process seam); a refusal
+ *   bindings      `committedBindings` (sui-deps.mjs): the commit each named revision is bound to
+ *   resolveRevision  optional `async ({ repository, revision }) => commit | null` asking
+ *                 github.com now (`gitResolveRevision`); a disagreement with `bindings` refuses
+ *   systemDependencies  the implicit framework's revision (default `SYSTEM_DEPENDENCIES`)
+ *   isolation     as `sandboxIsolation()` (the default for the real process seam); a refusal
  *                 is `build-failed` with its reason, and the compiler is not run
  *
  * Returns the package verdict plus `{ profile, build, dependencies }`. A tree that cannot be
@@ -561,7 +701,8 @@ export async function suiVersion(sui, runImpl = runProcess) {
 export async function verifyBundle({ bundle, chainModules, resolveLocal = async () => null, sui,
                                      profile = 'default', scratch, moveHome, keep = false,
                                      runImpl = runProcess, timeoutMs = BUILD_TIMEOUT_MS,
-                                     depCache, fetchDependency, compilerVersion, isolation }) {
+                                     depCache, fetchDependency, compilerVersion, isolation,
+                                     bindings, resolveRevision, systemDependencies = SYSTEM_DEPENDENCIES }) {
   if (!Object.hasOwn(BUILD_PROFILES, profile)) throw new Error(`'${profile}' is not a build profile`);
   if (!Array.isArray(chainModules) || chainModules.length === 0) {
     throw new Error('verification needs the module bytes that ran');
@@ -590,7 +731,8 @@ export async function verifyBundle({ bundle, chainModules, resolveLocal = async 
     const repoPackages = [{ path: bundle.path }, ...staged.local].map((l) => ({
       dir: l.path === '' ? tree : join(tree, ...l.path.split('/')), label: l.path || '.' }));
     const graph = await resolveOfflineGraph({ packages: repoPackages, work,
-      cache: dependencyCache(depCache ?? join(scratch, 'dependencies')),
+      cache: dependencyCache(depCache ?? defaultDependencyCacheDir()), systemDependencies,
+      ...(bindings ? { bindings } : {}), ...(resolveRevision ? { resolveRevision } : {}),
       ...(fetchDependency ? { fetch: fetchDependency } : {}), compilerVersion });
     if (!graph.ok) {
       return { profile, ...packageVerdict(buildFailedRows(chainModules)),
@@ -599,13 +741,13 @@ export async function verifyBundle({ bundle, chainModules, resolveLocal = async 
     }
     dependencies.resolved = graph.resolved;
     dependencies.rewritten = graph.rewritten;
-    const iso = isolation ?? defaultIsolation(runImpl);
+    const iso = isolation ?? defaultIsolation(runImpl, sui);
     if (iso.refusal) {
       return { profile, ...packageVerdict(buildFailedRows(chainModules)),
                build: { ran: false, reason: iso.refusal }, dependencies };
     }
     const b = await buildPackage({ sui, packageDir: staged.packageDir, profile, runImpl, timeoutMs, isolation: iso,
-                                   home: join(work, 'home'), moveHome: moveHome ?? join(work, 'move-home') });
+                                   buildRoot: work, home: join(work, 'home'), moveHome: moveHome ?? join(work, 'move-home') });
     // The bytecode versions the build wrote, read from the modules themselves: what `v6`
     // is classified by (see `classify`), and recorded because the built bytes are not.
     const binaryVersions = [...new Set(b.modules.map((m) => selfOf(m.bytes)?.binaryVersion ?? null))]
@@ -615,7 +757,7 @@ export async function verifyBundle({ bundle, chainModules, resolveLocal = async 
     if (!b.ok) {
       return { profile, ...packageVerdict(buildFailedRows(chainModules)),
                build: { ...build, reason: 'the compiler failed or produced no module',
-                        log: publishableLog(b.stderrTail, { work, sui }) },
+                        log: publishableLog(b.stderrTail, { work, sui, also: iso.executable ? [iso.executable] : [] }) },
                dependencies };
     }
     return { profile, ...packageVerdict(compareModules(chainModules, b.modules)), build, dependencies };

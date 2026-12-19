@@ -528,6 +528,18 @@
           # `ct-writer/build.rs` reads, and the same string serves both.
           CT_NIM_EXTRA_PATHS =
             builtins.concatStringsSep ":" [ nim-stew nim-results nim-unittest2 ];
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # ── THE SUI COMPILER'S SANDBOX ────────────────────────────────────
+          #
+          # `tools/chain/sui-source-verify.mjs` starts `sui move build` inside
+          # bubblewrap (`lib/sui-verify.mjs`, `sandboxIsolation`), and finds
+          # bubblewrap by this ABSOLUTE path, never through PATH: a `bwrap`
+          # earlier on PATH would otherwise decide what the compiler can reach.
+          # The same nixpkgs bubblewrap `devShells.ci` carries below, so one
+          # pin; Linux only, for the reason given there (nixpkgs does not
+          # evaluate bubblewrap on darwin, and the sandbox needs Linux
+          # namespaces anyway, so a darwin run is refused, not skipped).
+          SUI_SANDBOX_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
         };
 
         # CI dev shell — the execution environment CI runs project commands in

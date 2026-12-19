@@ -11,26 +11,62 @@
 // through the checks `sui-source.mjs` applies (GitHub only, a validated address, blobs bound
 // to the tree that names them). So the graph is resolved here instead:
 //
-//   1. Every manifest of the staged tree is read (`dependencyEntries`, strict: a form the
-//      rewrite below would not carry over is refused, not skipped).
+//   1. Every manifest of the staged tree is parsed as TOML (`dependencyEntries`, over the
+//      table tree `move-toml.mjs` builds), so a dependency reaches the same place whichever
+//      spelling it was written in. A form the rewrite below cannot carry over is refused, not
+//      skipped.
 //   2. Every `git` dependency becomes a node `(repository, revision, subdir)`; a `local`
 //      dependency of a node is a node of the SAME repository and commit at the joined path;
 //      a package that declares no framework dependency and does not set
 //      `implicit-dependencies = false` gets the framework nodes the compiler would have added
-//      (`SYSTEM_DEPENDENCIES`). Each node is looked up in a dependency cache
-//      (`dependencyCache`), filled beforehand by `fetchIntoCache` through `gitTree` and
-//      `fetchPackageFiles`, and read back with each file checked against the git blob id its
-//      tree named. A node that is not in the cache is missing, and a graph with a missing node
-//      is refused before the compiler is started.
+//      (`SYSTEM_DEPENDENCIES`). Each node's revision is bound to a commit (below), and the
+//      node is looked up in a dependency cache (`dependencyCache`) filled beforehand by
+//      `fetchIntoCache` through `gitTree` and `fetchPackageFiles`. A node that is not in the
+//      cache is missing, and a graph with a missing node is refused before the compiler is
+//      started.
 //   3. The nodes are staged beside the package (`<work>/deps/<owner>__<repo>/<commit>/<subdir>`)
 //      and each manifest that named a `git` dependency, or relied on the implicit framework,
 //      is rewritten so that the dependency is `local = "<relative path to the staged node>"`.
-//      Only those dependency lines change: the revision, the subdir and the files are the
+//      Only those dependency values change: the revision, the subdir and the files are the
 //      ones the manifest named, so what is compiled is what the compiler would have fetched.
 //
-// The compiler is then started with an environment in which git may use no transport but
-// `file` (`compilerNetworkEnv` in sui-verify.mjs), so a dependency this resolution missed
-// fails the build loudly instead of being fetched.
+// The compiler is then started with git refusing every transport (`compilerNetworkEnv` in
+// sui-verify.mjs) and in a sandbox with no network and no git binary at all, so a dependency
+// this resolution missed fails the build loudly instead of being fetched.
+//
+// ── WHAT THE CACHE IS TRUSTED FOR: NOTHING ────────────────────────────────────────────
+//
+// The cache is a directory on disk, and nothing it holds is believed because it holds it.
+// What a node's files are follows from its 40-hex COMMIT ID alone:
+//
+//   - The commit id comes from outside the cache: from the manifest that names it (a staged
+//     manifest is either a plan file, checked against the SHA-256 the committed plan recorded,
+//     or a cached dependency's manifest, itself proved by this same rule), from
+//     `SYSTEM_DEPENDENCIES` (this file), or, for a named revision such as a tag, from the
+//     committed records (`committedBindings`: the plan's located rows and the committed
+//     reading's resolved dependencies) and, when fetching is allowed, from github.com asked
+//     again on this run. When both answer and differ, the node is refused. A tag is never
+//     resolved from the cache.
+//   - Each cache entry carries the raw commit object and the raw tree objects from the
+//     commit's root down to the package and through its `sources/` (the "proof", gathered by
+//     `gitTree(..., proof: true)`). `verifyTreeProof` hashes each object and checks it against
+//     the id that names it — the commit object against the commit id, each tree against the
+//     id its parent names — and then reads the package's file list and every file's blob id
+//     out of the proved trees. The index's own file list is not used.
+//   - Every cached file is read (without following a symbolic link) and its git blob id
+//     computed from the bytes as read; a file whose id is not the one the proved tree names
+//     refuses the node.
+//
+// So an entry edited consistently — a file and its index entry, or the tree objects too —
+// still fails, because the edit cannot keep the commit object's hash. (Git's ids are SHA-1,
+// and that is the strength of this binding: the same as the commit pin in the manifest.)
+//
+// The cache directory itself must be the user's own: `ensurePrivateDir` creates it 0700
+// (by default under `$XDG_CACHE_HOME/blocktracer/sui-deps`, else `~/.cache/blocktracer/sui-deps`),
+// and refuses one that is not owned by the user, is group- or world-writable, or has a
+// symbolic link in its path (other than a root-owned one in the system layout, such as
+// macOS's `/var` -> `/private/var`). Inside it no symbolic link is followed: every directory
+// is checked with lstat and every file opened with O_NOFOLLOW.
 //
 // ── THE IMPLICIT FRAMEWORK ────────────────────────────────────────────────────────────
 //
@@ -44,15 +80,23 @@
 // (`implicitFor`) rather than guessed.
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, sep } from 'node:path';
+import {
+  closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { join, relative, resolve as resolvePath, sep } from 'node:path';
 
-import { fetchPackageFiles, gitBlobId, gitTree, parseRepository, safeRepoPath, safeRevision } from './sui-source.mjs';
+import { parseToml } from './move-toml.mjs';
+import {
+  fetchPackageFiles, gitBlobId, gitObjectId, gitTree, parseGitTree, parseRepository, safeRepoPath, safeRevision,
+} from './sui-source.mjs';
 // sui-verify.mjs imports this module too; the two functions are only called at run time, so
 // the cycle is resolved before either is used.
 import { localDependencyPath, stageFiles } from './sui-verify.mjs';
 
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+const isCommit = (c) => typeof c === 'string' && /^[0-9a-f]{40}$/.test(c);
 
 /**
  * The framework packages the pinned compiler adds to a package that declares none, and the
@@ -83,71 +127,85 @@ export const DEPENDENCY_EXTRA_FILES = Object.freeze(['Move.lock', 'Published.tom
 const DEPENDENCY_KEYS = new Set(['git', 'rev', 'subdir', 'local', 'override']);
 
 /**
- * A manifest's dependency entries, strictly: `{ name, package: { name, implicitDependencies },
- * dependencies: [{ name, fields, line }], devGit: [names], problems: [sentences] }`. Each
- * non-blank line of `[dependencies]` must be `Name = { key = "value", … }` with keys from
- * `DEPENDENCY_KEYS` and string or boolean values; anything else (a `[dependencies.Name]`
- * table, a nested table such as `addr_subst`, a multi-line entry) is a problem, because the
- * rewrite could not carry it over. A `git` entry in `[dev-dependencies]` is a problem too:
- * nothing here fetches it. A manifest in the newer format (`[environments]`,
- * `[dep-replacements]`) is a problem: the implicit dependencies are named differently there.
- * So is every spelling through which TOML would reach a dependency table that this reader does
- * not follow: a quoted or spaced header (`["dependencies"]`), an array of tables
- * (`[[dependencies]]`), and a dotted key (`dependencies.Name = …`, at the top level or in any
- * table), because the compiler would see a dependency the rewrite did not
- * (https://toml.io/en/v1.0.0#keys, #table).
+ * A manifest's package and dependency entries, read from its TOML table tree (`parseToml`):
+ *
+ *   { package: { name, implicitDependencies }, dependencies: [{ name, fields, span, line }],
+ *     devGit: [names], problems: [sentences], table: { exists, how, insertAt } }
+ *
+ * Every spelling of the `dependencies` table reaches it — a header with or without inner
+ * spaces or quotes, a dotted key at the top level, an inline table — and every entry in it is
+ * read: an entry must be an inline table (`Name = { … }`, which is what the rewrite replaces,
+ * by its `span`, whatever line it is on) with keys from `DEPENDENCY_KEYS` and string or boolean
+ * values. Anything else is a problem, because the rewrite could not carry it over: an entry
+ * written as a sub-table (`[dependencies.Name]`) or with dotted keys (`Name.git = …`), a nested
+ * table (`addr_subst`), an unknown key, an array of tables (`[[dependencies]]`), and a document
+ * that does not parse. A `git` entry in `[dev-dependencies]` is a problem too: nothing here
+ * fetches it. A manifest in the newer format (`[environments]`, `[dep-replacements]`) is a
+ * problem: the implicit dependencies are named differently there (https://toml.io/en/v1.0.0).
+ * `table.insertAt` is where an entry can be added: after the `[dependencies]` header line, or
+ * null when the table is not a header section (an inline table cannot be extended).
  */
 export function dependencyEntries(text) {
-  const out = { package: { name: null, implicitDependencies: true }, dependencies: [], devGit: [], problems: [] };
-  let section = null;
-  const lines = String(text).split('\n');
-  lines.forEach((raw, i) => {
-    const line = raw.replace(/#.*$/, '').trim();
-    if (line === '') return;
-    const header = /^\[(.*)\]$/.exec(line);
-    if (header) {
-      section = header[1].trim();
-      const bare = section.replace(/[\s"'\[\]]/g, '');
-      if (/(^|\.)(dev-)?dependencies(\.|$)/.test(bare) && !/^(dependencies|dev-dependencies)(\.[A-Za-z0-9_-]+)?$/.test(section)) {
-        out.problems.push(`line ${i + 1}: the header [${section}] names a dependency table in a form that is not read here`);
+  const out = { package: { name: null, implicitDependencies: true }, dependencies: [], devGit: [], problems: [],
+                table: { exists: false, how: null, insertAt: null } };
+  let root;
+  try { root = parseToml(text); } catch (e) {
+    out.problems.push(`the manifest is not TOML this reader accepts (${e.message}), so its dependencies are not read`);
+    return out;
+  }
+  for (const k of ['environments', 'dep-replacements']) {
+    if (root.entries.has(k)) out.problems.push(`[${k}] is the newer manifest format, whose dependencies are not rewritten here`);
+  }
+  const pkg = root.entries.get('package');
+  if (pkg !== undefined && pkg.type !== 'table') out.problems.push('`package` is not a table');
+  if (pkg?.type === 'table') {
+    const n = pkg.entries.get('name');
+    if (n?.type === 'string') out.package.name = n.value;
+    else if (n !== undefined) out.problems.push('[package] name is not a string');
+    const imp = pkg.entries.get('implicit-dependencies');
+    if (imp?.type === 'boolean') out.package.implicitDependencies = imp.value;
+    else if (imp !== undefined) out.problems.push('[package] implicit-dependencies is not a boolean');
+  }
+  const read = (section) => {
+    const t = root.entries.get(section);
+    if (t === undefined) return [];
+    if (t.type === 'aot') { out.problems.push(`[[${section}]] is an array of tables, not a dependency table`); return []; }
+    if (t.type !== 'table') { out.problems.push(`\`${section}\` is not a table`); return []; }
+    if (section === 'dependencies') out.table = { exists: true, how: t.how, insertAt: t.how === 'header' ? t.headerEnd : null };
+    const rows = [];
+    for (const [name, v] of t.entries) {
+      if (v.type !== 'table' || v.how !== 'inline') {
+        const form = v.type !== 'table' ? 'a value that is not a table'
+          : v.how === 'dotted' || v.how === 'inline-dotted' ? `dotted keys (${name}.…)` : `a table header ([${section}.${name}])`;
+        out.problems.push(`${section}: ${name} is written as ${form}, not as an inline table, which the rewrite does not carry over`);
+        continue;
       }
-      if (/^(dependencies|dev-dependencies)\./.test(section)) {
-        out.problems.push(`line ${i + 1}: the table form [${section}] is not carried over`);
+      const line = root.lineAt(v.span[0]);
+      const fields = {};
+      const nested = [];
+      for (const [k, f] of v.entries) {
+        if (f.type === 'string' || f.type === 'boolean') fields[k] = f.value;
+        else nested.push(k);
       }
-      if (section === 'environments' || section.startsWith('dep-replacements')) {
-        out.problems.push(`line ${i + 1}: [${section}] is the newer manifest format, whose dependencies are not rewritten here`);
+      if (nested.length) {
+        out.problems.push(`line ${line}: dependency ${name} has a field the rewrite does not carry ('${nested.join(', ')}')`);
+        continue;
       }
-      return;
+      const unknown = Object.keys(fields).filter((k) => !DEPENDENCY_KEYS.has(k));
+      if (unknown.length) {
+        out.problems.push(`line ${line}: dependency ${name} has field(s) ${unknown.join(', ')}, which the rewrite does not carry`);
+        continue;
+      }
+      if ((fields.git === undefined) === (fields.local === undefined)) {
+        out.problems.push(`line ${line}: dependency ${name} names ${fields.git === undefined ? 'neither git nor local' : 'both git and local'}`);
+        continue;
+      }
+      rows.push({ name, fields, span: v.span, line });
     }
-    // A key that is not a bare name: dotted or quoted. Outside the dependency tables it could
-    // still define one (`dependencies.X = …`); inside them it is an entry the reader skips.
-    const key = /^([^=]*?)\s*=/.exec(line);
-    if (key && !/^[A-Za-z0-9_-]+$/.test(key[1])) {
-      out.problems.push(`line ${i + 1}: the key '${key[1]}' is dotted or quoted, which is not read here`);
-      return;
-    }
-    if (section === 'package') {
-      const m = /^(name|implicit-dependencies)\s*=\s*("([^"]*)"|true|false)\s*$/.exec(line);
-      if (m && m[1] === 'name') out.package.name = m[3] ?? null;
-      if (m && m[1] === 'implicit-dependencies') out.package.implicitDependencies = m[2] !== 'false';
-      return;
-    }
-    if (section !== 'dependencies' && section !== 'dev-dependencies') return;
-    const m = /^([A-Za-z0-9_-]+)\s*=\s*\{(.*)\}$/.exec(line);
-    if (m === null) { out.problems.push(`line ${i + 1}: dependency '${line}' is not a one-line inline table`); return; }
-    const fields = {};
-    let rest = m[2];
-    const pair = /^\s*([A-Za-z_]+)\s*=\s*("([^"\\]*)"|true|false)\s*(,|$)/;
-    for (let p = pair.exec(rest); p !== null && rest.trim() !== ''; p = pair.exec(rest)) {
-      fields[p[1]] = p[3] ?? (p[2] === 'true');
-      rest = rest.slice(p[0].length);
-    }
-    if (rest.trim() !== '') { out.problems.push(`line ${i + 1}: dependency ${m[1]} has a field the rewrite does not carry ('${rest.trim()}')`); return; }
-    const unknown = Object.keys(fields).filter((k) => !DEPENDENCY_KEYS.has(k));
-    if (unknown.length) { out.problems.push(`line ${i + 1}: dependency ${m[1]} has field(s) ${unknown.join(', ')}, which the rewrite does not carry`); return; }
-    if (section === 'dev-dependencies') { if (fields.git !== undefined) out.devGit.push(m[1]); return; }
-    out.dependencies.push({ name: m[1], fields, line: i });
-  });
+    return rows;
+  };
+  out.dependencies = read('dependencies');
+  for (const d of read('dev-dependencies')) if (d.fields.git !== undefined) out.devGit.push(d.name);
   for (const n of out.devGit) out.problems.push(`dev-dependency ${n} is a git dependency, which is not fetched here`);
   return out;
 }
@@ -161,126 +219,334 @@ export function needsImplicit(parsed) {
 
 /**
  * The implicit framework nodes for the compiler `compilerVersion`, or a refusal sentence when
- * that compiler is not the one `SYSTEM_DEPENDENCIES` was read for.
+ * that compiler is not the one `system` (default `SYSTEM_DEPENDENCIES`) was read for.
  */
-export function implicitFor(compilerVersion) {
-  if (compilerVersion !== SYSTEM_DEPENDENCIES.compiler) {
-    return { refusal: `the implicit framework dependencies are known for ${SYSTEM_DEPENDENCIES.compiler}, `
+export function implicitFor(compilerVersion, system = SYSTEM_DEPENDENCIES) {
+  if (compilerVersion !== system.compiler) {
+    return { refusal: `the implicit framework dependencies are known for ${system.compiler}, `
       + `not for ${compilerVersion === undefined ? 'an unnamed compiler' : `'${compilerVersion}'`}` };
   }
-  return { nodes: SYSTEM_DEPENDENCIES.packages.map((p) => ({ name: p.name,
-    repository: SYSTEM_DEPENDENCIES.repository, revision: SYSTEM_DEPENDENCIES.revision, subdir: p.subdir })) };
+  return { nodes: system.packages.map((p) => ({ name: p.name,
+    repository: system.repository, revision: system.revision, subdir: p.subdir })) };
 }
 
 /**
- * A manifest with the named dependency lines replaced by `Name = { local = "<path>" }`
- * (keeping `override = true`) and `add` entries inserted after `[dependencies]` (the section is
- * appended when there is none). Every other line is kept byte for byte.
+ * A manifest with the named dependencies' inline tables replaced by `{ local = "<path>" }`
+ * (keeping `override = true`), each at the span `dependencyEntries` recorded, and `add`
+ * entries inserted after the `[dependencies]` header line (the section is appended when there
+ * is none; an inline or dotted dependency table cannot be extended, and is refused). Every
+ * other byte is kept.
  */
 export function rewriteManifest(text, parsed, { replace = new Map(), add = [] }) {
-  const lines = String(text).split('\n');
-  const fmt = (name, local, override) => {
+  const s = String(text);
+  const value = (local, override) => {
     if (!/^[A-Za-z0-9._/-]+$/.test(local)) throw new Error(`'${local}' is not a plain relative path`);
-    return `${name} = { local = "${local}"${override ? ', override = true' : ''} }`;
+    return `{ local = "${local}"${override ? ', override = true' : ''} }`;
   };
+  const edits = [];
   for (const d of parsed.dependencies) {
-    if (replace.has(d.name)) lines[d.line] = fmt(d.name, replace.get(d.name), d.fields.override === true);
+    if (replace.has(d.name)) edits.push([d.span[0], d.span[1], value(replace.get(d.name), d.fields.override === true)]);
   }
   if (add.length) {
-    const added = add.map((a) => fmt(a.name, a.local, false));
-    const h = lines.findIndex((l) => l.replace(/#.*$/, '').trim() === '[dependencies]');
-    if (h >= 0) lines.splice(h + 1, 0, ...added);
-    else lines.push('', '[dependencies]', ...added, '');
+    if (!add.every((a) => /^[A-Za-z0-9_-]+$/.test(a.name))) throw new Error('an added dependency name is not a bare key');
+    const lines = add.map((a) => `${a.name} = ${value(a.local, false)}\n`).join('');
+    if (parsed.table.exists) {
+      if (parsed.table.insertAt === null) {
+        throw new Error('the dependency table is not a [dependencies] section, so no entry can be added to it');
+      }
+      const at = parsed.table.insertAt;
+      edits.push([at, at, `${at > 0 && s[at - 1] !== '\n' ? '\n' : ''}${lines}`]);
+    } else {
+      edits.push([s.length, s.length, `${s === '' || s.endsWith('\n') ? '' : '\n'}\n[dependencies]\n${lines}`]);
+    }
   }
-  return lines.join('\n');
+  edits.sort((x, y) => y[0] - x[0]);
+  let out = s;
+  for (const [a, b, t] of edits) out = out.slice(0, a) + t + out.slice(b);
+  return out;
 }
 
 // ── THE CACHE ─────────────────────────────────────────────────────────────────────────
 
 const repoKey = (r) => `${r.owner}__${r.repo}`;
 const encodePath = (p) => encodeURIComponent(p === '' ? '.' : p);
+const NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+
+/** A cache entry or directory that is refused (see the header); its message names why. */
+export class CacheRefusal extends Error {}
+
+/** The default dependency cache: per user, under `$XDG_CACHE_HOME` or `~/.cache`. */
+export function defaultDependencyCacheDir(env = process.env) {
+  const xdg = env.XDG_CACHE_HOME;
+  const base = typeof xdg === 'string' && xdg.startsWith('/') ? xdg : join(env.HOME || homedir(), '.cache');
+  return join(base, 'blocktracer', 'sui-deps');
+}
+
+const currentUid = () => (typeof process.getuid === 'function' ? process.getuid() : -1);
 
 /**
- * A dependency cache in `dir`:
- *   <owner>__<repo>/revisions.json               revision → commit
- *   <owner>__<repo>/index/<commit>/<subdir>.json  { commit, treeId, files: [{ path, size, sha256, blobId }] }
- *   <owner>__<repo>/tree/<commit>/<subdir>/…      the files
- * `lookup` answers `{ commit, treeId, files, read }` or null; `read` returns a file's bytes only
- * when they are the git blob the index names, so a file altered in the cache reads as absent.
- * `store` writes one fetched package.
+ * `dir`, created (each missing component mode 0700) and checked: every component of its path
+ * is a directory that is not a symbolic link (a root-owned link above `dir` is followed and
+ * its target checked: that is the system's own layout), each ancestor is owned by root or the
+ * user and, when group- or world-writable, has the sticky bit; and `dir` itself is owned by
+ * the user (`uid`) and writable by nobody else. Returns the checked absolute path, or throws a
+ * `CacheRefusal`.
  */
-export function dependencyCache(dir) {
-  const base = (r) => join(dir, repoKey(r));
-  const revisions = (r) => {
-    const f = join(base(r), 'revisions.json');
-    return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')) : {};
+export function ensurePrivateDir(dir, { uid = currentUid(), create = true } = {}) {
+  const parts = resolvePath(String(dir)).split(sep).filter(Boolean);
+  let cur = sep;
+  for (let k = 0; k < parts.length; k++) {
+    const last = k === parts.length - 1;
+    let next = join(cur, parts[k]);
+    let st;
+    try { st = lstatSync(next); } catch (e) {
+      if (e.code !== 'ENOENT' || !create) throw new CacheRefusal(`${next}: ${e.code ?? e.message}`);
+      mkdirSync(next, { mode: 0o700 });
+      st = lstatSync(next);
+    }
+    if (st.isSymbolicLink()) {
+      if (last || st.uid !== 0) throw new CacheRefusal(`${next} is a symbolic link; the cache path may hold none`);
+      next = realpathSync(next);
+      st = lstatSync(next);
+    }
+    if (!st.isDirectory()) throw new CacheRefusal(`${next} is not a directory`);
+    if (last) {
+      if (st.uid !== uid) throw new CacheRefusal(`${next} is not owned by this user (uid ${st.uid})`);
+      if (st.mode & 0o022) {
+        throw new CacheRefusal(`${next} is writable by its group or by others (mode ${(st.mode & 0o777).toString(8)})`);
+      }
+    } else {
+      if (st.uid !== 0 && st.uid !== uid) throw new CacheRefusal(`${next} is owned by another user (uid ${st.uid})`);
+      if ((st.mode & 0o022) && !(st.mode & 0o1000)) {
+        throw new CacheRefusal(`${next} is writable by its group or by others without the sticky bit`);
+      }
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+/** The directories `segs` under `root`, each checked (lstat: a directory of the user's, no link). */
+function checkedDirs(root, segs, { create, uid }) {
+  let cur = root;
+  for (const seg of segs) {
+    cur = join(cur, seg);
+    let st;
+    try { st = lstatSync(cur); } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      if (!create) return null;
+      mkdirSync(cur, { mode: 0o700 });
+      st = lstatSync(cur);
+    }
+    if (st.isSymbolicLink()) throw new CacheRefusal(`${cur} is a symbolic link`);
+    if (!st.isDirectory()) throw new CacheRefusal(`${cur} is not a directory`);
+    if (st.uid !== uid) throw new CacheRefusal(`${cur} is not owned by this user`);
+  }
+  return cur;
+}
+
+/** Open `p` without following a final symbolic link (O_NOFOLLOW, and an lstat where it is absent). */
+function openNoFollow(p, flags, mode) {
+  try {
+    if (NOFOLLOW === 0 && lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw Object.assign(new Error('symbolic link'), { code: 'ELOOP' });
+    }
+    return openSync(p, flags | NOFOLLOW, mode);
+  } catch (e) {
+    // Linux and macOS answer ELOOP for a final symbolic link under O_NOFOLLOW; FreeBSD EMLINK.
+    if (e.code === 'ELOOP' || e.code === 'EMLINK') throw new CacheRefusal(`${p} is a symbolic link`);
+    throw e;
+  }
+}
+
+/** The bytes of `rel` under the checked `root`, or null when absent; never through a link. */
+function readInside(root, rel, uid) {
+  const segs = rel.split('/');
+  const dir = checkedDirs(root, segs.slice(0, -1), { create: false, uid });
+  if (dir === null) return null;
+  const p = join(dir, segs[segs.length - 1]);
+  let fd;
+  try { fd = openNoFollow(p, fsConstants.O_RDONLY); } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new CacheRefusal(`${p} is not a regular file`);
+    if (st.uid !== uid) throw new CacheRefusal(`${p} is not owned by this user`);
+    return readFileSync(fd);
+  } finally { closeSync(fd); }
+}
+
+/** Write `bytes` to `rel` under the checked `root` (mode 0600), never through a link. */
+function writeInside(root, rel, bytes, uid) {
+  const segs = rel.split('/');
+  const dir = checkedDirs(root, segs.slice(0, -1), { create: true, uid });
+  const fd = openNoFollow(join(dir, segs[segs.length - 1]),
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC, 0o600);
+  try {
+    if (!fstatSync(fd).isFile()) throw new CacheRefusal(`${rel} is not a regular file`);
+    writeFileSync(fd, bytes);
+  } finally { closeSync(fd); }
+}
+
+/**
+ * Prove a package's file list from its commit id: `objects` is `{ commit, trees }` (base64 raw
+ * objects, as `gitTree(..., proof: true)` gathers them). The commit object must hash to
+ * `commit`, each tree to the id its parent names, down to `subdir`; the package's files are
+ * then read out of the proved trees exactly as `selectPackageFiles` chooses them: `Move.toml`,
+ * the `extra` files present, and every regular `.move` file under `sources/`. Returns
+ * `{ treeId, files: [{ path, blobId }] }` (paths package-relative) or throws naming what failed.
+ */
+export function verifyTreeProof({ commit, subdir, objects, extra = DEPENDENCY_EXTRA_FILES }) {
+  if (!isCommit(commit)) throw new Error(`'${commit}' is not a commit id`);
+  if (objects === null || typeof objects !== 'object') throw new Error('the entry holds no tree proof');
+  const commitRaw = Buffer.from(String(objects.commit ?? ''), 'base64');
+  if (gitObjectId('commit', commitRaw) !== commit) throw new Error(`the cached commit object is not commit ${commit}`);
+  const top = /^tree ([0-9a-f]{40})\n/.exec(commitRaw.subarray(0, 46).toString('latin1'));
+  if (top === null) throw new Error(`commit ${commit} names no tree`);
+  const trees = objects.trees !== null && typeof objects.trees === 'object' ? objects.trees : {};
+  let count = 0;
+  const treeOf = (id) => {
+    if (!Object.hasOwn(trees, id)) throw new Error(`the tree proof lacks tree ${id}`);
+    if (++count > 100_000) throw new Error('the tree proof is too large');
+    const raw = Buffer.from(String(trees[id]), 'base64');
+    if (gitObjectId('tree', raw) !== id) throw new Error(`the cached tree ${id} is not that tree`);
+    return parseGitTree(raw);
   };
-  const commitOf = (r, revision) => {
-    const c = /^[0-9a-f]{40}$/.test(revision) ? revision : revisions(r)[revision] ?? null;
-    // The commit becomes a directory segment, so a cache entry that maps a name to anything
-    // but a commit id is not followed.
-    return typeof c === 'string' && /^[0-9a-f]{40}$/.test(c) ? c : null;
+  const sub = safeRepoPath(subdir, { allowEmpty: true });
+  let id = top[1];
+  let here = treeOf(id);
+  for (const seg of sub === '' ? [] : sub.split('/')) {
+    const e = here.get(seg);
+    if (e === undefined || e.mode !== '40000') throw new Error(`${sub} is not a directory at ${commit}`);
+    id = e.id;
+    here = treeOf(id);
+  }
+  const regular = (e) => e !== undefined && (e.mode === '100644' || e.mode === '100755');
+  const toml = here.get('Move.toml');
+  if (!regular(toml)) throw new Error(`${sub || '.'} at ${commit} holds no Move.toml`);
+  const files = [{ path: 'Move.toml', blobId: toml.id }];
+  for (const x of extra) { const e = here.get(x); if (regular(e)) files.push({ path: x, blobId: e.id }); }
+  const sources = [];
+  const walk = (t, prefix) => {
+    for (const [name, e] of t) {
+      const p = `${prefix}/${name}`;
+      if (e.mode === '40000') walk(treeOf(e.id), p);
+      else if (regular(e) && name.endsWith('.move')) sources.push({ path: safeRepoPath(p), blobId: e.id });
+    }
   };
+  const src = here.get('sources');
+  if (src !== undefined && src.mode === '40000') walk(treeOf(src.id), 'sources');
+  sources.sort((a, b) => (a.path < b.path ? -1 : 1));
+  return { treeId: id, files: [...files, ...sources] };
+}
+
+/**
+ * A dependency cache in `dir` (checked by `ensurePrivateDir` on first use):
+ *   <owner>__<repo>/index/<commit>/<subdir>.json  { commit, subdir, objects, files }
+ *   <owner>__<repo>/tree/<commit>/<subdir>/…      the files
+ * `lookup(repository, commit, subdir)` takes a 40-hex commit only, and answers null (no entry),
+ * `{ refused: reason }` (an entry that fails `verifyTreeProof`, a file that is not its proved
+ * blob, a symbolic link, a directory that is not private) or `{ commit, treeId, files, read }`,
+ * where `files` is the proved list with each file's size and SHA-256 taken from the bytes as
+ * read, and `read(path)` returns those bytes. `store` writes one fetched package. `uid` is the
+ * owner seam.
+ */
+export function dependencyCache(dir, { uid = currentUid() } = {}) {
+  let checked = null;
+  const base = () => (checked ??= ensurePrivateDir(dir, { uid }));
   return {
     dir,
-    lookup(repository, revision, subdir) {
+    lookup(repository, commit, subdir) {
       const r = parseRepository(repository);
-      const commit = commitOf(r, safeRevision(revision));
-      if (commit === null) return null;
-      const idx = join(base(r), 'index', commit, `${encodePath(subdir)}.json`);
-      if (!existsSync(idx)) return null;
-      const index = JSON.parse(readFileSync(idx, 'utf8'));
-      const root = join(base(r), 'tree', commit, ...(subdir === '' ? [] : subdir.split('/')));
-      const blobs = new Map(index.files.map((f) => [f.path, f.blobId]));
-      const read = (rel) => {
-        const p = join(root, ...safeRepoPath(rel).split('/'));
-        if (!existsSync(p)) return null;
-        const b = readFileSync(p);
-        return gitBlobId(b) === blobs.get(rel) ? b : null;
-      };
-      return { commit, treeId: index.treeId ?? null, files: index.files, read };
+      if (r === null || !isCommit(commit)) return null;
+      try {
+        const sub = safeRepoPath(subdir, { allowEmpty: true });
+        const root = base();
+        const idx = readInside(root, `${repoKey(r)}/index/${commit}/${encodePath(sub)}.json`, uid);
+        if (idx === null) return null;
+        let index;
+        try { index = JSON.parse(idx.toString('utf8')); } catch { return { refused: 'its index is not JSON' }; }
+        let proved;
+        try { proved = verifyTreeProof({ commit, subdir: sub, objects: index?.objects }); } catch (e) {
+          return { refused: e.message };
+        }
+        const dirRel = `${repoKey(r)}/tree/${commit}${sub === '' ? '' : `/${sub}`}`;
+        const bytesOf = new Map();
+        const files = [];
+        for (const f of proved.files) {
+          const b = readInside(root, `${dirRel}/${f.path}`, uid);
+          if (b === null) return { refused: `${f.path} is not in the cache` };
+          if (gitBlobId(b) !== f.blobId) return { refused: `${f.path} is not the blob ${f.blobId} its proved tree names` };
+          bytesOf.set(f.path, b);
+          files.push({ path: f.path, size: b.length, sha256: sha256(b), blobId: f.blobId });
+        }
+        return { commit, treeId: proved.treeId, files, read: (p) => bytesOf.get(p) ?? null };
+      } catch (e) {
+        if (e instanceof CacheRefusal) return { refused: e.message };
+        throw e;
+      }
     },
-    store(repository, revision, { commit, treeId, files }, subdir) {
+    store(repository, { commit, objects, files }, subdir) {
       const r = parseRepository(repository);
-      mkdirSync(base(r), { recursive: true });
-      if (!/^[0-9a-f]{40}$/.test(revision)) {
-        const revs = revisions(r);
-        revs[revision] = commit;
-        writeFileSync(join(base(r), 'revisions.json'), `${JSON.stringify(revs, null, 1)}\n`);
-      }
-      const root = join(base(r), 'tree', commit, ...(subdir === '' ? [] : subdir.split('/')));
-      for (const f of files) {
-        const p = join(root, ...safeRepoPath(f.path).split('/'));
-        mkdirSync(dirname(p), { recursive: true });
-        writeFileSync(p, f.bytes);
-      }
-      const idx = join(base(r), 'index', commit, `${encodePath(subdir)}.json`);
-      mkdirSync(dirname(idx), { recursive: true });
-      writeFileSync(idx, `${JSON.stringify({ commit, treeId, files: files.map(({ path, size, sha256: h, blobId }) =>
-        ({ path, size, sha256: h, blobId })) }, null, 1)}\n`);
+      if (r === null || !isCommit(commit)) throw new Error('a dependency is stored by repository and commit id');
+      const sub = safeRepoPath(subdir, { allowEmpty: true });
+      const root = base();
+      const dirRel = `${repoKey(r)}/tree/${commit}${sub === '' ? '' : `/${sub}`}`;
+      for (const f of files) writeInside(root, `${dirRel}/${safeRepoPath(f.path)}`, f.bytes, uid);
+      writeInside(root, `${repoKey(r)}/index/${commit}/${encodePath(sub)}.json`,
+        Buffer.from(`${JSON.stringify({ commit, subdir: sub, objects, files: files.map(({ path, size, sha256: h, blobId }) =>
+          ({ path, size, sha256: h, blobId })) }, null, 1)}\n`), uid);
     },
   };
 }
 
 /**
- * Fetch one dependency `(repository, revision, subdir)` into `cache` through the pinned path:
- * `gitTree` (trees only, a validated address of github.com) and `fetchPackageFiles` (each file
- * bound to its blob id), with `DEPENDENCY_EXTRA_FILES`. Returns true when stored, false when the
- * revision or the package does not exist or exceeds the limits. `gitCacheDir` holds the bare
- * tree caches; `runImpl`, `resolve` and `transport` are the seams.
+ * Fetch one dependency `(repository, commit, subdir)` into `cache` through the pinned path:
+ * `gitTree` (trees only, a validated address of github.com, with the tree proof) and
+ * `fetchPackageFiles` (each file bound to its blob id), with `DEPENDENCY_EXTRA_FILES`. Only a
+ * 40-hex commit is fetched: a named revision is bound to its commit before (see the header).
+ * Returns true when stored, false when the commit or the package does not exist or exceeds the
+ * limits. `gitCacheDir` holds the bare tree caches (checked by `ensurePrivateDir`); `runImpl`,
+ * `resolve` and `transport` are the seams.
  */
-export async function fetchIntoCache({ cache, repository, revision, subdir, gitCacheDir, runImpl, resolve, transport }) {
+export async function fetchIntoCache({ cache, repository, commit, subdir, gitCacheDir, runImpl, resolve, transport }) {
   const r = parseRepository(repository);
   if (r === null) return false;
-  const tree = await gitTree({ owner: r.owner, repo: r.repo, revision, path: subdir, cacheDir: gitCacheDir,
-                               ...(runImpl ? { runImpl } : {}), ...(resolve ? { resolve } : {}) });
+  if (!isCommit(commit)) throw new Error(`a dependency is fetched by commit id, not '${commit}'`);
+  ensurePrivateDir(gitCacheDir);
+  const tree = await gitTree({ owner: r.owner, repo: r.repo, revision: commit, path: subdir, cacheDir: gitCacheDir,
+                               proof: true, ...(runImpl ? { runImpl } : {}), ...(resolve ? { resolve } : {}) });
   if (tree === null) return false;
   const got = await fetchPackageFiles({ owner: r.owner, repo: r.repo, commit: tree.commit, path: subdir,
     entries: tree.entries, extra: DEPENDENCY_EXTRA_FILES,
     ...(transport ? { transport } : {}), ...(resolve ? { resolve } : {}) });
   if (got === null || got.limits) return false;
-  cache.store(r.url, revision, { commit: tree.commit, treeId: tree.treeId, files: got.files }, subdir);
+  cache.store(r.url, { commit: tree.commit, objects: tree.proof, files: got.files }, subdir);
   return true;
+}
+
+/**
+ * The committed `repository@revision -> commit` bindings of named revisions, from rows shaped
+ * `{ repository, revision, commit }`: the plan's located rows' `source`, and the committed
+ * reading's resolved dependencies. A 40-hex revision needs no binding and is skipped. Throws
+ * when two committed rows bind one revision to two commits.
+ */
+export function committedBindings(rows) {
+  const out = new Map();
+  for (const row of rows) {
+    if (row === null || typeof row !== 'object' || typeof row.revision !== 'string' || isCommit(row.revision)) continue;
+    let repo;
+    try { repo = parseRepository(row.repository); } catch { continue; }
+    if (repo === null || !isCommit(row.commit)) continue;
+    const k = `${repo.url}@${row.revision}`;
+    if (out.has(k) && out.get(k) !== row.commit) {
+      throw new Error(`the committed records bind ${k} to two commits (${out.get(k)}, ${row.commit})`);
+    }
+    out.set(k, row.commit);
+  }
+  return out;
 }
 
 // ── THE GRAPH ─────────────────────────────────────────────────────────────────────────
@@ -292,19 +558,26 @@ export async function fetchIntoCache({ cache, repository, revision, subdir, gitC
  *                    `dir` holding a `Move.toml` that `stageTree` checked
  *   work             the build directory; nodes are staged under `<work>/deps`
  *   cache            a `dependencyCache`
- *   fetch            optional `async ({ repository, revision, subdir }) => void` that fills the
- *                    cache for a node it lacks (the pinned path); without it the cache is all
+ *   bindings         `committedBindings`: what a named revision is bound to (default: none)
+ *   resolveRevision  optional `async ({ repository, revision }) => commit | null`, asking
+ *                    github.com now through the pinned path (`gitResolveRevision`); when it
+ *                    and `bindings` both answer and differ, the node is refused
+ *   fetch            optional `async ({ repository, commit, subdir }) => void` that fills the
+ *                    cache for a node it lacks or refuses (the pinned path); without it the
+ *                    cache is all
  *   compilerVersion  `sui --version`'s answer, which decides the implicit framework nodes
+ *   systemDependencies  the implicit framework's revision (default `SYSTEM_DEPENDENCIES`)
  *
  * Returns `{ ok: true, resolved, rewritten }` or `{ ok: false, reason, missing, problems }`.
  * `resolved` is the dependency set, one row per node: `{ repository, revision, commit, subdir,
- * treeId, via: ['<package> -> <name> (git|local|implicit)'] }`. Nothing is written into the
- * tree unless the whole graph resolves.
+ * treeId, binding, files, via: ['<package> -> <name> (git|local|implicit)'] }`. Nothing is
+ * written into the tree unless the whole graph resolves.
  */
-export async function resolveOfflineGraph({ packages, work, cache, fetch, compilerVersion }) {
+export async function resolveOfflineGraph({ packages, work, cache, fetch, resolveRevision, bindings = new Map(),
+                                            compilerVersion, systemDependencies = SYSTEM_DEPENDENCIES }) {
   const problems = [];
   const missing = [];
-  const nodes = new Map(); // key -> { spec, hit, via }
+  const nodes = new Map(); // key -> { spec, hit, via, binding, dir }
   const manifests = []; // { dir, text, parsed, replace: Map(name -> nodeKey), add: [{ name, key }] }
   const keyOf = (s) => `${s.repository}@${s.revision}:${s.subdir}`;
   let implicit = null;
@@ -337,9 +610,12 @@ export async function resolveOfflineGraph({ packages, work, cache, fetch, compil
       }
     }
     if (needsImplicit(parsed)) {
-      implicit ??= implicitFor(compilerVersion);
+      implicit ??= implicitFor(compilerVersion, systemDependencies);
       if (implicit.refusal) problems.push(`${label}: ${implicit.refusal}`);
-      else {
+      else if (parsed.table.exists && parsed.table.insertAt === null) {
+        problems.push(`${label}: the framework the compiler adds implicitly cannot be named in a dependency `
+          + `table written as ${parsed.table.how === 'inline' ? 'an inline table' : 'dotted keys'}`);
+      } else {
         for (const n of implicit.nodes) {
           const spec = { repository: n.repository, revision: n.revision, subdir: n.subdir };
           m.add.push({ name: n.name, key: keyOf(spec) });
@@ -350,23 +626,59 @@ export async function resolveOfflineGraph({ packages, work, cache, fetch, compil
     for (const w of want) await visitNode(w.spec, w.via);
   };
 
+  // The commit a node's revision is bound to (see the header), or null with the problem recorded.
+  const commitFor = async (spec, where) => {
+    if (isCommit(spec.revision)) return { commit: spec.revision, binding: 'commit id' };
+    const committed = bindings.get(`${spec.repository}@${spec.revision}`) ?? null;
+    let live = null;
+    if (resolveRevision) {
+      try { live = await resolveRevision({ repository: spec.repository, revision: spec.revision }); } catch (e) {
+        problems.push(`${where}: the revision could not be resolved through the pinned path: ${e.message}`);
+        return null;
+      }
+      if (live === null) { problems.push(`${where}: the repository has no revision ${spec.revision} now`); return null; }
+    }
+    if (committed !== null && live !== null && committed !== live) {
+      problems.push(`${where}: ${spec.revision} now names commit ${live}, but the committed record binds it to ${committed}`);
+      return null;
+    }
+    const commit = committed ?? live;
+    if (commit === null) return { commit: null };
+    return { commit, binding: committed !== null && live !== null ? 'committed record, resolved now'
+      : committed !== null ? 'committed record' : 'resolved now' };
+  };
+
   const visitNode = async (spec, via) => {
     const key = keyOf(spec);
     const known = nodes.get(key);
     if (known) { known.via.push(via); return; }
     const entry = { spec, hit: null, via: [via] };
     nodes.set(key, entry);
-    let hit = cache.lookup(spec.repository, spec.revision, spec.subdir);
-    if (hit === null && fetch) {
-      await fetch(spec);
-      hit = cache.lookup(spec.repository, spec.revision, spec.subdir);
+    const where = `${spec.repository}@${spec.revision}:${spec.subdir || '.'}`;
+    const bound = await commitFor(spec, where);
+    if (bound === null) return;
+    if (bound.commit === null) {
+      missing.push({ repository: spec.repository, revision: spec.revision, subdir: spec.subdir, via,
+                     reason: 'a named revision with no committed binding, and no live resolution' });
+      return;
     }
+    const look = () => cache.lookup(spec.repository, bound.commit, spec.subdir);
+    let hit = look();
+    if ((hit === null || hit.refused) && fetch) {
+      try { await fetch({ repository: spec.repository, commit: bound.commit, subdir: spec.subdir }); } catch (e) {
+        problems.push(`${where}: the fetch through the pinned path failed: ${e.message}`);
+        return;
+      }
+      hit = look();
+    }
+    if (hit?.refused) { problems.push(`${where}: the cached entry is refused: ${hit.refused}`); return; }
     const toml = hit?.read('Move.toml') ?? null;
-    if (hit === null || toml === null || hit.files.some((f) => hit.read(f.path) === null)) {
+    if (hit === null || toml === null) {
       missing.push({ repository: spec.repository, revision: spec.revision, subdir: spec.subdir, via });
       return;
     }
     entry.hit = hit;
+    entry.binding = bound.binding;
     entry.dir = join(work, 'deps', repoKey(parseRepository(spec.repository)), hit.commit,
                      ...(spec.subdir === '' ? [] : spec.subdir.split('/')));
     await visitManifest(entry.dir, `${parseRepository(spec.repository).repo}@${hit.commit.slice(0, 8)}:${spec.subdir || '.'}`,
@@ -380,14 +692,14 @@ export async function resolveOfflineGraph({ packages, work, cache, fetch, compil
     const parts = [];
     if (missing.length) {
       parts.push(`dependenc${missing.length === 1 ? 'y' : 'ies'} not in the cache: `
-        + missing.map((x) => `${x.repository}@${x.revision}:${x.subdir || '.'}`).join(', '));
+        + missing.map((x) => `${x.repository}@${x.revision}:${x.subdir || '.'}${x.reason ? ` (${x.reason})` : ''}`).join(', '));
     }
     if (problems.length) parts.push(problems.join('; '));
     return { ok: false, reason: parts.join('; '), missing, problems };
   }
 
-  // Stage every node (each file checked against the sha256 its index recorded and, in `read`,
-  // the blob id), then rewrite the manifests that need it, in place.
+  // Stage every node (each file checked against the size and SHA-256 of the proved bytes the
+  // lookup read), then rewrite the manifests that need it, in place.
   try {
     for (const n of nodes.values()) {
       mkdirSync(n.dir, { recursive: true });
@@ -398,19 +710,23 @@ export async function resolveOfflineGraph({ packages, work, cache, fetch, compil
   }
   const rel = (from, key) => relative(from, nodes.get(key).dir).split(sep).join('/');
   const rewritten = [];
-  for (const m of manifests) {
-    if (m.replace.size === 0 && m.add.length === 0) continue;
-    const replace = new Map([...m.replace].map(([name, key]) => [name, rel(m.dir, key)]));
-    const add = m.add.map((a) => ({ name: a.name, local: rel(m.dir, a.key) }));
-    const text = rewriteManifest(m.text, m.parsed, { replace, add });
-    writeFileSync(join(m.dir, 'Move.toml'), text);
-    rewritten.push({ package: m.parsed.package.name, originalSha256: sha256(Buffer.from(m.text)),
-                     stagedSha256: sha256(Buffer.from(text)),
-                     replaced: [...m.replace.keys()], added: m.add.map((a) => a.name) });
+  try {
+    for (const m of manifests) {
+      if (m.replace.size === 0 && m.add.length === 0) continue;
+      const replace = new Map([...m.replace].map(([name, key]) => [name, rel(m.dir, key)]));
+      const add = m.add.map((a) => ({ name: a.name, local: rel(m.dir, a.key) }));
+      const text = rewriteManifest(m.text, m.parsed, { replace, add });
+      writeFileSync(join(m.dir, 'Move.toml'), text);
+      rewritten.push({ package: m.parsed.package.name, originalSha256: sha256(Buffer.from(m.text)),
+                       stagedSha256: sha256(Buffer.from(text)),
+                       replaced: [...m.replace.keys()], added: m.add.map((a) => a.name) });
+    }
+  } catch (e) {
+    return { ok: false, reason: `a manifest could not be rewritten: ${e.message}`, missing, problems };
   }
   const resolved = [...nodes.values()].map((n) => ({
     repository: n.spec.repository, revision: n.spec.revision, commit: n.hit.commit, subdir: n.spec.subdir,
-    treeId: n.hit.treeId, files: n.hit.files.length, via: n.via,
+    treeId: n.hit.treeId, binding: n.binding, files: n.hit.files.length, via: n.via,
   })).sort((a, b) => (keyOf(a) < keyOf(b) ? -1 : 1));
   return { ok: true, resolved, rewritten };
 }
