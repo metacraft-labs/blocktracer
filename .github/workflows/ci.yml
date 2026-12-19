@@ -202,7 +202,7 @@ concurrency:
 # it queues forever, invisibly, and never goes red. `eph-linux-x64` stopped
 # being served on 2026-09-14: the last job in this repository to get a runner
 # for it started 23:46:22Z that day, while `[self-hosted, linux, x64]` was
-# still placing jobs on `gpu-server-*` and `high-mem-server-*` hours later.
+# still placing jobs on other self-hosted runners hours later.
 # Everything merged after `d09416eb` sat undeployed for a week behind exactly
 # that silence. `tools/ci/check-runner-labels.mjs` now refuses the shape.
 #
@@ -229,7 +229,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -305,7 +305,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -1591,7 +1591,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -1733,7 +1733,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -1782,7 +1782,7 @@ jobs:
           # "Deleting the contents of" with EACCES, and the runner stays
           # poisoned for every job after that until someone chmods it by hand.
           # The chmod that stood here named three trees and missed
-          # fixtures/chain-artifacts, which is exactly how mcl-bench-001 was
+          # fixtures/chain-artifacts, which is exactly how a runner was
           # poisoned. The copy itself has to be writable; a list of trees to
           # repair afterwards is a list that goes stale.
           cp -r --no-preserve=mode,ownership "$RUNNER_TEMP/fixture-recordings"/. .
@@ -1888,7 +1888,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -2077,7 +2077,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -2126,7 +2126,7 @@ jobs:
           # "Deleting the contents of" with EACCES, and the runner stays
           # poisoned for every job after that until someone chmods it by hand.
           # The chmod that stood here named three trees and missed
-          # fixtures/chain-artifacts, which is exactly how mcl-bench-001 was
+          # fixtures/chain-artifacts, which is exactly how a runner was
           # poisoned. The copy itself has to be writable; a list of trees to
           # repair afterwards is a list that goes stale.
           cp -r --no-preserve=mode,ownership "$RUNNER_TEMP/fixture-recordings"/. .
@@ -2183,9 +2183,9 @@ jobs:
         # ── EXIT 3 IS "DID NOT RUN", NOT "THE HARNESS MOVED" ──────────────
         #
         # Measured across four runs of this job: it failed on
-        # `garm-kkxhwoqhagaz` and on `gpu-server-002-mcl-001`, capturing 0 of
+        # two runners, capturing 0 of
         # 5 images and naming `Target page, context or browser has been
-        # closed`, and PASSED on `gpu-server-002-mcl-003` with the same
+        # closed`, and PASSED on a third runner with the same
         # labels, the same commit shape and the same pinned environment.
         # `--disable-dev-shm-usage` and `chromiumSandbox: false` are both
         # already set, so the usual container causes are not it; what varies
@@ -2450,7 +2450,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -2499,7 +2499,7 @@ jobs:
           # "Deleting the contents of" with EACCES, and the runner stays
           # poisoned for every job after that until someone chmods it by hand.
           # The chmod that stood here named three trees and missed
-          # fixtures/chain-artifacts, which is exactly how mcl-bench-001 was
+          # fixtures/chain-artifacts, which is exactly how a runner was
           # poisoned. The copy itself has to be writable; a list of trees to
           # repair afterwards is a list that goes stale.
           cp -r --no-preserve=mode,ownership "$RUNNER_TEMP/fixture-recordings"/. .
@@ -2557,7 +2557,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -2836,7 +2836,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -3159,8 +3159,8 @@ jobs:
   # The sizing above divides WORK by shards and says nothing about how many
   # shards are in flight. Eight were, and the pool cannot carry eight
   # browser-driving jobs: `gh api orgs/metacraft-labs/actions/runners` lists
-  # seven non-GARM `self-hosted linux x64` runners, and FOUR OF THEM —
-  # `gpu-server-002-mcl-001` through `-004` — are four runners on ONE host.
+  # seven non-GARM `self-hosted linux x64` runners, and FOUR OF THEM are
+  # four runners on ONE host.
   # Eight shards, plus `journeys`, `contract` and `visual-design-canary`, is
   # more browser-heavy jobs than there are machines.
   #
@@ -3189,7 +3189,7 @@ jobs:
   # both: it is the same work in more, smaller, MORE contended pieces.
   #
   # THREE, from the pool and not from taste: seven runners, of which four
-  # share `gpu-server-002`. Three keeps at most two shards on that host and
+  # share one host. Three keeps at most two shards on that host and
   # leaves `journeys`, `contract` and `visual-design-canary` a runner each.
   #
   # ── THREE WAS STILL TOO MANY, AND THE SWEEP NOW WAITS FOR `journeys` ─────
@@ -3203,7 +3203,7 @@ jobs:
   #     has been closed", in Arm I, 2 minutes in, with nothing judged. It
   #     started at 03:02:05, inside the same minute shard 4 ended and three
   #     minutes before shard 8 began: three browser-driving jobs changing
-  #     hands at once on a pool where four runners share `gpu-server-002`.
+  #     hands at once on a pool where four runners share one host.
   #
   #   * `journeys` ITSELF WENT RED IN THREE PLACES THAT ARE NOT VERDICTS about
   #     the product. It ran 01:16–01:53, concurrently with shards 1, 2 and 3.
@@ -3296,7 +3296,7 @@ jobs:
   # The Aptos journeys (`tools/journeys/aptos/`) over `site-aptos`: the Aptos and Sui
   # captures and no other produced chain. Added 2026-11-12, when the operator put Aptos
   # in `produced-captures`. Without a cached copy, `aptos-capture-tree` builds the
-  # fork's `aptos` CLI, about an hour cold (58 and 64 minutes on high-mem-server); the
+  # fork's `aptos` CLI, about an hour cold (58 and 64 minutes on a self-hosted runner); the
   # job's default 360-minute bound covers it, and every run after the first substitutes it.
   journeys-aptos:
     runs-on: [self-hosted, linux, x64]
@@ -3390,7 +3390,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -3434,7 +3434,7 @@ jobs:
           # "Deleting the contents of" with EACCES, and the runner stays
           # poisoned for every job after that until someone chmods it by hand.
           # The chmod that stood here named three trees and missed
-          # fixtures/chain-artifacts, which is exactly how mcl-bench-001 was
+          # fixtures/chain-artifacts, which is exactly how a runner was
           # poisoned. The copy itself has to be writable; a list of trees to
           # repair afterwards is a list that goes stale.
           cp -r --no-preserve=mode,ownership "$RUNNER_TEMP/fixture-recordings"/. .
@@ -3594,7 +3594,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -3690,7 +3690,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -3922,7 +3922,7 @@ jobs:
             ];
             // AND THESE MUST BE ABSENT. The bb.js amd64-linux build is compiled
             // with -march=skylake and dies of SIGILL on an x86-64-v2 host
-            // (high-mem-server: `mulx` in nodejs_module.node, from _dl_init).
+            // (seen on one runner: `mulx` in nodejs_module.node, from _dl_init).
             // tools/chain/nix/default.nix removes all three so bb.js takes its
             // WASM backend everywhere; one coming back is that defect returning.
             //
