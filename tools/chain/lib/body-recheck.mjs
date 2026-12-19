@@ -1,53 +1,90 @@
-// Recheck markers: a row decided from a body the transaction file store served is published only
-// when an accepted checker has re-verified that body and recorded the verdict for the row.
-//
-// A marker file is JSON: { checker, at, basis, rows: { "<txHash>": { verdict, flags? } } }, where
-// `checker` is the checker's sha256. Markers from a checker not on ACCEPTED_RECHECKERS are ignored,
-// so a row they name counts as unchecked. Only a MATCH verdict admits a row.
-import { readFileSync } from 'node:fs';
-
-/** The sha256 of every checker whose markers are accepted. A new checker is a reviewed change here. */
-export const ACCEPTED_RECHECKERS = Object.freeze([
-  'bd259cb3d1a78805e359df199e089ebdb2824e5c5dbf030968aca5f2d2cc31e2',
-]);
+// Store-body rows are published only after the publish step itself verifies their body bytes with
+// the replay runtime's own verifier (`txResultFromBody` in aztec-avm-runtime
+// replay/tools/body_store.mjs, the runtime this repository pins). Nothing a file claims is trusted:
+// the bytes are read back (a producer's retained copy, or a fresh fetch from the store) and checked.
+// A row whose bytes cannot be had, or do not verify, refuses the delta by name.
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 export class BodyRecheckMissing extends Error {
-  constructor(rows) {
-    const first = rows.slice(0, 10).map((r) => `${r.txHash} (block ${r.blockNumber})`).join(', ');
-    super(`${rows.length} row(s) decided from a store body carry no MATCH recheck marker from an `
-      + `accepted checker, so the delta is refused: ${first}${rows.length > 10 ? ', …' : ''}`);
+  constructor(failures) {
+    const first = failures.slice(0, 10).map((f) => `${f.txHash} (block ${f.blockNumber}: ${f.why})`).join(', ');
+    super(`${failures.length} row(s) decided from a store body did not verify at publish, so the `
+      + `delta is refused: ${first}${failures.length > 10 ? ', …' : ''}`);
     this.name = 'BodyRecheckMissing';
     this.exitCode = 65;
-    this.rows = rows.map((r) => r.txHash);
+    this.rows = failures.map((f) => f.txHash);
   }
 }
 
-/** txHash (lowercase) -> { verdict, checker, at, basis }, from accepted checkers' marker files. */
-export function readRecheckMarkers(paths) {
-  const out = new Map();
-  for (const path of paths) {
-    const m = JSON.parse(readFileSync(path, 'utf8'));
-    if (!ACCEPTED_RECHECKERS.includes(String(m.checker ?? ''))) continue;
-    for (const [tx, row] of Object.entries(m.rows ?? {})) {
-      const key = tx.toLowerCase();
-      const prior = out.get(key);
-      // A MISMATCH anywhere outranks a MATCH elsewhere: one failed recheck is enough to withhold.
-      if (prior?.verdict === 'MISMATCH') continue;
-      out.set(key, { verdict: row?.verdict, checker: m.checker, at: m.at, basis: m.basis });
+/** Outcomes a producer records without using a body at all. Decided by the outcome, never by a flag. */
+const NO_BODY_OUTCOMES = new Set(['pruned', 'not-attempted']);
+
+/** Rows that were decided from a store body's content. */
+export function storeBodyRows(rows) {
+  return rows.filter((r) => r?.bodySource === 'store' && !NO_BODY_OUTCOMES.has(r.outcome));
+}
+
+/** The pinned runtime's verifier: `(txHash, bytes) => Promise` that throws on anything but a valid body. */
+export async function loadRuntimeVerifier(runtime) {
+  const path = join(runtime, 'replay/tools/body_store.mjs');
+  if (!existsSync(path)) throw new Error(`${runtime} carries no replay/tools/body_store.mjs`);
+  const m = await import(pathToFileURL(path).href);
+  if (typeof m.txResultFromBody !== 'function') throw new Error(`${path} exports no txResultFromBody`);
+  return (txHash, bytes) => m.txResultFromBody(txHash, bytes);
+}
+
+/** `<dir>/<txHash>.bin` from the first dir that holds it, or null. */
+export function retainedBodyReader(dirs) {
+  return (txHash) => {
+    for (const d of dirs) {
+      const f = join(d, `${txHash.toLowerCase()}.bin`);
+      if (existsSync(f)) return new Uint8Array(readFileSync(f));
     }
-  }
-  return out;
+    return null;
+  };
 }
 
-/** Was this row decided from a store body's content? A row whose body was never used is not. */
-export function decidedFromStoreBody(row) {
-  return row?.bodySource === 'store' && row.bodyRetained !== false
-    && row.outcome !== 'pruned' && row.outcome !== 'not-attempted';
+/** A store fetch for `base/<path>/txs/<txHash>.bin`: no redirects, bounded, 3 tries on transport. */
+export function storeBodyFetcher(base, storePath) {
+  return async (txHash) => {
+    const url = `${base.replace(/\/+$/, '')}/${storePath}/txs/${txHash.toLowerCase()}.bin`;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const r = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(60_000) });
+        if (r.status === 200) return new Uint8Array(await r.arrayBuffer());
+        if (r.status !== 429 && r.status < 500) return null;
+        throw new Error(`HTTP ${r.status}`);
+      } catch (err) {
+        if (attempt >= 3) return null;
+        await new Promise((res) => setTimeout(res, 2000 * attempt));
+      }
+    }
+  };
 }
 
-/** Refuse, by name, unless every row decided from a store body has a MATCH marker. */
-export function assertStoreBodyRowsRechecked(rows, rechecks) {
-  const unchecked = rows.filter((r) => decidedFromStoreBody(r)
-    && rechecks?.get(String(r.txHash).toLowerCase())?.verdict !== 'MATCH');
-  if (unchecked.length) throw new BodyRecheckMissing(unchecked);
+/**
+ * Verify every store-body row's bytes; throw BodyRecheckMissing naming each that fails.
+ * `verify` is null when no runtime was given: then every store-body row fails, so the default is
+ * refusal. Retained bytes are preferred; a row without them is fetched.
+ */
+export async function assertStoreBodiesVerify(rows, { verify, readRetained = () => null, fetchBody = null, concurrency = 8 } = {}) {
+  const todo = storeBodyRows(rows);
+  const failures = [];
+  let next = 0;
+  const worker = async () => {
+    while (next < todo.length) {
+      const r = todo[next++];
+      if (verify === null || verify === undefined) { failures.push({ ...r, why: 'no verifier (no --runtime)' }); continue; }
+      let bytes = readRetained(r.txHash);
+      if (bytes === null && fetchBody) bytes = await fetchBody(r.txHash);
+      if (bytes === null) { failures.push({ ...r, why: 'body unavailable' }); continue; }
+      try { await verify(r.txHash, bytes); }
+      catch (err) { failures.push({ ...r, why: err?.outcome ?? err?.name ?? 'refused' }); }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, concurrency) }, worker));
+  if (failures.length) throw new BodyRecheckMissing(failures.sort((a, b) => a.blockNumber - b.blockNumber));
+  return todo.length;
 }

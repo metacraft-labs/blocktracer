@@ -51,7 +51,9 @@ import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
 import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused, awaitsRedecision,
   pendingRedecision }
   from './lib/redecided-set.mjs';
-import { readRecheckMarkers, assertStoreBodyRowsRechecked } from './lib/body-recheck.mjs';
+import { assertStoreBodiesVerify, loadRuntimeVerifier, retainedBodyReader, storeBodyFetcher }
+  from './lib/body-recheck.mjs';
+import { storeUrlRefusal } from './lib/aztec-network-config.mjs';
 import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason,
   retiredRows, formatForGrownSnapshot, settleHeldFormat, assertWritableSnapshot }
   from './lib/snapshot-format.mjs';
@@ -169,7 +171,7 @@ export function assertContiguous(blocks) {
  * @returns {{snapshot: object, copies: Array<[string,string]>, manifest: object}}
  */
 export function computeDelta({ follower, history = null, redecided = [], mirrorDir, instance,
-                               fromBlock = 0, base = null, slug = '', rechecks = null }) {
+                               fromBlock = 0, base = null, slug = '' }) {
   const histories = (Array.isArray(history) ? history : history ? [history] : []);
   for (const hs of histories) assertSameRollup(hs, follower, 'history and follower disagree');
 
@@ -338,9 +340,6 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     .sort((a, b) => b.number - a.number);
   assertContiguous(new Map(keptBlocks.map((b) => [b.number, b])));
   const keptRows = rows.filter((t) => t.blockNumber <= readyTo);
-  // A row decided from a store body is published only with an accepted MATCH recheck marker
-  // (lib/body-recheck.mjs). No markers given means none: such rows refuse the delta, by name.
-  assertStoreBodyRowsRechecked(keptRows, rechecks);
   const keptHashes = new Set(keptRows.map((t) => t.txHash));
   const keptCopies = copies.filter(([, rel]) => {
     const h = rel.replace(/^(ct|sources)\//, '').replace(/\.(ct|json)$/, '');
@@ -404,6 +403,17 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     changed: head !== baseHead,
   };
   return { snapshot, copies: keptCopies, manifest };
+}
+
+/**
+ * Write a delta, but only after every row decided from a store body has had its bytes verified
+ * HERE, by the pinned runtime's verifier (lib/body-recheck.mjs). This is the only writer of a
+ * delta. `gate.verify` null (no runtime) refuses every such row, so the default is refusal.
+ */
+export async function publishDelta(outDir, d, gate) {
+  const verified = await assertStoreBodiesVerify(d.snapshot.transactions, gate);
+  writeDelta(outDir, d);
+  return verified;
 }
 
 function writeDelta(outDir, { snapshot, copies, manifest }) {
@@ -508,13 +518,21 @@ function loadFollower(dir) {
   return s;
 }
 
-export function main(argv) {
+export async function main(argv) {
   const [cmd, ...rest] = argv;
   const a = parseArgs(rest);
   if (cmd === 'delta') {
     if (!a.snapshot || !a.mirror || !a.instance || !a.out) {
       console.error('usage: delta --snapshot DIR --mirror DIR --instance I --out DIR '
-        + '[--history DIR]... [--redecided DIR]... [--recheck FILE]... [--from-block N] [--base MANIFEST]');
+        + '[--history DIR]... [--redecided DIR]... [--runtime DIR] [--bodies DIR]... [--store-base URL] '
+        + '[--from-block N] [--base MANIFEST]');
+      return 2;
+    }
+    if (rest.includes('--recheck')) {
+      // Marker files were accepted once; a file says what its writer chose. Only bytes verified
+      // here count, so a marker is refused outright rather than silently ignored.
+      console.error('site-publish: --recheck is not accepted: store bodies are verified at publish '
+        + '(--runtime, --bodies, --store-base), and no marker file counts as evidence');
       return 2;
     }
     const follower = loadFollower(a.snapshot);
@@ -524,12 +542,24 @@ export function main(argv) {
       ? historyDirs.map((dir) => readSealedHistory(dir).snap) : null;
     const redecided = repeated(rest, '--redecided').map((dir) => readSealedRedecidedSet(dir));
     const base = a.base && existsSync(a.base) ? readJson(a.base) : null;
-    const rechecks = readRecheckMarkers(repeated(rest, '--recheck'));
     const d = computeDelta({ follower, history, redecided, mirrorDir: a.mirror,
                              instance: a.instance,
                              fromBlock: Number(a['from-block'] ?? 0), base,
-                             slug: typeof a.slug === 'string' ? a.slug : '', rechecks });
-    writeDelta(a.out, d);
+                             slug: typeof a.slug === 'string' ? a.slug : '' });
+    // Store bodies: the producers' retained copies first (the follower's and each set's
+    // `bodies/`, plus any --bodies), then the store itself when --store-base is given.
+    const bodyDirs = [join(a.snapshot, 'bodies'), ...historyDirs.map((x) => join(x, 'bodies')),
+      ...repeated(rest, '--redecided').map((x) => join(x, 'bodies')), ...repeated(rest, '--bodies')];
+    let fetchBody = null;
+    if (typeof a['store-base'] === 'string') {
+      const why = storeUrlRefusal(a['store-base']);
+      if (why) { console.error(`site-publish: --store-base refused: ${why}`); return 2; }
+      const p = follower.provenance ?? {};
+      const storePath = `aztec-${p.l1ChainId}-${p.rollupVersion}-${String(p.rollupAddress).toLowerCase()}`;
+      fetchBody = storeBodyFetcher(a['store-base'], storePath);
+    }
+    const verify = typeof a.runtime === 'string' ? await loadRuntimeVerifier(a.runtime) : null;
+    await publishDelta(a.out, d, { verify, readRetained: retainedBodyReader(bodyDirs), fetchBody });
     console.log(JSON.stringify({ ...d.manifest, newTransactions: d.manifest.newTransactions.length,
                                  newBlocks: d.manifest.newBlocks.length,
                                  redecided: d.manifest.redecided.length }));
@@ -554,7 +584,7 @@ export function main(argv) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   try {
-    process.exit(main(process.argv.slice(2)));
+    process.exit(await main(process.argv.slice(2)));
   } catch (e) {
     console.error(`site-publish: ${e.name}: ${e.message}`);
     process.exit(e.exitCode ?? 1);

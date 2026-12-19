@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 309 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 159 + 47 + 15 + 36 + 24 + 134 + 25 + 15 + 34 + 163 + 24 + 9 = 2073 counted assertions —
+# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 309 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 159 + 47 + 15 + 36 + 24 + 134 + 25 + 15 + 34 + 169 + 24 + 9 = 2079 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -1244,6 +1244,13 @@ chain-replay-range from to runtime node avm ctwriter *ARGS:
 #     just body-proxy-selftest ../aztec-avm-runtime
 body-proxy-selftest runtime:
     node tools/chain/body-proxy-selftest.mjs --runtime {{runtime}}
+
+# The publish gate against the REAL verifier (`txResultFromBody` in the runtime). Not in
+# `chain-selftest` for the reason above: it needs the runtime's `replay/node_modules`.
+#
+#     just body-recheck-selftest ../aztec-avm-runtime
+body-recheck-selftest runtime:
+    node tools/chain/body-recheck-selftest.mjs --runtime {{runtime}}
 
 # ── is a range ledger's coverage actually contiguous ────────────────────────
 #

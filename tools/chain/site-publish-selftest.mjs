@@ -24,8 +24,8 @@ import { spawnSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
-import { computeDelta as computeDeltaGated, auditTree, readSealedHistory, InputRefused } from './site-publish.mjs';
-import { readRecheckMarkers, ACCEPTED_RECHECKERS, BodyRecheckMissing } from './lib/body-recheck.mjs';
+import { computeDelta, publishDelta, auditTree, readSealedHistory, InputRefused } from './site-publish.mjs';
+import { BodyRecheckMissing, retainedBodyReader } from './lib/body-recheck.mjs';
 import { sealRedecidedSet, readSealedRedecidedSet, RedecidedSetRefused, REDECIDED_FORMAT,
   admitWhenLoadBelow, admissionOpen, parseMaxLoad5, leavePending }
   from './lib/redecided-set.mjs';
@@ -52,11 +52,6 @@ const tmp = mkdtempSync(join(tmpdir(), 'site-publish-selftest-'));
 const h = (n) => `0x${String(n).padStart(64, '0')}`;
 const prov = { kind: 'live-capture', chain: 'aztec-testnet', l1ChainId: '11155111',
                rollupVersion: '679261766', rollupAddress: '0x1f435a7f' };
-// THE ARMS BELOW TEST WHAT A DELTA PUBLISHES, not the recheck gate, so they run with every
-// store-body row marked rechecked. The gate's own arms (`a store-body row is published only
-// with a recheck marker`) call `computeDeltaGated` with real markers.
-const ANY_MATCH = { get: () => ({ verdict: 'MATCH' }) };
-const computeDelta = (o) => computeDeltaGated({ rechecks: ANY_MATCH, ...o });
 
 const block = (n) => ({ number: n, hash: h(1000 + n), archiveRoot: h(2000 + n),
                         parentArchiveRoot: h(2000 + n - 1), transactions: [] });
@@ -565,44 +560,94 @@ test('--max-load5: a value that is not a non-negative number is refused, not rea
      !/--max-load5 must/.test(good.stderr) && /usage: --redecide/.test(good.stderr));
 }
 
-test('a store-body row is published only with a recheck marker from an accepted checker');
+test('a store-body row is published only after its bytes verify at publish');
 {
-  const markerFile = (rows, checker = ACCEPTED_RECHECKERS[0]) => {
-    const f = join(tmp, `recheck-${Math.random().toString(36).slice(2)}.json`);
-    writeFileSync(f, JSON.stringify({ checker, at: '2026-12-19T00:00:00Z', basis: 'refetch', rows }));
-    return f;
+  // A STUB verifier, standing in for the runtime's `txResultFromBody`: it admits exactly the bytes
+  // GOOD[txHash]. The real verifier's own arms (a body for another transaction, a forged label,
+  // trailing bytes) are in body-recheck-selftest.mjs, against the pinned runtime.
+  const GOOD = { [STORE]: Buffer.from('genuine-store'), [STORE_REFUSED]: Buffer.from('genuine-refused') };
+  const verify = async (tx, bytes) => {
+    if (!GOOD[tx] || Buffer.compare(Buffer.from(bytes), GOOD[tx]) !== 0) {
+      throw Object.assign(new Error('refused'), { outcome: 'hash-recomputation-failed' });
+    }
+  };
+  const bodies = (files) => {
+    const d = join(tmp, `bodies-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(d, { recursive: true });
+    for (const [tx, b] of Object.entries(files)) writeFileSync(join(d, `${tx}.bin`), b);
+    return retainedBodyReader([d]);
+  };
+  const outDir = () => join(tmp, `out-${Math.random().toString(36).slice(2)}`);
+  const refusal = async (d, gate) => {
+    const out = outDir();
+    let e = null;
+    try { await publishDelta(out, d, gate); } catch (x) { e = x; }
+    return { e, wrote: existsSync(out) };
   };
   const storeOnly = { ...follower, transactions: [traced(10, NODE, { bodySource: 'node' }), traced(11, STORE, { bodySource: 'store' })] };
-  let e = null;
-  try { computeDeltaGated({ follower: storeOnly, mirrorDir: mirror, instance: 'aztec-testnet' }); } catch (x) { e = x; }
-  ck('without a marker the delta is refused by name, naming the row',
-     e instanceof BodyRecheckMissing && e.message.includes(STORE) && !e.message.includes(NODE));
-  const nodeOnly = { ...follower, transactions: [traced(10, NODE, { bodySource: 'node' })] };
-  const plain = computeDeltaGated({ follower: nodeOnly, mirrorDir: mirror, instance: 'aztec-testnet' });
-  ck('CONTROL: a node-body row passes unchanged, with no marker at all',
-     plain.snapshot.transactions.length === 1 && plain.snapshot.transactions[0].outcome === 'replayed');
-  const ok = readRecheckMarkers([markerFile({ [STORE]: { verdict: 'MATCH' } })]);
-  const d = computeDeltaGated({ follower: storeOnly, mirrorDir: mirror, instance: 'aztec-testnet', rechecks: ok });
-  ck('CONTROL: with a MATCH marker from an accepted checker the row is published',
-     d.snapshot.transactions.some((t) => t.txHash === STORE && t.outcome === 'replayed'));
-  e = null;
-  try {
-    computeDeltaGated({ follower: storeOnly, mirrorDir: mirror, instance: 'aztec-testnet',
-      rechecks: readRecheckMarkers([markerFile({ [STORE]: { verdict: 'MATCH' } }, 'f'.repeat(64))]) });
-  } catch (x) { e = x; }
-  ck('a marker from a checker not on the accepted list does not count', e instanceof BodyRecheckMissing);
-  e = null;
-  try {
-    computeDeltaGated({ follower: storeOnly, mirrorDir: mirror, instance: 'aztec-testnet',
-      rechecks: readRecheckMarkers([markerFile({ [STORE]: { verdict: 'MISMATCH' } })]) });
-  } catch (x) { e = x; }
-  ck('a MISMATCH marker is refused', e instanceof BodyRecheckMissing && e.message.includes(STORE));
+  const dStore = computeDelta({ follower: storeOnly, mirrorDir: mirror, instance: 'aztec-testnet' });
+
+  let r = await refusal(dStore, { verify: null });
+  ck('with no verifier the store row is refused by name and NOTHING is written',
+     r.e instanceof BodyRecheckMissing && r.e.message.includes(STORE) && !r.e.message.includes(NODE) && !r.wrote);
+  const dNode = computeDelta({ follower: { ...follower, transactions: [traced(10, NODE, { bodySource: 'node' })] },
+                               mirrorDir: mirror, instance: 'aztec-testnet' });
+  let out = outDir();
+  await publishDelta(out, dNode, { verify: null });
+  ck('CONTROL: a node-body row is published with no verifier and no body',
+     existsSync(join(out, 'snap', 'snapshot.json')));
+  out = outDir();
+  await publishDelta(out, dStore, { verify, readRetained: bodies({ [STORE]: GOOD[STORE] }) });
+  ck('CONTROL: a retained body that verifies publishes the row',
+     JSON.parse(readFileSync(join(out, 'snap', 'snapshot.json'), 'utf8')).transactions.some((t) => t.txHash === STORE));
+  r = await refusal(dStore, { verify, readRetained: bodies({ [STORE]: GOOD[STORE_REFUSED] }) });
+  ck('a retained body that is another transaction\'s is refused, and nothing is written',
+     r.e instanceof BodyRecheckMissing && r.e.message.includes('hash-recomputation-failed') && !r.wrote);
+  r = await refusal(dStore, { verify, readRetained: bodies({}) });
+  ck('a row with no body to read and no store to fetch from is refused as unavailable',
+     r.e instanceof BodyRecheckMissing && r.e.message.includes('body unavailable'));
+  out = outDir();
+  const fetched = [];
+  await publishDelta(out, dStore, { verify, readRetained: bodies({}),
+    fetchBody: async (tx) => { fetched.push(tx); return GOOD[tx] ?? null; } });
+  ck('CONTROL: without a retained copy the body is fetched, verified, and the row published',
+     fetched.length === 1 && fetched[0] === STORE && existsSync(join(out, 'snap', 'snapshot.json')));
+  r = await refusal(dStore, { verify, readRetained: bodies({ [STORE]: GOOD[STORE_REFUSED] }),
+    fetchBody: async (tx) => GOOD[tx] });
+  ck('a retained copy that fails is NOT rescued by a good fetch: the retained bytes are what was used',
+     r.e instanceof BodyRecheckMissing);
+  // The exemption is by OUTCOME, never by the row's own `bodyRetained` flag.
+  const flagged = { ...follower, transactions: [traced(11, STORE, { bodySource: 'store', bodyRetained: false })] };
+  r = await refusal(computeDelta({ follower: flagged, mirrorDir: mirror, instance: 'aztec-testnet' }), { verify: null });
+  ck('a replayed store row flagged bodyRetained:false is still verified (the flag exempts nothing)',
+     r.e instanceof BodyRecheckMissing && r.e.message.includes(STORE));
   const prunedStore = { ...follower, transactions: [traced(10, NODE, { bodySource: 'node' }),
     { txHash: STORE, blockNumber: 11, txIndexInBlock: 0, revertCode: 0, outcome: 'pruned',
       reason: 'p', refusalReason: 'not-attempted', bodyRetained: false, bodySource: 'store' }] };
-  const p = computeDeltaGated({ follower: prunedStore, mirrorDir: mirror, instance: 'aztec-testnet' });
-  ck('CONTROL: a store row whose body was never used (pruned) needs no marker',
-     p.snapshot.transactions.some((t) => t.txHash === STORE && t.outcome === 'pruned'));
+  out = outDir();
+  await publishDelta(out, computeDelta({ follower: prunedStore, mirrorDir: mirror, instance: 'aztec-testnet' }), { verify: null });
+  ck('CONTROL: a pruned store row (no body was used) needs no body', existsSync(join(out, 'snap', 'snapshot.json')));
+
+  // The CLI: a hand-written marker carrying the formerly accepted checker id is REFUSED, not honoured.
+  const snapDir = join(tmp, 'gate-follower');
+  mkdirSync(snapDir, { recursive: true });
+  writeFileSync(join(snapDir, 'snapshot.json'), JSON.stringify(storeOnly));
+  const marker = join(tmp, 'gate-marker.json');
+  writeFileSync(marker, JSON.stringify({ checker: 'bd259cb3d1a78805e359df199e089ebdb2824e5c5dbf030968aca5f2d2cc31e2',
+    at: '2026-12-19T00:00:00Z', basis: 'refetch', rows: { [STORE]: { verdict: 'MATCH' } } }));
+  const cliOut = join(tmp, 'gate-cli-out');
+  const cli = (...extra) => spawnSync(process.execPath, [join(here, 'site-publish.mjs'), 'delta',
+    '--snapshot', snapDir, '--mirror', mirror, '--instance', 'aztec-testnet', '--out', cliOut, ...extra],
+    { encoding: 'utf8' });
+  let c = cli('--recheck', marker);
+  ck('CLI: a self-written MATCH marker with the accepted checker id is refused (exit 2), nothing written',
+     c.status === 2 && c.stderr.includes('--recheck is not accepted') && !existsSync(cliOut));
+  c = cli();
+  ck('CLI: with no --runtime the store row refuses the delta by name (exit 65), nothing written',
+     c.status === 65 && c.stderr.includes(STORE) && !existsSync(cliOut));
+  c = cli('--store-base', 'http://127.0.0.1:9/');
+  ck('CLI: a --store-base off the store allow-list is refused (exit 2)',
+     c.status === 2 && c.stderr.includes('allow-list') && !existsSync(cliOut));
 }
 
 test('L3 — the audit reads the TREE against the snapshots as they lie on disk');
@@ -965,7 +1010,7 @@ rmSync(tmp, { recursive: true, force: true });
 // and, for the L6 `@3` hold, the join's `@3` -> `@4` exit with its control (+1), and two mutants
 // (+2): the settle removed (the writer gate must refuse) and settle and gate removed (the exit
 // arm must redden).
-const BASE_ARMS = 163;
+const BASE_ARMS = 169;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
