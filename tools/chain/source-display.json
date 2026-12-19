@@ -1,0 +1,28 @@
+{
+  "_comment": [
+    "WHICH RESOLVED ARTIFACTS MAY HAVE THEIR SOURCE AND DEBUG INFORMATION SHOWN.",
+    "",
+    "Read at compile time by src/blocktracer/chain/source_display.nim, which the ingest and the",
+    "validator both use. It is data and not code for the reason snapshot-contract.json is: the",
+    "reader names no chain, so the one rule that is about one ecosystem's packages lives here.",
+    "",
+    "A resolved contract artifact is checked against the chain's record of it: its bytecode, its",
+    "artifact hash and its class id. Until a rebuild of the contract can tie its source text and",
+    "debug information to the code (Source-Resolution",
+    "§4.0, §4.4), they are shown only when the artifact is a release of a package below, at ONE",
+    "exact version: the provider string is `<prefix><version>` or `<prefix><version> <contract>`,",
+    "and the version is a full semantic version (MAJOR.MINOR.PATCH, an optional pre-release and",
+    "build part), never a range, a wildcard or a tag. Every other provider, and a missing one,",
+    "gets the bytecode-level view: no source bundle and no source positions are published.",
+    "",
+    "`recorders` scopes the rule: it applies to the captures whose `provenance.recorder.id` is",
+    "listed, which are the captures whose artifacts these packages can resolve. Other recorders'",
+    "bundles are not resolved artifacts of these packages and are not judged here."
+  ],
+  "format": "blocktracer/source-display@1",
+  "recorders": ["aztec-avm"],
+  "packages": [
+    {"prefix": "npm:@aztec/protocol-contracts@"},
+    {"prefix": "npm:@aztec-labs/protocol-contracts@"}
+  ]
+}

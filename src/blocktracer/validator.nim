@@ -23,6 +23,7 @@ import ./contract/[model, version, ids, searchidx, entrypage, chain_profile]
 import ./publish/encoding
 import ./chain/refusal_reasons
 import ./chain/contract_rules
+import ./chain/source_display
 
 type
   ValidationFinding* = object
@@ -89,6 +90,9 @@ type
     profiles: Table[string, ChainProfile]
       ## chain -> what that chain DECLARES about its history, its ordering and
       ## its instruction set, read out of the same row. See `profileFor`.
+    syntheticGeneration: bool
+      ## Whether the generation being walked declares `provenance.kind: synthetic`
+      ## in its summary. See `checkGeneration`.
     # Entities reached during the current generation's walk, so the render layer
     # (entry pages) and the /idx/** search indices can be checked for completeness:
     # every walked entity MUST have a page and MUST be resolvable in the hash index.
@@ -196,6 +200,22 @@ proc checkSourceBundles(v: var Validator, mrel, chain: string, m: JsonNode) =
       continue
     if bundle{"codeHash"}.getStr != codeHash:
       v.err(bundleRel, "bundle codeHash disagrees with the path it is published at")
+    # SOURCE IS PUBLISHED ONLY FOR A PINNED PACKAGE RELEASE (`chain/source_display`):
+    # for a recorder the rule applies to, a bundle whose provider is anything else is
+    # a source claim the chain does not back, and the tree carrying it is refused.
+    # THE ONE EXEMPTION is the synthetic demo chain's own fixture bundles: the
+    # generation must declare itself synthetic AND the bundle must name the demo
+    # generator's provider exactly, so neither fact alone exempts a bundle.
+    let recorderId = m{"recorder"}{"id"}.getStr
+    let provider = bundle{"provider"}.getStr
+    let syntheticFixture =
+      v.syntheticGeneration and provider == SyntheticFixtureProvider
+    if not syntheticFixture and sourceDisplayApplies(recorderId) and
+       not sourceDisplayAdmits(provider):
+      v.err(bundleRel, "source bundle for code hash '" & codeHash & "' is published " &
+            "from provider '" & bundle{"provider"}.getStr & "', which is not a " &
+            "pinned release of a package tools/chain/source-display.json lists; " &
+            "its class must be shown at the bytecode level")
     # A bundle with no sources would satisfy every structural check and still be
     # useless, so require at least one source file.
     let srcs = bundle{"sources"}
@@ -989,7 +1009,13 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
   if maps == nil:
     v.err(rrel, "missing 'maps' — generation root must reference every derived map")
     return
-  discard v.loadJson(maps{"summary"}.getStr)
+  let summary = v.loadJson(maps{"summary"}.getStr)
+  # WHETHER THIS GENERATION DECLARES ITSELF SYNTHETIC, read from its own summary (the
+  # declaration every page renders). The source-display rule below judges resolved
+  # artifacts of a real chain; a synthetic generation's bundles are the fixture
+  # program its producer compiled itself, not an artifact any package distributed.
+  v.syntheticGeneration = summary != nil and summary.kind == JObject and
+    summary{"provenance"}{"kind"}.getStr == "synthetic"
   # height epochs
   for p in maps{"height"}.getElems: discard v.loadJson(p.getStr)
   # txstate epoch shards, keyed by epoch for `checkTransaction`

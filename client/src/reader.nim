@@ -277,6 +277,12 @@ type
     resolved*: int           ## how many of them resolved an artifact
     corroboration*: SourceCorroboration
     origins*: seq[string]    ## the distinct distributors named, sorted
+    withheld*: int
+      ## How many RESOLVED contracts are shown at the bytecode level anyway, because
+      ## the tree does not mark their source `sourceShown` (`ingest.nim` publishes it
+      ## only for an artifact from a pinned package release; `chain/source_display`).
+      ## A resolved entry written before the member existed counts here too, so an
+      ## older tree never gains a source claim it did not earn.
     positioned*: bool
       ## WHETHER THIS RECORDING CAN SHOW THE SOURCE IT RESOLVED, which is a
       ## SEPARATE QUESTION from whether the source resolved and became a
@@ -909,6 +915,7 @@ proc sourceCoverage*(native: JsonNode): SourceCoverageView =
   for a in artifacts:
     if not a{"resolved"}.getBool: continue
     inc result.resolved
+    if not a{"sourceShown"}.getBool: inc result.withheld
     if not a{"measuredPostHoc"}.getBool: everyResolvedIsPostHoc = false
     let origin = a{"origin"}.getStr
     if origin.len > 0 and origin notin result.origins:

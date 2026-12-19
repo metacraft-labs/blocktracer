@@ -98,6 +98,7 @@ import ../publish/encoding
 import ./refusal_reasons
 import ./snapshot_format
 import ./contract_rules
+import ./source_display
 
 const MonthNames = ["January", "February", "March", "April", "May", "June",
                     "July", "August", "September", "October", "November",
@@ -2309,6 +2310,16 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           "resolved": a{"resolved"}.getBool,
           "origin": orNull(a{"origin"}),
           "corroboration": orNull(a{"corroboration"}),
+          # WHETHER THIS CLASS'S SOURCE MAY BE SHOWN, decided here and published so
+          # the badge folds the same answer the bundle gate below applies. The
+          # artifact's bytecode, artifact hash and class id were proved; its source
+          # text and debug information were not, so they are shown only for an
+          # artifact from a pinned release of a package `source_display` lists.
+          # Absent on a tree written before this member, which a reader reads as
+          # false.
+          "sourceShown": %(a{"resolved"}.getBool and
+                           (not sourceDisplayApplies(recorderId) or
+                            sourceDisplayAdmits(a{"origin"}.getStr))),
           "measuredPostHoc": %isPostHoc}
 
     # THE MEASUREMENT, AND IT DEFAULTS TO FALSE.
@@ -2687,6 +2698,15 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # So both halves of the disagreement raise, in the same style as the
       # zero-byte-container refusal above.
       var bundles = newJObject()
+      # HOW MANY BUNDLES THE CAPTURE OFFERED AND THIS READER WITHHELD, because a
+      # position stream points into the files of the bundles beside it: when every
+      # bundle offered was withheld, the positions are not published either, and the
+      # recording is shown at the bytecode level.
+      var withheldBundles = 0
+      # THE FILE PATHS OF THE WITHHELD BUNDLES, so a step the position stream places in
+      # one of them is published unpositioned rather than pointing at text no bundle
+      # beside it carries (the mixed case, where some bundles are published).
+      var withheldPaths: seq[string]
       # THE LANGUAGES THIS ROW'S BUNDLES STATE, collected as they are published.
       # The manifest used to name one constant language for every source-level
       # recording of every chain; it now names exactly the distinct languages the
@@ -2879,6 +2899,17 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
             "shape": orNull(b{"shape"}),
             "corroboration": orNull(b{"corroboration"}),
             "agreeingDistributors": agreeing}
+          # THE SOURCE IS SHOWN ONLY FOR A PINNED PACKAGE RELEASE (`source_display`).
+          # A bundle from any other provider, or from none, is withheld: the class
+          # keeps its bytecode-level view and nothing under `/src` names it. Checked
+          # after the refusals above, so a malformed bundle is still refused by name,
+          # and before its language is collected, so the manifest names only the
+          # languages of the bundles it points at.
+          if sourceDisplayApplies(recorderId) and
+             not sourceDisplayAdmits(b{"origin"}.getStr):
+            inc withheldBundles
+            for f in files: withheldPaths.add f.path
+            continue
           let bundleLang = b{"language"}.getStr
           if bundleLang.len > 0 and bundleLang notin bundleLanguages:
             bundleLanguages.add bundleLang
@@ -2962,6 +2993,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # proved against the chain's commitment to the class — `resolve-frozen-artifacts.mjs`
       # does the join with the recorder's own `ContractSourceMap`. `sourceLevel` is
       # untouched by it and stays what the capture measured.
+      # THE STREAM IS CHECKED EITHER WAY, so a malformed one is refused by name, and
+      # PUBLISHED only when it has text to point into: a capture whose every bundle
+      # was withheld above is shown at the bytecode level.
+      let positionsWithheld = withheldBundles > 0 and bundles.len == 0
       if posSource != nil:
         let pos = posSource
         # THE STREAM'S OWN SCHEMA TOKEN, REPUBLISHED RATHER THAN CHOSEN. This was
@@ -2999,7 +3034,41 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
               "' column of " & (if a == nil: "nothing" else: $a.len) &
               " against " & $declared & " steps; a partial column would mark " &
               "rows it was never measured for")
-        cfg.writeJson(dir / "positions.json", %*{
+        # A STEP PLACED IN A WITHHELD BUNDLE'S FILE IS PUBLISHED UNPOSITIONED (`null`,
+        # the stream's own word for it), so no published coordinate names a file the
+        # tree does not carry. The `paths` table keeps its indices.
+        # `{}`, not `[]`: §5 records the three columns as optional reads, and the loop
+        # above has already refused a stream where any of them is absent or short.
+        var pathIdCol = pos{"pathId"}
+        var lineCol = pos{"line"}
+        var columnCol = pos{"column"}
+        var positionedCount = orNull(pos{"positioned"})
+        if withheldPaths.len > 0 and not positionsWithheld:
+          var kept = 0
+          let paths = pos{"paths"}
+          let ids = pathIdCol.getElems
+          let lines = lineCol.getElems
+          let cols = columnCol.getElems
+          pathIdCol = newJArray()
+          lineCol = newJArray()
+          columnCol = newJArray()
+          for i in 0 ..< declared:
+            let id = ids[i]
+            let inWithheld =
+              id.kind == JInt and paths != nil and paths.kind == JArray and
+              id.getInt >= 0 and id.getInt < paths.len and
+              paths.getElems[id.getInt].getStr in withheldPaths
+            if inWithheld:
+              pathIdCol.add newJNull()
+              lineCol.add newJNull()
+              columnCol.add newJNull()
+            else:
+              if id.kind != JNull: inc kept
+              pathIdCol.add id
+              lineCol.add lines[i]
+              columnCol.add cols[i]
+          if positionedCount.kind == JInt: positionedCount = %kept
+        if not positionsWithheld: cfg.writeJson(dir / "positions.json", %*{
           "schema": posSchema,
           "tx": txHash,
           "steps": carried,
@@ -3013,7 +3082,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           # two were `provenance.l1ChainId` (a `KeyError`) and `execSelectors[-1]`
           # (an `IndexDefect`, which is not even catchable). The three required
           # columns below are checked for nil directly above, so they cannot be one.
-          "positioned": orNull(pos{"positioned"}),
+          "positioned": positionedCount,
           # THE ARTIFACT'S RUNG BESIDE THE RECORDING'S, because they differ here and the
           # difference is the whole finding: the artifact maps every pc it keys, and this
           # recording walks 22 the artifact does not key.
@@ -3022,17 +3091,14 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           "measuredAt": (if posIsPostHoc and postHocMeasuredAt.len > 0:
                            %postHocMeasuredAt else: newJNull()),
           "paths": orNull(pos{"paths"}),
-          # `orNull` ON THE THREE REQUIRED COLUMNS TOO, and not because they can be
-          # nil here — the loop 30 lines above RAISES when any of the three is absent,
-          # not an array, or the wrong length, so a nil cannot reach this construction
-          # and `orNull` of a non-nil node is the node. It is the uniform form because
-          # the rule is a SHAPE rule: a bare `{}` in a `%*` value position is the
-          # nil-access family, `tools/chain/lib/reader-contract.mjs` bans it over
-          # `src/**/*.nim`, and a ban with three sites reading "this one is fine, we
-          # checked" is a ban with three places to be wrong about that later.
-          "pathId": orNull(pos{"pathId"}),
-          "line": orNull(pos{"line"}),
-          "column": orNull(pos{"column"})})
+          # THE THREE REQUIRED COLUMNS, as read above with `[]` (the loop above RAISES
+          # when any of the three is absent, not an array, or the wrong length, so none
+          # is nil here) and with the steps placed in a withheld bundle's file nulled.
+          # No bare `{}` reaches this `%*` value position, which is the nil-access
+          # shape `tools/chain/lib/reader-contract.mjs` bans over `src/**/*.nim`.
+          "pathId": pathIdCol,
+          "line": lineCol,
+          "column": columnCol})
 
       # ---- CALL FRAMES: what called what ------------------------------------
       #

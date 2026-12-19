@@ -63,6 +63,7 @@ import std/[unittest, os, json, strutils, sequtils, algorithm, sha1, tables]
 import ../src/blocktracer/chain/ingest
 import ../src/blocktracer/chain/snapshot_format
 import ../src/blocktracer/chain/contract_rules
+import ../src/blocktracer/chain/source_display
 # The CODEC, for the one rule whose subject is an already-encoded container.
 import ../src/blocktracer/publish/encoding
 import ../src/blocktracer/validator
@@ -2872,3 +2873,256 @@ suite "`@4` refuses a `not-first-in-block` row by name; `@1`–`@3` read it whol
 
   # 1 policy test × 7, 3 refusal arms × 5, 3 controls × 3, the held capture × 3.
   expectCount(7 + 3 * 5 + 3 * 3 + 3)
+
+# ───────────────────────────────────────────────────────────────────────────
+# SOURCE IS SHOWN ONLY FOR A CLASS RESOLVED FROM A PINNED RELEASE OF THE PROTOCOL
+# CONTRACTS PACKAGE (tools/chain/source-display.json).
+#
+# A chain binds the bytecode it ran, and a resolved artifact is proved against that
+# bytecode, its artifact hash and its class id. Until a rebuild can tie its source text
+# and debug information to the code, they are
+# shown only when the artifact came from a release of the package the recorder's own
+# lockfile pins: the provider must name that package and one exact version. Any other
+# provider — an explorer, an upload, a version range or tag, or none at all — gets the
+# bytecode-level view: no source bundle, no source positions.
+#
+# THE SUBJECT IS THE COMMITTED `aztec-testnet-frames` CAPTURE, whose one positioned
+# transaction carries the 32 real FeeJuice files from
+# `npm:@aztec/protocol-contracts@5.3.0-nightly.20260819`. Each case edits only the
+# provider string, in the bundle and in the row's artifact entry, which is the one
+# thing the rule reads.
+#
+# NO MOCKS: the real `ingestSnapshot` and the real validator, over the real capture,
+# on a real temporary directory.
+
+const
+  ShownClass = "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4"
+  ShownChain = "aztec-testnet-frames"
+
+proc withProvider(dir: string, provider: string, present = true) =
+  ## Set the class's provider, in the bundle and in the row's artifact entry, or drop it.
+  let sp = dir / "sources" / (PositionedTx & ".json")
+  var doc = parseJson(readFile(sp))
+  for b in doc["bundles"]:
+    if b{"codeHash"}.getStr != ShownClass: continue
+    if present: b["origin"] = %provider else: b.delete("origin")
+  writeFile(sp, $doc)
+  let snapPath = dir / "snapshot.json"
+  var snap = parseJson(readFile(snapPath))
+  for t in snap["transactions"]:
+    if t{"txHash"}.getStr != PositionedTx: continue
+    for a in t["artifacts"]:
+      if a{"contractClassId"}.getStr != ShownClass: continue
+      if present: a["origin"] = %provider else: a.delete("origin")
+  writeFile(snapPath, pretty(snap, 1))
+
+type ShownRun = object
+  ok: bool
+  said: string
+  outDir: string
+
+proc ingestWith(tag: string, edit: proc (dir: string)): ShownRun =
+  let inDir = tempOut("shown-in-" & tag)
+  result.outDir = tempOut("shown-out-" & tag)
+  copyCapture(inDir)
+  edit(inDir)
+  try:
+    discard ingestSnapshot(IngestConfig(outDir: result.outDir, snapshotDir: inDir,
+                                        generation: "1", scope: isFull))
+    result.ok = true
+  except CatchableError as e:
+    result.said = e.msg
+  removeDir inDir
+
+proc shownBundleDir(outDir: string): string = outDir / "src" / ShownChain / ShownClass
+
+proc shownManifest(outDir: string): tuple[m: JsonNode, dir: string] =
+  for path in walkDirRec(outDir / "t"):
+    if path.extractFilename != "manifest.json": continue
+    let m = parseJson(readFile(path))
+    if m{"tx"}.getStr == PositionedTx: return (m, path.parentDir)
+  (nil, "")
+
+proc shownArtifact(outDir: string): JsonNode =
+  for path in walkDirRec(outDir / "d" / ShownChain / "tx"):
+    if path.extractFilename != PositionedTx & ".json": continue
+    let arts = parseJson(readFile(path)){"native"}{"replay"}{"artifacts"}
+    if arts == nil or arts.kind != JArray: return nil
+    for a in arts:
+      if a{"contractClassId"}.getStr == ShownClass: return a
+  nil
+
+proc sourceFindings(outDir: string): seq[string] =
+  for f in validateTreeFindings(outDir):
+    if ("src/" & ShownChain & "/" & ShownClass) in f.context or ShownClass in f.message:
+      result.add f.errorLine
+
+template expectShown(r: ShownRun, shown: bool) =
+  if not r.ok: checkpoint("refused: " & r.said)
+  ck r.ok
+  ck dirExists(shownBundleDir(r.outDir)) == shown
+  let (m, mdir) = shownManifest(r.outDir)
+  ck m != nil and m["sourceBundles"].hasKey(ShownClass) == shown
+  ck m != nil and fileExists(mdir / "positions.json") == shown
+  # The manifest names only the languages of the bundles it points at.
+  ck m != nil and (m["execution"]["languages"].len > 0) == shown
+  let a = shownArtifact(r.outDir)
+  # The class still resolved at the bytecode level either way.
+  ck a != nil and a{"resolved"}.getBool
+  ck a != nil and a{"sourceShown"}.getBool == shown
+
+suite "source is shown only for a class resolved from a pinned protocol contracts release":
+  asserted = 0
+
+  for provider in ["npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice",
+                   "npm:@aztec-labs/protocol-contracts@6.0.0 FeeJuice",
+                   "npm:@aztec/protocol-contracts@5.2.0"]:
+    let p = provider
+    test "CONTROL: " & provider & " is shown, and the tree validates":
+      let r = ingestWith("ok", proc (d: string) = withProvider(d, p))
+      defer: removeDir r.outDir
+      expectShown(r, true)
+      let found = sourceFindings(r.outDir)
+      if found.len > 0: checkpoint(found.join("\n"))
+      ck found.len == 0
+
+  for provider in ["aztecscan:https://api.testnet.aztecscan.xyz/l2/artifacts/0x1a57 FeeJuice",
+                   "upload FeeJuice",
+                   "npm:@aztec/protocol-contracts@^5.3.0 FeeJuice",
+                   "npm:@aztec/protocol-contracts@~5.3.0 FeeJuice",
+                   "npm:@aztec/protocol-contracts@5.3.x FeeJuice",
+                   "npm:@aztec/protocol-contracts@latest FeeJuice",
+                   "npm:@aztec/protocol-contracts@ FeeJuice",
+                   "npm:@aztec/protocol-contracts FeeJuice",
+                   "npm:@aztec/protocol-contracts@>=5.3.0 FeeJuice",
+                   "npm:@aztec/protocol-contracts@5.3.0||6.0.0 FeeJuice",
+                   "npm:@aztec/protocol-contracts-fork@5.3.0 FeeJuice",
+                   "npm:@someone/protocol-contracts@5.3.0 FeeJuice",
+                   "  npm:@aztec/protocol-contracts@5.3.0 FeeJuice",
+                   ""]:
+    let p = provider
+    test "provider '" & provider & "' gets the bytecode-level view":
+      let r = ingestWith("no", proc (d: string) = withProvider(d, p))
+      defer: removeDir r.outDir
+      expectShown(r, false)
+
+  test "a class with no provider gets the bytecode-level view":
+    let r = ingestWith("none", proc (d: string) = withProvider(d, "", present = false))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+
+  test "the validator refuses a published bundle whose provider is not a pinned release":
+    let r = ingestWith("v", proc (d: string) = discard)
+    defer: removeDir r.outDir
+    ck r.ok
+    ck sourceFindings(r.outDir).len == 0
+    let cur = parseJson(readFile(shownBundleDir(r.outDir) / "current.json"))
+    let rel = cur["bundle"].getStr
+    var b = parseJson(readFile(r.outDir / rel))
+    b["provider"] = %"aztecscan FeeJuice"
+    writeFile(r.outDir / rel, b.pretty & "\n")
+    let found = sourceFindings(r.outDir)
+    if found.len == 0: checkpoint("the validator accepted it")
+    ck found.len > 0
+
+  test "assertion count":
+    # 3 controls x (7 + 1), 15 withheld cases x 7, the validator arm's 3.
+    expectCount(3 * 8 + 15 * 7 + 3)
+
+# THE PROVIDER PARSER ON ITS OWN, over the edges the ingest cases above do not reach,
+# and the two review findings that came with it: a step placed in a withheld bundle's
+# file is published unpositioned when another bundle of the same row is published, and
+# a generation's own `synthetic` declaration does not exempt a non-fixture provider.
+suite "the pinned-release rule: parser edges, the mixed row, and the synthetic exemption":
+  asserted = 0
+
+  test "the provider parser admits one exact version and at most one identifier":
+    for p in ["npm:@aztec/protocol-contracts@5.3.0",
+              "npm:@aztec/protocol-contracts@5.3.0 FeeJuice",
+              "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice",
+              "npm:@aztec/protocol-contracts@5.0.0-rc.2+build.7 Auth_Registry2",
+              "npm:@aztec-labs/protocol-contracts@0.0.1"]:
+      checkpoint(p)
+      ck sourceDisplayAdmits(p)
+    for p in ["npm:@aztec/protocol-contracts@5.3.0 FeeJuice extra",
+              "npm:@aztec/protocol-contracts@5.3.0  FeeJuice",
+              "npm:@aztec/protocol-contracts@5.3.0 ",
+              "npm:@aztec/protocol-contracts@5.3.0 Fee@Juice",
+              "npm:@aztec/protocol-contracts@5.3.0 Fee-Juice",
+              "npm:@aztec/protocol-contracts@5.3.0 9Fee",
+              "npm:@aztec/protocol-contracts@5.3.0\tFeeJuice",
+              "npm:@aztec/protocol-contracts@5.3.0\nFeeJuice",
+              "npm:@aztec/protocol-contracts@5.3.0 npm:@x/y@1.0.0",
+              "npm:@aztec/protocol-contracts@05.3.0",
+              "npm:@aztec/protocol-contracts@5.3",
+              "npm:@aztec/protocol-contracts@5.3.0.1",
+              "npm:@aztec/protocol-contracts@5.3.0-",
+              "npm:@aztec/protocol-contracts@5.3.0-01",
+              "npm:@aztec/protocol-contracts@5.3.0+",
+              "npm:@aztec/protocol-contracts@5.3.0-rc..1",
+              "npm:@aztec/protocol-contracts@*",
+              "npm:@aztec/protocol-contracts@5.3.0 - 6.0.0",
+              "npm:@aztec/protocol-contracts@v5.3.0",
+              "NPM:@aztec/protocol-contracts@5.3.0",
+              "x npm:@aztec/protocol-contracts@5.3.0"]:
+      checkpoint(p)
+      ck not sourceDisplayAdmits(p)
+
+  test "a withheld bundle's steps are published unpositioned beside a published bundle":
+    const Other = "0x" & "22".repeat(32)
+    let r = ingestWith("mixed", proc (d: string) =
+      withProvider(d, "aztecscan:https://example.invalid/0x1a57 FeeJuice")
+      let sp = d / "sources" / (PositionedTx & ".json")
+      var doc = parseJson(readFile(sp))
+      doc["bundles"].add %*{"codeHash": Other,
+                            "origin": "npm:@aztec/protocol-contracts@5.3.0 Router",
+                            "files": {"/build/router/src/main.nr": "fn main() {}"},
+                            "language": "noir"}
+      writeFile(sp, $doc))
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint("refused: " & r.said)
+    ck r.ok
+    ck not dirExists(shownBundleDir(r.outDir))
+    let (m, mdir) = shownManifest(r.outDir)
+    ck m != nil and not m["sourceBundles"].hasKey(ShownClass)
+    ck m != nil and m["sourceBundles"].hasKey(Other)
+    ck fileExists(mdir / "positions.json")
+    if fileExists(mdir / "positions.json"):
+      let pos = parseJson(readFile(mdir / "positions.json"))
+      # Every step of this capture was placed in a FeeJuice file, so none is left.
+      ck pos["pathId"].getElems.allIt(it.kind == JNull)
+      ck pos["line"].getElems.allIt(it.kind == JNull)
+      ck pos["positioned"].getInt == 0
+      ck pos["pathId"].len == pos["steps"].getInt
+    ck sourceFindings(r.outDir).len == 0
+
+  test "a live tree that declares itself synthetic is still refused a non-pinned bundle":
+    let r = ingestWith("syn", proc (d: string) = discard)
+    defer: removeDir r.outDir
+    ck r.ok
+    let cur = parseJson(readFile(shownBundleDir(r.outDir) / "current.json"))
+    let rel = cur["bundle"].getStr
+    var b = parseJson(readFile(r.outDir / rel))
+    b["provider"] = %"aztecscan FeeJuice"
+    writeFile(r.outDir / rel, b.pretty & "\n")
+    var edited = 0
+    for path in walkDirRec(r.outDir / "d" / ShownChain / "g"):
+      if path.extractFilename != "summary.json": continue
+      var s = parseJson(readFile(path))
+      s["provenance"]["kind"] = %"synthetic"
+      writeFile(path, s.pretty & "\n")
+      inc edited
+    ck edited > 0
+    let found = sourceFindings(r.outDir)
+    if found.len == 0: checkpoint("the validator accepted it")
+    ck found.len > 0
+    # CONTROL: the demo generator's own provider on that synthetic generation is exempt.
+    b["provider"] = %SyntheticFixtureProvider
+    writeFile(r.outDir / rel, b.pretty & "\n")
+    let exempt = sourceFindings(r.outDir)
+    if exempt.len > 0: checkpoint(exempt.join("\n"))
+    ck exempt.len == 0
+
+  test "assertion count":
+    # 5 admitted + 21 refused providers, the mixed row's 10, the synthetic arm's 4.
+    expectCount(5 + 21 + 10 + 4)

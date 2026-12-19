@@ -5579,3 +5579,60 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     #       verdict, both lists non-empty, 1 non-membership for the one retired
     #       chain, and the live list holds the reused slug
     expectCount(10 + 9 + 6 + 3 + 3 + 5)
+
+# ───────────────────────────────────────────────────────────────────────────
+# SUITE 20 — SOURCE IS SHOWN ONLY WHERE THE TREE SAYS IT IS THE PACKAGE'S OWN
+#
+# `ingest.nim` marks each resolved class `sourceShown` when its artifact came from a
+# pinned release of the protocol contracts package (tools/chain/source-display.json),
+# and publishes no source bundle and no positions for any other. The badge and the
+# note fold that marker: a resolved class WITHOUT it is shown at the bytecode level,
+# whatever its recording positioned, and an entry written before the marker existed
+# reads the same way, so an older tree never gains a source claim it did not earn.
+#
+# NO MOCKS: the subjects are `native` objects in exactly the shape `ingest.nim`
+# publishes, folded by the shipping `sourceCoverage` and rendered by the shipping
+# `sourcesState` / `sourcesNote` / `sourcesClass`.
+suite "20 — a class whose source is not the package's own is shown at the bytecode level":
+  asserted = 0
+
+  proc nativeWith(shown: seq[JsonNode]): JsonNode =
+    var arts = newJArray()
+    for i, s in shown:
+      var a = %*{"address": "0x" & $i, "contractClassId": "0xc" & $i, "resolved": true,
+                 "origin": "an explorer FeeJuice", "corroboration": "single-distributor",
+                 "measuredPostHoc": false}
+      if s.kind != JNull: a["sourceShown"] = s
+      arts.add a
+    %*{"replay": {"sourceLevel": true, "stepsPositioned": 86, "stepsUnpositioned": 0,
+                  "artifacts": arts}}
+
+  test "a resolved, positioned class not marked shown does not read as source":
+    for marker in [%false, newJNull()]:
+      let v = sourceCoverage(nativeWith(@[marker]))
+      ck v.state == scAll                   # the bytecode still resolved
+      ck sourcesState(v) != "Sources available"
+      ck sourcesState(v) == "Bytecode only"
+      ck sourcesClass(v) == "muted"
+      let note = sourcesNote(v)
+      ck not note.contains("Source code is shown")
+      ck note.contains("bytecode, artifact hash and class ID match the chain")
+      ck note.contains("not its source code")
+      # Page text rules: no reserved word, no characters the page escaper rewrites.
+      ck not note.toLowerAscii.contains("verified")
+      ck not note.contains("@") and not note.contains("&") and not note.contains("\"")
+
+  test "CONTROL: the same class marked shown reads as source":
+    let v = sourceCoverage(nativeWith(@[%true]))
+    ck sourcesState(v) == "Sources available"
+    ck sourcesNote(v).contains("Source code is shown")
+
+  test "one shown class beside one withheld is partial, counted by what is shown":
+    let v = sourceCoverage(nativeWith(@[%true, %false]))
+    ck v.state == scAll
+    ck sourcesState(v) == "Sources partial"
+    ck sourcesNote(v).contains("Source code is shown for 1 of the 2")
+
+  test "assertion count":
+    # 2 markers x 9, the control's 2, the partial arm's 3.
+    expectCount(2 * 9 + 2 + 3)
