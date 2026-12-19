@@ -103,17 +103,21 @@ import { join, resolve } from 'node:path';
 
 import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers }
   from './lib/replay.mjs';
-import { assertRefusalsAreClosed, refuseNotFirstInBlock,
-         refuseBodyNotSoughtFromStore,
+import { assertRefusalsAreClosed, refuseBodyNotSoughtFromStore,
          chainPublishedNoPublicExecution } from './lib/refusal.mjs';
 import { startBodyProxy, nodeBodyPublicCalls } from './lib/body-proxy.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
-import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat } from './lib/snapshot-format.mjs';
+import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat, assertStatedFacts,
+         assertNoRetiredValues, formatForGrownSnapshot, retiredRows,
+         settleHeldFormat, assertNotNeedlesslyHeld }
+  from './lib/snapshot-format.mjs';
 // §5.3's six facts, stated by the producer that knows them rather than by the reader.
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
-import { reconcileFinalized } from './lib/finality.mjs';
+import { reconcileFinalized, windowCandidates } from './lib/finality.mjs';
+import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
+  from './lib/aztec-network-config.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (name, fallback) => {
@@ -172,13 +176,14 @@ const runtime = arg('runtime');
 // `body-gone` event. When the runtime pin can parse these bodies, recovery begins with
 // no further change here.
 //
-// DERIVED, NEVER PASTED. The base URL comes from `txCollectionFileStoreUrls` in
-// `AztecProtocol/networks`' `network_config.json`; the path segment beneath it is
+// DERIVED, NEVER PASTED. The base URL comes from `txCollectionFileStoreUrls` in the PINNED
+// copy of `AztecProtocol/networks`' `network_config.json` (lib/aztec-network-config.mjs:
+// a vendored file at a recorded commit, hosts allow-listed); the path segment beneath it is
 // computed from THIS node's own `node_getNodeInfo`, so the store location cannot drift
 // onto a deployment the hashes did not come from.
 const network = arg('network', chain === 'aztec-testnet' ? 'testnet' : 'mainnet');
-const configRef = arg('config',
-  'https://raw.githubusercontent.com/AztecProtocol/networks/main/network_config.json');
+const configRef = arg('config', PINNED_NETWORK_CONFIG);
+const allowStoreHosts = allowStoreHostsFromArgv(argv);
 const bodyStore = arg('body-store', '');
 const noBodyStore = flag('no-body-store');
 const replayRps = Math.max(1, Number(arg('replay-rps', 6)));
@@ -265,6 +270,10 @@ const log = (obj) => {
 const heartbeat = (phase, extra = {}) => log({ event: 'heartbeat', phase, ...extra });
 
 // ── the snapshot, loaded or started ──────────────────────────────────────────────────
+// Rows the loaded file already carried with a value `current` prohibits. Only these may carry
+// one when the snapshot is saved; see `loadSnapshot` and `saveSnapshot`.
+const legacyRetired = new Set();
+
 async function loadSnapshot() {
   const p = join(snapDir, 'snapshot.json');
   if (existsSync(p)) {
@@ -284,7 +293,22 @@ async function loadSnapshot() {
     // EXISTING rows do not carry the member is the migration's job, not this tool's — and
     // `assertRefusalsAreClosed` refuses the save, naming the rows, rather than stamping a
     // token over rows that do not meet it.
-    existing.format = SNAPSHOT_FORMAT;
+    //
+    // `@4` (L6) IS STAMPED ONLY OVER A FILE WHOSE ROWS IT ALLOWS. `@4` prohibits
+    // `not-first-in-block`, and a follower snapshot grown since before L6 holds such rows.
+    // They are not rewritten: Chain-Data-Ingestion §6.2 ⑥ replaces them through a re-decided
+    // set and never edits the live snapshot. So that file keeps the newest token that allows
+    // them (`@3`), whose requirements this follower still meets, and every row this follower
+    // ADDS is held to `@4`'s prohibition in `saveSnapshot` all the same.
+    existing.format = formatForGrownSnapshot(existing);
+    if (existing.format !== SNAPSHOT_FORMAT) {
+      const kept = retiredRows(existing, SNAPSHOT_FORMAT);
+      log({ event: 'snapshot-format', format: existing.format, current: SNAPSHOT_FORMAT,
+            retiredRows: kept.length,
+            why: `${kept.length} row(s) written before L6 carry a value ${SNAPSHOT_FORMAT} `
+              + `prohibits; they await re-decision (§6.2 ⑥) and are not rewritten here` });
+    }
+    for (const h of retiredRows(existing, SNAPSHOT_FORMAT)) legacyRetired.add(h.txHash);
     return existing;
   }
   // `@2` for a snapshot this tool STARTS: every untraced row it writes carries a
@@ -316,6 +340,23 @@ async function saveSnapshot(s) {
   // dies instead — an unexplained absence is a defect, not an outcome, and the one thing
   // that must never happen is that it is published and nobody notices.
   assertRefusalsAreClosed(s.transactions);
+  // CPC-7's gate, beside ING-3's and for its reason: `loadSnapshot` stamps the current
+  // token over a snapshot it grows, and from `@3` on that token promises §5.3's facts. A
+  // grown file that lacks one — an older capture this follower did not write — is refused
+  // here, naming each, rather than written under a token whose promise it breaks.
+  assertStatedFacts(s, join(snapDir, 'snapshot.json'));
+  // L6's gate (Data-Contract.md §5.2a, S5-NOT-FIRST-IN-BLOCK-RETIRED). Under the file's own
+  // token, and then for every row this follower ADDED under `current`: a grown file that
+  // kept `@3` for its pre-L6 rows does not let a new `not-first-in-block` row through.
+  //
+  // AND THE `@3` HOLD IS RE-DECIDED AT EVERY SAVE, not only at load: a reorg can drop the
+  // last legacy row (lib/finality.mjs), and from then on the file is written at `@4`.
+  settleHeldFormat(s);
+  assertNoRetiredValues(s, join(snapDir, 'snapshot.json'));
+  assertNotNeedlesslyHeld(s, join(snapDir, 'snapshot.json'));
+  assertNoRetiredValues({ format: SNAPSHOT_FORMAT,
+                          transactions: s.transactions.filter((t) => !legacyRetired.has(t.txHash)) },
+                        `${join(snapDir, 'snapshot.json')} (rows this follower wrote)`);
   const p = join(snapDir, 'snapshot.json');
   const tmp = `${p}.tmp`;
   await writeFile(tmp, JSON.stringify(s, null, 1) + '\n');
@@ -397,12 +438,11 @@ async function main() {
     let why = '';
     if (!base) {
       try {
-        const res = await fetch(configRef);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        base = (await res.json())?.[network]?.txCollectionFileStoreUrls?.[0] ?? '';
+        // A refused host throws here and leaves the follower node-only: fail closed.
+        base = storeBases(await readNetworkConfig(configRef), network, { allowHosts: allowStoreHosts })[0] ?? '';
         if (!base) why = `${configRef} declares no txCollectionFileStoreUrls for ${network}`;
       } catch (e) {
-        why = `could not read ${configRef}: ${e.message}`;
+        why = `could not use ${configRef}: ${e.message}`;
       }
     }
     let basePath = '';
@@ -539,23 +579,19 @@ async function main() {
       const mana = String(head.header.totalManaUsed);
       if (/^0x0*$/.test(mana)) continue;
       const full = await rpc('node_getBlock', [n, { includeTransactions: true }]);
-      for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
-        if (seen.has(eff.txHash)) continue;
-        // Only the first transaction in a block can be re-executed from published data:
-        // replaying transaction k needs the state after k-1 and the node does not serve
-        // intra-block intermediate state. This is the runtime's constraint, not ours.
-        if (i !== 0) {
-          candidates.push({ txHash: eff.txHash, blockNumber: n, txIndexInBlock: i,
-                            revertCode: eff.revertCode, transactionFee: eff.transactionFee,
-                            skip: 'not-first-in-block' });
-          continue;
-        }
-        candidates.push({ txHash: eff.txHash, blockNumber: n, txIndexInBlock: i,
-                          revertCode: eff.revertCode, transactionFee: eff.transactionFee });
-      }
+      // EVERY TRANSACTION OF THE BLOCK, IN INDEX ORDER (Aztec-Live-Chain-Replay L6). This
+      // skipped index > 0 as `not-first-in-block`, because the runtime could replay only the
+      // first transaction against the parent state. The runtime now builds the state
+      // transaction k saw from the parent state and the published effects of 0..k-1 (the
+      // intra-block overlay, Chain-Data-Ingestion §3.1) and refuses by name where it cannot,
+      // so every transaction is sent to it. Index order within the block is kept: blocks
+      // stay newest first for the window's reason above, and the candidates of one block
+      // stay together and in the order the body lists them. The selection is
+      // `lib/finality.mjs windowCandidates`, so a selftest can drive it.
+      candidates.push(...windowCandidates(n, full, seen));
     }
 
-    const replayable = candidates.filter((c) => !c.skip);
+    const replayable = candidates;
     log({ event: 'poll', n: polls, tip, finalized, windowBlocks: tip - finalized,
           inWindow: candidates.length, candidates: replayable.length,
           caught, completeBlocks: completeBlockCount(snap),
@@ -683,7 +719,8 @@ async function main() {
         bodySource,
         ...(storeOutcome ? { storeOutcome } : {}),
         effectVisible: true,
-        firstInBlock: true,
+        // Every index reaches this line since L6, so the field is the transaction's own.
+        firstInBlock: c.txIndexInBlock === 0,
         capturedAt,
         capturedWindow: { tip, finalized, replayableFrom: finalized + 1, replayableTo: tip },
         // WHICH BUILD RECORDED THIS CONTAINER, stamped on the row that carries it.
@@ -853,21 +890,23 @@ async function main() {
           for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
             row.transactions.push(eff.txHash);
             if (!seen.has(eff.txHash)) {
-              // Seen too late to replay: it is below the window or was not first in its
-              // block. Recorded with the reason, never omitted — the explorer has to be
-              // able to say why a visible transaction has no trace.
-              // Both sentences, and the closed-set reason each carries, come from
-              // `lib/refusal.mjs` — three producers used to spell them three ways.
-              const why = i !== 0
-                ? refuseNotFirstInBlock({ blockNumber: n, txIndexInBlock: i,
-                                          where: 'follow-chain.mjs backfill' })
+              // Seen too late to replay: it is below the window, at any index of its block.
+              // Recorded with the reason, never omitted — the explorer has to be able to
+              // say why a visible transaction has no trace. The sentence, and the
+              // closed-set reason it carries, come from `lib/refusal.mjs`.
+              //
+              // AN INDEX > 0 ROW USED TO BE `refuseNotFirstInBlock` HERE. That member is
+              // retired (L6, `chain-snapshot@4`): the runtime replays any index, so a
+              // transaction this follower did not reach is the run not reaching it,
+              // whatever its index, and it reads the same as an index-0 one.
+              const why =
                 // WAS `refuseBodyUnavailable`, WHICH THIS PRODUCER CANNOT HONESTLY REACH.
                 // That member is durability PERMANENT and its condition needs the file
                 // store to have been asked and to have said no; this follower talks to
                 // the node and to nothing else, so it establishes one clause of two. It
                 // wrote 57 of the 912 committed rows that published the whole claim off
                 // that half. `refuseBodyUnavailable` now throws rather than let it.
-                : refuseBodyNotSoughtFromStore({ blockNumber: n,
+                refuseBodyNotSoughtFromStore({ blockNumber: n,
                     observedAs: 'it was already below the replayable window when this '
                       + 'follower first saw it',
                     where: 'follow-chain.mjs backfill' });

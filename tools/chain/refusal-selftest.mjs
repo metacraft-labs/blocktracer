@@ -46,7 +46,8 @@ import { decideOutcome } from './lib/replay.mjs';
 import { scanVerdict } from './scan-tx-index.mjs';
 import { countsDisagreements, recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT, READABLE_SNAPSHOT_FORMATS, requiresRefusalReason,
-         isReadableSnapshotFormat } from './lib/snapshot-format.mjs';
+         isReadableSnapshotFormat, requiresStatedFacts, assertStatedFacts }
+  from './lib/snapshot-format.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -430,8 +431,10 @@ test('test_unknown_refusal_condition_fails_rather_than_defaults');
      threw(() => assertRefusalsAreClosed(untracedRowOfEveryReason())) === null);
 
   // ── the runtime's open set does NOT leak into ours ──
+  // (This arm named `IntraBlockPredecessorsUnavailable` -> `not-first-in-block` until L6
+  // retired that member; the class's L6 mapping is asserted in the L6 test below.)
   ck('a runtime class the registry classifies maps to its named member',
-     reasonForRuntimeClass('IntraBlockPredecessorsUnavailable') === 'not-first-in-block');
+     reasonForRuntimeClass('MissingContractArtifact') === 'artifact-unresolvable');
   ck('a runtime class it does not classify becomes `runtime-refused`, a MEMBER with its own '
      + 'count — not an unknown reason', reasonForRuntimeClass('SomeClassInventedTomorrow') === 'runtime-refused');
   // `RuntimeCrashed` is the one runtime class that is NOT a refusal. aztec-avm-runtime's
@@ -443,6 +446,24 @@ test('test_unknown_refusal_condition_fails_rather_than_defaults');
   // consumed an L1->L2 message the runtime cannot seed. Its own member, not the fallback.
   ck('the runtime\'s `L1ToL2MessageReadUnanswerable` maps to `l1-to-l2-message-unseedable`',
      reasonForRuntimeClass('L1ToL2MessageReadUnanswerable') === 'l1-to-l2-message-unseedable');
+  // `L1ToL2MessageNotConfirmed` (aztec-avm-runtime l1_to_l2_message_seed.ts): the runtime knew
+  // the tested hash and the node did not confirm it at the tested leaf. The SAME member, and
+  // rule 2b gives it its own sentence naming the message, the leaf and the node's answer.
+  ck('the runtime\'s `L1ToL2MessageNotConfirmed` maps to `l1-to-l2-message-unseedable`',
+     reasonForRuntimeClass('L1ToL2MessageNotConfirmed') === 'l1-to-l2-message-unseedable');
+  {
+    const nc = decideOutcome({ code: 1, out: '', err: nodeThrow('L1ToL2MessageNotConfirmed',
+      'transaction 0x0b (block 108) checked L1->L2 message 0x00ab at leaf index 6970, and the '
+      + 'node places that hash at leaf index 6971, not 6970. An unconfirmed read is REFUSED.') },
+    'ct/k2.ct', false, 0);
+    ck('…and a not-confirmed row is refused under that member, carrying the class as evidence',
+       nc.outcome === 'refused' && nc.refusalReason === 'l1-to-l2-message-unseedable'
+       && nc.refusal === 'L1ToL2MessageNotConfirmed');
+    ck('…and its sentence names the message, the leaf and what the node said',
+       /0x00ab/.test(nc.reason) && /leaf 6970/.test(nc.reason) && /6971/.test(nc.reason));
+    ck('…and it is not the cannot-hold sentence of `L1ToL2MessageReadUnanswerable`',
+       !/cannot hold that message/.test(nc.reason));
+  }
   ck('…and `runtime-refused` is in the set, so it is counted rather than swallowed',
      isRefusalReason('runtime-refused'));
   ck('…and the class name survives as EVIDENCE beside it, so the specific condition is '
@@ -480,9 +501,12 @@ test('test_absent_and_refused_are_not_the_same_statement');
     reason: 'Aztec does not publish the private half of a transaction\'s execution; there is '
       + 'no call structure on chain to record.' };
 
-  // The non-index-0 public half. WE declined it, and the set says why.
-  const publicHalf = { txHash: '0x11', blockNumber: 300, txIndexInBlock: 1,
-    ...refuseNotFirstInBlock({ blockNumber: 300, txIndexInBlock: 1, where: 'selftest' }) };
+  // A public half WE declined, and the set says why. It was a `not-first-in-block` row until
+  // L6 retired that member as permanent; `body-unavailable` is the permanent member a
+  // producer still writes, with the store's own answer that its second clause needs.
+  const publicHalf = { txHash: '0x11', blockNumber: 300, txIndexInBlock: 1, storeOutcome: 'absent',
+    ...refuseBodyUnavailable({ blockNumber: 300, observedAs: 'it was below the window',
+                               storeOutcome: 'absent', where: 'selftest' }) };
 
   ck('the refusal carries a member of the closed set', isRefusalReason(publicHalf.refusalReason));
   ck('the private half carries none — nothing was declined',
@@ -495,7 +519,7 @@ test('test_absent_and_refused_are_not_the_same_statement');
      refusalCounts([privateHalf]).total === 0);
   ck('their sentences are different sentences', privateHalf.reason !== publicHalf.reason);
   ck('the refusal\'s sentence locates the limitation in OUR pipeline',
-     /node does not serve intra-block/.test(publicHalf.reason));
+     /no longer serves/.test(publicHalf.reason));
   ck('the absent sentence locates it in the CHAIN',
      /Aztec does not publish/.test(privateHalf.reason));
   ck('the refusal claims permanence, and the registry — not the prose — decides that',
@@ -1005,14 +1029,20 @@ test('the committed captures are inside the closed set');
 test('the format token says something checkable, and `@1` is read whole');
 {
   ck(`the token this tree writes is ${SNAPSHOT_FORMAT}`,
-     SNAPSHOT_FORMAT === 'blocktracer/chain-snapshot@2');
+     SNAPSHOT_FORMAT === 'blocktracer/chain-snapshot@4');
   // §3: a version the reader does not SUPPORT is refused by name. `@1` is supported, so it
   // is read — and read WHOLE, which is the other half of §5.2's rule. The bump is not a
   // drop of the old format; it is the end of one token meaning two shapes.
   ck('…and `@1` is still readable, so an existing tree is not orphaned',
      isReadableSnapshotFormat('blocktracer/chain-snapshot@1'));
+  // `@3` IS NOW READ (CPC-7), so the planted unknown token is `@4`: a token the reader
+  // came to accept would make the arm below a measurement of nothing.
+  ck('…and `@3` is readable, which is the token this tree writes',
+     isReadableSnapshotFormat('blocktracer/chain-snapshot@3'));
+  // `@4` IS READ TOO (L6), so the planted unknown token is `@5`.
   ck('…and an unknown token is NOT readable, so it is refused by name rather than guessed',
-     !isReadableSnapshotFormat('blocktracer/chain-snapshot@3')
+     isReadableSnapshotFormat('blocktracer/chain-snapshot@4')
+       && !isReadableSnapshotFormat('blocktracer/chain-snapshot@5')
        && !isReadableSnapshotFormat('')
        && !isReadableSnapshotFormat('blocktracer/chain-snapshot'));
   // THE DIFFERENCE BETWEEN THE TWO TOKENS, asserted. A version whose only difference a
@@ -1023,6 +1053,31 @@ test('the format token says something checkable, and `@1` is read whole');
      + 'whole content of the bump',
      requiresRefusalReason('blocktracer/chain-snapshot@2')
        && !requiresRefusalReason('blocktracer/chain-snapshot@1'));
+  // AND `@3`'s, which is §5.3's four facts on top of `@2`'s member (CPC-7).
+  ck('`@3` promises §5.3\'s stated facts and keeps `@2`\'s member; `@2` and `@1` promise '
+     + 'no fact',
+     requiresStatedFacts('blocktracer/chain-snapshot@3')
+       && requiresRefusalReason('blocktracer/chain-snapshot@3')
+       && !requiresStatedFacts('blocktracer/chain-snapshot@2')
+       && !requiresStatedFacts('blocktracer/chain-snapshot@1'));
+  // THE PRODUCER HALF OF THE PROMISE, driven: a writer refuses to put `@3` on a snapshot
+  // short of a fact, naming it — and is silent on `@2`, whose token promises none (the
+  // READER still refuses that one; that half is `tests/tchainsnapshot.nim`'s).
+  {
+    const stated = {
+      provenance: { recorder: { id: 'r', traceSchema: 's/1' }, prestateStrategy: 'p' },
+      transactions: [{ txHash: '0xaa', cost: [{ name: 'fee', used: '1' }] }],
+    };
+    let said = '';
+    try { assertStatedFacts({ ...stated, format: 'blocktracer/chain-snapshot@3' }, 'probe'); }
+    catch (e) { said = e.message; }
+    let quietOnV2 = true;
+    try { assertStatedFacts({ ...stated, format: 'blocktracer/chain-snapshot@2' }, 'probe'); }
+    catch { quietOnV2 = false; }
+    ck('a writer refuses `@3` over a row stating no `executions`, naming the member and the '
+       + 'row, and does not on `@2`',
+       said.includes('transactions[].executions on 0xaa') && quietOnV2);
+  }
   // The Nim reader reads the SAME file, with `staticRead`. Asserted over the source because
   // the two halves of the seam are in different languages and a token closed in one and open
   // in the other is not closed — the reasoning `refusal-reasons.json` already carries.
@@ -1043,11 +1098,22 @@ test('the format token says something checkable, and `@1` is read whole');
   // the token, and it stamps only what it has just proved.
   const migrateSrc = readFileSync(
     new URL('./migrate-refusal-reasons.mjs', import.meta.url), 'utf8');
+  // It stamps `@2` BY NAME since CPC-7 moved `current` to `@3`: this tool earns
+  // `refusalReason` and nothing about §5.3's facts, so stamping `current` would claim a
+  // requirement it never checked.
   ck('the `@1` -> `@2` migration is one command, and it stamps the token only after the '
-     + 'audit is clean',
-     /audit\.problems\.length === 0 && noReason\.length === 0\s*\n?\s*&& snap\.format !== SNAPSHOT_FORMAT/
+     + 'audit is clean — `@2` by name, never `current`',
+     /audit\.problems\.length === 0 && noReason\.length === 0 && needsPromotion/
        .test(migrateSrc)
-       && /snap\.format = SNAPSHOT_FORMAT/.test(migrateSrc));
+       && /snap\.format = REFUSAL_REASON_FORMAT/.test(migrateSrc)
+       && !/snap\.format = SNAPSHOT_FORMAT/.test(migrateSrc));
+  // …and `@2` -> `@3` is the facts migration's, earned the same way: from `@2` only, and
+  // only when nothing is missing — which is what keeps a held-out `@1` subject at `@1`.
+  const factsSrc = readFileSync(new URL('./migrate-chain-facts.mjs', import.meta.url), 'utf8');
+  ck('the `@2` -> `@3` migration stamps only from `@2`, and only when every fact is stated',
+     // `@3` BY NAME since L6 moved `current` to `@4`, for the reason the `@2` stamp is named.
+     /if \(snap\.format === REFUSAL_REASON_FORMAT\) \{\s*const missing = statedFactsMissing\(snap\);\s*if \(missing\.length === 0 && problems === problemsAtStart\) \{[\s\S]{0,300}?snap\.format = STATED_FACTS_FORMAT;/
+       .test(factsSrc) && !/snap\.format = SNAPSHOT_FORMAT/.test(factsSrc));
 }
 
 test('a store that could not be asked is not a body that does not exist');
@@ -1595,6 +1661,9 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     ['watch-chain-selftest.sh', /"\$asserted" -ne (\d+) \]/],
     ['calltrace-fold-selftest.mjs', /asserted !== (\d+)\) \{/],
     ['backfill-bodies-selftest.mjs', /asserted !== (\d+)\) \{/],
+    // In the recipe since 57bb8232 and missing here until it was found by the arm below:
+    // the recipe ran it, and nothing counted it.
+    ['aztec-network-config-selftest.mjs', /^const DECLARED = (\d+);/m],
     ['refusal-selftest.mjs', /^expectCount\((\d+)\);/m],
     ['coverage-contiguity-selftest.mjs', /asserted !== (\d+)\) \{/],
     ['identifier-encoding-selftest.mjs', /asserted !== (\d+)\) \{/],
@@ -1675,6 +1744,9 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // THE FOLLOWER'S FINALITY RE-CHECK, offline (the node is a function). Its EXPECTED is
     // its total, the source mutant included. Issue 2026-12-16 (orphaned reorged blocks).
     ['follower-finality-selftest.mjs', /^const EXPECTED = (\d+);/m],
+    // THE EVM INSTANCE SET AND ITS IDENTITIES, offline, so its `BASE_ARMS` is its total.
+    // Recorder-EVM CXP-EVM-1 (Arbitrum Sepolia declared, 2026-12-18).
+    ['eth-producer-facts-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
   ];
   const terms = [];
   for (const [file, re] of declared) {
@@ -1703,7 +1775,8 @@ test('the recipe\'s declared assertion total is the one the suites declare');
                    'NINE', 'TEN', 'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', 'FIFTEEN',
                    'SIXTEEN', 'SEVENTEEN', 'EIGHTEEN', 'NINETEEN', 'TWENTY', 'TWENTY-ONE',
                    'TWENTY-TWO', 'TWENTY-THREE', 'TWENTY-FOUR', 'TWENTY-FIVE', 'TWENTY-SIX',
-                   'TWENTY-SEVEN', 'TWENTY-EIGHT', 'TWENTY-NINE', 'THIRTY'];
+                   'TWENTY-SEVEN', 'TWENTY-EIGHT', 'TWENTY-NINE', 'THIRTY', 'THIRTY-ONE',
+                   'THIRTY-TWO'];
     const statedWord = m[1];
     const stated = m[2].split(' + ').map(Number);
     const statedTotal = Number(m[3]);
@@ -1893,6 +1966,330 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════════════
+//  L6 — EVERY PUBLIC TRANSACTION REPLAYS (codetracer-pm Aztec-Live-Chain-Replay L6)
+// ═══════════════════════════════════════════════════════════════════════════════════════
+//
+// The milestone's blocktracer verification, by its spec name. Four claims, each with a
+// control, and each control shown red by a mutation of the shipped source when this suite
+// was written (the record is in the change that added it):
+//
+//   1. A k > 0 row REACHES THE RUNTIME. Driven end to end through `capture-chain.mjs` against
+//      a stub node on loopback and a stub runtime: the stub records which transactions it was
+//      asked to replay, and the k = 1 transaction must be one of them. No mock replaces any
+//      blocktracer code; the two stubs stand in for the two things this repository does not
+//      own and may not run here (a chain node and aztec-avm-runtime with its avm.wasm), and
+//      they are as thin as the protocol allows.
+//   2. The runtime's L6 classes map to NAMED members, each with its own sentence.
+//   3. The re-decide set accepts `not-first-in-block` from the follower and the history and
+//      still refuses every other non-replaceable member, enumerated over the closed set.
+//   4. `@4` retires the member: the producer half refuses to write it and grows an older
+//      file under the newest token that allows its rows; the migration promotes only an `@3`
+//      file that carries none. The READER half (`@4` refused naming the row, `@1`–`@3` read
+//      whole) is `tests/tchainsnapshot.nim`'s.
+
+test('test_intra_block_rows_reach_runtime_and_redecide');
+{
+  const { REDECIDABLE, REDECIDE_SELECTIONS, isRedecidable } =
+    await import('./lib/redecided-set.mjs');
+  const { lateTxRow, windowCandidates } = await import('./lib/finality.mjs');
+  const { retiredValuesFor, retiredRows, assertNoRetiredValues, formatForGrownSnapshot,
+          STATED_FACTS_FORMAT } = await import('./lib/snapshot-format.mjs');
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { mkdirSync, writeFileSync, rmSync, mkdtempSync } = await import('node:fs');
+
+  // ── 2. the runtime's classes, and their sentences ─────────────────────────────────────
+  for (const cls of ['IntraBlockOverlayInconsistent', 'NoteHashReadUnanswerable',
+                     'IntraBlockPredecessorsUnavailable']) {
+    ck(`L6: the runtime's \`${cls}\` maps to the named member \`runtime-refused\``,
+       reasonForRuntimeClass(cls) === 'runtime-refused');
+  }
+  // EXPLICIT, not the fallback: an unknown class reaches `runtime-refused` too, so the value
+  // alone cannot show the mapping was decided. The table must name each class.
+  const refusalSrc = readFileSync(new URL('./lib/refusal.mjs', import.meta.url), 'utf8');
+  const table = refusalSrc.slice(refusalSrc.indexOf('const REASON_FOR_RUNTIME_CLASS'),
+                                 refusalSrc.indexOf('export function reasonForRuntimeClass'));
+  ck('L6: …and each is an entry of REASON_FOR_RUNTIME_CLASS, not the fallback',
+     /\n  IntraBlockOverlayInconsistent: 'runtime-refused',/.test(table)
+       && /\n  NoteHashReadUnanswerable: 'runtime-refused',/.test(table)
+       && /\n  IntraBlockPredecessorsUnavailable: 'runtime-refused',/.test(table));
+  const throwLine = (cls, msg) => `file:///x/replay.mjs:1\n${cls}: ${msg}\n    at f (x:1:1)\n`;
+  const ov = decideOutcome({ code: 1, out: '', err: throwLine('IntraBlockOverlayInconsistent',
+    'the intra-block overlay of block 108 for the transaction at index 2 failed 2 consistency '
+    + 'check(s) (C2-last-write, C2-nullifier-delta): C2-last-write: slot 0x01 …') },
+  'ct/o.ct', false, 0);
+  ck('L6: an overlay refusal is a refused row under `runtime-refused`, the class as evidence',
+     ov.outcome === 'refused' && ov.refusalReason === 'runtime-refused'
+     && ov.refusal === 'IntraBlockOverlayInconsistent');
+  ck('L6: …and its sentence names the checks that failed, not "refused with <class>"',
+     /2 consistency check\(s\) \(C2-last-write, C2-nullifier-delta\)/.test(ov.reason)
+     && !/refused with IntraBlockOverlayInconsistent/.test(ov.reason));
+  const nh = decideOutcome({ code: 1, out: '', err: throwLine('NoteHashReadUnanswerable',
+    'transaction 0x0b (block 108) read the note-hash tree at leaf index 4096, 4097 '
+    + '(NOTEHASHEXISTS). The tree is append-only … no transaction before this one in its '
+    + 'block placed a note hash there. REFUSING rather than reporting that replay.') },
+  'ct/n.ct', false, 0);
+  const nhp = decideOutcome({ code: 1, out: '', err: throwLine('NoteHashReadUnanswerable',
+    'transaction 0x0b (block 108) read the note-hash tree at leaf index 4096 (NOTEHASHEXISTS). '
+    + 'index 4096 holds a note hash an earlier transaction in this block emitted, but this AVM '
+    + 'host cannot place a note-hash leaf. REFUSING rather than reporting that replay.') },
+  'ct/p.ct', false, 0);
+  ck('L6: a note-hash refusal is a refused row under `runtime-refused`, naming the leaves',
+     nh.outcome === 'refused' && nh.refusalReason === 'runtime-refused'
+     && nh.refusal === 'NoteHashReadUnanswerable' && /leaf 4096, 4097 of the note-hash tree/.test(nh.reason));
+  ck('L6: …and a leaf the block placed but the host cannot seed is said to be that',
+     /this replay host cannot place a note-hash leaf/.test(nhp.reason)
+     && !/this replay host cannot place/.test(nh.reason));
+
+  const ibp = decideOutcome({ code: 1, out: '', err: throwLine('IntraBlockPredecessorsUnavailable',
+    'transaction 0x0c is at index 3 of block 108, and the state it saw is block 107\'s state PLUS '
+    + 'the effects of the 3 transaction(s) before it in the same block. That view is built from '
+    + 'the block body, and the body is not available: no verified block body was supplied to '
+    + 'the replay. REFUSING rather than replaying against block 107 alone: …') },
+  'ct/i.ct', false, 0);
+  ck('L6: a narrowed predecessors refusal is `runtime-refused` with its own sentence: the body '
+     + 'was not available, and the node serves it', ibp.outcome === 'refused'
+     && ibp.refusalReason === 'runtime-refused' && ibp.refusal === 'IntraBlockPredecessorsUnavailable'
+     && /at index 3 of block 108/.test(ibp.reason)
+     && /\(no verified block body was supplied to the replay\)/.test(ibp.reason)
+     && /node serves block bodies/.test(ibp.reason)
+     && !/refused with IntraBlockPredecessorsUnavailable/.test(ibp.reason));
+
+  // ── the retired sentence is gone, and no producer writes the member ───────────────────
+  const reasonsSrc = readFileSync(REFUSAL_REASONS_PATH, 'utf8');
+  const PRODUCERS = ['follow-chain.mjs', 'backfill-history.mjs', 'capture-chain.mjs',
+                     'backfill-blocks.mjs', 'ingest-range.mjs', 'lib/finality.mjs'];
+  const producerSrc = Object.fromEntries(PRODUCERS.map((f) =>
+    [f, readFileSync(new URL(`./${f}`, import.meta.url), 'utf8')]));
+  ck('L6: "Only the first transaction in a block can be re-executed" is said nowhere — not in '
+     + 'the registry, the legacy producer or any producer',
+     ![refusalSrc, reasonsSrc, ...Object.values(producerSrc)]
+       .some((t) => /Only the first transaction in a block can be re-executed/.test(t)));
+  ck('L6: `not-first-in-block` is REPAIRABLE, with Data-Contract §5.2\'s condition',
+     refusalDurability('not-first-in-block') === 'repairable'
+     && REFUSAL_REASONS['not-first-in-block'].condition.startsWith(
+       'Recorded by a producer that did not apply intra-block predecessor effects; retired: '
+       + 'no @4 producer writes it'));
+  const callers = PRODUCERS.filter((f) => /refuseNotFirstInBlock\(/.test(producerSrc[f]));
+  ck(`L6: no producer calls the legacy \`refuseNotFirstInBlock\` (${callers.join(', ') || 'none'})`,
+     callers.length === 0);
+  ck('L6: …and the follower no longer skips index > 0, nor the capture, the range replay or '
+     + 'the history backfill',
+     !/if \(i !== 0\) \{/.test(producerSrc['follow-chain.mjs'])
+       && !/skip: 'not-first-in-block'/.test(producerSrc['follow-chain.mjs'])
+       // The follower is a long-running script with no importable selection, so its
+       // replayable set is pinned by its one line: every candidate, unfiltered.
+       && /\n    const replayable = candidates;\n/.test(producerSrc['follow-chain.mjs'])
+       && /\n      candidates\.push\(\.\.\.windowCandidates\(n, full, seen\)\);\n/
+            .test(producerSrc['follow-chain.mjs'])
+       && !/r\.bodyRetained && r\.firstInBlock/.test(producerSrc['capture-chain.mjs'])
+       && !/if \(!t\.firstInBlock\) continue;/.test(producerSrc['ingest-range.mjs'])
+       && !/if \(i !== 0\) \{/.test(producerSrc['backfill-history.mjs']));
+  // The follower's selection itself, driven: a three-transaction block whose index 0 the
+  // follower has seen contributes indexes 1 and 2, in body order, with nothing marked skipped.
+  const wc = windowCandidates(108, { body: { txEffects: [{ txHash: '0x40' }, { txHash: '0x41' },
+    { txHash: '0x42' }] } }, new Set(['0x40']));
+  ck('L6: the follower\'s window candidates are every unseen index of the block, in body order',
+     wc.map((c) => `${c.txHash}@${c.txIndexInBlock}`).join(',') === '0x41@1,0x42@2'
+       && wc.every((c) => c.skip === undefined && c.blockNumber === 108));
+  const late = lateTxRow(108, 1, { txHash: '0x31', revertCode: 0, transactionFee: '0x1' }, 'probe');
+  ck('L6: a late index-1 row is the run not reaching it, as an index-0 one is',
+     late.refusalReason === lateTxRow(108, 0, { txHash: '0x30', revertCode: 0,
+       transactionFee: '0x1' }, 'probe').refusalReason
+     && late.refusalReason !== 'not-first-in-block' && late.firstInBlock === false);
+
+  // ── 3. the re-decide set: what each side may replace, over the WHOLE closed set ────────
+  const want = { follower: ['runtime-refused', 'not-first-in-block'],
+                 history: ['not-attempted', 'withheld-no-terms', 'not-first-in-block'] };
+  for (const side of ['follower', 'history']) {
+    const accepted = REFUSAL_REASON_IDS.filter((id) =>
+      isRedecidable({ outcome: id === 'not-first-in-block' ? id : 'refused', refusalReason: id }, side));
+    ck(`L6: the ${side} side replaces exactly ${want[side].join(', ')} of the `
+       + `${REFUSAL_REASON_IDS.length} members — every other is still refused`,
+       accepted.length === want[side].length && want[side].every((m) => accepted.includes(m))
+       && REDECIDABLE[side].length === want[side].length);
+  }
+  ck('L6: …and a TRACED row is never replaceable, whatever member it names',
+     !isRedecidable({ outcome: 'replayed', refusalReason: 'not-first-in-block' }, 'follower')
+     && !isRedecidable({ outcome: 'divergent', refusalReason: 'not-first-in-block' }, 'history'));
+  const nfibRow = { txHash: '0x40', blockNumber: 9, txIndexInBlock: 1, firstInBlock: false,
+    outcome: 'not-first-in-block', refusalReason: 'not-first-in-block' };
+  const openK1 = { txHash: '0x41', blockNumber: 9, txIndexInBlock: 1, firstInBlock: false,
+    outcome: 'not-attempted', refusalReason: 'not-attempted' };
+  const S = REDECIDE_SELECTIONS;
+  ck('L6: the selections: `not-first-in-block` (follower) and `history-not-first-in-block` '
+     + 'pick the retired rows, `history-undecided` an index-1 `not-attempted` row, and no '
+     + 'row is picked by two selections of one side',
+     S['not-first-in-block'].side === 'follower' && S['not-first-in-block'].pick(nfibRow)
+     && S['history-not-first-in-block'].side === 'history'
+     && S['history-not-first-in-block'].pick(nfibRow)
+     && S['history-undecided'].pick(openK1) && !S['history-undecided'].pick(nfibRow)
+     && !S['generic-error'].pick({ ...nfibRow, refusal: 'Error' }));
+
+  // ── 4. `@4`, the producer half ────────────────────────────────────────────────────────
+  const r4 = retiredValuesFor(SNAPSHOT_FORMAT);
+  ck('L6: `@4` retires `not-first-in-block` in `outcome` and in `refusalReason`, citing '
+     + 'S5-NOT-FIRST-IN-BLOCK-RETIRED, and `@1`–`@3` retire nothing',
+     r4.length === 2 && r4.every((r) => r.value === 'not-first-in-block'
+       && r.rule === 'S5-NOT-FIRST-IN-BLOCK-RETIRED')
+     && r4.some((r) => r.member === 'transactions[].outcome')
+     && r4.some((r) => r.member === 'transactions[].refusalReason')
+     && READABLE_SNAPSHOT_FORMATS.filter((t) => t !== SNAPSHOT_FORMAT)
+       .every((t) => retiredValuesFor(t).length === 0));
+  let said4 = '';
+  try { assertNoRetiredValues({ format: SNAPSHOT_FORMAT, transactions: [nfibRow] }, 'probe'); }
+  catch (e) { said4 = e.message; }
+  let quiet3 = true;
+  try { assertNoRetiredValues({ format: STATED_FACTS_FORMAT, transactions: [nfibRow] }, 'probe'); }
+  catch { quiet3 = false; }
+  ck('L6: a writer refuses `@4` over a `not-first-in-block` row, naming the row and the rule, '
+     + 'and does not on `@3`',
+     /0x40 \(block 9, index 1\)/.test(said4) && /S5-NOT-FIRST-IN-BLOCK-RETIRED/.test(said4)
+     && quiet3);
+  ck('L6: a grower keeps `@3` for a file whose older rows carry the member, and stamps `@4` '
+     + 'over one that has none',
+     formatForGrownSnapshot({ transactions: [openK1, nfibRow] }) === STATED_FACTS_FORMAT
+     && formatForGrownSnapshot({ transactions: [openK1] }) === SNAPSHOT_FORMAT
+     && retiredRows({ format: SNAPSHOT_FORMAT, transactions: [openK1] }).length === 0);
+
+  // THE `@3` HOLD IS TRANSITIONAL (blocktracer manager decision, 2026-12-19): a writer that
+  // keeps `@3` with no legacy row left is refused, and every writer settles before it saves.
+  const { settleHeldFormat, assertNotNeedlesslyHeld } = await import('./lib/snapshot-format.mjs');
+  const refusesHold = (snap) => {
+    try { assertNotNeedlesslyHeld(snap, 'probe'); return null; } catch (e) { return e.message; }
+  };
+  const heldEmpty = refusesHold({ format: STATED_FACTS_FORMAT, transactions: [openK1] });
+  ck('L6 hold: a writer refuses `@3` over a snapshot with ZERO legacy rows, saying `@4` is owed',
+     heldEmpty !== null && heldEmpty.includes('carries no row')
+     && heldEmpty.includes(SNAPSHOT_FORMAT));
+  ck('L6 hold: …and does not refuse `@3` with a legacy row, `@4`, or `@2`/`@1` (other steps\' tokens)',
+     refusesHold({ format: STATED_FACTS_FORMAT, transactions: [openK1, nfibRow] }) === null
+     && refusesHold({ format: SNAPSHOT_FORMAT, transactions: [openK1] }) === null
+     && refusesHold({ format: 'blocktracer/chain-snapshot@2', transactions: [openK1] }) === null
+     && refusesHold({ format: 'blocktracer/chain-snapshot@1', transactions: [openK1] }) === null);
+  const settledEmpty = { format: STATED_FACTS_FORMAT, transactions: [openK1] };
+  const settledHeld = { format: STATED_FACTS_FORMAT, transactions: [openK1, nfibRow] };
+  const settledV2 = { format: 'blocktracer/chain-snapshot@2', transactions: [openK1] };
+  settleHeldFormat(settledEmpty); settleHeldFormat(settledHeld); settleHeldFormat(settledV2);
+  ck('L6 hold: settling at save moves a `@3` with no legacy row to `@4` — the exit — and leaves '
+     + 'a held one and an `@2` where they are',
+     settledEmpty.format === SNAPSHOT_FORMAT && settledHeld.format === STATED_FACTS_FORMAT
+     && settledV2.format === 'blocktracer/chain-snapshot@2');
+  // EVERY WRITER OF A SNAPSHOT, by source: each calls the hold gate before it writes, and each
+  // that writes over a file it did not start settles first. (`capture-chain.mjs` starts every
+  // file at `current`, so it gates without settling.)
+  const WRITERS = { 'follow-chain.mjs': true, 'site-publish.mjs': true, 'backfill-history.mjs': true,
+    'backfill-blocks.mjs': true, 'ingest-range.mjs': true, 'migrate-chain-facts.mjs': true,
+    'migrate-refusal-reasons.mjs': true, 'capture-chain.mjs': false,
+    'migrate-retired-values.mjs': false };
+  const gateless = Object.entries(WRITERS).filter(([f, settles]) => {
+    const src = readFileSync(new URL(`./${f}`, import.meta.url), 'utf8');
+    const gated = /assertNotNeedlesslyHeld\(|assertWritableSnapshot\(/.test(src);
+    return !gated || (settles && !/settleHeldFormat\(/.test(src));
+  }).map(([f]) => f);
+  ck(`L6 hold: every snapshot writer gates the hold, and every grower settles it first `
+     + `(${gateless.join(', ') || 'all ' + Object.keys(WRITERS).length})`, gateless.length === 0);
+
+  // THE MIGRATION, run for real over temporary copies. `@3` with no retired row becomes `@4`
+  // with only the `format` line changed; `@3` carrying one is held, byte for byte.
+  const mdir = mkdtempSync(join(tmpdir(), 'l6-migrate-'));
+  const v3 = (txs) => JSON.stringify({ format: STATED_FACTS_FORMAT, transactions: txs }, null, 1);
+  const clean = v3([openK1]);
+  const held = v3([openK1, nfibRow]);
+  for (const [name, text] of [['clean', clean], ['held', held]]) {
+    mkdirSync(join(mdir, name), { recursive: true });
+    writeFileSync(join(mdir, name, 'snapshot.json'), text);
+  }
+  const mig = spawnSync(process.execPath, [new URL('./migrate-retired-values.mjs', import.meta.url)
+    .pathname, '--write', join(mdir, 'clean'), join(mdir, 'held')], { encoding: 'utf8' });
+  const after = (name) => readFileSync(join(mdir, name, 'snapshot.json'), 'utf8');
+  ck('L6: the `@3` -> `@4` migration promotes the clean file by its format line alone and '
+     + 'holds the one carrying the member, untouched',
+     mig.status === 0
+     && after('clean') === clean.replace(`"format": "${STATED_FACTS_FORMAT}"`,
+                                         `"format": "${SNAPSHOT_FORMAT}"`)
+     && after('held') === held && /HELD AT .* BY ITS CONTENT/.test(mig.stderr));
+  rmSync(mdir, { recursive: true, force: true });
+
+  // ── 1. a k > 0 row REACHES THE RUNTIME, through capture-chain.mjs ─────────────────────
+  //
+  // MOCK JUSTIFICATION. Two stubs, and only two. The node is an HTTP server on loopback that
+  // answers the six JSON-RPC methods `capture-chain.mjs` calls, for one block of two
+  // transactions; the runtime is a directory holding the two files the producer checks for
+  // and a driver script that records the `--tx` it was given and declines index 1 with the
+  // runtime's own `IntraBlockOverlayInconsistent` sentence. A real node and the real runtime
+  // need network access and avm.wasm, neither of which this offline suite may use; every line
+  // of blocktracer between them is the shipped producer, unmodified.
+  const T0 = `0x${'a0'.repeat(32)}`, T1 = `0x${'a1'.repeat(32)}`;
+  const sdir = mkdtempSync(join(tmpdir(), 'l6-capture-'));
+  const rt = join(sdir, 'runtime');
+  mkdirSync(join(rt, 'replay', 'src'), { recursive: true });
+  mkdirSync(join(rt, 'replay', 'tools'), { recursive: true });
+  writeFileSync(join(rt, 'replay', 'src', 'artifact_resolution.ts'), '// stub\n');
+  const asked = join(sdir, 'asked.txt');
+  writeFileSync(join(rt, 'replay', 'tools', 'replay_settled_transaction.mjs'),
+    `import { appendFileSync } from 'node:fs';\n`
+    + `const tx = process.argv[process.argv.indexOf('--tx') + 1];\n`
+    + `appendFileSync(${JSON.stringify(asked)}, tx + '\\n');\n`
+    + `console.error('IntraBlockOverlayInconsistent: the intra-block overlay of block 5 for the '`
+    + ` + 'transaction at index ' + (tx === ${JSON.stringify(T1)} ? 1 : 0) + ' failed 1 consistency '`
+    + ` + 'check(s) (C2-last-write): stub');\nprocess.exit(1);\n`);
+  for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
+  const block5 = { hash: `0x${'b5'.repeat(32)}`, archive: { root: `0x${'c5'.repeat(32)}` },
+    header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'c4'.repeat(32)}` },
+      globalVariables: { timestamp: '1700000005', coinbase: '0x0',
+                         gasFees: { feePerL2Gas: '0x1' } } } };
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const { id, method, params = [] } = JSON.parse(body);
+      let result = null;
+      if (method === 'node_getNodeInfo') result = { nodeVersion: 'stub', l1ChainId: 1, rollupVersion: 1 };
+      else if (method === 'node_getBlockNumber') result = params[0] === undefined ? 5 : 4;
+      else if (method === 'node_getBlock' && params[0] === 5) {
+        result = { ...block5, ...(params[1]?.includeTransactions ? { body: { txEffects: [
+          { txHash: T0, revertCode: 0, transactionFee: '0x2' },
+          { txHash: T1, revertCode: 0, transactionFee: '0x2' }] } } : {}) };
+      } else if (method === 'node_getTxByHash' || method === 'node_getTxEffect') {
+        result = { txHash: params[0] };
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  // The driver is spawned as `<node> --experimental-wasm-exnref <driver> …`; `--node` is this
+  // Node, which accepts the flag.
+  const out = join(sdir, 'out');
+  const cap = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [new URL('./capture-chain.mjs', import.meta.url).pathname,
+      '--runtime', rt, '--url', `http://127.0.0.1:${server.address().port}`, '--chain',
+      'aztec-testnet', '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer',
+      join(sdir, 'ct_writer.wasm'), '--depth', '1', '--max', '6'],
+      { stdio: ['ignore', 'pipe', 'pipe'] });
+    let se = '';
+    p.stderr.on('data', (c) => { se += c; });
+    p.on('close', (code) => resolve({ code, se }));
+  });
+  server.close();
+  const askedTxs = existsSync(asked) ? readFileSync(asked, 'utf8').trim().split('\n') : [];
+  let snap = null;
+  try { snap = JSON.parse(readFileSync(join(out, 'snapshot.json'), 'utf8')); } catch { /* below */ }
+  const row1 = snap?.transactions?.find((t) => t.txHash === T1);
+  ck(`L6: the k = 1 transaction REACHES THE RUNTIME, after k = 0 (asked ${askedTxs.length}, `
+     + `exit ${cap.code})`,
+     cap.code === 0 && askedTxs.length === 2 && askedTxs[0] === T0 && askedTxs[1] === T1);
+  ck('L6: …and its row is the runtime\'s named refusal, in a `@4` snapshot with no retired '
+     + 'value anywhere',
+     row1?.outcome === 'refused' && row1.refusalReason === 'runtime-refused'
+     && row1.refusal === 'IntraBlockOverlayInconsistent' && row1.txIndexInBlock === 1
+     && snap.format === SNAPSHOT_FORMAT && retiredRows(snap, SNAPSHOT_FORMAT).length === 0);
+  if (cap.code !== 0) console.error(cap.se.split('\n').slice(-8).join('\n'));
+  rmSync(sdir, { recursive: true, force: true });
+}
+
 // 102 before `ingest-range.mjs --replay`.
 //   +4  the fourth producer: its own gate, its per-reason counts, its outcome literals, and
 //       the arm that keeps a rate limit off the transaction's row. Each of the four was run
@@ -2014,7 +2411,34 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
 //   +1  a TWENTY-NINTH suite joined `chain-selftest` — `site-publish-selftest`, the site
 //       path's terms gate and the history backfill (Chain-Data-Ingestion §4.8, §6.2 ⑤,
 //       2026-12-03) — at the same single assertion.
-expectCount(270);
+//   +1  a THIRTY-SECOND suite joined `chain-selftest` — `eth-producer-facts-selftest`, the
+//       EVM instance set and its identities (Recorder-EVM CXP-EVM-1, Arbitrum Sepolia
+//       declared, 2026-12-18) — at the same single assertion.
+//   +4  `blocktracer/chain-snapshot@3` (CPC-7): `@3` is readable, it promises §5.3's facts
+//       and `@1`/`@2` promise none, a writer refuses `@3` over a row with no `executions`,
+//       and the `@2` -> `@3` stamp is earned only from `@2` with every fact stated.
+//   +23 L6, `test_intra_block_rows_reach_runtime_and_redecide` (Aztec-Live-Chain-Replay L6):
+//       the three runtime classes and their explicit table entries (4), the overlay and
+//       note-hash sentences (4), the retired sentence gone, the member repairable, no
+//       producer calling the legacy refusal and none skipping index > 0, a late index-1 row
+//       (5), the re-decide set over the whole closed set on both sides, traced rows, the
+//       selections (4), `@4`'s prohibition, the writer's refusal, the grower's token and the
+//       `@3` -> `@4` migration (4), and a k = 1 transaction reaching a stub runtime through
+//       `capture-chain.mjs` with its named refusal in an `@4` snapshot (2). The other arms
+//       this change touched were re-pointed, not added: the runtime-class control names
+//       `MissingContractArtifact`, the permanent refusal subject is `body-unavailable`, and
+//       the format test reads `@4` current and `@5` unknown.
+//   +4  L6's transitional `@3` hold (manager condition, 2026-12-19): the writer gate refuses
+//       a needless `@3` and is quiet otherwise (2), settling at save is the exit (1), and
+//       every snapshot writer gates and every grower settles (1).
+//   +1  the narrowed `IntraBlockPredecessorsUnavailable` carries its own sentence (L6 interim
+//       mapping: each intra-block class says what happened, not "refused with <class>").
+//   +1  the follower's window selection (`lib/finality.mjs windowCandidates`), driven over a
+//       three-transaction block, so re-adding an index > 0 skip in any spelling reddens it.
+//   +4  `L1ToL2MessageNotConfirmed` (aztec-avm-runtime l1_to_l2_message_seed.ts): its mapping
+//       to `l1-to-l2-message-unseedable`, the refused row under that member, and its rule-2b
+//       sentence (names the message, the leaf and the node's answer; not the cannot-hold one).
+expectCount(309);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

@@ -1,0 +1,3856 @@
+{
+ "format": "blocktracer/aptos-yield-windows@1",
+ "chain": "aptos-mainnet",
+ "_notes": [
+  "TAKEN 2026-12-18 between 14:49Z and 15:07Z from arch, anonymously, by tools/chain/aptos-yield-windows.mjs at blocktracer agents a0b1718f plus the uncommitted change that adds it.",
+  "AN EARLIER RUN at about 14:30Z was stopped by hand during its replay-reads phase, because that version of the script held every phase in memory and kept waiting out 429s; it wrote nothing. Its windows were selected against a head 19 minutes older and are NOT these. The script now writes after every phase, and these windows come from the 14:49Z head alone.",
+  "The select phase met a 429 at its 54th request, sixteen seconds in: the stopped run had spent the same IP budget minutes before. Every phase after it started on a budget the previous phase had spent, as a capture would.",
+  "RATE: the f0.5 window has the most user transactions (81), so its fetch set is the largest; per user transaction at V it asks the transaction and its auxiliary info (BCS, as aptos move replay does) and the entry module at V-1. All 243 answered 200.",
+  "REPLAY READS: the committed transcript fixtures/chain-inputs/aptos-mainnet/1158421321-1158421323 (551 calls, 4 user transactions, versions the public fullnodes have pruned) asked of the archive in file order. The phase stopped at its sixth 429 after 223 of 550; all 223 matched the committed status and body by SHA-256, but only 32 of its 359 raw state reads were reached. The control, one raw state read at 7881330395 asked of the public fullnode, was refused 410 version_pruned."
+ ],
+ "endpoint": "https://archive.mainnet.aptoslabs.com/v1",
+ "rule": {
+  "module": "tools/chain/lib/aptos-windows.mjs",
+  "fractions": [
+   0.02,
+   0.25,
+   0.5,
+   0.75
+  ],
+  "recentAgeSeconds": 86400,
+  "blocksPerWindow": 10,
+  "statement": "T0 = block 1's timestamp, T_H = the archive head's; targets T0 + f(T_H - T0) for each fraction and T_H - 1 day; each window starts at the first block whose timestamp is at or after its target and runs for blocksPerWindow blocks"
+ },
+ "phasesMeasuredAt": {
+  "select": "2026-12-18T14:50:43.110Z",
+  "count": "2026-12-18T14:52:58.554Z",
+  "rate": "2026-12-18T15:00:24.834Z",
+  "replay": "2026-12-18T15:06:34.161Z",
+  "summary": "2026-12-18T15:07:12.599Z"
+ },
+ "requests": {
+  "select": {
+   "phase": "select",
+   "gapMs": 300,
+   "requests": 93,
+   "byStatus": {
+    "200": 92,
+    "429": 1
+   },
+   "bytes": 21307,
+   "rateLimited": [
+    {
+     "at": "2026-12-18T14:49:31.535Z",
+     "url": "/v1/blocks/by_height/608400619?with_transactions=false",
+     "headers": {},
+     "body": "{\"error\":\"429\",\"message\":\"Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API"
+    }
+   ],
+   "rateHeadersSeen": {},
+   "startedAt": "2026-12-18T14:49:15.476Z",
+   "endedAt": "2026-12-18T14:50:43.110Z",
+   "stoppedOnSustained429": false,
+   "firstRateLimitedAtRequest": 54,
+   "trace": [
+    [
+     0,
+     200
+    ],
+    [
+     300,
+     200
+    ],
+    [
+     601,
+     200
+    ],
+    [
+     901,
+     200
+    ],
+    [
+     1201,
+     200
+    ],
+    [
+     1501,
+     200
+    ],
+    [
+     1802,
+     200
+    ],
+    [
+     2102,
+     200
+    ],
+    [
+     2402,
+     200
+    ],
+    [
+     2702,
+     200
+    ],
+    [
+     3002,
+     200
+    ],
+    [
+     3302,
+     200
+    ],
+    [
+     3602,
+     200
+    ],
+    [
+     3903,
+     200
+    ],
+    [
+     4203,
+     200
+    ],
+    [
+     4503,
+     200
+    ],
+    [
+     4803,
+     200
+    ],
+    [
+     5103,
+     200
+    ],
+    [
+     5403,
+     200
+    ],
+    [
+     5703,
+     200
+    ],
+    [
+     6004,
+     200
+    ],
+    [
+     6305,
+     200
+    ],
+    [
+     6606,
+     200
+    ],
+    [
+     6906,
+     200
+    ],
+    [
+     7206,
+     200
+    ],
+    [
+     7506,
+     200
+    ],
+    [
+     7806,
+     200
+    ],
+    [
+     8106,
+     200
+    ],
+    [
+     8406,
+     200
+    ],
+    [
+     8706,
+     200
+    ],
+    [
+     9006,
+     200
+    ],
+    [
+     9306,
+     200
+    ],
+    [
+     9606,
+     200
+    ],
+    [
+     9907,
+     200
+    ],
+    [
+     10207,
+     200
+    ],
+    [
+     10507,
+     200
+    ],
+    [
+     10807,
+     200
+    ],
+    [
+     11107,
+     200
+    ],
+    [
+     11408,
+     200
+    ],
+    [
+     11708,
+     200
+    ],
+    [
+     12008,
+     200
+    ],
+    [
+     12308,
+     200
+    ],
+    [
+     12608,
+     200
+    ],
+    [
+     12908,
+     200
+    ],
+    [
+     13208,
+     200
+    ],
+    [
+     13509,
+     200
+    ],
+    [
+     13810,
+     200
+    ],
+    [
+     14111,
+     200
+    ],
+    [
+     14412,
+     200
+    ],
+    [
+     14712,
+     200
+    ],
+    [
+     15013,
+     200
+    ],
+    [
+     15313,
+     200
+    ],
+    [
+     15613,
+     200
+    ],
+    [
+     15914,
+     429
+    ],
+    [
+     76076,
+     200
+    ],
+    [
+     76376,
+     200
+    ],
+    [
+     76676,
+     200
+    ],
+    [
+     76976,
+     200
+    ],
+    [
+     77276,
+     200
+    ],
+    [
+     77576,
+     200
+    ],
+    [
+     77876,
+     200
+    ],
+    [
+     78176,
+     200
+    ],
+    [
+     78476,
+     200
+    ],
+    [
+     78777,
+     200
+    ],
+    [
+     79077,
+     200
+    ],
+    [
+     79377,
+     200
+    ],
+    [
+     79678,
+     200
+    ],
+    [
+     79978,
+     200
+    ],
+    [
+     80278,
+     200
+    ],
+    [
+     80579,
+     200
+    ],
+    [
+     80879,
+     200
+    ],
+    [
+     81179,
+     200
+    ],
+    [
+     81479,
+     200
+    ],
+    [
+     81780,
+     200
+    ],
+    [
+     82080,
+     200
+    ],
+    [
+     82381,
+     200
+    ],
+    [
+     82682,
+     200
+    ],
+    [
+     82982,
+     200
+    ],
+    [
+     83282,
+     200
+    ],
+    [
+     83582,
+     200
+    ],
+    [
+     83882,
+     200
+    ],
+    [
+     84182,
+     200
+    ],
+    [
+     84482,
+     200
+    ],
+    [
+     84782,
+     200
+    ],
+    [
+     85083,
+     200
+    ],
+    [
+     85383,
+     200
+    ],
+    [
+     85683,
+     200
+    ],
+    [
+     85983,
+     200
+    ],
+    [
+     86283,
+     200
+    ],
+    [
+     86583,
+     200
+    ],
+    [
+     86883,
+     200
+    ],
+    [
+     87183,
+     200
+    ],
+    [
+     87483,
+     200
+    ]
+   ],
+   "latency": {
+    "p50": 158,
+    "p90": 161,
+    "max": 240
+   },
+   "wallSeconds": 87.6,
+   "requestsPerMinute": 63.7
+  },
+  "count": {
+   "phase": "count",
+   "gapMs": 300,
+   "requests": 52,
+   "byStatus": {
+    "200": 50,
+    "429": 2
+   },
+   "bytes": 3760441,
+   "rateLimited": [
+    {
+     "at": "2026-12-18T14:50:43.669Z",
+     "url": "/v1/blocks/by_height/9051975?with_transactions=true",
+     "headers": {},
+     "body": "{\"error\":\"429\",\"message\":\"Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API"
+    },
+    {
+     "at": "2026-12-18T14:51:55.588Z",
+     "url": "/v1/blocks/by_height/1258781216?with_transactions=true",
+     "headers": {},
+     "body": "{\"error\":\"429\",\"message\":\"Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API"
+    }
+   ],
+   "rateHeadersSeen": {},
+   "startedAt": "2026-12-18T14:50:43.111Z",
+   "endedAt": "2026-12-18T14:52:58.551Z",
+   "stoppedOnSustained429": false,
+   "firstRateLimitedAtRequest": 2,
+   "trace": [
+    [
+     0,
+     200
+    ],
+    [
+     300,
+     429
+    ],
+    [
+     60571,
+     200
+    ],
+    [
+     60872,
+     200
+    ],
+    [
+     61172,
+     200
+    ],
+    [
+     61473,
+     200
+    ],
+    [
+     61773,
+     200
+    ],
+    [
+     62073,
+     200
+    ],
+    [
+     62374,
+     200
+    ],
+    [
+     62676,
+     200
+    ],
+    [
+     62976,
+     200
+    ],
+    [
+     63276,
+     200
+    ],
+    [
+     63576,
+     200
+    ],
+    [
+     63877,
+     200
+    ],
+    [
+     64178,
+     200
+    ],
+    [
+     64479,
+     200
+    ],
+    [
+     64779,
+     200
+    ],
+    [
+     65080,
+     200
+    ],
+    [
+     65380,
+     200
+    ],
+    [
+     65681,
+     200
+    ],
+    [
+     65981,
+     200
+    ],
+    [
+     66281,
+     200
+    ],
+    [
+     66581,
+     200
+    ],
+    [
+     66881,
+     200
+    ],
+    [
+     67181,
+     200
+    ],
+    [
+     67481,
+     200
+    ],
+    [
+     67782,
+     200
+    ],
+    [
+     68082,
+     200
+    ],
+    [
+     68382,
+     200
+    ],
+    [
+     68682,
+     200
+    ],
+    [
+     68982,
+     200
+    ],
+    [
+     69307,
+     200
+    ],
+    [
+     69628,
+     200
+    ],
+    [
+     69929,
+     200
+    ],
+    [
+     70229,
+     200
+    ],
+    [
+     70529,
+     200
+    ],
+    [
+     70829,
+     200
+    ],
+    [
+     71130,
+     200
+    ],
+    [
+     71430,
+     200
+    ],
+    [
+     71731,
+     200
+    ],
+    [
+     72031,
+     200
+    ],
+    [
+     72331,
+     429
+    ],
+    [
+     132488,
+     200
+    ],
+    [
+     132833,
+     200
+    ],
+    [
+     133133,
+     200
+    ],
+    [
+     133433,
+     200
+    ],
+    [
+     133733,
+     200
+    ],
+    [
+     134033,
+     200
+    ],
+    [
+     134333,
+     200
+    ],
+    [
+     134634,
+     200
+    ],
+    [
+     134934,
+     200
+    ],
+    [
+     135234,
+     200
+    ]
+   ],
+   "latency": {
+    "p50": 176,
+    "p90": 241,
+    "max": 343
+   },
+   "wallSeconds": 135.4,
+   "requestsPerMinute": 23
+  }
+ },
+ "head": {
+  "blockHeight": 1261185890,
+  "timestampUs": 1797605355494226,
+  "ledgerVersion": "8557979796",
+  "at": "2026-12-18T14:49:15.494Z"
+ },
+ "genesis": {
+  "blockHeight": 1,
+  "timestampUs": 1665609760857472,
+  "at": "2022-10-12T21:22:40.857Z"
+ },
+ "windows": [
+  {
+   "name": "f0.02",
+   "targetUs": 1668249672750207,
+   "target": "2022-11-12T10:41:12.750Z",
+   "window": [
+    9051974,
+    9051983
+   ],
+   "start": {
+    "height": 9051974,
+    "timestampUs": 1668249672916171,
+    "firstVersion": "29736189",
+    "lastVersion": "29736190",
+    "hash": "0x5dd3d800568d8188697a34beb0c850358d36dd038c114bbfe9373c73afacdb08"
+   },
+   "predecessor": {
+    "height": 9051973,
+    "timestampUs": 1668249672638113,
+    "firstVersion": "29736186",
+    "lastVersion": "29736188",
+    "hash": "0x8beb090c9cb26f38e1e289f7548404c6117f983882d0293ca7d78f4481d23f0b"
+   },
+   "searchReads": 16,
+   "census": {
+    "name": "f0.02",
+    "window": [
+     9051974,
+     9051983
+    ],
+    "timeRange": [
+     "2022-11-12T10:41:12.916Z",
+     "2022-11-12T10:41:15.698Z"
+    ],
+    "blocks": 10,
+    "firstVersion": "29736189",
+    "lastVersion": "29736211",
+    "transactions": 23,
+    "user": 3,
+    "system": 20,
+    "other": 0,
+    "byType": {
+     "block_metadata_transaction": 10,
+     "state_checkpoint_transaction": 10,
+     "user_transaction": 3
+    },
+    "payloadKinds": {
+     "entry_function_payload": 3
+    },
+    "distinctEntryModules": 3,
+    "entryModules": {
+     "0x190d44266241744264b964a37b8f09863167a12d3e70cda39376cfb4e3561e12::scripts_v2": 1,
+     "0x1::coin": 1,
+     "0x8f396e4246b2ba87b51c0739ef5ea4f26515a98375308c31ac2ec1e42142a57f::stake_router": 1
+    }
+   },
+   "userTransactions": [
+    [
+     "29736192",
+     "0x1::coin"
+    ],
+    [
+     "29736201",
+     "0x8f396e4246b2ba87b51c0739ef5ea4f26515a98375308c31ac2ec1e42142a57f::stake_router"
+    ],
+    [
+     "29736208",
+     "0x190d44266241744264b964a37b8f09863167a12d3e70cda39376cfb4e3561e12::scripts_v2"
+    ]
+   ]
+  },
+  {
+   "name": "f0.25",
+   "targetUs": 1698608659516660,
+   "target": "2023-10-29T19:44:19.516Z",
+   "window": [
+    108122940,
+    108122949
+   ],
+   "start": {
+    "height": 108122940,
+    "timestampUs": 1698608659623714,
+    "firstVersion": "314219775",
+    "lastVersion": "314219776",
+    "hash": "0x23ae2be3fe847ce6ce25d4effa0e9ff2c7320487d8e8327936842f7e79843ad8"
+   },
+   "predecessor": {
+    "height": 108122939,
+    "timestampUs": 1698608659447669,
+    "firstVersion": "314219773",
+    "lastVersion": "314219774",
+    "hash": "0x4210cc6cc03679ef41db059d1b9f96595d73017bcb550326ba19323cefdb5b00"
+   },
+   "searchReads": 21,
+   "census": {
+    "name": "f0.25",
+    "window": [
+     108122940,
+     108122949
+    ],
+    "timeRange": [
+     "2023-10-29T19:44:19.623Z",
+     "2023-10-29T19:44:21.992Z"
+    ],
+    "blocks": 10,
+    "firstVersion": "314219775",
+    "lastVersion": "314219805",
+    "transactions": 31,
+    "user": 11,
+    "system": 20,
+    "other": 0,
+    "byType": {
+     "block_metadata_transaction": 10,
+     "state_checkpoint_transaction": 10,
+     "user_transaction": 11
+    },
+    "payloadKinds": {
+     "entry_function_payload": 11
+    },
+    "distinctEntryModules": 7,
+    "entryModules": {
+     "0x190d44266241744264b964a37b8f09863167a12d3e70cda39376cfb4e3561e12::scripts_v2": 1,
+     "0x1::managed_coin": 1,
+     "0x54ad3d30af77b60d939ae356e6606de9a4da67583f02b962d2d3f2e481484e90::uln_receive": 1,
+     "0x7d7e436f0b2aafde60774efb26ccc432cf881b677aca7faaf2a01879bd19fb8::crank_pop_action": 1,
+     "0x7e783b349d3e89cf5931af376ebeadbfab855b3fa239b7ada8f5a92fbea6b387::pyth": 3,
+     "0x867ed1f6bf916171b1de3ee92849b8978b7d1b9e0a8cc982a3d19d535dfd9c0c::router": 1,
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin": 3
+    }
+   },
+   "userTransactions": [
+    [
+     "314219778",
+     "0x7d7e436f0b2aafde60774efb26ccc432cf881b677aca7faaf2a01879bd19fb8::crank_pop_action"
+    ],
+    [
+     "314219781",
+     "0x867ed1f6bf916171b1de3ee92849b8978b7d1b9e0a8cc982a3d19d535dfd9c0c::router"
+    ],
+    [
+     "314219782",
+     "0x190d44266241744264b964a37b8f09863167a12d3e70cda39376cfb4e3561e12::scripts_v2"
+    ],
+    [
+     "314219783",
+     "0x7e783b349d3e89cf5931af376ebeadbfab855b3fa239b7ada8f5a92fbea6b387::pyth"
+    ],
+    [
+     "314219784",
+     "0x7e783b349d3e89cf5931af376ebeadbfab855b3fa239b7ada8f5a92fbea6b387::pyth"
+    ],
+    [
+     "314219789",
+     "0x54ad3d30af77b60d939ae356e6606de9a4da67583f02b962d2d3f2e481484e90::uln_receive"
+    ],
+    [
+     "314219790",
+     "0x1::managed_coin"
+    ],
+    [
+     "314219795",
+     "0x7e783b349d3e89cf5931af376ebeadbfab855b3fa239b7ada8f5a92fbea6b387::pyth"
+    ],
+    [
+     "314219800",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "314219803",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "314219804",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ]
+   ]
+  },
+  {
+   "name": "f0.5",
+   "targetUs": 1731607558175849,
+   "target": "2024-11-14T18:05:58.175Z",
+   "window": [
+    252265533,
+    252265542
+   ],
+   "start": {
+    "height": 252265533,
+    "timestampUs": 1731607558260933,
+    "firstVersion": "1924371524",
+    "lastVersion": "1924371537",
+    "hash": "0xcc46ca43ffbbaddc407fe507e161e3c31be3806a422c84488e3ba7e5334a7068"
+   },
+   "predecessor": {
+    "height": 252265532,
+    "timestampUs": 1731607558089628,
+    "firstVersion": "1924371517",
+    "lastVersion": "1924371523",
+    "hash": "0x90e6ac60ca8e620359034c5e9721b8a2a43f7f25a46cd1b28a4ab9bce55f43a4"
+   },
+   "searchReads": 12,
+   "census": {
+    "name": "f0.5",
+    "window": [
+     252265533,
+     252265542
+    ],
+    "timeRange": [
+     "2024-11-14T18:05:58.260Z",
+     "2024-11-14T18:05:59.901Z"
+    ],
+    "blocks": 10,
+    "firstVersion": "1924371524",
+    "lastVersion": "1924371624",
+    "transactions": 101,
+    "user": 81,
+    "system": 20,
+    "other": 0,
+    "byType": {
+     "block_metadata_transaction": 10,
+     "user_transaction": 81,
+     "state_checkpoint_transaction": 10
+    },
+    "payloadKinds": {
+     "entry_function_payload": 81
+    },
+    "distinctEntryModules": 19,
+    "entryModules": {
+     "0x1::aptos_account": 2,
+     "0x1::primary_fungible_store": 15,
+     "0x2620f31e185d8c2f635423fc2df3b075676d512d7bd3bc33467947ff3ab984a5::item": 1,
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar": 16,
+     "0x5a96fab415f43721a44c5a761ecfcccc3dae9c21f34313f0e594b49d8d4564f4::kcash": 1,
+     "0x5aab467624747605a9371def4d793a165f1c15f4025886b6f7f2d2995fb52ca5::XGamble": 1,
+     "0x6d138096fb880d1c16b48f10686b98a96000c0ac18501425378f784c6b81c34d::eragon_lucky_wheel": 1,
+     "0x6d138096fb880d1c16b48f10686b98a96000c0ac18501425378f784c6b81c34d::eragon_toss": 1,
+     "0x6e57ae098ab06ecc491d688a255b64b61dd52dbb58d2cce46e7def6013ffc2cd::zippo": 1,
+     "0x7b5f16f0511939cf18670e8ca5003dbf974de66e6e2bf1fd649298df2d47a07a::bet_game": 1,
+     "0x7b5f16f0511939cf18670e8ca5003dbf974de66e6e2bf1fd649298df2d47a07a::slot_machine": 1,
+     "0x7d7e436f0b2aafde60774efb26ccc432cf881b677aca7faaf2a01879bd19fb8::crank_pop_action": 1,
+     "0x7d7e436f0b2aafde60774efb26ccc432cf881b677aca7faaf2a01879bd19fb8::oracle_save_result_action": 1,
+     "0x7e783b349d3e89cf5931af376ebeadbfab855b3fa239b7ada8f5a92fbea6b387::pyth": 2,
+     "0x80273859084bc47f92a6c2d3e9257ebb2349668a1b0fb3db1d759a04c7628855::router": 1,
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin": 30,
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::payer": 2,
+     "0xfd0141cbc07d0202c870c26acdd4fe088a289f3a7951501fc100f8e73776e60a::tj": 2,
+     "0xfd0141cbc07d0202c870c26acdd4fe088a289f3a7951501fc100f8e73776e60a::tv": 1
+    }
+   },
+   "userTransactions": [
+    [
+     "1924371525",
+     "0x7e783b349d3e89cf5931af376ebeadbfab855b3fa239b7ada8f5a92fbea6b387::pyth"
+    ],
+    [
+     "1924371526",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371527",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371528",
+     "0xfd0141cbc07d0202c870c26acdd4fe088a289f3a7951501fc100f8e73776e60a::tv"
+    ],
+    [
+     "1924371529",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371530",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371531",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371532",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371533",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371534",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371535",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371536",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371539",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371540",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371541",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371542",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371543",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371544",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371545",
+     "0xfd0141cbc07d0202c870c26acdd4fe088a289f3a7951501fc100f8e73776e60a::tj"
+    ],
+    [
+     "1924371546",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::payer"
+    ],
+    [
+     "1924371549",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371550",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371551",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371552",
+     "0x6d138096fb880d1c16b48f10686b98a96000c0ac18501425378f784c6b81c34d::eragon_toss"
+    ],
+    [
+     "1924371553",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371554",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371555",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371556",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371559",
+     "0x7d7e436f0b2aafde60774efb26ccc432cf881b677aca7faaf2a01879bd19fb8::oracle_save_result_action"
+    ],
+    [
+     "1924371560",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371561",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371564",
+     "0x7b5f16f0511939cf18670e8ca5003dbf974de66e6e2bf1fd649298df2d47a07a::slot_machine"
+    ],
+    [
+     "1924371565",
+     "0x5aab467624747605a9371def4d793a165f1c15f4025886b6f7f2d2995fb52ca5::XGamble"
+    ],
+    [
+     "1924371566",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371567",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371568",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371571",
+     "0x2620f31e185d8c2f635423fc2df3b075676d512d7bd3bc33467947ff3ab984a5::item"
+    ],
+    [
+     "1924371572",
+     "0x5a96fab415f43721a44c5a761ecfcccc3dae9c21f34313f0e594b49d8d4564f4::kcash"
+    ],
+    [
+     "1924371573",
+     "0x7e783b349d3e89cf5931af376ebeadbfab855b3fa239b7ada8f5a92fbea6b387::pyth"
+    ],
+    [
+     "1924371574",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371575",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371576",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371577",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371578",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371579",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371580",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371581",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371584",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371585",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371586",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371587",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371588",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371589",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371590",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371591",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371594",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371595",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371596",
+     "0x80273859084bc47f92a6c2d3e9257ebb2349668a1b0fb3db1d759a04c7628855::router"
+    ],
+    [
+     "1924371599",
+     "0x7b5f16f0511939cf18670e8ca5003dbf974de66e6e2bf1fd649298df2d47a07a::bet_game"
+    ],
+    [
+     "1924371600",
+     "0x7d7e436f0b2aafde60774efb26ccc432cf881b677aca7faaf2a01879bd19fb8::crank_pop_action"
+    ],
+    [
+     "1924371601",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::payer"
+    ],
+    [
+     "1924371602",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371605",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371606",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371607",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371608",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371609",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371610",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371611",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371612",
+     "0x8d2d7bcde13b2513617df3f98cdd5d0e4b9f714c6308b9204fe18ad900d92609::admin"
+    ],
+    [
+     "1924371613",
+     "0x6d138096fb880d1c16b48f10686b98a96000c0ac18501425378f784c6b81c34d::eragon_lucky_wheel"
+    ],
+    [
+     "1924371614",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371615",
+     "0x1::aptos_account"
+    ],
+    [
+     "1924371616",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371617",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371618",
+     "0x1::aptos_account"
+    ],
+    [
+     "1924371619",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "1924371620",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371621",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "1924371622",
+     "0xfd0141cbc07d0202c870c26acdd4fe088a289f3a7951501fc100f8e73776e60a::tj"
+    ],
+    [
+     "1924371623",
+     "0x6e57ae098ab06ecc491d688a255b64b61dd52dbb58d2cce46e7def6013ffc2cd::zippo"
+    ]
+   ]
+  },
+  {
+   "name": "f0.75",
+   "targetUs": 1764606456835037,
+   "target": "2025-12-01T16:27:36.835Z",
+   "window": [
+    510106225,
+    510106234
+   ],
+   "start": {
+    "height": 510106225,
+    "timestampUs": 1764606456840675,
+    "firstVersion": "3829189755",
+    "lastVersion": "3829189773",
+    "hash": "0xc710f01a313db602254bc86e2f8f66d13e4eefdae499ae73d67a86b4ae8b83eb"
+   },
+   "predecessor": {
+    "height": 510106224,
+    "timestampUs": 1764606456624429,
+    "firstVersion": "3829189744",
+    "lastVersion": "3829189754",
+    "hash": "0x34c2d91a1b010297e189d85fc28824322f72f234d0e4b2ab33dd4c3ebf15c4de"
+   },
+   "searchReads": 19,
+   "census": {
+    "name": "f0.75",
+    "window": [
+     510106225,
+     510106234
+    ],
+    "timeRange": [
+     "2025-12-01T16:27:36.840Z",
+     "2025-12-01T16:27:37.396Z"
+    ],
+    "blocks": 10,
+    "firstVersion": "3829189755",
+    "lastVersion": "3829189819",
+    "transactions": 65,
+    "user": 45,
+    "system": 20,
+    "other": 0,
+    "byType": {
+     "block_metadata_transaction": 10,
+     "user_transaction": 45,
+     "block_epilogue_transaction": 10
+    },
+    "payloadKinds": {
+     "entry_function_payload": 44,
+     "script_payload": 1
+    },
+    "distinctEntryModules": 10,
+    "entryModules": {
+     "0x1::primary_fungible_store": 1,
+     "0x2387f5f16330dbb0236b1776a0d86c7a4901daaa25cd61ecb33709e025d3172f::esports_game_tracker": 9,
+     "0x31deb490728ae8e1a89675ee4c1877af8e5849c526d2c9a64238c49d8ece08a0::lesserafim_3": 3,
+     "0x51bae01ba782c1cefe443fbed613296936332872c5f958ba55da25fbdc93eb::home": 1,
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar": 15,
+     "0x776c2103e01cd376636d65e67d079a7b9fb125f048746d19cd5733f0eec4ef3c::JTPoint": 1,
+     "0x7a38039fffd016adcac2c53795ee49325e5ec6fddf3bf02651c09f9a583655a6::perpetual_scripts": 2,
+     "0x87eaa1f3f6e80882f9535344f2ef5bb5efde9ecd25fbe6b36a0f290e199a9d04::PhotonRouterModule": 7,
+     "0xcef93b24e1ef868f9dd7fb29014813e80791b8c1b965a2e8537b907f02ba67d6::gate": 3,
+     "0xddaab28bc47a44d4b990ddffd8909615aec8a86f0621b23cca6a1d26bd183b14::ghost": 2
+    }
+   },
+   "userTransactions": [
+    [
+     "3829189756",
+     "0x7a38039fffd016adcac2c53795ee49325e5ec6fddf3bf02651c09f9a583655a6::perpetual_scripts"
+    ],
+    [
+     "3829189757",
+     "0x2387f5f16330dbb0236b1776a0d86c7a4901daaa25cd61ecb33709e025d3172f::esports_game_tracker"
+    ],
+    [
+     "3829189758",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189759",
+     "0x87eaa1f3f6e80882f9535344f2ef5bb5efde9ecd25fbe6b36a0f290e199a9d04::PhotonRouterModule"
+    ],
+    [
+     "3829189760",
+     "0x31deb490728ae8e1a89675ee4c1877af8e5849c526d2c9a64238c49d8ece08a0::lesserafim_3"
+    ],
+    [
+     "3829189761",
+     "0x7a38039fffd016adcac2c53795ee49325e5ec6fddf3bf02651c09f9a583655a6::perpetual_scripts"
+    ],
+    [
+     "3829189762",
+     "0x2387f5f16330dbb0236b1776a0d86c7a4901daaa25cd61ecb33709e025d3172f::esports_game_tracker"
+    ],
+    [
+     "3829189763",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189764",
+     "0x2387f5f16330dbb0236b1776a0d86c7a4901daaa25cd61ecb33709e025d3172f::esports_game_tracker"
+    ],
+    [
+     "3829189765",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189766",
+     "0x2387f5f16330dbb0236b1776a0d86c7a4901daaa25cd61ecb33709e025d3172f::esports_game_tracker"
+    ],
+    [
+     "3829189767",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189768",
+     "0x2387f5f16330dbb0236b1776a0d86c7a4901daaa25cd61ecb33709e025d3172f::esports_game_tracker"
+    ],
+    [
+     "3829189769",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189770",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189771",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189772",
+     "0x31deb490728ae8e1a89675ee4c1877af8e5849c526d2c9a64238c49d8ece08a0::lesserafim_3"
+    ],
+    [
+     "3829189775",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189776",
+     "0x776c2103e01cd376636d65e67d079a7b9fb125f048746d19cd5733f0eec4ef3c::JTPoint"
+    ],
+    [
+     "3829189777",
+     "0x87eaa1f3f6e80882f9535344f2ef5bb5efde9ecd25fbe6b36a0f290e199a9d04::PhotonRouterModule"
+    ],
+    [
+     "3829189778",
+     "0x87eaa1f3f6e80882f9535344f2ef5bb5efde9ecd25fbe6b36a0f290e199a9d04::PhotonRouterModule"
+    ],
+    [
+     "3829189781",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189784",
+     "0x1::primary_fungible_store"
+    ],
+    [
+     "3829189785",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189786",
+     "0xddaab28bc47a44d4b990ddffd8909615aec8a86f0621b23cca6a1d26bd183b14::ghost"
+    ],
+    [
+     "3829189787",
+     "0x87eaa1f3f6e80882f9535344f2ef5bb5efde9ecd25fbe6b36a0f290e199a9d04::PhotonRouterModule"
+    ],
+    [
+     "3829189788",
+     null
+    ],
+    [
+     "3829189789",
+     "0xddaab28bc47a44d4b990ddffd8909615aec8a86f0621b23cca6a1d26bd183b14::ghost"
+    ],
+    [
+     "3829189792",
+     "0xcef93b24e1ef868f9dd7fb29014813e80791b8c1b965a2e8537b907f02ba67d6::gate"
+    ],
+    [
+     "3829189793",
+     "0x51bae01ba782c1cefe443fbed613296936332872c5f958ba55da25fbdc93eb::home"
+    ],
+    [
+     "3829189794",
+     "0x2387f5f16330dbb0236b1776a0d86c7a4901daaa25cd61ecb33709e025d3172f::esports_game_tracker"
+    ],
+    [
+     "3829189795",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189796",
+     "0xcef93b24e1ef868f9dd7fb29014813e80791b8c1b965a2e8537b907f02ba67d6::gate"
+    ],
+    [
+     "3829189797",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189798",
+     "0xcef93b24e1ef868f9dd7fb29014813e80791b8c1b965a2e8537b907f02ba67d6::gate"
+    ],
+    [
+     "3829189801",
+     "0x87eaa1f3f6e80882f9535344f2ef5bb5efde9ecd25fbe6b36a0f290e199a9d04::PhotonRouterModule"
+    ],
+    [
+     "3829189802",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189805",
+     "0x87eaa1f3f6e80882f9535344f2ef5bb5efde9ecd25fbe6b36a0f290e199a9d04::PhotonRouterModule"
+    ],
+    [
+     "3829189808",
+     "0x2387f5f16330dbb0236b1776a0d86c7a4901daaa25cd61ecb33709e025d3172f::esports_game_tracker"
+    ],
+    [
+     "3829189809",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189810",
+     "0x2387f5f16330dbb0236b1776a0d86c7a4901daaa25cd61ecb33709e025d3172f::esports_game_tracker"
+    ],
+    [
+     "3829189811",
+     "0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c::TeviStar"
+    ],
+    [
+     "3829189814",
+     "0x2387f5f16330dbb0236b1776a0d86c7a4901daaa25cd61ecb33709e025d3172f::esports_game_tracker"
+    ],
+    [
+     "3829189817",
+     "0x31deb490728ae8e1a89675ee4c1877af8e5849c526d2c9a64238c49d8ece08a0::lesserafim_3"
+    ],
+    [
+     "3829189818",
+     "0x87eaa1f3f6e80882f9535344f2ef5bb5efde9ecd25fbe6b36a0f290e199a9d04::PhotonRouterModule"
+    ]
+   ]
+  },
+  {
+   "name": "head-86400s",
+   "targetUs": 1797518955494226,
+   "target": "2026-12-17T14:49:15.494Z",
+   "window": [
+    1258781216,
+    1258781225
+   ],
+   "start": {
+    "height": 1258781216,
+    "timestampUs": 1797518955504069,
+    "firstVersion": "8544144809",
+    "lastVersion": "8544144815",
+    "hash": "0xb85d8c6e68c97fed76cc1df4735e35dc54a4ae4dd7faf8cd6a6a246891df9241"
+   },
+   "predecessor": {
+    "height": 1258781215,
+    "timestampUs": 1797518955489659,
+    "firstVersion": "8544144806",
+    "lastVersion": "8544144808",
+    "hash": "0xb37050ac944c58488e4af70dc8b1b13a11b7f7ce1f1fd832772c17aea33c1e6a"
+   },
+   "searchReads": 21,
+   "census": {
+    "name": "head-86400s",
+    "window": [
+     1258781216,
+     1258781225
+    ],
+    "timeRange": [
+     "2026-12-17T14:49:15.504Z",
+     "2026-12-17T14:49:15.754Z"
+    ],
+    "blocks": 10,
+    "firstVersion": "8544144809",
+    "lastVersion": "8544144863",
+    "transactions": 55,
+    "user": 35,
+    "system": 20,
+    "other": 0,
+    "byType": {
+     "block_metadata_transaction": 10,
+     "user_transaction": 35,
+     "block_epilogue_transaction": 10
+    },
+    "payloadKinds": {
+     "entry_function_payload": 35
+    },
+    "distinctEntryModules": 4,
+    "entryModules": {
+     "0x1::coin": 1,
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis": 17,
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry": 15,
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::public_apis": 2
+    }
+   },
+   "userTransactions": [
+    [
+     "8544144810",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144811",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144812",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144813",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144814",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144817",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144818",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144819",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144820",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144821",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144822",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144825",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::public_apis"
+    ],
+    [
+     "8544144830",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144831",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144832",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144833",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144834",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144835",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144836",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144837",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144838",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144839",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144846",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144847",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144850",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144851",
+     "0x1::coin"
+    ],
+    [
+     "8544144852",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::public_apis"
+    ],
+    [
+     "8544144853",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144854",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144857",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144858",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144859",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::dex_accounts_entry"
+    ],
+    [
+     "8544144860",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144861",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ],
+    [
+     "8544144862",
+     "0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06::admin_apis"
+    ]
+   ]
+  }
+ ],
+ "totals": {
+  "transactions": 275,
+  "user": 175,
+  "system": 100,
+  "other": 0
+ },
+ "rateLimit": {
+  "window": "f0.5",
+  "userTransactions": 81,
+  "asked": {
+   "transaction": 81,
+   "auxiliaryInfo": 81,
+   "entryModule": 81
+  },
+  "answered": {
+   "transaction 200": 81,
+   "auxiliaryInfo 200": 81,
+   "entryModule 200": 81
+  },
+  "error": null,
+  "requests": {
+   "phase": "rate",
+   "gapMs": 600,
+   "requests": 248,
+   "byStatus": {
+    "200": 243,
+    "429": 5
+   },
+   "bytes": 692838,
+   "rateLimited": [
+    {
+     "at": "2026-12-18T14:53:19.717Z",
+     "url": "/v1/accounts/0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c/module/TeviStar?ledger_version=1924371535",
+     "headers": {},
+     "body": "Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API keys for your services, b"
+    },
+    {
+     "at": "2026-12-18T14:54:48.689Z",
+     "url": "/v1/accounts/0x5a0ad9e31a2f452504429b6f7073cb325994c2c66204f5deb8e0561a9e950c3c/module/TeviStar?ledger_version=1924371555",
+     "headers": {},
+     "body": "Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API keys for your services, b"
+    },
+    {
+     "at": "2026-12-18T14:56:20.085Z",
+     "url": "/v1/transactions?start=1924371580&limit=1",
+     "headers": {},
+     "body": "Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API keys for your services, b"
+    },
+    {
+     "at": "2026-12-18T14:57:52.086Z",
+     "url": "/v1/accounts/0x1/module/primary_fungible_store?ledger_version=1924371604",
+     "headers": {},
+     "body": "Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API keys for your services, b"
+    },
+    {
+     "at": "2026-12-18T14:59:23.451Z",
+     "url": "/v1/transactions?start=1924371623&limit=1",
+     "headers": {},
+     "body": "Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API keys for your services, b"
+    }
+   ],
+   "rateHeadersSeen": {},
+   "startedAt": "2026-12-18T14:52:58.555Z",
+   "endedAt": "2026-12-18T15:00:24.834Z",
+   "stoppedOnSustained429": false,
+   "firstRateLimitedAtRequest": 36,
+   "trace": [
+    [
+     0,
+     200
+    ],
+    [
+     601,
+     200
+    ],
+    [
+     1201,
+     200
+    ],
+    [
+     1802,
+     200
+    ],
+    [
+     2402,
+     200
+    ],
+    [
+     3003,
+     200
+    ],
+    [
+     3603,
+     200
+    ],
+    [
+     4204,
+     200
+    ],
+    [
+     4805,
+     200
+    ],
+    [
+     5405,
+     200
+    ],
+    [
+     6006,
+     200
+    ],
+    [
+     6606,
+     200
+    ],
+    [
+     7206,
+     200
+    ],
+    [
+     7806,
+     200
+    ],
+    [
+     8406,
+     200
+    ],
+    [
+     9006,
+     200
+    ],
+    [
+     9607,
+     200
+    ],
+    [
+     10207,
+     200
+    ],
+    [
+     10808,
+     200
+    ],
+    [
+     11408,
+     200
+    ],
+    [
+     12008,
+     200
+    ],
+    [
+     12608,
+     200
+    ],
+    [
+     13208,
+     200
+    ],
+    [
+     13808,
+     200
+    ],
+    [
+     14408,
+     200
+    ],
+    [
+     15009,
+     200
+    ],
+    [
+     15610,
+     200
+    ],
+    [
+     16210,
+     200
+    ],
+    [
+     16811,
+     200
+    ],
+    [
+     17412,
+     200
+    ],
+    [
+     18012,
+     200
+    ],
+    [
+     18612,
+     200
+    ],
+    [
+     19212,
+     200
+    ],
+    [
+     19812,
+     200
+    ],
+    [
+     20413,
+     200
+    ],
+    [
+     21014,
+     429
+    ],
+    [
+     81166,
+     200
+    ],
+    [
+     81766,
+     200
+    ],
+    [
+     82366,
+     200
+    ],
+    [
+     82966,
+     200
+    ],
+    [
+     83567,
+     200
+    ],
+    [
+     84168,
+     200
+    ],
+    [
+     84769,
+     200
+    ],
+    [
+     85370,
+     200
+    ],
+    [
+     85971,
+     200
+    ],
+    [
+     86572,
+     200
+    ],
+    [
+     87172,
+     200
+    ],
+    [
+     87773,
+     200
+    ],
+    [
+     88374,
+     200
+    ],
+    [
+     88975,
+     200
+    ],
+    [
+     89575,
+     200
+    ],
+    [
+     90175,
+     200
+    ],
+    [
+     90775,
+     200
+    ],
+    [
+     91376,
+     200
+    ],
+    [
+     91976,
+     200
+    ],
+    [
+     92576,
+     200
+    ],
+    [
+     93176,
+     200
+    ],
+    [
+     93777,
+     200
+    ],
+    [
+     94378,
+     200
+    ],
+    [
+     94979,
+     200
+    ],
+    [
+     95579,
+     200
+    ],
+    [
+     96180,
+     200
+    ],
+    [
+     96781,
+     200
+    ],
+    [
+     97381,
+     200
+    ],
+    [
+     97981,
+     200
+    ],
+    [
+     98582,
+     200
+    ],
+    [
+     99183,
+     200
+    ],
+    [
+     99784,
+     200
+    ],
+    [
+     100384,
+     200
+    ],
+    [
+     100984,
+     200
+    ],
+    [
+     101585,
+     200
+    ],
+    [
+     102186,
+     200
+    ],
+    [
+     102787,
+     200
+    ],
+    [
+     103388,
+     200
+    ],
+    [
+     103988,
+     200
+    ],
+    [
+     104588,
+     200
+    ],
+    [
+     105189,
+     200
+    ],
+    [
+     105790,
+     200
+    ],
+    [
+     106390,
+     200
+    ],
+    [
+     106991,
+     200
+    ],
+    [
+     107591,
+     200
+    ],
+    [
+     108191,
+     200
+    ],
+    [
+     108791,
+     200
+    ],
+    [
+     109391,
+     200
+    ],
+    [
+     109991,
+     429
+    ],
+    [
+     170163,
+     200
+    ],
+    [
+     170763,
+     200
+    ],
+    [
+     171363,
+     200
+    ],
+    [
+     171964,
+     200
+    ],
+    [
+     172565,
+     200
+    ],
+    [
+     173166,
+     200
+    ],
+    [
+     173766,
+     200
+    ],
+    [
+     174366,
+     200
+    ],
+    [
+     174967,
+     200
+    ],
+    [
+     175567,
+     200
+    ],
+    [
+     176168,
+     200
+    ],
+    [
+     176768,
+     200
+    ],
+    [
+     177369,
+     200
+    ],
+    [
+     177970,
+     200
+    ],
+    [
+     178570,
+     200
+    ],
+    [
+     179171,
+     200
+    ],
+    [
+     179772,
+     200
+    ],
+    [
+     180373,
+     200
+    ],
+    [
+     180973,
+     200
+    ],
+    [
+     181573,
+     200
+    ],
+    [
+     182173,
+     200
+    ],
+    [
+     182773,
+     200
+    ],
+    [
+     183374,
+     200
+    ],
+    [
+     183975,
+     200
+    ],
+    [
+     184576,
+     200
+    ],
+    [
+     185176,
+     200
+    ],
+    [
+     185776,
+     200
+    ],
+    [
+     186376,
+     200
+    ],
+    [
+     186977,
+     200
+    ],
+    [
+     187577,
+     200
+    ],
+    [
+     188177,
+     200
+    ],
+    [
+     188778,
+     200
+    ],
+    [
+     189379,
+     200
+    ],
+    [
+     189979,
+     200
+    ],
+    [
+     190579,
+     200
+    ],
+    [
+     191179,
+     200
+    ],
+    [
+     191780,
+     200
+    ],
+    [
+     192380,
+     200
+    ],
+    [
+     192981,
+     200
+    ],
+    [
+     193581,
+     200
+    ],
+    [
+     194182,
+     200
+    ],
+    [
+     194782,
+     200
+    ],
+    [
+     195383,
+     200
+    ],
+    [
+     195983,
+     200
+    ],
+    [
+     196583,
+     200
+    ],
+    [
+     197183,
+     200
+    ],
+    [
+     197783,
+     200
+    ],
+    [
+     198383,
+     200
+    ],
+    [
+     198984,
+     200
+    ],
+    [
+     199585,
+     200
+    ],
+    [
+     200185,
+     200
+    ],
+    [
+     200785,
+     200
+    ],
+    [
+     201385,
+     429
+    ],
+    [
+     261561,
+     200
+    ],
+    [
+     262161,
+     200
+    ],
+    [
+     262762,
+     200
+    ],
+    [
+     263362,
+     200
+    ],
+    [
+     263963,
+     200
+    ],
+    [
+     264564,
+     200
+    ],
+    [
+     265164,
+     200
+    ],
+    [
+     265764,
+     200
+    ],
+    [
+     266365,
+     200
+    ],
+    [
+     266965,
+     200
+    ],
+    [
+     267566,
+     200
+    ],
+    [
+     268167,
+     200
+    ],
+    [
+     268768,
+     200
+    ],
+    [
+     269368,
+     200
+    ],
+    [
+     269968,
+     200
+    ],
+    [
+     270569,
+     200
+    ],
+    [
+     271169,
+     200
+    ],
+    [
+     271770,
+     200
+    ],
+    [
+     272371,
+     200
+    ],
+    [
+     272971,
+     200
+    ],
+    [
+     273571,
+     200
+    ],
+    [
+     274172,
+     200
+    ],
+    [
+     274772,
+     200
+    ],
+    [
+     275373,
+     200
+    ],
+    [
+     275974,
+     200
+    ],
+    [
+     276575,
+     200
+    ],
+    [
+     277176,
+     200
+    ],
+    [
+     277776,
+     200
+    ],
+    [
+     278376,
+     200
+    ],
+    [
+     278977,
+     200
+    ],
+    [
+     279577,
+     200
+    ],
+    [
+     280178,
+     200
+    ],
+    [
+     280778,
+     200
+    ],
+    [
+     281378,
+     200
+    ],
+    [
+     281978,
+     200
+    ],
+    [
+     282579,
+     200
+    ],
+    [
+     283180,
+     200
+    ],
+    [
+     283780,
+     200
+    ],
+    [
+     284380,
+     200
+    ],
+    [
+     284980,
+     200
+    ],
+    [
+     285580,
+     200
+    ],
+    [
+     286181,
+     200
+    ],
+    [
+     286781,
+     200
+    ],
+    [
+     287381,
+     200
+    ],
+    [
+     287981,
+     200
+    ],
+    [
+     288582,
+     200
+    ],
+    [
+     289182,
+     200
+    ],
+    [
+     289783,
+     200
+    ],
+    [
+     290384,
+     200
+    ],
+    [
+     290984,
+     200
+    ],
+    [
+     291584,
+     200
+    ],
+    [
+     292184,
+     200
+    ],
+    [
+     292784,
+     200
+    ],
+    [
+     293384,
+     429
+    ],
+    [
+     353534,
+     200
+    ],
+    [
+     354135,
+     200
+    ],
+    [
+     354735,
+     200
+    ],
+    [
+     355335,
+     200
+    ],
+    [
+     355936,
+     200
+    ],
+    [
+     356536,
+     200
+    ],
+    [
+     357137,
+     200
+    ],
+    [
+     357738,
+     200
+    ],
+    [
+     358338,
+     200
+    ],
+    [
+     358938,
+     200
+    ],
+    [
+     359538,
+     200
+    ],
+    [
+     360139,
+     200
+    ],
+    [
+     360739,
+     200
+    ],
+    [
+     361339,
+     200
+    ],
+    [
+     361939,
+     200
+    ],
+    [
+     362539,
+     200
+    ],
+    [
+     363140,
+     200
+    ],
+    [
+     363741,
+     200
+    ],
+    [
+     364341,
+     200
+    ],
+    [
+     364941,
+     200
+    ],
+    [
+     365541,
+     200
+    ],
+    [
+     366142,
+     200
+    ],
+    [
+     366742,
+     200
+    ],
+    [
+     367342,
+     200
+    ],
+    [
+     367942,
+     200
+    ],
+    [
+     368542,
+     200
+    ],
+    [
+     369142,
+     200
+    ],
+    [
+     369743,
+     200
+    ],
+    [
+     370344,
+     200
+    ],
+    [
+     370944,
+     200
+    ],
+    [
+     371544,
+     200
+    ],
+    [
+     372144,
+     200
+    ],
+    [
+     372745,
+     200
+    ],
+    [
+     373345,
+     200
+    ],
+    [
+     373945,
+     200
+    ],
+    [
+     374546,
+     200
+    ],
+    [
+     375146,
+     200
+    ],
+    [
+     375746,
+     200
+    ],
+    [
+     376346,
+     200
+    ],
+    [
+     376947,
+     200
+    ],
+    [
+     377547,
+     200
+    ],
+    [
+     378147,
+     200
+    ],
+    [
+     378747,
+     200
+    ],
+    [
+     379347,
+     200
+    ],
+    [
+     379947,
+     200
+    ],
+    [
+     380547,
+     200
+    ],
+    [
+     381147,
+     200
+    ],
+    [
+     381747,
+     200
+    ],
+    [
+     382348,
+     200
+    ],
+    [
+     382948,
+     200
+    ],
+    [
+     383548,
+     200
+    ],
+    [
+     384148,
+     200
+    ],
+    [
+     384748,
+     429
+    ],
+    [
+     444921,
+     200
+    ],
+    [
+     445522,
+     200
+    ],
+    [
+     446123,
+     200
+    ]
+   ],
+   "latency": {
+    "p50": 156,
+    "p90": 164,
+    "max": 290
+   },
+   "wallSeconds": 446.3,
+   "requestsPerMinute": 33.3
+  }
+ },
+ "replayReads": {
+  "transcript": "fixtures/chain-inputs/aptos-mainnet/1158421321-1158421323",
+  "committedCalls": 551,
+  "askedExcludingTipDependent": 550,
+  "byKind": {
+   "resource": {
+    "asked": 10,
+    "sameStatusAndBody": 10,
+    "differs": 0
+   },
+   "module": {
+    "asked": 169,
+    "sameStatusAndBody": 169,
+    "differs": 0
+   },
+   "block": {
+    "asked": 4,
+    "sameStatusAndBody": 4,
+    "differs": 0
+   },
+   "transaction": {
+    "asked": 4,
+    "sameStatusAndBody": 4,
+    "differs": 0
+   },
+   "auxiliaryInfo": {
+    "asked": 4,
+    "sameStatusAndBody": 4,
+    "differs": 0
+   },
+   "stateValue": {
+    "asked": 32,
+    "sameStatusAndBody": 32,
+    "differs": 0
+   }
+  },
+  "total": {
+   "asked": 223,
+   "same": 223,
+   "differs": 0
+  },
+  "mismatches": [],
+  "control": {
+   "endpoint": "https://fullnode.mainnet.aptoslabs.com",
+   "path": "/v1/experimental/state_values/raw?ledger_version=7881330395",
+   "status": 410,
+   "errorCode": "version_pruned",
+   "refusedAsPruned": true
+  },
+  "error": "replay-reads: sustained 429s (1 in a row, 6 in the phase); stopping",
+  "requests": {
+   "phase": "replay-reads",
+   "gapMs": 300,
+   "requests": 229,
+   "byStatus": {
+    "200": 221,
+    "404": 2,
+    "429": 6
+   },
+   "bytes": 6247832,
+   "rateLimited": [
+    {
+     "at": "2026-12-18T15:00:37.164Z",
+     "url": "/v1/accounts/0x50ead22afd6ffd9769e3b3d6e0e64a2a350d68e8b102c4e72e33d0b8cfdfdb06/module/bulk_order_utils?ledger_version=7881330401",
+     "headers": {},
+     "body": "Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API keys for your services, b"
+    },
+    {
+     "at": "2026-12-18T15:01:48.659Z",
+     "url": "/v1/accounts/0x0000000000000000000000000000000000000000000000000000000000000001/module/guid?ledger_version=7881330394",
+     "headers": {},
+     "body": "Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API keys for your services, b"
+    },
+    {
+     "at": "2026-12-18T15:02:59.928Z",
+     "url": "/v1/accounts/0x0000000000000000000000000000000000000000000000000000000000000005/module/order_book_types?ledger_version=7881330401",
+     "headers": {},
+     "body": "Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API keys for your services, b"
+    },
+    {
+     "at": "2026-12-18T15:04:11.497Z",
+     "url": "/v1/accounts/0x0000000000000000000000000000000000000000000000000000000000000001/module/table?ledger_version=7881330395",
+     "headers": {},
+     "body": "Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API keys for your services, b"
+    },
+    {
+     "at": "2026-12-18T15:05:22.762Z",
+     "url": "/v1/transactions/auxiliary_info?start_version=7881330395&limit=1",
+     "headers": {},
+     "body": "Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API keys for your services, b"
+    },
+    {
+     "at": "2026-12-18T15:06:33.731Z",
+     "url": "/v1/experimental/state_values/raw?ledger_version=7881330395",
+     "headers": {},
+     "body": "Per anonymous IP rate limit exceeded. Limit: 40000 compute units per 300 seconds window. This means you have hit a per IP ratelimit. If you are using a dapp, it means the dapp you are using is not using API keys. If you are the developer of this dapp, please start using API keys for your services, b"
+    }
+   ],
+   "rateHeadersSeen": {},
+   "startedAt": "2026-12-18T15:00:24.849Z",
+   "endedAt": "2026-12-18T15:06:33.730Z",
+   "stoppedOnSustained429": true,
+   "firstRateLimitedAtRequest": 39,
+   "trace": [
+    [
+     0,
+     200
+    ],
+    [
+     576,
+     200
+    ],
+    [
+     1142,
+     200
+    ],
+    [
+     1442,
+     200
+    ],
+    [
+     1965,
+     200
+    ],
+    [
+     2266,
+     200
+    ],
+    [
+     2566,
+     200
+    ],
+    [
+     2866,
+     200
+    ],
+    [
+     3166,
+     200
+    ],
+    [
+     3467,
+     200
+    ],
+    [
+     3767,
+     200
+    ],
+    [
+     4067,
+     200
+    ],
+    [
+     4367,
+     200
+    ],
+    [
+     4667,
+     200
+    ],
+    [
+     4967,
+     200
+    ],
+    [
+     5267,
+     200
+    ],
+    [
+     5567,
+     200
+    ],
+    [
+     5867,
+     200
+    ],
+    [
+     6167,
+     200
+    ],
+    [
+     6467,
+     200
+    ],
+    [
+     6767,
+     200
+    ],
+    [
+     7067,
+     200
+    ],
+    [
+     7367,
+     200
+    ],
+    [
+     7668,
+     200
+    ],
+    [
+     7968,
+     200
+    ],
+    [
+     8269,
+     200
+    ],
+    [
+     8569,
+     200
+    ],
+    [
+     8869,
+     200
+    ],
+    [
+     9169,
+     200
+    ],
+    [
+     9469,
+     200
+    ],
+    [
+     9769,
+     200
+    ],
+    [
+     10069,
+     200
+    ],
+    [
+     10369,
+     200
+    ],
+    [
+     10669,
+     200
+    ],
+    [
+     10969,
+     200
+    ],
+    [
+     11269,
+     200
+    ],
+    [
+     11569,
+     200
+    ],
+    [
+     11869,
+     200
+    ],
+    [
+     12169,
+     429
+    ],
+    [
+     72329,
+     200
+    ],
+    [
+     72629,
+     200
+    ],
+    [
+     72929,
+     200
+    ],
+    [
+     73229,
+     200
+    ],
+    [
+     73529,
+     200
+    ],
+    [
+     73829,
+     200
+    ],
+    [
+     74130,
+     200
+    ],
+    [
+     74430,
+     200
+    ],
+    [
+     74730,
+     200
+    ],
+    [
+     75030,
+     200
+    ],
+    [
+     75330,
+     200
+    ],
+    [
+     75843,
+     200
+    ],
+    [
+     76143,
+     200
+    ],
+    [
+     76444,
+     200
+    ],
+    [
+     76744,
+     200
+    ],
+    [
+     77045,
+     200
+    ],
+    [
+     77345,
+     200
+    ],
+    [
+     77646,
+     200
+    ],
+    [
+     77946,
+     200
+    ],
+    [
+     78246,
+     200
+    ],
+    [
+     78546,
+     200
+    ],
+    [
+     78846,
+     200
+    ],
+    [
+     79147,
+     200
+    ],
+    [
+     79447,
+     200
+    ],
+    [
+     79747,
+     200
+    ],
+    [
+     80047,
+     200
+    ],
+    [
+     80347,
+     200
+    ],
+    [
+     80647,
+     200
+    ],
+    [
+     80947,
+     200
+    ],
+    [
+     81247,
+     200
+    ],
+    [
+     81547,
+     200
+    ],
+    [
+     81847,
+     200
+    ],
+    [
+     82147,
+     200
+    ],
+    [
+     82447,
+     200
+    ],
+    [
+     82747,
+     200
+    ],
+    [
+     83047,
+     200
+    ],
+    [
+     83347,
+     200
+    ],
+    [
+     83647,
+     429
+    ],
+    [
+     143821,
+     200
+    ],
+    [
+     144122,
+     200
+    ],
+    [
+     144422,
+     200
+    ],
+    [
+     144722,
+     200
+    ],
+    [
+     145023,
+     200
+    ],
+    [
+     145323,
+     200
+    ],
+    [
+     145623,
+     200
+    ],
+    [
+     145924,
+     200
+    ],
+    [
+     146224,
+     200
+    ],
+    [
+     146524,
+     200
+    ],
+    [
+     146824,
+     200
+    ],
+    [
+     147125,
+     200
+    ],
+    [
+     147425,
+     200
+    ],
+    [
+     147725,
+     200
+    ],
+    [
+     148025,
+     200
+    ],
+    [
+     148325,
+     200
+    ],
+    [
+     148625,
+     200
+    ],
+    [
+     148925,
+     200
+    ],
+    [
+     149225,
+     200
+    ],
+    [
+     149525,
+     200
+    ],
+    [
+     149825,
+     200
+    ],
+    [
+     150126,
+     200
+    ],
+    [
+     150427,
+     200
+    ],
+    [
+     150728,
+     200
+    ],
+    [
+     151029,
+     200
+    ],
+    [
+     151329,
+     200
+    ],
+    [
+     151629,
+     200
+    ],
+    [
+     151930,
+     200
+    ],
+    [
+     152230,
+     200
+    ],
+    [
+     152530,
+     200
+    ],
+    [
+     152830,
+     200
+    ],
+    [
+     153130,
+     200
+    ],
+    [
+     153430,
+     200
+    ],
+    [
+     153730,
+     200
+    ],
+    [
+     154030,
+     200
+    ],
+    [
+     154330,
+     200
+    ],
+    [
+     154631,
+     200
+    ],
+    [
+     154932,
+     429
+    ],
+    [
+     215086,
+     200
+    ],
+    [
+     215386,
+     200
+    ],
+    [
+     215686,
+     200
+    ],
+    [
+     215986,
+     200
+    ],
+    [
+     216286,
+     200
+    ],
+    [
+     216586,
+     200
+    ],
+    [
+     216886,
+     200
+    ],
+    [
+     217186,
+     200
+    ],
+    [
+     217486,
+     200
+    ],
+    [
+     217786,
+     200
+    ],
+    [
+     218086,
+     200
+    ],
+    [
+     218386,
+     200
+    ],
+    [
+     218687,
+     200
+    ],
+    [
+     218987,
+     200
+    ],
+    [
+     219288,
+     200
+    ],
+    [
+     219588,
+     200
+    ],
+    [
+     219888,
+     200
+    ],
+    [
+     220188,
+     200
+    ],
+    [
+     220488,
+     200
+    ],
+    [
+     220788,
+     200
+    ],
+    [
+     221088,
+     200
+    ],
+    [
+     221389,
+     200
+    ],
+    [
+     221689,
+     200
+    ],
+    [
+     221990,
+     200
+    ],
+    [
+     222291,
+     200
+    ],
+    [
+     222592,
+     200
+    ],
+    [
+     222892,
+     200
+    ],
+    [
+     223192,
+     200
+    ],
+    [
+     223492,
+     200
+    ],
+    [
+     223792,
+     200
+    ],
+    [
+     224093,
+     200
+    ],
+    [
+     224393,
+     200
+    ],
+    [
+     224693,
+     200
+    ],
+    [
+     224994,
+     200
+    ],
+    [
+     225294,
+     200
+    ],
+    [
+     225594,
+     200
+    ],
+    [
+     225895,
+     200
+    ],
+    [
+     226195,
+     200
+    ],
+    [
+     226496,
+     429
+    ],
+    [
+     286660,
+     200
+    ],
+    [
+     286960,
+     200
+    ],
+    [
+     287260,
+     200
+    ],
+    [
+     287560,
+     200
+    ],
+    [
+     287860,
+     200
+    ],
+    [
+     288160,
+     200
+    ],
+    [
+     288460,
+     200
+    ],
+    [
+     288760,
+     200
+    ],
+    [
+     289061,
+     200
+    ],
+    [
+     289361,
+     200
+    ],
+    [
+     289661,
+     200
+    ],
+    [
+     289961,
+     200
+    ],
+    [
+     290261,
+     200
+    ],
+    [
+     290561,
+     200
+    ],
+    [
+     290861,
+     200
+    ],
+    [
+     291161,
+     200
+    ],
+    [
+     291461,
+     200
+    ],
+    [
+     291761,
+     200
+    ],
+    [
+     292061,
+     200
+    ],
+    [
+     292361,
+     200
+    ],
+    [
+     292661,
+     200
+    ],
+    [
+     292961,
+     200
+    ],
+    [
+     293261,
+     200
+    ],
+    [
+     293561,
+     200
+    ],
+    [
+     293861,
+     200
+    ],
+    [
+     294161,
+     200
+    ],
+    [
+     294461,
+     200
+    ],
+    [
+     294762,
+     200
+    ],
+    [
+     295063,
+     200
+    ],
+    [
+     295364,
+     200
+    ],
+    [
+     295664,
+     200
+    ],
+    [
+     295964,
+     200
+    ],
+    [
+     296265,
+     200
+    ],
+    [
+     296566,
+     200
+    ],
+    [
+     296866,
+     200
+    ],
+    [
+     297166,
+     200
+    ],
+    [
+     297466,
+     200
+    ],
+    [
+     297766,
+     429
+    ],
+    [
+     357924,
+     200
+    ],
+    [
+     358224,
+     200
+    ],
+    [
+     358524,
+     200
+    ],
+    [
+     358824,
+     200
+    ],
+    [
+     359124,
+     200
+    ],
+    [
+     359424,
+     200
+    ],
+    [
+     359724,
+     200
+    ],
+    [
+     360025,
+     200
+    ],
+    [
+     360325,
+     200
+    ],
+    [
+     360625,
+     200
+    ],
+    [
+     360925,
+     200
+    ],
+    [
+     361225,
+     200
+    ],
+    [
+     361526,
+     200
+    ],
+    [
+     361827,
+     200
+    ],
+    [
+     362128,
+     200
+    ],
+    [
+     362428,
+     200
+    ],
+    [
+     362728,
+     200
+    ],
+    [
+     363029,
+     200
+    ],
+    [
+     363329,
+     200
+    ],
+    [
+     363629,
+     200
+    ],
+    [
+     363929,
+     404
+    ],
+    [
+     364229,
+     200
+    ],
+    [
+     364529,
+     200
+    ],
+    [
+     364829,
+     200
+    ],
+    [
+     365129,
+     200
+    ],
+    [
+     365430,
+     200
+    ],
+    [
+     365730,
+     200
+    ],
+    [
+     366031,
+     404
+    ],
+    [
+     366331,
+     200
+    ],
+    [
+     366631,
+     200
+    ],
+    [
+     366931,
+     200
+    ],
+    [
+     367231,
+     200
+    ],
+    [
+     367532,
+     200
+    ],
+    [
+     367833,
+     200
+    ],
+    [
+     368134,
+     200
+    ],
+    [
+     368434,
+     200
+    ],
+    [
+     368735,
+     429
+    ]
+   ],
+   "latency": {
+    "p50": 159,
+    "p90": 184,
+    "max": 575
+   },
+   "wallSeconds": 368.9,
+   "requestsPerMinute": 37.2
+  }
+ },
+ "rateLimitSummary": {
+  "limitStated": "40000 compute units per 300 seconds window",
+  "announcedByHeaders": false,
+  "retryAfterSent": false,
+  "sustained": {
+   "select": {
+    "succeeded": 92,
+    "rateLimited": 1,
+    "wallSeconds": 87.6,
+    "succeededPerMinute": 63
+   },
+   "count": {
+    "succeeded": 50,
+    "rateLimited": 2,
+    "wallSeconds": 135.4,
+    "succeededPerMinute": 22.2
+   },
+   "rate": {
+    "succeeded": 243,
+    "rateLimited": 5,
+    "wallSeconds": 446.3,
+    "succeededPerMinute": 32.7
+   },
+   "replay-reads": {
+    "succeeded": 223,
+    "rateLimited": 6,
+    "wallSeconds": 368.9,
+    "succeededPerMinute": 36.3
+   }
+  },
+  "capturePerUserTransaction": {
+   "requests": 137.8,
+   "fromTranscriptCalls": 551,
+   "userTransactionsReplayed": 4
+  },
+  "fiveWindowCapture": {
+   "userTransactions": 175,
+   "requests": 24115,
+   "atSucceededPerMinute": 32.7,
+   "hours": 12.3
+  }
+ }
+}

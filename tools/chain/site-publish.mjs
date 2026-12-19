@@ -11,12 +11,16 @@
 // Chain-Data-Ingestion §4.8, as amended 2026-12-16: the operator cleared the keyless Aztec
 // TxFileStore for fetching, mirroring and publication. A store-sourced body publishes
 // exactly like a node-sourced one. From 2026-12-02 until then this file withheld every
-// store-only row as `withheld-no-terms`; that gate is gone. What each layer does now:
+// store-only row as `withheld-no-terms`. The gate stays as an ALLOW-LIST: a row is
+// published as recorded only when its `bodySource` is in `CLEARED_BODY_SOURCES`
+// (lib/refusal.mjs: the node, and the Aztec TxFileStore); any other source is withheld by
+// default. What each layer does now:
 //
 //   L1  the ingest publish script archives every capture, whatever its `bodySource` (infra);
 //   L2  `delta` takes containers only from the archive mirror, or from a sealed re-decided
 //       set's own directory (§6.2 ⑥), and publishes each row as recorded, `bodySource`
-//       included as provenance;
+//       included as provenance, when that source is cleared; a row from any other source
+//       is published as `withheld-no-terms` and listed in the manifest's `withheld`;
 //   L3  `audit` reads the BUILT TREE against the snapshots as they lie on disk — the
 //       follower's own and any sealed history — and refuses (exit 65) if a published trace
 //       or traced row names a transaction neither records.
@@ -41,12 +45,17 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readd
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES }
+import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
+  isClearedBodySource, withholdNoTerms }
   from './lib/refusal.mjs';
 import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused, awaitsRedecision,
   pendingRedecision }
   from './lib/redecided-set.mjs';
-import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason }
+import { assertStoreBodiesVerify, loadRuntimeVerifier, retainedBodyReader, storeBodyFetcher }
+  from './lib/body-recheck.mjs';
+import { storeUrlRefusal } from './lib/aztec-network-config.mjs';
+import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason,
+  retiredRows, formatForGrownSnapshot, settleHeldFormat, assertWritableSnapshot }
   from './lib/snapshot-format.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 
@@ -75,6 +84,7 @@ const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 export function republishWithheldHistoryRow(t) {
   if (t?.refusalReason !== 'withheld-no-terms') return t;
   return { ...t, ...historicStoreBodyNotReplayed({ blockNumber: t.blockNumber,
+    txIndexInBlock: t.txIndexInBlock,
     where: 'site-publish.mjs delta (history sealed before the store was cleared)' }) };
 }
 
@@ -254,7 +264,17 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   const rows = [];
   const copies = [];
   let firstPending = Infinity;
+  // THE TERMS GATE (§4.8, §8.2): a row whose body came from a source that is not cleared is
+  // withheld, whatever its outcome, before anything derived from the body is published.
+  const withheld = [];
+  const termsGate = (row) => {
+    if (isClearedBodySource(row.bodySource)) return null;
+    withheld.push(row.txHash);
+    return withholdNoTerms(row, { where: 'site-publish.mjs delta (body source not cleared)' });
+  };
   const takeRedecided = ({ row, dir }) => {
+    const w = termsGate(row);
+    if (w) { rows.push(w); return; }
     if (TRACED_OUTCOMES.includes(row.outcome)) {
       const ct = join(dir, 'ct', `${row.txHash}.ct`);
       copies.push([ct, `ct/${row.txHash}.ct`]);
@@ -270,7 +290,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       if (!fromHistory.has(t.blockNumber)) continue;
       const r = redecide(t, 'history');
       if (r) takeRedecided(r);
-      else rows.push(republishWithheldHistoryRow(t));
+      else rows.push(termsGate(t) ?? republishWithheldHistoryRow(t));
     }
   }
   for (const t0 of follower.transactions ?? []) {
@@ -289,6 +309,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       awaiting.push(t0.txHash);
       continue;
     }
+    const w = termsGate(t0);
+    if (w) { rows.push(w); continue; }
     if (TRACED_OUTCOMES.includes(t0.outcome)) {
       const ct = join(capDir, `${t0.txHash}.ct`);
       if (!existsSync(ct)) { firstPending = Math.min(firstPending, t0.blockNumber); }
@@ -326,9 +348,18 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
 
   // THE FOLLOWER'S FORMAT, not the current one: stamping `@2` over an `@1` file whose old
   // rows carry no `refusalReason` would claim a guarantee the rows do not meet.
+  //
+  // AND NOT A TOKEN THAT PROHIBITS A ROW THE JOIN CARRIES (L6). A follower written after L6
+  // is `@4`, which prohibits `not-first-in-block`, and a history sealed before L6 still
+  // carries such rows, read whole under its own token and replaced only by a ⑥ set. Joined
+  // under `@4` they would be refused by the reader, so the delta keeps the newest token that
+  // allows every row it carries — the rule a grower applies (`formatForGrownSnapshot`).
+  const followerFormat = follower.format ?? SNAPSHOT_FORMAT;
+  const joinedFormat = retiredRows({ transactions: keptRows }, followerFormat).length === 0
+    ? followerFormat : formatForGrownSnapshot({ transactions: keptRows });
   const snapshot = {
     ...follower,
-    format: follower.format ?? SNAPSHOT_FORMAT,
+    format: joinedFormat,
     // THE SITE SLUG, when it differs from the follower's instance name: the
     // ingest names the published chain after `provenance.chain`, and the
     // follower for `aztec-mainnet` publishes the site's `aztec`.
@@ -337,8 +368,13 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     blocks: keptBlocks,
     transactions: keptRows,
   };
+  // THE HOLD ENDS IN THE JOIN. A pre-L6 follower stays `@3` because its live file keeps its
+  // legacy rows; once ⑥ sets have replaced every one of them here, the joined snapshot has
+  // none and is written at `@4` — the exit from the transitional hold.
+  settleHeldFormat(snapshot);
   recountSnapshot(snapshot);
   if (requiresRefusalReason(snapshot.format)) assertRefusalsAreClosed(snapshot.transactions);
+  assertWritableSnapshot(snapshot, 'site-publish.mjs delta');
 
   const head = keptBlocks.length ? keptBlocks[0].number : -1;
   const baseHead = base?.head ?? -1;
@@ -356,9 +392,9 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     transactions: keptRows.length,
     newBlocks: keptBlocks.filter((b) => b.number > baseHead).map((b) => b.number).sort((a, b) => a - b),
     newTransactions: keptRows.filter((t) => t.blockNumber > baseHead).map((t) => t.txHash),
-    // Nothing is withheld for terms any longer (§4.8, 2026-12-16). Kept, empty, so a reader
-    // of the manifest format sees an answer rather than an absent field.
-    withheld: [],
+    // Rows withheld because their body source is not cleared (§4.8, §8.2). Empty for Aztec
+    // since 2026-12-16: both of its sources are cleared.
+    withheld: withheld.filter((h) => keptHashes.has(h)),
     redecided: replaced.filter((h) => keptHashes.has(h)),
     // Rows published as waiting for re-decision: answered by a later `--redecided` set.
     awaitingRedecision: awaiting.filter((h) => keptHashes.has(h)).length,
@@ -367,6 +403,17 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     changed: head !== baseHead,
   };
   return { snapshot, copies: keptCopies, manifest };
+}
+
+/**
+ * Write a delta, but only after every row decided from a store body has had its bytes verified
+ * HERE, by the pinned runtime's verifier (lib/body-recheck.mjs). This is the only writer of a
+ * delta. `gate.verify` null (no runtime) refuses every such row, so the default is refusal.
+ */
+export async function publishDelta(outDir, d, gate) {
+  const verified = await assertStoreBodiesVerify(d.snapshot.transactions, gate);
+  writeDelta(outDir, d);
+  return verified;
 }
 
 function writeDelta(outDir, { snapshot, copies, manifest }) {
@@ -471,13 +518,21 @@ function loadFollower(dir) {
   return s;
 }
 
-export function main(argv) {
+export async function main(argv) {
   const [cmd, ...rest] = argv;
   const a = parseArgs(rest);
   if (cmd === 'delta') {
     if (!a.snapshot || !a.mirror || !a.instance || !a.out) {
       console.error('usage: delta --snapshot DIR --mirror DIR --instance I --out DIR '
-        + '[--history DIR]... [--redecided DIR]... [--from-block N] [--base MANIFEST]');
+        + '[--history DIR]... [--redecided DIR]... [--runtime DIR] [--bodies DIR]... [--store-base URL] '
+        + '[--from-block N] [--base MANIFEST]');
+      return 2;
+    }
+    if (rest.includes('--recheck')) {
+      // Marker files were accepted once; a file says what its writer chose. Only bytes verified
+      // here count, so a marker is refused outright rather than silently ignored.
+      console.error('site-publish: --recheck is not accepted: store bodies are verified at publish '
+        + '(--runtime, --bodies, --store-base), and no marker file counts as evidence');
       return 2;
     }
     const follower = loadFollower(a.snapshot);
@@ -491,7 +546,20 @@ export function main(argv) {
                              instance: a.instance,
                              fromBlock: Number(a['from-block'] ?? 0), base,
                              slug: typeof a.slug === 'string' ? a.slug : '' });
-    writeDelta(a.out, d);
+    // Store bodies: the producers' retained copies first (the follower's and each set's
+    // `bodies/`, plus any --bodies), then the store itself when --store-base is given.
+    const bodyDirs = [join(a.snapshot, 'bodies'), ...historyDirs.map((x) => join(x, 'bodies')),
+      ...repeated(rest, '--redecided').map((x) => join(x, 'bodies')), ...repeated(rest, '--bodies')];
+    let fetchBody = null;
+    if (typeof a['store-base'] === 'string') {
+      const why = storeUrlRefusal(a['store-base']);
+      if (why) { console.error(`site-publish: --store-base refused: ${why}`); return 2; }
+      const p = follower.provenance ?? {};
+      const storePath = `aztec-${p.l1ChainId}-${p.rollupVersion}-${String(p.rollupAddress).toLowerCase()}`;
+      fetchBody = storeBodyFetcher(a['store-base'], storePath);
+    }
+    const verify = typeof a.runtime === 'string' ? await loadRuntimeVerifier(a.runtime) : null;
+    await publishDelta(a.out, d, { verify, readRetained: retainedBodyReader(bodyDirs), fetchBody });
     console.log(JSON.stringify({ ...d.manifest, newTransactions: d.manifest.newTransactions.length,
                                  newBlocks: d.manifest.newBlocks.length,
                                  redecided: d.manifest.redecided.length }));
@@ -516,7 +584,7 @@ export function main(argv) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   try {
-    process.exit(main(process.argv.slice(2)));
+    process.exit(await main(process.argv.slice(2)));
   } catch (e) {
     console.error(`site-publish: ${e.name}: ${e.message}`);
     process.exit(e.exitCode ?? 1);

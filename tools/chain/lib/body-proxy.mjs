@@ -195,6 +195,9 @@ export async function nodeBodyPublicCalls(runtime) {
  * @param {number} [o.storeTimeoutMs] per-attempt timeout on a body fetch
  * @param {(m: string) => void} [o.log]
  */
+/** How long the proxy keeps an idle keep-alive socket (see the server below). */
+export const PROXY_KEEP_ALIVE_MS = 75_000;
+
 export async function startBodyProxy({
   upstreamUrl, runtime, storeBase, storeBasePath, bodyDir = '',
   rps = 6, attempts = 6, storeAttempts = 4, storeTimeoutMs = 30_000, log = () => {},
@@ -272,7 +275,7 @@ export async function startBodyProxy({
       timedOut = false;
       let retryAfterMs = 0;
       try {
-        const r = await fetch(url, { signal: AbortSignal.timeout(storeTimeoutMs) });
+        const r = await fetch(url, { signal: AbortSignal.timeout(storeTimeoutMs), redirect: 'error' });
         status = r.status;
         if (status === 200) bytes = Buffer.from(await r.arrayBuffer());
         if (status === 429 || status === 503) {
@@ -605,6 +608,14 @@ export async function startBodyProxy({
     });
   });
 
+  // KEEP-ALIVE OUTLIVES A REPLAY'S IDLE GAP. With Node's default (5 s) the runtime's fetch
+  // client (undici, which honours the `Keep-Alive: timeout=5` hint) kept idle sockets ~4 s,
+  // while a replay is quiet 6-30 s between rounds simulating; on a loaded host the client
+  // reused a socket the proxy was closing, and the row died as NodeUnreachable with
+  // "read ECONNRESET" or "other side closed" (20 of 157 mainnet rows on gpu-server-002,
+  // 2026-12-19, all from 127.0.0.1, none from the endpoint). headersTimeout must exceed it.
+  server.keepAliveTimeout = PROXY_KEEP_ALIVE_MS;
+  server.headersTimeout = PROXY_KEEP_ALIVE_MS + 5_000;
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
   const url = `http://127.0.0.1:${port}`;

@@ -541,9 +541,11 @@ suite "2 — past the retention horizon, and saying so":
     check "empty for now and not permanently" in body
     check "empty permanently" notin body
     # AND THE PERMANENT CASE IS STILL REACHABLE, so neither check above is
-    # passing because the wording was simply removed from the product.
+    # passing because the wording was simply removed from the product. Its
+    # subject was `not-first-in-block` until Aztec-Live-Chain-Replay L6 made that
+    # member REPAIRABLE (Data-Contract §5.2); `body-unavailable` is permanent.
     check "permanent answer rather than a failed fetch" in
-      availabilityNote(taAbsent, "not-first-in-block", false)
+      availabilityNote(taAbsent, "body-unavailable", false)
     check "permanent answer rather than a failed fetch" in
       availabilityNote(taAbsent, "", false)
     # AND SO IS THE STRANDED WORDING. The four flips above are each other's
@@ -5357,7 +5359,12 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     # live chain's rows to say its traces can never arrive.
     ck refusalReasonDurability("not-attempted") == "repairable"
     ck refusalReasonDurability("runtime-refused") == "repairable"
-    ck refusalReasonDurability("not-first-in-block") == "permanent"
+    # RETIRED AS PERMANENT, 2026-12-19 (Data-Contract §5.2, Aztec-Live-Chain-
+    # Replay L6): the runtime replays a transaction at any index of its block,
+    # so `not-first-in-block` is repairable and a page grades its rows as
+    # awaiting re-decision. `body-unavailable` is the permanent subject now.
+    ck refusalReasonDurability("not-first-in-block") == "repairable"
+    ck refusalReasonDurability("body-unavailable") == "permanent"
     # And the registry names chains, not members.
     #
     # `aztec` AND `aztec-testnet` ARE DELIBERATELY OUT OF IT, and the dead
@@ -5381,9 +5388,12 @@ suite "a retired upstream makes a repairable refusal unrepairable":
       ck absenceKind(member, false) == akNotAttempted
       ck absenceKind(member, true) == akStranded
     # A PERMANENT member is unmoved by retirement — it was never repairable,
-    # so there is nothing for the retirement to overrule.
-    ck absenceKind("not-first-in-block", false) == akUnobservable
-    ck absenceKind("not-first-in-block", true) == akUnobservable
+    # so there is nothing for the retirement to overrule. (The subject was
+    # `not-first-in-block` until L6 made it repairable; it now reads as the
+    # other repairable members do.)
+    ck absenceKind("body-unavailable", false) == akUnobservable
+    ck absenceKind("body-unavailable", true) == akUnobservable
+    ck absenceKind("not-first-in-block", false) == akNotAttempted
     # A chain-absent execution carries no member and keeps claiming nothing
     # about us; the Aztec private half is a statement about the CHAIN.
     ck absenceKind("", true) == akUnobservable
@@ -5458,8 +5468,11 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     # not in a skipped assertion. Both loops are expanded below, because a loop
     # over a set that turned out to be empty is exactly what this counter is
     # for (Verification-Harness-Traps §4b).
-    #   9 — 3 member classifications + 6 chains in/out of the registry
-    #   8 — the pair: 4 (2 members x live/retired) + 2 permanent + absent + unstated
+    #  10 — 4 member classifications + 6 chains in/out of the registry (L6
+    #       made `not-first-in-block` repairable, so `body-unavailable` joined
+    #       as the permanent subject: 9 -> 10)
+    #   9 — the pair: 4 (2 members x live/retired) + 2 permanent + the retired
+    #       member reading as repairable + absent + unstated (L6: 8 -> 9)
     #   6 — live/dead differ, the claim present then absent, 3 badge readings
     #   3 — the retired sentence's shape
     #   3 — the registry is populated: length, the list itself, 1 note for the
@@ -5469,4 +5482,4 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     #   5 — the two registries do not contradict each other: the compile-time
     #       verdict, both lists non-empty, 1 non-membership for the one retired
     #       chain, and the live list holds the reused slug
-    expectCount(9 + 8 + 6 + 3 + 3 + 5)
+    expectCount(10 + 9 + 6 + 3 + 3 + 5)

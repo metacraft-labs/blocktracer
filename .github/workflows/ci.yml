@@ -657,8 +657,17 @@ jobs:
         # than off its front.
         run: node tools/chain/backfill-bodies-selftest.mjs
 
+      - name: Is the Aztec network config pinned, and are store hosts allow-listed?
+        # The tools used to read AztecProtocol/networks' network_config.json from the live
+        # branch at every start, and that file picks the host bodies are fetched from. Now
+        # they read a vendored copy at a recorded commit and refuse any store host off the
+        # allow-list (Chain-Data-Ingestion §4.4). Offline; each refusal has its control,
+        # and one arm runs the real tool against a config naming an unlisted host.
+        # 26 assertions.
+        run: node tools/chain/aztec-network-config-selftest.mjs
+
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 270 assertions, and the reason it is offline is the reason it
+        # ING-3, 309 assertions, and the reason it is offline is the reason it
         # exists. A 400-block mainnet backfill exited 0 reporting "0 divergent,
         # 0 refused" and a sample of 61 mainnet transactions were all at index
         # 0 — so the refusal path has NEVER FIRED in a real run and every
@@ -935,7 +944,7 @@ jobs:
         run: node tools/chain/chain-health-selftest.mjs
 
       - name: Is a yield figure counted by the method, or chosen after the fact?
-        # 83 assertions. What fraction of a chain's transactions actually trace is
+        # 104 assertions. What fraction of a chain's transactions actually trace is
         # the number that decides whether a chain ships, which makes it the number
         # most exposed to being chosen once the answer is known. The two committed
         # readings in `tools/chain/measurements/` were read by NOTHING before this
@@ -978,6 +987,15 @@ jobs:
         #     narrower than it reads — `privateOnly` is decided off a body the
         #     off-chain store served and the installed decoder parsed, and nothing
         #     anchors the chain's identity between two runs.
+        #   * ONE CHAIN PER FIGURE. Sui and Aptos are both Move, and a figure
+        #     pooled over them is an average neither chain has. `Y-ONE-CHAIN`
+        #     refuses a reading keyed by no chain, by several, by a family,
+        #     VM or recorder token the producers declare (`move`, `sui-move`),
+        #     or by a key no producer declares as a chain's (`suiaptos`).
+        #     Its control pools an accepted Sui reading and an accepted Aptos
+        #     stand-in under a pinned `move` entry, and that rule alone refuses
+        #     it. Aptos, which has no reading yet, is reported as having no
+        #     figure, never Sui's.
         #
         # Offline and toolchain-free like the eleven above it: it reads files
         # already in this repository and spawns nothing but `git ls-files`, whose
@@ -985,7 +1003,7 @@ jobs:
         run: node tools/chain/yield-method-selftest.mjs
 
       - name: Does the committed `.ct` corpus census refuse a corpus that moved?
-        # 20 arms on every host. The actual Git-index census checks that the
+        # 22 arms on every host. The actual Git-index census checks that the
         # committed population stays zero. Disposable Git-index headers exercise
         # classification, and explicit non-empty comparison inputs exercise
         # every detector without pretending a header is a readable container.
@@ -1106,7 +1124,7 @@ jobs:
         run: node tools/chain/era-analysis-selftest.mjs
 
       - name: Does the Sui producer state its chain's facts and refuse a broken window?
-        # 52 assertions, host-independent: every arm is offline and needs only node.
+        # 159 assertions, host-independent: every arm is offline and needs only node.
         #
         # The Sui producer's roles (sponsored, self-paid, system), its signed
         # storage-rebate cost entry, the seven-fact effects comparison a traced
@@ -1114,6 +1132,28 @@ jobs:
         # the producer over a container-free window: whole-window denominator, and
         # refusals for a missing checkpoint, a broken digest chain and a recording
         # another recorder build made; and the endpoint-horizon probe's verdict.
+        # And package identity: every package object in the committed transcripts
+        # decoded and re-encoded byte for byte, checked against a committed GraphQL
+        # reading, and the packages real transactions entered resolved by storage
+        # id, with an upgraded package's original id and linkage.
+        # And source resolution: each entered package's provider and revision
+        # re-planned from the committed plan's recorded answers (framework
+        # snapshot manifest by the epoch's protocol, its compiled bytes equal to
+        # the chain's; the Move Registry at the version that ran), the not-found
+        # reasons, and the one fetch path's refusals, with its address rule range by
+        # range. The fetch path connects only
+        # to the address it validated: a rebinding resolver is driven over two
+        # loopback sockets, and git's transfers carry github.com's validated address.
+        # And source verification: compiled modules compared byte for byte with
+        # the bytes that ran, a mismatch discarding the whole bundle beside a
+        # matching control, a flipped chain byte turning verified into mismatch,
+        # and the committed verification reading re-derived from its hashes.
+        # Two named build profiles: `v6` (bytecode version 6) is tried only
+        # after a `default` mismatch, both attempts are kept, a package `v6`
+        # still does not reproduce is classified (compiler era, named address
+        # 0x0), and the rate is stated both ways and re-derived, a forged
+        # figure caught. The compiler is a stub here; the real-compile arms need SUI_BIN and are
+        # counted apart (NOT MEASURED in CI, where no `sui` is installed).
         # Traced rows need a container and are run by `just sui-range` against
         # the network.
         run: node tools/chain/sui-producer-selftest.mjs
@@ -1228,7 +1268,8 @@ jobs:
         run: node tools/chain/classification-selftest.mjs
 
       - name: Does the Aptos producer state its chain's facts and refuse a broken window?
-        # 56 assertions, host-independent: every arm is offline and needs only node.
+        # 134 assertions, host-independent: every arm is offline and needs only node (the
+        # fetch phase's arms run against a stub upstream on loopback).
         #
         # The Aptos producer's identity, ordering and prestate declarations, its fee as
         # gas used × unit price in octas with the storage refund as its own signed entry,
@@ -1239,7 +1280,16 @@ jobs:
         # versions, a pruned window and a foreign recording are refused; and the REST
         # transcript's keys and its replay misses; and the source provider's offline parts
         # (the package registry and source map read from BCS, the specification syntax it may
-        # change, and what a row says for a verified and an unverified module). Recorded rows,
+        # change, and what a row says for a verified and an unverified module); and the
+        # endpoint-horizon probe's ladder, its reading of a 410, its bounded age search and
+        # its 5% tolerance rule, judged against the committed reading; and the yield
+        # windows' selection rule (five targets from a fixed head, the exact first-block
+        # search, the window census), with the pinned windows held to the committed
+        # measurement's bracketing headers and a one-block shift refused, and the pin's
+        # expected dominant variable left undeclared rather than copied from Sui's; and the
+        # fetch phase: the record proxy's pacer, its jittered backoff on a 429 and a 5xx, its
+        # total-wait ceiling, a restart served from the cache, the module reads derived from
+        # the CLI's state keys, the per-window progress file and the disk floor. Recorded rows,
         # and compiling published source, need a container or the aptos CLI and are run by
         # `just aptos-capture` from the committed transcript.
         run: node tools/chain/aptos-producer-selftest.mjs
@@ -1314,11 +1364,11 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 115 arms, host-independent: a stub node and body store on loopback, no network.
+        # 169 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
-        # re-decided set (§6.2 ⑥) replaces only `runtime-refused` follower rows and undecided
+        # re-decided set (§6.2 ⑥) replaces only `runtime-refused` and (L6) `not-first-in-block` follower rows and undecided or `not-first-in-block`
         # history rows, and a generic-Error row still waiting for its set publishes as
         # `not-attempted`, never as its old `runtime-refused` verdict; the audit refuses, exit 65, a tree tracing a transaction no follower
         # or history row records. Seventeen of them rewrite the shipped source and must redden the
@@ -1329,13 +1379,21 @@ jobs:
         run: node tools/chain/site-publish-selftest.mjs
 
       - name: Does the follower replace a block a reorg replaced?
-        # 15 assertions, host-independent: the node is a function over a canonical chain.
+        # 24 assertions, host-independent: the node is a function over a canonical chain.
         #
         # The follower records blocks up to the proposed tip; lib/finality.mjs re-checks each
         # height once it finalizes, replaces a block the node no longer has, re-decides its
         # rows, and forgets a dropped transaction so it can be caught again. A source mutant
         # with the hash comparison disabled must keep the orphan.
         run: node tools/chain/follower-finality-selftest.mjs
+
+      - name: Is the EVM instance set the declared one, each with its own identity?
+        # 9 assertions, offline and needing only node. Recorder-EVM CXP-EVM-1's closed set
+        # (Ethereum Mainnet, Sepolia, Arbitrum Sepolia) and each row's CAIP-2, currency,
+        # block time and finality rule. Each arm has a control: undeclared ids (Arbitrum
+        # One among them) are refused, and a protocol-constant block time planted on the
+        # rollup is caught.
+        run: node tools/chain/eth-producer-facts-selftest.mjs
 
       - name: Does the committed `.ct` corpus reading still describe this corpus?
         # The companion of the step above: that one proves the gate decides, this
@@ -3890,6 +3948,14 @@ jobs:
             console.log(`loaded ${specs.length - bad} of ${specs.length} (population: the replay driver’s declared protocol dependencies, either scope)`);
             if (bad) process.exit(1);
           '
+
+      - name: The publish gate verifies store bodies with the pinned runtime's own verifier
+        # 8 assertions, offline: the genuine body is stdlib's own transaction mock, built in
+        # CHAIN_RUNTIME's node_modules (v6), and the store is a loopback `http.Server`. The
+        # subject is `txResultFromBody` at the pin, as `site-publish.mjs delta` calls it.
+        run: |
+          set -euo pipefail
+          "${FOLLOWER_NODE}/bin/node" tools/chain/body-recheck-selftest.mjs --runtime "${CHAIN_RUNTIME}"
 
       - name: The historic-replay seam's own suite, against the runtime this job built
         # 32 assertions, offline: the transaction file store and the node are two

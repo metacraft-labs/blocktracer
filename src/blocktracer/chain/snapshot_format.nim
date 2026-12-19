@@ -32,6 +32,25 @@
 ## ENFORCES the member, which is what makes the token a checkable statement about
 ## the tree rather than a label on it.
 ##
+## ## What `@3` is
+##
+## `@2`'s members plus §5.3's four producer-stated facts (Data-Contract.md
+## §5.2a, Chain-Producer-Contract CPC-7), so a producer can tell what it owes
+## from the token alone. The reader refuses a `@3` short of one, naming the
+## member and the rule. It refuses an `@1`/`@2` short of one too, as it did
+## before `@3` existed: the published contract has no "not stated" form, and
+## inventing one is a separate design (operator ruling 2026-12-19).
+##
+## ## What `@4` is
+##
+## `@3`'s members plus ONE PROHIBITION (Data-Contract.md §5.2a, Aztec-Live-Chain-
+## Replay L6): no row carries `outcome` or `refusalReason` `not-first-in-block`,
+## the member retired once the runtime replays a transaction at any index of its
+## block. The prohibition is `retiredValues` in the policy file, and the reader
+## refuses a `@4` row carrying one, naming the row and the rule
+## (S5-NOT-FIRST-IN-BLOCK-RETIRED). `@1`–`@3` rows carrying it are read whole:
+## the outcome stays in the untraced population for exactly that reason.
+##
 ## ## The outcome partition is here because the gate needs it
 ##
 ## "Every untraced row carries a reason" is only checkable against a definition
@@ -44,15 +63,35 @@ import std/[json, strutils]
 
 const snapshotFormatJson = staticRead("../../../tools/chain/snapshot-format.json")
 
+const StatedFactMembers* = [
+  "provenance.recorder", "provenance.prestateStrategy",
+  "transactions[].cost", "transactions[].executions"]
+  ## §5.3's producer-stated facts, spelled as `mandatoryMembers` spells them.
+  ## Data-Contract.md §5.2a: required from `blocktracer/chain-snapshot@3` on.
+
+const RetirableMembers* = ["transactions[].outcome", "transactions[].refusalReason"]
+  ## The two row members a token may prohibit a value of (`retiredValues`).
+
 type
+  RetiredValue* = object
+    member*: string   ## one of `RetirableMembers`
+    value*: string    ## the prohibited value
+    rule*: string     ## the §5 rule a refusal of it cites
+
   SnapshotFormatPolicy* = object
     current*: string             ## the token a producer in this tree writes
     readable*: seq[string]       ## every token this build can read, in order
     mandatoryRefusalReason*: seq[string]
       ## the tokens on which `transactions[].refusalReason` is required
+    mandatoryStatedFacts*: seq[string]
+      ## the tokens on which §5.3's stated facts are required (`@3` on, CPC-7)
     traced*: seq[string]
     untraced*: seq[string]
     chainAbsent*: seq[string]
+    retiredTokens*: seq[string]
+      ## parallel to `retired`: the token each list belongs to
+    retired*: seq[seq[RetiredValue]]
+      ## per readable token, the values it prohibits (`@4`: `not-first-in-block`)
 
 proc parseSnapshotFormat(): SnapshotFormatPolicy =
   let doc = parseJson(snapshotFormatJson)
@@ -93,9 +132,24 @@ proc parseSnapshotFormat(): SnapshotFormatPolicy =
         "' has no `mandatoryMembers` entry. A token whose requirements are " &
         "unstated is a token whose gate cannot be written — state the empty " &
         "list deliberately.")
+    var listedFacts: seq[string]
     for m in members.getElems:
       if m.getStr == "transactions[].refusalReason":
         result.mandatoryRefusalReason.add tok
+      if m.getStr in StatedFactMembers:
+        listedFacts.add m.getStr
+    # THE FOUR FACTS ARE ONE SET. A token that required the recorder but not
+    # the execution partition would promise a snapshot whose trace addresses
+    # still could not be derived, so a policy listing some of them fails the
+    # BUILD — the producer half (`lib/snapshot-format.mjs`) refuses the same
+    # file for the same reason when it loads.
+    if listedFacts.len == StatedFactMembers.len:
+      result.mandatoryStatedFacts.add tok
+    elif listedFacts.len > 0:
+      raise newException(ValueError,
+        "tools/chain/snapshot-format.json: readable token '" & tok &
+        "' lists " & listedFacts.join(", ") & " of §5.3's stated facts and not " &
+        "the rest. The four are one set: list all of them or none.")
   let outcomes = doc{"outcomes"}
   if outcomes == nil or outcomes.kind != JObject:
     raise newException(ValueError,
@@ -112,6 +166,38 @@ proc parseSnapshotFormat(): SnapshotFormatPolicy =
       of 0: result.traced.add o.getStr
       of 1: result.untraced.add o.getStr
       else: result.chainAbsent.add o.getStr
+  # ── WHAT EACH TOKEN PROHIBITS (`@4`'s retired member) ─────────────────────
+  #
+  # Stated for every readable token, empty where nothing is retired, for
+  # `mandatoryMembers`' reason: an unstated prohibition cannot be told from a
+  # forgotten one. The producer half refuses the same malformed file at load.
+  let retiredTable = doc{"retiredValues"}
+  if retiredTable == nil or retiredTable.kind != JObject:
+    raise newException(ValueError,
+      "tools/chain/snapshot-format.json declares no `retiredValues`. State an " &
+      "empty list per token deliberately.")
+  for tok in result.readable:
+    let list = retiredTable{tok}
+    if list == nil or list.kind != JArray:
+      raise newException(ValueError,
+        "tools/chain/snapshot-format.json: readable token '" & tok &
+        "' has no `retiredValues` entry. State the empty list deliberately.")
+    var vals: seq[RetiredValue]
+    for e in list.getElems:
+      let rv = RetiredValue(member: e{"member"}.getStr, value: e{"value"}.getStr,
+                            rule: e{"rule"}.getStr)
+      # ONE RULE, because the reader cites each rule through a compile-time
+      # constant (`contract_rules.nim`) and has one for this prohibition. A
+      # second retirement under another rule needs its own constant first.
+      if rv.member notin RetirableMembers or rv.value.len == 0 or
+          rv.rule != "S5-NOT-FIRST-IN-BLOCK-RETIRED":
+        raise newException(ValueError,
+          "tools/chain/snapshot-format.json: token '" & tok & "' retires an entry " &
+          "that names no retirable member, no value or no S5 rule: " & $e)
+      vals.add rv
+    result.retiredTokens.add tok
+    result.retired.add vals
+
   # THE THREE ARE A PARTITION, and an overlap is a build failure rather than a
   # double-count at run time. An outcome in two populations would make
   # `accountedFor` count it twice and would make "every untraced row carries a
@@ -123,6 +209,15 @@ proc parseSnapshotFormat(): SnapshotFormatPolicy =
         "tools/chain/snapshot-format.json: outcome '" & o & "' appears in more " &
         "than one population. The three are a partition.")
     seen.add o
+  # A RETIRED OUTCOME IS STILL AN OUTCOME: older tokens read it, so it stays in
+  # its population, and a prohibition on a token no population holds could
+  # never fire.
+  for vals in result.retired:
+    for rv in vals:
+      if rv.member == "transactions[].outcome" and rv.value notin seen:
+        raise newException(ValueError,
+          "tools/chain/snapshot-format.json retires outcome '" & rv.value &
+          "', which is in no population.")
 
 const
   SnapshotFormat* = parseSnapshotFormat()
@@ -147,6 +242,21 @@ proc snapshotRequiresRefusalReason*(token: string): bool =
   ## on `@2` an untraced row without one is refused, naming the row. A version
   ## whose only difference a reader does not act on is a label.
   token in SnapshotFormat.mandatoryRefusalReason
+
+proc snapshotRequiresStatedFacts*(token: string): bool =
+  ## Does this token PROMISE §5.3's stated facts — `provenance.recorder`
+  ## (`id`, `traceSchema`), `provenance.prestateStrategy`, `transactions[].cost`
+  ## and `transactions[].executions`?
+  ##
+  ## True from `@3` on (CPC-7). This is what the token promises, and the reader's
+  ## refusal on `@3` cites it. It is NOT whether an older snapshot short of a
+  ## fact is read: on `@1`/`@2` the reader refuses such a snapshot by name too,
+  ## as it always has (operator ruling 2026-12-19, q-20261219T015711-97a463),
+  ## because the published contract has no "not stated" form for any of the
+  ## four — a trace address cannot be derived without the recorder and the
+  ## execution selector, and the manifest's `prestateStrategy` and the facts'
+  ## `cost` and `executions` are required published members.
+  token in SnapshotFormat.mandatoryStatedFacts
 
 proc isKnownSnapshotOutcome*(outcome: string): bool =
   ## Is this outcome a member of ANY of the three populations?
@@ -186,3 +296,15 @@ proc isChainAbsentSnapshotOutcome*(outcome: string): bool =
 
 proc isTracedSnapshotOutcome*(outcome: string): bool =
   outcome in SnapshotFormat.traced
+
+proc snapshotRetiredRule*(token, member, value: string): string =
+  ## The §5 rule that refuses `value` in `member` on a row of a `token` snapshot,
+  ## or "" when the token does not prohibit it. `@4` prohibits
+  ## `not-first-in-block` in both `transactions[].outcome` and
+  ## `transactions[].refusalReason` (S5-NOT-FIRST-IN-BLOCK-RETIRED); `@1`–`@3`
+  ## prohibit nothing, so their rows carrying it are read whole.
+  for i, tok in SnapshotFormat.retiredTokens:
+    if tok == token:
+      for rv in SnapshotFormat.retired[i]:
+        if rv.member == member and rv.value == value: return rv.rule
+  ""

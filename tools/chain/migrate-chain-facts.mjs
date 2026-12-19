@@ -33,10 +33,11 @@
 //     to hold a SHAPE the reader's older-token path is checked against, and no producer
 //     reads either — so §5.3's facts buy them nothing and cost them their untouched-ness.
 //     They are named in `HELD_OUT` with a reason apiece and the override has to be typed.
-//   * IT DOES NOT TOUCH THE `format` TOKEN, in either direction. The facts it adds are
-//     required at every token this reader reads, so there is no token that means "carries
-//     them" and no token that means "does not" — and promoting a held-out `@1` subject is
-//     something §5.2a forbids a tool from doing at all.
+//   * IT STAMPS `@3` ONLY OVER AN `@2` FILE THAT NOW STATES EVERY FACT (CPC-7). This line
+//     used to say the tool did not touch the token, because the facts were required at
+//     every token and so no token meant "carries them". `@3` is that token. It is stamped
+//     from `@2` only, so it never moves a held-out `@1` subject — §5.2a forbids a tool from
+//     doing that at all — and never moves a file down.
 //   * IT DOES NOT REPLACE `transactionFee`. The row keeps the receipt's own field beside
 //     the vector derived from it: a snapshot is the record of what the node said, and
 //     deleting the field the node's receipt used would make the capture a worse record of
@@ -54,6 +55,9 @@
 import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
 import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { STATED_FACTS_FORMAT, REFUSAL_REASON_FORMAT, requiresStatedFacts, statedFactsMissing,
+         settleHeldFormat, assertWritableSnapshot }
+  from './lib/snapshot-format.mjs';
 import { RECORDER, PRESTATE_STRATEGY, POSITION_LANGUAGE, POSITION_STREAM_SCHEMA,
          costVectorForRow, executionsForRow } from './lib/producer-facts.mjs';
 
@@ -181,6 +185,7 @@ for (const dir of targets) {
   const snapPath = join(dir, 'snapshot.json');
   if (!existsSync(snapPath)) { bad(`${rel}/snapshot.json does not exist`); continue; }
   say(`\n${rel}`);
+  const problemsAtStart = problems;
   const snap = load(snapPath);
   if (snap === null) continue;
 
@@ -228,7 +233,58 @@ for (const dir of targets) {
   } else {
     say(`  rows: all ${rows.length} already state cost and executions`);
   }
-  if (snapTouched) { save(snapPath, snap, indentFor(snapPath)); changed++; } else { already++; }
+
+  // ---- the token: `@2 -> @3`, EARNED, and only from `@2` -----------------------------
+  //
+  // CPC-7: from `blocktracer/chain-snapshot@3` on §5.3's facts are mandatory members, so a
+  // capture that now states them all can say so — and this is the tool that put them there,
+  // so it is the tool that stamps, after checking, exactly as `migrate-refusal-reasons.mjs`
+  // stamps `@2` only once its own audit is clean. Three conditions, each load-bearing:
+  //
+  //   * FROM `@2` ONLY. `@3` is `@2`'s members plus the facts, and this tool checks only the
+  //     facts; a file whose untraced rows have not been brought onto `refusalReason` is an
+  //     `@1` file and its next step is `migrate-refusal-reasons.mjs`. That is also what keeps
+  //     `tests/fixtures/chain-snapshots/aztec-mainnet-live` at `@1`: it is migrated here for
+  //     its facts because the reader ingests it, and it is a held-out `@1` subject whose
+  //     token §5.2a forbids a tool to promote (`HELD-AT-V1.md` beside it).
+  //   * ONLY WHEN NOTHING IS MISSING. `statedFactsMissing` is the producer half's own
+  //     absence test, the one `follow-chain.mjs` refuses a save on; a file this run could
+  //     not complete keeps `@2` and the run says which members it lacks.
+  //   * ONLY WHEN THIS FILE RAISED NO PROBLEM. A stamp over a row this run could not convert
+  //     would be the token manufacturing its claim. (The sidecars below are checked after
+  //     the stamp; their rules are the reader's and none of them is a §5.3 fact.)
+  //
+  // The hold-outs never reach this line: they are filtered out before the loop.
+  if (snap.format === REFUSAL_REASON_FORMAT) {
+    const missing = statedFactsMissing(snap);
+    if (missing.length === 0 && problems === problemsAtStart) {
+      // `@3` BY NAME, NOT `current` (which is `@4` since L6): this tool checks the facts and
+      // nothing about `@4`'s prohibition, so `@3 -> @4` is migrate-retired-values.mjs's step.
+      snap.format = STATED_FACTS_FORMAT;
+      // …AND THEN THE L6 HOLD IS SETTLED: `@3` is transitional, kept only while a legacy
+      // `not-first-in-block` row is in the file, so one with none goes on to `@4`.
+      settleHeldFormat(snap);
+      snapTouched = true;
+      say(`  format: ${REFUSAL_REASON_FORMAT} -> ${snap.format} — every §5.3 fact is `
+          + 'stated, which is what it requires');
+    } else if (missing.length) {
+      bad(`${rel}: format LEFT AT ${snap.format}; ${STATED_FACTS_FORMAT} requires §5.3's facts `
+          + `and ${missing.length} are not stated (${missing.slice(0, 3).join('; ')}…)`);
+    } else {
+      say(`  format: LEFT AT ${snap.format} — this run reported a problem above`);
+    }
+  } else if (requiresStatedFacts(snap.format)) {
+    say(`  format: already ${snap.format}`);
+  } else {
+    say(`  format: LEFT AT ${snap.format} — only ${REFUSAL_REASON_FORMAT} is promoted here; `
+        + 'an older token is migrate-refusal-reasons.mjs\'s first, and a held-out `@1` '
+        + 'subject is never promoted (Data-Contract.md §5.2a)');
+  }
+
+  if (snapTouched) {
+    assertWritableSnapshot(snap, snapPath);     // L6: no retired value, no needless `@3`
+    save(snapPath, snap, indentFor(snapPath)); changed++;
+  } else { already++; }
 
   // ---- source bundles ----------------------------------------------------------------
   const srcDir = join(dir, 'sources');
