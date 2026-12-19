@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 272 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 237 + 47 + 15 + 36 + 24 + 134 + 25 + 15 + 34 + 115 + 15 + 9 = 2057 counted assertions —
+# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 309 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 237 + 47 + 15 + 36 + 24 + 134 + 25 + 15 + 34 + 170 + 24 + 9 = 2158 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -1244,6 +1244,29 @@ chain-replay-range from to runtime node avm ctwriter *ARGS:
 #     just body-proxy-selftest ../aztec-avm-runtime
 body-proxy-selftest runtime:
     node tools/chain/body-proxy-selftest.mjs --runtime {{runtime}}
+
+# The publish gate against the REAL verifier (`txResultFromBody` in the runtime). Not in
+# `chain-selftest` for the reason above: it needs the runtime's `replay/node_modules`.
+#
+#     just body-recheck-selftest "$(nix build .#chain-runtime --no-link --print-out-paths)" \
+#       "$(nix build .#chain-runtime-historical --no-link --print-out-paths)"
+body-recheck-selftest runtime stale:
+    node tools/chain/body-recheck-selftest.mjs --runtime {{runtime}} --stale-runtime {{stale}}
+
+# After moving the aztec-avm-runtime pin in flake.nix/flake.lock: rewrite lib/runtime-pin.json from
+# the runtime the flake now builds, then commit it WITH the pin move (body-recheck-selftest fails
+# while the two disagree).
+runtime-pin-update:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rt="$(nix build .#chain-runtime --no-link --print-out-paths)"
+    rev="$(jq -r '.nodes["aztec-avm-runtime"].locked.rev' flake.lock)"
+    p=tools/chain/lib/runtime-pin.json
+    jq --arg rev "$rev" \
+       --arg bs "$(sha256sum "$rt/replay/tools/body_store.mjs" | cut -d' ' -f1)" \
+       --arg pl "$(sha256sum "$rt/replay/package-lock.json" | cut -d' ' -f1)" \
+       '.rev = $rev | .files["replay/tools/body_store.mjs"] = $bs | .files["replay/package-lock.json"] = $pl' "$p" > "$p.tmp"
+    mv "$p.tmp" "$p"; git diff --stat -- "$p"
 
 # ── is a range ledger's coverage actually contiguous ────────────────────────
 #
@@ -2725,6 +2748,15 @@ byte-identity REF:
 
 byte-identity-mutant REF:
     tools/chain/byte-identity.sh --ref {{REF}} --mutant
+
+# CPC-7's verification, RE-BASED across the `@2` -> `@3` snapshot-token bump: the BEFORE
+# build reads each capture as REF committed it (the pre-bump build refuses `@3` and writes
+# nothing), after proving the two inputs differ in `format` alone, and the mutant control
+# runs. REF must be a PRE-bump commit (it writes `@2`); the script refuses otherwise, and
+# refuses by name on any missing tool or generated container. Heavy, like the two above:
+# run it on a capable host, at the next full re-run of the producers.
+byte-identity-cpc7 REF:
+    tools/chain/byte-identity-cpc7.sh --ref {{REF}}
 
 # ── Flow mainnet (Chain-Delivery DEL-6) ─────────────────────────────────────────
 #

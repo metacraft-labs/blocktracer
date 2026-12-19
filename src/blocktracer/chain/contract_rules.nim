@@ -225,6 +225,7 @@ const
   RuleRefusalReasonRequired* = cite("S5-REFUSALREASON-REQUIRED")
   RuleRefusalReasonClosed* = cite("S5-REFUSALREASON-CLOSED")
   RuleRefusalReasonForbidden* = cite("S5-REFUSALREASON-FORBIDDEN")
+  RuleNotFirstInBlockRetired* = cite("S5-NOT-FIRST-IN-BLOCK-RETIRED")
   RuleBundleRequired* = cite("S5-BUNDLE-REQUIRED")
   RuleBundleKeyed* = cite("S5-BUNDLE-KEYED")
   RuleBundleNonEmpty* = cite("S5-BUNDLE-NONEMPTY")

@@ -63,9 +63,9 @@ import { join, resolve } from 'node:path';
 
 import { resolverPresence, refusalName, refusalDetail } from './lib/replay.mjs';
 import { reasonForRuntimeClass } from './lib/refusal.mjs';
-import { classifyRefusal, refusalCounts, assertRefusalsAreClosed, refuseNotFirstInBlock,
-         refuseBodyNotSoughtFromStore } from './lib/refusal.mjs';
-import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
+import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
+         refuseBodyNotSoughtFromStore, positionInBlock } from './lib/refusal.mjs';
+import { SNAPSHOT_FORMAT, assertWritableSnapshot } from './lib/snapshot-format.mjs';
 // §5.3's six facts, stated by the producer that knows them rather than by the reader.
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
@@ -217,11 +217,13 @@ for (let n = tip; n > tip - depth; n--) {
 console.error(`capture-chain: ${blocks.length} blocks, ${blocks.filter(b => b.transactions.length).length} with transactions, ${rows.length} transactions`);
 
 // ---- replay ------------------------------------------------------------------------------------
-// A transaction is a replay candidate when the node still serves its body AND it is first in its
-// block. The second condition is the runtime's, not ours: replaying transaction k requires the
-// state after k-1, and the node does not serve intra-block intermediate state, so the runtime
-// refuses with `IntraBlockPredecessorsUnavailable` rather than replaying against the wrong state.
-const candidates = rows.filter(r => r.bodyRetained && r.firstInBlock).slice(0, maxReplays);
+// A transaction is a replay candidate when the node still serves its body, AT ANY INDEX OF ITS
+// BLOCK (Aztec-Live-Chain-Replay L6). It also had to be first in its block, because the runtime
+// could replay only index 0 against the parent state. The runtime now builds the state
+// transaction k saw from the parent state and the effects of 0..k-1 in the block body (the
+// intra-block overlay, Chain-Data-Ingestion §3.1) and refuses by name where it cannot. `rows`
+// is in block order and, within a block, in body order, so the candidates are too.
+const candidates = rows.filter(r => r.bodyRetained).slice(0, maxReplays);
 console.error(`capture-chain: ${candidates.length} replay candidate(s) of ${rows.filter(r => r.bodyRetained).length} with a retained body`);
 
 await rm(outDir, { recursive: true, force: true });
@@ -476,16 +478,14 @@ const transactions = rows.map((r) => {
       where: 'capture-chain.mjs',
     }) };
   }
-  if (!r.firstInBlock) {
-    return { ...r, ...refuseNotFirstInBlock({
-      blockNumber: r.blockNumber, txIndexInBlock: r.txIndexInBlock,
-      where: 'capture-chain.mjs' }) };
-  }
+  // An index > 0 row with a served body was `refuseNotFirstInBlock` here until L6. It is
+  // now a candidate like any other, so reaching this line means the run's --max stopped it.
   return { ...r, outcome: 'not-attempted', ...classifyRefusal({
     condition: 'beyond-this-run-budget',
     where: 'capture-chain.mjs',
     narrative: `This transaction was replayable when it was seen — inside the window, body `
-      + `still served, first in block ${r.blockNumber} — and this capture reached its own `
+      + `still served, ${positionInBlock(r.blockNumber, r.txIndexInBlock)} — and this `
+      + `capture reached its own `
       + `--max of ${maxReplays} before taking it. Nothing about the transaction or the chain `
       + `stopped it; the run did.`,
   }) };
@@ -547,6 +547,7 @@ const snapshot = {
 
 // ING-3's gate, applied before this becomes a file, exactly as the follower applies it.
 assertRefusalsAreClosed(snapshot.transactions);
+assertWritableSnapshot(snapshot, join(outDir, 'snapshot.json'));
 await writeFile(join(outDir, 'snapshot.json'), JSON.stringify(snapshot, null, 1) + '\n');
 console.error(`capture-chain: wrote ${join(outDir, 'snapshot.json')}`);
 console.error(`capture-chain: ${snapshot.counts.replayed} reproduced, ${snapshot.counts.divergent} divergent `

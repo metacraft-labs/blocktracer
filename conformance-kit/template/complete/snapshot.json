@@ -1,5 +1,5 @@
 {
-  "format": "blocktracer/chain-snapshot@2",
+  "format": "blocktracer/chain-snapshot@4",
   "provenance": {
     "chain": "example-chain",
     "label": "Example chain, complete template",

@@ -37,17 +37,17 @@
     "aztec-avm-runtime": {
       "flake": false,
       "locked": {
-        "lastModified": 1797652359,
-        "narHash": "sha256-fTIE1f1S+2dELJCR4ZW8tMpLO+E/bGSlSnnTytBH2yE=",
+        "lastModified": 1797675079,
+        "narHash": "sha256-XTM2+ickAFQAqG4Y/PRCEWAiwA5Z/H83rz0rV5lvl6s=",
         "owner": "metacraft-labs",
         "repo": "aztec-avm-runtime",
-        "rev": "7022c3d4ef3da62c5bd0492cc4dbe54e31607498",
+        "rev": "c53f4ee4417c9eca3534b754cd821435a52a179f",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "aztec-avm-runtime",
-        "rev": "7022c3d4ef3da62c5bd0492cc4dbe54e31607498",
+        "rev": "c53f4ee4417c9eca3534b754cd821435a52a179f",
         "type": "github"
       }
     },

@@ -126,6 +126,10 @@
       "section": "§5.2",
       "statement": "A chain-absent row carries the sentence and NOT the member; the closed set is a set of things this pipeline did."
     },
+    "S5-NOT-FIRST-IN-BLOCK-RETIRED": {
+      "section": "§5.2a",
+      "statement": "On `@4`, no row carries `outcome` or `refusalReason` `not-first-in-block`; a row that does is refused, naming the row. `@1`–`@3` rows carrying it are read and graded re-decidable."
+    },
     "S5-OUTCOME-CLOSED": {
       "section": "§5.2",
       "statement": "`transactions[].outcome` is drawn from a closed set, verbatim; a value outside it is refused naming the whole set, because §5.2's three populations are disjoint BY CONSTRUCTION only if every outcome belongs to one of them — an unrecognised token is a fourth, unpoliced bucket in which the rules that range over the populations silently do not fire."
@@ -461,8 +465,10 @@
         "l1ChainId": {"required": false, "access": "optional",
                       "holds": "the settlement chain's id where the chain has one; meaningless on a chain with no L1, and therefore never required"},
         "recorder": {"required": true, "access": "optional", "enforcedBy": "S5-RECORDER-STATED",
+                     "sinceToken": "blocktracer/chain-snapshot@3",
                      "holds": "who recorded this capture's executions, and in what trace schema — §5.3"},
         "prestateStrategy": {"required": true, "access": "optional", "enforcedBy": "S5-PRESTATE-STATED",
+                             "sinceToken": "blocktracer/chain-snapshot@3",
                              "holds": "how the producer obtained the state each execution ran against, from Chain-Support-Matrix.md §1.4's closed set — §5.3"},
         "ordering": {"required": false, "access": "optional", "enforcedBy": "S5-ORDERING-CLOSED",
                      "holds": "the quantity that sequences this chain's transactions, from the closed set `blockIndex` / `checkpoint` / `globalVersion`. Absent means `blockIndex`, which is what every tree published before the member existed was built as — §5.3"},
@@ -586,9 +592,11 @@
                       "holds": "the replay's own measurements of the recording it wrote"},
         "recordedBy": {"required": false, "access": "optional",
                        "holds": "this row's own recorder commit, which outranks every other source"},
-        "cost": {"required": true, "access": "required",
+        "cost": {"required": true, "access": "optional", "enforcedBy": "S5-COST-VECTOR",
+                 "sinceToken": "blocktracer/chain-snapshot@3",
                  "holds": "what this transaction cost, as Static-Site-Architecture.md §2.3's VECTOR — one entry per fee dimension, verbatim"},
-        "executions": {"required": true, "access": "required",
+        "executions": {"required": true, "access": "optional", "enforcedBy": "S5-EXECUTIONS-NAMED",
+                       "sinceToken": "blocktracer/chain-snapshot@3",
                        "holds": "the independently-debuggable executions this transaction holds, each named by the producer's own selector — §5.3"},
         "sourceBundles": {"required": false, "access": "optional",
                           "holds": "where this row's source bundle is; §5.1's default applies when it is silent"},

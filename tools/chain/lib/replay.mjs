@@ -556,6 +556,34 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
     // decode a class name to learn that the transaction consumed a message and that
     // nothing is wrong with it. So, as rule 2a does for a crash, this row says what
     // happened, and names the leaf the runtime read.
+    // A READ THE NODE DID NOT CONFIRM (aztec-avm-runtime l1_to_l2_message_seed.ts). The runtime
+    // knew the hash the transaction tested and asked the node for it at the settling block;
+    // the node did not place it at the tested leaf. Same member as the class below, its own
+    // sentence: here the replay could have held the message and the chain did not confirm it.
+    if (why === 'L1ToL2MessageNotConfirmed') {
+      const m = String(r.err ?? '')
+        .match(/^L1ToL2MessageNotConfirmed: .*?checked L1->L2 message (0x[0-9a-f]+) at leaf index ([0-9]+), and ([^.]*)\./m);
+      const what = m === null ? 'an L1→L2 message'
+        : `L1→L2 message ${m[1]} at leaf ${m[2]}`;
+      const because = m === null ? '' : ` (${m[3]})`;
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `This transaction tested ${what}. The replay asked the chain's node for `
+            + `that message at the block it settled in, and the node did not confirm it there`
+            + `${because}. The runtime declined rather than answer "absent": a message that does `
+            + `not exist and a message it read wrongly look the same to the node, and only one of `
+            + `them is a statement about the transaction. The chain's execution stands. No trace `
+            + `was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
     if (why === 'L1ToL2MessageReadUnanswerable') {
       const leaf = String(r.err ?? '')
         .match(/^L1ToL2MessageReadUnanswerable: .*?\bat leaf index ([0-9][0-9, ]*[0-9]|[0-9])/m)?.[1];
@@ -576,6 +604,101 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
             + `missing is the message on our side. A runtime that can obtain it would trace `
             + `this transaction. No trace was recorded for it.`,
           where: 'lib/replay.mjs decideOutcome rule 2b',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
+
+    // ── RULE 2b, L6: THE INTRA-BLOCK OVERLAY'S TWO REFUSALS ─────────────────────────────
+    //
+    // aztec-avm-runtime 0afa496b replays a transaction at any index k of its block against
+    // the parent state plus the effects of transactions 0..k-1 (the intra-block overlay,
+    // Chain-Data-Ingestion §3.1). It refuses by name in two new cases, each of which the
+    // generic sentence below would leave for the reader to decode:
+    //
+    //   IntraBlockOverlayInconsistent  the block body disagreed with the node at one of the
+    //                                  block's boundary checks, so the overlay would seed
+    //                                  values the transaction never saw;
+    //   NoteHashReadUnanswerable       the execution read a note-hash leaf the replay cannot
+    //                                  place, so the read would answer "absent" off an
+    //                                  empty tree.
+    //
+    // Both reach `runtime-refused` through REASON_FOR_RUNTIME_CLASS (lib/refusal.mjs), with
+    // the class kept as evidence, and each row says which case it is.
+    if (why === 'IntraBlockOverlayInconsistent') {
+      const m = String(r.err ?? '')
+        .match(/^IntraBlockOverlayInconsistent: .*?failed ([0-9]+) consistency check\(s\) \(([^)]*)\)/m);
+      const checks = m === null ? 'a consistency check' : `${m[1]} consistency check(s) (${m[2]})`;
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `The replay builds the state this transaction saw from the published `
+            + `effects of the transactions before it in its block, and checks that view `
+            + `against the chain's node at the block's two boundaries. The view failed `
+            + `${checks}, so the runtime declined rather than replay against values the `
+            + `transaction may never have seen. The chain's execution stands; what disagreed `
+            + `is the replay's reconstruction. No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b (L6)',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
+    // The NARROWED class: since L6 the runtime raises it only when the block body the
+    // overlay is built from was not available to the run (its message ends the clause with
+    // "the body is not available: <reason>."). The node serves block bodies, so the row is
+    // repairable, and the sentence says that rather than "refused with <class>".
+    if (why === 'IntraBlockPredecessorsUnavailable') {
+      const said = String(r.err ?? '');
+      const pos = said.match(/^IntraBlockPredecessorsUnavailable: .*?is at index ([0-9]+) of block ([0-9]+)/m);
+      const cause = said.match(/^IntraBlockPredecessorsUnavailable: .*?the body is not available: (.*?)\. REFUSING/m)?.[1];
+      const at = pos === null ? 'This transaction' : `This transaction, at index ${pos[1]} of block ${pos[2]},`;
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `${at} saw its block's parent state plus the effects of the transactions `
+            + `before it, and the replay builds that view from the block body. The body was `
+            + `not available to this run${cause === undefined ? '' : ` (${cause})`}, so the `
+            + `runtime declined (${why}) rather than replay against the parent state alone. The node `
+            + `serves block bodies, so a later run can replay it. No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b (L6)',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
+    if (why === 'NoteHashReadUnanswerable') {
+      const said = String(r.err ?? '');
+      const leaf = said
+        .match(/^NoteHashReadUnanswerable: .*?\bat leaf index ([0-9][0-9, ]*[0-9]|[0-9])/m)?.[1];
+      const where = leaf === undefined ? 'the note-hash tree' : `leaf ${leaf} of the note-hash tree`;
+      // The runtime names a leaf it could place from the block body but this AVM host cannot
+      // seed ("this AVM host cannot place a note-hash leaf"). That is a different gap from a
+      // leaf nothing in the block placed, and the page should say which.
+      const placeable = /this AVM host cannot place a note-hash leaf/.test(said);
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `This transaction's execution read ${where}. `
+            + (placeable
+              ? 'An earlier transaction in the same block put that note hash there, and the '
+                + 'replay knows its value, but this replay host cannot place a note-hash leaf. '
+              : 'The replay cannot place that leaf: the tree is append-only and no node '
+                + 'method serves a note hash by index. ')
+            + `So the runtime declined rather than answer the read "absent" off an empty `
+            + `tree. The chain's execution stands; what is missing is the leaf on our side. `
+            + `No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b (L6)',
         }),
         detail: refusalDetail(r.err, why),
       };

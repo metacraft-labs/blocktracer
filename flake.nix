@@ -145,6 +145,21 @@
     # that infra's resident follower actually runs (`services/blocktracer-ingest`
     # binds both). The fixtures want it frozen; the follower wants it current.
     #
+    # MOVED 2026-12-19 TO 0afa496b (aztec-avm-runtime `agents`), FOR L6 — EVERY PUBLIC
+    # TRANSACTION OF A BLOCK REPLAYS (codetracer-pm Aztec-Live-Chain-Replay L6). The runtime
+    # builds the intra-block overlay from the block body, so a transaction at index k > 0 is
+    # replayed against block N-1 plus the effects of 0..k-1, and `replay_settled_transaction.mjs`
+    # accepts k > 0. Its new refusal classes `IntraBlockOverlayInconsistent` and
+    # `NoteHashReadUnanswerable` are mapped in `tools/chain/lib/refusal.mjs`. The range also
+    # carries the L7 L1-to-L2 seed commits (62ec809, a95d0b7, 0afa496). The move is linear
+    # (7022c3d4 is an ancestor). `ct-writer/` and `pins.json` are byte-identical.
+    # `replay/package.json` gained `@aztec-labs/constants` as a DIRECT dependency, and the lock
+    # file changed only in the root package's dependency list: the package was already locked,
+    # at 6.0.0, as `@aztec-labs/stdlib`'s dependency, so the set of tarballs is unchanged. The
+    # fetcher's output nevertheless holds `package-lock.json` itself, so `avmRuntimeNpmDepsHash`
+    # MOVES: rebuilding the fetcher at the new pin reported the old value as a mismatch and
+    # named the new one, which is the value now below.
+    #
     # MOVED 2026-12-19 TO 7022c3d4 (aztec-avm-runtime `agents`, fix/hydration-round-bound), FOR
     # THE MAINNET RE-DECIDE. The hydration loop's bound goes from 12 to 64 rounds. On mainnet the
     # bound refused most re-decided rows as HydrationDidNotConverge while they were still
@@ -207,7 +222,7 @@
     # `238a3a5b` is an ANCESTOR of 9e9ba381fd, and 9e9ba381fd is an ancestor of
     # 6c28eb93, so both moves are linear.
     aztec-avm-runtime = {
-      url = "github:metacraft-labs/aztec-avm-runtime/7022c3d4ef3da62c5bd0492cc4dbe54e31607498";
+      url = "github:metacraft-labs/aztec-avm-runtime/c53f4ee4417c9eca3534b754cd821435a52a179f";
       flake = false;
     };
     # THE HISTORICAL RUNTIME, AND IT IS PINNED SEPARATELY BECAUSE THE WIRE FORMAT
@@ -691,7 +706,12 @@
           avmRuntimeRev = aztec-avm-runtime.rev;
           # `9e9ba381fd` — the v6 lock pair, and v6's three-way scope split.
           # The same lock at `6c28eb93` and at `abd5aade`: their replay/package*.json are byte-identical.
-          avmRuntimeNpmDepsHash = "sha256-OAiJDT4DU4OqfHRHiSDUEXP2ZlMS0De+jk4XHQvsn0g=";
+          # MOVED at `0afa496b`: the root package also lists `@aztec-labs/constants`. The package
+          # was already locked as a transitive dependency, so the tarballs are the same ones, but
+          # the fetcher's output carries `package-lock.json` itself, so the hash moves with any
+          # edit to that file. Taken from the fetcher run over the pinned lock
+          # (`nix build --rebuild .#chain-runtime.npmDeps`, "got:").
+          avmRuntimeNpmDepsHash = "sha256-76ERwYjX8TNRQ1xrLNoQ0Dp+ng98RLHJSAL+7TaRMSI=";
           avmRuntimeRequiredPackages = [ "@aztec-labs/stdlib" "@aztec-foundation/bb.js" ];
           # v6 keeps bb.js under `@aztec-foundation/`; the strip in
           # `tools/chain/nix` has to name the scope this revision installs.

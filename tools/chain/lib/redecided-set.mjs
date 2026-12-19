@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { loadavg as osLoadavg } from 'node:os';
 
-import { TRACED_OUTCOMES, classifyRefusal } from './refusal.mjs';
+import { TRACED_OUTCOMES, classifyRefusal, positionInBlock } from './refusal.mjs';
 import { GENERIC_ERROR_CLASSES } from './replay.mjs';
 
 export const REDECIDED_FORMAT = 'blocktracer/redecided-set@1';
@@ -43,10 +43,19 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
  *   history   `not-attempted` (listed, not replayed) or `withheld-no-terms` (sealed before
  *             the store was cleared on 2026-12-16): the history pass never replays, so
  *             these are the rows the replay exists for.
+ *   both      `not-first-in-block` (Chain-Data-Ingestion §6.2 ⑥, as amended for
+ *             Aztec-Live-Chain-Replay L6). The reason it recorded — the runtime could replay
+ *             only index 0 — no longer holds once the intra-block overlay ships, which is the
+ *             "gate since lifted" case. The member is retired (`chain-snapshot@4` prohibits
+ *             it) and its rows exist only in older snapshots and sealed histories, which are
+ *             never rewritten, so ⑥ is the only way they are replaced.
+ *
+ * EVERY OTHER untraced member, on either side, stays non-replaceable: a set naming such a row
+ * is refused whole.
  */
 export const REDECIDABLE = Object.freeze({
-  follower: Object.freeze(['runtime-refused']),
-  history: Object.freeze(['not-attempted', 'withheld-no-terms']),
+  follower: Object.freeze(['runtime-refused', 'not-first-in-block']),
+  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'not-first-in-block']),
 });
 
 export function isRedecidable(row, side) {
@@ -152,15 +161,34 @@ export function readSealedRedecidedSet(dir) {
 /** WHICH ROWS a re-decide run is for (`ingest-range.mjs --redecide --select`). Every pick
  *  goes through `isRedecidable`, the predicate the site delta refuses a set with, so a run
  *  cannot select a row the delta would then refuse. */
+//
+// NO SELECTION TESTS `firstInBlock` ANY MORE (L6). Each used to, because the runtime could
+// replay index 0 only, so a pick at any other index would have been refused again. The
+// runtime now replays every index, so the history pass seals an index-k row `not-attempted`
+// like an index-0 one and ⑥ decides it (Chain-Data-Ingestion §6.2 ⑤, as amended).
+//
+// `history-undecided` therefore EXCLUDES `not-first-in-block`, which `isRedecidable` admits on
+// the history side: those rows are the two `not-first-in-block` selections' population, and a
+// row picked by two selections would be re-decided twice into two sets.
+const isNotFirstInBlock = (t) => t?.refusalReason === 'not-first-in-block';
 export const REDECIDE_SELECTIONS = Object.freeze({
   'generic-error': {
     side: 'follower',
-    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'follower')
+    pick: (t) => isRedecidable(t, 'follower') && !isNotFirstInBlock(t)
       && GENERIC_ERROR_CLASSES.includes(t.refusal),
   },
   'history-undecided': {
     side: 'history',
-    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'history'),
+    pick: (t) => isRedecidable(t, 'history') && !isNotFirstInBlock(t),
+  },
+  // L6: the rows a pre-L6 producer recorded `not-first-in-block`, one selection per side.
+  'not-first-in-block': {
+    side: 'follower',
+    pick: (t) => isNotFirstInBlock(t) && isRedecidable(t, 'follower'),
+  },
+  'history-not-first-in-block': {
+    side: 'history',
+    pick: (t) => isNotFirstInBlock(t) && isRedecidable(t, 'history'),
   },
 });
 
@@ -182,7 +210,8 @@ export function pendingRedecision(t, select, where) {
     outcome: 'not-attempted',
     ...classifyRefusal({
       condition: 'historic-range-not-replayed', where,
-      narrative: `This transaction is first in block ${t.blockNumber}. Its earlier verdict `
+      narrative: `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)}. `
+        + `Its earlier verdict `
         + `(${t.refusalReason ?? t.outcome}${t.refusal ? `, ${t.refusal}` : ''}) is being `
         + `re-decided on the current runtime and the run has not reached it yet.` }),
     redecided: {
@@ -201,6 +230,44 @@ export function pendingRedecision(t, select, where) {
  *  that verdict is the thing being re-decided, and publishing it would state as the chain's
  *  answer what is known to be one runtime revision's crash. */
 export const awaitsRedecision = (t) => REDECIDE_SELECTIONS['generic-error'].pick(t);
+
+/** ROWS LEFT PENDING (`ingest-range.mjs --redecide --leave-pending A,B`): a row this runtime
+ *  refused by one of the named runtime classes is left OUT of the sealed set, because a later
+ *  runtime or module can answer it and a sealed set can neither be topped up nor joined
+ *  beside a second set for the same transaction. Its follower row keeps waiting for
+ *  re-decision (`awaitsRedecision`), so the delta publishes it as `not-attempted`. Returns the
+ *  rows to seal and a record of each one left out (kept in the set, under the seal). */
+export function leavePending(rows, classes) {
+  const names = new Set(classes ?? []);
+  const kept = [], left = [];
+  for (const t of rows) {
+    if (names.size && t.outcome === 'refused' && names.has(t.refusal)) {
+      left.push({ txHash: t.txHash, blockNumber: t.blockNumber, txIndexInBlock: t.txIndexInBlock,
+        refusal: t.refusal, refusalReason: t.refusalReason ?? null,
+        runtimeCommit: t.redecided?.runtimeCommit ?? null });
+    } else kept.push(t);
+  }
+  return { kept, left };
+}
+
+/** THE ADMISSION WINDOW (`ingest-range.mjs --redecide --admit-for S`): a run may START a row
+ *  only until `admitUntilMs`; a row already replaying is never interrupted. A step with a time
+ *  cap (a 50-minute turn) closes admission early enough for its in-flight rows to finish, so
+ *  the cap throws no decided work away. `admitUntilMs` of Infinity (no `--admit-for`) never
+ *  closes. */
+export const admissionOpen = (admitUntilMs, nowMs = Date.now()) => nowMs < admitUntilMs;
+
+/** `--max-load5 L` as given on the command line: a finite number >= 0 (0, the default, means
+ *  no bound). Anything else is refused rather than read as NaN, because `admitWhenLoadBelow`
+ *  treats a non-positive bound as "no bound" and a typo would silently switch the throttle off. */
+export function parseMaxLoad5(raw) {
+  const s = String(raw ?? '').trim();
+  const v = /^[0-9]+(\.[0-9]+)?$/.test(s) ? Number(s) : NaN;
+  if (!Number.isFinite(v)) {
+    throw new RangeError(`--max-load5 must be a non-negative number (0 = no bound), got ${JSON.stringify(String(raw))}`);
+  }
+  return v;
+}
 
 /** ADMISSION ON A SHARED HOST: a re-decide worker starts its next row only while the host's
  *  five-minute load average is below `maxLoad5` (`ingest-range.mjs --redecide --max-load5`).

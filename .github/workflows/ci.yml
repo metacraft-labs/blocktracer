@@ -667,7 +667,7 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 272 assertions, and the reason it is offline is the reason it
+        # ING-3, 309 assertions, and the reason it is offline is the reason it
         # exists. A 400-block mainnet backfill exited 0 reporting "0 divergent,
         # 0 refused" and a sample of 61 mainnet transactions were all at index
         # 0 — so the refusal path has NEVER FIRED in a real run and every
@@ -1390,11 +1390,11 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 115 arms, host-independent: a stub node and body store on loopback, no network.
+        # 170 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
-        # re-decided set (§6.2 ⑥) replaces only `runtime-refused` follower rows and undecided
+        # re-decided set (§6.2 ⑥) replaces only `runtime-refused` and (L6) `not-first-in-block` follower rows and undecided or `not-first-in-block`
         # history rows, and a generic-Error row still waiting for its set publishes as
         # `not-attempted`, never as its old `runtime-refused` verdict; the audit refuses, exit 65, a tree tracing a transaction no follower
         # or history row records. Seventeen of them rewrite the shipped source and must redden the
@@ -1405,7 +1405,7 @@ jobs:
         run: node tools/chain/site-publish-selftest.mjs
 
       - name: Does the follower replace a block a reorg replaced?
-        # 15 assertions, host-independent: the node is a function over a canonical chain.
+        # 24 assertions, host-independent: the node is a function over a canonical chain.
         #
         # The follower records blocks up to the proposed tip; lib/finality.mjs re-checks each
         # height once it finalizes, replaces a block the node no longer has, re-decides its
@@ -2543,7 +2543,14 @@ jobs:
   # DESIGN_SYSTEM_SRC comes from the flake's pinned input. A second checkout
   # here would be a second pin for the same bytes.
   debug-route:
+    # Never for a pull request from a fork: this job runs on the self-hosted pool.
+    # Pushes and manual runs have no pull_request payload and always run.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: [self-hosted, linux, x64]
+    # Read the repository, and nothing else: the token only checks out the tree
+    # and lets Nix fetch flake inputs.
+    permissions:
+      contents: read
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
       # out of the Nix store keeps the store's 0555, and nothing can be
@@ -2588,24 +2595,25 @@ jobs:
       # closures). With SUI_SELFTEST_REQUIRE_SANDBOX=1 the suite FAILS when those
       # arms are not measured, so this step cannot go green by skipping them.
       #
-      # WHY THIS JOB AND NOT `deploy-gates`. The arms need unprivileged user
-      # namespaces and a fresh /proc inside a user + pid namespace. GitHub's
-      # `ubuntu-latest` is Ubuntu 24.04, whose AppArmor default
-      # (`kernel.apparmor_restrict_unprivileged_userns = 1`) refuses an
-      # unconfined process (a Nix-store bwrap has no AppArmor profile) the
-      # capabilities it needs in a new user namespace, and lifting that takes a
-      # `sudo sysctl` on the host: changing the runner to pass the test. The
-      # self-hosted `[self-hosted, linux, x64]` pool is configured for exactly
-      # this in `infra` (services/github-runners/default.nix, read at infra
-      # 2c0184cf: user namespaces allowed in the runner unit and procfs left
-      # mountable inside a user + pid namespace; the ephemeral Incus guests run
-      # with `security.nesting=true`). This job is already on that pool and
-      # already in `.#ci`. NOT YET MEASURED ON A RUNNER: the step was added
-      # without a CI run, so its first run is the measurement; a red here that
-      # says "bubblewrap cannot make the namespaces" is a runner posture to fix
-      # in `infra`, not an arm to skip.
+      # It runs on the self-hosted pool, which supports unprivileged user namespaces.
+      # Self-hosted runners can be persistent, so the suite gets a fresh 0700
+      # HOME, cache and TMPDIR of its own: it reads nothing an earlier job left
+      # in the runner's home or /tmp, and the next step removes what it wrote,
+      # whether it passed or not.
       - name: Do the Sui compiler's and fetch clients' bubblewrap sandboxes hold, made for real?
-        run: nix develop .#ci --command env SUI_SELFTEST_REQUIRE_SANDBOX=1 node tools/chain/sui-producer-selftest.mjs
+        run: |
+          scratch="$(mktemp -d "${RUNNER_TEMP:?}/sui-sandbox-XXXXXXXX")"
+          echo "SUI_SANDBOX_SCRATCH=$scratch" >> "$GITHUB_ENV"
+          chmod 700 "$scratch"
+          mkdir -m 700 "$scratch/home" "$scratch/cache" "$scratch/tmp"
+          nix develop .#ci --command env HOME="$scratch/home" XDG_CACHE_HOME="$scratch/cache" \
+            TMPDIR="$scratch/tmp" SUI_SELFTEST_REQUIRE_SANDBOX=1 node tools/chain/sui-producer-selftest.mjs
+
+      - name: Remove the Sui sandbox step's scratch
+        if: ${{ always() && env.SUI_SANDBOX_SCRATCH != '' }}
+        run: |
+          chmod -R u+w "$SUI_SANDBOX_SCRATCH" 2>/dev/null || true
+          rm -rf -- "${SUI_SANDBOX_SCRATCH:?}"
 
       # THE FIVE SUITES THAT RAN NOWHERE.
       #
@@ -3661,6 +3669,11 @@ jobs:
   # WITHOUT one, and it is a real claim, not a smoke test: see its comment.
   chain-follower-linux:
     runs-on: [self-hosted, x86-64-v3, gpu, rr-hw-counters]
+    # Self-hosted, and run on pull_request: the token gets read access and nothing more. Every
+    # step needs only that: checkout, setup-nix's fetch token, the artifact upload (which uses
+    # its own runtime token) and the step summary.
+    permissions:
+      contents: read
     # Sized for a COLD store: the wasm32 cargo build is the long pole. A warm
     # run is minutes. If this is ever hit, note that a `timeout-minutes`
     # exhaustion is reported by the API as `cancelled`, not `failure`.
@@ -4007,6 +4020,19 @@ jobs:
             console.log(`loaded ${specs.length - bad} of ${specs.length} (population: the replay driver’s declared protocol dependencies, either scope)`);
             if (bad) process.exit(1);
           '
+
+      - name: The publish gate verifies store bodies with the pinned runtime's own verifier
+        # 13 assertions, offline: the genuine body is stdlib's own transaction mock, built in
+        # CHAIN_RUNTIME's node_modules (v6), and the store is a loopback `http.Server`. The
+        # subject is `txResultFromBody` at the pin, as `site-publish.mjs delta` calls it, and
+        # the pin itself: CHAIN_RUNTIME must match lib/runtime-pin.json (whose rev must be
+        # flake.lock's), and chain-runtime-historical, an older runtime, must be refused.
+        # Reads no secret and needs no token; the only fetch is the nix build of a public input.
+        run: |
+          set -euo pipefail
+          histo="$(nix build .#chain-runtime-historical -L --no-link --print-out-paths)"
+          "${FOLLOWER_NODE}/bin/node" tools/chain/body-recheck-selftest.mjs \
+            --runtime "${CHAIN_RUNTIME}" --stale-runtime "${histo}"
 
       - name: The historic-replay seam's own suite, against the runtime this job built
         # 32 assertions, offline: the transaction file store and the node are two

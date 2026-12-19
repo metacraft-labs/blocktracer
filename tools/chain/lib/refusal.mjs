@@ -344,7 +344,26 @@ const CONDITIONS = Object.freeze({
  *  is one of the four the milestone names — so a class missing from it loses a distinction,
  *  not a transaction. That is why it is allowed to exist and the suffix list was not. */
 const REASON_FOR_RUNTIME_CLASS = Object.freeze({
-  IntraBlockPredecessorsUnavailable: 'not-first-in-block',
+  // NARROWED BY L6 (aztec-avm-runtime 0afa496b, `replay/src/historical_state.ts`). It meant
+  // "index > 0, which this runtime cannot replay" and mapped to `not-first-in-block`. The
+  // runtime now replays index k > 0 through the intra-block overlay, and raises this class
+  // only when the BLOCK BODY the overlay is built from could not be obtained or was not
+  // supplied. That is a run that could not get an input the node always serves
+  // (Chain-Data-Ingestion §6.2 ⑤), not a property of the chain, and `not-first-in-block` is
+  // retired (`blocktracer/chain-snapshot@4` prohibits it). So it is `runtime-refused`,
+  // repairable, with the class as evidence.
+  IntraBlockPredecessorsUnavailable: 'runtime-refused',
+  // L6's two new classes (aztec-avm-runtime 0afa496b, `replay/src/historical_state.ts`,
+  // kinds 'replay-intra-block-overlay-inconsistent' and 'replay-note-hash-read-unanswerable').
+  // Both are the runtime declining by name for a condition no acquisition member describes,
+  // which is exactly `runtime-refused`'s condition, and both are repairable: a body that
+  // agrees with the node, or a host that can place a note-hash leaf, would trace the row.
+  // They are mapped explicitly rather than left to the fallback so that the mapping is a
+  // decision someone made and a test can hold, and `decideOutcome` (lib/replay.mjs rule 2b)
+  // gives each its own sentence. No member is added: the published closed set does not
+  // change (Data-Contract §5.2), as L7 decided for its own class.
+  IntraBlockOverlayInconsistent: 'runtime-refused',
+  NoteHashReadUnanswerable: 'runtime-refused',
   SettledTransactionNotFound: 'body-unavailable',
   MissingContractArtifact: 'artifact-unresolvable',
   SettlingBlockUnavailable: 'prestate-unavailable',
@@ -361,6 +380,12 @@ const REASON_FOR_RUNTIME_CLASS = Object.freeze({
   // tree, which the runtime cannot seed. Before #26 the same transactions were published
   // as divergent traces. `decideOutcome` gives the row its own sentence, naming the leaf.
   L1ToL2MessageReadUnanswerable: 'l1-to-l2-message-unseedable',
+  // aztec-avm-runtime `replay/src/l1_to_l2_message_seed.ts`, kind
+  // 'replay-l1-to-l2-message-not-confirmed'. The runtime now records the hash each L1->L2
+  // read tested and asks the node for it at the settling block; this is the read the node
+  // did NOT confirm at that index (no such message, another index, or a zero hash). The same
+  // member: the message is still not on our side, and `decideOutcome` says which way.
+  L1ToL2MessageNotConfirmed: 'l1-to-l2-message-unseedable',
 });
 
 /** Which reason a runtime error class produces. Never throws: an unrecognised class is
@@ -473,8 +498,20 @@ export function refusalDurability(id) {
 // in one and "when this record was repaired" in another and named the finalized block in a
 // third. The clause that VARIES is passed in; the claim does not.
 
-/** The transaction is not first in its block. `blockNumber` and `txIndexInBlock` are the
- *  transaction's own, so the sentence is about THIS transaction rather than the class. */
+/** LEGACY ONLY: the row a pre-L6 producer wrote for a transaction not first in its block.
+ *
+ *  RETIRED (Data-Contract.md §5.2, §5.2a; Aztec-Live-Chain-Replay L6). The runtime now
+ *  replays a transaction at any index of its block, against the parent state plus the
+ *  effects of the transactions before it, so NO PRODUCER CALLS THIS: every producer in this
+ *  tree sends an index > 0 transaction to the runtime, or seals it `not-attempted`, exactly
+ *  as it does one at index 0. `blocktracer/chain-snapshot@4` prohibits the outcome and the
+ *  member, and `snapshot-format.mjs assertNoRetiredValues` refuses to write either under it.
+ *
+ *  It is kept because rows written under `@1`–`@3` carry it and stay readable, and the
+ *  selftests and migrations build such rows to check that. Its sentence says what the row
+ *  is — recorded by a producer that did not apply the predecessors' effects, and awaiting
+ *  re-decision — and no longer claims that only the first transaction in a block can be
+ *  re-executed, which was the runtime's limit and was never the chain's. */
 export function refuseNotFirstInBlock({ blockNumber, txIndexInBlock, where }) {
   return {
     outcome: 'not-first-in-block',
@@ -482,14 +519,23 @@ export function refuseNotFirstInBlock({ blockNumber, txIndexInBlock, where }) {
       condition: 'transaction-index-is-not-zero',
       where,
       narrative:
-        `Replaying this transaction needs the state left by the ${txIndexInBlock} `
-        + `transaction(s) before it in block ${blockNumber}, and the node does not serve `
-        + `intra-block intermediate state — it exists only inside the sequencer that built `
-        + `the block. Only the first transaction in a block can be re-executed from `
-        + `published data, so no trace was recorded for this one.`,
+        `This transaction is at index ${txIndexInBlock} of block ${blockNumber}. The `
+        + `producer that recorded this row did not apply the effects of the `
+        + `${txIndexInBlock} transaction(s) before it in the block, so it did not replay it. `
+        + `Those effects are published in the block body, and the transaction can be `
+        + `re-executed against them; this row is awaiting re-decision on a runtime that `
+        + `does, and no trace has been recorded for it yet.`,
     }),
   };
 }
+
+/** Where a transaction sits in its block, for a sentence: "first in block N" at index 0,
+ *  "at index k of block N" otherwise. Producers used to say "first in block" on every row
+ *  they replayed or sealed, because no other row reached those sentences; under L6 every
+ *  index does. */
+export const positionInBlock = (blockNumber, txIndexInBlock) =>
+  (txIndexInBlock ?? 0) === 0 ? `first in block ${blockNumber}`
+    : `at index ${txIndexInBlock} of block ${blockNumber}`;
 
 /** The answers from the keyless transaction file store that ESTABLISH the second clause of
  *  `body-unavailable` — "and the file store cannot supply it either".
@@ -632,10 +678,25 @@ export const BLOCK_SUPPLIED_FIELDS = Object.freeze(
    // (lib/producer-facts.mjs `costVectorForRow`, `executionsForRow`).
    'cost', 'executions', 'effectVisible', 'firstInBlock']);
 
-/** Chain-Data-Ingestion §8.2: nothing traceable ONLY to a store whose terms are ambiguous
- *  may be published. A row whose body came only from such a store is published as this
- *  member, keeping only what the block supplies. NO AZTEC PATH CALLS THIS since the Aztec
- *  TxFileStore was cleared on 2026-12-16 (§4.8, as amended); it stays for the next source.
+/** THE CLEARED BODY SOURCES. Chain-Data-Ingestion §8.2: nothing traceable ONLY to a source
+ *  whose terms are not cleared may be published. A source is cleared by being listed here,
+ *  with the decision that cleared it; every other `bodySource` is withheld by default
+ *  (`withholdNoTerms`), so a source added later publishes nothing until it is listed.
+ *  An ABSENT `bodySource` is the chain's own node: rows recorded before the field existed
+ *  (2026-12-02) had no other source. */
+export const CLEARED_BODY_SOURCES = Object.freeze({
+  node: "the chain's own node (`node_getTxByHash`)",
+  store: 'the keyless Aztec TxFileStore, cleared by the operator on 2026-12-16 for fetching, '
+    + 'mirroring and publication (Chain-Data-Ingestion §4.8, as amended)',
+});
+
+export const isClearedBodySource = (source) => source === undefined || source === null
+  || Object.hasOwn(CLEARED_BODY_SOURCES, source);
+
+/** Chain-Data-Ingestion §8.2: a row whose body came only from a source that is not in
+ *  `CLEARED_BODY_SOURCES` is published as this member, keeping only what the block
+ *  supplies. NO AZTEC PATH REACHES THIS today: both Aztec sources are cleared. It is the
+ *  default for the next source until that source is cleared and listed.
  *
  *  Not a refusal by the runtime and not a statement about the chain: the transaction may
  *  well have been traced, and the trace is exactly what may not be published. */
@@ -652,15 +713,17 @@ export function withholdNoTerms(row, { where } = {}) {
       where: where ?? 'lib/refusal.mjs withholdNoTerms',
       narrative:
         `The node no longer serves this transaction's body, and the only copy this pipeline `
-        + `has is the keyless transaction file store's. That store publishes no terms of use, `
-        + `so nothing derived from its copy is published here (Chain-Data-Ingestion §4.8). `
+        + `has came from a source (${row?.bodySource ?? 'store'}) whose terms of use have not `
+        + `been cleared for publication, so nothing derived from that copy is published here `
+        + `(Chain-Data-Ingestion §4.8). `
         + `The transaction's hash, block, position, revert code and fee come from the `
         + `node's block and are shown; its execution is not.`,
     }),
   };
 }
 
-/** A HISTORIC first-in-block transaction whose body the keyless store holds (verified
+/** A HISTORIC transaction, at any index of its block since L6, whose body the keyless
+ *  store holds (verified
  *  against its own key) and whose replay has not run yet. Chain-Data-Ingestion §6.2 ⑤: the
  *  backfill lists and seals, and the replay reaches the site as a re-decided set (⑥).
  *
@@ -669,7 +732,7 @@ export function withholdNoTerms(row, { where } = {}) {
  *  and nothing but the pass that has not run stands between the row and a trace. It is
  *  also what a history row sealed `withheld-no-terms` before the store was cleared is
  *  published as (`site-publish.mjs delta`). */
-export function historicStoreBodyNotReplayed({ blockNumber, where }) {
+export function historicStoreBodyNotReplayed({ blockNumber, txIndexInBlock = 0, where }) {
   return {
     outcome: 'not-attempted',
     bodySource: 'store',
@@ -678,7 +741,8 @@ export function historicStoreBodyNotReplayed({ blockNumber, where }) {
       condition: 'historic-range-not-replayed',
       where: where ?? 'lib/refusal.mjs historicStoreBodyNotReplayed',
       narrative:
-        `This transaction is first in block ${blockNumber}, in this generation's history `
+        `This transaction is ${positionInBlock(blockNumber, txIndexInBlock)}, in this `
+        + `generation's history `
         + `before the follower started. The node no longer serves its body, and the keyless `
         + `transaction file store does: its copy was fetched and verified against the `
         + `transaction hash. So it can be re-executed from published data; the replay of `
@@ -693,15 +757,16 @@ export function historicStoreBodyNotReplayed({ blockNumber, where }) {
  *
  *  `storeOutcome` and `storeReason` are `classify`'s own answer, passed in rather than
  *  restated, so the row carries the store's words and this function carries the claim. */
-export function refuseBodySourceUnreachable({ blockNumber, storeOutcome, storeReason,
-                                              where }) {
+export function refuseBodySourceUnreachable({ blockNumber, txIndexInBlock = 0, storeOutcome,
+                                              storeReason, where }) {
   return {
     outcome: 'not-attempted',
     ...classifyRefusal({
       condition: 'body-source-could-not-be-asked',
       where,
       narrative:
-        `This transaction is first in block ${blockNumber}, so it can be re-executed from `
+        `This transaction is ${positionInBlock(blockNumber, txIndexInBlock)}, so it can be `
+        + `re-executed from `
         + `published data — but the source that serves transaction bodies could not be `
         + `asked about it on this run: ${storeReason || `it answered ${storeOutcome}`} `
         + `Nothing is known about whether the body is held, so nothing here is a `
