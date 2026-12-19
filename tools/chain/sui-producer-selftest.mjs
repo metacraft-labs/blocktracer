@@ -2490,13 +2490,18 @@ test('§11 source verification: compiled modules against the bytes that ran');
      && sa.indexOf('--tmpfs') < sa.indexOf('--ro-bind')
      && !sa.some((x) => x === '/etc' || x === '/run' || x === '/home' || x === '/nix/store' || x === '/')
      && same.v.build.network?.isolation === 'bwrap');
+  // The compiler outside the Nix store is a script made here, under the scratch directory: a
+  // fixed system path such as /bin/sh is inside the Nix store on NixOS.
+  const outsideStoreSui = join(mkdtempSync(join(scratch, 'outside-store-')), 'sui');
+  writeFileSync(outsideStoreSui, '#!/bin/sh\nexit 0\n');
+  chmodSync(outsideStoreSui, 0o755);
   const isoRefusals = [
     sandboxIsolation({ sui: '/nonexistent/sui', platform: 'darwin' }),
     sandboxIsolation({ sui: '/nonexistent/sui', platform: 'linux', bwrap: null }),
     sandboxIsolation({ sui: '/nonexistent/sui', platform: 'linux', bwrap: 'bwrap' }),
     sandboxIsolation({ sui: '/nonexistent/sui', platform: 'linux', bwrap: '/bin/sh', closureOf: () => ({ closure: [], executable: '/x' }),
                        probe: () => 'setting up uid map: Permission denied' }),
-    sandboxIsolation({ sui: '/bin/sh', platform: 'linux', bwrap: '/bin/sh' }),
+    sandboxIsolation({ sui: outsideStoreSui, platform: 'linux', bwrap: '/bin/sh' }),
   ];
   const isoRefused = await Promise.all(isoRefusals.map(async (isolation) => {
     const s = stub(std25);
