@@ -115,7 +115,7 @@ import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat, assertStatedFacts,
 // §5.3's six facts, stated by the producer that knows them rather than by the reader.
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
-import { reconcileFinalized } from './lib/finality.mjs';
+import { reconcileFinalized, windowCandidates } from './lib/finality.mjs';
 import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
   from './lib/aztec-network-config.mjs';
 
@@ -586,12 +586,9 @@ async function main() {
       // intra-block overlay, Chain-Data-Ingestion §3.1) and refuses by name where it cannot,
       // so every transaction is sent to it. Index order within the block is kept: blocks
       // stay newest first for the window's reason above, and the candidates of one block
-      // stay together and in the order the body lists them.
-      for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
-        if (seen.has(eff.txHash)) continue;
-        candidates.push({ txHash: eff.txHash, blockNumber: n, txIndexInBlock: i,
-                          revertCode: eff.revertCode, transactionFee: eff.transactionFee });
-      }
+      // stay together and in the order the body lists them. The selection is
+      // `lib/finality.mjs windowCandidates`, so a selftest can drive it.
+      candidates.push(...windowCandidates(n, full, seen));
     }
 
     const replayable = candidates;

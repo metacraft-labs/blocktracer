@@ -1974,7 +1974,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 {
   const { REDECIDABLE, REDECIDE_SELECTIONS, isRedecidable } =
     await import('./lib/redecided-set.mjs');
-  const { lateTxRow } = await import('./lib/finality.mjs');
+  const { lateTxRow, windowCandidates } = await import('./lib/finality.mjs');
   const { retiredValuesFor, retiredRows, assertNoRetiredValues, formatForGrownSnapshot,
           STATED_FACTS_FORMAT } = await import('./lib/snapshot-format.mjs');
   const { createServer } = await import('node:http');
@@ -2063,9 +2063,18 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
        // The follower is a long-running script with no importable selection, so its
        // replayable set is pinned by its one line: every candidate, unfiltered.
        && /\n    const replayable = candidates;\n/.test(producerSrc['follow-chain.mjs'])
+       && /\n      candidates\.push\(\.\.\.windowCandidates\(n, full, seen\)\);\n/
+            .test(producerSrc['follow-chain.mjs'])
        && !/r\.bodyRetained && r\.firstInBlock/.test(producerSrc['capture-chain.mjs'])
        && !/if \(!t\.firstInBlock\) continue;/.test(producerSrc['ingest-range.mjs'])
        && !/if \(i !== 0\) \{/.test(producerSrc['backfill-history.mjs']));
+  // The follower's selection itself, driven: a three-transaction block whose index 0 the
+  // follower has seen contributes indexes 1 and 2, in body order, with nothing marked skipped.
+  const wc = windowCandidates(108, { body: { txEffects: [{ txHash: '0x40' }, { txHash: '0x41' },
+    { txHash: '0x42' }] } }, new Set(['0x40']));
+  ck('L6: the follower\'s window candidates are every unseen index of the block, in body order',
+     wc.map((c) => `${c.txHash}@${c.txIndexInBlock}`).join(',') === '0x41@1,0x42@2'
+       && wc.every((c) => c.skip === undefined && c.blockNumber === 108));
   const late = lateTxRow(108, 1, { txHash: '0x31', revertCode: 0, transactionFee: '0x1' }, 'probe');
   ck('L6: a late index-1 row is the run not reaching it, as an index-0 one is',
      late.refusalReason === lateTxRow(108, 0, { txHash: '0x30', revertCode: 0,
@@ -2406,7 +2415,9 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //       every snapshot writer gates and every grower settles (1).
 //   +1  the narrowed `IntraBlockPredecessorsUnavailable` carries its own sentence (L6 interim
 //       mapping: each intra-block class says what happened, not "refused with <class>").
-expectCount(304);
+//   +1  the follower's window selection (`lib/finality.mjs windowCandidates`), driven over a
+//       three-transaction block, so re-adding an index > 0 skip in any spelling reddens it.
+expectCount(305);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

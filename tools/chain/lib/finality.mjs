@@ -47,6 +47,24 @@ export function blockRow(n, head) {
 export const isEmptyBlock = (head) => /^0x0*$/.test(String(head.header.totalManaUsed));
 
 /**
+ * The replay candidates one block in the follower's window contributes: EVERY transaction of
+ * the block the follower has not seen, at any index, in the order the body lists them
+ * (Aztec-Live-Chain-Replay L6). Index > 0 was skipped as `not-first-in-block` until the
+ * runtime could rebuild the state transaction k saw from the parent state and the published
+ * effects of 0..k-1; it now refuses by name where it cannot, so nothing is skipped here.
+ * Kept out of `follow-chain.mjs`'s loop so a selftest can drive the selection itself.
+ */
+export function windowCandidates(n, full, seen) {
+  const out = [];
+  for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
+    if (seen.has(eff.txHash)) continue;
+    out.push({ txHash: eff.txHash, blockNumber: n, txIndexInBlock: i,
+               revertCode: eff.revertCode, transactionFee: eff.transactionFee });
+  }
+  return out;
+}
+
+/**
  * The row the follower writes for a transaction it saw too late to replay: below the window,
  * at any index of its block. Recorded with the reason, never omitted.
  *
