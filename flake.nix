@@ -164,7 +164,7 @@
     # it (`just runtime-pin-update`), and so does the `chain-runtime` store path.
     #
     # MOVED 2026-12-19 TO 0afa496b (aztec-avm-runtime `agents`), FOR L6 — EVERY PUBLIC
-    # TRANSACTION OF A BLOCK REPLAYS (codetracer-pm Aztec-Live-Chain-Replay L6). The runtime
+    # TRANSACTION OF A BLOCK REPLAYS, not only the first of each block. The runtime
     # builds the intra-block overlay from the block body, so a transaction at index k > 0 is
     # replayed against block N-1 plus the effects of 0..k-1, and `replay_settled_transaction.mjs`
     # accepts k > 0. Its new refusal classes `IntraBlockOverlayInconsistent` and
