@@ -556,7 +556,7 @@
       "expectationDeclaredInAdvance": true,
       "expectedOn": "2026-11-25",
       "expectationReasoning": [
-        "THE CHARTER'S OWN, REPEATED UNCHANGED: Recorder-EVM.milestones.org CXP-EVM-5 carries",
+        "THE CHARTER'S OWN, REPEATED UNCHANGED: Recorder-EVM CXP-EVM-5 carries",
         "`:expected_dominant_variable: contract-population`. It is not re-chosen for this instance.",
         "",
         "WHAT WOULD REFUTE IT, stated before the windows are read: if the Osaka window",
@@ -632,7 +632,7 @@
         "from": 1,
         "to": 16000000
       },
-      "historicRangeRecordedBy": "codetracer-cairo-recorder onchain/README.md and the version boundaries bisected over starknet_getBlockWithTxHashes on 2026-10-20 against api.cartridge.gg (spec 0.10.2): every Starknet version's first block from 0.9.1 at 3,799 to 0.14.4 at 15,976,751, with 0.13.0 — the oldest version the recorder's executor carries constants for — first at 501,514. The full table is in Recorder-Cairo.milestones.org's CXP-CAIRO-1 notes.",
+      "historicRangeRecordedBy": "codetracer-cairo-recorder onchain/README.md and the version boundaries bisected over starknet_getBlockWithTxHashes on 2026-10-20 against api.cartridge.gg (spec 0.10.2): every Starknet version's first block from 0.9.1 at 3,799 to 0.14.4 at 15,976,751, with 0.13.0 — the oldest version the recorder's executor carries constants for — first at 501,514. The full table is in Recorder-Cairo's CXP-CAIRO-1 notes.",
       "windows": [
         [
           480000,
@@ -882,7 +882,7 @@
       "pinnedOn": "2026-10-21",
       "_whyThisIsCommittedBeforeAnyReading": [
         "THE EXPECTATION BELOW WAS DECLARED BEFORE ANY OF THESE WINDOWS WAS REPLAYED, AND IT IS",
-        "THE CHARTER'S OWN: Recorder-Move.milestones.org CXP-MOVE-5's drawer has carried",
+        "THE CHARTER'S OWN: Recorder-Move CXP-MOVE-5's drawer has carried",
         "`:expected_dominant_variable: endpoint-retention` since the charter was written. It is",
         "repeated here unchanged, not re-chosen.",
         "",

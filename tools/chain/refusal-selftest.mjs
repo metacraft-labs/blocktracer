@@ -2071,7 +2071,10 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
      refusalDurability('not-first-in-block') === 'repairable'
      && REFUSAL_REASONS['not-first-in-block'].condition.startsWith(
        'Recorded by a producer that did not apply intra-block predecessor effects; retired: '
-       + 'no @4 producer writes it'));
+       + 'no @4 producer writes it')
+     // The intra-block overlay is cited by section and opaque plan id only.
+     && REFUSAL_REASONS['not-first-in-block'].condition.includes(
+       'the runtime now builds it as the intra-block overlay (Chain-Data-Ingestion.md §3.1, L6).'));
   const callers = PRODUCERS.filter((f) => /refuseNotFirstInBlock\(/.test(producerSrc[f]));
   ck(`L6: no producer calls the legacy \`refuseNotFirstInBlock\` (${callers.join(', ') || 'none'})`,
      callers.length === 0);
