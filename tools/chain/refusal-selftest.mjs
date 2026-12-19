@@ -2024,6 +2024,20 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
      /this replay host cannot place a note-hash leaf/.test(nhp.reason)
      && !/this replay host cannot place/.test(nh.reason));
 
+  const ibp = decideOutcome({ code: 1, out: '', err: throwLine('IntraBlockPredecessorsUnavailable',
+    'transaction 0x0c is at index 3 of block 108, and the state it saw is block 107\'s state PLUS '
+    + 'the effects of the 3 transaction(s) before it in the same block. That view is built from '
+    + 'the block body, and the body is not available: no verified block body was supplied to '
+    + 'the replay. REFUSING rather than replaying against block 107 alone: …') },
+  'ct/i.ct', false, 0);
+  ck('L6: a narrowed predecessors refusal is `runtime-refused` with its own sentence: the body '
+     + 'was not available, and the node serves it', ibp.outcome === 'refused'
+     && ibp.refusalReason === 'runtime-refused' && ibp.refusal === 'IntraBlockPredecessorsUnavailable'
+     && /at index 3 of block 108/.test(ibp.reason)
+     && /\(no verified block body was supplied to the replay\)/.test(ibp.reason)
+     && /node serves block bodies/.test(ibp.reason)
+     && !/refused with IntraBlockPredecessorsUnavailable/.test(ibp.reason));
+
   // ── the retired sentence is gone, and no producer writes the member ───────────────────
   const reasonsSrc = readFileSync(REFUSAL_REASONS_PATH, 'utf8');
   const PRODUCERS = ['follow-chain.mjs', 'backfill-history.mjs', 'capture-chain.mjs',
@@ -2390,7 +2404,9 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //   +4  L6's transitional `@3` hold (manager condition, 2026-12-19): the writer gate refuses
 //       a needless `@3` and is quiet otherwise (2), settling at save is the exit (1), and
 //       every snapshot writer gates and every grower settles (1).
-expectCount(303);
+//   +1  the narrowed `IntraBlockPredecessorsUnavailable` carries its own sentence (L6 interim
+//       mapping: each intra-block class says what happened, not "refused with <class>").
+expectCount(304);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

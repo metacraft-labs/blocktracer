@@ -619,6 +619,32 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
         detail: refusalDetail(r.err, why),
       };
     }
+    // The NARROWED class: since L6 the runtime raises it only when the block body the
+    // overlay is built from was not available to the run (its message ends the clause with
+    // "the body is not available: <reason>."). The node serves block bodies, so the row is
+    // repairable, and the sentence says that rather than "refused with <class>".
+    if (why === 'IntraBlockPredecessorsUnavailable') {
+      const said = String(r.err ?? '');
+      const pos = said.match(/^IntraBlockPredecessorsUnavailable: .*?is at index ([0-9]+) of block ([0-9]+)/m);
+      const cause = said.match(/^IntraBlockPredecessorsUnavailable: .*?the body is not available: (.*?)\. REFUSING/m)?.[1];
+      const at = pos === null ? 'This transaction' : `This transaction, at index ${pos[1]} of block ${pos[2]},`;
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `${at} saw its block's parent state plus the effects of the transactions `
+            + `before it, and the replay builds that view from the block body. The body was `
+            + `not available to this run${cause === undefined ? '' : ` (${cause})`}, so the `
+            + `runtime declined (${why}) rather than replay against the parent state alone. The node `
+            + `serves block bodies, so a later run can replay it. No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b (L6)',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
     if (why === 'NoteHashReadUnanswerable') {
       const said = String(r.err ?? '');
       const leaf = said
