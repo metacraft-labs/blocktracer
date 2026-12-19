@@ -380,6 +380,12 @@ const REASON_FOR_RUNTIME_CLASS = Object.freeze({
   // tree, which the runtime cannot seed. Before #26 the same transactions were published
   // as divergent traces. `decideOutcome` gives the row its own sentence, naming the leaf.
   L1ToL2MessageReadUnanswerable: 'l1-to-l2-message-unseedable',
+  // aztec-avm-runtime `replay/src/l1_to_l2_message_seed.ts`, kind
+  // 'replay-l1-to-l2-message-not-confirmed'. The runtime now records the hash each L1->L2
+  // read tested and asks the node for it at the settling block; this is the read the node
+  // did NOT confirm at that index (no such message, another index, or a zero hash). The same
+  // member: the message is still not on our side, and `decideOutcome` says which way.
+  L1ToL2MessageNotConfirmed: 'l1-to-l2-message-unseedable',
 });
 
 /** Which reason a runtime error class produces. Never throws: an unrecognised class is

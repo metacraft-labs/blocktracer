@@ -556,6 +556,34 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
     // decode a class name to learn that the transaction consumed a message and that
     // nothing is wrong with it. So, as rule 2a does for a crash, this row says what
     // happened, and names the leaf the runtime read.
+    // A READ THE NODE DID NOT CONFIRM (aztec-avm-runtime l1_to_l2_message_seed.ts). The runtime
+    // knew the hash the transaction tested and asked the node for it at the settling block;
+    // the node did not place it at the tested leaf. Same member as the class below, its own
+    // sentence: here the replay could have held the message and the chain did not confirm it.
+    if (why === 'L1ToL2MessageNotConfirmed') {
+      const m = String(r.err ?? '')
+        .match(/^L1ToL2MessageNotConfirmed: .*?checked L1->L2 message (0x[0-9a-f]+) at leaf index ([0-9]+), and ([^.]*)\./m);
+      const what = m === null ? 'an L1→L2 message'
+        : `L1→L2 message ${m[1]} at leaf ${m[2]}`;
+      const because = m === null ? '' : ` (${m[3]})`;
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `This transaction tested ${what}. The replay asked the chain's node for `
+            + `that message at the block it settled in, and the node did not confirm it there`
+            + `${because}. The runtime declined rather than answer "absent": a message that does `
+            + `not exist and a message it read wrongly look the same to the node, and only one of `
+            + `them is a statement about the transaction. The chain's execution stands. No trace `
+            + `was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
     if (why === 'L1ToL2MessageReadUnanswerable') {
       const leaf = String(r.err ?? '')
         .match(/^L1ToL2MessageReadUnanswerable: .*?\bat leaf index ([0-9][0-9, ]*[0-9]|[0-9])/m)?.[1];
