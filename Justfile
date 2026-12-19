@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 272 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 159 + 47 + 15 + 36 + 24 + 134 + 25 + 15 + 34 + 115 + 15 + 9 = 1979 counted assertions —
+# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 276 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 159 + 47 + 15 + 36 + 24 + 134 + 25 + 15 + 34 + 115 + 15 + 9 = 1983 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -2725,6 +2725,15 @@ byte-identity REF:
 
 byte-identity-mutant REF:
     tools/chain/byte-identity.sh --ref {{REF}} --mutant
+
+# CPC-7's verification, RE-BASED across the `@2` -> `@3` snapshot-token bump: the BEFORE
+# build reads each capture as REF committed it (the pre-bump build refuses `@3` and writes
+# nothing), after proving the two inputs differ in `format` alone, and the mutant control
+# runs. REF must be a PRE-bump commit (it writes `@2`); the script refuses otherwise, and
+# refuses by name on any missing tool or generated container. Heavy, like the two above:
+# run it on a capable host, at the next full re-run of the producers.
+byte-identity-cpc7 REF:
+    tools/chain/byte-identity-cpc7.sh --ref {{REF}}
 
 # ── Flow mainnet (Chain-Delivery DEL-6) ─────────────────────────────────────────
 #

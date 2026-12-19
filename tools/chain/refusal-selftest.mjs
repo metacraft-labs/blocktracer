@@ -46,7 +46,8 @@ import { decideOutcome } from './lib/replay.mjs';
 import { scanVerdict } from './scan-tx-index.mjs';
 import { countsDisagreements, recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT, READABLE_SNAPSHOT_FORMATS, requiresRefusalReason,
-         isReadableSnapshotFormat } from './lib/snapshot-format.mjs';
+         isReadableSnapshotFormat, requiresStatedFacts, assertStatedFacts }
+  from './lib/snapshot-format.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -1005,14 +1006,18 @@ test('the committed captures are inside the closed set');
 test('the format token says something checkable, and `@1` is read whole');
 {
   ck(`the token this tree writes is ${SNAPSHOT_FORMAT}`,
-     SNAPSHOT_FORMAT === 'blocktracer/chain-snapshot@2');
+     SNAPSHOT_FORMAT === 'blocktracer/chain-snapshot@3');
   // §3: a version the reader does not SUPPORT is refused by name. `@1` is supported, so it
   // is read — and read WHOLE, which is the other half of §5.2's rule. The bump is not a
   // drop of the old format; it is the end of one token meaning two shapes.
   ck('…and `@1` is still readable, so an existing tree is not orphaned',
      isReadableSnapshotFormat('blocktracer/chain-snapshot@1'));
+  // `@3` IS NOW READ (CPC-7), so the planted unknown token is `@4`: a token the reader
+  // came to accept would make the arm below a measurement of nothing.
+  ck('…and `@3` is readable, which is the token this tree writes',
+     isReadableSnapshotFormat('blocktracer/chain-snapshot@3'));
   ck('…and an unknown token is NOT readable, so it is refused by name rather than guessed',
-     !isReadableSnapshotFormat('blocktracer/chain-snapshot@3')
+     !isReadableSnapshotFormat('blocktracer/chain-snapshot@4')
        && !isReadableSnapshotFormat('')
        && !isReadableSnapshotFormat('blocktracer/chain-snapshot'));
   // THE DIFFERENCE BETWEEN THE TWO TOKENS, asserted. A version whose only difference a
@@ -1023,6 +1028,31 @@ test('the format token says something checkable, and `@1` is read whole');
      + 'whole content of the bump',
      requiresRefusalReason('blocktracer/chain-snapshot@2')
        && !requiresRefusalReason('blocktracer/chain-snapshot@1'));
+  // AND `@3`'s, which is §5.3's four facts on top of `@2`'s member (CPC-7).
+  ck('`@3` promises §5.3\'s stated facts and keeps `@2`\'s member; `@2` and `@1` promise '
+     + 'no fact',
+     requiresStatedFacts('blocktracer/chain-snapshot@3')
+       && requiresRefusalReason('blocktracer/chain-snapshot@3')
+       && !requiresStatedFacts('blocktracer/chain-snapshot@2')
+       && !requiresStatedFacts('blocktracer/chain-snapshot@1'));
+  // THE PRODUCER HALF OF THE PROMISE, driven: a writer refuses to put `@3` on a snapshot
+  // short of a fact, naming it — and is silent on `@2`, whose token promises none (the
+  // READER still refuses that one; that half is `tests/tchainsnapshot.nim`'s).
+  {
+    const stated = {
+      provenance: { recorder: { id: 'r', traceSchema: 's/1' }, prestateStrategy: 'p' },
+      transactions: [{ txHash: '0xaa', cost: [{ name: 'fee', used: '1' }] }],
+    };
+    let said = '';
+    try { assertStatedFacts({ ...stated, format: 'blocktracer/chain-snapshot@3' }, 'probe'); }
+    catch (e) { said = e.message; }
+    let quietOnV2 = true;
+    try { assertStatedFacts({ ...stated, format: 'blocktracer/chain-snapshot@2' }, 'probe'); }
+    catch { quietOnV2 = false; }
+    ck('a writer refuses `@3` over a row stating no `executions`, naming the member and the '
+       + 'row, and does not on `@2`',
+       said.includes('transactions[].executions on 0xaa') && quietOnV2);
+  }
   // The Nim reader reads the SAME file, with `staticRead`. Asserted over the source because
   // the two halves of the seam are in different languages and a token closed in one and open
   // in the other is not closed — the reasoning `refusal-reasons.json` already carries.
@@ -1043,11 +1073,21 @@ test('the format token says something checkable, and `@1` is read whole');
   // the token, and it stamps only what it has just proved.
   const migrateSrc = readFileSync(
     new URL('./migrate-refusal-reasons.mjs', import.meta.url), 'utf8');
+  // It stamps `@2` BY NAME since CPC-7 moved `current` to `@3`: this tool earns
+  // `refusalReason` and nothing about §5.3's facts, so stamping `current` would claim a
+  // requirement it never checked.
   ck('the `@1` -> `@2` migration is one command, and it stamps the token only after the '
-     + 'audit is clean',
-     /audit\.problems\.length === 0 && noReason\.length === 0\s*\n?\s*&& snap\.format !== SNAPSHOT_FORMAT/
+     + 'audit is clean — `@2` by name, never `current`',
+     /audit\.problems\.length === 0 && noReason\.length === 0 && needsPromotion/
        .test(migrateSrc)
-       && /snap\.format = SNAPSHOT_FORMAT/.test(migrateSrc));
+       && /snap\.format = REFUSAL_REASON_FORMAT/.test(migrateSrc)
+       && !/snap\.format = SNAPSHOT_FORMAT/.test(migrateSrc));
+  // …and `@2` -> `@3` is the facts migration's, earned the same way: from `@2` only, and
+  // only when nothing is missing — which is what keeps a held-out `@1` subject at `@1`.
+  const factsSrc = readFileSync(new URL('./migrate-chain-facts.mjs', import.meta.url), 'utf8');
+  ck('the `@2` -> `@3` migration stamps only from `@2`, and only when every fact is stated',
+     /if \(snap\.format === REFUSAL_REASON_FORMAT\) \{\s*const missing = statedFactsMissing\(snap\);\s*if \(missing\.length === 0 && problems === problemsAtStart\) \{\s*snap\.format = SNAPSHOT_FORMAT;/
+       .test(factsSrc));
 }
 
 test('a store that could not be asked is not a body that does not exist');
@@ -2024,7 +2064,10 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
 //   +1  a THIRTY-SECOND suite joined `chain-selftest` — `eth-producer-facts-selftest`, the
 //       EVM instance set and its identities (Recorder-EVM CXP-EVM-1, Arbitrum Sepolia
 //       declared, 2026-12-18) — at the same single assertion.
-expectCount(272);
+//   +4  `blocktracer/chain-snapshot@3` (CPC-7): `@3` is readable, it promises §5.3's facts
+//       and `@1`/`@2` promise none, a writer refuses `@3` over a row with no `executions`,
+//       and the `@2` -> `@3` stamp is earned only from `@2` with every fact stated.
+expectCount(276);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

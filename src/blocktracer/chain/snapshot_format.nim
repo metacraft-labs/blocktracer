@@ -32,6 +32,15 @@
 ## ENFORCES the member, which is what makes the token a checkable statement about
 ## the tree rather than a label on it.
 ##
+## ## What `@3` is
+##
+## `@2`'s members plus §5.3's four producer-stated facts (Data-Contract.md
+## §5.2a, Chain-Producer-Contract CPC-7), so a producer can tell what it owes
+## from the token alone. The reader refuses a `@3` short of one, naming the
+## member and the rule. It refuses an `@1`/`@2` short of one too, as it did
+## before `@3` existed: the published contract has no "not stated" form, and
+## inventing one is a separate design (operator ruling 2026-12-19).
+##
 ## ## The outcome partition is here because the gate needs it
 ##
 ## "Every untraced row carries a reason" is only checkable against a definition
@@ -44,12 +53,20 @@ import std/[json, strutils]
 
 const snapshotFormatJson = staticRead("../../../tools/chain/snapshot-format.json")
 
+const StatedFactMembers* = [
+  "provenance.recorder", "provenance.prestateStrategy",
+  "transactions[].cost", "transactions[].executions"]
+  ## §5.3's producer-stated facts, spelled as `mandatoryMembers` spells them.
+  ## Data-Contract.md §5.2a: required from `blocktracer/chain-snapshot@3` on.
+
 type
   SnapshotFormatPolicy* = object
     current*: string             ## the token a producer in this tree writes
     readable*: seq[string]       ## every token this build can read, in order
     mandatoryRefusalReason*: seq[string]
       ## the tokens on which `transactions[].refusalReason` is required
+    mandatoryStatedFacts*: seq[string]
+      ## the tokens on which §5.3's stated facts are required (`@3` on, CPC-7)
     traced*: seq[string]
     untraced*: seq[string]
     chainAbsent*: seq[string]
@@ -93,9 +110,24 @@ proc parseSnapshotFormat(): SnapshotFormatPolicy =
         "' has no `mandatoryMembers` entry. A token whose requirements are " &
         "unstated is a token whose gate cannot be written — state the empty " &
         "list deliberately.")
+    var listedFacts: seq[string]
     for m in members.getElems:
       if m.getStr == "transactions[].refusalReason":
         result.mandatoryRefusalReason.add tok
+      if m.getStr in StatedFactMembers:
+        listedFacts.add m.getStr
+    # THE FOUR FACTS ARE ONE SET. A token that required the recorder but not
+    # the execution partition would promise a snapshot whose trace addresses
+    # still could not be derived, so a policy listing some of them fails the
+    # BUILD — the producer half (`lib/snapshot-format.mjs`) refuses the same
+    # file for the same reason when it loads.
+    if listedFacts.len == StatedFactMembers.len:
+      result.mandatoryStatedFacts.add tok
+    elif listedFacts.len > 0:
+      raise newException(ValueError,
+        "tools/chain/snapshot-format.json: readable token '" & tok &
+        "' lists " & listedFacts.join(", ") & " of §5.3's stated facts and not " &
+        "the rest. The four are one set: list all of them or none.")
   let outcomes = doc{"outcomes"}
   if outcomes == nil or outcomes.kind != JObject:
     raise newException(ValueError,
@@ -147,6 +179,21 @@ proc snapshotRequiresRefusalReason*(token: string): bool =
   ## on `@2` an untraced row without one is refused, naming the row. A version
   ## whose only difference a reader does not act on is a label.
   token in SnapshotFormat.mandatoryRefusalReason
+
+proc snapshotRequiresStatedFacts*(token: string): bool =
+  ## Does this token PROMISE §5.3's stated facts — `provenance.recorder`
+  ## (`id`, `traceSchema`), `provenance.prestateStrategy`, `transactions[].cost`
+  ## and `transactions[].executions`?
+  ##
+  ## True from `@3` on (CPC-7). This is what the token promises, and the reader's
+  ## refusal on `@3` cites it. It is NOT whether an older snapshot short of a
+  ## fact is read: on `@1`/`@2` the reader refuses such a snapshot by name too,
+  ## as it always has (operator ruling 2026-12-19, q-20261219T015711-97a463),
+  ## because the published contract has no "not stated" form for any of the
+  ## four — a trace address cannot be derived without the recorder and the
+  ## execution selector, and the manifest's `prestateStrategy` and the facts'
+  ## `cost` and `executions` are required published members.
+  token in SnapshotFormat.mandatoryStatedFacts
 
 proc isKnownSnapshotOutcome*(outcome: string): bool =
   ## Is this outcome a member of ANY of the three populations?

@@ -159,7 +159,8 @@ import { isRefusalReason, isUntracedOutcome, memberForLegacyUntracedRow,
          storeWasAskedAndSaidNoBody, refuseBodyNotSoughtFromStore,
          refusalCounts, auditRefusals } from './lib/refusal.mjs';
 import { recountSnapshot, countsDisagreements } from './lib/recount.mjs';
-import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat } from './lib/snapshot-format.mjs';
+import { REFUSAL_REASON_FORMAT, assertReadableSnapshotFormat, requiresRefusalReason }
+  from './lib/snapshot-format.mjs';
 
 const args = process.argv.slice(2);
 const check = args.includes('--check');
@@ -281,8 +282,7 @@ let anyProblem = false;
 for (const path of paths) {
   const heldOut = migrateHeldOut ? null : heldOutReason(path);
   if (heldOut) {
-    console.log(`${path}\n  HELD OUT AT ${SNAPSHOT_FORMAT === 'blocktracer/chain-snapshot@2'
-      ? 'blocktracer/chain-snapshot@1' : 'its current token'} — not migrated, deliberately.\n`
+    console.log(`${path}\n  HELD OUT AT blocktracer/chain-snapshot@1 — not migrated, deliberately.\n`
       + `  ${heldOut}\n`
       + `  The reader's older-token path needs a subject in that shape to be checked `
       + `against; promoting it would leave the check with an empty population. Pass `
@@ -435,16 +435,24 @@ for (const path of paths) {
   // rather than overwritten (Data-Contract.md §3, §5.2). Overwriting it would be the one
   // thing §3 forbids outright — reading a schema you do not know and calling the result
   // yours.
+  //
+  // AND THE TOKEN IT STAMPS IS `@2`, NAMED, NOT `current`. `current` moved to `@3`, which
+  // adds §5.3's stated facts, and this tool establishes nothing about them — stamping
+  // `current` would have it claim a requirement it never checked, which is the very
+  // manufacturing of a claim the paragraph above refuses. So it promotes exactly the token
+  // whose one requirement it earns, and only FROM a token that does not already carry that
+  // requirement: an `@2` or `@3` file is left at its token, never moved down. `@2 -> @3` is
+  // `migrate-chain-facts.mjs`'s step, after it has checked the facts.
   assertReadableSnapshotFormat(snap.format, path);
   let promoted = '';
-  if (audit.problems.length === 0 && noReason.length === 0
-      && snap.format !== SNAPSHOT_FORMAT) {
-    promoted = `${snap.format} -> ${SNAPSHOT_FORMAT}`;
-    snap.format = SNAPSHOT_FORMAT;
+  const needsPromotion = !requiresRefusalReason(snap.format);
+  if (audit.problems.length === 0 && noReason.length === 0 && needsPromotion) {
+    promoted = `${snap.format} -> ${REFUSAL_REASON_FORMAT}`;
+    snap.format = REFUSAL_REASON_FORMAT;
     console.log(`  format: ${promoted} — every untraced row now carries a member, which is `
-      + `what ${SNAPSHOT_FORMAT} requires`);
-  } else if (snap.format !== SNAPSHOT_FORMAT) {
-    console.error(`  format: LEFT AT ${snap.format}. ${SNAPSHOT_FORMAT} requires a member on `
+      + `what ${REFUSAL_REASON_FORMAT} requires`);
+  } else if (needsPromotion) {
+    console.error(`  format: LEFT AT ${snap.format}. ${REFUSAL_REASON_FORMAT} requires a member on `
       + `every untraced row and this file does not yet meet that, so the token is not `
       + `stamped over it. Fix the rows above and re-run.`);
   }
