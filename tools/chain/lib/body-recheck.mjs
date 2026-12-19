@@ -114,22 +114,68 @@ export function storeBodyFetcher(base, storePath) {
  * `verify` is null when no runtime was given: then every store-body row fails, so the default is
  * refusal. Retained bytes are preferred; a row without them is fetched.
  */
-export async function assertStoreBodiesVerify(rows, { verify, readRetained = () => null, fetchBody = null, concurrency = 8 } = {}) {
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+
+/** JSON with object keys sorted at every level, so a row's digest does not depend on key order. */
+export function canonicalJson(v) {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+  if (v !== null && typeof v === 'object') {
+    return `{${Object.keys(v).filter((k) => v[k] !== undefined).sort()
+      .map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v);
+}
+/** The digest of a row as published: a changed outcome, fee or any other field is a changed row. */
+export const rowDigest = (row) => sha256(canonicalJson(row));
+
+/**
+ * The previous verified run's set, `{ txHash: { row, body } }`, or null. It is usable ONLY when
+ * that run's verifier is THIS verifier (same runtime rev and body_store.mjs sha256); anything
+ * missing, malformed or from another verifier is no set at all, and every row is verified.
+ */
+export function previousVerified(bodyVerifier, pin) {
+  if (!pin || !bodyVerifier || typeof bodyVerifier !== 'object') return null;
+  if (bodyVerifier.rev !== pin.rev || bodyVerifier.bodyStoreSha256 !== pin.bodyStoreSha256) return null;
+  const rows = bodyVerifier.rows;
+  if (!rows || typeof rows !== 'object' || Array.isArray(rows)) return null;
+  return rows;
+}
+
+/**
+ * Verify every store-body row's bytes; throw BodyRecheckMissing naming each that fails.
+ * `verify` null (no runtime) fails every such row, so the default is refusal. Retained bytes are
+ * preferred; a row without them is fetched.
+ *
+ * INCREMENTAL, ONLY AGAINST THE SAME VERIFIER: with `previous` (from previousVerified), a row is
+ * skipped only when the previous run recorded it with the SAME row digest and, where its bytes are
+ * retained here, the SAME body sha256. A retained body whose bytes differ is verified again; a row
+ * that changed in any field is verified again; a row the previous run did not record is verified.
+ * A row with no retained bytes is skipped on its row digest alone: it is byte-for-byte the row the
+ * previous run verified against the body it fetched then.
+ * Returns { checked, skipped, record }, `record` being this run's set for the next run.
+ */
+export async function assertStoreBodiesVerify(rows, { verify, readRetained = () => null, fetchBody = null, concurrency = 8, previous = null } = {}) {
   const todo = storeBodyRows(rows);
   const failures = [];
-  let next = 0;
+  const record = {};
+  let next = 0, checked = 0, skipped = 0;
   const worker = async () => {
     while (next < todo.length) {
       const r = todo[next++];
       if (verify === null || verify === undefined) { failures.push({ ...r, why: 'no verifier (no --runtime)' }); continue; }
+      const digest = rowDigest(r);
+      const prev = previous?.[r.txHash];
+      const known = prev && prev.row === digest;
       let bytes = readRetained(r.txHash);
+      if (known && bytes === null) { record[r.txHash] = prev; skipped++; continue; }
+      if (known && bytes !== null && sha256(bytes) === prev.body) { record[r.txHash] = prev; skipped++; continue; }
       if (bytes === null && fetchBody) bytes = await fetchBody(r.txHash);
       if (bytes === null) { failures.push({ ...r, why: 'body unavailable' }); continue; }
-      try { await verify(r.txHash, bytes); }
+      try { await verify(r.txHash, bytes); record[r.txHash] = { row: digest, body: sha256(bytes) }; checked++; }
       catch (err) { failures.push({ ...r, why: err?.outcome ?? err?.name ?? 'refused' }); }
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, concurrency) }, worker));
   if (failures.length) throw new BodyRecheckMissing(failures.sort((a, b) => a.blockNumber - b.blockNumber));
-  return todo.length;
+  return { checked, skipped, record };
 }
