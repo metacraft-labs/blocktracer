@@ -14,7 +14,7 @@ declare `meta.dat` schema version 3.** The canonical reader built from
 refuses anything else **by name**.
 
 **A CORRECTION, because the figure this campaign quotes is larger.**
-`CTFS-Reader-Revision-Rollout.milestones.org` CRR-4 says "51 of `blocktracer`'s 78 committed
+CRR-4 says "51 of `blocktracer`'s 78 committed
 containers are at container version 3 and 26 at version 4, and 77 of the 78 carry `meta.dat`
 schema 3". The shape of the finding is right and the population is not: there are **84 `.ct`
 paths on disk and 55 of them are tracked**, so a census by `find` counts 29 GENERATED

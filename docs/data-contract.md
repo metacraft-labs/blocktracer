@@ -1,16 +1,16 @@
 # The BlockTracer Data Contract — in-repo representation (M5b)
 
 This document records **how** this repository encodes the versioned data contract
-and **why**. The authoritative *definitions* live in `codetracer-specs`; this file
+and **why**. The authoritative *definitions* live in the private BlockTracer specifications; this file
 does not restate them, per the milestone-hygiene rule that a milestone references
 specs rather than acts as one.
 
-- Static-tree schema: `codetracer-specs/BlockTracer/Static-Site-Architecture.md`
+- Static-tree schema: the static-site architecture specification,
   §2 (object tree), §2.3 (the normative transaction schema), §2.3a (trace
   availability), §2.3b (the four-layer split), §2.9 (the Object-Class Registry).
-- Trace-manifest schema: `codetracer-specs/BlockTracer/Trace-Artifacts.md`
+- Trace-manifest schema: the trace-artifact specification,
   §3 (layout), §4 (manifest).
-- The seam itself: `codetracer-specs/BlockTracer/Data-Contract.md`.
+- The seam itself: the data-contract specification.
 
 ## The single contract version
 
