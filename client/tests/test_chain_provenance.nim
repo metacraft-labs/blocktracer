@@ -27,7 +27,7 @@
 ## `ingestSnapshot` — over the committed capture, so what is graded is the
 ## shipping path and not a lookalike.
 
-import std/[unittest, os, json, strutils, algorithm, options, sequtils, tables]
+import std/[unittest, os, osproc, json, strutils, algorithm, options, sequtils, tables]
 
 import ../src/ssr
 import ../src/reader
@@ -3595,7 +3595,9 @@ suite "13 — a transaction list says which transactions can be debugged fully":
     # The positive control for the negative claim: the strong state DOES make a
     # claim, and it is the one the chain can actually back.
     ck sourcesState(covAll) == "Sources available"
-    ck sourcesNote(covAll).contains("matches the code that ran on the chain")
+    ck sourcesNote(covAll).contains("bytecode, artifact hash and class ID match the chain")
+    # …and says, in the same note, what the chain does NOT back (SEC-962).
+    ck sourcesNote(covAll).contains("source text and debug information shown here are not checked against it")
 
   test "the single-publisher caveat is stated wherever it is true":
     # The residual weakness lives on its own axis and is not rounded away: on
@@ -3822,7 +3824,8 @@ suite "13 — a transaction list says which transactions can be debugged fully":
     ck not subject.positioned
     # The note leads with what the reader GETS, then says the source is real.
     ck sourcesNote(subject).contains("not its source code")
-    ck sourcesNote(subject).contains("matches what ran on the chain")
+    ck sourcesNote(subject).contains("bytecode, artifact hash and class ID match the chain")
+    ck sourcesNote(subject).contains("source text and debug information are not checked against it")
     # No surface claims the strong word — §9 owns `verified`.
     ck not sourcesNote(subject).toLowerAscii.contains("verified")
 
@@ -3945,8 +3948,75 @@ suite "13 — a transaction list says which transactions can be debugged fully":
     ck sourcesNote(unpositioned).contains("not its source code")
     ck not sourcesNote(positioned).contains("not its source code")
 
+  test "SEC-962: the tree patcher turns the previous wording into today's, byte for byte":
+    # The previous sourcesNote (a6aa34ee) for the two arms that changed, kept here verbatim, so the
+    # pages rendered with it (the Aztec openings) can be brought to today's wording without a
+    # re-render, and a patched page is exactly the page a fresh render writes.
+    proc previousNote(v: SourceCoverageView): string =
+      if v.state notin {scAll, scPartial}: return sourcesNote(v)
+      if not v.positioned:
+        result = "You will see the contract's instructions here, not its source " &
+                 "code. The source for this " &
+                 (if v.contracts == 1: "contract" else: "code") &
+                 " has been published and matches what ran on the chain"
+        if v.origins.len > 0: result.add " (from " & v.origins.join(", ") & ")"
+        result.add ", but this transaction was recorded before that could be checked, " &
+                   "so its steps are not linked to any source lines. Nothing here can " &
+                   "be re-recorded: Aztec stops serving a transaction's contents soon " &
+                   "after it settles."
+        return
+      result = sourcesNote(v).replace(
+        "The bytecode, artifact hash and class ID match the chain; the source text and " &
+        "debug information shown here are not checked against it.",
+        "It matches the code that ran on the chain.")
+    let views = [
+      SourceCoverageView(state: scAll, contracts: 2, resolved: 2, positioned: true,
+                         corroboration: scSingleDistributor, origins: @["npm"]),
+      SourceCoverageView(state: scPartial, contracts: 3, resolved: 1, positioned: true,
+                         corroboration: scNoClaim),
+      SourceCoverageView(state: scAll, contracts: 1, resolved: 1, positioned: true,
+                         corroboration: scCorroborated, origins: @["aztec-packages", "npm"]),
+      SourceCoverageView(state: scAll, contracts: 1, resolved: 1, positioned: false,
+                         corroboration: scSingleDistributor,
+                         origins: @["protocol-contracts@6.0.0", "npm"]),
+      SourceCoverageView(state: scAll, contracts: 3, resolved: 3, positioned: false,
+                         corroboration: scNoClaim),
+      SourceCoverageView(state: scPartial, contracts: 2, resolved: 1, positioned: false,
+                         corroboration: scSingleDistributor, origins: @["npm"]),
+      SourceCoverageView(state: scNone, contracts: 2, resolved: 0)]
+    # A page carries the note as text AND as a title attribute; the e-mail shield has already
+    # written an address-shaped `@` as `&#64;` in the openings.
+    proc page(note: string): string =
+      let n = note.replace("@", "&#64;")
+      "<p class=\"note\">" & n & "</p>\n<span title=\"" & n & "\">badge</span>\n"
+    let dir = getTempDir() / "sec962-reword-" & $getCurrentProcessId()
+    createDir(dir)
+    var list: seq[string]
+    for i, v in views:
+      writeFile(dir / ("p" & $i & ".html"), page(previousNote(v)))
+      list.add "p" & $i & ".html"
+    writeFile(dir / "list.txt", list.join("\n") & "\n")
+    let tool = currentSourcePath().parentDir / ".." / ".." / "tools" / "deploy" / "reword-sources.mjs"
+    let run = proc (extra: string): int =
+      execCmdEx("node " & quoteShell(tool) & " " & quoteShell(dir) & " " &
+                quoteShell(dir / "list.txt") & extra).exitCode
+    ck run(" --check") == 1                  # the previous wording is there to change
+    ck run("") == 0
+    for i, v in views:
+      ck readFile(dir / ("p" & $i & ".html")) == page(sourcesNote(v))
+    ck run(" --check") == 0                  # and nothing is left to change
+    # A previous sentence in a shape the rule does not know is refused, and nothing is written.
+    writeFile(dir / "odd.html", "<p>has been published and matches what ran on the chain; odd</p>")
+    writeFile(dir / "list.txt", "p0.html\nodd.html\n")
+    let p0 = readFile(dir / "p0.html")
+    ck run("") == 65
+    ck readFile(dir / "p0.html") == p0 and readFile(dir / "odd.html").contains("odd")
+    removeDir(dir)
+
   test "assertion count":
-    expectCount(138)
+    # 138, + 2 for the SEC-962 wording asserted in place of the previous one, + 12 for the
+    # patcher: 2 check-mode exits, 1 apply, 7 pages byte-equal to today's render, 2 for the refusal.
+    expectCount(138 + 2 + 12)
 
 # ───────────────────────────────────────────────────────────────────────────
 # SUITE 14 — ONE CHAIN, TWO RECORDERS, NEITHER MISFILED
