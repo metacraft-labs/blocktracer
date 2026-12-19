@@ -297,7 +297,14 @@ proc buildTree(dir: string; shape: TreeShape): tuple[dir, chain, tx: string] =
     contractModel.TraceSelection(chain: Chain, tx: tx, hasSingle: true,
                                  singleTrace: single).toJson)
 
-  let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema)
+  # The display decision (Trace-Artifacts.md §2.1a): the class's pointer is
+  # published below unless the source is unverified, and `eth` is not judged by
+  # the source-display rule, so a published pointer admits.
+  let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema,
+    deriveDisplayDecisionId(
+      if shape != tsUnverifiedSource:
+        @[(codeHash: codeHash, sourceBundleId: "sha1:" & repeat("ab", 20))]
+      else: @[]))
   if shape notin {tsExpiredWindow, tsStructurallyAbsent}:
     let sh = traceShards(tid)
     let adir = dir / "t" / sh.a / sh.b / tid
@@ -372,7 +379,7 @@ proc statusFor(dir, tx: string; probe: HostProbe): ReplayStatusUpdate =
   artifact.resolveAll(registry.session.val, txVm.view.val)
   capability.setArtifact(artifact.current.val)
   capability.setProbe(probe)
-  sources.setSubject(Chain, txVm.codeHashes.val)
+  sources.setSubject(registry.session.val, txVm.codeHashes.val)
   sources.loadAll(artifact.current.val.manifest, artifact.current.val.hasManifest)
   replayStatusFor(artifact.current.val, sources.results,
                   txVm.codeHashes.val.len, capability.capability.val)

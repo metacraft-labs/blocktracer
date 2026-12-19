@@ -75,11 +75,36 @@ direction, one source) is the additive way to add it without a second truth.
   name shards decode, place their terms correctly and carry provenance (§ D4–D6).
 
 The `traceArtifactId` is *derived* (not stored in the overlay), exactly as the
-browser derives it: `H(executionInputId ‖ recorder ‖ profile ‖ traceSchema)`.
-`executionInputId` comes from the immutable facts (`executions[].executionInputId`)
-and the profile and `traceSchema` from `/registry/chains.v1.json` — so the
-validator finds each artifact with **no lookup**, the same property the client
-relies on.
+browser derives it: `H(executionInputId ‖ recorder ‖ profile ‖ traceSchema ‖
+displayDecisionId)`. `executionInputId` comes from the immutable facts
+(`executions[].executionInputId`), the profile and `traceSchema` from
+`/registry/chains.v1.json`, and `displayDecisionId` from the
+`/src/{chain}/{codeHash}/current.json` pointers of the code hashes the transaction
+lists — so the validator finds each artifact with **no lookup**, the same property
+the client relies on.
+
+### The display decision is part of the address
+
+The objects beside a trace container (its manifest, position stream and call
+trace) depend on which contract classes' source may be shown, and every object
+under `/t/` is immutable. So which classes are shown is an input of the address
+(`artifactSchemaVersion` 2), computed by `deriveDisplayDecisionId` in
+`contract/ids.nim`:
+
+```
+displayDecisionId = "sha256:" ‖ lowercase-hex(SHA-256(UTF-8(
+    "blocktracer/display-decision/v1\n"
+    for each shown class, sorted bytewise by codeHash then sourceBundleId:
+        codeHash ‖ "\t" ‖ sourceBundleId ‖ "\n")))
+```
+
+`sourceBundleId` is the id the class's pointer names. With no class shown the
+preimage is the prefix alone. A changed decision is a new address; the objects at
+the old one are never rewritten, and a reader whose derived address answers 404
+shows the transaction without its trace rather than trying another address. The
+publisher uploads every `/t/` object before any `/src` pointer, so a pointer never
+names a decision whose trace is not there yet. The shared test vectors are in
+`tests/fixtures/display-decision-vectors.json`.
 
 ### The recorder term is per container, not per chain
 

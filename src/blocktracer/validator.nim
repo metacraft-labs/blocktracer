@@ -24,6 +24,7 @@ import ./publish/encoding
 import ./chain/refusal_reasons
 import ./chain/contract_rules
 import ./chain/source_display
+import ./chain/display_decision
 
 type
   ValidationFinding* = object
@@ -103,6 +104,10 @@ type
       ## to the class they ran in. Empty outside one.
     classWhyNotCache: Table[string, string]
       ## `classWhyNot` per `<chain>/<class>`, so each pointer is read once.
+    currentCodeHashes: seq[string]
+      ## The transaction being walked's code hashes, from its code edges, in order
+      ## and without repeats: the classes its display decision is made over
+      ## (`publishedDecisionId`). Empty outside one.
     # Entities reached during the current generation's walk, so the render layer
     # (entry pages) and the /idx/** search indices can be checked for completeness:
     # every walked entity MUST have a page and MUST be resolvable in the hash index.
@@ -253,6 +258,19 @@ proc classWhyNot(v: var Validator, chain, codeHash: string): string =
   result = pointerWhyNot(pointer, bundle, codeHash, chain in v.syntheticChains)
   v.classWhyNotCache[key] = result
 
+proc publishedDecisionId(v: var Validator, chain: string,
+                         codeHashes: openArray[string]): string =
+  ## `displayDecisionId` (Trace-Artifacts.md §2.1a) for a transaction with these
+  ## code hashes, from the published `/src` pointers alone, through the function
+  ## the client derives the address with (`display_decision.decisionFromPointers`).
+  ## `""` with a finding when the pointers cannot form one.
+  let d = decisionFromPointers(chain, codeHashes, v.chainInScope(chain),
+                               chain in v.syntheticChains, fileReader([v.root]))
+  if d.error.len > 0:
+    v.err("src/" & chain, "the source pointers of a transaction's classes cannot " &
+          "form a display decision: " & d.error)
+  d.id
+
 proc checkSourceDecision(v: var Validator, bundleRel, chain, codeHash: string,
                          bundle: JsonNode) =
   ## A bundle a manifest recommends, against the published class decision: the
@@ -374,8 +392,22 @@ proc checkEveryPublishedBundle(v: var Validator) =
       if classDir.kind != pcDir: continue
       for f in walkDir(classDir.path):
         if f.kind != pcFile or not f.path.endsWith(".json"): continue
-        if extractFilename(f.path) == "current.json": continue
         let rel = relativePath(f.path, v.root).replace('\\', '/')
+        if extractFilename(f.path) == "current.json":
+          # EVERY POINTER NAMES A PUBLISHED BUNDLE. A pointer is read for the
+          # display decision of every transaction that ran the class
+          # (Trace-Artifacts.md §2.1a), not only through a manifest, so a dangling
+          # one is a finding wherever it is.
+          let cur = v.loadJson(rel)
+          if cur == nil or cur.kind != JObject: continue
+          var bundleRel = cur{"bundle"}.getStr
+          let id = cur{"sourceBundleId"}.getStr
+          if bundleRel.len == 0 and id.len > 0:
+            bundleRel = "src" / chain / extractFilename(classDir.path) /
+                        id[id.find(':') + 1 .. ^1] & ".json"
+          if bundleRel.len > 0 and not fileExists(v.root / bundleRel):
+            v.err(rel, "pointer references a missing bundle: " & bundleRel)
+          continue
         let bundle = v.loadJson(rel)
         if bundle == nil: continue
         v.judgeBundle(rel, chain, bundle)
@@ -848,8 +880,25 @@ proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
       v.err(ctx, "no recorder to derive this trace's address from: the overlay " &
             "row names none and the chain registry pins none")
       return
+    # AND THE DISPLAY DECISION, from the `/src` pointers of the transaction's code
+    # hashes (Trace-Artifacts.md §2.1a). A trace written under any other decision,
+    # an earlier one included, is not at this address, and its absence here is the
+    # finding: the client derives this address and no other.
+    let decision = v.publishedDecisionId(chain, v.currentCodeHashes)
+    if decision.len == 0: return
     let tid = deriveTraceArtifactId(execInputId, rec{"id"}.getStr,
-      rec{"build"}.getStr, prof{"hash"}.getStr, reg{"traceSchema"}.getStr)
+      rec{"build"}.getStr, prof{"hash"}.getStr, reg{"traceSchema"}.getStr, decision)
+    let tsh = traceShards(tid)
+    let tdir = "t" / tsh.a / tsh.b / tid
+    if not fileExists(v.root / tdir / "manifest.json"):
+      var pointers: seq[string]
+      for cls in v.currentCodeHashes: pointers.add "src/" & chain & "/" & cls & "/current.json"
+      v.err(ctx, "no trace is published at " & tdir & ", the address derived from " &
+            "this execution, its recorder and the display decision " & decision &
+            " that the source pointers of the transaction's classes give (" &
+            (if pointers.len == 0: "it ran none" else: pointers.join(", ")) &
+            "; Trace-Artifacts.md §2.1a)")
+      return
     # -1 means the overlay did not advertise a size, which is legal; a size that
     # is present must be the truth.
     let overlayBytes = if "bytes" in t: t["bytes"].getInt else: -1
@@ -1001,12 +1050,14 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
   # frame and position checks the overlay walk below reaches. The display decision
   # itself is read from the `/src` pointers (`classWhyNot`), never from this object.
   v.currentClassOf = initTable[string, string]()
+  v.currentCodeHashes = @[]
   let edges = (if f != nil: f{"codeEdges"} else: nil)
   if edges != nil and edges.kind == JArray:
     for e in edges:
       let ad = e{"address"}.getStr.toLowerAscii
       let cls = e{"codeHash"}.getStr
       if ad.len > 0 and cls.len > 0: v.currentClassOf[ad] = cls
+      if cls.len > 0 and cls notin v.currentCodeHashes: v.currentCodeHashes.add cls
   # --- TraceSelection overlay (§2.3a/§2.3b) ---
   let orel = "d" / chain / "ts" / tsv / sh / txHash & ".json"
   let ov = v.loadJson(orel)

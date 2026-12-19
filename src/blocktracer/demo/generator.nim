@@ -15,6 +15,10 @@ import ./entrypages
 # the ingest does.
 import ../publish/encoding
 import ../contract/container_encoding
+# The display decision of a trace's address, read from the pointers this
+# generator publishes, by the function the client derives the address with.
+import ../chain/display_decision
+import ../chain/source_display
 
 type
   DemoConfig* = object
@@ -435,7 +439,8 @@ proc fixtureRecording(cfg: DemoConfig): Recording =
 
 proc writeArtifact(cfg: DemoConfig, rec: Recording, txHash, execInputId: string,
                    vs: ValidationStatus, strength: int, oracle: string,
-                   codeHash, sourceBundleId: string, truncated = false) =
+                   codeHash, sourceBundleId, displayDecisionId: string,
+                   truncated = false) =
   ## Emit `/t/{shard}/{shard}/{tid}/` — manifest.json + trace.ct — for one
   ## published execution. `traceArtifactId` is DERIVED (Trace-Artifacts §2.1), so
   ## the URL is exactly what the client (and the validator) compute independently.
@@ -451,7 +456,8 @@ proc writeArtifact(cfg: DemoConfig, rec: Recording, txHash, execInputId: string,
   ## txC already is — a published verdict over the same completed container.
   let r = recorderRef()
   let p = profileRef()
-  let tid = deriveTraceArtifactId(execInputId, r.id, r.build, p.hash, traceSchema)
+  let tid = deriveTraceArtifactId(execInputId, r.id, r.build, p.hash, traceSchema,
+                                  displayDecisionId)
   let sh = traceShards(tid)
   let dir = "t" / sh.a / sh.b / tid
   # Publish this transaction's finished producer output verbatim. Recording is
@@ -1082,9 +1088,22 @@ proc generate*(cfg: DemoConfig): int =
       var bundleId = ""
       if codeHash.len > 0 and files.len > 0:
         bundleId = cfg.writeSourceBundle(codeHash, files)
+      # THE DISPLAY DECISION, an input of the trace's address (Trace-Artifacts.md
+      # §2.1a), read back from the pointers just written for this transaction's
+      # code hashes, as the client reads it. This generation declares itself
+      # synthetic, so its fixture bundles are admitted where the rule judges the
+      # chain (`source_display.isSyntheticFixtureBundle`).
+      var hashes: seq[string]
+      for e in t.facts.codeEdges: hashes.add e.codeHash
+      let decision = decisionFromPointers(chain, hashes,
+        sourceDisplayInScope(chain, recorderId, @[]), true,
+        fileReader([cfg.outDir]))
+      if decision.error.len > 0:
+        raise newException(ValueError,
+          "cannot derive the display decision of " & t.hash & ": " & decision.error)
       for a in t.artifacts:
         cfg.writeArtifact(rec, t.hash, a.execInputId, a.vs, a.strength, a.oracle,
-                          codeHash, bundleId, a.truncated)
+                          codeHash, bundleId, decision.id, a.truncated)
     cfg.writeText(chain / "tx" / t.hash / "index.html",
                   renderTxPage(chain, t.hash, factsJson, st, ovJson))
     hashEntries.add HashEntry(encoding: identifierEncoding.encodingFor(KindTransaction),

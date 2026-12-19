@@ -3501,7 +3501,10 @@ suite "the validator judges every published source object against the decision":
         a["sourceShown"] = %true
         a["binding"] = %"pinned-package"
     writeFile(tp, tx.pretty & "\n")
-    ck sourceFindings(outDir).anyIt("that class is shown at the bytecode level" in it)
+    # The withheld class changes the display decision its pointer gives, so the
+    # trace written for the earlier decision is not at the address a reader now
+    # derives (Trace-Artifacts.md §2.1a): the finding names that address.
+    ck sourceFindings(outDir).anyIt("no trace is published at" in it)
 
   test "sourceLevel is claimed only while nothing the transaction executed is withheld":
     let r = ingestWith("v-sl", proc (d: string) =
@@ -3969,3 +3972,97 @@ suite "summary.json states the source-decision rule, and a delta inherits it":
 
   test "assertion count":
     expectCount(1 + 2 + 1)
+
+# ───────────────────────────────────────────────────────────────────────────
+# THE DISPLAY DECISION IS AN INPUT OF THE TRACE'S ADDRESS (Trace-Artifacts.md §2.1a).
+#
+# The position stream, the call trace and the manifest under `/t/` depend on which
+# classes' source may be shown, and every `/t/` object is immutable, so the ingest
+# addresses a trace under the decision its classes' `/src` pointers state. The same
+# decision gives the same address and the same bytes; a changed decision gives a new
+# address and leaves the objects at the old one as they were. The transaction objects
+# carry neither the decision nor the address, so they do not change with it.
+#
+# NO MOCKS: the real ingest over the committed capture, on real directories. FeeJuice
+# is withheld as committed and shown once `bindPinned` states its pinned release.
+
+proc filesUnder(root, sub: string): Table[string, string] =
+  ## Every file under `root/sub`, by its path relative to `root`, with its bytes.
+  if not dirExists(root / sub): return
+  for p in walkDirRec(root / sub):
+    result[relativePath(p, root)] = readFile(p)
+
+proc dirOf(outDir, tx: string): string =
+  ## The `/t/` directory, relative to `outDir`, of `tx`'s manifest.
+  for path in walkDirRec(outDir / "t"):
+    if path.extractFilename != "manifest.json": continue
+    if parseJson(readFile(path)){"tx"}.getStr == tx:
+      return relativePath(path.parentDir, outDir)
+  ""
+
+suite "the display decision addresses the trace: same decision, same bytes; new decision, new path":
+  asserted = 0
+
+  test "the trace is addressed under the decision the published pointers give":
+    let r = ingestWith("dd-addr", proc (d: string) = bindPinned(d))
+    defer: removeDir r.outDir
+    ck r.ok
+    let cur = parseJson(readFile(shownBundleDir(r.outDir) / "current.json"))
+    let (m, _) = shownManifest(r.outDir)
+    # FeeJuice is admitted and the second class the transaction ran is not, so the
+    # decision is the one pair (it is also the second shared vector's class).
+    let decision = deriveDisplayDecisionId(
+      [(codeHash: ShownClass, sourceBundleId: cur["sourceBundleId"].getStr)])
+    let reg = parseJson(readFile(r.outDir / "registry" / "chains.v1.json"))
+    let row = reg["chains"][ShownChain]
+    ck m["traceArtifactId"].getStr == deriveTraceArtifactId(
+      m["executionInputId"].getStr, m["recorder"]["id"].getStr,
+      m["recorder"]["build"].getStr, row["profile"]["hash"].getStr,
+      row["traceSchema"].getStr, decision)
+    ck validateTree(r.outDir).len == 0
+
+  test "the same decision gives the same address, and two ingests write identical /t/ trees":
+    let a = ingestWith("dd-same-a", proc (d: string) = bindPinned(d))
+    let b = ingestWith("dd-same-b", proc (d: string) = bindPinned(d))
+    defer:
+      removeDir a.outDir
+      removeDir b.outDir
+    ck a.ok and b.ok
+    ck dirOf(a.outDir, PositionedTx) == dirOf(b.outDir, PositionedTx)
+    ck filesUnder(a.outDir, "t") == filesUnder(b.outDir, "t")
+
+  test "a changed decision is a new path, and the old path's objects are untouched":
+    # The class withheld (as committed), then admitted, ingested into ONE tree: the
+    # second run writes its trace under the new decision's address and does not
+    # touch a byte under the old one.
+    let withheld = ingestWith("dd-moved", proc (d: string) = discard)
+    defer: removeDir withheld.outDir
+    ck withheld.ok
+    let oldDir = dirOf(withheld.outDir, PositionedTx)
+    ck oldDir.len > 0
+    let before = filesUnder(withheld.outDir, oldDir)
+    let txBefore = readFile(shownTxPath(withheld.outDir))
+    let inDir = tempOut("dd-moved-in")
+    defer: removeDir inDir
+    copyCapture(inDir)
+    bindPinned(inDir)
+    discard ingestSnapshot(IngestConfig(outDir: withheld.outDir, snapshotDir: inDir,
+                                        generation: "2", scope: isFull))
+    # Both traces of the transaction are in the tree now.
+    var dirs: seq[string]
+    for path in walkDirRec(withheld.outDir / "t"):
+      if path.extractFilename == "manifest.json" and
+         parseJson(readFile(path)){"tx"}.getStr == PositionedTx:
+        dirs.add relativePath(path.parentDir, withheld.outDir)
+    ck dirs.len == 2
+    ck oldDir in dirs
+    ck filesUnder(withheld.outDir, oldDir) == before
+    var moved = ""
+    for d in dirs:
+      if d != oldDir: moved = d
+    ck moved.len > 0 and filesUnder(withheld.outDir, moved) != before
+    # The transaction object is the same bytes under either decision.
+    ck readFile(shownTxPath(withheld.outDir)) == txBefore
+
+  test "assertion count":
+    expectCount(3 + 3 + 7)

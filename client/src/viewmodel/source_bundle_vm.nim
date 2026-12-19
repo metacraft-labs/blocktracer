@@ -44,7 +44,6 @@ import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
-import blocktracer/chain/source_display  # whether the rule judges a chain (SEC-962)
 import ./replay_status
 
 type
@@ -56,8 +55,7 @@ type
     judged*: bool
       ## Whether the source-display rule judges the subject's chain, so every bundle
       ## is resolved through the class's pointer (`resolveDisplayedSourceBundle`).
-      ## Set by `setSubject`: from the session when one is given, otherwise from the
-      ## slug alone, which judges every chain the table names by slug.
+      ## Set by `setSubject`, from the session.
     synthetic*: bool
       ## Whether the subject's generation declares itself synthetic (the demo
       ## fixture exemption's half).
@@ -87,29 +85,33 @@ type
       ## "someone published the wrong source" are different things to tell a
       ## user and only the second is a signal about the tree.
 
-proc setSubject*(vm: SourceBundleVM; chain: string; hashes: seq[string];
-                 judged = sourceDisplayInScope(chain, "", []);
-                 synthetic = false) =
-  ## Point the VM at a new transaction's code hashes.
+proc setSubject*(vm: SourceBundleVM; s: ChainSession; hashes: seq[string]) =
+  ## Point the VM at a new transaction's code hashes, on the chain `s` is a
+  ## session of.
+  ##
+  ## Whether the source-display rule judges the chain, and whether its generation
+  ## declares itself synthetic, are read from the session
+  ## (`sourceDisplayJudges`, `syntheticGeneration`): the slug, the instruction set
+  ## the registry row declares and the recorder it pins all count, as they do for
+  ## every other reader. There is deliberately no form that takes a chain slug
+  ## alone, because a slug alone cannot see a chain judged by its instruction set
+  ## or its recorder.
   ##
   ## The cache survives a change of subject *within a chain* — that is the
   ## whole point of keying by code hash — and is dropped when the chain
   ## changes, because a code hash is only unique within one chain's namespace
   ## (`/src/{chain}/{codeHash}/`).
+  let judged = sourceDisplayJudges(s)
+  let synthetic = syntheticGeneration(s)
   # One update: the new subject is never shown with the previous chain's
   # cache or the previous transaction's hashes.
   batch proc() =
-    if vm.chain.val != chain or vm.judged != judged or vm.synthetic != synthetic:
+    if vm.chain.val != s.chain or vm.judged != judged or vm.synthetic != synthetic:
       vm.bundles.val = initTable[string, BundleResult]()
-      vm.chain.val = chain
+      vm.chain.val = s.chain
     vm.judged = judged
     vm.synthetic = synthetic
     vm.codeHashes.val = hashes
-
-proc setSubject*(vm: SourceBundleVM; s: ChainSession; hashes: seq[string]) =
-  ## `setSubject` with the rule's scope and the synthetic declaration read from the
-  ## chain's session.
-  vm.setSubject(s.chain, hashes, sourceDisplayJudges(s), syntheticGeneration(s))
 
 proc loadFor*(vm: SourceBundleVM; hash: string;
               manifest: TraceManifest; hasManifest: bool) =

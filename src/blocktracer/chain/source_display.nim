@@ -519,6 +519,25 @@ proc pointerWhyNot*(pointer, bundle: JsonNode, codeHash: string,
   if syntheticGeneration and isSyntheticFixtureBundle(bundle): return ""
   sourceLevelWhyNot(publishedBundleBinding(bundle))
 
+proc admittedBundleId*(pointer, bundle: JsonNode, codeHash: string,
+                       judged, syntheticGeneration: bool): string =
+  ## The `sourceBundleId` a class contributes to its transaction's display decision
+  ## (Trace-Artifacts.md §2.1a), or `""` when the class is not admitted.
+  ##
+  ## Read from the published pointer, the same object a reader follows to show the
+  ## class's source, so the producer, the validator and the client agree on one
+  ## answer. Where the rule judges the chain (`judged`), the pointer and its bundle
+  ## must allow source-level display (`pointerWhyNot`). Outside the rule's scope a
+  ## class with a published pointer is admitted, and `bundle` is not consulted.
+  ## A pointer that names no `sourceBundleId` admits nothing: the id is the value
+  ## the decision is made of.
+  if pointer == nil or pointer.kind != JObject: return ""
+  let id = pointer{"sourceBundleId"}.getStr
+  if id.len == 0: return ""
+  if judged and pointerWhyNot(pointer, bundle, codeHash, syntheticGeneration).len > 0:
+    return ""
+  id
+
 proc keepClassPositions*(pathIdCol, lineCol, columnCol, paths: JsonNode,
                          filesOf: Table[string, Table[string, string]],
                          stepClass: openArray[string],

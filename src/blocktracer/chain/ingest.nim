@@ -100,6 +100,7 @@ import ./snapshot_format
 import ./contract_rules
 import ./source_display
 import ./rebuild_records
+import ./display_decision
 
 const MonthNames = ["January", "February", "March", "April", "May", "June",
                     "July", "August", "September", "October", "November",
@@ -506,6 +507,23 @@ proc writeSourceBundle(cfg: IngestConfig, chain, codeHash, provider, language: s
     %*{"chain": chain, "codeHash": codeHash, "sourceBundleId": bundleId,
        "bundle": rel})
   bundleId
+
+proc publishedDecisionId(cfg: IngestConfig, chain: string,
+                         edges: openArray[CodeEdge], judged: bool): string =
+  ## `displayDecisionId` (Trace-Artifacts.md §2.1a) for a transaction whose code
+  ## edges are `edges`, from the `/src` pointers as the tree will serve them (this
+  ## run's output, then a delta's base), through the function the client derives
+  ## the address with (`display_decision.decisionFromPointers`). A pointer this
+  ## run cannot read is refused: the trace's address would be a guess.
+  var hashes: seq[string]
+  for e in edges: hashes.add e.codeHash
+  let d = decisionFromPointers(chain, hashes, judged, false,
+                               fileReader([cfg.outDir, cfg.baseDir]))
+  if d.error.len > 0:
+    raise newException(ValueError,
+      "cannot derive the display decision of a trace in chain '" & chain & "': " &
+      d.error & " (Trace-Artifacts.md §2.1a)")
+  d.id
 
 proc publishedProvenanceKind*(outDir, slug: string): string =
   ## What has already been published under `slug` in this tree, or "" for nothing.
@@ -1905,6 +1923,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # transactions the curated window drops. Those are two different sets, and only
   # one of them is checkable against the tree it describes.
   var recorderInventory = initTable[string, RecorderRef]()
+  # THE DISPLAY DECISION EACH PUBLISHED TRACE WAS ADDRESSED UNDER, with the code
+  # edges it was computed from, so the decision can be checked again once every
+  # transaction's pointers are written (after the loop below).
+  var decisionOfTrace: seq[tuple[tx: string, edges: seq[CodeEdge], id: string]]
   # Delta mode's view of what the base generation lists, and the per-epoch
   # transaction states the loop below collects (M1/M2; see `IngestConfig.baseDir`).
   let baseShards = cfg.baseListing(chain)
@@ -2772,10 +2794,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       inc totalContainerBytes, t["containerBytes"].getInt
 
       # ---- the artifact: manifest + the real container --------------------
-      let tid = deriveTraceArtifactId(execInputId, txRRef.id, txRRef.build,
-                                      pRef.hash, traceSchema)
-      let shards = traceShards(tid)
-      let dir = "t" / shards.a / shards.b / tid
+      # Its address is derived below, after the source bundles: the display
+      # decision is one of its inputs (Trace-Artifacts.md §2.1a).
       let ctBytes = readFile(cfg.snapshotDir / t["container"].getStr)
       if ctBytes.len == 0:
         raise newException(ValueError,
@@ -2843,7 +2863,6 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         raise newException(ValueError,
           "cannot publish the container for " & shortHash(txHash) & ": " & encoded.why)
       let storedCt = encoded.data
-      cfg.writeBytes(dir / "trace.ct", storedCt)
 
       # ---- the source bundles, when the recording measured itself as source
       # level ---------------------------------------------------------------
@@ -3113,6 +3132,30 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
             bundleLanguages.add bundleLang
           bundles[codeHash] = %cfg.writeSourceBundle(
             chain, codeHash, b{"origin"}.getStr, bundleLang, files, attestation)
+
+      # ---- THE DISPLAY DECISION, AND FROM IT THE ARTIFACT'S ADDRESS ----------
+      #
+      # The position stream, the call trace and the manifest written below depend
+      # on which classes' source may be shown, and every object under `/t/` is
+      # immutable, so the decision is an input of `traceArtifactId`
+      # (Trace-Artifacts.md §2.1a): a changed decision is a new address, and the
+      # objects at the old one are never rewritten.
+      #
+      # IT IS READ FROM THE PUBLISHED POINTERS, as the client reads it. The client
+      # derives the address from the `/src` pointers of the code hashes the
+      # transaction object lists, so the producer asks the same question of the
+      # same objects (`publishedDecisionId`), now that this transaction's bundles
+      # and pointers are written. The publisher uploads every `/t/` object before
+      # any `/src` pointer (`publisher.rankOf`), so a pointer never names a
+      # decision whose trace objects are not yet there.
+      let displayDecisionId = cfg.publishedDecisionId(chain, codeEdges,
+                                                      captureInScope)
+      decisionOfTrace.add (tx: txHash, edges: codeEdges, id: displayDecisionId)
+      let tid = deriveTraceArtifactId(execInputId, txRRef.id, txRRef.build,
+                                      pRef.hash, traceSchema, displayDecisionId)
+      let shards = traceShards(tid)
+      let dir = "t" / shards.a / shards.b / tid
+      cfg.writeBytes(dir / "trace.ct", storedCt)
 
 
       # ---- the recording's own program counters -----------------------------
@@ -3920,6 +3963,29 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     profile.vm = declaredVm
   elif isaTokens.len == 1:
     profile.vm = ChainVmIdentity(stated: true, instructionSet: isaTokens[0])
+
+  # EVERY TRACE IS AT THE ADDRESS ITS POINTERS GIVE, as a reader will derive it. A
+  # trace is addressed under the display decision its transaction's `/src` pointers
+  # stated when it was written. Two things can move that answer before the tree is
+  # read: a later transaction of the same capture publishing a different bundle for
+  # one of its classes, and the registry row this ingest now writes, whose recorder
+  # and instruction set decide whether the source-display rule judges the chain for
+  # every reader. So every decision is computed again here, from the final pointers
+  # and under the published row's scope, and a trace whose address would not be
+  # found is refused before the chain's pointer moves (Trace-Artifacts.md §2.1a).
+  let publishedJudged = sourceDisplayInScope(chain, rRef.id,
+    (if profile.vm.stated: @[profile.vm.instructionSet] else: @[]))
+  for d in decisionOfTrace:
+    let now = cfg.publishedDecisionId(chain, d.edges, publishedJudged)
+    if now != d.id:
+      raise newException(ValueError,
+        "the trace of transaction " & d.tx & " in " & snapPath & " was addressed " &
+        "under display decision " & d.id & ", and the published source pointers " &
+        "and registry row now give " & now & ": either a later transaction of this " &
+        "capture published a different source bundle for one of its classes, or " &
+        "the chain's published instruction set brings it under the source-display " &
+        "rule the capture did not declare. Its trace would not be found at the " &
+        "address a reader derives (Trace-Artifacts.md §2.1a).")
   row.mergeChainProfile(profile)
   reg["chains"][chain] = row
   cfg.writeJson(regRel, reg)

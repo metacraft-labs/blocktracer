@@ -39,6 +39,7 @@ import ../src/components/tables
 import ../src/components/debugger as dbgc
 import blocktracer/demo/generator
 import blocktracer/chain/source_display  # BytecodeFrameName (suite 21)
+import blocktracer/chain/display_decision  # the trace address's decision (suite 21)
 import bound_capture
 import blocktracer/chain/ingest
 # Suite 12 asserts the published bundles against the SHIPPING validator rather
@@ -5714,6 +5715,38 @@ proc unbindPublishedBundle(outDir: string) =
     b["debug"].delete("pin")
     writeFile(f, b.pretty & "\n")
 
+proc readdressTrace(outDir: string) =
+  ## Copy the transaction's published trace objects, unchanged, to the address the
+  ## published pointers now give (Trace-Artifacts.md §2.1a), as a producer that
+  ## wrote a shown class's frames under a decision that withholds it would. A reader
+  ## derives that address and no other, so without this the edited tree has no trace
+  ## where the reader looks, and the reader's own stripping would never be reached.
+  let reg = parseJson(readFile(outDir / "registry" / "chains.v1.json"))["chains"][GateChain]
+  let isa = reg{"vm"}{"instructionSet"}.getStr
+  let judged = sourceDisplayInScope(GateChain, reg["recorder"]["id"].getStr,
+                                    (if isa.len > 0: @[isa] else: @[]))
+  var hashes: seq[string]
+  for e in parseJson(readFile(publishedTxFile(outDir)))["codeEdges"]:
+    hashes.add e["codeHash"].getStr
+  let decision = decisionFromPointers(GateChain, hashes, judged, false,
+                                      fileReader([outDir]))
+  doAssert decision.error.len == 0, decision.error
+  for mp in walkDirRec(outDir / "t"):
+    if mp.extractFilename != "manifest.json": continue
+    var m = parseJson(readFile(mp))
+    if m["tx"].getStr != GateTx: continue
+    let tid = deriveTraceArtifactId(m["executionInputId"].getStr,
+      m["recorder"]["id"].getStr, m["recorder"]["build"].getStr,
+      reg["profile"]["hash"].getStr, reg["traceSchema"].getStr, decision.id)
+    let sh = traceShards(tid)
+    let dst = outDir / "t" / sh.a / sh.b / tid
+    if dst == mp.parentDir: return
+    copyDir(mp.parentDir, dst)
+    m["traceArtifactId"] = %tid
+    writeFile(dst / "manifest.json", m.pretty & "\n")
+    return
+  doAssert false, "no published trace for " & GateTx
+
 suite "21 — the source pane reads the class decision":
   asserted = 0
 
@@ -5756,6 +5789,7 @@ suite "21 — the source pane reads the class decision":
     let outDir = gateTree("older", bound = true)
     defer: removeDir outDir
     unbindPublishedBundle(outDir)
+    readdressTrace(outDir)
     ck noirDocuments(outDir) == 0
     let frames = gateFrameNames(outDir)
     ck "FeeJuice::public_dispatch" notin frames
@@ -5772,6 +5806,7 @@ suite "21 — the source pane reads the class decision":
     var tx = parseJson(readFile(p))
     tx["codeEdges"] = newJArray()
     writeFile(p, tx.pretty & "\n")
+    readdressTrace(outDir)
     let frames = gateFrameNames(outDir)
     ck "FeeJuice::public_dispatch" notin frames
     ck BytecodeFrameName in frames

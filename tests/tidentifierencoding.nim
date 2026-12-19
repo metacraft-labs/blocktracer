@@ -515,10 +515,12 @@ suite "the additive rule: an older client reads it and behaves identically":
     #    nothing but the registry they came from.
     let newTid = deriveTraceArtifactId("exec-1", newPin.recorder.id,
                                        newPin.recorder.build,
-                                       newPin.profile.hash, newPin.traceSchema)
+                                       newPin.profile.hash, newPin.traceSchema,
+        deriveDisplayDecisionId([]))
     let oldTid = deriveTraceArtifactId("exec-1", oldPin.recorder.id,
                                        oldPin.recorder.build,
-                                       oldPin.profile.hash, oldPin.traceSchema)
+                                       oldPin.profile.hash, oldPin.traceSchema,
+        deriveDisplayDecisionId([]))
     ck newTid == oldTid
     ck newTid.len > 0
 
@@ -576,7 +578,8 @@ suite "the additive rule: an older client reads it and behaves identically":
     let beforeTid = deriveTraceArtifactId("exec-1", before.recorder.id,
                                           before.recorder.build,
                                           before.profile.hash,
-                                          before.traceSchema)
+                                          before.traceSchema,
+        deriveDisplayDecisionId([]))
     var reg = rawRegistry(tree)
     reg["chains"][slug]["traceSchema"] = %"ctfs/v99"
     writeRegistry(tree, reg)
@@ -584,7 +587,8 @@ suite "the additive rule: an older client reads it and behaves identically":
     ck after.traceSchema == "ctfs/v99"
     let afterTid = deriveTraceArtifactId("exec-1", after.recorder.id,
                                          after.recorder.build,
-                                         after.profile.hash, after.traceSchema)
+                                         after.profile.hash, after.traceSchema,
+        deriveDisplayDecisionId([]))
     ck afterTid != beforeTid
     removeDir tree
 

@@ -38,6 +38,8 @@ import ./session
 # The one source-display rule, shared with the producer and the validator. It reads
 # a data table at compile time and imports nothing but the standard library.
 import ../blocktracer/chain/source_display
+import ../blocktracer/chain/display_decision   # the trace address's display decision
+export DisplayDecision, DisplayDecisionPair
 
 type
   BundleSource* = enum
@@ -256,3 +258,32 @@ proc codeHashes*(facts: TransactionFacts): seq[string] =
   for e in facts.codeEdges:
     if e.codeHash.len > 0 and e.codeHash notin result:
       result.add e.codeHash
+
+# ── THE DISPLAY DECISION, FOR THE TRACE'S ADDRESS (Trace-Artifacts.md §2.1a) ──
+#
+# The objects beside a trace container depend on which classes' source may be
+# shown, so that decision is an input of `traceArtifactId`. The client computes it
+# from the pointers this module already reads to show source: one per code hash the
+# transaction references, and, where the rule judges the chain, the bundle each
+# names. They are fetched before the trace, and nothing else is.
+
+proc storeReader(store: ObjectStore): PublishedRead =
+  ## `decisionFromPointers`' reader over the object store.
+  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string] =
+    let r = store.getJson(rel)
+    (r.found, r.node, r.error)
+
+proc displayDecisionFor*(store: ObjectStore, chain: string,
+                         codeHashes: openArray[string],
+                         judged, syntheticGeneration: bool): DisplayDecision =
+  ## The display decision over `codeHashes`, from their published pointers, by
+  ## the function the producers and the validator use.
+  decisionFromPointers(chain, codeHashes, judged, syntheticGeneration,
+                       storeReader(store))
+
+proc displayDecisionFor*(store: ObjectStore, s: ChainSession,
+                         facts: TransactionFacts): DisplayDecision =
+  ## The same for one transaction, over its code edges (`codeHashes`), with the
+  ## rule's scope and the synthetic declaration read from the session.
+  displayDecisionFor(store, s.chain, codeHashes(facts), sourceDisplayJudges(s),
+                     syntheticGeneration(s))

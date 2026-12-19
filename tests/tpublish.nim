@@ -1175,3 +1175,44 @@ suite "throughput — the bulk transfer's concurrency is set, never imposed":
 
   if saved.len > 0: putEnv("AWS_CONFIG_FILE", saved) else: delEnv("AWS_CONFIG_FILE")
   if savedProfile.len > 0: putEnv("AWS_PROFILE", savedProfile) else: delEnv("AWS_PROFILE")
+
+# ---------------------------------------------------------------------------
+# THE TRACE OBJECTS GO UP BEFORE THE SOURCE POINTERS (Trace-Artifacts.md §2.1a).
+#
+# A reader derives a trace's address from the `/src` pointers of the classes the
+# transaction ran, so a pointer must never name a display decision whose `/t/`
+# objects are not yet in the store. The publisher's rank order is what makes that
+# true: every `/t/` object ranks below every `/src/**/current.json`. The store
+# below is the real local backend with the order of its writes recorded; nothing
+# about the publish is stood in for.
+# ---------------------------------------------------------------------------
+
+type OrderStore = ref object of LocalObjectStore
+  writes: seq[string]   ## every key written, in the order it was written
+
+method put(s: OrderStore, key, data: string) =
+  s.writes.add key
+  procCall put(LocalObjectStore(s), key, data)
+
+suite "§2.1a — a generation uploads its trace objects before it moves a source pointer":
+  test "by rank: every /t/ object class sorts before a source pointer":
+    let pointer = rankOf(classOf("src/demo/0x01/current.json"))
+    for k in ["t/ab/cd/abcd/trace.ct", "t/ab/cd/abcd/manifest.json",
+              "t/ab/cd/abcd/positions.json", "t/ab/cd/abcd/calltrace.json",
+              "t/ab/cd/abcd/instructions.json"]:
+      check rankOf(classOf(k)) < pointer
+
+  test "in a real publish, no source pointer is written before the last /t/ object":
+    let tree = tmp("order-tree")
+    genGen1(tree, seed)
+    let store = OrderStore(root: tmp("order-store"))
+    discard publishTree(store, tree, defaultOptions())
+    var lastTrace = -1
+    var firstPointer = high(int)
+    for i, k in store.writes:
+      if k.startsWith("t/"): lastTrace = i
+      if k.startsWith("src/") and k.endsWith("/current.json"):
+        firstPointer = min(firstPointer, i)
+    check lastTrace >= 0
+    check firstPointer < high(int)
+    check lastTrace < firstPointer

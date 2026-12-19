@@ -646,12 +646,6 @@ proc buildEvmTree(dir: string): tuple[chain, tx, blk, codeHash, bundleId: string
       validation: ValidationSummary(status: vsMatch, strength: 2)))
   writeJsonNl(dir / "d" / chain / "ts" / "1" / shardKeyFor("hex", tx) / tx & ".json", ov.toJson)
 
-  let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema)
-  let sh = traceShards(tid)
-  let adir = dir / "t" / sh.a / sh.b / tid
-  createDir adir
-  let bytes = readFile(Fixture)
-  writeFile(adir / "trace.ct", bytes)
   # This producer publishes its source bundle too (Source-Resolution.md §5), so
   # the second tree exercises the same manifest -> bundle edge the demo tree does.
   let evmBundle = %*{
@@ -670,6 +664,16 @@ proc buildEvmTree(dir: string): tuple[chain, tx, blk, codeHash, bundleId: string
   writeJsonNl(dir / "src" / chain / codeHash / "current.json",
     %*{"chain": chain, "codeHash": codeHash, "sourceBundleId": bundleId,
        "bundle": bundleRel})
+  # The display decision (Trace-Artifacts.md §2.1a): the one class this
+  # transaction ran has the pointer written above, and `eth` is not judged by the
+  # source-display rule, so that pointer admits it.
+  let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema,
+    deriveDisplayDecisionId([(codeHash: codeHash, sourceBundleId: bundleId)]))
+  let sh = traceShards(tid)
+  let adir = dir / "t" / sh.a / sh.b / tid
+  createDir adir
+  let bytes = readFile(Fixture)
+  writeFile(adir / "trace.ct", bytes)
   let manifest = contractModel.TraceManifest(schema: ContractVersion,
     traceArtifactId: tid, executionInputId: execId, chain: chain, tx: tx,
     recorder: RecorderRef(id: recId, build: recBuild, version: recVer),

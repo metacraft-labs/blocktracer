@@ -212,7 +212,15 @@ proc buildTree(dir: string; o: TreeOpts): Tree =
   writeJsonNl(dir / "d" / chain / "ts" / "1" / shardKeyFor("hex", tx) / tx & ".json",
               ov.toJson)
 
-  let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema)
+  # The display decision (Trace-Artifacts.md §2.1a): the one class's pointer is
+  # published below exactly when `bundlePublished`, and neither chain this fixture
+  # builds is judged by the source-display rule, so a published pointer admits.
+  let decisionPairs =
+    if o.codeEdges and o.bundlePublished:
+      @[(codeHash: codeHash, sourceBundleId: "sha1:" & repeat("ab", 20))]
+    else: @[]
+  let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema,
+                                  deriveDisplayDecisionId(decisionPairs))
   if o.publishManifest:
     let sh = traceShards(tid)
     let adir = dir / "t" / sh.a / sh.b / tid
@@ -342,7 +350,7 @@ proc loadTx(l: Layer; t: Tree) =
     l.divergence.setTrace(l.artifact.current.val)
     l.capability.setArtifact(l.artifact.current.val)
     l.job.startedFromTrace(l.artifact.current.val)
-    l.sources.setSubject(t.chain, l.tx.codeHashes.val)
+    l.sources.setSubject(l.registry.session.val, l.tx.codeHashes.val)
     l.sources.loadAll(l.artifact.current.val.manifest,
                       l.artifact.current.val.hasManifest)
 
@@ -1880,9 +1888,9 @@ suite "M12 — SourceBundleVM: per code hash, refused when mismatched":
     let l = openTree(t)
     l.loadTx(t)
     check l.sources.bundles.val.len == 1
-    l.sources.setSubject(t.chain, @[t.codeHash])
+    l.sources.setSubject(l.registry.session.val, @[t.codeHash])
     check l.sources.bundles.val.len == 1     # same chain, cache kept
-    l.sources.setSubject("other", @[t.codeHash])
+    l.sources.setSubject(ChainSession(chain: "other"), @[t.codeHash])
     check l.sources.bundles.val.len == 0     # different namespace
 
 # ===========================================================================
@@ -2398,14 +2406,14 @@ suite "ViewModel actions apply as one update":
     proc frame(): (string, int, int, int) =
       (vm.chain.val, vm.codeHashes.val.len, vm.bundles.val.len,
        vm.fetchCount.val)
-    vm.setSubject(t.chain, l.tx.codeHashes.val)
+    vm.setSubject(l.registry.session.val, l.tx.codeHashes.val)
     let manifest = l.artifact.current.val.manifest
     let fetched = framesDuring(frame,
       proc() = vm.loadFor(t.codeHash, manifest, true))
     checkWhole(fetched)
     check fetched.after[3] == 1
     checkWhole(framesDuring(frame,
-      proc() = vm.setSubject("other", @["0x" & repeat("7", 40)])))
+      proc() = vm.setSubject(ChainSession(chain: "other"), @["0x" & repeat("7", 40)])))
 
   test "DeliveryMonitor: a read is counted together with its outcome":
     let m = newDeliveryMonitor()
@@ -2482,7 +2490,7 @@ suite "ViewModel actions apply as one update":
     let l = openTree(t)
     l.loadTx(t)
     let vm = createSourceBundleVM(l.store)
-    vm.setSubject(t.chain, @[t.codeHash, "0x" & repeat("8", 40)])
+    vm.setSubject(l.registry.session.val, @[t.codeHash, "0x" & repeat("8", 40)])
     let current = l.artifact.current.val
     let r = framesDuring(
       proc(): (int, int) = (vm.bundles.val.len, vm.fetchCount.val),
@@ -2518,7 +2526,7 @@ suite "SEC-962 — SourceBundleVM shows a class's source only from its pointer":
   test "a judged chain's unbound bundle is not loaded, even when recommended":
     let id = publishUnbound("aztec-vm-test")
     let vm = createSourceBundleVM(localTree(dir))
-    vm.setSubject("aztec-vm-test", @[cls])
+    vm.setSubject(ChainSession(chain: "aztec-vm-test"), @[cls])
     vm.loadFor(cls, TraceManifest(sourceBundles: %*{cls: id}), true)
     check vm.bundleFor(cls).outcome == boNotPublished
     check vm.bundleFor(cls).reason == BytecodeLevelReason
@@ -2527,6 +2535,112 @@ suite "SEC-962 — SourceBundleVM shows a class's source only from its pointer":
   test "CONTROL: the same bundle on a chain the rule does not judge loads":
     let id = publishUnbound("plain-vm-test")
     let vm = createSourceBundleVM(localTree(dir))
-    vm.setSubject("plain-vm-test", @[cls])
+    vm.setSubject(ChainSession(chain: "plain-vm-test"), @[cls])
     vm.loadFor(cls, TraceManifest(sourceBundles: %*{cls: id}), true)
     check vm.bundleFor(cls).outcome == boLoaded
+
+  test "a chain judged by its declared instruction set or its pinned recorder is judged, whatever its slug":
+    # The slug alone does not decide scope: the registry row's instruction set and
+    # the recorder it pins count too (`sourceDisplayJudges`), as they do for every
+    # other reader of the chain.
+    let id = publishUnbound("plain-vm-test")
+    var byIsa = ChainSession(chain: "plain-vm-test")
+    byIsa.profile.vm.stated = true
+    byIsa.profile.vm.instructionSet = "aztec-avm"
+    var byRecorder = ChainSession(chain: "plain-vm-test", hasPin: true)
+    byRecorder.pin.recorder.id = "aztec-avm"
+    for s in [byIsa, byRecorder]:
+      let vm = createSourceBundleVM(localTree(dir))
+      vm.setSubject(s, @[cls])
+      check vm.judged
+      vm.loadFor(cls, TraceManifest(sourceBundles: %*{cls: id}), true)
+      check vm.bundleFor(cls).outcome == boNotPublished
+      check vm.bundleFor(cls).reason == BytecodeLevelReason
+
+# ===========================================================================
+# SEC-962: the display decision is an input of the trace's address
+#
+# Trace-Artifacts.md §2.1a. The client computes `displayDecisionId` from the `/src`
+# pointers of the transaction's code hashes, before it fetches the trace, and
+# derives the trace's address from it. The vectors are the shared fixture the
+# producer's tests read too (tests/fixtures/display-decision-vectors.json), driven
+# here through the client's own path: pointers in a real directory, read by the
+# SDK. No mocks: the one wrapper below records the paths a page requests, over the
+# same file-backed transport `openTree` uses.
+# ===========================================================================
+
+const DisplayDecisionVectors = currentSourcePath().parentDir.parentDir.parentDir /
+  "tests" / "fixtures" / "display-decision-vectors.json"
+
+proc recordingTree(t: Tree; requested: ref seq[string]): Layer =
+  ## `openTree`, with every path the page requests appended to `requested`.
+  let m = newDeliveryMonitor()
+  let store = deliveryStore("test:" & t.dir, m, proc(path: string): TransportResult =
+    requested[].add path
+    let full = t.dir / path
+    if fileExists(full): TransportResult(outcome: toOk, body: readFile(full))
+    else: TransportResult(outcome: toMissing))
+  result = newLayer(store, m)
+  result.registry.loadRegistry()
+  result.registry.selectChain(t.chain)
+  result.chain.loadBlocks()
+
+suite "SEC-962 — the client derives the trace address from the display decision":
+  test "the shared vectors, computed from published pointers":
+    let dir = tmpDir("decision-vectors")
+    let chain = "plain-vm-test"
+    for v in parseFile(DisplayDecisionVectors)["vectors"]:
+      var hashes: seq[string]
+      for p in v["pairs"]:
+        hashes.add p[0].getStr
+        writeJsonNl(dir / sourceBundlePointerPath(chain, p[0].getStr),
+          %*{"chain": chain, "codeHash": p[0].getStr, "sourceBundleId": p[1].getStr})
+      let d = displayDecisionFor(localTree(dir), chain, hashes, false, false)
+      checkpoint v["name"].getStr & ": " & d.id
+      check d.error.len == 0
+      check d.id == v["displayDecisionId"].getStr
+      removeDir dir / "src"
+
+  test "the trace is found at the address its decision gives":
+    let t = buildTree(tmpDir("decision-found"), defaultOpts())
+    let l = openTree(t)
+    l.loadTx(t)
+    let cur = l.artifact.current.val
+    check cur.displayDecisionId == deriveDisplayDecisionId(
+      [(codeHash: t.codeHash, sourceBundleId: "sha1:" & repeat("ab", 20))])
+    check cur.traceArtifactId == t.traceArtifactId
+    check cur.hasManifest
+
+  test "a changed decision is a new address, and the old one is never tried":
+    # The tree was written while the class's pointer was published. Withdraw the
+    # pointer, and plant a manifest at the version 1 address as well: the client
+    # computes the new decision, finds nothing there, and shows the transaction
+    # without a trace (bytecode level) rather than reading either other address.
+    let t = buildTree(tmpDir("decision-moved"), defaultOpts())
+    let oldSh = traceShards(t.traceArtifactId)
+    let oldDir = "t" / oldSh.a / oldSh.b / t.traceArtifactId
+    let reg = parseFile(t.dir / "registry" / ("chains.v" & $ContractVersion & ".json"))
+    let row = reg["chains"][t.chain]
+    let execId = demoExecutionInputId(t.chain, t.tx, "call")
+    let v1 = deriveTraceArtifactIdV1(execId, row["recorder"]["id"].getStr,
+      row["recorder"]["build"].getStr, row["profile"]["hash"].getStr,
+      row["traceSchema"].getStr)
+    let v1Sh = traceShards(v1)
+    let v1Dir = "t" / v1Sh.a / v1Sh.b / v1
+    createDir t.dir / v1Dir
+    copyFile(t.dir / oldDir / "manifest.json", t.dir / v1Dir / "manifest.json")
+    removeFile(t.dir / sourceBundlePointerPath(t.chain, t.codeHash))
+    let requested = new seq[string]
+    let l = recordingTree(t, requested)
+    l.loadTx(t)
+    let cur = l.artifact.current.val
+    check cur.displayDecisionId == deriveDisplayDecisionId([])
+    check cur.traceArtifactId != t.traceArtifactId
+    check cur.traceArtifactId != v1
+    check not cur.hasManifest
+    check not cur.isReplayable
+    for p in requested[]:
+      check t.traceArtifactId notin p
+      check v1 notin p
+    # The objects at the old address are untouched and still there.
+    check fileExists(t.dir / oldDir / "manifest.json")
