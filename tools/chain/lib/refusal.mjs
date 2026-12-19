@@ -632,10 +632,25 @@ export const BLOCK_SUPPLIED_FIELDS = Object.freeze(
    // (lib/producer-facts.mjs `costVectorForRow`, `executionsForRow`).
    'cost', 'executions', 'effectVisible', 'firstInBlock']);
 
-/** Chain-Data-Ingestion §8.2: nothing traceable ONLY to a store whose terms are ambiguous
- *  may be published. A row whose body came only from such a store is published as this
- *  member, keeping only what the block supplies. NO AZTEC PATH CALLS THIS since the Aztec
- *  TxFileStore was cleared on 2026-12-16 (§4.8, as amended); it stays for the next source.
+/** THE CLEARED BODY SOURCES. Chain-Data-Ingestion §8.2: nothing traceable ONLY to a source
+ *  whose terms are not cleared may be published. A source is cleared by being listed here,
+ *  with the decision that cleared it; every other `bodySource` is withheld by default
+ *  (`withholdNoTerms`), so a source added later publishes nothing until it is listed.
+ *  An ABSENT `bodySource` is the chain's own node: rows recorded before the field existed
+ *  (2026-12-02) had no other source. */
+export const CLEARED_BODY_SOURCES = Object.freeze({
+  node: "the chain's own node (`node_getTxByHash`)",
+  store: 'the keyless Aztec TxFileStore, cleared by the operator on 2026-12-16 for fetching, '
+    + 'mirroring and publication (Chain-Data-Ingestion §4.8, as amended)',
+});
+
+export const isClearedBodySource = (source) => source === undefined || source === null
+  || Object.hasOwn(CLEARED_BODY_SOURCES, source);
+
+/** Chain-Data-Ingestion §8.2: a row whose body came only from a source that is not in
+ *  `CLEARED_BODY_SOURCES` is published as this member, keeping only what the block
+ *  supplies. NO AZTEC PATH REACHES THIS today: both Aztec sources are cleared. It is the
+ *  default for the next source until that source is cleared and listed.
  *
  *  Not a refusal by the runtime and not a statement about the chain: the transaction may
  *  well have been traced, and the trace is exactly what may not be published. */
@@ -652,8 +667,9 @@ export function withholdNoTerms(row, { where } = {}) {
       where: where ?? 'lib/refusal.mjs withholdNoTerms',
       narrative:
         `The node no longer serves this transaction's body, and the only copy this pipeline `
-        + `has is the keyless transaction file store's. That store publishes no terms of use, `
-        + `so nothing derived from its copy is published here (Chain-Data-Ingestion §4.8). `
+        + `has came from a source (${row?.bodySource ?? 'store'}) whose terms of use have not `
+        + `been cleared for publication, so nothing derived from that copy is published here `
+        + `(Chain-Data-Ingestion §4.8). `
         + `The transaction's hash, block, position, revert code and fee come from the `
         + `node's block and are shown; its execution is not.`,
     }),
