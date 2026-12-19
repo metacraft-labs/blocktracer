@@ -51,7 +51,9 @@
 //       a rebuild record binding what is published; another module's source map, a
 //       substituted source file, and either of those with a rewritten report and planted
 //       records, are withheld with a reason and no record; a build that did not match, or
-//       module bytes that are not the built ones, yield no record; no sandbox means no source
+//       module bytes that are not the built ones, yield no record; no sandbox means no source.
+//       Each accepted module's source map is a tree file the record names by path and SHA-256,
+//       a withheld module has none, and the tree check refuses a map missing or changed
 //   §11r the same with the real aptos CLI in its bubblewrap sandbox (APTOS_BIN and
 //       SUI_SANDBOX_BWRAP), COUNTED APART from the declared total and NOT MEASURED without
 //       them; APTOS_SELFTEST_REQUIRE_REBUILD=1 makes their absence a failure
@@ -87,7 +89,8 @@ import {
   decodeSourceMap, resolveSources, rewriteSpecStatement, inlineSpecStatements, specRegions,
 } from './lib/aptos-source.mjs';
 import {
-  aptosSandbox, closureFromFile, sandboxedCompiler, sandboxedRebuild, verifyDebugArtifacts,
+  aptosSandbox, closureFromFile, placeRecords, sandboxedCompiler, sandboxedRebuild, sourceMapPath,
+  verifyDebugArtifacts,
 } from './lib/aptos-rebuild.mjs';
 import { checkRebuildRecords } from './check-aptos-rebuild-records.mjs';
 import { SANDBOX_FLAGS } from './lib/sandbox.mjs';
@@ -1263,6 +1266,38 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
   const chk = checkRebuildRecords(tree);
   ck(`CONTROL: the tree check passes the control tree, every published source text bound by a record (${chk.problems.join('; ') || 'no problem'})`,
      chk.problems.length === 0 && chk.records === 2 && chk.texts === 2);
+  // THE SOURCE MAP AS A TREE FILE: the bytes compared with the rebuild, named by the record.
+  const mapEntry = (r, name) => {
+    const x = recordFor(r, name);
+    return x ? JSON.parse(readFileSync(join(tree, x.path), 'utf8')).artifacts[`sourceMap:${ADDR}::${name}`] : null;
+  };
+  const mapFiles = () => (existsSync(join(tree, 'sourcemaps', 'aptos'))
+    ? readdirSync(join(tree, 'sourcemaps', 'aptos')).sort() : []);
+  ck('CONTROL: each accepted module\'s source map is a tree file at the path its record names, holding the '
+     + 'compared bytes, with the record\'s SHA-256; the snapshot\'s listing is unchanged',
+     ['m', 'n'].every((name) => {
+       const me = mapEntry(ok, name);
+       const p = typeof me?.path === 'string' ? join(tree, me.path) : null;
+       return me?.path === sourceMapPath(ADDR, name) && existsSync(p)
+         && readFileSync(p).equals(Buffer.from(mapOf(name))) && me.sha256 === sha(readFileSync(p))
+         && me.translation === 'codetracer/aptos-source-map@1'
+         && JSON.stringify(Object.keys(me)) === JSON.stringify(['path', 'sha256', 'translation']);
+     })
+     && mapFiles().join() === [`${ADDR}--m.json`, `${ADDR}--n.json`].join()
+     && ok.snap.rebuildRecords.every((x) => JSON.stringify(Object.keys(x)) === JSON.stringify(['unit', 'path', 'sha256'])));
+  const mapM = join(tree, sourceMapPath(ADDR, 'm'));
+  const mapMBytes = existsSync(mapM) ? readFileSync(mapM) : Buffer.from(mapOf('m'));
+  rmSync(mapM, { force: true });
+  mkdirSync(join(tree, 'sourcemaps', 'aptos'), { recursive: true });
+  ck('the tree check refuses a record whose source map file is not in the tree',
+     checkRebuildRecords(tree).problems.some((x) => x.includes(`its source map ${sourceMapPath(ADDR, 'm')} is not in the tree`)));
+  writeFileSync(mapM, mapOf('n'));
+  ck('the tree check refuses a source map file whose bytes are not the ones its record hashes',
+     checkRebuildRecords(tree).problems.some((x) => x.includes(`its source map ${sourceMapPath(ADDR, 'm')} does not hash`)));
+  writeFileSync(mapM, mapMBytes);
+  const rechk = checkRebuildRecords(tree);
+  ck(`CONTROL: the source map put back, the tree check passes again (${rechk.problems.join('; ') || 'no problem'})`,
+     rechk.problems.length === 0 && rechk.maps === 2);
   writeFileSync(join(tree, recM.path), '{}\n');
   ck('the tree check refuses a record whose bytes are not the ones the snapshot lists',
      checkRebuildRecords(tree).problems.some((x) => /do not hash to the listed SHA-256/.test(x)));
@@ -1285,6 +1320,10 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
   ck('ATTACK A: the steps placed in m\'s withheld source are unpositioned and the row is not source level; n keeps its record',
      a.row?.recording.sourceLevel === false && a.row.recording.stepsUnpositioned >= 2 && !a.row.positions
      && recordFor(a, 'n') !== undefined);
+  ck('ATTACK A: no source map file is written for m and no record names one; n\'s is the only one',
+     !existsSync(join(tree, sourceMapPath(ADDR, 'm'))) && mapFiles().join() === `${ADDR}--n.json`
+     && !(a.snap?.rebuildRecords ?? []).some((x) => readFileSync(join(tree, x.path), 'utf8').includes(sourceMapPath(ADDR, 'm')))
+     && mapEntry(a, 'n')?.path === sourceMapPath(ADDR, 'n'));
 
   // ATTACK B: n's source file substituted, its source map genuine.
   lay(replayDir);
@@ -1295,6 +1334,9 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
      b.error === null && art(b, 'n')?.resolved === false && art(b, 'n').reason.includes(`${ADDR}/source/n.move`));
   ck('ATTACK B: the substituted text is nowhere in the tree, no record names n, and m is still resolved with its record',
      !treeHolds(Buffer.from(forged)) && !recordFor(b, 'n') && art(b, 'm')?.resolved === true && recordFor(b, 'm') !== undefined);
+  ck('ATTACK B: no source map file is written for n (its map was genuine, its source was not) and no record names one',
+     !existsSync(join(tree, sourceMapPath(ADDR, 'n'))) && mapFiles().join() === `${ADDR}--m.json`
+     && !(b.snap?.rebuildRecords ?? []).some((x) => readFileSync(join(tree, x.path), 'utf8').includes(sourceMapPath(ADDR, 'n'))));
 
   // ATTACK C: a substituted map, plus a rewritten report and planted records claiming it.
   lay(replayDir);
@@ -1335,6 +1377,27 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
      none.error === null && art(none, 'm')?.resolved === false && art(none, 'n')?.resolved === false
      && /no sandboxed rebuild was possible/.test(art(none, 'm').reason)
      && none.snap.rebuildRecords === undefined && !treeHolds(Buffer.from(MODS.m)));
+  ck('FAIL CLOSED: and no source map file either', !existsSync(join(tree, 'sourcemaps')) && !treeHolds(Buffer.from(mapOf('m'))));
+  // An upgrade inside the window: the same module at other bytes, met at a later version,
+  // gets a record AND a source map of its own, each with the deployed SHA-256 appended, and
+  // the same module at the same record met again is not placed twice.
+  {
+    const rec1 = (deployed, mapSha) => ({ units: { [`${ADDR}::m`]: { deployed } },
+      artifacts: { [`sourceMap:${ADDR}::m`]: { sha256: mapSha, translation: 'codetracer/aptos-source-map@1' } } });
+    const e = { address: ADDR, module: 'm' };
+    const placed = [...placeRecords([
+      { entry: e, record: rec1('d1', 's1'), map: Buffer.from('map one') },
+      { entry: e, record: rec1('d1', 's1'), map: Buffer.from('map one') },
+      { entry: e, record: rec1('d2', 's2'), map: Buffer.from('map two') },
+    ]).values()];
+    const named = placed.map((x) => JSON.parse(x.bytes).artifacts[`sourceMap:${ADDR}::m`].path);
+    ck('an upgraded module\'s second build gets its own record and source map paths, the deployed SHA-256 appended to both',
+       placed.length === 2
+       && placed.map((x) => x.path).join() === [`rebuild/aptos/${ADDR}--m.json`, `rebuild/aptos/${ADDR}--m.d2.json`].join()
+       && placed.map((x) => x.mapPath).join() === [sourceMapPath(ADDR, 'm'), sourceMapPath(ADDR, 'm.d2')].join()
+       && named.join() === placed.map((x) => x.mapPath).join()
+       && placed.map((x) => x.map.toString()).join() === 'map one,map two');
+  }
   const noBwrap = await produceWith({}, ['--transcript', join(dir, 'no-transcript'), '--aptos', process.execPath,
                                          '--bwrap', join(dir, 'no-such-bwrap')]);
   ck('FAIL CLOSED: with no bubblewrap to sandbox the CLI in, nothing is compiled and no source is published',
@@ -1415,8 +1478,9 @@ let realFailed = 0;
     realAsserted++;
     if (!cond) { realFailed++; console.error(`  FAIL  ${label}`); } else console.error(`  ok    ${label}`);
   };
-  const REAL_ARMS = ['real control', 'real attack A (source map)', 'real attack B (source file)',
-                     'real compile is the sandbox\'s', 'real closure handed over as a list'];
+  const REAL_ARMS = ['real control', 'real source map is a tree file', 'real attack A (source map)',
+                     'real attack B (source file)', 'real compile is the sandbox\'s',
+                     'real closure handed over as a list'];
   const APTOS = process.env.APTOS_BIN;
   const iso = APTOS ? aptosSandbox({ aptos: APTOS }) : { refusal: 'APTOS_BIN is not set' };
   test('§11r the producer\'s rebuild with the real Aptos CLI in its bubblewrap sandbox');
@@ -1502,6 +1566,16 @@ let realFailed = 0;
        && record.units[`${A1}::chain_id`].built === record.units[`${A1}::chain_id`].deployed
        && record.sourceDigest.dependencies.map((x) => x.name).join() === '0x1::AptosStdlib,0x1::MoveStdlib'
        && /^aptos /.test(record.toolchain.version) && rec0.sha256 === createHash('sha256').update(readFileSync(join(tree, rec0.path))).digest('hex'));
+    const realChk = checkRebuildRecords(tree);
+    rk(`real source map is a tree file: each module's source map is written where its record names it, the bytes the capture holds, and the tree check passes (${realChk.problems.join('; ') || 'no problem'})`,
+       MODS.every((m) => {
+         const r = recordOf(ok, m);
+         const me = r ? JSON.parse(readFileSync(join(tree, r.path), 'utf8')).artifacts[`sourceMap:${A1}::${m}`] : null;
+         return typeof me?.path === 'string' && me.path === sourceMapPath(A1, m) && existsSync(join(tree, me.path))
+           && readFileSync(join(tree, me.path)).equals(readFileSync(join(replayDir, A1, 'source', `${m}.json`)))
+           && me.sha256 === createHash('sha256').update(readFileSync(join(tree, me.path))).digest('hex');
+       })
+       && realChk.problems.length === 0 && realChk.maps === MODS.length);
     copyFileSync(join(replayDir, A1, 'source', 'timestamp.json'), join(replayDir, A1, 'source', 'chain_id.json'));
     const a = await produceReal();
     rk('real attack A: chain_id\'s source map replaced by timestamp\'s — chain_id is withheld with no record; timestamp keeps its own',
@@ -1542,8 +1616,8 @@ let realFailed = 0;
 
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 160) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 160 — a case was added, removed or skipped.`);
+if (asserted !== 168) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 168 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);

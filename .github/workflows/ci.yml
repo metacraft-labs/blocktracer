@@ -1294,7 +1294,7 @@ jobs:
         run: node tools/chain/classification-selftest.mjs
 
       - name: Does the Aptos producer state its chain's facts and refuse a broken window?
-        # 160 assertions, host-independent: every arm is offline and needs only node (the
+        # 168 assertions, host-independent: every arm is offline and needs only node (the
         # fetch phase's arms run against a stub upstream on loopback).
         #
         # The Aptos producer's identity, ordering and prestate declarations, its fee as
@@ -1320,7 +1320,8 @@ jobs:
         # substituted source map or source file is withheld, a rewritten report or planted
         # record does not get it accepted, a build that did not match yields no record, no
         # sandbox means no source, and each accepted module's rebuild record binds what is
-        # published. Recorded rows need a container and are run by `just aptos-capture`;
+        # published and names its source map, a tree file the tree check holds to the record's
+        # SHA-256 (a withheld module has none). Recorded rows need a container and are run by `just aptos-capture`;
         # the rebuild with the real aptos CLI in its sandbox is counted apart and runs in the
         # self-hosted job's sandbox step.
         run: node tools/chain/aptos-producer-selftest.mjs

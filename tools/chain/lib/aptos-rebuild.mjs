@@ -31,10 +31,15 @@
 // Each accepted module yields one JSON record (`rebuildRecord`): the toolchain and the build
 // profile that matched, the registry's source digest with the SHA-256 of every published file
 // the module's code is positioned in, the dependency packages with their own digests, the
-// module's built and deployed SHA-256 under the byte-equality rule, the source map's SHA-256
-// with its translation id, and the module bytes the recorder replays. The producer writes it
-// outside every source bundle and lists it in the snapshot. A record exists only for a build
-// that matched; a record-shaped file found in the replay directory or a bundle is never read.
+// module's built and deployed SHA-256 under the byte-equality rule, the source map's path in
+// the snapshot tree with its SHA-256 and translation id, and the module bytes the recorder
+// replays. The producer writes it outside every source bundle and lists it in the snapshot. A
+// record exists only for a build that matched; a record-shaped file found in the replay
+// directory or a bundle is never read.
+//
+// The source map itself is a tree file too (`sourceMapPath`): the bytes the comparison passed,
+// as they were held in memory when it passed, so a reader can hash the file and hold it to the
+// record. A module that was withheld has no record, and so no source map file either.
 //
 // bubblewrap: https://github.com/containers/bubblewrap. The Aptos CLI's Move compiler:
 // https://aptos.dev/build/cli/working-with-move-contracts.
@@ -55,6 +60,9 @@ export const MOVE_MATCH_RULE = 'move-bytes-equal@1';
 
 /** Where a module's record lives in the snapshot tree, relative to its root. */
 export const recordPath = (address, module) => `rebuild/aptos/${address}--${module}.json`;
+
+/** Where a module's translated source map lives in the snapshot tree, relative to its root. */
+export const sourceMapPath = (address, module) => `sourcemaps/aptos/${address}--${module}.json`;
 
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 const unitOf = (m) => `${m.address}::${m.module}`;
@@ -244,9 +252,11 @@ export function rebuildRecord({ d, files, mapSha, deployed, toolchain }) {
  * Hold every module `report` (the replay directory's own `sources.json`) calls verified to the
  * producer's rebuild. Returns `{ accepted, refused }`, both Maps keyed `<address>::<module>`:
  *
- *   accepted  `{ entry, texts: { path: text }, record }` — `entry` is the REBUILT report's entry
- *             (so the package, upgrade and build named are the rebuild's, never the
- *             directory's), `texts` the published files read once, as the bytes compared
+ *   accepted  `{ entry, texts: { path: text }, map, record }` — `entry` is the REBUILT report's
+ *             entry (so the package, upgrade and build named are the rebuild's, never the
+ *             directory's), `texts` the published files read once, as the bytes compared,
+ *             `map` the source map's bytes as compared (a Buffer); `record` names no path for
+ *             the map yet, because only the producer knows where it places it (`placeRecords`)
  *   refused   the reason, naming the artifact that was not reproduced
  *
  * A module is accepted only when the rebuild verified it, its rebuilt bytes equal the bytes
@@ -289,11 +299,12 @@ export async function verifyDebugArtifacts({ replayDir, version, report, rebuild
       const texts = {};
       const files = {};
       let mapSha = null;
+      let map = null;
       for (const rel of [mapRel, ...d.files]) {
         const ours = readRegular(r.dir, rel);
         const theirs = readRegular(replayDir, rel);
         if (ours === null || theirs === null || !ours.equals(theirs)) { differs.push(rel); continue; }
-        if (rel === mapRel) { mapSha = sha256(theirs); continue; }
+        if (rel === mapRel) { map = theirs; mapSha = sha256(theirs); continue; }
         // A published text is carried as a JSON string; bytes that are not UTF-8 would not
         // survive that, and what was compared would not be what is shown.
         const text = theirs.toString('utf8');
@@ -306,13 +317,48 @@ export async function verifyDebugArtifacts({ replayDir, version, report, rebuild
           ? `its source map (${x})` : x)).join(', ')} as the capture holds ${differs.length === 1 ? 'it' : 'them'}`);
         continue;
       }
-      accepted.set(unit, { entry: d, texts,
+      accepted.set(unit, { entry: d, texts, map,
                            record: rebuildRecord({ d, files, mapSha, deployed, toolchain: r.toolchain }) });
     }
     return { accepted, refused };
   } finally {
     r.cleanup?.();
   }
+}
+
+/**
+ * Place the records of the accepted modules (`verifyDebugArtifacts`' `accepted` entries, in
+ * the order the producer meets them, i.e. by ascending ledger version) in the snapshot tree.
+ * Returns a Map keyed by record path of `{ unit, path, bytes, mapPath, map }`: `bytes` the
+ * record file's bytes, `mapPath` where the module's source map goes and `map` its bytes.
+ *
+ * The same unit with the same record (the same bytes built from the same source) is one
+ * record. The same address and module with another record (an upgrade inside the window) gets
+ * paths of its own, the deployed bytes' SHA-256 appended to the module name, for the record
+ * and its source map alike, so neither ever overwrites the other's. The record names its map
+ * by that path (`artifacts["sourceMap:<unit>"].path`, relative to the snapshot root), which is
+ * why the record's bytes are made only once the path is known.
+ */
+export function placeRecords(acceptedInOrder) {
+  const records = new Map();
+  const seen = [];   // { unit, base } of every record placed, `base` its bytes without a map path
+  for (const a of acceptedInOrder) {
+    const unit = unitOf(a.entry);
+    const base = `${JSON.stringify(a.record, null, 1)}\n`;
+    if (seen.some((x) => x.unit === unit && x.base === base)) continue;
+    const taken = seen.some((x) => x.unit === unit);
+    seen.push({ unit, base });
+    const name = taken ? `${a.entry.module}.${a.record.units[unit].deployed}` : a.entry.module;
+    const path = recordPath(a.entry.address, name);
+    const mapPath = sourceMapPath(a.entry.address, name);
+    const key = `sourceMap:${unit}`;
+    const entry = a.record.artifacts[key];
+    const record = { ...a.record,
+                     artifacts: { ...a.record.artifacts,
+                                  [key]: { path: mapPath, sha256: entry.sha256, translation: entry.translation } } };
+    records.set(path, { unit, path, bytes: `${JSON.stringify(record, null, 1)}\n`, mapPath, map: a.map });
+  }
+  return records;
 }
 
 /**

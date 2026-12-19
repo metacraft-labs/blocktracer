@@ -41,7 +41,8 @@
 //
 // Each module that is resolved this way gets a REBUILD RECORD, `rebuild/aptos/<address>--
 // <module>.json`, outside every source bundle, listed with its SHA-256 in the snapshot's
-// `rebuildRecords`. Without a sandbox, or without the transcript and the CLI, nothing is
+// `rebuildRecords`, and its translated source map is written as `sourcemaps/aptos/<address>--
+// <module>.json`, which the record names by path and SHA-256. Without a sandbox, or without the transcript and the CLI, nothing is
 // rebuilt, so nothing publishes source: the compiler is never run outside the sandbox.
 // Inside a Nix build, where `nix-store` cannot be asked for the CLI's runtime closure,
 // `--aptos-closure` names it as a list of store paths (`closureInfo`'s `store-paths`).
@@ -89,7 +90,7 @@ import {
 } from './lib/aptos-producer-facts.mjs';
 import { SOURCE_RESOLUTION_FORMAT, artifactFromResolution } from './lib/aptos-source.mjs';
 import {
-  aptosSandbox, artifactWithheld, recordPath, sandboxedRebuild, verifyDebugArtifacts,
+  aptosSandbox, artifactWithheld, placeRecords, sandboxedRebuild, verifyDebugArtifacts,
 } from './lib/aptos-rebuild.mjs';
 
 const run = promisify(execFile);
@@ -589,20 +590,11 @@ async function main(argv, seams = {}) {
     }],
   };
   // THE REBUILD RECORDS: one per module whose artifacts the rebuild reproduced, written
-  // below outside every bundle. The same unit at the same bytes is one record; the same
-  // address and module at other bytes (an upgrade inside the window) gets a path of its own.
-  const records = new Map();
-  for (const version of [...traced.keys()].sort((x, y) => (BigInt(x) < BigInt(y) ? -1 : 1))) {
-    for (const [unit, a] of traced.get(version).check.accepted) {
-      const bytes = `${JSON.stringify(a.record, null, 1)}\n`;
-      const deployed = a.record.units[unit].deployed;
-      if ([...records.values()].some((r) => r.unit === unit && r.bytes === bytes)) continue;
-      const taken = [...records.values()].some((r) => r.unit === unit);
-      const path = taken ? recordPath(a.entry.address, `${a.entry.module}.${deployed}`)
-        : recordPath(a.entry.address, a.entry.module);
-      records.set(path, { unit, path, bytes });
-    }
-  }
+  // below outside every bundle, each with its source map beside it under `sourcemaps/aptos/`.
+  // The same unit at the same bytes is one record; the same address and module at other bytes
+  // (an upgrade inside the window) gets paths of its own (`placeRecords`).
+  const records = placeRecords([...traced.keys()].sort((x, y) => (BigInt(x) < BigInt(y) ? -1 : 1))
+    .flatMap((version) => [...traced.get(version).check.accepted.values()]));
   if (records.size > 0) {
     snapshot.rebuildRecords = [...records.values()]
       .sort((x, y) => (x.path < y.path ? -1 : 1))
@@ -747,11 +739,14 @@ async function main(argv, seams = {}) {
       frame: frames,
     });
   }
+  // Each record, and the source map it names: the bytes the comparison passed, from memory.
   for (const r of records.values()) {
-    const p = join(out, r.path);
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(`${p}.tmp`, r.bytes);
-    renameSync(`${p}.tmp`, p);
+    for (const [rel, bytes] of [[r.path, r.bytes], [r.mapPath, r.map]]) {
+      const p = join(out, rel);
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(`${p}.tmp`, bytes);
+      renameSync(`${p}.tmp`, p);
+    }
   }
   writeJson('snapshot.json', snapshot);
   console.log(`wrote ${out}: blocks ${lo}..${hi}, ${rows.length} transaction(s), `

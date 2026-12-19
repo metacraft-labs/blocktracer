@@ -16,12 +16,15 @@
 //   * a listed record is missing, lies outside `rebuild/aptos/`, or its bytes do not hash to
 //     the SHA-256 the snapshot lists for it;
 //   * a record's unit is not a full byte-equality match of built and deployed bytes;
+//   * a record names no source map for its unit, or names one that is not a file under
+//     `sourcemaps/aptos/` in the tree, or whose bytes do not hash to the SHA-256 the record
+//     gives for it;
 //   * a published source text is not bound, by its SHA-256 and path, in some record.
 //
 // Exit 0 with a one-line summary, 1 with every problem found.
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -34,6 +37,7 @@ export function checkRebuildRecords(root) {
   const list = Array.isArray(snap.rebuildRecords) ? snap.rebuildRecords : [];
   if (list.length === 0) problems.push('the snapshot lists no rebuild record, so no module of it was rebuilt');
   const bound = new Map();   // path -> set of sha256 a record binds it to
+  let maps = 0;
   for (const e of list) {
     const where = `record ${e?.path} (${e?.unit})`;
     if (typeof e?.path !== 'string' || !/^rebuild\/aptos\/[^/]+\.json$/.test(e.path)) {
@@ -48,6 +52,18 @@ export function checkRebuildRecords(root) {
     const u = r.units?.[e.unit];
     if (!u || u.match?.result !== 'full' || u.match?.rule !== 'move-bytes-equal@1' || u.built !== u.deployed) {
       problems.push(`${where}: its unit is not a full byte-equality match of built and deployed bytes`);
+    }
+    // The source map the producer compared with its rebuild, as a file of the tree.
+    const map = r.artifacts?.[`sourceMap:${e.unit}`];
+    if (typeof map?.path !== 'string' || !/^sourcemaps\/aptos\/[^/]+\.json$/.test(map.path)) {
+      problems.push(`${where}: it names no source map under sourcemaps/aptos/`);
+    } else {
+      let mapBytes = null;
+      try { if (lstatSync(join(root, map.path)).isFile()) mapBytes = readFileSync(join(root, map.path)); } catch { /* absent */ }
+      if (mapBytes === null) problems.push(`${where}: its source map ${map.path} is not in the tree`);
+      else if (sha256(mapBytes) !== map.sha256) {
+        problems.push(`${where}: its source map ${map.path} does not hash to the SHA-256 the record gives`);
+      } else maps++;
     }
     for (const [path, digest] of Object.entries(r.sourceDigest?.files ?? {})) {
       if (!bound.has(path)) bound.set(path, new Set());
@@ -68,16 +84,17 @@ export function checkRebuildRecords(root) {
       }
     }
   }
-  return { problems, records: list.length, texts };
+  return { problems, records: list.length, texts, maps };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const root = process.argv[2];
   if (!root) { console.error('usage: check-aptos-rebuild-records.mjs TREE'); process.exit(2); }
-  const { problems, records, texts } = checkRebuildRecords(resolve(root));
+  const { problems, records, texts, maps } = checkRebuildRecords(resolve(root));
   if (problems.length > 0) {
     for (const p of problems) console.error(`check-aptos-rebuild-records: ${p}`);
     process.exit(1);
   }
-  console.log(`check-aptos-rebuild-records: ${records} rebuild record(s), ${texts} published source text(s), each bound`);
+  console.log(`check-aptos-rebuild-records: ${records} rebuild record(s), each with its source map (${maps}), `
+    + `${texts} published source text(s), each bound`);
 }
