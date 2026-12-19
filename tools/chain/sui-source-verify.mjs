@@ -6,7 +6,7 @@
 //        # offline: check the committed reading (hashes re-derive, chain bytes are the
 //        # transcripts', sources are the plan's)
 //   node tools/chain/sui-source-verify.mjs --sui <sui binary> [--only <id@version>]
-//        [--cache DIR] [--git-cache DIR] [--fetch-dependencies] [--keep]
+//        [--cache DIR] [--git-cache DIR] [--dep-cache DIR] [--fetch-dependencies] [--keep]
 //        # compile and compare; writes measurements/sui-source-verify.json
 //   node tools/chain/sui-source-verify.mjs --sui <sui binary> --record-fixture [--profile P]
 //
@@ -33,8 +33,15 @@
 // commit when the plan has one (Sui's framework depends on `../move-stdlib`). With
 // `--fetch-dependencies`, one the plan does not have is fetched through the same blob-bound
 // path the plan uses (`gitTree` + `fetchPackageFiles`), from the same commit; without it, the
-// package is `build-failed` with the dependency named. A `git` dependency is fetched by the
-// compiler into `--git-cache` (default: inside the build's scratch directory).
+// package is `build-failed` with the dependency named.
+//
+// A `git` dependency, transitively, and the framework the compiler would add implicitly, are
+// never fetched by the compiler: `lib/sui-deps.mjs` resolves them from the dependency cache
+// (`--dep-cache`, default `<TMPDIR>/sui-verify/dependencies`), names them by `local` paths in
+// the staged manifests, and refuses the build before the compiler starts when one is missing.
+// `--fetch-dependencies` fills that cache first through the same blob-bound path
+// (`fetchIntoCache`); without it the cache must already hold the graph. The compiler's own
+// cache (`--git-cache`, its MOVE_HOME) is then expected to stay empty.
 //
 // ── RUNNING IT ────────────────────────────────────────────────────────────────────────
 //
@@ -48,8 +55,13 @@
 // kept, and the row records the memory peak of the cgroup the run was in (the unit's, which
 // includes the compiler) and the run's wall time.
 //
+// The compiler is started in a network namespace of its own (`networkIsolation` in
+// lib/sui-verify.mjs: `unshare --user --map-root-user --net`), so a compile needs Linux with
+// unprivileged user namespaces; elsewhere the run is refused before any package is staged.
+// `--fetch-dependencies` fetches in this process, outside the namespace, before the compile.
+//
 // Exit status: 0 the reading is consistent / every package compared ran; 1 it is not / a run
-// failed for a reason other than a verdict; 2 no plan or no reading.
+// failed for a reason other than a verdict; 2 no plan or no reading, or no network namespace.
 
 import { createHash } from 'node:crypto';
 import {
@@ -60,9 +72,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { normalizeId } from './lib/sui-packages.mjs';
+import { dependencyCache, fetchIntoCache } from './lib/sui-deps.mjs';
 import { fetchPackageFiles, gitTree, parseRepository, safeRepoPath } from './lib/sui-source.mjs';
 import {
-  BUILD_PROFILES, buildPackage, cgroupMemoryPeak, CLASSIFICATIONS, publishableLog, rederivePackage, SECRET_LINE,
+  BUILD_PROFILES, buildPackage, cgroupMemoryPeak, CLASSIFICATIONS, networkIsolation, publishableLog, rederivePackage,
+  SECRET_LINE,
   stageTree, suiVersion, verificationRates, VERIFY_FORMAT, verifyPackage,
 } from './lib/sui-verify.mjs';
 import { enteredIdentities, PLAN } from './sui-source-plan.mjs';
@@ -128,13 +142,16 @@ function localResolver({ row, plan, cache, fetchDependencies }) {
 
 /** One located plan row, compiled and compared under `default`, then `v6` on a mismatch. */
 export async function verifyRow({ row, plan, chainModules, cache, sui, gitCache, keep,
-                                  fetchDependencies, runImpl }) {
+                                  fetchDependencies, runImpl, depCache, compilerVersion }) {
   const bundle = diskBundle(sourceDir(cache, row.source), row.source.path, row.files);
+  const scratch = join(process.env.TMPDIR ?? tmpdir(), 'sui-verify');
+  const deps = depCache ?? join(scratch, 'dependencies');
   const v = await verifyPackage({
-    bundle, chainModules, sui, keep, runImpl,
+    bundle, chainModules, sui, keep, runImpl, scratch, compilerVersion, depCache: deps,
     resolveLocal: localResolver({ row, plan, cache, fetchDependencies }),
-    scratch: join(process.env.TMPDIR ?? tmpdir(), 'sui-verify'),
     moveHome: gitCache ?? undefined,
+    ...(fetchDependencies ? { fetchDependency: (spec) => fetchIntoCache({
+      cache: dependencyCache(deps), gitCacheDir: cache, ...spec }) } : {}),
   });
   return {
     storageId: row.storageId, originalId: row.originalId, version: row.version, system: row.system,
@@ -326,6 +343,10 @@ export async function main(argv = process.argv.slice(2)) {
 
   // `--profile` chooses the fixture's profile only: a package is always compiled `default`
   // first, and `v6` only on a mismatch, so a profile cannot be chosen per package.
+  // The compiler only ever runs without network access; a host that cannot provide that is
+  // refused here, before any package is staged, rather than recorded as failed builds.
+  const isolation = networkIsolation();
+  if (isolation.refusal) { console.error(`sui-source-verify: ${isolation.refusal}`); return 2; }
   if (argv.includes('--record-fixture')) return recordFixture(sui, arg(argv, '--profile') ?? 'default');
   if (argv.includes('--profile')) { console.error('--profile applies to --record-fixture only'); return 2; }
   const cache = arg(argv, '--cache') ?? join(process.env.TMPDIR ?? tmpdir(), 'sui-src-cache');
@@ -341,8 +362,8 @@ export async function main(argv = process.argv.slice(2)) {
   for (const row of rows) {
     const chainModules = chain.get(keyOf(row));
     if (chainModules === undefined) throw new Error(`${keyOf(row)}: no transcript holds the package that ran`);
-    const r = await verifyRow({ row, plan, chainModules, cache, sui, gitCache,
-                                keep: argv.includes('--keep'),
+    const r = await verifyRow({ row, plan, chainModules, cache, sui, gitCache, compilerVersion: version,
+                                depCache: arg(argv, '--dep-cache'), keep: argv.includes('--keep'),
                                 fetchDependencies: argv.includes('--fetch-dependencies') });
     r.compiler = version;
     r.measuredAt = new Date().toISOString();

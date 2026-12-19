@@ -69,18 +69,30 @@
 // recorded for it before it is staged. A `local = "../x"` dependency is staged at its
 // relative path, so the tree the compiler sees has the repository's own layout; its files
 // must come from the same repository and commit, from a resolver the caller supplies (the
-// plan's other located packages, or a fetch through the same blob-bound path). Nothing in
-// Move.toml is rewritten. A `git` dependency is left to the compiler, which fetches it into
-// its own cache (`MOVE_HOME`); this module records it but does not fetch it.
+// plan's other located packages, or a fetch through the same blob-bound path).
+//
+// The compiler never fetches. Every `git` dependency the tree reaches, transitively, and the
+// framework the compiler would add implicitly, is resolved by `sui-deps.mjs` from a
+// dependency cache filled beforehand through the same pinned, blob-bound path, staged beside
+// the package, and named by a `local` path in the staged manifests; only those dependency
+// lines are rewritten, at the revisions and subdirectories the manifests named. A dependency
+// missing from the cache refuses the build before the compiler starts, and the resolved set
+// (repository, revision, commit, subdir, tree id) is recorded with the attempt.
 //
 // The compiler runs with its own `HOME` and `MOVE_HOME` under the scratch directory (or a
 // cache directory the caller names), so no host configuration enters the build and the
-// client configuration the CLI generates on first use stays in scratch.
+// client configuration the CLI generates on first use stays in scratch. Its environment
+// leaves git no transport but `file` (`compilerNetworkEnv`): `sui move build` 1.81.1 has no
+// offline flag, so a dependency the resolution missed must fail the build rather than be
+// fetched. And the compiler runs in a network namespace of its own (`networkIsolation`:
+// `unshare --user --map-root-user --net`, no root needed), which holds only a loopback
+// interface that is down, so no client in the CLI reaches the network whether or not it honours
+// the environment. A host that cannot create one refuses the build before the compiler starts.
 //
 // Limits, stated: the compiler is an external binary, so this module can bound its time
 // (`timeoutMs`) but not its memory; the caller runs it under a resource-limited unit.
 
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
@@ -88,6 +100,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 
+import { dependencyCache, resolveOfflineGraph } from './sui-deps.mjs';
 import { moduleSelfId } from './sui-packages.mjs';
 import { moveTomlDependencies, safeRepoPath } from './sui-source.mjs';
 
@@ -343,6 +356,89 @@ export async function stageTree(root, bundle, resolveLocal) {
 // ── THE COMPILER ──────────────────────────────────────────────────────────────────────
 
 /**
+ * An address nothing listens on (the discard port on loopback): the compiler's HTTP clients
+ * are pointed at it as their proxy, so a request the build should not make fails at once.
+ */
+export const NO_ROUTE_PROXY = 'http://127.0.0.1:9';
+
+/**
+ * The part of the compiler's environment that keeps it off the network, and the git
+ * configuration file it names, written into the compiler's scratch `home`:
+ *
+ *   GIT_ALLOW_PROTOCOL=file   git refuses every transport but `file` before connecting
+ *                             (https://git-scm.com/docs/git#Documentation/git.txt-GITALLOWPROTOCOL)
+ *   GIT_CONFIG_GLOBAL         `<home>/.gitconfig`: `protocol.allow = never`,
+ *                             `protocol.file.allow = always`, no credential helper
+ *   GIT_CONFIG_NOSYSTEM=1     no system configuration
+ *   *_proxy                   `NO_ROUTE_PROXY`, and `no_proxy` empty
+ *
+ * Returns the variables; the caller's own environment is not consulted.
+ */
+export function compilerNetworkEnv(home) {
+  mkdirSync(home, { recursive: true });
+  const gitconfig = join(home, '.gitconfig');
+  writeFileSync(gitconfig, '[protocol]\n\tallow = never\n[protocol "file"]\n\tallow = always\n'
+    + '[credential]\n\thelper =\n');
+  return {
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: gitconfig,
+    GIT_ALLOW_PROTOCOL: 'file',
+    http_proxy: NO_ROUTE_PROXY, https_proxy: NO_ROUTE_PROXY, all_proxy: NO_ROUTE_PROXY,
+    HTTP_PROXY: NO_ROUTE_PROXY, HTTPS_PROXY: NO_ROUTE_PROXY, ALL_PROXY: NO_ROUTE_PROXY,
+    no_proxy: '', NO_PROXY: '',
+  };
+}
+
+/** What `compilerNetworkEnv` sets, as recorded with a build (no host path). */
+export const COMPILER_NETWORK = Object.freeze({
+  gitAllowProtocol: 'file', gitProtocolAllow: 'never', gitFileProtocolAllow: 'always', proxy: NO_ROUTE_PROXY,
+});
+
+/**
+ * The command prefix that starts the compiler in a new user and network namespace:
+ * unprivileged (the user namespace maps the caller to root inside it, which is what lets it
+ * create the network namespace), and with no interface but a loopback that is down, so every
+ * connect fails (https://man7.org/linux/man-pages/man1/unshare.1.html,
+ * https://man7.org/linux/man-pages/man7/network_namespaces.7.html).
+ */
+export const NETNS_PREFIX = Object.freeze(['unshare', '--user', '--map-root-user', '--net', '--']);
+
+/** A namespace probe: whether `unshare` can create the namespace on this host. */
+function probeNetns() {
+  try {
+    execFileSync(NETNS_PREFIX[0], [...NETNS_PREFIX.slice(1), 'true'], { stdio: 'ignore', timeout: 10_000 });
+    return true;
+  } catch { return false; }
+}
+
+/**
+ * How the compiler is kept off the network on this host: `{ kind: 'netns', prefix }`, or
+ * `{ refusal }` when it cannot be (not Linux, or user namespaces are disabled or restricted,
+ * as Ubuntu's AppArmor default does). `platform` and `probe` are the seams. The environment
+ * settings of `compilerNetworkEnv` apply as well; they are not a substitute, because a client
+ * that ignores the proxy variables would still connect.
+ */
+export function networkIsolation({ platform = process.platform, probe = probeNetns } = {}) {
+  if (platform !== 'linux') {
+    return { refusal: `the compiler cannot be started without network access on ${platform} `
+      + '(no unprivileged network namespace)' };
+  }
+  if (!probe()) {
+    return { refusal: `'${NETNS_PREFIX.slice(0, -1).join(' ')}' failed: this host does not allow an `
+      + 'unprivileged network namespace, so the compiler cannot be started without network access' };
+  }
+  return { kind: 'netns', prefix: [...NETNS_PREFIX] };
+}
+
+/** The isolation used when the process seam is replaced: the namespace, assumed, not probed. */
+export const ASSUMED_NETNS = Object.freeze({ kind: 'netns', prefix: Object.freeze([...NETNS_PREFIX]) });
+
+let hostIsolation = null;
+/** `networkIsolation()` for the real process seam (probed once), `ASSUMED_NETNS` for a stub. */
+const defaultIsolation = (runImpl) => (runImpl === runProcess ? (hostIsolation ??= networkIsolation()) : ASSUMED_NETNS);
+
+/**
  * Run `sui move build` for `packageDir` with a named profile. Returns
  * `{ ok, argv, ms, exitCode, signal, stderrTail, modules: [{ name, bytes }] }`; the modules are
  * the ROOT package's own (`build/<name>/bytecode_modules/*.mv`, not its `dependencies/`).
@@ -350,9 +446,13 @@ export async function stageTree(root, bundle, resolveLocal) {
  * stderr }`); the default runs the binary with stdin closed.
  */
 export async function buildPackage({ sui, packageDir, profile = 'default', home, moveHome,
-                                     timeoutMs = BUILD_TIMEOUT_MS, runImpl = runProcess }) {
+                                     timeoutMs = BUILD_TIMEOUT_MS, runImpl = runProcess, isolation }) {
   const p = BUILD_PROFILES[profile];
   if (p === undefined) throw new Error(`'${profile}' is not a build profile`);
+  const iso = isolation ?? defaultIsolation(runImpl);
+  if (iso.refusal || iso.kind !== 'netns' || !Array.isArray(iso.prefix) || iso.prefix.length === 0) {
+    throw new Error(`the compiler was not started: ${iso.refusal ?? 'no network isolation'}`);
+  }
   const name = movePackageName(readFileSync(join(packageDir, 'Move.toml'), 'utf8'));
   if (name === null) throw new Error(`${packageDir}/Move.toml names no package`);
   // The name becomes a directory segment (`build/<name>/`), so it must be a plain one.
@@ -367,14 +467,12 @@ export async function buildPackage({ sui, packageDir, profile = 'default', home,
     HOME: home,
     MOVE_HOME: moveHome,
     TMPDIR: process.env.TMPDIR ?? tmpdir(),
-    GIT_TERMINAL_PROMPT: '0',
-    GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: '/dev/null',
+    ...compilerNetworkEnv(home),
     // The profile's own variables last, so nothing above can override them.
     ...p.env,
   };
   const t0 = Date.now();
-  const r = await runImpl(sui, args, { cwd: packageDir, env, timeoutMs });
+  const r = await runImpl(iso.prefix[0], [...iso.prefix.slice(1), sui, ...args], { cwd: packageDir, env, timeoutMs });
   const ms = Date.now() - t0;
   const out = join(packageDir, 'build', name, 'bytecode_modules');
   const modules = existsSync(out)
@@ -383,7 +481,8 @@ export async function buildPackage({ sui, packageDir, profile = 'default', home,
     : [];
   const stderrTail = `${r.stdout ?? ''}${r.stderr ?? ''}`.split('\n').slice(-40).join('\n');
   return { ok: r.code === 0 && modules.length > 0, argv: ['sui', ...args.slice(0, 2), '--path', '<package>', ...p.args],
-           env: { ...p.env }, ms, exitCode: r.code, signal: r.signal ?? null, stderrTail, modules, packageName: name };
+           env: { ...p.env }, network: { ...COMPILER_NETWORK, isolation: iso.kind }, ms, exitCode: r.code, signal: r.signal ?? null,
+           stderrTail, modules, packageName: name };
 }
 
 /**
@@ -444,15 +543,25 @@ export async function suiVersion(sui, runImpl = runProcess) {
  *   resolveLocal  as `stageTree`
  *   sui           the compiler binary; `profile` a key of `BUILD_PROFILES`
  *   scratch       a directory to build in (created; removed afterwards unless `keep`)
- *   moveHome      the compiler's git-dependency cache (default: inside scratch)
+ *   moveHome      the compiler's own cache directory (default: inside scratch); with the
+ *                 dependencies staged locally it should stay empty
+ *   depCache      the dependency cache directory (default: `<scratch>/dependencies`)
+ *   fetchDependency  optional `async ({ repository, revision, subdir }) => void` filling the
+ *                 cache for a dependency it lacks, through the pinned path (`fetchIntoCache`);
+ *                 without it, the cache must already hold the whole graph
+ *   compilerVersion  `sui --version`'s answer, which decides the implicit framework dependencies
+ *   isolation     as `networkIsolation()` (the default for the real process seam); a refusal
+ *                 is `build-failed` with its reason, and the compiler is not run
  *
  * Returns the package verdict plus `{ profile, build, dependencies }`. A tree that cannot be
- * staged (an unresolved local dependency, a file that is not the plan's) is `build-failed`
- * with the reason, and the compiler is not run.
+ * staged (an unresolved local dependency, a file that is not the plan's, a dependency missing
+ * from the cache or a manifest the rewrite cannot carry) is `build-failed` with the reason,
+ * and the compiler is not run.
  */
 export async function verifyBundle({ bundle, chainModules, resolveLocal = async () => null, sui,
                                      profile = 'default', scratch, moveHome, keep = false,
-                                     runImpl = runProcess, timeoutMs = BUILD_TIMEOUT_MS }) {
+                                     runImpl = runProcess, timeoutMs = BUILD_TIMEOUT_MS,
+                                     depCache, fetchDependency, compilerVersion, isolation }) {
   if (!Object.hasOwn(BUILD_PROFILES, profile)) throw new Error(`'${profile}' is not a build profile`);
   if (!Array.isArray(chainModules) || chainModules.length === 0) {
     throw new Error('verification needs the module bytes that ran');
@@ -475,13 +584,33 @@ export async function verifyBundle({ bundle, chainModules, resolveLocal = async 
                  + staged.unresolved.map((u) => `${u.name} (${u.local})`).join(', ') },
                dependencies };
     }
-    const b = await buildPackage({ sui, packageDir: staged.packageDir, profile, runImpl, timeoutMs,
+    // The located repository's own packages: the root and the local dependencies staged
+    // beside it. Their manifests, and every dependency they reach, are resolved offline.
+    const tree = join(work, 'tree');
+    const repoPackages = [{ path: bundle.path }, ...staged.local].map((l) => ({
+      dir: l.path === '' ? tree : join(tree, ...l.path.split('/')), label: l.path || '.' }));
+    const graph = await resolveOfflineGraph({ packages: repoPackages, work,
+      cache: dependencyCache(depCache ?? join(scratch, 'dependencies')),
+      ...(fetchDependency ? { fetch: fetchDependency } : {}), compilerVersion });
+    if (!graph.ok) {
+      return { profile, ...packageVerdict(buildFailedRows(chainModules)),
+               build: { ran: false, reason: `the dependency graph is not available offline: ${graph.reason}` },
+               dependencies: { ...dependencies, missing: graph.missing } };
+    }
+    dependencies.resolved = graph.resolved;
+    dependencies.rewritten = graph.rewritten;
+    const iso = isolation ?? defaultIsolation(runImpl);
+    if (iso.refusal) {
+      return { profile, ...packageVerdict(buildFailedRows(chainModules)),
+               build: { ran: false, reason: iso.refusal }, dependencies };
+    }
+    const b = await buildPackage({ sui, packageDir: staged.packageDir, profile, runImpl, timeoutMs, isolation: iso,
                                    home: join(work, 'home'), moveHome: moveHome ?? join(work, 'move-home') });
     // The bytecode versions the build wrote, read from the modules themselves: what `v6`
     // is classified by (see `classify`), and recorded because the built bytes are not.
     const binaryVersions = [...new Set(b.modules.map((m) => selfOf(m.bytes)?.binaryVersion ?? null))]
       .sort((x, y) => (x ?? -1) - (y ?? -1));
-    const build = { ran: true, argv: b.argv, env: b.env, ms: b.ms, exitCode: b.exitCode, signal: b.signal,
+    const build = { ran: true, argv: b.argv, env: b.env, network: b.network, ms: b.ms, exitCode: b.exitCode, signal: b.signal,
                     packageName: b.packageName, modulesBuilt: b.modules.length, binaryVersions };
     if (!b.ok) {
       return { profile, ...packageVerdict(buildFailedRows(chainModules)),

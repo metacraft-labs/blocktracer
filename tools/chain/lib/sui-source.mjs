@@ -58,7 +58,8 @@
 //   - The tree a revision holds is read with git over https from github.com — trees only
 //     (`--depth 1 --filter=blob:none`, lazy fetching disabled with `GIT_NO_LAZY_FETCH`),
 //     with no user or system git configuration, no credential helper, no proxy, certificate
-//     verification on and redirects off. github.com is resolved and checked the same way,
+//     verification on against a system bundle from a fixed list (the caller's CA variables are
+//     dropped), and redirects off. github.com is resolved and checked the same way,
 //     and git is handed the checked address (`http.curloptResolve`, git 2.37 or later), so
 //     its transfers connect only to it.
 //     The tree's blob ids then bind each fetched file: a file whose git blob id is not the one
@@ -78,7 +79,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { request as httpsRequest } from 'node:https';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -547,20 +548,47 @@ export const rawUrl = (owner, repo, commit, path) => `https://raw.githubusercont
 // redirect, go through a proxy or skip certificate verification. The environment variables
 // that would inject configuration (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG`),
 // select another repository and so its configuration (`GIT_DIR`, `GIT_COMMON_DIR`,
-// `GIT_WORK_TREE`), disable verification (`GIT_SSL_NO_VERIFY`) or route through a proxy
-// (curl's `*_proxy`) are dropped.
-const GIT_ENV = (() => {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
+// `GIT_WORK_TREE`), disable verification (`GIT_SSL_NO_VERIFY`), route through a proxy
+// (curl's `*_proxy`) or choose which certificate authorities are trusted (`GIT_SSL_CAINFO`,
+// `GIT_SSL_CAPATH`, OpenSSL's `SSL_CERT_FILE` and `SSL_CERT_DIR`, Nix's `NIX_SSL_CERT_FILE`,
+// curl's `CURL_CA_BUNDLE`) are dropped. The trust store git verifies github.com against is
+// chosen here instead, from `CA_BUNDLES` (`caBundleArgs`).
+const DROPPED_GIT_ENV = /^(GIT_CONFIG(_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+))?|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_SSL_NO_VERIFY|GIT_PROXY_COMMAND|GIT_SSL_CAINFO|GIT_SSL_CAPATH|SSL_CERT_FILE|SSL_CERT_DIR|NIX_SSL_CERT_FILE|CURL_CA_BUNDLE)$/;
+
+/** The environment git runs with, built from `base` (the caller's environment by default). */
+export function gitEnv(base = process.env) {
+  const env = { ...base, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
                 GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_ASKPASS: '/bin/false' };
   for (const k of Object.keys(env)) {
-    if (/^(GIT_CONFIG(_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+))?|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_SSL_NO_VERIFY|GIT_PROXY_COMMAND)$/.test(k)
-        || /^(https?|all|no)_proxy$/i.test(k)) delete env[k];
+    if (DROPPED_GIT_ENV.test(k) || /^(https?|all|no)_proxy$/i.test(k)) delete env[k];
   }
   return env;
-})();
+}
 const GIT_SAFE = ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
                   '-c', 'credential.helper=', '-c', 'http.followRedirects=false',
                   '-c', 'http.sslVerify=true', '-c', 'http.proxy='];
+
+/**
+ * The system certificate bundles git may verify github.com against, in the order they are
+ * tried: Debian, Ubuntu, Arch and NixOS; Fedora and RHEL; macOS, Alpine and Arch; openSUSE.
+ * The list is fixed here and never extended from the environment, so a caller's variable
+ * cannot add a certificate authority to the transfers.
+ */
+export const CA_BUNDLES = Object.freeze(['/etc/ssl/certs/ca-certificates.crt',
+  '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/cert.pem', '/etc/ssl/ca-bundle.pem']);
+
+/**
+ * `-c http.sslCAInfo=<bundle>` for the first of `CA_BUNDLES` that exists (`exists` is the
+ * filesystem seam). Throws when none does: git would then fall back to whatever trust store
+ * its build names, which is not a choice this module makes.
+ */
+export function caBundleArgs({ bundles = CA_BUNDLES, exists = existsSync } = {}) {
+  const found = bundles.find((p) => exists(p));
+  if (found === undefined) {
+    throw new Error(`git refused: no system certificate bundle at ${bundles.join(', ')}`);
+  }
+  return ['-c', `http.sslCAInfo=${found}`];
+}
 
 /** The host every git transfer here talks to, and the port it is reached on. */
 export const GIT_HOST = 'github.com';
@@ -586,20 +614,25 @@ export const parseGitVersion = (out) => {
 };
 
 const defaultGitRun = (args, opts = {}) => run('git', args,
-  { env: GIT_ENV, timeout: LIMITS.timeoutMs * 4, maxBuffer: 64 << 20, ...opts });
+  { env: gitEnv(), timeout: LIMITS.timeoutMs * 4, maxBuffer: 64 << 20, ...opts });
 
 /**
- * A git runner for `gitTree`: every invocation carries `GIT_SAFE`, and every invocation that
- * reaches the network (`network: true`) also carries the pin for an address of `GIT_HOST`
- * resolved once and validated like `fetchLimited`'s, so git connects only to the address
- * that was checked. Refuses a git older than `MIN_GIT_VERSION`, which would ignore the pin.
- * `runImpl(args, opts)` is the process seam, `resolve` and `addressAllowed` the DNS ones.
+ * A git runner for `gitTree`: every invocation carries `GIT_SAFE` and runs with `gitEnv`
+ * (built from `baseEnv`, the caller's environment by default), and every invocation that
+ * reaches the network (`network: true`) also carries the certificate bundle `caBundleArgs`
+ * chose and the pin for an address of `GIT_HOST` resolved once and validated like
+ * `fetchLimited`'s, so git connects only to the address that was checked. Refuses a git
+ * older than `MIN_GIT_VERSION`, which would ignore the pin. `runImpl(args, opts)` is the
+ * process seam (it is handed the environment as `opts.env`), `resolve` and
+ * `addressAllowed` the DNS ones, `caBundles` and `exists` the trust-store ones.
  */
-export function pinnedGit({ runImpl = defaultGitRun, resolve, addressAllowed } = {}) {
+export function pinnedGit({ runImpl = defaultGitRun, resolve, addressAllowed, baseEnv = process.env,
+                            caBundles, exists } = {}) {
   let pin = null;
   let checked = null;
+  const env = gitEnv(baseEnv);
   const ensureVersion = () => (checked ??= (async () => {
-    const { stdout } = await runImpl(['--version']);
+    const { stdout } = await runImpl(['--version'], { env });
     const v = parseGitVersion(stdout);
     const ok = v !== null && (v[0] - MIN_GIT_VERSION[0] || v[1] - MIN_GIT_VERSION[1]
                               || v[2] - MIN_GIT_VERSION[2]) >= 0;
@@ -608,13 +641,16 @@ export function pinnedGit({ runImpl = defaultGitRun, resolve, addressAllowed } =
         + `${MIN_GIT_VERSION.join('.')}, which cannot pin the address it connects to (http.curloptResolve)`);
     }
   })());
-  const ensurePin = () => (pin ??= validatedAddress(GIT_HOST, {
-    ...(resolve ? { resolve } : {}), ...(addressAllowed ? { addressAllowed } : {}),
-  }).then(({ address }) => gitPinArgs(address)));
+  const ensurePin = () => (pin ??= (async () => {
+    const ca = caBundleArgs({ ...(caBundles ? { bundles: caBundles } : {}), ...(exists ? { exists } : {}) });
+    const { address } = await validatedAddress(GIT_HOST, {
+      ...(resolve ? { resolve } : {}), ...(addressAllowed ? { addressAllowed } : {}) });
+    return [...ca, ...gitPinArgs(address)];
+  })());
   return async (args, { network = false, ...opts } = {}) => {
     await ensureVersion();
     const extra = network ? await ensurePin() : [];
-    return runImpl([...GIT_SAFE, ...extra, ...args], opts);
+    return runImpl([...GIT_SAFE, ...extra, ...args], { env, ...opts });
   };
 }
 
@@ -623,12 +659,14 @@ export function pinnedGit({ runImpl = defaultGitRun, resolve, addressAllowed } =
  * `path` at it (plus the repository root's top level, where a LICENSE is), read with git
  * into a bare cache under `cacheDir`. Trees only: no blob is fetched. git runs through
  * `pinnedGit`, so the transfers connect only to a validated address of github.com; `runImpl`,
- * `resolve` and `addressAllowed` are its seams.
- * Returns `{ commit, entries: [{ path, blobId }], root: [{ path, blobId }] }`, or null when
- * the revision does not exist.
+ * `resolve`, `addressAllowed`, `baseEnv`, `caBundles` and `exists` are its seams.
+ * Returns `{ commit, treeId, entries: [{ path, blobId }], root: [{ path, blobId }] }`, or null
+ * when the revision does not exist. `treeId` is git's id of the tree at `path` (null when git
+ * does not answer one).
  */
-export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, resolve, addressAllowed }) {
-  const git = pinnedGit({ runImpl, resolve, addressAllowed });
+export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, resolve, addressAllowed,
+                                baseEnv, caBundles, exists }) {
+  const git = pinnedGit({ runImpl, resolve, addressAllowed, baseEnv, caBundles, exists });
   const parsed = parseRepository(`https://github.com/${owner}/${repo}`);
   const url = parsed.url;
   const rev = safeRevision(revision);
@@ -671,23 +709,28 @@ export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, 
   };
   const entries = await list(['-r', commit, '--', ...(sub === '' ? [] : [`${sub}/`])]);
   const root = await list([commit]);
-  return { commit, entries, root };
+  const { stdout: tid } = await git(['-C', bare, 'rev-parse', sub === '' ? `${commit}^{tree}` : `${commit}:${sub}`]);
+  const treeId = /^[0-9a-f]{40}$/.test(String(tid).trim()) ? String(tid).trim() : null;
+  return { commit, treeId, entries, root };
 }
 
 /**
- * The files of a Move package at `path`, chosen from a tree listing: its `Move.toml` and
- * every `.move` file under `sources/`. Null when there is no `Move.toml`. Symlinks and
- * submodules are not followed (only regular files, modes 100644/100755, are taken).
+ * The files of a Move package at `path`, chosen from a tree listing: its `Move.toml`, the
+ * files named in `extra` that the package directory holds (package-relative; a dependency
+ * fetch asks for its lock files), and every `.move` file under `sources/`. Null when there is
+ * no `Move.toml`. Symlinks and submodules are not followed (only regular files, modes
+ * 100644/100755, are taken).
  */
-export function selectPackageFiles(entries, path) {
+export function selectPackageFiles(entries, path, { extra = [] } = {}) {
   const base = path === '' ? '' : `${path}/`;
   const regular = entries.filter((e) => e.mode === '100644' || e.mode === '100755');
   const toml = regular.find((e) => e.path === `${base}Move.toml`);
   if (toml === undefined) return null;
+  const extras = extra.map((x) => regular.find((e) => e.path === `${base}${x}`)).filter(Boolean);
   const sources = regular.filter((e) => e.path.startsWith(`${base}sources/`) && e.path.endsWith('.move'))
     .sort((a, b) => (a.path < b.path ? -1 : 1));
-  for (const e of [toml, ...sources]) safeRepoPath(e.path);
-  return [toml, ...sources];
+  for (const e of [toml, ...extras, ...sources]) safeRepoPath(e.path);
+  return [toml, ...extras, ...sources];
 }
 
 /** The repository's licence file at the root, by GitHub's usual names. */
@@ -760,8 +803,8 @@ export function moveTomlDependencies(text) {
  * `sha256`) and the bytes. Refuses on the limits; null when the path is not a Move package.
  */
 export async function fetchPackageFiles({ owner, repo, commit, path, entries, transport, resolve,
-                                         pace = () => Promise.resolve() }) {
-  const chosen = selectPackageFiles(entries, path);
+                                         pace = () => Promise.resolve(), extra = [] }) {
+  const chosen = selectPackageFiles(entries, path, { extra });
   if (chosen === null) return null;
   if (chosen.length > LIMITS.maxFiles) return { limits: `${chosen.length} files, over ${LIMITS.maxFiles}` };
   const files = [];
@@ -778,7 +821,7 @@ export async function fetchPackageFiles({ owner, repo, commit, path, entries, tr
     total += bytes.length;
     if (total > LIMITS.maxPackageBytes) return { limits: `over ${LIMITS.maxPackageBytes} bytes` };
     files.push({ path: path === '' ? e.path : e.path.slice(path.length + 1), size: bytes.length,
-                 sha256: sha256(bytes), bytes });
+                 sha256: sha256(bytes), blobId: e.blobId, bytes });
   }
   return { files, bytes: total };
 }

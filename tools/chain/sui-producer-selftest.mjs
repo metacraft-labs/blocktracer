@@ -33,7 +33,9 @@
 //       a system package at the manifest revision of its epoch's protocol, its bytes tied
 //       to that protocol's compiled snapshot, an upgraded registered package at the version
 //       that ran, an unregistered one `not found` with its reason — and the one fetch path's
-//       refusals, and that it and git connect only to the address they validated
+//       refusals, that it and git connect only to the address they validated, and that git
+//       verifies against a system certificate bundle from a fixed list, never one the
+//       caller's environment names
 //   §11 source verification: compiled modules against the bytes that ran, per module and per
 //       package; a mismatch discards the whole bundle (with a matching bundle in the same run
 //       as its control); a flipped chain byte turns a verified module into a mismatch; the
@@ -41,8 +43,12 @@
 //       build profiles: `v6` (bytecode version 6) is tried only after a `default` mismatch,
 //       both attempts are kept, the rate is stated both ways and re-derived (a forged figure
 //       is caught), and a package `v6` still does not reproduce is classified (compiler era;
-//       named address 0x0). Its real-compile arms (§11b) run only when SUI_BIN names a `sui`
-//       binary, are counted apart, and otherwise report NOT MEASURED
+//       named address 0x0). The dependency graph is resolved offline before the compiler
+//       starts: a dependency missing from the cache refuses the build with the compiler never
+//       started, a cached graph is staged with `local` paths only, and the compiler's
+//       environment leaves git no transport but `file` (checked with the real git). Its
+//       real-compile arms (§11b) run only when SUI_BIN names a `sui` binary, are counted
+//       apart, and otherwise report NOT MEASURED
 //
 // §9's inputs, and why each is what it is. No mock: the package bytes are the committed
 // transcripts' own `objectBcs` (what `sui replay` read). The GraphQL side is
@@ -95,13 +101,25 @@
 // observation. Two seams make it offline, each said where it is used: the client is
 // `http.request` on the servers' port rather than `https.request` on 443 (TLS is Node's own,
 // unchanged), and the address rule is narrowed to accept 127.0.0.1 alone, so that address
-// stands in for the public one a real check passes. The git arms record the argv a STUB
-// process runner is given, because the pin under test is an argument; no git runs.
+// stands in for the public one a real check passes. The two arms that observe 127.0.0.2 are
+// skipped by name on macOS, which has no such address by default (see `secondLoopbackArm`).
+// The git arms record the argv and environment a STUB process runner is given, because the
+// pin and the trust store under test are arguments and variables; no git runs there.
+//
+// §11's dependency arms fill the dependency cache with literal packages through the cache's
+// own `store` and replace the compiler with a stub that records its argv, its environment and
+// the manifests it would read: what is under test is the resolution, the refusal and the
+// rewrite BEFORE the compiler, and a real compile is not run by this suite. The pinned fetch
+// into the cache runs over the stub git and stub transport described above. The compiler's
+// git restriction is checked with the REAL git binary in that environment: an https remote
+// is refused by git's own transport check, which happens before any connection, and a
+// file:// remote is the control.
 //
 // Every arm that asserts a refusal or a distinction has a control beside it that takes
 // the other branch, so the arm measures the rule and not the fixture
 // (spec/Testing/Verification-Harness-Traps.md).
 
+import { execFile as execFileCb } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -122,12 +140,16 @@ import {
 } from './lib/sui-packages.mjs';
 import { ENTERED, READING as IDENTITY_READING, TRANSCRIPTS } from './sui-package-identity-check.mjs';
 import {
-  classifyLicence, fetchLimited, fetchPackageFiles, gitBlobId, gitPinArgs, gitTree, isNonPublicAddress, MIN_GIT_VERSION,
+  CA_BUNDLES, classifyLicence, fetchLimited, fetchPackageFiles, gitBlobId, gitPinArgs, gitTree, isNonPublicAddress, MIN_GIT_VERSION,
   mvrSourcePlan, OUTCOMES, pinnedTransport, republicationFor, systemSourcePlan,
 } from './lib/sui-source.mjs';
 import { enteredIdentities, PLAN, planFor, replan } from './sui-source-plan.mjs';
 import {
-  BUILD_PROFILES, CLASSIFICATIONS, compareModules, localDependencyPath, packageVerdict, PROFILE_ORDER, rederive,
+  dependencyCache, dependencyEntries, fetchIntoCache, needsImplicit, SYSTEM_DEPENDENCIES,
+} from './lib/sui-deps.mjs';
+import {
+  BUILD_PROFILES, buildPackage, CLASSIFICATIONS, compareModules, COMPILER_NETWORK, compilerNetworkEnv, localDependencyPath,
+  NETNS_PREFIX, networkIsolation, NO_ROUTE_PROXY, packageVerdict, PROFILE_ORDER, rederive,
   publishableLog, rederivePackage, suiVersion, verificationRates, verifyBundle, verifyPackage, ZERO_ADDRESS,
 } from './lib/sui-verify.mjs';
 import {
@@ -141,6 +163,29 @@ const ck = (label, cond) => {
   if (!cond) { failed++; console.error(`  FAIL  ${label}`); } else console.error(`  ok    ${label}`);
 };
 const test = (name) => console.error(`\n${name}`);
+
+// Arms a platform cannot run are SKIPPED BY NAME, never silently and never as a pass: each
+// prints a SKIP line with its reason, is counted in `skipped` and not in `asserted`, and the
+// declared count at the end is `asserted + skipped`. The only such arms are the real-socket
+// ones that bind 127.0.0.2, which macOS does not configure on its loopback interface by
+// default. `SUI_SELFTEST_PLATFORM` forces the platform, so the skip path can be run on any
+// host; the run says when it was forced.
+const PLATFORM = process.env.SUI_SELFTEST_PLATFORM || process.platform;
+const skips = { count: 0, names: [] };
+/** Why `platform` cannot run an arm that binds a second loopback address, or null. */
+const secondLoopbackSkip = (platform) => (platform === 'darwin' ? 'darwin: no 127.0.0.2 by default' : null);
+/**
+ * Run `arm()` (which makes its own `ck` calls), or skip it by name on a platform that has no
+ * second loopback address; `tally` receives the skip. Returns whether the arm ran.
+ */
+async function secondLoopbackArm(name, arm, { platform = PLATFORM, tally = skips, log = console.error } = {}) {
+  const why = secondLoopbackSkip(platform);
+  if (why === null) { await arm(); return true; }
+  tally.count++;
+  tally.names.push(name);
+  log(`  SKIP  (${why}): ${name}`);
+  return false;
+}
 
 const A = `0x${'a'.repeat(64)}`;
 const B = `0x${'b'.repeat(64)}`;
@@ -873,7 +918,9 @@ test('§10 source resolution: provider, outcome and revision per package entered
   // The production transport over real sockets (see the header): two loopback servers on one
   // port, A on 127.0.0.1 and B on 127.0.0.2. The address rule is narrowed to accept A's
   // address alone, so A stands in for the public address the check passes; the resolver
-  // answers A first and B afterwards. Only A may ever see the request.
+  // answers A first and B afterwards. Only A may ever see the request. B is started only where
+  // the platform has 127.0.0.2; the two arms that observe B are skipped by name elsewhere, and
+  // the two that need only A run everywhere.
   const hits = { a: [], b: [] };
   const listen = (host, port, tag) => new Promise((ok, bad) => {
     const srv = createHttpServer((req, res) => {
@@ -885,26 +932,31 @@ test('§10 source resolution: provider, outcome and revision per package entered
     srv.once('error', bad);
     srv.listen(port, host, () => ok(srv));
   });
+  if (PLATFORM !== process.platform) console.error(`  (platform forced to ${PLATFORM} by SUI_SELFTEST_PLATFORM)`);
   const srvA = await listen('127.0.0.1', 0, 'a');
   const port = srvA.address().port;
-  const srvB = await listen('127.0.0.2', port, 'b');
+  const srvB = secondLoopbackSkip(PLATFORM) === null ? await listen('127.0.0.2', port, 'b') : null;
   try {
     const local = pinnedTransport({ request: httpRequest, port });
     const onlyA = (a) => a === '127.0.0.1';
-    const rbLocal = rebinding([{ address: '127.0.0.1', family: 4 }], [{ address: '127.0.0.2', family: 4 }]);
     // A failure is a red arm, not a crash: a transport that connected somewhere else fails here.
     const attempt = (opts) => fetchLimited(raw, opts).catch((e) => Buffer.from(`error: ${e.cause?.message ?? e.message}`));
-    const gotRb = await attempt({ resolve: rbLocal, addressAllowed: onlyA, transport: local });
-    ck('over a real socket, a rebinding answer does not move the connection: the validated address '
-       + `served it, the rebound one saw nothing — A ${hits.a.length}, B ${hits.b.length}, body `
-       + `'${gotRb.toString()}', Host '${hits.a[0]}'`,
-       gotRb.toString() === 'A' && hits.a.length === 1 && hits.b.length === 0
-       && hits.a[0] === `raw.githubusercontent.com:${port}` && rbLocal.calls === 1);
-    const [a0, b0] = [hits.a.length, hits.b.length];
-    const gotStable = await attempt({ resolve: async () => [{ address: '127.0.0.1', family: 4 }],
-                                      addressAllowed: onlyA, transport: local });
-    ck('CONTROL: a stable resolver fetches through the same transport, from the validated address',
-       gotStable.toString() === 'A' && hits.a.length === a0 + 1 && hits.b.length === b0);
+    await secondLoopbackArm('over a real socket, a rebinding answer does not move the connection', async () => {
+      const rbLocal = rebinding([{ address: '127.0.0.1', family: 4 }], [{ address: '127.0.0.2', family: 4 }]);
+      const gotRb = await attempt({ resolve: rbLocal, addressAllowed: onlyA, transport: local });
+      ck('over a real socket, a rebinding answer does not move the connection: the validated address '
+         + `served it, the rebound one saw nothing — A ${hits.a.length}, B ${hits.b.length}, body `
+         + `'${gotRb.toString()}', Host '${hits.a[0]}'`,
+         gotRb.toString() === 'A' && hits.a.length === 1 && hits.b.length === 0
+         && hits.a[0] === `raw.githubusercontent.com:${port}` && rbLocal.calls === 1);
+    });
+    await secondLoopbackArm('CONTROL: a stable resolver fetches through the same transport, from the validated address', async () => {
+      const [a0, b0] = [hits.a.length, hits.b.length];
+      const gotStable = await attempt({ resolve: async () => [{ address: '127.0.0.1', family: 4 }],
+                                        addressAllowed: onlyA, transport: local });
+      ck('CONTROL: a stable resolver fetches through the same transport, from the validated address',
+         gotStable.toString() === 'A' && hits.a.length === a0 + 1 && hits.b.length === b0);
+    });
     ck('over a real socket, a redirect is refused and a body past the limit is cut off while it streams',
        await refused(() => fetchLimited(raw.replace('Move.toml', 'redirect'), {
          resolve: async () => [{ address: '127.0.0.1', family: 4 }], addressAllowed: onlyA, transport: local }), /redirects/)
@@ -917,7 +969,24 @@ test('§10 source resolution: provider, outcome and revision per package entered
        && hits.a.length === before);
   } finally {
     await new Promise((ok) => srvA.close(ok));
-    await new Promise((ok) => srvB.close(ok));
+    if (srvB) await new Promise((ok) => srvB.close(ok));
+  }
+
+  // The skip rule itself, with the platform forced through the seam and a tally of its own (so
+  // the suite's count is untouched): darwin skips the arm by name, prints it, and never runs
+  // it; linux runs it and records no skip.
+  {
+    const tally = { count: 0, names: [] };
+    const lines = [];
+    let ran = 0;
+    const darwin = await secondLoopbackArm('arm X', async () => { ran++; }, { platform: 'darwin', tally, log: (l) => lines.push(l) });
+    ck('on darwin an arm that binds 127.0.0.2 is skipped BY NAME: it does not run, it is counted as a '
+       + `skip and not as an assertion, and a SKIP line names it — ${JSON.stringify(lines)}`,
+       darwin === false && ran === 0 && tally.count === 1 && tally.names.join() === 'arm X'
+       && lines.length === 1 && lines[0] === '  SKIP  (darwin: no 127.0.0.2 by default): arm X');
+    const linux = await secondLoopbackArm('arm X', async () => { ran++; }, { platform: 'linux', tally, log: (l) => lines.push(l) });
+    ck('CONTROL: on linux the same arm runs and nothing is skipped or printed',
+       linux === true && ran === 1 && tally.count === 1 && lines.length === 1);
   }
 
   // git: every invocation that reaches the network carries the pin for a validated address
@@ -970,6 +1039,47 @@ test('§10 source resolution: provider, outcome and revision per package entered
     ck('the git pin brackets an IPv6 address and refuses anything that is not an address',
        gitPinArgs('2606:50c0::1')[1] === 'http.curloptResolve=github.com:443:[2606:50c0::1]'
        && (() => { try { gitPinArgs('evil.example'); return false; } catch { return true; } })());
+
+    // The trust store: the caller's CA variables never reach git, and the bundle git verifies
+    // against is the first of the fixed list that exists. The stub records the environment
+    // git is handed (`opts.env`) beside its argv.
+    const envCalls = [];
+    const envGit = (exists) => async (args, opts) => { envCalls.push({ args, env: opts?.env ?? null }); return fakeGit('2.54.0')(args); };
+    const CALLER = { PATH: '/usr/bin', LANG: 'C.UTF-8', GIT_SSL_CAINFO: '/home/u/caller.pem',
+                     GIT_SSL_CAPATH: '/home/u/cas', SSL_CERT_FILE: '/home/u/caller.pem', SSL_CERT_DIR: '/home/u/cas',
+                     NIX_SSL_CERT_FILE: '/home/u/caller.pem', CURL_CA_BUNDLE: '/home/u/caller.pem' };
+    const CA_VARS = ['GIT_SSL_CAINFO', 'GIT_SSL_CAPATH', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NIX_SSL_CERT_FILE', 'CURL_CA_BUNDLE'];
+    const onlyBundle = (want) => (p) => p === want || p === '/home/u/caller.pem';
+    await gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache, runImpl: envGit(),
+                    resolve: async () => [{ address: '140.82.112.3', family: 4 }], baseEnv: CALLER,
+                    exists: onlyBundle('/etc/ssl/certs/ca-certificates.crt') });
+    const netEnv = envCalls.filter((c) => c.args.includes('ls-remote') || c.args.includes('fetch'));
+    const caOf = (a) => a.filter((x) => x.startsWith('http.sslCAInfo='));
+    ck('the caller\'s CA variables (GIT_SSL_CAINFO, GIT_SSL_CAPATH, SSL_CERT_FILE, SSL_CERT_DIR, '
+       + 'NIX_SSL_CERT_FILE, CURL_CA_BUNDLE) are in no environment git is given, and every network '
+       + `call names the system bundle instead — ${JSON.stringify(netEnv.map((c) => caOf(c.args)))}`,
+       envCalls.length > 0 && envCalls.every((c) => c.env !== null && CA_VARS.every((k) => !(k in c.env)))
+       && netEnv.length === 2
+       && netEnv.every((c) => JSON.stringify(caOf(c.args)) === '["http.sslCAInfo=/etc/ssl/certs/ca-certificates.crt"]'));
+    ck('CONTROL: a variable of the caller\'s that selects no trust store (LANG) does reach git, so the '
+       + 'arm above reads the environment git is actually given',
+       envCalls.every((c) => c.env.LANG === 'C.UTF-8' && c.env.GIT_CONFIG_GLOBAL === '/dev/null'));
+    envCalls.length = 0;
+    await gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache, runImpl: envGit(),
+                    resolve: async () => [{ address: '140.82.112.3', family: 4 }], baseEnv: CALLER,
+                    exists: onlyBundle('/etc/pki/tls/certs/ca-bundle.crt') });
+    ck('the bundle is the first of the fixed list that exists (here the second, /etc/pki/…), and a '
+       + 'path the caller named is never chosen although it exists',
+       CA_BUNDLES[1] === '/etc/pki/tls/certs/ca-bundle.crt'
+       && envCalls.filter((c) => c.args.includes('ls-remote') || c.args.includes('fetch'))
+         .every((c) => JSON.stringify(caOf(c.args)) === '["http.sslCAInfo=/etc/pki/tls/certs/ca-bundle.crt"]')
+       && !envCalls.some((c) => c.args.some((x) => x.includes('caller.pem'))));
+    envCalls.length = 0;
+    ck('with no bundle from the fixed list on the host, gitTree is refused before any network call',
+       await refused(() => gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache,
+         runImpl: envGit(), resolve: async () => [{ address: '140.82.112.3', family: 4 }], baseEnv: CALLER,
+         exists: (p) => p === '/home/u/caller.pem' }), /no system certificate bundle/)
+       && !envCalls.some((c) => c.args.includes('ls-remote') || c.args.includes('fetch')));
   } finally {
     rmSync(gitCache, { recursive: true, force: true });
   }
@@ -1037,7 +1147,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
   };
   const verify = (emit, extra = {}) => {
     const s = stub(emit, extra.code ?? 0);
-    return verifyBundle({ bundle: extra.bundle ?? memBundle('p', { 'Move.toml': toml('Std') }),
+    return verifyBundle({ bundle: extra.bundle ?? memBundle('p', { 'Move.toml': toml('MoveStdlib') }),
                           chainModules: extra.chain ?? std25, sui: '/nonexistent/sui',
                           scratch, runImpl: s.runImpl, resolveLocal: extra.resolveLocal })
       .then((v) => ({ v, calls: s.calls }));
@@ -1113,7 +1223,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
      withDep.v.outcome === 'verified' && asked.join() === 'crates/fw/move-stdlib'
      && withDep.calls[0]?.depToml === toml('MoveStdlib').toString()
      && withDep.v.dependencies.local[0].name === 'MoveStdlib');
-  const altered = { ...memBundle('p', { 'Move.toml': toml('Std') }) };
+  const altered = { ...memBundle('p', { 'Move.toml': toml('MoveStdlib') }) };
   altered.read = () => toml('Other');
   const notPlan = await verify(std25, { bundle: altered });
   ck('a source file whose bytes are not the ones the plan recorded is refused before any compile',
@@ -1123,19 +1233,297 @@ test('§11 source verification: compiled modules against the bytes that ran');
      (() => { try { localDependencyPath('a', '../../x'); return false; } catch { return true; } })()
      && localDependencyPath('crates/fw/sui', '../move-stdlib') === 'crates/fw/move-stdlib');
 
+  // ── The dependency graph, resolved offline before the compiler starts ────────────────
+  // The cache is filled with literal packages through its own `store`, exactly as
+  // `fetchIntoCache` fills it, and the compiler is a stub that records its argv, its
+  // environment, the git configuration it was pointed at and every manifest in the build
+  // directory when it is started.
+  const depCacheDir = mkdtempSync(join(scratch, 'deps-'));
+  const blobFile = (path, text) => {
+    const bytes = Buffer.from(text);
+    return { path, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+             blobId: gitBlobId(bytes), bytes };
+  };
+  const C_LIB = '1'.repeat(40);
+  const SYS = SYSTEM_DEPENDENCIES;
+  const fillCache = (dir, { lib = true, stdlib = true } = {}) => {
+    const c = dependencyCache(dir);
+    if (lib) {
+      c.store('https://github.com/acme/lib', 'v1.0.0', { commit: C_LIB, treeId: 'a'.repeat(40), files: [
+        blobFile('Move.toml', '[package]\nname = "Lib"\n\n[dependencies]\n\n[addresses]\nlib = "0x5"\n'),
+        blobFile('sources/lib.move', 'module lib::lib;\n')] }, '');
+    }
+    if (stdlib) {
+      c.store(SYS.repository, SYS.revision, { commit: SYS.revision, treeId: 'b'.repeat(40), files: [
+        blobFile('Move.toml', '[package]\nname = "MoveStdlib"\n\n[addresses]\nstd = "0x1"\n'),
+        blobFile('sources/vector.move', 'module std::vector;\n')] }, SYS.packages[0].subdir);
+    }
+    c.store(SYS.repository, SYS.revision, { commit: SYS.revision, treeId: 'c'.repeat(40), files: [
+      blobFile('Move.toml', '[package]\nname = "Sui"\n\n[dependencies]\nMoveStdlib = { local = "../move-stdlib" }\n\n[addresses]\nsui = "0x2"\n'),
+      blobFile('sources/object.move', 'module sui::object;\n')] }, SYS.packages[1].subdir);
+    return c;
+  };
+  const appToml = '[package]\nname = "App"\nedition = "2024"\n\n[dependencies]\n'
+    + 'Lib = { git = "https://github.com/acme/lib.git", rev = "v1.0.0", override = true }\n\n[addresses]\napp = "0x0"\n';
+  const appBundle = (text = appToml) => memBundle('packages/app', { 'Move.toml': text, 'sources/app.move': 'module app::app;\n' });
+  const walkTomls = (dir, base = dir, out = {}) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) { if (e.name !== 'home' && e.name !== 'move-home' && e.name !== 'build') walkTomls(p, base, out); }
+      else if (e.name === 'Move.toml') out[p.slice(base.length + 1)] = readFileSync(p, 'utf8');
+    }
+    return out;
+  };
+  const offlineStub = () => {
+    const calls = [];
+    const runImpl = async (file, args, opts) => {
+      const dir = args[args.indexOf('--path') + 1];
+      const work = join(dir, '..', '..', '..');
+      calls.push({ args, env: { ...opts.env }, gitconfig: readFileSync(opts.env.GIT_CONFIG_GLOBAL, 'utf8'),
+                   manifests: walkTomls(work), libSource: (() => {
+                     const p = join(work, 'deps', 'acme__lib', C_LIB, 'sources', 'lib.move');
+                     return existsSync(p) ? readFileSync(p, 'utf8') : null; })() });
+      const out = join(dir, 'build', 'App', 'bytecode_modules');
+      mkdirSync(out, { recursive: true });
+      for (const m of std25) writeFileSync(join(out, `${m.name}.mv`), m.bytes);
+      return { code: 0, signal: null, stdout: '', stderr: '' };
+    };
+    return { runImpl, calls };
+  };
+  const offline = async ({ bundle = appBundle(), cacheDir, compilerVersion = SYS.compiler, fetchDependency } = {}) => {
+    const st = offlineStub();
+    // A throw is reported as a red arm by the arms below, not as a crash of the suite.
+    const v = await verifyBundle({ bundle, chainModules: std25, sui: '/nonexistent/sui', scratch,
+                                   runImpl: st.runImpl, depCache: cacheDir, compilerVersion,
+                                   ...(fetchDependency ? { fetchDependency } : {}) })
+      .catch((e) => ({ outcome: 'threw', build: { ran: 'threw', reason: e.message }, dependencies: {} }));
+    return { v, calls: st.calls };
+  };
+
+  const fullDir = mkdtempSync(join(scratch, 'deps-full-'));
+  fillCache(fullDir);
+  const full = await offline({ cacheDir: fullDir });
+  const c0 = full.calls[0];
+  const rootStaged = c0?.manifests['tree/packages/app/Move.toml'] ?? '';
+  const res = full.v.dependencies?.resolved ?? [];
+  const byNode = (sub) => res.find((r) => r.subdir === sub);
+  ck('CONTROL: a fully cached graph is staged offline and the compiler is started once: the git '
+     + 'dependency is a `local` path (override kept), the framework the compiler would add is '
+     + 'named by local paths, no staged manifest names `git =`, and the resolved set records '
+     + `repository, revision, commit, subdir and tree id — ${res.length} node(s)`,
+     full.calls.length === 1 && full.v.outcome === 'verified'
+     && rootStaged.includes(`Lib = { local = "../../../deps/acme__lib/${C_LIB}", override = true }`)
+     && rootStaged.includes(`Sui = { local = "../../../deps/MystenLabs__sui/${SYS.revision}/crates/sui-framework/packages/sui-framework" }`)
+     && rootStaged.includes(`MoveStdlib = { local = "../../../deps/MystenLabs__sui/${SYS.revision}/crates/sui-framework/packages/move-stdlib" }`)
+     && Object.values(c0.manifests).every((t) => !/\bgit\s*=/.test(t))
+     && res.length === 3
+     && byNode('')?.repository === 'https://github.com/acme/lib' && byNode('').revision === 'v1.0.0'
+     && byNode('').commit === C_LIB && byNode('').treeId === 'a'.repeat(40)
+     && byNode(SYS.packages[0].subdir)?.commit === SYS.revision && byNode(SYS.packages[0].subdir).treeId === 'b'.repeat(40)
+     && byNode(SYS.packages[0].subdir).via.some((x) => /MoveStdlib \(local\)/.test(x))
+     && byNode(SYS.packages[0].subdir).via.some((x) => /MoveStdlib \(implicit\)/.test(x)));
+  const allowedKeys = new Set(['PATH', 'HOME', 'MOVE_HOME', 'TMPDIR', 'GIT_TERMINAL_PROMPT', 'GIT_CONFIG_NOSYSTEM',
+    'GIT_CONFIG_GLOBAL', 'GIT_ALLOW_PROTOCOL', 'http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY',
+    'ALL_PROXY', 'no_proxy', 'NO_PROXY']);
+  ck('the compiler\'s environment forbids network git: GIT_ALLOW_PROTOCOL=file, a global git '
+     + 'configuration in its scratch HOME with protocol.allow=never and only file allowed, no system '
+     + 'configuration, every proxy variable at a port nothing listens on, and no variable of the '
+     + `caller's — ${Object.keys(c0?.env ?? {}).length} variable(s)`,
+     c0 !== undefined && c0.env.GIT_ALLOW_PROTOCOL === 'file' && c0.env.GIT_CONFIG_NOSYSTEM === '1'
+     && c0.env.GIT_CONFIG_GLOBAL === join(c0.env.HOME, '.gitconfig')
+     && /\[protocol\]\n\tallow = never\n\[protocol "file"\]\n\tallow = always/.test(c0.gitconfig)
+     && ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']
+       .every((k) => c0.env[k] === NO_ROUTE_PROXY) && c0.env.NO_PROXY === ''
+     && Object.keys(c0.env).every((k) => allowedKeys.has(k))
+     && JSON.stringify(full.v.build.network) === JSON.stringify({ ...COMPILER_NETWORK, isolation: 'netns' }));
+  // Real git under exactly that environment: an https remote is refused by git itself, before
+  // any connection (the message is git's transport check, not a network error), and a file
+  // remote is read.
+  const gitHome = mkdtempSync(join(scratch, 'git-home-'));
+  const gitEnvOffline = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: gitHome, ...compilerNetworkEnv(gitHome) };
+  const realGit = (args) => new Promise((ok) => execFileCb('git', args, { env: gitEnvOffline, timeout: 30_000 },
+    (err, stdout, stderr) => ok({ code: err ? (err.code ?? 1) : 0, stdout: String(stdout), stderr: String(stderr) })));
+  const https = await realGit(['ls-remote', 'https://github.com/MystenLabs/sui.git']);
+  ck(`real git in the compiler's environment refuses an https remote before connecting — exit ${https.code}, `
+     + `'${https.stderr.trim().split('\n').pop()}'`,
+     https.code !== 0 && /transport 'https' not allowed/.test(https.stderr));
+  const bare = join(gitHome, 'local.git');
+  await new Promise((ok) => execFileCb('git', ['init', '-q', '--bare', bare], { env: gitEnvOffline }, ok));
+  const file = await realGit(['ls-remote', `file://${bare}`]);
+  ck(`CONTROL: the same git in the same environment reads a file:// remote — exit ${file.code}`,
+     file.code === 0 && file.stderr === '');
+
+  const noLibDir = mkdtempSync(join(scratch, 'deps-nolib-'));
+  fillCache(noLibDir, { lib: false });
+  const noLib = await offline({ cacheDir: noLibDir });
+  ck('a git dependency missing from the cache is refused before any compile: the compiler is never '
+     + `started and the missing dependency is named — ${noLib.v.build.reason}`,
+     noLib.calls.length === 0 && noLib.v.outcome === 'build-failed' && noLib.v.build.ran === false
+     && noLib.v.dependencies.missing.length === 1
+     && noLib.v.dependencies.missing[0].repository === 'https://github.com/acme/lib'
+     && noLib.v.dependencies.missing[0].revision === 'v1.0.0'
+     && /not in the cache: https:\/\/github\.com\/acme\/lib@v1\.0\.0:\./.test(noLib.v.build.reason));
+  const noStdDir = mkdtempSync(join(scratch, 'deps-nostd-'));
+  fillCache(noStdDir, { stdlib: false });
+  const noStd = await verifyBundle({ bundle: memBundle('p', { 'Move.toml':
+      '[package]\nname = "App"\nimplicit-dependencies = false\n\n[dependencies]\n'
+      + `Sui = { git = "https://github.com/MystenLabs/sui.git", rev = "${SYS.revision}", subdir = "${SYS.packages[1].subdir}" }\n` }),
+    chainModules: std25, sui: '/nonexistent/sui', scratch, runImpl: offlineStub().runImpl, depCache: noStdDir });
+  ck('a `local` dependency of a cached git dependency (Sui\'s ../move-stdlib) is looked up in the same '
+     + 'repository and commit, and absent from the cache it is refused before any compile',
+     noStd.build.ran === false && noStd.dependencies.missing.length === 1
+     && noStd.dependencies.missing[0].subdir === SYS.packages[0].subdir
+     && noStd.dependencies.missing[0].revision === SYS.revision && /MoveStdlib \(local\)/.test(noStd.dependencies.missing[0].via));
+  const implicitOf = (t) => needsImplicit(dependencyEntries(t));
+  ck('the implicit framework is added to a package that declares no framework dependency, and CONTROL: '
+     + 'not to one that declares Sui, sets implicit-dependencies = false, or is itself a framework package',
+     implicitOf('[package]\nname = "A"\n[dependencies]\n') === true
+     && implicitOf('[package]\nname = "A"\n[dependencies]\nSui = { local = "../s" }\n') === false
+     && implicitOf('[package]\nname = "A"\nimplicit-dependencies = false\n') === false
+     && implicitOf('[package]\nname = "MoveStdlib"\n') === false);
+  const otherSui = await offline({ cacheDir: fullDir, compilerVersion: 'sui 1.82.0-0000000' });
+  ck('the implicit framework is refused for a compiler other than the one its revision was read '
+     + `for, before any compile — ${otherSui.v.build.reason}`,
+     otherSui.calls.length === 0 && otherSui.v.build.ran === false
+     && /known for sui 1\.81\.1-e04cf9aa915c, not for 'sui 1\.82\.0-0000000'/.test(otherSui.v.build.reason));
+  // The rewrite changes the dependency lines and nothing else, and the dependency's files are
+  // the cache's bytes.
+  const origLines = appToml.split('\n');
+  const stagedLines = rootStaged.split('\n');
+  const changed = stagedLines.filter((l) => !origLines.includes(l));
+  const dropped = origLines.filter((l) => !stagedLines.includes(l));
+  const rw = full.v.dependencies?.rewritten?.find((r) => r.package === 'App');
+  ck('the rewrite changes only dependency lines — the git line replaced, the two framework lines '
+     + 'added, every other line kept in order — and a dependency\'s sources are staged byte for byte',
+     dropped.length === 1 && dropped[0].startsWith('Lib = { git =') && changed.length === 3
+     && changed.every((l) => /^(Lib|Sui|MoveStdlib) = \{ local = "/.test(l))
+     && JSON.stringify(stagedLines.filter((l) => origLines.includes(l))) === JSON.stringify(origLines.filter((l) => l !== dropped[0]))
+     && c0.libSource === 'module lib::lib;\n'
+     && rw?.replaced.join() === 'Lib' && rw.added.join() === 'MoveStdlib,Sui'
+     && rw.originalSha256 === createHash('sha256').update(appToml).digest('hex'));
+  const refusedBuilds = await Promise.all([
+    appToml.replace('override = true', 'addr_subst = { "a" = "0x1" }'),
+    appToml.replace(', rev = "v1.0.0"', ''),
+    `${appToml}\n[dev-dependencies]\nT = { git = "https://github.com/acme/t.git", rev = "v1" }\n`,
+    appToml.replace('override = true', 'digest = "abc"'),
+  ].map((t) => offline({ bundle: appBundle(t), cacheDir: fullDir })));
+  ck('a dependency field the rewrite would not carry (a nested addr_subst table, an unknown `digest` '
+     + 'key), a git dependency with no rev, and a git dev-dependency are each refused before any compile',
+     refusedBuilds.every((r) => r.calls.length === 0 && r.v.build.ran === false)
+     && /field the rewrite does not carry/.test(refusedBuilds[0].v.build.reason)
+     && /no rev is not pinned/.test(refusedBuilds[1].v.build.reason)
+     && /dev-dependency T is a git dependency/.test(refusedBuilds[2].v.build.reason)
+     && /field\(s\) digest, which the rewrite does not carry/.test(refusedBuilds[3].v.build.reason));
+  // TOML reaches a dependency table through spellings a line reader could pass over; each is
+  // refused, so the compiler never sees a dependency the rewrite did not (toml.io §keys, §table).
+  const hiddenDeps = await Promise.all([
+    `dependencies.Evil = { git = "https://example.com/e.git", rev = "v1" }\n${appToml}`,
+    appToml.replace('[dependencies]', '["dependencies"]'),
+    `${appToml}\n[[dependencies]]\nname = "Evil"\n`,
+    appToml.replace('[addresses]', 'Evil.git = "https://example.com/e.git"\n[addresses]'),
+  ].map((t) => offline({ bundle: appBundle(t), cacheDir: fullDir })));
+  const spaced = await offline({ bundle: appBundle(appToml.replace('[dependencies]', '[ dependencies ]')), cacheDir: fullDir });
+  ck('a dependency spelled as a dotted key (top level, or `Name.git` in the table), a quoted header '
+     + 'and an array of tables are each refused before any compile; CONTROL: a header with inner '
+     + 'spaces is the same table and builds',
+     hiddenDeps.every((r) => r.calls.length === 0 && r.v.build.ran === false)
+     && /'dependencies\.Evil' is dotted or quoted/.test(hiddenDeps[0].v.build.reason)
+     && /header \["dependencies"\] names a dependency table/.test(hiddenDeps[1].v.build.reason)
+     && /header \[\[dependencies\]\] names a dependency table/.test(hiddenDeps[2].v.build.reason)
+     && /'Evil\.git' is dotted or quoted/.test(hiddenDeps[3].v.build.reason)
+     && spaced.calls.length === 1 && spaced.v.build.ran === true);
+  const redirDir = mkdtempSync(join(scratch, 'deps-redir-'));
+  fillCache(redirDir);
+  const revFile = join(redirDir, 'acme__lib', 'revisions.json');
+  // A path that still lands on the real entry once joined, so only the commit-id check stops it.
+  writeFileSync(revFile, JSON.stringify({ 'v1.0.0': `x/../${C_LIB}` }));
+  const redirected = await offline({ cacheDir: redirDir });
+  ck('a cache whose revision map names anything but a commit id is not followed (the entry is '
+     + 'missing and the build refused before any compile)',
+     redirected.calls.length === 0 && redirected.v.build.ran === false
+     && redirected.v.dependencies.missing.some((m) => m.repository === 'https://github.com/acme/lib'));
+  const tamperDir = mkdtempSync(join(scratch, 'deps-tamper-'));
+  fillCache(tamperDir);
+  writeFileSync(join(tamperDir, 'acme__lib', 'tree', C_LIB, 'sources', 'lib.move'), 'module lib::other;\n');
+  const tampered = await offline({ cacheDir: tamperDir });
+  ck('a cached file whose bytes are no longer the blob its tree named reads as absent, and the build '
+     + 'is refused before any compile',
+     tampered.calls.length === 0 && tampered.v.build.ran === false
+     && tampered.v.dependencies.missing.some((m) => m.repository === 'https://github.com/acme/lib'));
+
+  // The pinned fetch into the cache: `fetchIntoCache` over a stub git (the tree listing, with
+  // the blob ids of the served bytes) and a stub transport (see §10), so nothing leaves the host.
+  const served = { 'Move.toml': '[package]\nname = "Lib"\nimplicit-dependencies = false\n',
+                   'Move.lock': '# lock\n', 'sources/lib.move': 'module lib::lib;\n' };
+  const listing = Object.entries(served).map(([p, t]) => `100644 blob ${gitBlobId(Buffer.from(t))}\t${p}`).join('\0');
+  const treeGit = async (args) => {
+    if (args.includes('--version')) return { stdout: 'git version 2.54.0\n' };
+    if (args.includes('ls-remote')) return { stdout: `${C_LIB}\trefs/tags/v1.0.0\n` };
+    if (args.includes('cat-file')) throw Object.assign(new Error('missing'), { stderr: '' });
+    if (args.includes('ls-tree')) return { stdout: `${listing}\0` };
+    if (args.includes('rev-parse')) return { stdout: `${'d'.repeat(40)}\n` };
+    return { stdout: '' };
+  };
+  const publicDns = async () => [{ address: '185.199.108.133', family: 4 }];
+  const serveBy = (body) => async (u) => new Response(body(decodeURIComponent(u.pathname.split(`/${C_LIB}/`)[1])));
+  const fetchedDir = mkdtempSync(join(scratch, 'deps-fetched-'));
+  const fc = dependencyCache(fetchedDir);
+  const stored = await fetchIntoCache({ cache: fc, repository: 'https://github.com/acme/lib.git', revision: 'v1.0.0',
+    subdir: '', gitCacheDir: join(fetchedDir, 'bare'), runImpl: treeGit, resolve: publicDns,
+    transport: serveBy((p) => served[p]) });
+  const back = fc.lookup('https://github.com/acme/lib', 'v1.0.0', '');
+  ck('a dependency fetched through the pinned path lands in the cache with its lock file and tree '
+     + 'id, keyed by revision and commit, and is read back offline blob for blob',
+     stored === true && back?.commit === C_LIB && back.treeId === 'd'.repeat(40)
+     && back.files.map((f) => f.path).join() === 'Move.toml,Move.lock,sources/lib.move'
+     && back.files.every((f) => back.read(f.path)?.toString() === served[f.path]));
+  const badDir = mkdtempSync(join(scratch, 'deps-bad-'));
+  const bc = dependencyCache(badDir);
+  const badFetch = await fetchIntoCache({ cache: bc, repository: 'https://github.com/acme/lib', revision: 'v1.0.0',
+    subdir: '', gitCacheDir: join(badDir, 'bare'), runImpl: treeGit, resolve: publicDns,
+    transport: serveBy((p) => (p === 'sources/lib.move' ? 'module lib::other;\n' : served[p])) }).then(() => 'stored', (e) => e.message);
+  ck(`CONTROL: a served file that is not the blob its tree names never enters the cache — ${badFetch}`,
+     /not the blob/.test(badFetch) && bc.lookup('https://github.com/acme/lib', 'v1.0.0', '') === null);
+
   // The profiles are named, recorded, and exactly two.
   ck('the build runs under a named profile, recorded: `default`, whose argv names the mainnet '
      + 'environment and nothing else, and `v6`, which is `default`\'s argv plus '
      + 'MOVE_BYTECODE_VERSION=6 and nothing else — no third profile',
      Object.keys(BUILD_PROFILES).join() === 'default,v6' && PROFILE_ORDER.join() === 'default,v6'
-     && same.calls[0].args.slice(0, 2).join(' ') === 'move build'
+     && same.calls[0].args.slice(NETNS_PREFIX.length, NETNS_PREFIX.length + 2).join(' ') === 'move build'
      && same.calls[0].args.slice(-2).join(' ') === '--build-env mainnet'
      && same.v.build.argv.join(' ') === 'sui move build --path <package> --build-env mainnet'
      && JSON.stringify(BUILD_PROFILES.v6.args) === JSON.stringify(BUILD_PROFILES.default.args)
      && JSON.stringify(BUILD_PROFILES.default.env) === '{}'
      && JSON.stringify(BUILD_PROFILES.v6.env) === '{"MOVE_BYTECODE_VERSION":"6"}');
+  // The compiler is started in a network namespace of its own, and nowhere else.
+  ck('the compiler is started through `unshare --user --map-root-user --net --` (a new user and '
+     + 'network namespace, no root), with the compiler binary as the first word after it, and the '
+     + 'build records the isolation',
+     same.calls.length === 1 && same.calls[0].file === 'unshare'
+     && same.calls[0].args.slice(0, NETNS_PREFIX.length).join(' ') === '--user --map-root-user --net -- /nonexistent/sui'
+     && same.v.build.network?.isolation === 'netns');
+  const isoRefused = await Promise.all([
+    networkIsolation({ platform: 'linux', probe: () => false }),
+    networkIsolation({ platform: 'darwin', probe: () => true }),
+  ].map(async (isolation) => {
+    const s = stub(std25);
+    const v = await verifyBundle({ bundle: memBundle('p', { 'Move.toml': toml('MoveStdlib') }), chainModules: std25,
+                                   sui: '/nonexistent/sui', scratch, runImpl: s.runImpl, isolation });
+    return { v, calls: s.calls };
+  }));
+  ck('a host that cannot create the namespace (the probe fails), and a platform without one (darwin), '
+     + 'refuse the build before the compiler starts, with the reason, as build-failed; buildPackage '
+     + 'itself refuses one too',
+     isoRefused.every((r) => r.calls.length === 0 && r.v.build.ran === false
+                             && /without network access/.test(r.v.build.reason) && r.v.outcome !== 'verified')
+     && /on darwin/.test(isoRefused[1].v.build.reason) && /failed: this host/.test(isoRefused[0].v.build.reason)
+     && await buildPackage({ sui: 'x', packageDir: scratch, home: scratch, moveHome: scratch,
+                             runImpl: async () => { throw new Error('ran'); },
+                             isolation: networkIsolation({ platform: 'darwin' }) })
+       .then(() => false, (e) => /compiler was not started/.test(e.message)));
   ck('CONTROL: an unnamed profile is refused, not built',
-     await verifyBundle({ bundle: memBundle('p', { 'Move.toml': toml('Std') }), chainModules: std25,
+     await verifyBundle({ bundle: memBundle('p', { 'Move.toml': toml('MoveStdlib') }), chainModules: std25,
                           sui: 'x', scratch, profile: 'O3' }).then(() => false, (e) => /not a build profile/.test(e.message)));
 
   // ── The second profile, `v6`: tried only after a `default` mismatch ──────────────────
@@ -1157,7 +1545,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
   };
   const vp = async (byEnv, chain = std25) => {
     const s = stubByEnv(byEnv);
-    const r = await verifyPackage({ bundle: memBundle('p', { 'Move.toml': toml('Std') }), chainModules: chain,
+    const r = await verifyPackage({ bundle: memBundle('p', { 'Move.toml': toml('MoveStdlib') }), chainModules: chain,
                                     sui: '/nonexistent/sui', scratch, runImpl: s.runImpl });
     return { r, calls: s.calls };
   };
@@ -1377,12 +1765,16 @@ let realFailed = 0;
 }
 
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
-// cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 159) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 159 — a case was added, removed or skipped.`);
+// cross-checks it against the Justfile header and ci.yml. Arms skipped by name on this
+// platform are added to what ran, never counted as passes.
+const skipped = skips.count;
+if (asserted + skipped !== 182) {
+  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 182 — a case was added, `
+    + 'removed or skipped without its name.');
   failed++;
 } else {
-  console.error(`assertion count: ${asserted} (as declared)`);
+  console.error(`assertion count: ${asserted} run + ${skipped} skipped = ${asserted + skipped} (as declared)`
+    + `${skipped ? ` — skipped on ${PLATFORM}: ${skips.names.join('; ')}` : ''}`);
 }
 if (failed) { console.error(`FAIL — ${failed} problem(s)`); process.exit(1); }
-console.error('self-test: PASS');
+console.error(skipped ? `self-test: PASS, ${skipped} arm(s) SKIPPED on ${PLATFORM} (not passes)` : 'self-test: PASS');
