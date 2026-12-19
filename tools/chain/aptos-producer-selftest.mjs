@@ -27,8 +27,11 @@
 //       what a mismatch becomes
 //   §7  the source provider's offline parts: the package registry and source map read
 //       from BCS, the compiler versions read from a module, the specification syntax it
-//       may change and how, and what a row says for a verified and an unverified module.
-//       Compiling and comparing need the aptos CLI and run in `just aptos-capture`
+//       may change and how, and what a row says for a verified and an unverified module;
+//       registry names that are not plain path components refused with nothing written, and
+//       the digest of the compiled (spec-blanked) text kept beside the published one, both
+//       through `resolveSources` with the compiler stubbed. Compiling for real needs the aptos
+//       CLI and runs in `just aptos-capture`
 //   §8  the endpoint-horizon probe's offline parts (`aptos-horizon-probe.mjs`): its ladder,
 //       the classification of an answer (a 410 is "pruned" only with the node's own code),
 //       the bounded age search, and the comparison rule with its 5% tolerance — a rung
@@ -46,14 +49,33 @@
 //       kept as an answer, the total-wait ceiling failing loudly, a restart served from the
 //       cache, the module reads derived from the CLI's state keys (held to the committed
 //       capture), the per-window progress file, and the disk floor
+//   §11 the producer's own rebuild of a verified module (`lib/aptos-rebuild.mjs`), with the
+//       rebuild and the container reader injected: the unmodified directory is accepted with
+//       a rebuild record binding what is published; another module's source map, a
+//       substituted source file, and either of those with a rewritten report and planted
+//       records, are withheld with a reason and no record; a build that did not match, or
+//       module bytes that are not the built ones, yield no record; no sandbox means no source.
+//       Each accepted module's source map is a tree file the record names by path and SHA-256,
+//       a withheld module has none, and the tree check refuses a map missing or changed.
+//       The deployed bytes are the transcript's read of the module at V−1: a `.mv` that differs
+//       from it, or a read the transcript lacks, withholds the module. The tree check ties each
+//       source bundle to the record of its own code hash, wants exactly one record per resolved
+//       module and refuses a stray map; a transcript body name that is not a digest never
+//       reaches the filesystem
+//   §11r the same with the real aptos CLI in its bubblewrap sandbox (APTOS_BIN and
+//       SUI_SANDBOX_BWRAP), COUNTED APART from the declared total and NOT MEASURED without
+//       them; APTOS_SELFTEST_REQUIRE_REBUILD=1 makes their absence a failure
 //
+
 // Every arm that asserts a refusal or a distinction has a control beside it that takes
 // the other branch, so the arm measures the rule and not the fixture
 // (spec/Testing/Verification-Harness-Traps.md).
 
 import {
-  existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync,
+  copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync,
+  writeFileSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { performance } from 'node:perf_hooks';
 import { tmpdir } from 'node:os';
@@ -67,14 +89,21 @@ import {
 import { derivedRecordingId } from './lib/aptos-rest.mjs';
 import { ACQUISITION_FORMAT, REPLAY_MISMATCH, main as produce } from './produce-aptos-snapshot.mjs';
 import {
-  backoffDelay, createPacer, decodeBody, encodeBody, isTipDependent, requestKey, retryAfterMs,
-  startTranscriptServer,
+  backoffDelay, bodyPath, createPacer, decodeBody, encodeBody, isTipDependent, requestKey, retryAfterMs,
+  startTranscriptServer, storeBody, transcriptFetch,
 } from './aptos-rest-transcript.mjs';
 import { decodeStateKey, fetchWindow, loadedModules, stateVersionOf } from './lib/aptos-fetch.mjs';
 import {
-  artifactFromResolution, compilationMetadata, compilerErrorLocations, decodePackageRegistry,
-  decodeSourceMap, rewriteSpecStatement, inlineSpecStatements, specRegions,
+  artifactFromResolution, blankRange, compilationMetadata, compilerErrorLocations, decodePackageRegistry,
+  decodeSourceMap, plainName, resolveSources, rewriteSpecStatement, inlineSpecStatements, specRegions,
+  writeUnder,
 } from './lib/aptos-source.mjs';
+import {
+  aptosSandbox, captureSources, chainModules, closureFromFile, placeRecords, rebuildRecord, sandboxedCompiler,
+  sandboxedRebuild, sourceMapPath, verifyDebugArtifacts,
+} from './lib/aptos-rebuild.mjs';
+import { checkRebuildRecords } from './check-aptos-rebuild-records.mjs';
+import { SANDBOX_FLAGS } from './lib/sandbox.mjs';
 import { gzipSync } from 'node:zlib';
 import {
   LADDER, TOLERANCE, classifyAnswer, compareReadings, searchBlockAtTime, validateLadder,
@@ -433,6 +462,216 @@ test('§7 the source provider, offline');
     outcome: 'source-not-published', reason: 'published without source' }, '99');
   ck('…and one published without source says no source was published',
      none.resolved === false && none.reason.includes('no source was published'));
+
+  // ── NAMES THAT BECOME PATHS, AND THE COMPILED TEXT'S DIGEST ─────────────────────────
+  // `resolveSources` end to end over a registry written here in BCS, with the compiler
+  // STUBBED (`runCompiler`): the arms ask what is laid out on disk and what the report says,
+  // which is the shipping code's work; the stub stands only for the CLI, which §11r and
+  // `just aptos-capture` run for real. Everything is written under one scratch root, so an
+  // escape is visible as a file beside the two directories the resolver may write.
+  {
+    const ACC = 'a'.repeat(64);
+    const MV = Buffer.from('the bytes the chain held for m');
+    const pkgBytes = ({ name, manifestName = name, manifest, modules, deps = [] }) => Buffer.concat([
+      str(name), Buffer.from([1]), u64(1), str('D1GEST'),
+      bytes(gzipSync(Buffer.from(manifest ?? `[package]\nname = "${manifestName}"\nversion = "1.0.0"\n`))),
+      vec(modules.map(([n, t]) => Buffer.concat([str(n), bytes(gzipSync(Buffer.from(t))), bytes(Buffer.alloc(0)), vec([])]))),
+      vec(deps.map((d) => Buffer.concat([Buffer.from(ACC, 'hex'), str(d)]))),
+      vec([]),
+    ]);
+    const scratch = mkdtempSync(join(tmpdir(), 'aptos-names-selftest-'));
+    const base = join(scratch, 'root');
+    const replayDir = join(base, 'replay');
+    const work = join(base, 'work');
+    let compiles = 0;
+    const failing = async () => { compiles++; const e = new Error('stub compile failed'); e.stdout = ''; e.stderr = 'error: stub'; throw e; };
+    const resolveWith = async (pkgs, runCompiler = failing) => {
+      rmSync(base, { recursive: true, force: true });
+      mkdirSync(join(replayDir, `0x${ACC}`, 'bytecode'), { recursive: true });
+      writeFileSync(join(replayDir, `0x${ACC}`, 'bytecode', 'm.mv'), MV);
+      compiles = 0;
+      const reg = Buffer.concat([vec(pkgs.map(pkgBytes))]);
+      const report = await resolveSources({ replayDir, version: '101', base: 'http://registry.invalid',
+        aptos: '/nonexistent/aptos', work, cache: new Map(), runCompiler,
+        fetchImpl: async () => new Response(reg, { status: 200 }) });
+      return report.modules.find((x) => x.module === 'm');
+    };
+    // Nothing but `replay/` and `work/` under the root, nothing at all beside the root, and
+    // nothing in `work/` (the refused package is never laid out).
+    const contained = () => readdirSync(base).every((x) => x === 'replay' || x === 'work')
+      && readdirSync(scratch).join() === 'root'
+      && (!existsSync(work) || readdirSync(work, { recursive: true }).length === 0);
+    const refusedName = async (pkgs) => {
+      let m;
+      try { m = await resolveWith(pkgs); } catch { return false; }
+      return m?.outcome === 'unsafe-name' && /^the package is refused: /.test(m.reason) && compiles === 0 && contained();
+    };
+    const OWN = ['m', 'module 0xaaaa::m {\n    fun f(): u64 { 1 }\n}\n'];
+    const badPackages = ['x/../../../escape-pkg', '..', '.hidden', 'a\u0000b', 'a\\b', '', 'p'.repeat(129)];
+    const pkgResults = [];
+    for (const name of badPackages) pkgResults.push(await refusedName([{ name, modules: [OWN] }]));
+    ck(`a package name with a separator, "..", a leading dot, NUL, a backslash, empty or over-long is refused, nothing written (${pkgResults.join()})`,
+       pkgResults.every(Boolean) && !existsSync(join(base, 'escape-pkg')));
+    ck('a manifest naming its package "../evil" is refused, nothing written',
+       await refusedName([{ name: 'Pkg', manifestName: '../evil', modules: [OWN] }]));
+    ck('a module named "x/../../../../escape-mod" beside the entered one is refused, nothing written',
+       await refusedName([{ name: 'Pkg', modules: [OWN, ['x/../../../../escape-mod', 'module 0xaaaa::e {}\n']] }])
+       && !existsSync(join(scratch, 'escape-mod.move')) && !existsSync(join(base, 'escape-mod.move')));
+    ck('a dependency named "x/../../../escape-dep" (a package of that name in the registry) is refused, nothing written',
+       await refusedName([{ name: 'Pkg', modules: [OWN], deps: ['x/../../../escape-dep'] },
+                          { name: 'x/../../../escape-dep', modules: [['d', 'module 0xaaaa::d {}\n']] }])
+       && !existsSync(join(base, 'escape-dep')));
+    // Every other TOML spelling of the package's name is refused, not read past: the compiler
+    // reads each of them and makes a directory of the name.
+    const spellings = {
+      'a single-quoted value': "[package]\nname = '../../../x'\nversion = '1.0.0'\n",
+      'an inline package table': 'package = { name = "../../x", version = "1.0.0" }\n',
+      'a quoted key': '[package]\n"name" = "../x"\nversion = "1.0.0"\n',
+      'a dotted key': 'package.name = "../x"\npackage.version = "1.0.0"\n',
+      'a multi-line string': '[package]\nname = """\n../x"""\nversion = "1.0.0"\n',
+    };
+    for (const [how, manifest] of Object.entries(spellings)) {
+      ck(`a manifest naming its package by ${how} is refused, nothing written`,
+         await refusedName([{ name: 'Pkg', manifest, modules: [OWN] }]));
+    }
+    const plain = await resolveWith([{ name: 'Pkg-1.x_y', manifestName: 'ChosenOnChain', modules: [OWN], deps: ['Dep'] },
+                                     { name: 'Dep', modules: [['d', 'module 0xaaaa::d {}\n']] }]);
+    const laid = existsSync(work) ? readdirSync(work, { recursive: true }).map(String) : [];
+    ck(`CONTROL: plain names are laid out under the workspace and compiled (${plain?.outcome}, ${compiles} compile(s))`,
+       plain?.outcome === 'compile-failed' && compiles >= 1 && plainName('Pkg-1.x_y') && plainName('m')
+       && laid.some((x) => x.endsWith('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-Pkg-1.x_y/sources/m.move'))
+       && readdirSync(base).every((x) => x === 'replay' || x === 'work'));
+    const tomlOf = laid.find((x) => x.endsWith('-Pkg-1.x_y/Move.toml'));
+    const workspaceToml = tomlOf ? readFileSync(join(work, tomlOf), 'utf8') : '';
+    ck('the workspace manifest names the package by the registry\'s validated name, never the manifest\'s own',
+       /^name = "Pkg-1\.x_y"$/m.test(workspaceToml) && !workspaceToml.includes('ChosenOnChain'));
+    // The write guard itself: a path out of its root as spelled, or through a symbolic link.
+    rmSync(base, { recursive: true, force: true });
+    mkdirSync(join(base, 'inside'), { recursive: true });
+    mkdirSync(join(scratch, 'outside'), { recursive: true });
+    symlinkSync(join(scratch, 'outside'), join(base, 'inside', 'link'));
+    symlinkSync(join(scratch, 'outside', 'target.move'), join(base, 'inside', 'planted.move'));
+    const refusesWrite = (p) => { try { writeUnder(join(base, 'inside'), p, 'x'); return false; } catch (e) { return /refused to write/.test(e.message); } };
+    ck('a write out of its root by "..", through a symbolic link leading out, or onto a planted link is refused, and nothing lands outside',
+       refusesWrite(join(base, 'inside', '..', 'escaped-dir', 'x.move')) && refusesWrite(join(base, 'inside', 'link', 'escaped'))
+       && refusesWrite(join(base, 'inside', 'planted.move'))
+       && !existsSync(join(base, 'escaped-dir')) && readdirSync(join(scratch, 'outside')).length === 0);
+    ck('a write through a symbolically linked intermediate directory is refused before any directory is made',
+       refusesWrite(join(base, 'inside', 'link', 'newdir', 'x.move'))
+       && !existsSync(join(scratch, 'outside', 'newdir')) && readdirSync(join(scratch, 'outside')).length === 0);
+    writeUnder(join(base, 'inside'), join(base, 'inside', 'a', 'b.move'), 'kept');
+    ck('CONTROL: a write under its root lands where it was asked',
+       readFileSync(join(base, 'inside', 'a', 'b.move'), 'utf8') === 'kept');
+
+    // THE WORKSPACE MANIFEST IS GENERATED. No dependency the chain's manifest spells, in any
+    // spelling, reaches it: only the closure the resolver found, at its own directories.
+    // (The write-guard arms above left `outside/` beside the root; `contained` wants none.)
+    rmSync(join(scratch, 'outside'), { recursive: true, force: true });
+    const DEP_OK = ['d', 'module 0xaaaa::d {}\n'];
+    const tomlFor = async (manifest) => {
+      const m = await resolveWith([{ name: 'Pkg', manifest, modules: [OWN], deps: ['Dep'] },
+                                   { name: 'Dep', modules: [DEP_OK] }]);
+      const f = existsSync(work) ? readdirSync(work, { recursive: true }).map(String).find((x) => x.endsWith('-Pkg/Move.toml')) : null;
+      return { m, toml: f ? readFileSync(join(work, f), 'utf8') : null };
+    };
+    const onlyClosure = (t) => t !== null
+      && t.slice(t.indexOf('[dependencies]')).trim().split('\n').slice(1).join('\n')
+        === `"Dep" = { local = "../0x${ACC}-Dep" }`
+      && !/git|github|\.\.\/\.\.\/|evil|subdir|rev/.test(t);
+    const depSpellings = {
+      'a [dependencies.X] sub-table with a git source': '[package]\nname = "Pkg"\nversion = "1.0.0"\n\n[dependencies.Evil]\ngit = "https://github.example.invalid/evil.git"\nrev = "main"\nsubdir = "x"\n',
+      'an inline dependencies table': '[package]\nname = "Pkg"\nversion = "1.0.0"\ndependencies = { Evil = { local = "../../evil" } }\n',
+      'a local path out of the workspace': '[package]\nname = "Pkg"\nversion = "1.0.0"\n\n[dependencies]\nEvil = { local = "../../evil" }\n',
+      'a git dependency': '[package]\nname = "Pkg"\nversion = "1.0.0"\n\n[dependencies]\nEvil = { git = "https://github.example.invalid/evil.git", rev = "main" }\n',
+    };
+    for (const [how, manifest] of Object.entries(depSpellings)) {
+      const { m, toml } = await tomlFor(manifest);
+      ck(`${how} never reaches the workspace manifest: its dependencies are the closure's alone (${m?.outcome})`,
+         m?.outcome === 'compile-failed' && onlyClosure(toml));
+    }
+    ck('a manifest naming an address that is not an identifier ("../a") is refused, nothing written',
+       await refusedName([{ name: 'Pkg', manifest: '[package]\nname = "Pkg"\nversion = "1.0.0"\n[addresses]\n"../a" = "0x1"\n', modules: [OWN] }]));
+    ck('a manifest giving an address a value that is not a hex address is refused, nothing written',
+       await refusedName([{ name: 'Pkg', manifest: '[package]\nname = "Pkg"\nversion = "1.0.0"\n[addresses]\npkg = "../../x"\n', modules: [OWN] }]));
+    const ctl = await tomlFor('[package]\nname = "Pkg"\nversion = "1.2.3"\nauthors = []\n\n[addresses]\nstd = "0x1"\npkg = "_"\n\n[dependencies]\nDep = { local = "../dep" }\n');
+    ck('CONTROL: the generated manifest carries the package, its version, its addresses (the placeholder assigned) and the closure\'s dependency',
+       ctl.m?.outcome === 'compile-failed' && ctl.toml === ['[package]', 'name = "Pkg"', 'version = "1.2.3"', '', '[addresses]',
+         'std = "0x1"', `pkg = "0x${ACC}"`, '', '[dependencies]', `"Dep" = { local = "../0x${ACC}-Dep" }`, ''].join('\n'));
+
+    // THE LIVE CAPTURE COMPILES ONLY IN THE SANDBOX. Without one it compiles nothing and
+    // resolves no source; with one, every compile is started as bubblewrap.
+    rmSync(base, { recursive: true, force: true });
+    mkdirSync(join(replayDir, `0x${ACC}`, 'bytecode'), { recursive: true });
+    writeFileSync(join(replayDir, `0x${ACC}`, 'bytecode', 'm.mv'), MV);
+    let asked = 0;
+    const regOnce = Buffer.concat([vec([pkgBytes({ name: 'Pkg', modules: [OWN] })])]);
+    const capArgs = { replayDir, version: '101', base: 'http://registry.invalid', work, cache: new Map(),
+                      fetchImpl: async () => { asked++; return new Response(regOnce, { status: 200 }); } };
+    const noBox = await captureSources({ isolation: { refusal: 'no bubblewrap here' }, ...capArgs });
+    ck('the live capture without a sandbox resolves no source and compiles nothing: no report, nothing written',
+       /cannot be sandboxed \(no bubblewrap here\)/.test(noBox.refusal ?? '') && noBox.report === undefined
+       && !existsSync(join(replayDir, 'sources.json')) && !existsSync(work) && asked === 0);
+    const started = [];
+    const boxed = await captureSources({
+      isolation: { kind: 'bwrap', bwrap: '/nonexistent/bwrap', closure: ['/nix/store/x-aptos'], executable: '/nix/store/x-aptos/bin/aptos' },
+      runImpl: async (file, args) => { started.push({ file, args }); return { code: 1, stdout: '', stderr: 'error: stub' }; },
+      ...capArgs });
+    ck(`CONTROL: with a sandbox, every compile of the live capture is started as bubblewrap around the CLI (${started.length})`,
+       boxed.report?.modules[0]?.outcome === 'compile-failed' && started.length >= 1
+       && started.every((x) => x.file === '/nonexistent/bwrap' && x.args.slice(x.args.indexOf('--') + 1, x.args.indexOf('--') + 4).join(' ')
+         === '/nix/store/x-aptos/bin/aptos move compile'));
+    const captureCode = readFileSync(new URL('./capture-aptos-range.mjs', import.meta.url), 'utf8')
+      .split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+    ck('the live capture resolves source through captureSources and names no unsandboxed compiler',
+       /await captureSources\(\{/.test(captureCode) && !/resolveSources|defaultCompiler|runCompiler/.test(captureCode));
+
+    // THE COMPILED TEXT: a top-level spec item naming an unpublished spec fun is rejected by the
+    // (stub) compiler, blanked, and compiled; the module verifies, the published text is what
+    // the replay directory holds, and the report gives the compiled text's SHA-256 beside it.
+    const published = 'module 0xaaaa::m {\n    fun f(): u64 { 1 }\n    spec f { ensures result == spec_ghost(); }\n}\n';
+    const shaHex = (b) => createHash('sha256').update(b).digest('hex');
+    const region = specRegions(Buffer.from(published)).find((r) => r.kind === 'item');
+    const blanked = blankRange(Buffer.from(published), region.start, region.end);
+    const locAt = (hex, a, b2) => Buffer.concat([Buffer.from(hex, 'hex'), u32(a), u32(b2)]);
+    const compiler = async ({ args }) => {
+      compiles++;
+      const pkgDir = args[args.indexOf('--package-dir') + 1];
+      const out = args[args.indexOf('--output-dir') + 1];
+      const srcPath = join(pkgDir, 'sources', 'm.move');
+      const text = readFileSync(srcPath);
+      if (text.includes('spec_ghost')) {
+        const e = new Error('stub compile failed');
+        e.stdout = '';
+        e.stderr = `error: no function named \`spec_ghost\`\n   ┌─ ${srcPath}:3:5\n`;
+        throw e;
+      }
+      const h = shaHex(text);
+      const smap = Buffer.concat([locAt(h, 0, 20), Buffer.from([1]), Buffer.from(ACC, 'hex'), str('m'), vec([]),
+        vec([Buffer.concat([u16(0), locAt(h, 23, 41), vec([]), vec([]), vec([]), vec([]),
+          vec([Buffer.concat([u16(0), locAt(h, 38, 39)])]), Buffer.from([0])])]), vec([])]);
+      mkdirSync(join(out, 'build', 'Pkg', 'bytecode_modules'), { recursive: true });
+      mkdirSync(join(out, 'build', 'Pkg', 'source_maps'), { recursive: true });
+      writeFileSync(join(out, 'build', 'Pkg', 'bytecode_modules', 'm.mv'), MV);
+      writeFileSync(join(out, 'build', 'Pkg', 'source_maps', 'm.mvsm'), smap);
+      return { stdout: '', stderr: '' };
+    };
+    const vm = await resolveWith([{ name: 'Pkg', modules: [['m', published]] }], compiler);
+    const rel = `0x${ACC}/source/m.move`;
+    ck(`a blanked file: the report gives the compiled text's SHA-256 beside the published one, which the directory holds (${vm?.outcome})`,
+       vm?.outcome === 'verified' && vm.build.specificationsChanged === 1
+       && readFileSync(join(replayDir, rel), 'utf8') === published
+       && JSON.stringify(vm.compiledFiles) === JSON.stringify({ [rel]: shaHex(blanked) })
+       && shaHex(blanked) !== shaHex(Buffer.from(published)));
+    const recd = rebuildRecord({ d: vm, files: { [rel]: shaHex(Buffer.from(published)) }, mapSha: '0'.repeat(64),
+                                 deployed: shaHex(MV), toolchain: { name: 'aptos', version: 'stub' } });
+    const plainRec = rebuildRecord({ d: { ...vm, compiledFiles: { [rel]: shaHex(blanked), 'other/x.move': 'f'.repeat(64) } },
+                                     files: {}, mapSha: '0'.repeat(64), deployed: shaHex(MV) });
+    ck('…and the record carries it as sourceDigest.compiled for the files it binds, and nothing for a file it does not',
+       recd.sourceDigest.files[rel] === shaHex(Buffer.from(published))
+       && JSON.stringify(recd.sourceDigest.compiled) === JSON.stringify({ [rel]: shaHex(blanked) })
+       && JSON.stringify(plainRec.sourceDigest.compiled) === '{}');
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
 test('§8 the endpoint-horizon probe, offline');
@@ -1115,10 +1354,626 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
   }
 }
 
+// ── §11 THE PRODUCER'S OWN REBUILD OF A VERIFIED MODULE ─────────────────────────────────
+// The replay directory's debug artifacts (a module's source files and its source map) are a
+// claim the producer checks rather than publishes: it rebuilds each module the report calls
+// verified and publishes the source only where the rebuilt files are byte-equal to the
+// directory's. These arms run everywhere: the rebuild is INJECTED (the `rebuild` seam) as a
+// pristine copy of the same directory taken before an arm tampers with it, which is exactly
+// what a reproducing rebuild yields, with the chain's bytes read by the shipping
+// `chainModules` from a REST transcript each arm writes; and the container reader is injected
+// because opening a container needs `ct-print` and the recorder. Both stand-ins are justified by what they
+// replace: the comparison, the publication and the records are the shipping code. The real
+// compiler in its real sandbox is §11r.
+test('§11 the producer rebuilds a verified module itself, and publishes only what it reproduced');
+{
+  const dir = mkdtempSync(join(tmpdir(), 'aptos-rebuild-selftest-'));
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const commit = '1'.repeat(40);
+  const ADDR = `0x${'a'.repeat(64)}`;
+  const block = { block_height: '10', block_hash: h('7'), block_timestamp: '1793704220221025',
+                  first_version: '100', last_version: '102',
+                  transactions: [sysTx('block_metadata_transaction', 100, h('a')),
+                                 userTx({ version: 101, hash: h('b') }),
+                                 sysTx('block_epilogue_transaction', 102, h('d'))] };
+  const acqPath = join(dir, 'acq.json');
+  writeFileSync(acqPath, JSON.stringify({
+    format: ACQUISITION_FORMAT, endpoint: 'https://fullnode.example.invalid',
+    fetchedAt: '2026-11-03T00:00:00Z', replayRuntime: 'aptos 9.9.9',
+    ledger: { chainId: 1, ledgerVersion: '500', oldestLedgerVersion: '50', blockHeight: 20, oldestBlockHeight: 5 },
+    window: { from: 10, to: 10 }, predecessor: { height: 9, hash: h('9') }, blocks: [block] }));
+  const rec = join(dir, 'rec-101');
+  mkdirSync(join(rec, 'capture'), { recursive: true });
+  writeFileSync(join(rec, 'capture', 'trace.ct'), 'a container stands here');
+  writeFileSync(join(rec, 'done.json'), JSON.stringify({ version: '101', hash: h('b'), outcome: 'traced',
+                                                         recorderCommit: commit }));
+  // Two verified modules of one package; each steps twice in its own source.
+  const MODS = { m: 'module 0xaaaa::m {\n    fun f(): u64 { 1 }\n}\n',
+                 n: 'module 0xaaaa::n {\n    fun g(): u64 { 2 }\n}\n' };
+  const mvOf = (name) => Buffer.from(`the bytes the chain held for ${name}`);
+  const mapOf = (name) => `${JSON.stringify({ format: 'codetracer/aptos-source-map@1', module_name: [ADDR, name],
+    bytecode_sha256: sha(mvOf(name)), definition_location: { file_hash: sha(MODS[name]), start: 0, end: 30 },
+    function_map: {}, source_files: { [sha(MODS[name])]: `${ADDR}/source/${name}.move` } })}\n`;
+  const entry = (name) => ({ address: ADDR, module: name, codeHash: `0x${sha(mvOf(name))}`, outcome: 'verified',
+    package: 'Pkg', upgradeNumber: '3', sourceDigest: 'C0FFEE', reason: 'the published source compiles to the bytes the chain held',
+    build: { profile: 'framework-release', experiments: ['optimize-extra=on'], compilerVersion: '2.0',
+             languageVersion: '2.4', bytecodeVersion: 10, compiler: 'aptos', specificationsChanged: 0 },
+    builtSha256: sha(mvOf(name)), dependencies: [{ name: '0x1::MoveStdlib', digest: 'D1' }],
+    sourcePath: `${ADDR}/source/${name}.move`, sourceMapPath: `${ADDR}/source/${name}.json`,
+    files: [`${ADDR}/source/${name}.move`] });
+  const reportOf = (modules) => ({ format: 'blocktracer/aptos-source-resolution@1', ledgerVersion: '100',
+                                   provider: 'test', modules });
+  // A replay directory exactly as the capture leaves it for a module it verified.
+  const lay = (root) => {
+    rmSync(root, { recursive: true, force: true });
+    for (const name of Object.keys(MODS)) {
+      mkdirSync(join(root, ADDR, 'bytecode'), { recursive: true });
+      mkdirSync(join(root, ADDR, 'source'), { recursive: true });
+      writeFileSync(join(root, ADDR, 'bytecode', `${name}.mv`), mvOf(name));
+      writeFileSync(join(root, ADDR, 'bytecode', `${name}.mv.masm`), `// disassembly of ${name}\n`);
+      writeFileSync(join(root, ADDR, 'source', `${name}.move`), MODS[name]);
+      writeFileSync(join(root, ADDR, 'source', `${name}.json`), mapOf(name));
+    }
+    writeFileSync(join(root, 'sources.json'), JSON.stringify(reportOf([entry('m'), entry('n')])));
+  };
+  const replayRoot = join(dir, 'replay');
+  const replayDir = join(replayRoot, '101');
+  const pristine = join(dir, 'pristine');
+  lay(pristine);
+  const container = () => ({
+    counts: { steps: 4, calls: 1, io_events: 0, varnames: 0 }, flags: 0, version: 7,
+    paths: [`${ADDR}/source/m.move`, `${ADDR}/source/n.move`],
+    steps: [0, 0, 1, 1].map((p, i) => ({ step_index: i, path_id: p, line: 2, column: 5 })),
+    callEntries: [{ function: 'f', depth: 0, entry_step: 0, exit_step: 3 }],
+  });
+  const calls = [];
+  // A REST transcript holding the chain's answer for each module at ledger version 100 (the
+  // version before transaction 101), shaped as the recorder's read records it: the module
+  // resource as JSON, its bytes in `bytecode`, keyed with curl's default Accept.
+  const transcriptOf = (name, mods) => {
+    const t = join(dir, name);
+    rmSync(t, { recursive: true, force: true });
+    mkdirSync(join(t, 'calls'), { recursive: true });
+    for (const [module, bytes] of Object.entries(mods)) {
+      const path = `/v1/accounts/${ADDR}/module/${module}?ledger_version=100`;
+      const { key, hint, bodySha } = requestKey({ method: 'GET', path, accept: '*/*' });
+      const body = storeBody(t, Buffer.from(JSON.stringify({ bytecode: `0x${bytes.toString('hex')}`, abi: { name: module } })));
+      writeFileSync(join(t, 'calls', `${hint}.${key}.json`), JSON.stringify({ key,
+        request: { method: 'GET', path, accept: '*/*', bodySha256: bodySha }, tipDependent: false, status: 200,
+        headers: { 'content-type': 'application/json; charset=utf-8' }, body }));
+    }
+    return t;
+  };
+  const chainT = transcriptOf('transcript-chain', { m: mvOf('m'), n: mvOf('n') });
+  // A rebuild that reproduces the capture: the pristine directory and its own report, and the
+  // chain's bytes as `chainModules` reads them from `over.transcript` (the chain's by default).
+  const reproducing = (over = {}) => async (a) => {
+    calls.push(a);
+    const cm = over.noChain ? {}
+      : await chainModules({ replayDir: a.replayDir, version: a.version, fetchImpl: transcriptFetch(over.transcript ?? chainT) });
+    return { dir: pristine, report: over.report ?? reportOf([entry('m'), entry('n')]),
+             toolchain: { name: 'aptos', version: 'aptos 9.5.0' }, chain: cm.chain, withheld: cm.withheld };
+  };
+  const tree = join(dir, 'tree');
+  const produceWith = async (seams, extra = []) => {
+    try {
+      await produce(['--acquisition', acqPath, '--replay-root', replayRoot, '--recorder-commit', commit,
+                     '--out', tree, '--rec', rec, '--ct-print', process.execPath,
+                     '--positions-reader', process.execPath, ...extra],
+                    { readContainer: async () => container(), ...seams });
+      const snap = JSON.parse(readFileSync(join(tree, 'snapshot.json'), 'utf8'));
+      const row = snap.transactions.find((t) => t.txHash === h('b'));
+      const sources = row.sourceBundles ? JSON.parse(readFileSync(join(tree, row.sourceBundles), 'utf8')) : null;
+      return { snap, row, sources, error: null };
+    } catch (e) { return { error: e.message }; }
+  };
+  const art = (r, name) => r.row?.artifacts.find((a) => a.address === ADDR && a.contractClassId === `0x${sha(mvOf(name))}`);
+  const bundleOf = (r, name) => (r.sources?.bundles ?? []).find((b) => b.codeHash === `0x${sha(mvOf(name))}`
+                                                                && b.shape === 'source');
+  const recordFor = (r, name) => (r.snap?.rebuildRecords ?? []).find((x) => x.unit === `${ADDR}::${name}`);
+  // Every file under the produced tree, so an arm can say what is NOT anywhere in it.
+  const allFiles = (root) => readdirSync(root, { recursive: true }).map((p) => join(root, p))
+    .filter((p) => { try { return readFileSync(p) && true; } catch { return false; } });
+  const treeHolds = (bytes) => allFiles(tree).some((p) => readFileSync(p).includes(bytes));
+
+  // CONTROL: the unmodified directory.
+  lay(replayDir);
+  const ok = await produceWith({ rebuild: reproducing() });
+  ck(`CONTROL: the unmodified directory produces a tree — ${ok.error ?? 'no refusal'}`, ok.error === null);
+  const recM = ok.snap && recordFor(ok, 'm');
+  const recordM = recM ? JSON.parse(readFileSync(join(tree, recM.path), 'utf8')) : null;
+  ck('CONTROL: both modules are resolved, each with its source bundle, and the row is source level',
+     art(ok, 'm')?.resolved === true && art(ok, 'n')?.resolved === true
+     && bundleOf(ok, 'm')?.files[`${ADDR}/source/m.move`] === MODS.m
+     && bundleOf(ok, 'n')?.files[`${ADDR}/source/n.move`] === MODS.n && ok.row.recording.sourceLevel === true);
+  ck('CONTROL: one rebuild record per module, outside every bundle, listed with the SHA-256 of its file',
+     ok.snap?.rebuildRecords?.length === 2
+     && ok.snap.rebuildRecords.every((x) => x.path.startsWith('rebuild/aptos/') && !x.path.startsWith('sources/')
+       && x.sha256 === sha(readFileSync(join(tree, x.path))))
+     && recM?.path === `rebuild/aptos/${ADDR}--m.json`);
+  ck('CONTROL: the record binds the published source and the source map by SHA-256, under the byte-equality rule',
+     recordM !== null
+     && recordM.sourceDigest.kind === 'registry' && recordM.sourceDigest.value === 'C0FFEE'
+     && recordM.sourceDigest.files[`${ADDR}/source/m.move`] === sha(Buffer.from(bundleOf(ok, 'm').files[`${ADDR}/source/m.move`]))
+     && recordM.artifacts[`sourceMap:${ADDR}::m`].sha256 === sha(mapOf('m'))
+     && recordM.artifacts[`sourceMap:${ADDR}::m`].translation === 'codetracer/aptos-source-map@1'
+     && recordM.units[`${ADDR}::m`].built === sha(mvOf('m')) && recordM.units[`${ADDR}::m`].deployed === sha(mvOf('m'))
+     && JSON.stringify(recordM.units[`${ADDR}::m`].match) === JSON.stringify({ result: 'full', rule: 'move-bytes-equal@1', params: {} })
+     && recordM.consumed.replay.sha256 === recordM.units[`${ADDR}::m`].built
+     && recordM.toolchain.profile.name === 'framework-release' && recordM.toolchain.version === 'aptos 9.5.0'
+     && JSON.stringify(recordM.sourceDigest.dependencies) === JSON.stringify([{ name: '0x1::MoveStdlib', digest: 'D1' }]));
+  ck('CONTROL: the rebuild was asked about this transaction\'s replay directory, once',
+     calls.length === 1 && calls[0].replayDir === replayDir && calls[0].version === '101');
+  // The tree check the Nix build runs on the tree it installs (`check-aptos-rebuild-records.mjs`).
+  const chk = checkRebuildRecords(tree);
+  ck(`CONTROL: the tree check passes the control tree, every published source text bound by a record (${chk.problems.join('; ') || 'no problem'})`,
+     chk.problems.length === 0 && chk.records === 2 && chk.texts === 2);
+  // THE SOURCE MAP AS A TREE FILE: the bytes compared with the rebuild, named by the record.
+  const mapEntry = (r, name) => {
+    const x = recordFor(r, name);
+    return x ? JSON.parse(readFileSync(join(tree, x.path), 'utf8')).artifacts[`sourceMap:${ADDR}::${name}`] : null;
+  };
+  const mapFiles = () => (existsSync(join(tree, 'sourcemaps', 'aptos'))
+    ? readdirSync(join(tree, 'sourcemaps', 'aptos')).sort() : []);
+  ck('CONTROL: each accepted module\'s source map is a tree file at the path its record names, holding the '
+     + 'compared bytes, with the record\'s SHA-256; the snapshot\'s listing is unchanged',
+     ['m', 'n'].every((name) => {
+       const me = mapEntry(ok, name);
+       const p = typeof me?.path === 'string' ? join(tree, me.path) : null;
+       return me?.path === sourceMapPath(ADDR, name) && existsSync(p)
+         && readFileSync(p).equals(Buffer.from(mapOf(name))) && me.sha256 === sha(readFileSync(p))
+         && me.translation === 'codetracer/aptos-source-map@1'
+         && JSON.stringify(Object.keys(me)) === JSON.stringify(['path', 'sha256', 'translation']);
+     })
+     && mapFiles().join() === [`${ADDR}--m.json`, `${ADDR}--n.json`].join()
+     && ok.snap.rebuildRecords.every((x) => JSON.stringify(Object.keys(x)) === JSON.stringify(['unit', 'path', 'sha256'])));
+  const mapM = join(tree, sourceMapPath(ADDR, 'm'));
+  const mapMBytes = existsSync(mapM) ? readFileSync(mapM) : Buffer.from(mapOf('m'));
+  rmSync(mapM, { force: true });
+  mkdirSync(join(tree, 'sourcemaps', 'aptos'), { recursive: true });
+  ck('the tree check refuses a record whose source map file is not in the tree',
+     checkRebuildRecords(tree).problems.some((x) => x.includes(`its source map ${sourceMapPath(ADDR, 'm')} is not in the tree`)));
+  writeFileSync(mapM, mapOf('n'));
+  ck('the tree check refuses a source map file whose bytes are not the ones its record hashes',
+     checkRebuildRecords(tree).problems.some((x) => x.includes(`its source map ${sourceMapPath(ADDR, 'm')} does not hash`)));
+  writeFileSync(mapM, mapMBytes);
+  const rechk = checkRebuildRecords(tree);
+  ck(`CONTROL: the source map put back, the tree check passes again (${rechk.problems.join('; ') || 'no problem'})`,
+     rechk.problems.length === 0 && rechk.maps === 2);
+  writeFileSync(join(tree, recM.path), '{}\n');
+  ck('the tree check refuses a record whose bytes are not the ones the snapshot lists',
+     checkRebuildRecords(tree).problems.some((x) => /do not hash to the listed SHA-256/.test(x)));
+  const srcDoc = JSON.parse(readFileSync(join(tree, ok.row.sourceBundles), 'utf8'));
+  srcDoc.bundles.find((x) => x.shape === 'source').files[`${ADDR}/source/m.move`] = 'module 0xaaaa::m {}\n';
+  writeFileSync(join(tree, ok.row.sourceBundles), JSON.stringify(srcDoc));
+  ck('the tree check refuses a published source text no rebuild record binds',
+     checkRebuildRecords(tree).problems.some((x) => /m\.move is bound by no rebuild record/.test(x)));
+
+  // ATTACK A: m's source map replaced by n's (the same compiler's output for another module).
+  lay(replayDir);
+  copyFileSync(join(replayDir, ADDR, 'source', 'n.json'), join(replayDir, ADDR, 'source', 'm.json'));
+  const a = await produceWith({ rebuild: reproducing() });
+  ck(`ATTACK A: another module's source map — m is not resolved, and its reason names the source map (${a.error ?? art(a, 'm')?.reason.slice(0, 120)})`,
+     a.error === null && art(a, 'm')?.resolved === false && /source map/.test(art(a, 'm').reason)
+     && /neither its source nor its source map is published/.test(art(a, 'm').reason));
+  ck('ATTACK A: the tree carries neither m\'s source nor its source map, and no record names m',
+     !bundleOf(a, 'm') && !treeHolds(Buffer.from(MODS.m)) && !recordFor(a, 'm')
+     && !(a.snap?.rebuildRecords ?? []).some((x) => readFileSync(join(tree, x.path), 'utf8').includes(`sourceMap:${ADDR}::m`)));
+  ck('ATTACK A: the steps placed in m\'s withheld source are unpositioned and the row is not source level; n keeps its record',
+     a.row?.recording.sourceLevel === false && a.row.recording.stepsUnpositioned >= 2 && !a.row.positions
+     && recordFor(a, 'n') !== undefined);
+  ck('ATTACK A: no source map file is written for m and no record names one; n\'s is the only one',
+     !existsSync(join(tree, sourceMapPath(ADDR, 'm'))) && mapFiles().join() === `${ADDR}--n.json`
+     && !(a.snap?.rebuildRecords ?? []).some((x) => readFileSync(join(tree, x.path), 'utf8').includes(sourceMapPath(ADDR, 'm')))
+     && mapEntry(a, 'n')?.path === sourceMapPath(ADDR, 'n'));
+
+  // ATTACK B: n's source file substituted, its source map genuine.
+  lay(replayDir);
+  const forged = 'module 0xaaaa::n {\n    fun g(): u64 { 3 }\n}\n';
+  writeFileSync(join(replayDir, ADDR, 'source', 'n.move'), forged);
+  const b = await produceWith({ rebuild: reproducing() });
+  ck(`ATTACK B: one source file substituted — n is not resolved, and its reason names the file (${b.error ?? art(b, 'n')?.reason.slice(0, 120)})`,
+     b.error === null && art(b, 'n')?.resolved === false && art(b, 'n').reason.includes(`${ADDR}/source/n.move`));
+  ck('ATTACK B: the substituted text is nowhere in the tree, no record names n, and m is still resolved with its record',
+     !treeHolds(Buffer.from(forged)) && !recordFor(b, 'n') && art(b, 'm')?.resolved === true && recordFor(b, 'm') !== undefined);
+  ck('ATTACK B: no source map file is written for n (its map was genuine, its source was not) and no record names one',
+     !existsSync(join(tree, sourceMapPath(ADDR, 'n'))) && mapFiles().join() === `${ADDR}--m.json`
+     && !(b.snap?.rebuildRecords ?? []).some((x) => readFileSync(join(tree, x.path), 'utf8').includes(sourceMapPath(ADDR, 'n'))));
+
+  // ATTACK C: a substituted map, plus a rewritten report and planted records claiming it.
+  lay(replayDir);
+  copyFileSync(join(replayDir, ADDR, 'source', 'n.json'), join(replayDir, ADDR, 'source', 'm.json'));
+  const claim = { ...entry('m'), package: 'ForgedPackage', build: { ...entry('m').build, profile: 'forged-profile' },
+                  files: [`${ADDR}/source/m.move`, `${ADDR}/source/n.move`] };
+  writeFileSync(join(replayDir, 'sources.json'), JSON.stringify(reportOf([claim, entry('n')])));
+  const planted = JSON.stringify({ planted: 'record-shaped file', artifacts: { [`sourceMap:${ADDR}::m`]: { sha256: sha(mapOf('n')) } } });
+  mkdirSync(join(replayDir, 'rebuild', 'aptos'), { recursive: true });
+  writeFileSync(join(replayDir, 'rebuild', 'aptos', `${ADDR}--m.json`), planted);
+  writeFileSync(join(replayDir, ADDR, 'source', 'm.record.json'), planted);
+  const c = await produceWith({ rebuild: reproducing() });
+  ck(`ATTACK C: a rewritten report and planted records do not get the substituted map accepted (${c.error ?? 'produced'})`,
+     c.error === null && art(c, 'm')?.resolved === false && !recordFor(c, 'm') && !bundleOf(c, 'm'));
+  ck('ATTACK C: no planted record, and nothing the rewritten report names, reaches the tree',
+     !treeHolds(Buffer.from('record-shaped file')) && !treeHolds(Buffer.from('ForgedPackage'))
+     && !treeHolds(Buffer.from('forged-profile')));
+  // …and a report claiming the module verified, whose rebuild did NOT match: no record.
+  lay(replayDir);
+  const mismatched = { ...entry('m'), outcome: 'bytecode-mismatch', reason: 'no build profile reproduces the bytes' };
+  delete mismatched.builtSha256;
+  const d = await produceWith({ rebuild: reproducing({ report: reportOf([mismatched, entry('n')]) }) });
+  ck('a module the rebuild did not match is not resolved, and NO record is written for it',
+     d.error === null && art(d, 'm')?.resolved === false && /did not verify it \(bytecode-mismatch\)/.test(art(d, 'm').reason)
+     && !recordFor(d, 'm') && !existsSync(join(tree, 'rebuild', 'aptos', `${ADDR}--m.json`)));
+  // …and module bytes in the directory that are not what the rebuild built: refused.
+  lay(replayDir);
+  writeFileSync(join(replayDir, ADDR, 'bytecode', 'm.mv'), Buffer.from('other bytes'));
+  const e = await produceWith({ rebuild: reproducing() });
+  ck('module bytes other than the ones rebuilt are refused: built must equal deployed',
+     e.error === null && art(e, 'm')?.resolved === false && /not the bytes the chain held/.test(art(e, 'm').reason)
+     && !recordFor(e, 'm'));
+
+  // THE DEPLOYED BYTES ARE THE TRANSCRIPT'S. The replay directory's `.mv` is held to the
+  // chain's answer for the module at V−1 as the capture's transcript recorded it, never taken
+  // in its place.
+  lay(replayDir);
+  const tc = await produceWith({ rebuild: reproducing() });
+  const recTc = tc.snap && recordFor(tc, 'm');
+  const recordTc = recTc ? JSON.parse(readFileSync(join(tree, recTc.path), 'utf8')) : null;
+  ck('CONTROL: the replay\'s bytes equal the transcript\'s read — accepted, the record\'s deployed SHA-256 the transcript\'s bytes\'',
+     tc.error === null && art(tc, 'm')?.resolved === true
+     && recordTc?.units[`${ADDR}::m`].deployed === sha(mvOf('m')) && recordTc.units[`${ADDR}::m`].built === sha(mvOf('m')));
+  lay(replayDir);
+  const otherT = transcriptOf('transcript-other', { m: Buffer.from('bytes the chain held, not the replay\'s'), n: mvOf('n') });
+  const td = await produceWith({ rebuild: reproducing({ transcript: otherT }) });
+  ck(`a replay .mv that is not the transcript's bytes withholds the module: no source, no map, no record (${td.error ?? art(td, 'm')?.reason.slice(0, 160)})`,
+     td.error === null && art(td, 'm')?.resolved === false
+     && /not the bytes the chain held at ledger version 100/.test(art(td, 'm').reason)
+     && !bundleOf(td, 'm') && !recordFor(td, 'm') && !existsSync(join(tree, sourceMapPath(ADDR, 'm')))
+     && !treeHolds(Buffer.from(MODS.m)) && art(td, 'n')?.resolved === true && recordFor(td, 'n') !== undefined);
+  lay(replayDir);
+  const lackT = transcriptOf('transcript-lacking', { n: mvOf('n') });
+  const tl = await produceWith({ rebuild: reproducing({ transcript: lackT }) });
+  ck(`a module whose read the transcript lacks is withheld, failing closed (${tl.error ?? art(tl, 'm')?.reason.slice(0, 160)})`,
+     tl.error === null && art(tl, 'm')?.resolved === false
+     && /holds no read of its bytes at ledger version 100/.test(art(tl, 'm').reason)
+     && !bundleOf(tl, 'm') && !recordFor(tl, 'm') && !treeHolds(Buffer.from(MODS.m)) && recordFor(tl, 'n') !== undefined);
+  lay(replayDir);
+  const tn = await produceWith({ rebuild: reproducing({ noChain: true }) });
+  ck('a rebuild that answers no chain bytes at all withholds every module: nothing is taken from the directory instead',
+     tn.error === null && art(tn, 'm')?.resolved === false && art(tn, 'n')?.resolved === false
+     && /holds no read of its bytes/.test(art(tn, 'm').reason) && tn.snap.rebuildRecords === undefined);
+  lay(replayDir);
+  const tb = await produceWith({ rebuild: reproducing({ report: reportOf([{ ...entry('m'), builtSha256: sha('other') }, entry('n')]) }) });
+  ck('the transcript and the replay agreeing, a rebuild that built other bytes is still refused, with no record',
+     tb.error === null && art(tb, 'm')?.resolved === false
+     && /rebuilt module bytes are not the bytes the chain held/.test(art(tb, 'm').reason) && !recordFor(tb, 'm'));
+
+  // THE TREE CHECK TIES EACH BUNDLE TO ITS OWN RECORD.
+  const fresh = async () => { lay(replayDir); return produceWith({ rebuild: reproducing() }); };
+  const snapPath = join(tree, 'snapshot.json');
+  const editRecord = (r, name, fn) => {
+    const listed = recordFor(r, name);
+    const body = JSON.parse(readFileSync(join(tree, listed.path), 'utf8'));
+    fn(body);
+    const bytes = `${JSON.stringify(body, null, 1)}\n`;
+    writeFileSync(join(tree, listed.path), bytes);
+    const snap = JSON.parse(readFileSync(snapPath, 'utf8'));
+    snap.rebuildRecords.find((x) => x.unit === listed.unit).sha256 = sha(bytes);
+    writeFileSync(snapPath, JSON.stringify(snap, null, 1));
+  };
+  let f0 = await fresh();
+  const c0 = checkRebuildRecords(tree);
+  const bundleFilesBound = (r) => (r.sources?.bundles ?? []).filter((x) => x.shape === 'source').every((bd) => {
+    const name = bd.codeHash === `0x${sha(mvOf('m'))}` ? 'm' : 'n';
+    const body = JSON.parse(readFileSync(join(tree, recordFor(r, name).path), 'utf8'));
+    return Object.entries(bd.files).every(([p, t]) => body.sourceDigest.files[p] === sha(Buffer.from(t)));
+  });
+  ck(`CONTROL: every file a bundle shows is bound whole by that bundle's own record, and the tree check passes (${c0.problems.join('; ') || 'no problem'})`,
+     f0.error === null && c0.problems.length === 0 && bundleFilesBound(f0));
+  editRecord(f0, 'm', (body) => {
+    body.units[`${ADDR}::m`].built = sha(mvOf('n'));
+    body.units[`${ADDR}::m`].deployed = sha(mvOf('n'));
+  });
+  ck('the tree check refuses a record bound to another bundle\'s code hash: m\'s bundle is tied to no record of its own',
+     checkRebuildRecords(tree).problems.some((x) => x.includes(`source bundle of ${ADDR} (code 0x${sha(mvOf('m'))}) is tied to no rebuild record`)));
+  f0 = await fresh();
+  {
+    const listed = recordFor(f0, 'm');
+    const snap = JSON.parse(readFileSync(snapPath, 'utf8'));
+    snap.rebuildRecords = snap.rebuildRecords.filter((x) => x.unit !== listed.unit);
+    writeFileSync(snapPath, JSON.stringify(snap, null, 1));
+    rmSync(join(tree, listed.path));
+    rmSync(join(tree, sourceMapPath(ADDR, 'm')));
+  }
+  ck('the tree check refuses a resolved module with no record',
+     checkRebuildRecords(tree).problems.some((x) => x.includes(`resolved module ${ADDR} (code 0x${sha(mvOf('m'))}) has 0 rebuild records`)));
+  f0 = await fresh();
+  writeFileSync(join(tree, 'sourcemaps', 'aptos', 'stray.json'), mapOf('m'));
+  ck('the tree check refuses a source map file no record names',
+     checkRebuildRecords(tree).problems.some((x) => x.includes('sourcemaps/aptos/stray.json: a source map no rebuild record names')));
+  f0 = await fresh();
+  {
+    // n.move, genuine and bound in full by n's record, shown in m's bundle: m's record does not bind it.
+    const doc = JSON.parse(readFileSync(join(tree, f0.row.sourceBundles), 'utf8'));
+    doc.bundles.find((x) => x.shape === 'source' && x.codeHash === `0x${sha(mvOf('m'))}`).files[`${ADDR}/source/n.move`] = MODS.n;
+    writeFileSync(join(tree, f0.row.sourceBundles), JSON.stringify(doc));
+  }
+  ck('the tree check refuses a bundle showing a file its own record does not bind, though another record binds it whole',
+     checkRebuildRecords(tree).problems.some((x) => x.includes(`the source text ${ADDR}/source/n.move is bound by no rebuild record of its bundle's code hash`)));
+
+  // FAIL CLOSED: no rebuild can be made, so no module publishes source.
+  lay(replayDir);
+  const none = await produceWith({});
+  ck('FAIL CLOSED: without the transcript and the CLI, no source, no record, and the reason says so',
+     none.error === null && art(none, 'm')?.resolved === false && art(none, 'n')?.resolved === false
+     && /no sandboxed rebuild was possible/.test(art(none, 'm').reason)
+     && none.snap.rebuildRecords === undefined && !treeHolds(Buffer.from(MODS.m)));
+  ck('FAIL CLOSED: and no source map file either', !existsSync(join(tree, 'sourcemaps')) && !treeHolds(Buffer.from(mapOf('m'))));
+  // An upgrade inside the window: the same module at other bytes, met at a later version,
+  // gets a record AND a source map of its own, each with the deployed SHA-256 appended, and
+  // the same module at the same record met again is not placed twice.
+  {
+    const rec1 = (deployed, mapSha) => ({ units: { [`${ADDR}::m`]: { deployed } },
+      artifacts: { [`sourceMap:${ADDR}::m`]: { sha256: mapSha, translation: 'codetracer/aptos-source-map@1' } } });
+    const e = { address: ADDR, module: 'm' };
+    const placed = [...placeRecords([
+      { entry: e, record: rec1('d1', 's1'), map: Buffer.from('map one') },
+      { entry: e, record: rec1('d1', 's1'), map: Buffer.from('map one') },
+      { entry: e, record: rec1('d2', 's2'), map: Buffer.from('map two') },
+    ]).values()];
+    const named = placed.map((x) => JSON.parse(x.bytes).artifacts[`sourceMap:${ADDR}::m`].path);
+    ck('an upgraded module\'s second build gets its own record and source map paths, the deployed SHA-256 appended to both',
+       placed.length === 2
+       && placed.map((x) => x.path).join() === [`rebuild/aptos/${ADDR}--m.json`, `rebuild/aptos/${ADDR}--m.d2.json`].join()
+       && placed.map((x) => x.mapPath).join() === [sourceMapPath(ADDR, 'm'), sourceMapPath(ADDR, 'm.d2')].join()
+       && named.join() === placed.map((x) => x.mapPath).join()
+       && placed.map((x) => x.map.toString()).join() === 'map one,map two');
+  }
+  const noBwrap = await produceWith({}, ['--transcript', join(dir, 'no-transcript'), '--aptos', process.execPath,
+                                         '--bwrap', join(dir, 'no-such-bwrap')]);
+  ck('FAIL CLOSED: with no bubblewrap to sandbox the CLI in, nothing is compiled and no source is published',
+     noBwrap.error === null && /no sandboxed rebuild was possible: the compiler cannot be sandboxed/.test(art(noBwrap, 'm')?.reason ?? '')
+     && noBwrap.snap.rebuildRecords === undefined && !treeHolds(Buffer.from(MODS.n)));
+  ck('the tree check refuses a tree with no rebuild record, which is what a build without the sandbox ships',
+     checkRebuildRecords(tree).problems.some((x) => /lists no rebuild record/.test(x)));
+  // The closure handed over as a list (`--aptos-closure`), where `nix-store` cannot be asked.
+  const listFile = join(dir, 'store-paths');
+  writeFileSync(listFile, `/nix/store/${'a'.repeat(32)}-x\n/usr/lib\n`);
+  ck('a closure list holding anything but store paths is refused before any sandbox is made',
+     /holds '\/usr\/lib', which is not a store path/.test(closureFromFile(listFile)(process.execPath).refusal ?? ''));
+  writeFileSync(listFile, `/nix/store/${'a'.repeat(32)}-x\n`);
+  const outside = closureFromFile(listFile)(listFile);
+  ck('CONTROL: a list of store paths gets as far as the executable, and one outside the store is refused',
+     /is not in the Nix store/.test(outside.refusal ?? ''));
+  let unsandboxed = null;
+  try { sandboxedCompiler({ refusal: 'no sandbox here' }); } catch (x) { unsandboxed = x.message; }
+  ck('FAIL CLOSED: a compile runner is never made without a sandbox', /not started: no sandbox here/.test(unsandboxed ?? ''));
+
+  // The runner's own argument list: bubblewrap with the production flags, the environment
+  // cleared and set, only the build tree writable — and nothing of this process's environment.
+  const seen = [];
+  process.env.APTOS_SELFTEST_CANARY = 'leaked';
+  const runner = sandboxedCompiler({ kind: 'bwrap', bwrap: '/nonexistent/bwrap', closure: ['/nix/store/x-aptos'],
+                                     executable: '/nix/store/x-aptos/bin/aptos' },
+                                   { runImpl: async (file, args, opts) => { seen.push({ file, args, opts }); return { code: 0, stdout: '', stderr: '' }; } });
+  const root = join(dir, 'build-root');
+  await runner({ args: ['move', 'compile'], cwd: root, env: { HOME: join(root, 'home'), MVC_EXP: 'x=on', NO_COLOR: '1' }, root, timeoutMs: 1000 });
+  delete process.env.APTOS_SELFTEST_CANARY;
+  const argv = seen[0]?.args ?? [];
+  const binds = (flag) => argv.flatMap((x, i) => (x === flag ? [argv[i + 1]] : []));
+  ck('the compile runs as bubblewrap with every production flag, no host environment, and only the build tree writable',
+     seen[0]?.file === '/nonexistent/bwrap' && SANDBOX_FLAGS.every((f) => argv.includes(f))
+     && !argv.join('\0').includes('leaked') && JSON.stringify(seen[0].opts.env) === '{}'
+     && JSON.stringify(binds('--bind')) === JSON.stringify([root])
+     && binds('--ro-bind').join() === '/nix/store/x-aptos'
+     && argv.slice(argv.indexOf('--') + 1).join(' ') === '/nix/store/x-aptos/bin/aptos move compile');
+
+  // The registries are read from the transcript with no socket; a changed body is refused.
+  const T = new URL('../../fixtures/chain-inputs/aptos-mainnet/1158421321-1158421323', import.meta.url).pathname;
+  const tf = transcriptFetch(T);
+  const reg = await tf('http://transcript.invalid/v1/accounts/0x1/resource/0x1::code::PackageRegistry?ledger_version=7881330394',
+                       { headers: { accept: 'application/x-bcs' } });
+  const regBytes = Buffer.from(await reg.arrayBuffer());
+  const miss = await tf('http://transcript.invalid/v1/accounts/0x1/resource/0x1::code::PackageRegistry?ledger_version=1',
+                        { headers: { accept: 'application/x-bcs' } });
+  ck('the transcript serves the captured registry (decodable, the framework in it) and a request it lacks is a 599 MISS',
+     reg.status === 200 && decodePackageRegistry(regBytes).packages.some((p) => p.name === 'AptosFramework')
+     && miss.status === 599);
+  const copy = join(dir, 'transcript-copy');
+  mkdirSync(join(copy, 'calls'), { recursive: true });
+  mkdirSync(join(copy, 'bodies'), { recursive: true });
+  const callFile = readdirSync(join(T, 'calls')).find((f) => f.includes('PackageRegistry'));
+  const call = JSON.parse(readFileSync(join(T, 'calls', callFile), 'utf8'));
+  writeFileSync(join(copy, 'calls', callFile), JSON.stringify(call));
+  writeFileSync(join(copy, 'bodies', call.body), `${encodeBody(Buffer.from('a different body'))}\n`);
+  let tampered = null;
+  try { await transcriptFetch(copy)(`http://transcript.invalid${call.request.path}`, { headers: { accept: call.request.accept } }); }
+  catch (x) { tampered = x.message; }
+  ck('CONTROL: a transcript body that is not the body its name digests is refused, not served',
+     /does not hold the body its name is the digest of/.test(tampered ?? ''));
+  // A call record whose body name is not a digest is refused BEFORE the filesystem is asked:
+  // the name below points at a file that exists (the call record itself), so reading it would
+  // fail differently (it is not a gzipped body) — only the name check answers with this refusal.
+  const badNames = [`../calls/${callFile}`, '', 'A'.repeat(64), 'a'.repeat(63), `${'a'.repeat(64)}/x`];
+  const answers = [];
+  for (const name of badNames) {
+    writeFileSync(join(copy, 'calls', callFile), JSON.stringify({ ...call, body: name }));
+    try { await transcriptFetch(copy)(`http://transcript.invalid${call.request.path}`, { headers: { accept: call.request.accept } }); answers.push('served'); }
+    catch (x) { answers.push(/is not a SHA-256 digest/.test(x.message) ? 'refused' : x.message); }
+  }
+  ck(`a transcript body name that is not exactly a digest ("../x", empty, upper-case, short, a path) never reaches the filesystem (${answers.join(' | ').slice(0, 200)})`,
+     answers.every((x) => x === 'refused'));
+  ck('CONTROL: a digest name is a path under bodies/',
+     bodyPath(copy, call.body) === join(copy, 'bodies', call.body));
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// ── §11r THE SAME, WITH THE REAL COMPILER IN ITS REAL SANDBOX, COUNTED APART ────────────
+// With APTOS_BIN naming the fork's `aptos` CLI (from the Nix store) and SUI_SANDBOX_BWRAP the
+// flake's pinned bubblewrap, a genuine verified replay directory is made from the committed
+// transcript — two framework modules' bytes at the version before transaction 7881330395, and
+// their published source compiled, in the sandbox, exactly as the capture compiles it — and the
+// producer rebuilds it with NO seam: transcript, CLI, sandbox. These arms are NOT in the
+// declared count; a host without the CLI or the sandbox reports them NOT MEASURED, never a pass,
+// and with APTOS_SELFTEST_REQUIRE_REBUILD=1 (CI's sandbox step) it FAILS instead.
+let realAsserted = 0;
+let realFailed = 0;
+{
+  const rk = (label, cond) => {
+    realAsserted++;
+    if (!cond) { realFailed++; console.error(`  FAIL  ${label}`); } else console.error(`  ok    ${label}`);
+  };
+  const REAL_ARMS = ['real control', 'real source map is a tree file', 'real attack A (source map)',
+                     'real attack B (source file)', 'real compile is the sandbox\'s',
+                     'real closure handed over as a list', 'real deployed bytes are the transcript\'s'];
+  const APTOS = process.env.APTOS_BIN;
+  const iso = APTOS ? aptosSandbox({ aptos: APTOS }) : { refusal: 'APTOS_BIN is not set' };
+  test('§11r the producer\'s rebuild with the real Aptos CLI in its bubblewrap sandbox');
+  if (iso.refusal) {
+    for (const a of REAL_ARMS) console.error(`  SKIP  (NOT MEASURED: ${iso.refusal}): ${a}`);
+    if (process.env.APTOS_SELFTEST_REQUIRE_REBUILD === '1') {
+      failed++;
+      console.error(`  FAIL  APTOS_SELFTEST_REQUIRE_REBUILD=1, and the ${REAL_ARMS.length} real rebuild arms were NOT MEASURED (${iso.refusal})`);
+    }
+  } else {
+    const dir = mkdtempSync(join(tmpdir(), 'aptos-rebuild-real-'));
+    const T = new URL('../../fixtures/chain-inputs/aptos-mainnet/1158421321-1158421323', import.meta.url).pathname;
+    const tf = transcriptFetch(T);
+    const A1 = `0x${'0'.repeat(63)}1`;
+    const VERSION = '7881330395';
+    const commit = '1'.repeat(40);
+    const acqPath = join(dir, 'acq.json');
+    writeFileSync(acqPath, JSON.stringify({
+      format: ACQUISITION_FORMAT, endpoint: 'https://fullnode.example.invalid', fetchedAt: '2026-11-03T00:00:00Z',
+      replayRuntime: 'aptos 9.9.9',
+      ledger: { chainId: 1, ledgerVersion: '7881330500', oldestLedgerVersion: '50', blockHeight: 20, oldestBlockHeight: 5 },
+      window: { from: 10, to: 10 }, predecessor: { height: 9, hash: h('9') },
+      blocks: [{ block_height: '10', block_hash: h('7'), block_timestamp: '1793704220221025',
+                 first_version: '7881330394', last_version: '7881330396',
+                 transactions: [sysTx('block_metadata_transaction', 7881330394, h('a')),
+                                userTx({ version: 7881330395, hash: h('b') }),
+                                sysTx('block_epilogue_transaction', 7881330396, h('d'))] }] }));
+    const rec = join(dir, 'rec');
+    mkdirSync(join(rec, 'capture'), { recursive: true });
+    writeFileSync(join(rec, 'capture', 'trace.ct'), 'a container stands here');
+    writeFileSync(join(rec, 'done.json'), JSON.stringify({ version: VERSION, hash: h('b'), outcome: 'traced', recorderCommit: commit }));
+    const replayRoot = join(dir, 'replay');
+    const replayDir = join(replayRoot, VERSION);
+    const MODS = ['chain_id', 'timestamp'];
+    // THE CAPTURE'S HALF: the chain's bytes from the transcript, and the published source
+    // resolved against them (in the sandbox), which is what a capture leaves in the directory.
+    const capture = async () => {
+      rmSync(replayDir, { recursive: true, force: true });
+      mkdirSync(join(replayDir, A1, 'bytecode'), { recursive: true });
+      for (const m of MODS) {
+        const r = await tf(`http://transcript.invalid/v1/accounts/${A1}/module/${m}?ledger_version=7881330394`, { headers: { accept: '*/*' } });
+        const j = JSON.parse(Buffer.from(await r.arrayBuffer()).toString('utf8'));
+        writeFileSync(join(replayDir, A1, 'bytecode', `${m}.mv`), Buffer.from(j.bytecode.slice(2), 'hex'));
+      }
+      const work = join(dir, 'capture-builds');
+      rmSync(work, { recursive: true, force: true });
+      return resolveSources({ replayDir, version: VERSION, base: 'http://transcript.invalid', aptos: iso.executable,
+                              work, fetchImpl: tf, runCompiler: sandboxedCompiler(iso) });
+    };
+    const captured = await capture();
+    const genuine = Object.fromEntries(MODS.map((m) => [m, readFileSync(join(replayDir, A1, 'source', `${m}.move`), 'utf8')]));
+    const container = () => ({
+      counts: { steps: 2, calls: 1, io_events: 0, varnames: 0 }, flags: 0, version: 7,
+      paths: MODS.map((m) => `${A1}/source/${m}.move`),
+      steps: [0, 1].map((p, i) => ({ step_index: i, path_id: p, line: 1, column: 1 })),
+      callEntries: [{ function: 'f', depth: 0, entry_step: 0, exit_step: 1 }],
+    });
+    const tree = join(dir, 'tree');
+    const produceReal = async () => {
+      try {
+        await produce(['--acquisition', acqPath, '--replay-root', replayRoot, '--recorder-commit', commit, '--out', tree,
+                       '--rec', rec, '--ct-print', process.execPath, '--positions-reader', process.execPath,
+                       '--transcript', T, '--aptos', APTOS], { readContainer: async () => container() });
+        const snap = JSON.parse(readFileSync(join(tree, 'snapshot.json'), 'utf8'));
+        const row = snap.transactions[0];
+        return { snap, row, sources: row.sourceBundles ? JSON.parse(readFileSync(join(tree, row.sourceBundles), 'utf8')) : null };
+      } catch (x) { return { error: x.message }; }
+    };
+    const resolvedOf = (r, m) => r.row?.artifacts.find((x) => x.contractClassId === `0x${createHash('sha256').update(readFileSync(join(replayDir, A1, 'bytecode', `${m}.mv`))).digest('hex')}`)?.resolved;
+    const recordOf = (r, m) => (r.snap?.rebuildRecords ?? []).find((x) => x.unit === `${A1}::${m}`);
+    const ok = await produceReal();
+    const rec0 = recordOf(ok, 'chain_id');
+    const record = rec0 ? JSON.parse(readFileSync(join(tree, rec0.path), 'utf8')) : null;
+    const published = ok.sources?.bundles.find((b) => b.shape === 'source' && b.files[`${A1}/source/chain_id.move`])
+      ?.files[`${A1}/source/chain_id.move`];
+    rk(`real control: the capture verified both modules, and the producer's sandboxed rebuild accepts them with their records (${ok.error ?? 'produced'})`,
+       captured.modules.every((m) => m.outcome === 'verified') && ok.error === undefined
+       && MODS.every((m) => resolvedOf(ok, m) === true && recordOf(ok, m) !== undefined)
+       && published === genuine.chain_id
+       && record?.sourceDigest.files[`${A1}/source/chain_id.move`] === createHash('sha256').update(published).digest('hex')
+       && record.artifacts[`sourceMap:${A1}::chain_id`].sha256
+         === createHash('sha256').update(readFileSync(join(replayDir, A1, 'source', 'chain_id.json'))).digest('hex')
+       && record.units[`${A1}::chain_id`].built === record.units[`${A1}::chain_id`].deployed
+       && record.sourceDigest.dependencies.map((x) => x.name).join() === '0x1::AptosStdlib,0x1::MoveStdlib'
+       && /^aptos /.test(record.toolchain.version) && rec0.sha256 === createHash('sha256').update(readFileSync(join(tree, rec0.path))).digest('hex'));
+    const realChk = checkRebuildRecords(tree);
+    rk(`real source map is a tree file: each module's source map is written where its record names it, the bytes the capture holds, and the tree check passes (${realChk.problems.join('; ') || 'no problem'})`,
+       MODS.every((m) => {
+         const r = recordOf(ok, m);
+         const me = r ? JSON.parse(readFileSync(join(tree, r.path), 'utf8')).artifacts[`sourceMap:${A1}::${m}`] : null;
+         return typeof me?.path === 'string' && me.path === sourceMapPath(A1, m) && existsSync(join(tree, me.path))
+           && readFileSync(join(tree, me.path)).equals(readFileSync(join(replayDir, A1, 'source', `${m}.json`)))
+           && me.sha256 === createHash('sha256').update(readFileSync(join(tree, me.path))).digest('hex');
+       })
+       && realChk.problems.length === 0 && realChk.maps === MODS.length);
+    copyFileSync(join(replayDir, A1, 'source', 'timestamp.json'), join(replayDir, A1, 'source', 'chain_id.json'));
+    const a = await produceReal();
+    rk('real attack A: chain_id\'s source map replaced by timestamp\'s — chain_id is withheld with no record; timestamp keeps its own',
+       a.error === undefined && resolvedOf(a, 'chain_id') === false && recordOf(a, 'chain_id') === undefined
+       && resolvedOf(a, 'timestamp') === true && recordOf(a, 'timestamp') !== undefined
+       && /source map/.test(a.row.artifacts.find((x) => x.resolved === false)?.reason ?? ''));
+    await capture();
+    writeFileSync(join(replayDir, A1, 'source', 'timestamp.move'), `${genuine.timestamp}// an appended line\n`);
+    const b = await produceReal();
+    rk('real attack B: timestamp\'s source file substituted — timestamp is withheld with no record; chain_id is accepted',
+       b.error === undefined && resolvedOf(b, 'timestamp') === false && recordOf(b, 'timestamp') === undefined
+       && resolvedOf(b, 'chain_id') === true && recordOf(b, 'chain_id') !== undefined
+       && !readdirSync(tree, { recursive: true }).some((p) => { try { return readFileSync(join(tree, p), 'utf8').includes('an appended line'); } catch { return false; } }));
+    // The compile is the sandbox's: the same rebuild with the CLI's closure taken out of the
+    // sandbox cannot start the CLI, so nothing verifies.
+    await capture();
+    const starved = await verifyDebugArtifacts({ replayDir, version: VERSION, report: JSON.parse(readFileSync(join(replayDir, 'sources.json'), 'utf8')),
+      rebuild: sandboxedRebuild({ transcript: T, isolation: { ...iso, closure: [] } }) });
+    rk('real compile is the sandbox\'s: with the CLI\'s own closure not bound, the rebuild verifies nothing',
+       starved.accepted.size === 0 && starved.refused.size === MODS.length);
+    // The closure as the Nix build hands it over: a list file in place of asking nix-store.
+    const listFile = join(dir, 'store-paths');
+    writeFileSync(listFile, `${iso.closure.join('\n')}\n`);
+    const listed = aptosSandbox({ aptos: APTOS, closureFile: listFile });
+    const viaList = listed.refusal ? null : await verifyDebugArtifacts({ replayDir, version: VERSION,
+      report: JSON.parse(readFileSync(join(replayDir, 'sources.json'), 'utf8')),
+      rebuild: sandboxedRebuild({ transcript: T, isolation: listed }) });
+    rk(`real closure handed over as a list: the same sandbox is made from it and the rebuild accepts both modules (${listed.refusal ?? 'made'})`,
+       viaList !== null && JSON.stringify(listed.closure) === JSON.stringify(iso.closure)
+       && viaList.accepted.size === MODS.length && viaList.refused.size === 0);
+    // The deployed bytes are the transcript's: chain_id's `.mv` replaced by timestamp's (real
+    // module bytes, not the chain's for chain_id) is withheld, though the rest of its
+    // directory is genuine; timestamp, untouched, keeps its record.
+    await capture();
+    copyFileSync(join(replayDir, A1, 'bytecode', 'timestamp.mv'), join(replayDir, A1, 'bytecode', 'chain_id.mv'));
+    const swapped = await verifyDebugArtifacts({ replayDir, version: VERSION,
+      report: JSON.parse(readFileSync(join(replayDir, 'sources.json'), 'utf8')),
+      rebuild: sandboxedRebuild({ transcript: T, isolation: iso }) });
+    rk(`real deployed bytes are the transcript's: a .mv other than the chain's read at V-1 is withheld (${swapped.refused.get(`${A1}::chain_id`) ?? 'accepted'})`,
+       /not the bytes the chain held at ledger version 7881330394/.test(swapped.refused.get(`${A1}::chain_id`) ?? '')
+       && swapped.accepted.has(`${A1}::timestamp`) && !swapped.accepted.has(`${A1}::chain_id`));
+    rmSync(dir, { recursive: true, force: true });
+  }
+  if (realFailed) failed += realFailed;
+  console.error(`real rebuild arms: ${iso.refusal ? 'NOT MEASURED' : `${realAsserted} run, ${realFailed} failed`} `
+    + '(counted apart from the declared total)');
+}
+
+
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 134) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 134 — a case was added, removed or skipped.`);
+if (asserted !== 206) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 206 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);
