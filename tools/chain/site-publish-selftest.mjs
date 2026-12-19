@@ -24,7 +24,8 @@ import { spawnSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
-import { computeDelta, auditTree, readSealedHistory, InputRefused } from './site-publish.mjs';
+import { computeDelta as computeDeltaGated, auditTree, readSealedHistory, InputRefused } from './site-publish.mjs';
+import { readRecheckMarkers, ACCEPTED_RECHECKERS, BodyRecheckMissing } from './lib/body-recheck.mjs';
 import { sealRedecidedSet, readSealedRedecidedSet, RedecidedSetRefused, REDECIDED_FORMAT,
   admitWhenLoadBelow, admissionOpen, parseMaxLoad5, leavePending }
   from './lib/redecided-set.mjs';
@@ -51,6 +52,12 @@ const tmp = mkdtempSync(join(tmpdir(), 'site-publish-selftest-'));
 const h = (n) => `0x${String(n).padStart(64, '0')}`;
 const prov = { kind: 'live-capture', chain: 'aztec-testnet', l1ChainId: '11155111',
                rollupVersion: '679261766', rollupAddress: '0x1f435a7f' };
+// THE ARMS BELOW TEST WHAT A DELTA PUBLISHES, not the recheck gate, so they run with every
+// store-body row marked rechecked. The gate's own arms (`a store-body row is published only
+// with a recheck marker`) call `computeDeltaGated` with real markers.
+const ANY_MATCH = { get: () => ({ verdict: 'MATCH' }) };
+const computeDelta = (o) => computeDeltaGated({ rechecks: ANY_MATCH, ...o });
+
 const block = (n) => ({ number: n, hash: h(1000 + n), archiveRoot: h(2000 + n),
                         parentArchiveRoot: h(2000 + n - 1), transactions: [] });
 const traced = (n, tx, extra) => ({ txHash: tx, blockNumber: n, txIndexInBlock: 0,
@@ -558,6 +565,46 @@ test('--max-load5: a value that is not a non-negative number is refused, not rea
      !/--max-load5 must/.test(good.stderr) && /usage: --redecide/.test(good.stderr));
 }
 
+test('a store-body row is published only with a recheck marker from an accepted checker');
+{
+  const markerFile = (rows, checker = ACCEPTED_RECHECKERS[0]) => {
+    const f = join(tmp, `recheck-${Math.random().toString(36).slice(2)}.json`);
+    writeFileSync(f, JSON.stringify({ checker, at: '2026-12-19T00:00:00Z', basis: 'refetch', rows }));
+    return f;
+  };
+  const storeOnly = { ...follower, transactions: [traced(10, NODE, { bodySource: 'node' }), traced(11, STORE, { bodySource: 'store' })] };
+  let e = null;
+  try { computeDeltaGated({ follower: storeOnly, mirrorDir: mirror, instance: 'aztec-testnet' }); } catch (x) { e = x; }
+  ck('without a marker the delta is refused by name, naming the row',
+     e instanceof BodyRecheckMissing && e.message.includes(STORE) && !e.message.includes(NODE));
+  const nodeOnly = { ...follower, transactions: [traced(10, NODE, { bodySource: 'node' })] };
+  const plain = computeDeltaGated({ follower: nodeOnly, mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('CONTROL: a node-body row passes unchanged, with no marker at all',
+     plain.snapshot.transactions.length === 1 && plain.snapshot.transactions[0].outcome === 'replayed');
+  const ok = readRecheckMarkers([markerFile({ [STORE]: { verdict: 'MATCH' } })]);
+  const d = computeDeltaGated({ follower: storeOnly, mirrorDir: mirror, instance: 'aztec-testnet', rechecks: ok });
+  ck('CONTROL: with a MATCH marker from an accepted checker the row is published',
+     d.snapshot.transactions.some((t) => t.txHash === STORE && t.outcome === 'replayed'));
+  e = null;
+  try {
+    computeDeltaGated({ follower: storeOnly, mirrorDir: mirror, instance: 'aztec-testnet',
+      rechecks: readRecheckMarkers([markerFile({ [STORE]: { verdict: 'MATCH' } }, 'f'.repeat(64))]) });
+  } catch (x) { e = x; }
+  ck('a marker from a checker not on the accepted list does not count', e instanceof BodyRecheckMissing);
+  e = null;
+  try {
+    computeDeltaGated({ follower: storeOnly, mirrorDir: mirror, instance: 'aztec-testnet',
+      rechecks: readRecheckMarkers([markerFile({ [STORE]: { verdict: 'MISMATCH' } })]) });
+  } catch (x) { e = x; }
+  ck('a MISMATCH marker is refused', e instanceof BodyRecheckMissing && e.message.includes(STORE));
+  const prunedStore = { ...follower, transactions: [traced(10, NODE, { bodySource: 'node' }),
+    { txHash: STORE, blockNumber: 11, txIndexInBlock: 0, revertCode: 0, outcome: 'pruned',
+      reason: 'p', refusalReason: 'not-attempted', bodyRetained: false, bodySource: 'store' }] };
+  const p = computeDeltaGated({ follower: prunedStore, mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('CONTROL: a store row whose body was never used (pruned) needs no marker',
+     p.snapshot.transactions.some((t) => t.txHash === STORE && t.outcome === 'pruned'));
+}
+
 test('L3 — the audit reads the TREE against the snapshots as they lie on disk');
 {
   const tree = join(tmp, 'tree');
@@ -918,7 +965,7 @@ rmSync(tmp, { recursive: true, force: true });
 // and, for the L6 `@3` hold, the join's `@3` -> `@4` exit with its control (+1), and two mutants
 // (+2): the settle removed (the writer gate must refuse) and settle and gate removed (the exit
 // arm must redden).
-const BASE_ARMS = 157;
+const BASE_ARMS = 163;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

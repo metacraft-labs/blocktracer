@@ -51,6 +51,7 @@ import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
 import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused, awaitsRedecision,
   pendingRedecision }
   from './lib/redecided-set.mjs';
+import { readRecheckMarkers, assertStoreBodyRowsRechecked } from './lib/body-recheck.mjs';
 import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason,
   retiredRows, formatForGrownSnapshot, settleHeldFormat, assertWritableSnapshot }
   from './lib/snapshot-format.mjs';
@@ -168,7 +169,7 @@ export function assertContiguous(blocks) {
  * @returns {{snapshot: object, copies: Array<[string,string]>, manifest: object}}
  */
 export function computeDelta({ follower, history = null, redecided = [], mirrorDir, instance,
-                               fromBlock = 0, base = null, slug = '' }) {
+                               fromBlock = 0, base = null, slug = '', rechecks = null }) {
   const histories = (Array.isArray(history) ? history : history ? [history] : []);
   for (const hs of histories) assertSameRollup(hs, follower, 'history and follower disagree');
 
@@ -337,6 +338,9 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     .sort((a, b) => b.number - a.number);
   assertContiguous(new Map(keptBlocks.map((b) => [b.number, b])));
   const keptRows = rows.filter((t) => t.blockNumber <= readyTo);
+  // A row decided from a store body is published only with an accepted MATCH recheck marker
+  // (lib/body-recheck.mjs). No markers given means none: such rows refuse the delta, by name.
+  assertStoreBodyRowsRechecked(keptRows, rechecks);
   const keptHashes = new Set(keptRows.map((t) => t.txHash));
   const keptCopies = copies.filter(([, rel]) => {
     const h = rel.replace(/^(ct|sources)\//, '').replace(/\.(ct|json)$/, '');
@@ -510,7 +514,7 @@ export function main(argv) {
   if (cmd === 'delta') {
     if (!a.snapshot || !a.mirror || !a.instance || !a.out) {
       console.error('usage: delta --snapshot DIR --mirror DIR --instance I --out DIR '
-        + '[--history DIR]... [--redecided DIR]... [--from-block N] [--base MANIFEST]');
+        + '[--history DIR]... [--redecided DIR]... [--recheck FILE]... [--from-block N] [--base MANIFEST]');
       return 2;
     }
     const follower = loadFollower(a.snapshot);
@@ -520,10 +524,11 @@ export function main(argv) {
       ? historyDirs.map((dir) => readSealedHistory(dir).snap) : null;
     const redecided = repeated(rest, '--redecided').map((dir) => readSealedRedecidedSet(dir));
     const base = a.base && existsSync(a.base) ? readJson(a.base) : null;
+    const rechecks = readRecheckMarkers(repeated(rest, '--recheck'));
     const d = computeDelta({ follower, history, redecided, mirrorDir: a.mirror,
                              instance: a.instance,
                              fromBlock: Number(a['from-block'] ?? 0), base,
-                             slug: typeof a.slug === 'string' ? a.slug : '' });
+                             slug: typeof a.slug === 'string' ? a.slug : '', rechecks });
     writeDelta(a.out, d);
     console.log(JSON.stringify({ ...d.manifest, newTransactions: d.manifest.newTransactions.length,
                                  newBlocks: d.manifest.newBlocks.length,
