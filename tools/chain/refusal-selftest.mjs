@@ -443,6 +443,24 @@ test('test_unknown_refusal_condition_fails_rather_than_defaults');
   // consumed an L1->L2 message the runtime cannot seed. Its own member, not the fallback.
   ck('the runtime\'s `L1ToL2MessageReadUnanswerable` maps to `l1-to-l2-message-unseedable`',
      reasonForRuntimeClass('L1ToL2MessageReadUnanswerable') === 'l1-to-l2-message-unseedable');
+  // `L1ToL2MessageNotConfirmed` (aztec-avm-runtime l1_to_l2_message_seed.ts): the runtime knew
+  // the tested hash and the node did not confirm it at the tested leaf. The SAME member, and
+  // rule 2b gives it its own sentence naming the message, the leaf and the node's answer.
+  ck('the runtime\'s `L1ToL2MessageNotConfirmed` maps to `l1-to-l2-message-unseedable`',
+     reasonForRuntimeClass('L1ToL2MessageNotConfirmed') === 'l1-to-l2-message-unseedable');
+  {
+    const nc = decideOutcome({ code: 1, out: '', err: nodeThrow('L1ToL2MessageNotConfirmed',
+      'transaction 0x0b (block 108) checked L1->L2 message 0x00ab at leaf index 6970, and the '
+      + 'node places that hash at leaf index 6971, not 6970. An unconfirmed read is REFUSED.') },
+    'ct/k2.ct', false, 0);
+    ck('…and a not-confirmed row is refused under that member, carrying the class as evidence',
+       nc.outcome === 'refused' && nc.refusalReason === 'l1-to-l2-message-unseedable'
+       && nc.refusal === 'L1ToL2MessageNotConfirmed');
+    ck('…and its sentence names the message, the leaf and what the node said',
+       /0x00ab/.test(nc.reason) && /leaf 6970/.test(nc.reason) && /6971/.test(nc.reason));
+    ck('…and it is not the cannot-hold sentence of `L1ToL2MessageReadUnanswerable`',
+       !/cannot hold that message/.test(nc.reason));
+  }
   ck('…and `runtime-refused` is in the set, so it is counted rather than swallowed',
      isRefusalReason('runtime-refused'));
   ck('…and the class name survives as EVIDENCE beside it, so the specific condition is '
@@ -2024,7 +2042,10 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
 //   +1  a THIRTY-SECOND suite joined `chain-selftest` — `eth-producer-facts-selftest`, the
 //       EVM instance set and its identities (Recorder-EVM CXP-EVM-1, Arbitrum Sepolia
 //       declared, 2026-12-18) — at the same single assertion.
-expectCount(272);
+//   +4  `L1ToL2MessageNotConfirmed` (aztec-avm-runtime l1_to_l2_message_seed.ts): its mapping
+//       to `l1-to-l2-message-unseedable`, the refused row under that member, and its rule-2b
+//       sentence (names the message, the leaf and the node's answer; not the cannot-hold one).
+expectCount(276);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);
