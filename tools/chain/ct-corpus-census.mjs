@@ -14,7 +14,7 @@
 // The committed `.ct` corpus has been censused BY HAND three times, and the
 // hand census was wrong twice:
 //
-//   * `codetracer-specs`' `CTFS-Reader-Revision-Rollout` CRR-1 counted "78
+//   * CRR-1 counted "78
 //     committed containers, 51 at container version 3 and 26 at version 4, 77
 //     of 78 carrying `meta.dat` schema 3". There are 55 tracked `.ct` PATHS.
 //     The 78 came from a `find`, which counts generated artifacts — published

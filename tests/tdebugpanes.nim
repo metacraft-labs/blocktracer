@@ -1491,9 +1491,9 @@ const
     "CTFS from_bytes failed for \"trace/trace.ct\": meta.dat is malformed: " &
     "meta.dat: version 6 is not readable: this reader reads version 7 only"
     ## The shape of the refusal from an engine carrying codetracer's
-    ## handshake fix (in codetracer, a container the browser engine cannot
-    ## open is refused on the handshake): ONE
-    ## answer to the request that completes the handshake, `success: false`.
+    ## handshake fix, which refuses a container the browser engine cannot
+    ## open on the handshake itself: ONE answer to the request that
+    ## completes the handshake, `success: false`.
 
 type
   WorkerScript = enum

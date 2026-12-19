@@ -121,7 +121,7 @@ const SERVED_ROWS = ".ctview.def .ctrow";
  * local runs and both CI attempts on blocktracer #118: every run that read step
  * 59 was red (6 of 6, plus 2 of 2 in CI), every run that read step 60 green (0
  * of 10 red). So the journey intermittently found no live Call Trace rows,
- * and which runs did was decided by the step the read landed on.
+ * and the step the read landed on decided which runs found none.
  *
  * WHICH SIDE OF THE PRODUCT'S DEADLINE, by probe.mjs's rule (`visit`,
  * `settleMs`): does the product leave evidence behind when its deadline fires?

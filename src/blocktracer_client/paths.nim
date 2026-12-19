@@ -1,7 +1,7 @@
 ## Object-path derivation — pure functions, no I/O.
 ##
 ## "Resolves an entity to its object path (a pure function — no lookup)"
-## ([Static-Site-Architecture.md](../../../codetracer-specs/BlockTracer/Static-Site-Architecture.md)
+## (the static-site architecture specification,
 ## §5, first bullet). Every path this package reads is reached through this
 ## module, so a consumer has one import to make and one place to look.
 ##

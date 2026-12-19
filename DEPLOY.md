@@ -67,7 +67,7 @@ Everything an **agent** can do is already done and merged on `feat/m8-publisher`
 the publisher, its `ObjectStore` backends (local + R2/S3), and the tests. The steps
 below need production credentials and a human-gated apply, so they are for the
 **parent / a production operator** — per
-`codetracer-specs/BlockTracer/Deployment-And-Operations.md` §6c, *agents never hold
+the deployment and operations policy (§6c): *agents never hold
 production credentials*.
 
 Facts used below (from `infra/terraform/cloudflare/metacraft-prod/`):

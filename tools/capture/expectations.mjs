@@ -2362,7 +2362,7 @@ export const EXPECTATIONS = [
   //     `refused`/`runtime-refused`, 5 `private-only`, 2 replayed. The four
   //     `not-first-in-block` rows are on `aztec-testnet`, and they were the only
   //     permanent-member rows anywhere in the corpus.
-  //   * AMENDED 2026-12-19 (Data-Contract §5.2, Aztec-Live-Chain-Replay L6):
+  //   * AMENDED 2026-12-19 (Data-Contract §5.2, L6 intra-block replay):
   //     `not-first-in-block` is now REPAIRABLE — the runtime replays a transaction
   //     at any index of its block — so the corpus carries no permanent member at
   //     all, and those four rows read as awaiting re-decision.

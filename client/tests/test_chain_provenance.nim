@@ -542,7 +542,7 @@ suite "2 — past the retention horizon, and saying so":
     check "empty permanently" notin body
     # AND THE PERMANENT CASE IS STILL REACHABLE, so neither check above is
     # passing because the wording was simply removed from the product. Its
-    # subject was `not-first-in-block` until Aztec-Live-Chain-Replay L6 made that
+    # subject was `not-first-in-block` until L6 (intra-block replay) made that
     # member REPAIRABLE (Data-Contract §5.2); `body-unavailable` is permanent.
     check "permanent answer rather than a failed fetch" in
       availabilityNote(taAbsent, "body-unavailable", false)

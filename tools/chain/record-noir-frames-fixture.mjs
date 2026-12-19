@@ -47,7 +47,7 @@
 // 0x8c2fb2a68a3d362ab1de99e06f83f8903160bbd9 at rollupVersion 2914217885 and
 // tip 8150, against the capture's 0xd73a91bd… / 1821665230 / tip 67058. The
 // whole deployment is gone from the node and the store is the only surviving
-// source. `Chain-Ingestion.milestones.org` ING-4 predicted exactly this and
+// source. ING-4 predicted exactly this and
 // this is its control, run.
 //
 // ── SO WHY DOES THIS FIXTURE STILL EXIST? ───────────────────────────────────

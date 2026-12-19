@@ -1,7 +1,7 @@
 ## Transaction → trace artifact. The resolution this package exists for.
 ##
 ## `traceArtifactId = H(executionInputId, recorderBuild, profile, traceSchema)`
-## ([Trace-Artifacts.md](../../../codetracer-specs/BlockTracer/Trace-Artifacts.md)
+## (the trace-artifact specification,
 ## §2.1) — derived by the client, never stored and never looked up. The
 ## derivation itself is **imported from `blocktracer/contract/ids`**, the same
 ## module the producer and the conformance validator use, which is what makes
@@ -11,7 +11,7 @@
 ## The whole point of this module is the shape of its result:
 ##
 ## > **`availability: absent` is data with a reason, never a failed fetch**
-## > ([Static-Site-Architecture.md](../../../codetracer-specs/BlockTracer/Static-Site-Architecture.md)
+## > (the static-site architecture specification,
 ## > §2.3a).
 ##
 ## So `resolve` returns a value for every case, issues **no request at all**

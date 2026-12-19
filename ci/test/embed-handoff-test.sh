@@ -7,7 +7,7 @@
 # that is the point: the chain half of the Client SDK is tested by
 # `tests/tclientsdk.nim` with no debugger on the Nim path at all, and the
 # handoff is tested here with one. The split is the layering
-# (BlockTracer/Client-SDK.md §5).
+# (the Client SDK specification, §5).
 #
 # Sources are resolved in this order, first hit wins:
 #   1. $CODETRACER_SRC / $ISONIM_SRC / $NIM_EVERYWHERE_SRC   (nix develop, CI)

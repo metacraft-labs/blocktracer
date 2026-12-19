@@ -15,8 +15,8 @@ docs. Not the debugger register; not the embed route.
 **Reference:** the product register living in this same repository —
 `client/src/components/debugger_css.nim` — read against
 `client/src/components/styles.nim`. The debugger register is CodeTracer's
-lineage by [Design-System.md](../../codetracer-specs/BlockTracer/Design-System.md)
-§2, so it is the nearest and most honest reference available: it is the same
+lineage by the design-system specification
+(§2), so it is the nearest and most honest reference available: it is the same
 design system, the same token set and the same browser, which means any
 difference between the two files is a difference of *finish* and not of
 platform.

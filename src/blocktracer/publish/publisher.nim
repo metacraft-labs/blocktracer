@@ -5,7 +5,7 @@
 ## contract) and reconciles it against an `ObjectStore` so that only what is missing
 ## is uploaded, in an order that never lets a visible reference dangle, and the
 ## per-chain pointer flips last. It implements, from
-## `codetracer-specs/BlockTracer/Publishing-And-Caching.md`:
+## the publishing and caching specification:
 ##
 ##   §2.1 **Delta** — three upload strategies, one per object class:
 ##        * content-addressed (blocks, tx facts, overlays, segments, generation

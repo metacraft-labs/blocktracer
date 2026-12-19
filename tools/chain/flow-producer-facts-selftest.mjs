@@ -2,7 +2,7 @@
 //
 // flow-producer-facts-selftest.mjs — the Flow producer's row facts, asserted.
 //
-// Recorders/Recorder-Flow.milestones.org CXP-FLOW-3: proposer, payer and authorizers
+// CXP-FLOW-3: proposer, payer and authorizers
 // are published as three roles, none of them promoted to a synthesised `sender`; and
 // the cost is Flow's fee vector, verbatim from the chain's own `FeesDeducted` event.
 // Every arm has a control in the same run, so a function that returned a constant would

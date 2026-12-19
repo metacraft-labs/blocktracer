@@ -500,7 +500,7 @@ export function refusalDurability(id) {
 
 /** LEGACY ONLY: the row a pre-L6 producer wrote for a transaction not first in its block.
  *
- *  RETIRED (Data-Contract.md §5.2, §5.2a; Aztec-Live-Chain-Replay L6). The runtime now
+ *  RETIRED (Data-Contract.md §5.2, §5.2a; L6, intra-block replay). The runtime now
  *  replays a transaction at any index of its block, against the parent state plus the
  *  effects of the transactions before it, so NO PRODUCER CALLS THIS: every producer in this
  *  tree sends an index > 0 transaction to the runtime, or seals it `not-attempted`, exactly
