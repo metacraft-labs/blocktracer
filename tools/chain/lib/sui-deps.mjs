@@ -8,8 +8,8 @@
 // Left to itself, `sui move build` fetches every `git` dependency with its own git, from
 // whatever host the manifest names, and adds the framework (`Sui` and `MoveStdlib`) as
 // implicit git dependencies of every package that does not declare them. None of that goes
-// through the checks `sui-source.mjs` applies (GitHub only, a validated address, blobs bound
-// to the tree that names them). So the graph is resolved here instead:
+// through the checks `sui-source.mjs` applies (GitHub only, the sandboxed egress path, blobs
+// bound to the tree that names them). So the graph is resolved here instead:
 //
 //   1. Every manifest of the staged tree is parsed as TOML (`dependencyEntries`, over the
 //      table tree `move-toml.mjs` builds), so a dependency reaches the same place whichever
@@ -491,7 +491,7 @@ export function dependencyCache(dir, { uid = currentUid() } = {}) {
 
 /**
  * Fetch one dependency `(repository, commit, subdir)` into `cache` through the pinned path:
- * `gitTree` (trees only, a validated address of github.com, with the tree proof) and
+ * `gitTree` (trees only, through the egress proxy to github.com, with the tree proof) and
  * `fetchPackageFiles` (each file bound to its blob id), with `DEPENDENCY_EXTRA_FILES`. Only a
  * 40-hex commit is fetched: a named revision is bound to its commit before (see the header).
  * Returns true when stored, false when the commit or the package does not exist or exceeds the

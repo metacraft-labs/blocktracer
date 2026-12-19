@@ -48,20 +48,28 @@
 //   - A repository path or file path with `..`, a leading `/`, a backslash, a control
 //     character or an empty segment is refused, as is a revision that is not a plain
 //     ref name or a 40-hex commit.
+//   - Every transfer leaves through ONE egress path (`egress-proxy.mjs`): the client that
+//     makes it — Node for a file or a registry answer, git for a tree listing — runs in a
+//     bubblewrap sandbox with a network namespace of its own, holding only a loopback
+//     interface, and the egress proxy's UNIX socket bound into it is its only way out. The
+//     proxy allows the fixed host list on port 443 alone, resolves each name once itself,
+//     refuses every special-purpose address, connects only to the address it checked, caps
+//     each tunnel's bytes and time, and carries TLS end to end (it sees no plaintext and holds
+//     no credential). A host where the sandbox cannot be made refuses the fetch; there is no
+//     direct path to fall back to.
 //   - Bytes are fetched by `fetchLimited` alone: `https:` only, a fixed host allow-list
-//     (`FETCH_HOSTS`), the host resolved once and every address it resolves to checked
-//     public, the connection made to the checked address and no other (the name stays the
-//     Host header, the TLS server name and the name the certificate is verified for), no
-//     proxy, redirects refused rather than followed, and a byte cap and a deadline enforced
-//     WHILE the body streams, so a response that never ends or is larger than declared is
-//     cut off.
+//     (`FETCH_HOSTS`), the host resolved and checked public before the sandbox is started,
+//     the name kept as the Host header, the TLS server name and the name the certificate is
+//     verified for, redirects refused rather than followed, and a byte cap and a deadline
+//     enforced WHILE the body streams, so a response that never ends or is larger than
+//     declared is cut off.
 //   - The tree a revision holds is read with git over https from github.com — trees only
 //     (`--depth 1 --filter=blob:none`, lazy fetching disabled with `GIT_NO_LAZY_FETCH`),
-//     with no user or system git configuration, no credential helper, no proxy, certificate
+//     with no user or system git configuration, no credential helper, certificate
 //     verification on against a system bundle from a fixed list (the caller's CA variables are
-//     dropped), and redirects off. github.com is resolved and checked the same way,
-//     and git is handed the checked address (`http.curloptResolve`, git 2.37 or later), so
-//     its transfers connect only to it.
+//     dropped), and redirects off. github.com is checked the same way before a transfer, and
+//     git's only proxy is the egress bridge inside the sandbox (`GIT_PROXY_ARGS`); every git
+//     invocation that does not transfer runs with every transport refused (`GIT_LOCAL_ARGS`).
 //     The tree's blob ids then bind each fetched file: a file whose git blob id is not the one
 //     the tree names at that commit is refused. Listing first also means the file-count
 //     limit is applied before any file is fetched.
@@ -78,18 +86,16 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
 import {
   accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   realpathSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { request as httpsRequest } from 'node:https';
 import { join, resolve as resolvePath, sep } from 'node:path';
-import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 
 import { Bcs } from './aptos-source.mjs';
+import { BRIDGE_PORT, isNonPublicAddress, openEgress, validatedAddress } from './egress-proxy.mjs';
 import { isSystemPackage, moduleSelfId, normalizeId } from './sui-packages.mjs';
 
 const run = promisify(execFile);
@@ -356,150 +362,43 @@ export function mvrSourcePlan(pkg, { name, atVersion }) {
 
 // ── THE ONE FETCH PATH ────────────────────────────────────────────────────────────────
 
-// The IPv4 ranges that are not globally reachable unicast, as `[base, prefix length]`: the
-// IANA IPv4 Special-Purpose Address Registry's entries that are not globally reachable
-// (https://www.iana.org/assignments/iana-ipv4-special-registry/), 6to4 relay anycast
-// 192.88.99.0/24 (deprecated by RFC 7526), multicast 224.0.0.0/4 and 240.0.0.0/4, which
-// together are 224.0.0.0/3 and hold the limited broadcast 255.255.255.255.
-const V4_NON_PUBLIC = [
-  [0x00000000, 8],   // 0.0.0.0/8       "this network"
-  [0x0a000000, 8],   // 10.0.0.0/8      private
-  [0x64400000, 10],  // 100.64.0.0/10   shared address space (CGN)
-  [0x7f000000, 8],   // 127.0.0.0/8     loopback
-  [0xa9fe0000, 16],  // 169.254.0.0/16  link-local
-  [0xac100000, 12],  // 172.16.0.0/12   private
-  [0xc0000000, 24],  // 192.0.0.0/24    IETF protocol assignments
-  [0xc0000200, 24],  // 192.0.2.0/24    documentation (TEST-NET-1)
-  [0xc0586300, 24],  // 192.88.99.0/24  6to4 relay anycast
-  [0xc0a80000, 16],  // 192.168.0.0/16  private
-  [0xc6120000, 15],  // 198.18.0.0/15   benchmarking
-  [0xc6336400, 24],  // 198.51.100.0/24 documentation (TEST-NET-2)
-  [0xcb007100, 24],  // 203.0.113.0/24  documentation (TEST-NET-3)
-  [0xe0000000, 3],   // 224.0.0.0/3     multicast, reserved, limited broadcast
-];
-
-const v4NonPublic = (n) => V4_NON_PUBLIC.some(([base, bits]) =>
-  Math.floor(n / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits)));
+// The address rule (`isNonPublicAddress`) and the one-lookup check (`validatedAddress`) are the
+// egress proxy's, which applies them to every tunnel it opens; they are re-exported here, and
+// `fetchLimited` and `pinnedGit` also apply them first, so a name that resolves to a
+// special-purpose address is refused before a sandbox is started for it.
+export { isNonPublicAddress, validatedAddress };
 
 /**
- * The eight 16-bit groups of an IPv6 address in any RFC 4291 §2.2 spelling
- * (https://www.rfc-editor.org/rfc/rfc4291#section-2.2): `::` compression, leading zeros, a
- * dotted IPv4 tail. The caller has checked `isIP(addr) === 6` and removed any zone id.
+ * The egress session every fetch and every git transfer here goes through unless a caller hands
+ * its own (`openEgress`): the proxy's socket in a fresh private directory (`privateScratch`),
+ * removed when the process exits. Made on first use, so a run that fetches nothing starts no
+ * proxy and needs no sandbox.
  */
-function v6Groups(addr) {
-  let text = addr.toLowerCase();
-  const tail = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
-  if (tail) {
-    const [a, b, c, d] = tail[1].split('.').map(Number);
-    text = `${text.slice(0, tail.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+let egressSession = null;
+export function defaultEgress() {
+  if (egressSession === null) {
+    let made = null;
+    egressSession = openEgress({ dir: () => (made = privateScratch('sui-egress')) });
+    process.once('exit', () => { if (made !== null) rmSync(made, { recursive: true, force: true }); });
   }
-  const [head, rest] = text.split('::');
-  const part = (t) => (t ? t.split(':').map((g) => parseInt(g, 16)) : []);
-  const hi = part(head);
-  const lo = rest === undefined ? [] : part(rest);
-  return [...hi, ...Array(8 - hi.length - lo.length).fill(0), ...lo];
+  return egressSession;
 }
-
-/**
- * Whether `addr` must not be connected to: anything that is not an IP address, and every
- * address that is not globally reachable unicast. IPv4 is judged by `V4_NON_PUBLIC`. IPv6
- * refuses ::/96 (the unspecified address, loopback and the deprecated IPv4-compatible
- * form), 100::/64 (discard), 2001::/23 (IETF protocol assignments), 2001:db8::/32
- * (documentation), fc00::/7 (unique local), fe80::/10 (link-local) and ff00::/8 (multicast),
- * per the IANA IPv6 Special-Purpose Address Registry
- * (https://www.iana.org/assignments/iana-ipv6-special-registry/). The forms that carry an
- * IPv4 address are judged by that address: ::ffff:0:0/96 (IPv4-mapped), 64:ff9b::/96
- * (NAT64, RFC 6052) and 2002::/16 (6to4, RFC 3056, the address in bits 16-47).
- */
-export function isNonPublicAddress(addr) {
-  const a = String(addr).replace(/%.*$/, '');
-  const kind = isIP(a);
-  if (kind === 4) return v4NonPublic(a.split('.').reduce((n, o) => n * 256 + Number(o), 0));
-  if (kind !== 6) return true;
-  const g = v6Groups(a);
-  const v4At = (i) => g[i] * 65536 + g[i + 1];
-  const zero = (from, to) => g.slice(from, to).every((x) => x === 0);
-  if (zero(0, 6)) return true;
-  if (zero(0, 5) && g[5] === 0xffff) return v4NonPublic(v4At(6));
-  if (g[0] === 0x64 && g[1] === 0xff9b && zero(2, 6)) return v4NonPublic(v4At(6));
-  if (g[0] === 0x2002) return v4NonPublic(v4At(1));
-  if (g[0] === 0x100 && zero(1, 4)) return true;
-  if (g[0] === 0x2001 && (g[1] < 0x200 || g[1] === 0xdb8)) return true;
-  return (g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xff00) === 0xff00;
-}
-
-/**
- * The one address `name` may be connected to: `resolve(name)` is asked ONCE, every address it
- * answers must pass `addressAllowed`, and the first is returned as `{ address, family }`.
- * Every connection this module makes goes to the address this returns and to no other, so a
- * name whose answer changes after the check cannot redirect the connection.
- */
-export async function validatedAddress(name, {
-  resolve = (h) => lookup(h, { all: true }), addressAllowed = (a) => !isNonPublicAddress(a),
-} = {}) {
-  const addrs = await resolve(name);
-  if (!Array.isArray(addrs) || !addrs.length
-      || addrs.some((a) => isIP(String(a?.address)) === 0 || !addressAllowed(a.address))) {
-    throw new Error(`fetch refused: ${name} resolves to a non-public address`);
-  }
-  const { address } = addrs[0];
-  return { address, family: isIP(address) };
-}
-
-/**
- * The HTTP transport `fetchLimited` uses: one request on a fresh connection to the address it
- * is given, never to whatever the name resolves to at connect time. The URL's host stays the
- * request's name: it is the `Host` header, the TLS SNI and the name the server certificate is
- * verified against (Node's default verification, left on). The socket's `lookup` answers the
- * pinned address for any name (https://nodejs.org/api/net.html#socketconnectoptions-connectlistener),
- * and `agent: false` keeps a pooled connection made elsewhere from being reused.
- * `request` and `port` select the client and port; production uses `https.request` on 443.
- * Returns a standard `Response` whose body is the socket's stream.
- */
-export const pinnedTransport = ({ request = httpsRequest, port } = {}) => (u, {
-  address, family, method = 'GET', headers = {}, body, signal,
-}) => new Promise((resolvePromise, reject) => {
-  const pinned = (_name, opts, cb) => {
-    if (typeof opts === 'function') { cb = opts; opts = {}; }
-    if (opts?.all) cb(null, [{ address, family }]);
-    else cb(null, address, family);
-  };
-  const req = request({
-    host: u.hostname, servername: u.hostname, port: port ?? (u.port || 443),
-    path: `${u.pathname}${u.search}`, method, headers, signal, lookup: pinned, agent: false,
-  }, (res) => {
-    // A header or status `Response` will not hold rejects the request instead of throwing
-    // out of this callback.
-    try {
-      const h = new Headers();
-      for (const [k, v] of Object.entries(res.headers)) {
-        for (const x of Array.isArray(v) ? v : [v]) h.append(k, String(x));
-      }
-      const noBody = [204, 205, 304].includes(res.statusCode) || method === 'HEAD';
-      if (noBody) res.resume();
-      resolvePromise(new Response(noBody ? null : Readable.toWeb(res),
-                                  { status: res.statusCode, headers: h }));
-    } catch (e) {
-      res.destroy();
-      reject(e);
-    }
-  });
-  req.on('error', reject);
-  req.end(body);
-});
 
 /**
  * Fetch `url` and return its body as a Buffer. `https:` to an allow-listed host only; the host
- * is resolved once, every address it resolves to must be public, and the connection goes to
- * the address that was checked (`validatedAddress`, `pinnedTransport`); no redirect is
- * followed; the body is read as a stream and refused the moment it passes `maxBytes` or
- * `timeoutMs`. `resolve` is the DNS seam, `transport` the HTTP one (called with the URL and
- * the validated `{ address, family }`), and `addressAllowed` the address rule; the selftest
- * replaces them.
+ * is resolved once and refused unless every address it resolves to is public
+ * (`validatedAddress`); the request is made by `transport`, by default the egress session's
+ * (`defaultEgress`): a Node client in a sandbox with no network of its own, whose one way out is
+ * the egress proxy, which resolves and checks the host again itself and connects only to the
+ * address IT checked. No redirect is followed; the body is read as a stream and refused the
+ * moment it passes `maxBytes` or `timeoutMs`. `resolve` is the DNS seam, `transport` the HTTP
+ * one (called with the URL and the validated `{ address, family }`, which the egress transport
+ * does not use: the proxy's own check is the one that binds the connection), and
+ * `addressAllowed` the address rule; the selftest replaces them.
  */
 export async function fetchLimited(url, {
   maxBytes = LIMITS.maxFileBytes, timeoutMs = LIMITS.timeoutMs, method = 'GET', body,
-  headers = {}, transport = pinnedTransport(), resolve = (h) => lookup(h, { all: true }),
+  headers = {}, transport = (u, o) => defaultEgress().transport(u, o), resolve = (h) => lookup(h, { all: true }),
   addressAllowed,
 } = {}) {
   const u = new URL(url);
@@ -723,7 +622,8 @@ export function gitBinary(pathVar = process.env.PATH ?? '') {
  * The `-c` settings every git invocation carries. Every transport is refused but https
  * (`protocol.allow=never`, `protocol.https.allow=always`), and the file and ext transports
  * are named as refused too, so a repository-local setting cannot re-allow them; no credential
- * helper, redirect, proxy or hook; certificate verification on.
+ * helper, redirect or hook; certificate verification on; and no proxy, which a transfer then
+ * replaces with the egress bridge (`GIT_PROXY_ARGS`) and nothing else can.
  */
 const GIT_SAFE = ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
                   '-c', 'protocol.file.allow=never', '-c', 'protocol.ext.allow=never',
@@ -761,28 +661,24 @@ export function caBundleArgs({ bundles = CA_BUNDLES, exists = existsSync } = {})
   return ['-c', `http.sslCAInfo=${found}`];
 }
 
-/** The host every git transfer here talks to, and the port it is reached on. */
+/** The host every git transfer here talks to. */
 export const GIT_HOST = 'github.com';
+
 /**
- * The oldest git that pins a connection's address: `http.curloptResolve` (git 2.37,
- * https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpcurloptResolve) hands
- * curl a `host:port:address` entry (CURLOPT_RESOLVE, https://curl.se/libcurl/c/CURLOPT_RESOLVE.html),
- * so the transfer connects to that address while TLS still verifies the certificate for the
- * host name.
+ * The proxy every git transfer is configured with: the egress child's bridge on the sandbox's
+ * own loopback (`BRIDGE_PORT`, `egress-proxy.mjs`), through which libcurl tunnels https with
+ * CONNECT to the egress proxy. Given after `GIT_SAFE`'s empty `http.proxy`, so it is the value
+ * git uses (the last `-c` of a key wins).
  */
-export const MIN_GIT_VERSION = Object.freeze([2, 37, 0]);
+export const GIT_PROXY_ARGS = Object.freeze(['-c', `http.proxy=http://127.0.0.1:${BRIDGE_PORT}`]);
 
-/** The `-c` arguments that pin `GIT_HOST:443` to `address` for one git invocation. */
-export const gitPinArgs = (address) => {
-  if (isIP(address) === 0) throw new Error(`'${address}' is not an IP address`);
-  return ['-c', `http.curloptResolve=${GIT_HOST}:443:${isIP(address) === 6 ? `[${address}]` : address}`];
-};
-
-/** `[major, minor, patch]` from `git --version`'s output, or null. */
-export const parseGitVersion = (out) => {
-  const m = /git version (\d+)\.(\d+)(?:\.(\d+))?/.exec(String(out));
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : null;
-};
+/**
+ * What every invocation that does NOT transfer carries after `GIT_SAFE`: https refused as well,
+ * so with every transport refused such an invocation cannot reach any network, whatever its
+ * arguments or the repository it reads; only `network: true` invocations, which run in the
+ * egress sandbox, may.
+ */
+export const GIT_LOCAL_ARGS = Object.freeze(['-c', 'protocol.https.allow=never']);
 
 // The environment is always the one `pinnedGit` hands over (`opts.env`); there is no default.
 const defaultGitRun = (args, opts = {}) => {
@@ -792,45 +688,37 @@ const defaultGitRun = (args, opts = {}) => {
 
 /**
  * A git runner for `gitTree`: every invocation carries `GIT_SAFE` and runs with `gitEnv`
- * (built from `baseEnv`, the caller's environment by default), and every invocation that
- * reaches the network (`network: true`) also carries the certificate bundle `caBundleArgs`
- * chose and the pin for an address of `GIT_HOST` resolved once and validated like
- * `fetchLimited`'s, so git connects only to the address that was checked. Refuses a git
- * older than `MIN_GIT_VERSION`, which would ignore the pin. `runImpl(args, opts)` is the
- * process seam (it is handed the environment as `opts.env`), `resolve` and
- * `addressAllowed` the DNS ones, `caBundles` and `exists` the trust-store ones. The runner's
- * `dispose()` removes the scratch HOME it made (`makeGitHome`); a later call makes a new one.
+ * (built from `baseEnv`, the caller's environment by default). An invocation that reaches the
+ * network (`network: true`) also carries the certificate bundle `caBundleArgs` chose and
+ * `GIT_PROXY_ARGS`, is refused first when github.com does not resolve to public addresses only
+ * (`validatedAddress`, asked once per runner), and runs in the egress sandbox (`egress.git`,
+ * `defaultEgress()` unless given), where the proxy is its only way out; every other invocation
+ * carries `GIT_LOCAL_ARGS` and runs on the host. `runImpl(args, opts)` replaces the process for
+ * every invocation, network ones included (it is handed the environment as `opts.env`);
+ * `resolve` and `addressAllowed` are the DNS seams, `caBundles` and `exists` the trust-store
+ * ones. The runner's `dispose()` removes the scratch HOME it made (`makeGitHome`); a later call
+ * makes a new one.
  */
-export function pinnedGit({ runImpl = defaultGitRun, resolve, addressAllowed, baseEnv = process.env,
-                            caBundles, exists } = {}) {
-  let pin = null;
-  let checked = null;
+export function pinnedGit({ runImpl, resolve, addressAllowed, baseEnv = process.env,
+                            caBundles, exists, egress } = {}) {
+  let network = null;
   let scratch = null;
   let env = null;
   const envNow = () => {
     if (env === null) { scratch = makeGitHome(); env = gitEnv(baseEnv, scratch); }
     return env;
   };
-  const ensureVersion = () => (checked ??= (async () => {
-    const { stdout } = await runImpl(['--version'], { env: envNow() });
-    const v = parseGitVersion(stdout);
-    const ok = v !== null && (v[0] - MIN_GIT_VERSION[0] || v[1] - MIN_GIT_VERSION[1]
-                              || v[2] - MIN_GIT_VERSION[2]) >= 0;
-    if (!ok) {
-      throw new Error(`git refused: '${String(stdout).trim()}' is older than `
-        + `${MIN_GIT_VERSION.join('.')}, which cannot pin the address it connects to (http.curloptResolve)`);
-    }
-  })());
-  const ensurePin = () => (pin ??= (async () => {
+  const ensureNetwork = () => (network ??= (async () => {
     const ca = caBundleArgs({ ...(caBundles ? { bundles: caBundles } : {}), ...(exists ? { exists } : {}) });
-    const { address } = await validatedAddress(GIT_HOST, {
+    await validatedAddress(GIT_HOST, {
       ...(resolve ? { resolve } : {}), ...(addressAllowed ? { addressAllowed } : {}) });
-    return [...ca, ...gitPinArgs(address)];
+    return [...ca, ...GIT_PROXY_ARGS];
   })());
-  const git = async (args, { network = false, ...opts } = {}) => {
-    await ensureVersion();
-    const extra = network ? await ensurePin() : [];
-    return runImpl([...GIT_SAFE, ...extra, ...args], { env: envNow(), ...opts });
+  const git = async (args, { network: net = false, ...opts } = {}) => {
+    const full = [...GIT_SAFE, ...(net ? await ensureNetwork() : GIT_LOCAL_ARGS), ...args];
+    if (runImpl !== undefined) return runImpl(full, { env: envNow(), ...opts });
+    if (!net) return defaultGitRun(full, { env: envNow(), ...opts });
+    return (egress ?? defaultEgress()).git(gitBinary(), full, { env: envNow(), ...opts });
   };
   git.dispose = () => {
     if (scratch !== null) rmSync(scratch.home, { recursive: true, force: true });
@@ -913,10 +801,10 @@ function bareCache(git, cacheDir, parsed) {
  * asks again, so a tag that was moved is seen as moved. The seams are `gitTree`'s.
  */
 export async function gitResolveRevision({ owner, repo, revision, cacheDir, runImpl, resolve, addressAllowed,
-                                           baseEnv, caBundles, exists, git: given }) {
+                                           baseEnv, caBundles, exists, egress, git: given }) {
   const rev = safeRevision(revision);
   if (/^[0-9a-f]{40}$/.test(rev)) return rev;
-  const git = given ?? pinnedGit({ runImpl, resolve, addressAllowed, baseEnv, caBundles, exists });
+  const git = given ?? pinnedGit({ runImpl, resolve, addressAllowed, baseEnv, caBundles, exists, egress });
   // A runner made here is disposed of here (its scratch HOME removed); a given one is the caller's.
   try { return await resolveWith(git, owner, repo, rev, cacheDir); } finally { if (given === undefined) git.dispose(); }
 }
@@ -938,8 +826,9 @@ async function resolveWith(git, owner, repo, rev, cacheDir) {
  * The commit `revision` names in `https://github.com/<owner>/<repo>` and the tree under
  * `path` at it (plus the repository root's top level, where a LICENSE is), read with git
  * into a bare cache under `cacheDir`. Trees only: no blob is fetched. git runs through
- * `pinnedGit`, so the transfers connect only to a validated address of github.com; `runImpl`,
- * `resolve`, `addressAllowed`, `baseEnv`, `caBundles` and `exists` are its seams.
+ * `pinnedGit`, so the transfers run in the egress sandbox and reach github.com only through the
+ * egress proxy; `runImpl`, `resolve`, `addressAllowed`, `baseEnv`, `caBundles`, `exists` and
+ * `egress` are its seams.
  * Returns `{ commit, treeId, entries: [{ path, blobId }], root: [{ path, blobId }] }`, or null
  * when the revision does not exist. `treeId` is git's id of the tree at `path` (null when git
  * does not answer one).
@@ -953,8 +842,8 @@ async function resolveWith(git, owner, repo, rev, cacheDir) {
  * sui-deps.mjs).
  */
 export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, resolve, addressAllowed,
-                                baseEnv, caBundles, exists, proof = false }) {
-  const git = pinnedGit({ runImpl, resolve, addressAllowed, baseEnv, caBundles, exists });
+                                baseEnv, caBundles, exists, egress, proof = false }) {
+  const git = pinnedGit({ runImpl, resolve, addressAllowed, baseEnv, caBundles, exists, egress });
   // The runner's scratch HOME is removed however the read ends.
   try { return await gitTreeWith(git, { owner, repo, revision, path, cacheDir, proof }); } finally { git.dispose(); }
 }

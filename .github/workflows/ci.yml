@@ -1124,12 +1124,14 @@ jobs:
         run: node tools/chain/era-analysis-selftest.mjs
 
       - name: Does the Sui producer state its chain's facts and refuse a broken window?
-        # 210 assertions, offline, needing node and git. Seven are skipped by name where a host
-        # cannot run them, and still counted: the two that bind 127.0.0.2 (macOS), and the five
-        # that make the compiler's bubblewrap sandbox for real, which need Linux, user namespaces,
-        # SUI_SANDBOX_BWRAP (the flake's dev shells set it) and a node from the Nix store. This
-        # runner has no Nix shell, so they report NOT MEASURED here; the `debug-route` job runs
-        # the same suite in `.#ci` and fails if they are not measured there.
+        # 229 assertions, offline, needing node and git. Thirteen are skipped by name where a host
+        # cannot run them, and still counted: the two that bind 127.0.0.2 (macOS), the five that
+        # make the compiler's bubblewrap sandbox for real, and the six that make the fetch
+        # clients' sandbox for real and drive them through the egress proxy, which need Linux,
+        # user namespaces, SUI_SANDBOX_BWRAP (the flake's dev shells set it) and a node from the
+        # Nix store (and, for two of the six, a git from the Nix store). This runner has no Nix
+        # shell, so they report NOT MEASURED here; the `debug-route` job runs the same suite in
+        # `.#ci` and fails if they are not measured there.
         #
         # The Sui producer's roles (sponsored, self-paid, system), its signed
         # storage-rebate cost entry, the seven-fact effects comparison a traced
@@ -1146,9 +1148,13 @@ jobs:
         # snapshot manifest by the epoch's protocol, its compiled bytes equal to
         # the chain's; the Move Registry at the version that ran), the not-found
         # reasons, and the one fetch path's refusals, with its address rule range by
-        # range. The fetch path connects only
-        # to the address it validated: a rebinding resolver is driven over two
-        # loopback sockets, and git's transfers carry github.com's validated address.
+        # range. Every transfer leaves through the egress proxy: a UNIX socket in a
+        # private directory that tunnels CONNECT to the allow-listed hosts on 443
+        # only, refuses every special-purpose address, connects only to the address
+        # it checked (a rebinding resolver is driven over two loopback sockets),
+        # forwards no credential and caps each tunnel's bytes and time; a fetch is
+        # refused where its clients cannot be sandboxed, and git's transfers have
+        # the egress bridge as their only proxy.
         # And source verification: compiled modules compared byte for byte with
         # the bytes that ran, a mismatch discarding the whole bundle beside a
         # matching control, a flipped chain byte turning verified into mismatch,
@@ -2568,15 +2574,19 @@ jobs:
       - name: The static export still round-trips with the new route in it
         run: nix develop .#ci --command bash -c 'cd client && just test-export'
 
-      # THE SUI COMPILER'S SANDBOX, MADE FOR REAL. `deploy-gates` runs the Sui
-      # producer's suite on a GitHub-hosted runner with no Nix shell, where the
-      # five arms that build the compiler's bubblewrap sandbox and observe it from
-      # inside (network, name lookup, filesystem, writes, environment) can only
+      # THE SUI COMPILER'S AND FETCH CLIENTS' SANDBOXES, MADE FOR REAL.
+      # `deploy-gates` runs the Sui producer's suite on a GitHub-hosted runner with
+      # no Nix shell, where the five arms that build the compiler's bubblewrap
+      # sandbox and observe it from inside (network, name lookup, filesystem,
+      # writes, environment), and the six that build the fetch clients' sandbox
+      # (a new network namespace holding only `lo`, no direct route out while the
+      # egress proxy's socket is one, the sandboxed fetch and git clients reading
+      # local servers through the proxy and nothing when it refuses), can only
       # report NOT MEASURED. They run here, in `.#ci`, which sets
-      # SUI_SANDBOX_BWRAP to the flake's pinned bubblewrap and whose `node` is a
-      # Nix store path (the probe the arms bind by its own closure). With
-      # SUI_SELFTEST_REQUIRE_SANDBOX=1 the suite FAILS when those arms are not
-      # measured, so this step cannot go green by skipping them.
+      # SUI_SANDBOX_BWRAP to the flake's pinned bubblewrap and whose `node` and
+      # `git` are Nix store paths (the clients the arms bind by their own
+      # closures). With SUI_SELFTEST_REQUIRE_SANDBOX=1 the suite FAILS when those
+      # arms are not measured, so this step cannot go green by skipping them.
       #
       # WHY THIS JOB AND NOT `deploy-gates`. The arms need unprivileged user
       # namespaces and a fresh /proc inside a user + pid namespace. GitHub's
@@ -2594,7 +2604,7 @@ jobs:
       # without a CI run, so its first run is the measurement; a red here that
       # says "bubblewrap cannot make the namespaces" is a runner posture to fix
       # in `infra`, not an arm to skip.
-      - name: Does the Sui compiler's bubblewrap sandbox hold, made for real?
+      - name: Do the Sui compiler's and fetch clients' bubblewrap sandboxes hold, made for real?
         run: nix develop .#ci --command env SUI_SELFTEST_REQUIRE_SANDBOX=1 node tools/chain/sui-producer-selftest.mjs
 
       # THE FIVE SUITES THAT RAN NOWHERE.

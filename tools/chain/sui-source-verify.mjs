@@ -76,7 +76,11 @@
 // nixpkgs bubblewrap (pass it through a unit with `--setenv=SUI_SANDBOX_BWRAP=…`); it is
 // never looked up on PATH. A compile needs Linux, unprivileged user namespaces and a `sui`
 // from the Nix store; elsewhere the run is refused before any package is staged.
-// `--fetch-dependencies` fetches in this process, outside the sandbox, before the compile.
+// `--fetch-dependencies` fetches before the compile, through the one egress path
+// (lib/egress-proxy.mjs): its fetch and git clients run in a bubblewrap sandbox with no network
+// of its own, the egress proxy's socket their only way out. That sandbox names bubblewrap by
+// `SUI_SANDBOX_BWRAP` alone and needs a Node and a git from the Nix store (`SUI_EGRESS_NODE`, else
+// this process's node); where it cannot be made, the fetch is refused.
 //
 // Exit status: 0 the reading is consistent / every package compared ran; 1 it is not / a run
 // failed for a reason other than a verdict; 2 no plan or no reading, or no sandbox.

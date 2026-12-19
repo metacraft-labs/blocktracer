@@ -31,6 +31,12 @@
 // directory, outside the repository. The offline mode re-plans every package from the
 // fixture's answers and the transcripts, and fails if any outcome or revision differs.
 //
+// `--record` reaches the network only through the one egress path (lib/egress-proxy.mjs): every
+// fetch and every git listing is made by a client in a bubblewrap sandbox with no network of its
+// own, whose only way out is the egress proxy. It needs `SUI_SANDBOX_BWRAP` (the flake's dev shells
+// set it) and a Node and a git from the Nix store (`SUI_EGRESS_NODE`, else this process's node), and
+// is refused where the sandbox cannot be made.
+//
 // Exit status: 0 the plan re-derives, 1 it does not, 2 no fixture.
 
 import { createHash } from 'node:crypto';

@@ -653,6 +653,14 @@
             # the same reason in the pointer-pin step. The pattern is "a tool a
             # script reaches for is a tool this file must name".
             perl
+            # `git` is DECLARED for the Sui source tooling's egress sandbox
+            # (`tools/chain/lib/egress-proxy.mjs`): its git transfers run
+            # inside bubblewrap with only git's own Nix runtime closure bound
+            # in, so the git on PATH must be a Nix store path, and a git the
+            # runner happens to carry outside the store is refused, which is
+            # what `sui-producer-selftest.mjs`'s sandboxed git arms would then
+            # report rather than measure.
+            git
           ] ++ lib.optionals stdenv.hostPlatform.isLinux [
             bubblewrap
           ]) ++ [ followerNodejs ];
