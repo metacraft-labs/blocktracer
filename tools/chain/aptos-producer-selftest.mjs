@@ -30,8 +30,10 @@
 //       may change and how, and what a row says for a verified and an unverified module;
 //       registry names that are not plain path components refused with nothing written, and
 //       the digest of the compiled (spec-blanked) text kept beside the published one, both
-//       through `resolveSources` with the compiler stubbed. Compiling for real needs the aptos
-//       CLI and runs in `just aptos-capture`
+//       through `resolveSources` with the compiler stubbed; each manifest form refused by
+//       name, each harmless one shown to leave the generated manifest unchanged; and
+//       `resolveSources` refusing to run without an explicitly passed compiler. Compiling for
+//       real needs the aptos CLI and runs in `just aptos-capture`
 //   §8  the endpoint-horizon probe's offline parts (`aptos-horizon-probe.mjs`): its ladder,
 //       the classification of an answer (a 410 is "pruned" only with the node's own code),
 //       the bounded age search, and the comparison rule with its 5% tolerance — a rung
@@ -598,6 +600,57 @@ test('§7 the source provider, offline');
        ctl.m?.outcome === 'compile-failed' && ctl.toml === ['[package]', 'name = "Pkg"', 'version = "1.2.3"', '', '[addresses]',
          'std = "0x1"', `pkg = "0x${ACC}"`, '', '[dependencies]', `"Dep" = { local = "../0x${ACC}-Dep" }`, ''].join('\n'));
 
+    // MORE MANIFEST FORMS, each held on its own. A REFUSED form names its package by a plain
+    // value wherever it can, so the only rule that can refuse it is the one the case names.
+    const NAME_OK = 'name = "Pkg"\nversion = "1.0.0"\n';
+    const refusedForms = {
+      '[package] defined twice': '[package]\nversion = "1.0.0"\n[package]\nname = "Pkg"\n',
+      'name defined twice': '[package]\nname = "Pkg"\nname = "Pkg"\nversion = "1.0.0"\n',
+      'a \\u-escaped name': '[package]\nname = "P\\u006bg"\nversion = "1.0.0"\n',
+      'a quoted header ["package"]': `["package"]\n${NAME_OK}`,
+      'a lookalike slash U+2215 in the name': '[package]\nname = "a\u2215b"\nversion = "1.0.0"\n',
+      'a lookalike slash U+FF0F in the name': '[package]\nname = "a\uff0fb"\nversion = "1.0.0"\n',
+      'a lookalike slash U+2044 in the name': '[package]\nname = "a\u2044b"\nversion = "1.0.0"\n',
+      'the name "." alone': '[package]\nname = "."\nversion = "1.0.0"\n',
+      'the name ".." alone': '[package]\nname = ".."\nversion = "1.0.0"\n',
+      'a name with a trailing space': '[package]\nname = "Pkg "\nversion = "1.0.0"\n',
+      'a name with a trailing tab': '[package]\nname = "Pkg\t"\nversion = "1.0.0"\n',
+      'a name with a NUL': '[package]\nname = "Pk\u0000g"\nversion = "1.0.0"\n',
+      'a literal multi-line name': "[package]\nname = '''Pkg'''\nversion = \"1.0.0\"\n",
+      'a single-quoted literal name': "[package]\nname = 'Pkg'\nversion = \"1.0.0\"\n",
+      'an address name that is not an identifier (9lives)': `[package]\n${NAME_OK}[addresses]\n9lives = "0x1"\n`,
+      'an address value carrying a header after a newline': `[package]\n${NAME_OK}[addresses]\npkg = "0x1\\n[dependencies]\\nEvil = { local = \\"/etc\\" }"\n`,
+      'an address value carrying a closing quote': `[package]\n${NAME_OK}[addresses]\npkg = "0x1\\" # x"\n`,
+      'an inline-table address value': `[package]\n${NAME_OK}[addresses]\npkg = { local = "0x1" }\n`,
+      'an addresses key that is not a table': `addresses = "0x1"\n[package]\n${NAME_OK}`,
+    };
+    for (const [how, manifest] of Object.entries(refusedForms)) {
+      ck(`refused, nothing written: ${how}`, await refusedName([{ name: 'Pkg', manifest, modules: [OWN] }]));
+    }
+    // An ACCEPTED form is harmless: the workspace manifest generated from it is the one a plain
+    // manifest gives, and nothing it spells (a dependency, a path, a git source) reaches it.
+    const generated = (version = '1.0.0', addresses = []) => ['[package]', 'name = "Pkg"', `version = "${version}"`, '',
+      '[addresses]', ...addresses, '', '[dependencies]', `"Dep" = { local = "../0x${ACC}-Dep" }`, ''].join('\n');
+    const acceptedForms = [
+      ['a [ package ] header with spaces', `[ package ]\n${NAME_OK}`],
+      ['CRLF line endings', '[package]\r\nname = "Pkg"\r\nversion = "1.0.0"\r\n\r\n[addresses]\r\nstd = "0x1"\r\n',
+       generated('1.0.0', ['std = "0x1"'])],
+      ['the name not the first key', '[package]\nversion = "1.0.0"\nauthors = []\nname = "Pkg"\n'],
+      ['the name after a [package.x] sub-table', '[package.x]\ny = 1\n\n[package]\nname = "Pkg"\nversion = "1.0.0"\n'],
+      ['the "_" placeholder and hex addresses', `[package]\n${NAME_OK}[addresses]\n_own = "_"\nstd = "0x1"\nBig = "0x${'F'.repeat(64)}"\n`,
+       generated('1.0.0', [`_own = "0x${ACC}"`, 'std = "0x1"', `Big = "0x${'F'.repeat(64)}"`])],
+      ['a [dependencies.X] sub-table with local = "/etc"', `[package]\n${NAME_OK}\n[dependencies.Evil]\nlocal = "/etc"\n`],
+      ['a git dependency with subdir = "../.."', `[package]\n${NAME_OK}\n[dependencies]\nEvil = { git = "https://github.example.invalid/evil.git", rev = "main", subdir = "../.." }\n`],
+      ['a [dev-dependencies] entry pointing at /etc', `[package]\n${NAME_OK}\n[dev-dependencies]\nEvil = { local = "/etc" }\n`],
+      ['a version carrying a TOML injection (falls back to 0.0.0)',
+       '[package]\nname = "Pkg"\nversion = "1.0.0\\"\\n[dependencies]\\nEvil = { local = \\"/etc\\" }"\n', generated('0.0.0')],
+    ];
+    for (const [how, manifest, want = generated()] of acceptedForms) {
+      const { m, toml } = await tomlFor(manifest);
+      ck(`accepted, the generated manifest unchanged by it: ${how} (${m?.outcome})`,
+         m?.outcome === 'compile-failed' && toml === want && !/etc|Evil|git|subdir|\.\.\/\.\./.test(toml));
+    }
+
     // THE LIVE CAPTURE COMPILES ONLY IN THE SANDBOX. Without one it compiles nothing and
     // resolves no source; with one, every compile is started as bubblewrap.
     rmSync(base, { recursive: true, force: true });
@@ -624,6 +677,30 @@ test('§7 the source provider, offline');
       .split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
     ck('the live capture resolves source through captureSources and names no unsandboxed compiler',
        /await captureSources\(\{/.test(captureCode) && !/resolveSources|defaultCompiler|runCompiler/.test(captureCode));
+
+    // NO COMPILER, NO RESOLUTION. `resolveSources` has no default runner: called without one
+    // it throws before it reads a registry or writes a file; the control passes one.
+    const noCompiler = async (extra) => {
+      rmSync(base, { recursive: true, force: true });
+      mkdirSync(join(replayDir, `0x${ACC}`, 'bytecode'), { recursive: true });
+      writeFileSync(join(replayDir, `0x${ACC}`, 'bytecode', 'm.mv'), MV);
+      asked = 0;
+      compiles = 0;
+      try {
+        await resolveSources({ ...capArgs, cache: new Map(), aptos: '/nonexistent/aptos', ...extra });
+        return null;
+      } catch (e) { return e; }
+    };
+    const unrun = await noCompiler({});
+    const unrunUndef = await noCompiler({ runCompiler: undefined });
+    const onlyMv = () => readdirSync(base, { recursive: true }).map(String).sort().join()
+      === ['replay', `replay/0x${ACC}`, `replay/0x${ACC}/bytecode`, `replay/0x${ACC}/bytecode/m.mv`].join();
+    ck(`resolveSources without a compiler throws, reads no registry and writes nothing (${unrun?.message ?? 'no error'})`,
+       /without a compiler/.test(unrun?.message ?? '') && /without a compiler/.test(unrunUndef?.message ?? '')
+       && asked === 0 && !existsSync(work) && !existsSync(join(replayDir, 'sources.json')) && onlyMv());
+    const withOne = await noCompiler({ runCompiler: failing });
+    ck('CONTROL: the same call with a compiler passed reads the registry, compiles and writes its report',
+       withOne === null && asked >= 1 && compiles >= 1 && existsSync(join(replayDir, 'sources.json')));
 
     // THE COMPILED TEXT: a top-level spec item naming an unpublished spec fun is rejected by the
     // (stub) compiler, blanked, and compiled; the module verifies, the published text is what
@@ -1972,8 +2049,8 @@ let realFailed = 0;
 
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 206) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 206 — a case was added, removed or skipped.`);
+if (asserted !== 236) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 236 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);

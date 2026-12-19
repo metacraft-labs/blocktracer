@@ -64,18 +64,14 @@
 // but publishes a verified module's source only after rebuilding it itself, in a sandbox,
 // and finding these files byte-equal to what it rebuilt (`aptos-rebuild.mjs`).
 
-import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 
 import { parseToml } from './move-toml.mjs';
-
-const run = promisify(execFile);
 
 /** The report `resolveSources` writes beside the replay's modules. */
 export const SOURCE_RESOLUTION_FORMAT = 'blocktracer/aptos-source-resolution@1';
@@ -678,12 +674,18 @@ function workspaceManifest({ name, version, addresses }, accountHex, depDirs) {
  *   aptos    the Aptos CLI that compiles
  *   work     a scratch directory for build workspaces; reused by identity across calls
  *   cache    a Map shared across calls in one run (registries and builds)
- *   runCompiler  how one `aptos move compile` is started (`defaultCompiler`: a child process
- *            with the caller's environment); the snapshot producer passes a sandboxed one
+ *   runCompiler  how one `aptos move compile` is started: REQUIRED, with no default. The
+ *            source it compiles is the chain's data, so the caller names the runner
+ *            explicitly (`sandboxedCompiler` in `aptos-rebuild.mjs` for every production
+ *            path); without one this throws before it reads a registry or writes a file.
  */
 export async function resolveSources({ replayDir, version, base, aptos, work, log = () => {},
                                        cache = new Map(), fetchImpl = fetch,
-                                       timeoutMs = 900_000, runCompiler = defaultCompiler }) {
+                                       timeoutMs = 900_000, runCompiler }) {
+  if (typeof runCompiler !== 'function') {
+    throw new Error('resolveSources was called without a compiler: pass runCompiler explicitly '
+      + '(sandboxedCompiler); there is no default runner');
+  }
   const stateVersion = (BigInt(version) - 1n).toString();
   const entered = [];
   for (const d of readdirSync(replayDir).sort()) {
@@ -801,17 +803,6 @@ export async function resolveSources({ replayDir, version, base, aptos, work, lo
                 modules: report };
   writeFileSync(join(replayDir, 'sources.json'), `${JSON.stringify(doc, null, 1)}\n`);
   return doc;
-}
-
-/**
- * The default way one compile is started: `file args` as a child process in `cwd`, with the
- * caller's environment and `env` over it. Resolves to `{ stdout, stderr }` on exit status 0
- * and rejects otherwise, the error carrying `stdout` and `stderr` (as `execFile` does).
- * `root` is the build tree the compile reads and writes; this runner needs nothing of it.
- */
-export function defaultCompiler({ file, args, cwd, env, timeoutMs }) {
-  return run(file, args, { cwd, env: { ...process.env, ...env }, maxBuffer: 1 << 28,
-                           timeout: timeoutMs });
 }
 
 /**

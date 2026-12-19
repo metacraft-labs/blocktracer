@@ -1294,7 +1294,7 @@ jobs:
         run: node tools/chain/classification-selftest.mjs
 
       - name: Does the Aptos producer state its chain's facts and refuse a broken window?
-        # 206 assertions, host-independent: every arm is offline and needs only node (the
+        # 236 assertions, host-independent: every arm is offline and needs only node (the
         # fetch phase's arms run against a stub upstream on loopback).
         #
         # The Aptos producer's identity, ordering and prestate declarations, its fee as
@@ -1327,7 +1327,11 @@ jobs:
         # manifest that names its package other than by one plain name = "..." under [package],
         # are refused with nothing written; the workspace manifest is generated from the
         # registry's name, validated addresses and the resolved closure, never copied, and the
-        # live capture compiles only in the sandbox (no source without one); and the compiled (spec-blanked) text's digest is recorded; the
+        # live capture compiles only in the sandbox (no source without one), the resolver
+        # refusing to run at all without an explicitly passed compiler; each further manifest
+        # form (duplicate tables or keys, escaped, quoted, lookalike or padded names, unsafe
+        # address names and values) is refused, and each harmless one (spacing, CRLF, key
+        # order, any dependency spelling) leaves the generated manifest unchanged; and the compiled (spec-blanked) text's digest is recorded; the
         # tree check ties each source bundle to its own record, wants one record per resolved
         # module and refuses a stray map; and a transcript body name that is not a digest
         # never reaches the filesystem. Recorded rows need a container and are run by `just aptos-capture`;
