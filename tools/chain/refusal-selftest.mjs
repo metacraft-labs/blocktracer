@@ -2418,7 +2418,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //   +4  `blocktracer/chain-snapshot@3` (CPC-7): `@3` is readable, it promises §5.3's facts
 //       and `@1`/`@2` promise none, a writer refuses `@3` over a row with no `executions`,
 //       and the `@2` -> `@3` stamp is earned only from `@2` with every fact stated.
-//   +23 L6, `test_intra_block_rows_reach_runtime_and_redecide` (Aztec-Live-Chain-Replay L6):
+//   +23 L6, `test_intra_block_rows_reach_runtime_and_redecide` (L6, intra-block replay):
 //       the three runtime classes and their explicit table entries (4), the overlay and
 //       note-hash sentences (4), the retired sentence gone, the member repairable, no
 //       producer calling the legacy refusal and none skipping index > 0, a late index-1 row

@@ -44,7 +44,7 @@
     "",
     "── WHY `@4` EXISTS ────────────────────────────────────────────────────────────────────",
     "",
-    "Data-Contract.md §5.2/§5.2a and Aztec-Live-Chain-Replay L6: `not-first-in-block` is",
+    "Data-Contract.md §5.2/§5.2a and L6 (intra-block replay): `not-first-in-block` is",
     "RETIRED. Its permanence rested on \"historical state is only answerable at the settling",
     "block's parent\", which is false for Aztec: the runtime now builds the state transaction",
     "k > 0 saw from the parent state and the block body (the intra-block overlay). So no",

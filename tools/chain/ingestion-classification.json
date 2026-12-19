@@ -2,7 +2,7 @@
   "format": "blocktracer/ingestion-classification@1",
   "milestone": "Chain-Delivery DEL-7, carrying Chain-Ingestion ING-7's deliverable 1",
   "measuredAt": "2026-10-22",
-  "normativeHome": "codetracer-specs/spec/BlockTracer/Chain-Data-Ingestion.md 3.3 and 4.5",
+  "normativeHome": "the chain data ingestion specification, sections 3.3 and 4.5",
   "whatThisFileIs": [
     "The classification ING-7 asked for, DERIVED FROM THE CODE THAT EXISTS rather than",
     "from design intent, plus the findings recorded against it. It is DATA, not prose:",
@@ -623,7 +623,7 @@
       "classifiedAs": "replay-preceding, from the producer",
       "whatHappened": "`lib/flow-producer-facts.mjs` declares `PRESTATE_STRATEGY = 'replay-preceding'`. The CXP-4 ledger row for `flow` carries `undetermined` / `charter-defers`, and `check-prestate-ledger.pl` derives that cell from the CHARTER's text and never from the producer's declaration. So a shipped chain publishes a 1.4 token its ledger row says it has not chosen.",
       "notActedOn": "The ledger is NOT edited here. Its `strategy` cell is an input to CXP-4's verdict, and changing it is the operator's and DEL-8's business, not a classification's. Both readings are carried in `verdictOnTheHypothesis` below and neither moves the verdict, because the `shared` cells are 0 in either case.",
-      "measuredHow": "`grep '^export const PRESTATE_STRATEGY' tools/chain/lib/*-producer-facts.mjs` against the ledger table in Chain-Expansion.milestones.org, 2026-10-22.",
+      "measuredHow": "`grep '^export const PRESTATE_STRATEGY' tools/chain/lib/*-producer-facts.mjs` against the CXP-4 ledger table, 2026-10-22.",
       "subjectKind": "ledger"
     },
     {

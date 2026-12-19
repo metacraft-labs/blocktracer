@@ -6,7 +6,7 @@
 // ── WHAT `@4` ASKS, AND WHAT THIS TOOL CHECKS ─────────────────────────────────────────
 //
 // `blocktracer/chain-snapshot@4` is `@3` plus ONE PROHIBITION (Data-Contract.md §5.2a,
-// Aztec-Live-Chain-Replay L6): no row carries `outcome` or `refusalReason`
+// L6, intra-block replay): no row carries `outcome` or `refusalReason`
 // `not-first-in-block`, the member retired once the runtime replays a transaction at any
 // index of its block. So an `@3` capture meets `@4` exactly when none of its rows carries a
 // value `@4` prohibits, and this tool stamps `@4` over such a file and over nothing else.

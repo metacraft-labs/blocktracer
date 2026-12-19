@@ -173,7 +173,7 @@ if (!isReadableSnapshotFormat(REFUSAL_REASON_FORMAT)
 //
 // `@4` is `@3` plus ONE PROHIBITION: no row carries `outcome` or `refusalReason`
 // `not-first-in-block`, a member retired because the runtime now replays a transaction at
-// any index of its block (Aztec-Live-Chain-Replay L6). The prohibition is data in
+// any index of its block (L6, intra-block replay). The prohibition is data in
 // `snapshot-format.json`'s `retiredValues`, read here and by `snapshot_format.nim`, so the
 // producer's refusal to write such a row and the reader's refusal to read one are one rule.
 

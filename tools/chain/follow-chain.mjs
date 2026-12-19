@@ -579,7 +579,7 @@ async function main() {
       const mana = String(head.header.totalManaUsed);
       if (/^0x0*$/.test(mana)) continue;
       const full = await rpc('node_getBlock', [n, { includeTransactions: true }]);
-      // EVERY TRANSACTION OF THE BLOCK, IN INDEX ORDER (Aztec-Live-Chain-Replay L6). This
+      // EVERY TRANSACTION OF THE BLOCK, IN INDEX ORDER (L6, intra-block replay). This
       // skipped index > 0 as `not-first-in-block`, because the runtime could replay only the
       // first transaction against the parent state. The runtime now builds the state
       // transaction k saw from the parent state and the published effects of 0..k-1 (the

@@ -20,7 +20,7 @@
 //   no body anywhere                body-unavailable (the store was asked and said no)
 //   store could not be asked        body-source-unreachable
 //
-// AT ANY INDEX OF THE BLOCK (Aztec-Live-Chain-Replay L6; Chain-Data-Ingestion §6.2 ⑤, as
+// AT ANY INDEX OF THE BLOCK (L6, intra-block replay; Chain-Data-Ingestion §6.2 ⑤, as
 // amended). An index > 0 transaction was sealed `not-first-in-block` here, because the
 // runtime could replay only the first transaction of a block. It now replays any index,
 // against the parent state through the intra-block overlay whose predecessor effects come

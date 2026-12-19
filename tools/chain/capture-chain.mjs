@@ -218,7 +218,7 @@ console.error(`capture-chain: ${blocks.length} blocks, ${blocks.filter(b => b.tr
 
 // ---- replay ------------------------------------------------------------------------------------
 // A transaction is a replay candidate when the node still serves its body, AT ANY INDEX OF ITS
-// BLOCK (Aztec-Live-Chain-Replay L6). It also had to be first in its block, because the runtime
+// BLOCK (L6, intra-block replay). It also had to be first in its block, because the runtime
 // could replay only index 0 against the parent state. The runtime now builds the state
 // transaction k saw from the parent state and the effects of 0..k-1 in the block body (the
 // intra-block overlay, Chain-Data-Ingestion §3.1) and refuses by name where it cannot. `rows`
