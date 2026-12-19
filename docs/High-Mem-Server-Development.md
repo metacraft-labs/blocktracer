@@ -388,8 +388,9 @@ to every included user and `incus-admin` wherever incus is enabled, "so `incus`
 works without sudo" — and reaches GARM through `garm-admin`, a wrapper granted
 to `super-admins` by a `NOPASSWD` sudo rule scoped to that one command path,
 which `services/garm-admin-cli/default.nix` records as granting "full fleet
-control". `codetracer-specs/BlockTracer/Deployment-And-Operations.md` §6c states
-that **"Agents never hold production credentials"**; this host is a deliberate,
-operator-approved exception to that rule, chosen so that one agent can move
-between manual runs and the production service. This paragraph exists so a
-future reader knows it was chosen rather than overlooked.
+control". `Deployment-And-Operations.md` §6c, in the private spec checkout
+configured for your workspace, states that **"Agents never hold production
+credentials"**; this host is a deliberate, operator-approved exception to that
+rule, chosen so that one agent can move between manual runs and the production
+service. This paragraph exists so a future reader knows it was chosen rather
+than overlooked.
