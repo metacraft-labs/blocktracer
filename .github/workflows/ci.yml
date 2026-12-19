@@ -2578,22 +2578,7 @@ jobs:
       # SUI_SELFTEST_REQUIRE_SANDBOX=1 the suite FAILS when those arms are not
       # measured, so this step cannot go green by skipping them.
       #
-      # WHY THIS JOB AND NOT `deploy-gates`. The arms need unprivileged user
-      # namespaces and a fresh /proc inside a user + pid namespace. GitHub's
-      # `ubuntu-latest` is Ubuntu 24.04, whose AppArmor default
-      # (`kernel.apparmor_restrict_unprivileged_userns = 1`) refuses an
-      # unconfined process (a Nix-store bwrap has no AppArmor profile) the
-      # capabilities it needs in a new user namespace, and lifting that takes a
-      # `sudo sysctl` on the host: changing the runner to pass the test. The
-      # self-hosted `[self-hosted, linux, x64]` pool is configured for exactly
-      # this in `infra` (services/github-runners/default.nix, read at infra
-      # 2c0184cf: user namespaces allowed in the runner unit and procfs left
-      # mountable inside a user + pid namespace; the ephemeral Incus guests run
-      # with `security.nesting=true`). This job is already on that pool and
-      # already in `.#ci`. NOT YET MEASURED ON A RUNNER: the step was added
-      # without a CI run, so its first run is the measurement; a red here that
-      # says "bubblewrap cannot make the namespaces" is a runner posture to fix
-      # in `infra`, not an arm to skip.
+      # It runs on the self-hosted pool, which supports unprivileged user namespaces.
       - name: Does the Sui compiler's bubblewrap sandbox hold, made for real?
         run: nix develop .#ci --command env SUI_SELFTEST_REQUIRE_SANDBOX=1 node tools/chain/sui-producer-selftest.mjs
 
