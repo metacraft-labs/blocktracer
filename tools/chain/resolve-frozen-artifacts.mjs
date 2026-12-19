@@ -67,6 +67,10 @@ import { join, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 // §5.3's facts this producer states: a bundle's language, a stream's schema token.
 import { POSITION_LANGUAGE, POSITION_STREAM_SCHEMA } from './lib/producer-facts.mjs';
+// The binding rule for what this tool writes: bundles and positions only for a class the
+// runtime calls source level, every record carrying the runtime's binding and pin.
+import { artifactEntryOf, bindingFieldsOf, bundlesOf, sourceFilesOf, sourceLevelOf }
+  from './lib/frozen-bundles.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (name, fallback) => {
@@ -102,7 +106,10 @@ for (const f of ['replay/src/artifact_resolution.ts', 'replay/tools/artifact_sou
   }
 }
 
-const { resolveContractArtifact } =
+// `isSourceLevel` is the runtime's own answer to "may this class's debug information be used";
+// a runtime that predates the binding has none, and every class is then bytecode-level
+// (`lib/frozen-bundles.mjs` `sourceLevelOf`).
+const { resolveContractArtifact, isSourceLevel } =
   await import(pathToFileURL(join(runtime, 'replay/src/artifact_resolution.ts')).href);
 const { artifactCrypto, liveChainProviders } =
   await import(pathToFileURL(join(runtime, 'replay/tools/artifact_sources.mjs')).href);
@@ -243,6 +250,9 @@ for (const dir of snapshotDirs) {
       const res = await resolveContractArtifact(address, like, providers, artifactCrypto);
       contracts++;
       if (res.resolved) resolved++;
+      // WHETHER THIS CLASS'S DEBUG INFORMATION MAY BE USED AT ALL, as the runtime says. A
+      // class that is not source level is positioned against nothing and publishes no text.
+      const sourceLevel = sourceLevelOf(res, isSourceLevel);
 
       // ── THE POSITIONING JOIN ─────────────────────────────────────────────────────────────
       //
@@ -259,7 +269,7 @@ for (const dir of snapshotDirs) {
       // one. Every transaction in this corpus enters exactly one contract; a future one that
       // does not gets `positions: null` and the reason, rather than a guess.
       let positions = null;
-      if (res.resolved && listing !== null) {
+      if (sourceLevel && listing !== null) {
         if (addresses.length !== 1) {
           positions = { unavailable: `this transaction entered ${addresses.length} contracts and `
             + 'the published step stream does not say which contract executed each step, so a pc '
@@ -316,9 +326,9 @@ for (const dir of snapshotDirs) {
         positions,
         // The TEXT, carried on the row so `--write` can emit a bundle without resolving twice.
         // Not printed by the human report and not put in `--json`: it is ~270 KB per artifact.
-        files: res.resolved
-          ? [...res.artifact.files.values()].map((f) => ({ path: f.path, source: f.source }))
-          : null,
+        files: sourceFilesOf(res, sourceLevel),
+        sourceLevel,
+        ...bindingFieldsOf(res),
         shape: res.resolved ? res.artifact.shape : null,
         debugDigest: res.resolved ? (res.artifact.debugDigest ?? null) : null,
       });
@@ -377,25 +387,12 @@ for (const dir of snapshotDirs) {
     // this file adds is a bundle for a recording that is PARTLY positioned, which is a state
     // the corpus had no way to express before.
     const positioning = answered.map((r) => r.positions).filter((p) => p && p.positioned > 0);
+    // Positions exist only for a source-level class (`sourceLevel` above), so a
+    // transaction with positions has a bundle to put behind them.
     if (asWrite && positioning.length > 0) {
-      const bundles = answered
-        .filter((r) => r.resolved && r.files && r.files.length > 0)
-        .map((r) => ({
-          address: r.address,
-          codeHash: r.contractClassId,
-          artifactHash: r.artifactHash,
-          origin: r.origin,
-          shape: r.shape,
-          corroboration: r.corroboration,
-          agreeingDistributors: r.agreeingDistributors ?? [],
-          debugDigest: r.debugDigest,
-          // §5.3: the language THIS bundle's positions are written in. It travels with
-          // the bundle rather than being named by the reader, which is what makes a
-          // bundle and its language unable to disagree — there used to be only one of
-          // the two, a `const` in `ingest.nim`, so nothing could be checked against it.
-          language: POSITION_LANGUAGE,
-          files: Object.fromEntries(r.files.map((f) => [f.path, f.source])),
-        }));
+      // ONLY SOURCE-LEVEL CLASSES, each with its binding and pin (`lib/frozen-bundles.mjs`).
+      // §5.3: each bundle states the language its positions are written in.
+      const bundles = bundlesOf(answered, POSITION_LANGUAGE);
       const srcDir = join(dir, 'sources');
       mkdirSync(srcDir, { recursive: true });
       writeFileSync(join(srcDir, `${c.txHash}.json`),
@@ -415,21 +412,11 @@ for (const dir of snapshotDirs) {
         : (positioning.length === 0 ? null
            : { unavailable: 'more than one contract positioned steps and the published step '
                + 'stream does not say which executed each one' }),
-      artifacts: answered.map((r) => ({
-        address: r.address,
-        contractClassId: r.contractClassId,
-        artifactHash: r.artifactHash,
-        resolved: r.resolved,
-        origin: r.origin,
-        corroboration: r.corroboration,
-        // Kept because §6.2's reading of the corpus turns on it: `candidatesConsidered: 0`
-        // with an empty `rejected` means both providers were asked and neither offered a
-        // candidate, which is a measurement — a provider that threw would appear as a
-        // rejection. Without these two a reader cannot tell that from a swallowed outage.
-        candidatesConsidered: r.candidatesConsidered,
-        rejected: r.rejected,
-        reason: r.reason,
-      })),
+      // Each entry carries the runtime's binding and pin (`lib/frozen-bundles.mjs`), and
+      // keeps `candidatesConsidered` and `rejected`: `candidatesConsidered: 0` with an empty
+      // `rejected` means both providers were asked and neither offered a candidate, which is
+      // a measurement — a provider that threw would appear as a rejection.
+      artifacts: answered.map(artifactEntryOf),
     });
   }
   const out = {

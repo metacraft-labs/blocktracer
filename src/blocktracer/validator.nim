@@ -93,6 +93,16 @@ type
     syntheticGeneration: bool
       ## Whether the generation being walked declares `provenance.kind: synthetic`
       ## in its summary. See `checkGeneration`.
+    syntheticChains: HashSet[string]
+      ## The chains whose current generation declares itself synthetic, for the walk
+      ## over every published `/src` object (`checkEveryPublishedBundle`), which runs
+      ## after the generations.
+    currentClassOf: Table[string, string]
+      ## The transaction being walked's code edges, lowercase address -> class, so
+      ## the call frames and position steps beside its manifests can be attributed
+      ## to the class they ran in. Empty outside one.
+    classWhyNotCache: Table[string, string]
+      ## `classWhyNot` per `<chain>/<class>`, so each pointer is read once.
     # Entities reached during the current generation's walk, so the render layer
     # (entry pages) and the /idx/** search indices can be checked for completeness:
     # every walked entity MUST have a page and MUST be resolvable in the hash index.
@@ -166,7 +176,212 @@ proc mustBeOneOf(v: var Validator, n: JsonNode, ctx, field: string,
 
 # ---------------------------------------------------------------------------
 
-proc checkSourceBundles(v: var Validator, mrel, chain: string, m: JsonNode) =
+proc profileFor(v: var Validator, chain: string): ChainProfile
+  ## Forward-declared because the artifact walk below needs the chain's declared
+  ## instruction set and the registry readers are defined after it. Declaring it
+  ## here rather than moving either block keeps the readers together with the
+  ## caching they share.
+
+proc registryFor(v: var Validator, chain: string): JsonNode
+  ## Forward-declared for `profileFor`'s reason: the source-display checks below
+  ## read the chain's pinned recorder.
+
+# ── THE SOURCE-DISPLAY RULE, ON THE PUBLISHED SIDE (`chain/source_display`) ─────
+#
+# Source-Resolution.md §4.4: "The validator enforces the generic rule." In the rule's
+# scope a published source bundle must carry the `pinned-package` binding with a pin
+# that is one of the releases `tools/chain/source-display.json` lists, and the
+# transaction it was published for must have decided, in its own published summary,
+# that the class's source is shown. Positions and call frames may point only into
+# published text. The ingest makes each of these decisions once; this re-derives them
+# from the published objects alone, so a producer that published past its own
+# decision is caught here rather than rendered.
+
+proc chainInScope(v: var Validator, chain: string): bool =
+  ## Whether the rule judges this chain's published objects: its slug, its declared
+  ## instruction set, or the recorder its registry row pins (`sourceDisplayInScope`).
+  ## A judged chain whose pinned recorder the table does not know is a finding.
+  let reg = v.registryFor(chain)
+  let recorderId = (if reg == nil: "" else: reg{"recorder"}{"id"}.getStr)
+  let vm = v.profileFor(chain).vm
+  result = sourceDisplayInScope(chain, recorderId,
+                                (if vm.stated: @[vm.instructionSet] else: @[]))
+  if result and reg != nil and not sourceDisplayRecorderKnown(recorderId):
+    v.err("registry", "chain '" & chain & "' is judged by the source-display rule and " &
+          "pins recorder '" & recorderId & "', which tools/chain/source-display.json " &
+          "does not list")
+
+proc judgeBundle(v: var Validator, bundleRel, chain: string, bundle: JsonNode) =
+  ## One published bundle object on its own terms. THE ONE EXEMPTION is the synthetic
+  ## demo chain's own fixture bundles: the generation must declare itself synthetic
+  ## AND the bundle must be exactly the demo generator's shape
+  ## (`source_display.isSyntheticFixtureBundle`), so neither fact alone exempts a
+  ## bundle.
+  if bundle == nil or bundle.kind != JObject: return
+  if chain in v.syntheticChains and isSyntheticFixtureBundle(bundle): return
+  if not v.chainInScope(chain): return
+  let why = sourceLevelWhyNot(publishedBundleBinding(bundle))
+  if why.len > 0:
+    v.err(bundleRel, "source bundle for code hash '" & bundle{"codeHash"}.getStr &
+          "' is published although " & why & "; its class must be shown at the " &
+          "bytecode level (tools/chain/source-display.json)")
+
+proc readIfPresent(v: Validator, rel: string): JsonNode =
+  ## A published object, or nil when it is absent or unreadable. For the class
+  ## decision, where absence is an answer and not a finding.
+  let p = v.root / rel
+  if not fileExists(p): return nil
+  try: parseJson(readFile(p)) except CatchableError: nil
+
+proc classWhyNot(v: var Validator, chain, codeHash: string): string =
+  ## THE PUBLISHED CLASS DECISION (Static-Site-Architecture.md §2.1a): `""` when the
+  ## class's `/src` pointer exists and names a bundle that states an admissible
+  ## binding and pin (`source_display.pointerWhyNot`), otherwise why its source is
+  ## shown at the bytecode level. Decided from the pointer and the bundle alone,
+  ## never from a transaction object. Outside the rule's scope every class is shown.
+  if not v.chainInScope(chain): return ""
+  let key = chain & "/" & codeHash
+  if key in v.classWhyNotCache: return v.classWhyNotCache[key]
+  let pointer = v.readIfPresent("src" / chain / codeHash / "current.json")
+  var bundle: JsonNode = nil
+  if pointer != nil and pointer.kind == JObject:
+    var rel = pointer{"bundle"}.getStr
+    let id = pointer{"sourceBundleId"}.getStr
+    if rel.len == 0 and id.len > 0:
+      rel = "src" / chain / codeHash / id[id.find(':') + 1 .. ^1] & ".json"
+    if rel.len > 0: bundle = v.readIfPresent(rel)
+  result = pointerWhyNot(pointer, bundle, codeHash, chain in v.syntheticChains)
+  v.classWhyNotCache[key] = result
+
+proc checkSourceDecision(v: var Validator, bundleRel, chain, codeHash: string,
+                         bundle: JsonNode) =
+  ## A bundle a manifest recommends, against the published class decision: the
+  ## class's pointer must exist and name a bundle that may be shown.
+  v.judgeBundle(bundleRel, chain, bundle)
+  if chain in v.syntheticChains and isSyntheticFixtureBundle(bundle): return
+  let why = v.classWhyNot(chain, codeHash)
+  if why.len > 0:
+    v.err(bundleRel, "this bundle is recommended for class '" & codeHash & "' and " &
+          "that class is shown at the bytecode level: " & why)
+
+proc columnsInStep(pos: JsonNode): bool =
+  ## Whether a position stream's `pathId`, `line` and `column` are three arrays of
+  ## one length, which `keepClassPositions` needs before it indexes them in step.
+  let pid = pos{"pathId"}
+  let pln = pos{"line"}
+  let pcol = pos{"column"}
+  pid != nil and pid.kind == JArray and pln != nil and pln.kind == JArray and
+    pcol != nil and pcol.kind == JArray and pln.len == pid.len and pcol.len == pid.len
+
+proc checkPublishedPositionsAndFrames(v: var Validator, dir, chain: string,
+    m: JsonNode, filesOf: Table[string, Table[string, string]]) =
+  ## In the rule's scope, beside one manifest:
+  ##
+  ## * `sourceLevel` is claimed only when NOTHING is withheld: a bundle is beside
+  ##   the manifest and every class the transaction executed may be shown.
+  ## * a position stream points only into text published FOR THE CLASS each step
+  ##   ran in, and inside it (`keepClassPositions`), so a withheld class's step
+  ##   cannot borrow a path another class published;
+  ## * a call frame that carries anything from debug information — a path, a line,
+  ##   arguments, or a name the recorder does not write itself — belongs to a class
+  ##   that may be shown.
+  ##
+  ## A step or a frame no recorded contract address places is judged as shown only
+  ## while some executed class is shown and none is withheld.
+  if not v.chainInScope(chain): return
+  let mrel = dir / "manifest.json"
+  let sb = m{"sourceBundles"}
+  let bundleCount = (if sb != nil and sb.kind == JObject: sb.len else: 0)
+  var withheld: seq[string]
+  var shown: seq[string]
+  for _, cls in v.currentClassOf:
+    if cls in withheld or cls in shown: continue
+    if v.classWhyNot(chain, cls).len > 0: withheld.add cls else: shown.add cls
+  if m{"execution"}{"sourceLevel"}.getBool:
+    if bundleCount == 0:
+      v.err(mrel, "the manifest claims sourceLevel with no source bundle beside it")
+    if withheld.len > 0:
+      v.err(mrel, "the manifest claims sourceLevel although class '" & withheld[0] &
+            "', which the transaction executed, is shown at the bytecode level")
+  # THE FRAMES, read once: they attribute both the steps and themselves.
+  let crel = dir / "calltrace.json"
+  var frames: JsonNode = nil
+  if fileExists(v.root / crel):
+    let cf = v.loadJson(crel)
+    frames = (if cf == nil: nil else: cf{"frame"})
+  var spans: seq[FrameSpan]
+  if frames != nil and frames.kind == JArray:
+    for f in frames:
+      if f.kind != JObject: continue
+      let e = f{"endStep"}
+      spans.add FrameSpan(step: f{"step"}.getInt(0),
+        endStep: (if e != nil and e.kind == JInt: e.getInt else: -1),
+        depth: f{"depth"}.getInt(0), address: f{"contractAddress"}.getStr)
+  var allFiles = initTable[string, string]()
+  var shownFiles = initTable[string, Table[string, string]]()
+  for cls, files in filesOf:
+    if cls in withheld: continue
+    shownFiles[cls] = files
+    for path, content in files: allFiles[path] = content
+  let prel = dir / "positions.json"
+  if fileExists(v.root / prel):
+    let pos = v.loadJson(prel)
+    if pos != nil:
+      if bundleCount == 0:
+        v.err(prel, "positions are published beside a manifest that recommends no " &
+              "source bundle, so they point into text the tree does not carry")
+      elif not columnsInStep(pos):
+        # `keepClassPositions` indexes the three columns in step; a stream whose
+        # columns are missing or of different lengths is a finding, not a crash.
+        v.err(prel, "the position stream's pathId, line and column are not three " &
+              "arrays of one length")
+      else:
+        let pid = pos{"pathId"}
+        let stepClass = stepClasses(spans, (if pid == nil: 0 else: pid.len),
+                                    v.currentClassOf)
+        let kept = keepClassPositions(pos{"pathId"}, pos{"line"}, pos{"column"},
+          pos{"paths"}, shownFiles, stepClass,
+          (if withheld.len > 0: initTable[string, string]() else: allFiles))
+        if kept.dropped > 0:
+          v.err(prel, $kept.dropped & " step(s) are positioned outside the text the " &
+                "manifest's source bundles publish for the class each step ran in, " &
+                "or outside their files' lines")
+  if frames != nil and frames.kind == JArray:
+    var unbound = 0
+    for f in frames:
+      if f.kind != JObject: continue
+      if not frameFromDebug(f{"name"}, f{"path"}, f{"line"}, f{"args"}): continue
+      let cls = v.currentClassOf.getOrDefault(f{"contractAddress"}.getStr.toLowerAscii)
+      let isShown = (if cls.len > 0: cls in shown
+                     else: withheld.len == 0 and shown.len > 0)
+      if not isShown: inc unbound
+    if unbound > 0:
+      v.err(crel, $unbound & " call frame(s) carry a name, path, line or arguments " &
+            "from the debug information of a class that is shown at the bytecode level")
+
+proc checkEveryPublishedBundle(v: var Validator) =
+  ## EVERY `/src/<chain>/<codeHash>/<id>.json` IN THE TREE, not only the ones a
+  ## manifest points at. An older bundle object stays reachable through its
+  ## `current.json` pointer and through the address code page
+  ## (`client/src/reader.nim` `sourceBundleAt`), so a tree that still carries one the
+  ## rule refuses is refused, whoever wrote it.
+  let srcRoot = v.root / "src"
+  if not dirExists(srcRoot): return
+  for chainDir in walkDir(srcRoot):
+    if chainDir.kind != pcDir: continue
+    let chain = extractFilename(chainDir.path)
+    for classDir in walkDir(chainDir.path):
+      if classDir.kind != pcDir: continue
+      for f in walkDir(classDir.path):
+        if f.kind != pcFile or not f.path.endsWith(".json"): continue
+        if extractFilename(f.path) == "current.json": continue
+        let rel = relativePath(f.path, v.root).replace('\\', '/')
+        let bundle = v.loadJson(rel)
+        if bundle == nil: continue
+        v.judgeBundle(rel, chain, bundle)
+
+proc checkSourceBundles(v: var Validator, mrel, chain: string, m: JsonNode,
+                        filesOf: var Table[string, Table[string, string]]) =
   ## Every bundle a manifest RECOMMENDS must actually be published, and the
   ## `current.json` pointer for that code hash must resolve too
   ## (Source-Resolution.md §5, Trace-Artifacts.md §2.5).
@@ -200,22 +415,14 @@ proc checkSourceBundles(v: var Validator, mrel, chain: string, m: JsonNode) =
       continue
     if bundle{"codeHash"}.getStr != codeHash:
       v.err(bundleRel, "bundle codeHash disagrees with the path it is published at")
-    # SOURCE IS PUBLISHED ONLY FOR A PINNED PACKAGE RELEASE (`chain/source_display`):
-    # for a recorder the rule applies to, a bundle whose provider is anything else is
-    # a source claim the chain does not back, and the tree carrying it is refused.
-    # THE ONE EXEMPTION is the synthetic demo chain's own fixture bundles: the
-    # generation must declare itself synthetic AND the bundle must name the demo
-    # generator's provider exactly, so neither fact alone exempts a bundle.
-    let recorderId = m{"recorder"}{"id"}.getStr
-    let provider = bundle{"provider"}.getStr
-    let syntheticFixture =
-      v.syntheticGeneration and provider == SyntheticFixtureProvider
-    if not syntheticFixture and sourceDisplayApplies(recorderId) and
-       not sourceDisplayAdmits(provider):
-      v.err(bundleRel, "source bundle for code hash '" & codeHash & "' is published " &
-            "from provider '" & bundle{"provider"}.getStr & "', which is not a " &
-            "pinned release of a package tools/chain/source-display.json lists; " &
-            "its class must be shown at the bytecode level")
+    # THE BUNDLE ITSELF IS JUDGED BY `judgeBundle`, which the walk over every `/src`
+    # object also calls; here it is judged AGAINST THE CLASS DECISION the transaction
+    # published beside it (`checkSourceDecision`).
+    v.checkSourceDecision(bundleRel, chain, codeHash, bundle)
+    for path, _ in (if bundle{"sources"} != nil and bundle{"sources"}.kind == JObject:
+                      bundle{"sources"} else: newJObject()):
+      filesOf.mgetOrPut(codeHash, initTable[string, string]())[path] =
+        bundle{"sources"}{path}{"content"}.getStr
     # A bundle with no sources would satisfy every structural check and still be
     # useless, so require at least one source file.
     let srcs = bundle{"sources"}
@@ -226,11 +433,6 @@ proc checkSourceBundles(v: var Validator, mrel, chain: string, m: JsonNode) =
         if entry{"content"}.getStr.len == 0:
           v.err(bundleRel, "source '" & path & "' has empty content")
 
-proc profileFor(v: var Validator, chain: string): ChainProfile
-  ## Forward-declared because the artifact walk below needs the chain's declared
-  ## instruction set and the registry readers are defined after it. Declaring it
-  ## here rather than moving either block keeps the readers together with the
-  ## caching they share.
 
 proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
                                execInputId: string, overlayBytes: int,
@@ -429,7 +631,9 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
               "' and the registry declares this chain runs '" &
               declaredVm.instructionSet & "'")
   # Source bundles the manifest recommends must resolve (§2.5).
-  v.checkSourceBundles(mrel, chain, m)
+  var filesOf = initTable[string, Table[string, string]]()
+  v.checkSourceBundles(mrel, chain, m, filesOf)
+  v.checkPublishedPositionsAndFrames(dir, chain, m, filesOf)
   # validation block is not optional decoration (§4).
   if "validation" in m:
     v.mustBeOneOf(m["validation"], mrel & ".validation", "status", validationStatuses)
@@ -793,6 +997,16 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
     if st != nil:
       discard v.need(st, strel, "canonical")
       discard v.need(st, strel, "finality")
+  # THE CLASS EACH EXECUTED ADDRESS RAN, from the transaction's code edges, for the
+  # frame and position checks the overlay walk below reaches. The display decision
+  # itself is read from the `/src` pointers (`classWhyNot`), never from this object.
+  v.currentClassOf = initTable[string, string]()
+  let edges = (if f != nil: f{"codeEdges"} else: nil)
+  if edges != nil and edges.kind == JArray:
+    for e in edges:
+      let ad = e{"address"}.getStr.toLowerAscii
+      let cls = e{"codeHash"}.getStr
+      if ad.len > 0 and cls.len > 0: v.currentClassOf[ad] = cls
   # --- TraceSelection overlay (§2.3a/§2.3b) ---
   let orel = "d" / chain / "ts" / tsv / sh / txHash & ".json"
   let ov = v.loadJson(orel)
@@ -1016,6 +1230,7 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
   # program its producer compiled itself, not an artifact any package distributed.
   v.syntheticGeneration = summary != nil and summary.kind == JObject and
     summary{"provenance"}{"kind"}.getStr == "synthetic"
+  if v.syntheticGeneration: v.syntheticChains.incl chain
   # height epochs
   for p in maps{"height"}.getElems: discard v.loadJson(p.getStr)
   # txstate epoch shards, keyed by epoch for `checkTransaction`
@@ -1107,6 +1322,9 @@ proc runValidation(root: string): Validator =
     let gen = cur{"generation"}.getStr
     if gen.len > 0:
       result.checkGeneration(chain, gen)
+  # Every published source bundle, after every generation, so each chain's synthetic
+  # declaration is known (`checkEveryPublishedBundle`).
+  result.checkEveryPublishedBundle()
 
 proc validateTreeFindings*(root: string): seq[ValidationFinding] =
   ## Validate a published tree rooted at `root`. Returns the findings — empty

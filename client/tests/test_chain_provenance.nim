@@ -38,6 +38,8 @@ import ../src/components/provenance
 import ../src/components/tables
 import ../src/components/debugger as dbgc
 import blocktracer/demo/generator
+import blocktracer/chain/source_display  # BytecodeFrameName (suite 21)
+import bound_capture
 import blocktracer/chain/ingest
 # Suite 12 asserts the published bundles against the SHIPPING validator rather
 # than against a restatement of its rules here — the same reasoning that makes
@@ -195,9 +197,17 @@ for kind, path in walkDir(chainFixtures):
   if kind == pcDir and fileExists(path / "snapshot.json"): captureDirs.add path
 captureDirs.sort()
 doAssert captureDirs.len > 0, "no chain captures under " & chainFixtures
+# ── THE BINDING THE COMMITTED CAPTURES DO NOT STATE YET (SEC-962) ──────────────
+#
+# Each capture is ingested from a bound COPY (`bound_capture.boundCopy`, whose header
+# justifies the edit): the suites in this file are about how a page shows source it
+# IS allowed to show. Suites 20 and 21 keep the arms over the capture as committed,
+# which is shown at the bytecode level.
 var ingests: seq[IngestResult]
 for d in captureDirs:
-  ingests.add ingestSnapshot(IngestConfig(outDir: workDir, snapshotDir: d))
+  let bound = boundCopy(d, "chainprov")
+  ingests.add ingestSnapshot(IngestConfig(outDir: workDir, snapshotDir: bound))
+  removeDir bound
 var ing: IngestResult
 for r in ingests:
   if r.chain == "aztec-testnet": ing = r
@@ -5581,35 +5591,37 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     expectCount(10 + 9 + 6 + 3 + 3 + 5)
 
 # ───────────────────────────────────────────────────────────────────────────
-# SUITE 20 — SOURCE IS SHOWN ONLY WHERE THE TREE SAYS IT IS THE PACKAGE'S OWN
+# SUITE 20 — THE BADGE COUNTS THE CLASSES THE SOURCE-DISPLAY RULE WITHHOLDS
 #
-# `ingest.nim` marks each resolved class `sourceShown` when its artifact came from a
-# pinned release of the protocol contracts package (tools/chain/source-display.json),
-# and publishes no source bundle and no positions for any other. The badge and the
-# note fold that marker: a resolved class WITHOUT it is shown at the bytecode level,
-# whatever its recording positioned, and an entry written before the marker existed
-# reads the same way, so an older tree never gains a source claim it did not earn.
+# Whether a class's source may be shown is read from its `/src` pointer and the bundle
+# that pointer names (`reader.withheldClasses`, Static-Site-Architecture.md §2.1a),
+# and `sourceCoverage` is given the withheld classes. A resolved class that is
+# withheld is shown at the bytecode level, whatever its recording positioned. The
+# transaction object carries no display decision, so a member in it that looks like
+# one is not read.
 #
-# NO MOCKS: the subjects are `native` objects in exactly the shape `ingest.nim`
-# publishes, folded by the shipping `sourceCoverage` and rendered by the shipping
-# `sourcesState` / `sourcesNote` / `sourcesClass`.
-suite "20 — a class whose source is not the package's own is shown at the bytecode level":
+# NO MOCKS: the subjects are `native` objects in the shape `ingest.nim` publishes,
+# folded by the shipping `sourceCoverage` and rendered by the shipping
+# `sourcesState` / `sourcesNote` / `sourcesClass`. The end-to-end half, from a
+# published tree through `txView`, is suite 21.
+suite "20 — a class the rule withholds is shown at the bytecode level":
   asserted = 0
 
-  proc nativeWith(shown: seq[JsonNode]): JsonNode =
+  proc nativeWith(n: int, txMarker = newJNull()): JsonNode =
     var arts = newJArray()
-    for i, s in shown:
+    for i in 0 ..< n:
       var a = %*{"address": "0x" & $i, "contractClassId": "0xc" & $i, "resolved": true,
                  "origin": "an explorer FeeJuice", "corroboration": "single-distributor",
                  "measuredPostHoc": false}
-      if s.kind != JNull: a["sourceShown"] = s
+      if txMarker.kind != JNull: a["sourceShown"] = txMarker
       arts.add a
     %*{"replay": {"sourceLevel": true, "stepsPositioned": 86, "stepsUnpositioned": 0,
                   "artifacts": arts}}
 
-  test "a resolved, positioned class not marked shown does not read as source":
-    for marker in [%false, newJNull()]:
-      let v = sourceCoverage(nativeWith(@[marker]))
+  test "a resolved, positioned class the rule withholds does not read as source":
+    # Whatever the transaction object says about it: a `sourceShown` there is not read.
+    for marker in [%true, newJNull()]:
+      let v = sourceCoverage(nativeWith(1, marker), ["0xc0"])
       ck v.state == scAll                   # the bytecode still resolved
       ck sourcesState(v) != "Sources available"
       ck sourcesState(v) == "Bytecode only"
@@ -5619,16 +5631,17 @@ suite "20 — a class whose source is not the package's own is shown at the byte
       ck note.contains("bytecode, artifact hash and class ID match the chain")
       ck note.contains("not its source code")
       # Page text rules: no reserved word, no characters the page escaper rewrites.
-      ck not note.toLowerAscii.contains("verified")
+      ck not note.toLowerAscii.contains("verified") and
+         not note.toLowerAscii.contains("pinned")
       ck not note.contains("@") and not note.contains("&") and not note.contains("\"")
 
-  test "CONTROL: the same class marked shown reads as source":
-    let v = sourceCoverage(nativeWith(@[%true]))
+  test "CONTROL: the same class, not withheld, reads as source even if the tx object says otherwise":
+    let v = sourceCoverage(nativeWith(1, %false))
     ck sourcesState(v) == "Sources available"
     ck sourcesNote(v).contains("Source code is shown")
 
   test "one shown class beside one withheld is partial, counted by what is shown":
-    let v = sourceCoverage(nativeWith(@[%true, %false]))
+    let v = sourceCoverage(nativeWith(2), ["0xc1"])
     ck v.state == scAll
     ck sourcesState(v) == "Sources partial"
     ck sourcesNote(v).contains("Source code is shown for 1 of the 2")
@@ -5636,3 +5649,132 @@ suite "20 — a class whose source is not the package's own is shown at the byte
   test "assertion count":
     # 2 markers x 9, the control's 2, the partial arm's 3.
     expectCount(2 * 9 + 2 + 3)
+
+# ───────────────────────────────────────────────────────────────────────────
+# SUITE 21 — THE SOURCE PANE, THE CALL TRACE AND THE BADGE READ THE CLASS DECISION
+# FROM THE POINTER (`reader.gateTraceView`, `resolveDisplayedSourceBundle`,
+# `chain/source_display`). The address code page reaches bundles through the same SDK
+# call (`reader.sourceBundleAt`); this capture's rows name no role for the contract
+# address, so its code page lists no code and that half has no subject here.
+#
+# A class is shown at source level only when its `/src` pointer exists and names a
+# bundle that states an admissible binding and pin. An older tree, whose bundle
+# states no binding, is shown at the bytecode level: no source in the pane, no
+# function names, paths or lines in the call trace, and no source badge.
+#
+# NO MOCKS: the committed `aztec-testnet-frames` capture, bound the way a runtime
+# that states the binding writes it (`replay/src/artifact_resolution.ts`
+# `sourceBundlesFor`, with the 5.3.0-nightly pin `tools/chain/source-display.json`
+# records), ingested by the real `ingestSnapshot` and read by the shipping
+# `debugSessionFor`, `traceView` and `txView`. Each case then edits one published
+# object, which is the subject.
+const
+  GateChain = "aztec-testnet-frames"
+  GateTx = "0x0a807e4e9909fc66ceeb52e4192406077a06ce378ab9e00717555fbd41b50592"
+  GateClass = "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4"
+
+proc gateTree(tag: string, bound: bool): string =
+  let src = chainFixtures / GateChain
+  let inDir = getTempDir() / ("bt-gate-in-" & tag)
+  result = getTempDir() / ("bt-gate-out-" & tag)
+  removeDir inDir
+  removeDir result
+  copyDir(src, inDir)
+  if bound: bindCapture(inDir)
+  discard ingestSnapshot(IngestConfig(outDir: result, snapshotDir: inDir))
+  removeDir inDir
+
+proc noirDocuments(outDir: string): int =
+  let s = debugSessionFor(newDataRoot(outDir), GateChain, GateTx)
+  if s.editor.availability != srcSourceLevel: return 0
+  for d in s.editor.documents:
+    if d.path.endsWith(".nr"): inc result
+
+proc publishedTxFile(outDir: string): string =
+  for p in walkDirRec(outDir / "d" / GateChain / "tx"):
+    if p.extractFilename == GateTx & ".json": return p
+  ""
+
+proc gateFrameNames(outDir: string): string =
+  ## The call frames the trace view hands every pane, as one string.
+  let root = newDataRoot(outDir)
+  let t = traceView(root, chainInfo(root, GateChain), GateTx)
+  if t.callFrames == nil: "" else: $t.callFrames
+
+proc gateBadge(outDir: string): string =
+  let root = newDataRoot(outDir)
+  sourcesState(txView(root, chainInfo(root, GateChain), GateTx).sources)
+
+proc unbindPublishedBundle(outDir: string) =
+  ## Make the published bundle look like one written before the rule: no binding.
+  for f in walkDirRec(outDir / "src" / GateChain / GateClass):
+    if f.extractFilename == "current.json": continue
+    var b = parseJson(readFile(f))
+    b["debug"].delete("binding")
+    b["debug"].delete("pin")
+    writeFile(f, b.pretty & "\n")
+
+suite "21 — the source pane reads the class decision":
+  asserted = 0
+
+  test "CONTROL: a bound class shows its source, its frame names and its badge":
+    let outDir = gateTree("ok", bound = true)
+    defer: removeDir outDir
+    ck noirDocuments(outDir) > 0
+    ck "FeeJuice::public_dispatch" in gateFrameNames(outDir)
+    ck gateBadge(outDir) != "Bytecode only"
+
+  test "the committed capture, which states no binding, shows none of them":
+    let outDir = gateTree("asis", bound = false)
+    defer: removeDir outDir
+    ck noirDocuments(outDir) == 0
+    ck "FeeJuice::public_dispatch" notin gateFrameNames(outDir)
+    ck gateBadge(outDir) == "Bytecode only"
+
+  test "a transaction object that states a decision is not read":
+    let outDir = gateTree("txonly", bound = true)
+    defer: removeDir outDir
+    let p = publishedTxFile(outDir)
+    var tx = parseJson(readFile(p))
+    for a in tx["native"]["replay"]["artifacts"]:
+      if a{"contractClassId"}.getStr == GateClass: a["sourceShown"] = %false
+    writeFile(p, tx.pretty & "\n")
+    ck noirDocuments(outDir) > 0
+    ck gateBadge(outDir) != "Bytecode only"
+
+  test "an absent pointer hides the pane, the frame names and the badge":
+    let outDir = gateTree("nopointer", bound = true)
+    defer: removeDir outDir
+    removeFile outDir / "src" / GateChain / GateClass / "current.json"
+    ck noirDocuments(outDir) == 0
+    ck "FeeJuice::public_dispatch" notin gateFrameNames(outDir)
+    ck gateBadge(outDir) == "Bytecode only"
+
+  test "an older tree, whose bundle states no binding, is at the bytecode level":
+    # The positions and the call frames were published for a shown class, as a tree
+    # written before the rule carries them: the reader strips them itself.
+    let outDir = gateTree("older", bound = true)
+    defer: removeDir outDir
+    unbindPublishedBundle(outDir)
+    ck noirDocuments(outDir) == 0
+    let frames = gateFrameNames(outDir)
+    ck "FeeJuice::public_dispatch" notin frames
+    ck "/fee_juice_contract/" notin frames
+    ck BytecodeFrameName in frames
+    ck gateBadge(outDir) == "Bytecode only"
+
+  test "a transaction that names no executed class shows no frame name from debug information":
+    # Its published frames still carry the bound class's names, as an older tree's do;
+    # with no code edge, no class is shown, so the reader strips them.
+    let outDir = gateTree("noedges", bound = true)
+    defer: removeDir outDir
+    let p = publishedTxFile(outDir)
+    var tx = parseJson(readFile(p))
+    tx["codeEdges"] = newJArray()
+    writeFile(p, tx.pretty & "\n")
+    let frames = gateFrameNames(outDir)
+    ck "FeeJuice::public_dispatch" notin frames
+    ck BytecodeFrameName in frames
+
+  test "assertion count":
+    expectCount(3 + 3 + 2 + 3 + 5 + 2)

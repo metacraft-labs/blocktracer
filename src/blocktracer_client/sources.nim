@@ -34,6 +34,10 @@ import std/json
 import ./store
 import ./paths
 import ./decode
+import ./session
+# The one source-display rule, shared with the producer and the validator. It reads
+# a data table at compile time and imports nothing but the standard library.
+import ../blocktracer/chain/source_display
 
 type
   BundleSource* = enum
@@ -141,6 +145,68 @@ proc resolveSourceBundle*(store: ObjectStore, chain: string,
     let m = resolveFromManifest(chain, manifest, codeHash)
     if m.origin == bsManifest: return m
   resolveFromPointer(store, chain, codeHash)
+
+# ── WHICH CLASSES MAY BE SHOWN AT SOURCE LEVEL (Static-Site-Architecture §2.1a) ──
+#
+# Where `tools/chain/source-display.json` judges a chain, a class's source and debug
+# information are shown only from its `/src/{chain}/{codeHash}/current.json` pointer
+# and the bundle that pointer names, and only when that bundle states an admissible
+# binding and pin (`source_display.pointerWhyNot`). A manifest's recommendation is
+# then not a way in: it is an immutable object written before anything was decided
+# about the class, so the bundle shown is the pointer's. An absent pointer, or a
+# bundle without a binding (every tree written before the rule), is shown at the
+# bytecode level. Outside the rule's scope nothing changes.
+
+const BytecodeLevelReason* = "the source for this code is shown at the bytecode level"
+  ## The reason a withheld class's reference carries. It says what the reader gets,
+  ## and nothing about the source itself.
+
+proc sourceDisplayJudges*(s: ChainSession): bool =
+  ## Whether the source-display rule judges this chain: its slug, the instruction set
+  ## its registry row declares, or the recorder it pins (`sourceDisplayInScope`).
+  sourceDisplayInScope(s.chain, (if s.hasPin: s.pin.recorder.id else: ""),
+                       (if s.profile.vm.stated: @[s.profile.vm.instructionSet] else: @[]))
+
+proc syntheticGeneration*(s: ChainSession): bool =
+  ## Whether the session's generation declares itself synthetic, which is half of
+  ## the demo fixture exemption (`source_display.isSyntheticFixtureBundle`).
+  s.provenanceKind == "synthetic"
+
+proc classSourceWhyNot*(store: ObjectStore, chain, codeHash: string,
+                        syntheticGeneration: bool): string =
+  ## `""` when the class's pointer and the bundle it names allow source-level
+  ## display, otherwise why not. Reads the two published objects and nothing else.
+  let reference = resolveFromPointer(store, chain, codeHash)
+  if reference.origin == bsNone:
+    return pointerWhyNot(nil, nil, codeHash, syntheticGeneration)
+  let pointer = store.getJson(sourceBundlePointerPath(chain, codeHash))
+  let bundle = store.getJson(reference.path)
+  pointerWhyNot((if pointer.found and pointer.error.len == 0: pointer.node else: nil),
+                (if bundle.found and bundle.error.len == 0: bundle.node else: nil),
+                codeHash, syntheticGeneration)
+
+proc resolveDisplayedSourceBundle*(store: ObjectStore, chain: string,
+                                   manifest: TraceManifest, hasManifest: bool,
+                                   codeHash: string,
+                                   judged, syntheticGeneration: bool): SourceBundleRef =
+  ## `resolveSourceBundle`, through the source-display rule: where the rule judges
+  ## the chain (`judged`, from `sourceDisplayJudges`), the class's pointer and its
+  ## bundle decide, and the reference is the pointer's or `bsNone` with
+  ## `BytecodeLevelReason`. Every SDK consumer that displays source goes through
+  ## this, so no reader can reach a bundle the decision withheld.
+  if not judged:
+    return resolveSourceBundle(store, chain, manifest, hasManifest, codeHash)
+  if classSourceWhyNot(store, chain, codeHash, syntheticGeneration).len > 0:
+    return SourceBundleRef(codeHash: codeHash, chain: chain, origin: bsNone,
+      reason: BytecodeLevelReason)
+  resolveFromPointer(store, chain, codeHash)
+
+proc resolveDisplayedSourceBundle*(store: ObjectStore, s: ChainSession,
+                                   manifest: TraceManifest, hasManifest: bool,
+                                   codeHash: string): SourceBundleRef =
+  ## The same, with the scope and the synthetic declaration read from the session.
+  resolveDisplayedSourceBundle(store, s.chain, manifest, hasManifest, codeHash,
+                               sourceDisplayJudges(s), syntheticGeneration(s))
 
 proc decodeSourceBundle*(n: JsonNode): SourceBundle =
   result.schema = n{"schema"}.getInt

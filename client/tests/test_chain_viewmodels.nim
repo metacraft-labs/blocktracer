@@ -2489,3 +2489,44 @@ suite "ViewModel actions apply as one update":
       proc() = vm.loadAll(current.manifest, current.hasManifest))
     checkWhole(r)
     check r.after[0] == 2
+
+# ===========================================================================
+# SEC-962: SourceBundleVM resolves through the source-display rule
+#
+# Where `tools/chain/source-display.json` judges the subject's chain, the VM
+# resolves every bundle through the class's `/src` pointer and the bundle it names
+# (`resolveDisplayedSourceBundle`), so a bundle that states no binding — every
+# bundle of a tree written before the rule — is not loaded, even when a manifest
+# recommends it. No mocks: a bundle and its pointer in the shape the ingest
+# publishes, in a real directory, read through the SDK's `localTree` store.
+# ===========================================================================
+
+suite "SEC-962 — SourceBundleVM shows a class's source only from its pointer":
+  let dir = tmpDir("vm-source-display")
+  let cls = "0x" & repeat("2e", 32)
+  proc publishUnbound(chain: string): string =
+    let b = %*{"schema": 1, "codeHash": cls, "chain": chain, "match": "full",
+               "provider": "an explorer", "language": "noir",
+               "sources": {"src/main.nr": {"content": "fn main() {}"}}, "debug": {}}
+    let h = repeat("ab", 20)
+    writeJsonNl(dir / sourceBundlePath(chain, cls, h), b)
+    writeJsonNl(dir / sourceBundlePointerPath(chain, cls),
+      %*{"chain": chain, "codeHash": cls, "sourceBundleId": "sha1:" & h,
+         "bundle": sourceBundlePath(chain, cls, h)})
+    "sha1:" & h
+
+  test "a judged chain's unbound bundle is not loaded, even when recommended":
+    let id = publishUnbound("aztec-vm-test")
+    let vm = createSourceBundleVM(localTree(dir))
+    vm.setSubject("aztec-vm-test", @[cls])
+    vm.loadFor(cls, TraceManifest(sourceBundles: %*{cls: id}), true)
+    check vm.bundleFor(cls).outcome == boNotPublished
+    check vm.bundleFor(cls).reason == BytecodeLevelReason
+    check vm.verified.val == 0
+
+  test "CONTROL: the same bundle on a chain the rule does not judge loads":
+    let id = publishUnbound("plain-vm-test")
+    let vm = createSourceBundleVM(localTree(dir))
+    vm.setSubject("plain-vm-test", @[cls])
+    vm.loadFor(cls, TraceManifest(sourceBundles: %*{cls: id}), true)
+    check vm.bundleFor(cls).outcome == boLoaded

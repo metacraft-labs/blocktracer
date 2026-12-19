@@ -12,12 +12,21 @@
         {
           "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "resolved": true,
-          "origin": "example-registry"
+          "origin": "example-registry",
+          "binding": "pinned-package",
+          "bindingRefusal": null,
+          "pin": {
+            "name": "example-package",
+            "version": "1.0.0",
+            "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+          }
         },
         {
           "contractClassId": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
-          "corroboration": "single-distributor"
-        }
+          "corroboration": "single-distributor",
+          "pin": {}
+        },
+        {}
       ],
       "positions": {
         "schema": "example-positions/1",

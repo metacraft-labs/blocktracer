@@ -1029,3 +1029,100 @@ suite "M12a — source-bundle resolution per code hash":
     let b = fetchSourceBundle(demoStore, r)
     check b.outcome == boNotPublished
     check b.reason.len > 0
+
+# ===========================================================================
+# The source-display rule, in the SDK (Static-Site-Architecture.md §2.1a)
+#
+# Where `tools/chain/source-display.json` judges a chain, an SDK consumer reaches
+# a class's source only through `resolveDisplayedSourceBundle`, which decides from
+# the class's `/src` pointer and the bundle it names: the bundle must state an
+# admissible binding and pin. A manifest's recommendation is not a way in, and an
+# older bundle with no binding is shown at the bytecode level. No mocks: the
+# objects are written in the shape `chain/ingest.nim` publishes, into a real
+# directory read through the SDK's own `localTree` store. The pin is the release
+# the table lists for the 5.3.0-nightly protocol contracts package.
+# ===========================================================================
+
+suite "SEC-962 — the SDK shows a class's source only from its pointer and bundle":
+  var asserted = 0
+  template ck(c: untyped) =
+    inc asserted
+    check c
+  let dir = tmp("source-display")
+  let store = localTree(dir)
+  const JudgedChain = "aztec-sdk-test"
+  let cls = "0x" & repeat("1f", 32)
+  let pin = %*{"name": "@aztec/protocol-contracts", "version": "5.3.0-nightly.20260819",
+               "integrity": "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg=="}
+  proc publish(debug: JsonNode, provider = "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice",
+               pointer = true, compiler: JsonNode = nil): string =
+    ## Publish one bundle for `cls` (and, by default, its pointer); return its id.
+    var b = %*{"schema": 1, "codeHash": cls, "chain": JudgedChain, "match": "full",
+               "provider": provider, "language": "noir",
+               "sources": {"src/main.nr": {"content": "fn main() {}"}}, "debug": debug}
+    if compiler != nil: b["compiler"] = compiler
+    let h = toLowerAscii($secureHash($b))
+    writeJsonNl(dir / sourceBundlePath(JudgedChain, cls, h), b)
+    if pointer:
+      writeJsonNl(dir / sourceBundlePointerPath(JudgedChain, cls),
+        %*{"chain": JudgedChain, "codeHash": cls, "sourceBundleId": "sha1:" & h,
+           "bundle": sourceBundlePath(JudgedChain, cls, h)})
+    else:
+      removeFile(dir / sourceBundlePointerPath(JudgedChain, cls))
+    "sha1:" & h
+  var noManifest: TraceManifest
+  proc recommending(id: string): TraceManifest =
+    result.sourceBundles = %*{cls: id}
+
+  test "a bundle that states the listed pin is shown, through the pointer":
+    discard publish(%*{"binding": "pinned-package", "pin": pin})
+    ck classSourceWhyNot(store, JudgedChain, cls, false) == ""
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, noManifest, false, cls,
+                                         judged = true, syntheticGeneration = false)
+    ck r.origin == bsPointer
+    ck fetchSourceBundle(store, r).outcome == boLoaded
+
+  test "an older bundle, which states no binding, is at the bytecode level":
+    let id = publish(newJObject())
+    ck classSourceWhyNot(store, JudgedChain, cls, false).len > 0
+    # …and a manifest recommending exactly that bundle does not let it in.
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, recommending(id), true, cls,
+                                         judged = true, syntheticGeneration = false)
+    ck r.origin == bsNone
+    ck r.reason == BytecodeLevelReason
+
+  test "a recommended bundle with no pointer is at the bytecode level":
+    let id = publish(%*{"binding": "pinned-package", "pin": pin}, pointer = false)
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, recommending(id), true, cls,
+                                         judged = true, syntheticGeneration = false)
+    ck r.origin == bsNone
+
+  test "an admitted class shows the pointer's bundle, not another one a manifest recommends":
+    let older = publish(newJObject(), pointer = false)
+    let current = publish(%*{"binding": "pinned-package", "pin": pin})
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, recommending(older), true, cls,
+                                         judged = true, syntheticGeneration = false)
+    ck r.origin == bsPointer
+    ck r.sourceBundleId == current
+
+  test "CONTROL: outside the rule's scope the manifest's recommendation still wins":
+    let id = publish(newJObject(), pointer = false)
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, recommending(id), true, cls,
+                                         judged = false, syntheticGeneration = false)
+    ck r.origin == bsManifest
+
+  test "the demo fixture's exact shape is exempt only on a synthetic generation":
+    discard publish(newJObject(), provider = "demo-vendored",
+                    compiler = %*{"name": "nargo", "version": "1.0.0"})
+    ck classSourceWhyNot(store, JudgedChain, cls, true) == ""
+    ck classSourceWhyNot(store, JudgedChain, cls, false).len > 0
+    # The provider's name alone exempts nothing.
+    discard publish(%*{"abi": []}, provider = "demo-vendored",
+                    compiler = %*{"name": "nargo", "version": "1.0.0"})
+    ck classSourceWhyNot(store, JudgedChain, cls, true).len > 0
+
+  test "the demo chain is judged, through the recorder it pins":
+    ck sourceDisplayJudges(openDemo())
+
+  test "assertion count":
+    check asserted == 3 + 3 + 1 + 2 + 1 + 3 + 1

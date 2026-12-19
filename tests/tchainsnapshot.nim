@@ -64,6 +64,8 @@ import ../src/blocktracer/chain/ingest
 import ../src/blocktracer/chain/snapshot_format
 import ../src/blocktracer/chain/contract_rules
 import ../src/blocktracer/chain/source_display
+import ../src/blocktracer/chain/rebuild_records
+import ../src/blocktracer/contract/container_encoding
 # The CODEC, for the one rule whose subject is an already-encoded container.
 import ../src/blocktracer/publish/encoding
 import ../src/blocktracer/validator
@@ -266,7 +268,7 @@ suite "the format token is a gate, and it says which shape it is gating":
         "provenance": {"kind": "live-capture", "chain": "aztec-testnet",
                        "label": "t", "endpoint": "http://x", "capturedAt": "2026-09-12",
                        "nodeVersion": "5.2.0", "runtimeCommit": "deadbeefdeadbeef",
-                       "recorder": {"id": "some-recorder", "traceSchema": "some-schema/1"},
+                       "recorder": {"id": "aztec-avm", "traceSchema": "some-schema/1"},
                        "prestateStrategy": "hydrated-from-node"},
         "window": {"tip": 12, "finalized": 10, "replayableFrom": 11,
                    "replayableTo": 12, "blocks": 2},
@@ -489,6 +491,67 @@ const PositionedTx =
   "0x0a807e4e9909fc66ceeb52e4192406077a06ce378ab9e00717555fbd41b50592"
   ## The one row in this capture with a position stream and a source bundle, so
   ## the §5.4 source and position rules have a subject that reaches them.
+
+# THE BINDING RECORDS THE SOURCE-DISPLAY RULE READS (tools/chain/source-display.json),
+# for the cases below that need the committed capture's FeeJuice class SHOWN: the
+# capture was written by a runtime that states no binding, so as committed it is
+# shown at the bytecode level. The records written are the shape the runtime that
+# states them writes (aztec-avm-runtime `replay/src/artifact_resolution.ts`
+# `sourceBundlesFor`, and the `--json` report of `replay_settled_transaction.mjs`),
+# and the two pins are the ones the table records from the pinned runtimes' lockfiles.
+const
+  ShownClass = "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4"
+  ShownChain = "aztec-testnet-frames"
+  ShownAddress = "0x0000000000000000000000000000000000000000000000000000000000000003"
+  Origin53 = "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice"
+  Origin60 = "npm:@aztec-labs/protocol-contracts@6.0.0 FeeJuice"
+
+proc pinJson(name, version, integrity: string): JsonNode =
+  %*{"name": name, "version": version, "integrity": integrity}
+
+let Pin53 = pinJson("@aztec/protocol-contracts", "5.3.0-nightly.20260819",
+  "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg==")
+let Pin60 = pinJson("@aztec-labs/protocol-contracts", "6.0.0",
+  "sha512-8wcD7vDKr7XxQDGpa1YOJTFioHmcRqQ7C5SNjs+3DWOQ37yqBWakkTJEcUOfTEwHElt5bzRmqKlOXhZFw8GzVA==")
+
+proc setRecord(n: JsonNode, binding: string, pin: JsonNode, origin: string,
+               refusal = "") =
+  ## One record's binding members; an empty `binding` and a nil `pin` remove them.
+  if binding.len > 0: n["binding"] = %binding
+  elif n.hasKey("binding"): n.delete("binding")
+  if pin != nil: n["pin"] = pin.copy
+  elif n.hasKey("pin"): n.delete("pin")
+  n["origin"] = %origin
+  if refusal.len > 0: n["bindingRefusal"] = %refusal
+  elif n.hasKey("bindingRefusal"): n.delete("bindingRefusal")
+
+proc editBundle(dir: string, edit: proc (b: JsonNode)) =
+  let sp = dir / "sources" / (PositionedTx & ".json")
+  var doc = parseJson(readFile(sp))
+  for b in doc["bundles"]:
+    if b{"codeHash"}.getStr == ShownClass: edit(b)
+  writeFile(sp, $doc)
+
+proc editArtifact(dir: string, edit: proc (a: JsonNode)) =
+  let snapPath = dir / "snapshot.json"
+  var snap = parseJson(readFile(snapPath))
+  for t in snap["transactions"]:
+    if t{"txHash"}.getStr != PositionedTx: continue
+    for a in t["artifacts"]:
+      if a{"contractClassId"}.getStr == ShownClass: edit(a)
+  writeFile(snapPath, pretty(snap, 1))
+
+proc bindBoth(dir: string, binding: string, pin: JsonNode, origin: string,
+              refusal = "") =
+  ## The same binding on the artifact entry and on the bundle, as the runtime writes it.
+  editBundle(dir, proc (b: JsonNode) = setRecord(b, binding, pin, origin))
+  editArtifact(dir, proc (a: JsonNode) =
+    setRecord(a, binding, pin, origin, refusal)
+    a["bindingRefusal"] = (if refusal.len > 0: %refusal else: newJNull()))
+  if refusal.len > 0:
+    editBundle(dir, proc (b: JsonNode) = b["bindingRefusal"] = %refusal)
+
+proc bindPinned(dir: string) = bindBoth(dir, "pinned-package", Pin53, Origin53)
 
 proc violate(id, dir: string): string =
   ## Apply EXACTLY ONE violation of rule `id` to a pristine copy of the capture,
@@ -783,6 +846,24 @@ proc violate(id, dir: string): string =
     for b in doc["blocks"]: lowest = min(lowest, b["number"].getInt)
     doc["addressHistory"] = %*[{"address": "0x" & "ab".repeat(20), "entries": [
       {"txHash": "0x" & "91".repeat(32), "blockNumber": lowest}]}]
+  of "S5-SOURCE-RECORDER-KNOWN":
+    # A recorder tools/chain/source-display.json does not list, on a chain it judges.
+    doc["provenance"]["recorder"]["id"] = %"another-recorder"
+  of "S5-REBUILD-ARTIFACTS-AGREE":
+    # An entry that names a source map with a digest its record file does not state.
+    createDir dir / "rebuild"
+    let body = $(%*{"artifacts": {"sourceMap:a::m": {"sha256": "11".repeat(32)}}})
+    writeFile(dir / "rebuild" / "a--m.json", body)
+    doc["rebuildRecords"] = %*[{"unit": "a::m", "path": "rebuild/a--m.json",
+                                "sha256": sha256Hex(body),
+                                "artifacts": {"sourceMap:a::m": {"path": "sourcemaps/a--m.json",
+                                                                 "sha256": "22".repeat(32)}}}]
+  of "S5-SOURCE-BINDING-AGREE":
+    # The artifact entry states a binding the source bundle beside it does not.
+    for t in doc["transactions"]:
+      if t["txHash"].getStr != PositionedTx: continue
+      for a in t["artifacts"]:
+        if a{"resolved"}.getBool: a["binding"] = %"pinned-package"
   of "S5-POSITIONS-SCHEMA":
     let p = dir / "positions" / (PositionedTx & ".json")
     var n = parseJson(readFile(p))
@@ -828,6 +909,7 @@ const RuleCases = [
   "S5-NOT-FIRST-IN-BLOCK-RETIRED",
   "S5-OUTCOME-CLOSED",
   "S5-BUNDLE-REQUIRED", "S5-BUNDLE-KEYED", "S5-BUNDLE-NONEMPTY",
+  "S5-SOURCE-RECORDER-KNOWN", "S5-SOURCE-BINDING-AGREE", "S5-REBUILD-ARTIFACTS-AGREE",
   "S5-INSTRUCTIONS-AGREE", "S5-POSITIONS-AGREE", "S5-POSITIONS-COLUMNS",
   "S5-CALLTRACE-AGREE", "S5-CALLTRACE-FRAMES", "S5-CALLTRACE-FOLD-NONEMPTY",
   "S5-CALLTRACE-FOLD-TALLY", "S5-CALLTRACE-FOLD-BOUND",
@@ -983,7 +1065,9 @@ suite "a refusal names the §5 rule it enforces, and the repaired snapshot inges
   # `globalVersion` ordering), 1 × 4 = 4.
   # 195 → 199: ONE rule added (S5-NOT-FIRST-IN-BLOCK-RETIRED, 2026-12-19,
   # Aztec-Live-Chain-Replay L6), 1 × 4 = 4.
-  expectCount(199)
+  # 199 → 211: THREE rules added (S5-SOURCE-RECORDER-KNOWN, S5-SOURCE-BINDING-AGREE,
+  # S5-REBUILD-ARTIFACTS-AGREE, 2026-12-19, SEC-962), 3 × 4 = 12.
+  expectCount(211)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  THE VERSION REFUSAL IS THE SAME STATEMENT IN BOTH HALVES OF THE CONTRACT
@@ -1066,7 +1150,9 @@ suite "an unknown version is refused by name in both halves, and nothing is read
     # (Static-Site-Architecture §2.1, amended 2026-12-02): 83 - 8 + 1.
     var written = 0
     for _ in walkDirRec(outDir): inc written
-    ck written == 76
+    # 73 since SEC-962: the committed capture states no binding, so its FeeJuice
+    # bundle (the object and its `current.json`) and its positions are withheld.
+    ck written == 73
     # The whole generation, not a fragment of one.
     let g = outDir / "d" / "aztec-testnet-frames" / "g" / "1"
     ck fileExists(g / "root.json")
@@ -1241,9 +1327,10 @@ suite "no reader path touches the producer's own bookkeeping":
     let db = treeDigest(outWithout)
     # THE MEASUREMENT. Stated as an equality over the object set bound to its
     # content, not as a count: two objects swapping contents have the same count.
-    # 76 since the txstate objects became per-epoch shards (see the arm above).
-    ck da.len == 76
-    ck db.len == 76
+    # 76 since the txstate objects became per-epoch shards (see the arm above), and
+    # 73 since SEC-962 withholds the committed capture's unbound FeeJuice source.
+    ck da.len == 73
+    ck db.len == 73
     var differing = 0
     for line in da:
       if line notin db: inc differing
@@ -2066,9 +2153,19 @@ suite "the summary's tier tally is the manifests' own sourceLevel, counted":
     for t in doc["transactions"]:
       if t["txHash"].getStr == PositionedTx:
         t["recording"]["sourceLevel"] = %true
+        # A source-level claim needs every class the row executed to be shown, so
+        # the second context's class, which resolved nothing, is dropped from the
+        # records: a row that claims source level while one of its classes resolved
+        # nothing is published at the bytecode level.
+        var kept = newJArray()
+        for a in t["artifacts"]:
+          if a{"contractClassId"}.getStr == ShownClass: kept.add a
+        t["artifacts"] = kept
         inc flipped
     ck flipped == 1                            # the perturbation landed
     writeFile(dir / "snapshot.json", pretty(doc, 1))
+    # A source-level claim stands only for a class the source-display rule shows.
+    bindPinned(dir)
     let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
                                           generation: "1", scope: isFull))
     let prov = parseJson(readFile(
@@ -2760,7 +2857,7 @@ proc retiredSubject(format: string, outcome = "not-first-in-block",
     "provenance": {"kind": "live-capture", "chain": "aztec-testnet",
                    "label": "t", "endpoint": "http://x", "capturedAt": "2026-12-19",
                    "nodeVersion": "5.2.0", "runtimeCommit": "deadbeefdeadbeef",
-                   "recorder": {"id": "some-recorder", "traceSchema": "some-schema/1"},
+                   "recorder": {"id": "aztec-avm", "traceSchema": "some-schema/1"},
                    "prestateStrategy": "hydrated-from-node"},
     "window": {"tip": 12, "finalized": 10, "replayableFrom": 11,
                "replayableTo": 12, "blocks": 2},
@@ -2874,47 +2971,32 @@ suite "`@4` refuses a `not-first-in-block` row by name; `@1`–`@3` read it whol
   # 1 policy test × 7, 3 refusal arms × 5, 3 controls × 3, the held capture × 3.
   expectCount(7 + 3 * 5 + 3 * 3 + 3)
 
+
 # ───────────────────────────────────────────────────────────────────────────
-# SOURCE IS SHOWN ONLY FOR A CLASS RESOLVED FROM A PINNED RELEASE OF THE PROTOCOL
-# CONTRACTS PACKAGE (tools/chain/source-display.json).
+# SOURCE IS SHOWN ONLY FOR A CLASS WHOSE RECORDS STATE A LISTED PINNED RELEASE
+# (tools/chain/source-display.json, Source-Resolution.md §4.4).
 #
 # A chain binds the bytecode it ran, and a resolved artifact is proved against that
 # bytecode, its artifact hash and its class id. Until a rebuild can tie its source text
-# and debug information to the code, they are
-# shown only when the artifact came from a release of the package the recorder's own
-# lockfile pins: the provider must name that package and one exact version. Any other
-# provider — an explorer, an upload, a version range or tag, or none at all — gets the
-# bytecode-level view: no source bundle, no source positions.
+# and debug information to the code, they are shown
+# only for a class whose artifact entry AND source bundle both state
+# `binding: "pinned-package"` with a pin `{name, version, integrity}` that is exactly
+# one release the table lists. The provider string is descriptive: it must name the
+# pinned release, and alone it admits nothing.
 #
 # THE SUBJECT IS THE COMMITTED `aztec-testnet-frames` CAPTURE, whose one positioned
-# transaction carries the 32 real FeeJuice files from
-# `npm:@aztec/protocol-contracts@5.3.0-nightly.20260819`. Each case edits only the
-# provider string, in the bundle and in the row's artifact entry, which is the one
-# thing the rule reads.
+# transaction carries the 32 real FeeJuice files. That capture was written by a
+# runtime that states no binding, so AS COMMITTED it is shown at the bytecode level;
+# each case below edits only the records the rule reads (binding, pin, origin), or
+# one sidecar where the case is about that sidecar.
 #
 # NO MOCKS: the real `ingestSnapshot` and the real validator, over the real capture,
-# on a real temporary directory.
+# on a real temporary directory. The binding records a case writes are the shape the
+# runtime that states them writes (aztec-avm-runtime `replay/src/artifact_resolution.ts`
+# `sourceBundlesFor` and the `--json` report of `replay_settled_transaction.mjs`), and
+# the two pins are the ones `tools/chain/source-display.json` records from the pinned
+# runtimes' lockfiles.
 
-const
-  ShownClass = "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4"
-  ShownChain = "aztec-testnet-frames"
-
-proc withProvider(dir: string, provider: string, present = true) =
-  ## Set the class's provider, in the bundle and in the row's artifact entry, or drop it.
-  let sp = dir / "sources" / (PositionedTx & ".json")
-  var doc = parseJson(readFile(sp))
-  for b in doc["bundles"]:
-    if b{"codeHash"}.getStr != ShownClass: continue
-    if present: b["origin"] = %provider else: b.delete("origin")
-  writeFile(sp, $doc)
-  let snapPath = dir / "snapshot.json"
-  var snap = parseJson(readFile(snapPath))
-  for t in snap["transactions"]:
-    if t{"txHash"}.getStr != PositionedTx: continue
-    for a in t["artifacts"]:
-      if a{"contractClassId"}.getStr != ShownClass: continue
-      if present: a["origin"] = %provider else: a.delete("origin")
-  writeFile(snapPath, pretty(snap, 1))
 
 type ShownRun = object
   ok: bool
@@ -2943,19 +3025,31 @@ proc shownManifest(outDir: string): tuple[m: JsonNode, dir: string] =
     if m{"tx"}.getStr == PositionedTx: return (m, path.parentDir)
   (nil, "")
 
-proc shownArtifact(outDir: string): JsonNode =
+proc shownTxPath(outDir: string): string =
   for path in walkDirRec(outDir / "d" / ShownChain / "tx"):
-    if path.extractFilename != PositionedTx & ".json": continue
-    let arts = parseJson(readFile(path)){"native"}{"replay"}{"artifacts"}
-    if arts == nil or arts.kind != JArray: return nil
-    for a in arts:
-      if a{"contractClassId"}.getStr == ShownClass: return a
+    if path.extractFilename == PositionedTx & ".json": return path
+  ""
+
+proc shownArtifact(outDir: string): JsonNode =
+  let p = shownTxPath(outDir)
+  if p.len == 0: return nil
+  let arts = parseJson(readFile(p)){"native"}{"replay"}{"artifacts"}
+  if arts == nil or arts.kind != JArray: return nil
+  for a in arts:
+    if a{"contractClassId"}.getStr == ShownClass: return a
   nil
 
 proc sourceFindings(outDir: string): seq[string] =
+  ## Every validator finding about this chain's source display: the bundle objects,
+  ## the decision, and the positions and frames beside the manifest.
   for f in validateTreeFindings(outDir):
-    if ("src/" & ShownChain & "/" & ShownClass) in f.context or ShownClass in f.message:
+    if ("src/" & ShownChain & "/") in f.context or ShownClass in f.message or
+       "positions.json" in f.context or "calltrace.json" in f.context or
+       "sourceLevel" in f.message:
       result.add f.errorLine
+
+proc frameText(mdir: string): string =
+  if fileExists(mdir / "calltrace.json"): readFile(mdir / "calltrace.json") else: ""
 
 template expectShown(r: ShownRun, shown: bool) =
   if not r.ok: checkpoint("refused: " & r.said)
@@ -2966,163 +3060,912 @@ template expectShown(r: ShownRun, shown: bool) =
   ck m != nil and fileExists(mdir / "positions.json") == shown
   # The manifest names only the languages of the bundles it points at.
   ck m != nil and (m["execution"]["languages"].len > 0) == shown
+  # The call frames carry the class's function names only when it is shown.
+  ck ("FeeJuice::public_dispatch" in frameText(mdir)) == shown
+  ck (BytecodeFrameName in frameText(mdir)) == not shown
   let a = shownArtifact(r.outDir)
   # The class still resolved at the bytecode level either way.
   ck a != nil and a{"resolved"}.getBool
-  ck a != nil and a{"sourceShown"}.getBool == shown
+  # THE DECISION IS THE POINTER (Static-Site-Architecture.md §2.1a): the transaction
+  # object carries no display decision, shown or not.
+  ck a != nil and not a.hasKey("sourceShown") and not a.hasKey("binding") and
+     not a.hasKey("pin")
 
-suite "source is shown only for a class resolved from a pinned protocol contracts release":
+suite "source is shown only for a class whose records state a listed pinned release":
   asserted = 0
 
-  for provider in ["npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice",
-                   "npm:@aztec-labs/protocol-contracts@6.0.0 FeeJuice",
-                   "npm:@aztec/protocol-contracts@5.2.0"]:
-    let p = provider
-    test "CONTROL: " & provider & " is shown, and the tree validates":
-      let r = ingestWith("ok", proc (d: string) = withProvider(d, p))
-      defer: removeDir r.outDir
-      expectShown(r, true)
-      let found = sourceFindings(r.outDir)
-      if found.len > 0: checkpoint(found.join("\n"))
-      ck found.len == 0
+  test "CONTROL: pinned-package with the 5.3.0-nightly pin is shown, and the tree validates":
+    let r = ingestWith("ok53", proc (d: string) = bindPinned(d))
+    defer: removeDir r.outDir
+    expectShown(r, true)
+    let found = sourceFindings(r.outDir)
+    if found.len > 0: checkpoint(found.join("\n"))
+    ck found.len == 0
 
-  for provider in ["aztecscan:https://api.testnet.aztecscan.xyz/l2/artifacts/0x1a57 FeeJuice",
-                   "upload FeeJuice",
-                   "npm:@aztec/protocol-contracts@^5.3.0 FeeJuice",
-                   "npm:@aztec/protocol-contracts@~5.3.0 FeeJuice",
-                   "npm:@aztec/protocol-contracts@5.3.x FeeJuice",
-                   "npm:@aztec/protocol-contracts@latest FeeJuice",
-                   "npm:@aztec/protocol-contracts@ FeeJuice",
-                   "npm:@aztec/protocol-contracts FeeJuice",
-                   "npm:@aztec/protocol-contracts@>=5.3.0 FeeJuice",
-                   "npm:@aztec/protocol-contracts@5.3.0||6.0.0 FeeJuice",
-                   "npm:@aztec/protocol-contracts-fork@5.3.0 FeeJuice",
-                   "npm:@someone/protocol-contracts@5.3.0 FeeJuice",
-                   "  npm:@aztec/protocol-contracts@5.3.0 FeeJuice",
-                   ""]:
-    let p = provider
-    test "provider '" & provider & "' gets the bytecode-level view":
-      let r = ingestWith("no", proc (d: string) = withProvider(d, p))
+  test "CONTROL: pinned-package with the 6.0.0 pin is shown, and the tree validates":
+    let r = ingestWith("ok60", proc (d: string) =
+      bindBoth(d, "pinned-package", Pin60, Origin60))
+    defer: removeDir r.outDir
+    expectShown(r, true)
+    ck sourceFindings(r.outDir).len == 0
+
+  test "the committed capture, which states no binding, is shown at the bytecode level":
+    let r = ingestWith("asis", proc (d: string) = discard)
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck sourceFindings(r.outDir).len == 0
+
+  # THE CASES THAT MUST NOT BE SHOWN. Each states its records consistently on both
+  # sides, so the capture ingests and the class decision alone withholds it.
+  let withheldCases: seq[tuple[name, binding: string, pin: JsonNode, origin, refusal: string]] = @[
+    ("the SAME provider string with binding unbound", "unbound", nil, Origin53, ""),
+    ("the same provider string and no binding at all", "", nil, Origin53, ""),
+    ("pinned-package with no pin", "pinned-package", nil, Origin53, ""),
+    ("pinned-package with a debug-conflict refusal", "pinned-package", Pin53, Origin53,
+     "debug-conflict"),
+    ("rebuilt, with no rebuild record", "rebuilt", Pin53, Origin53, ""),
+    ("a version the table does not list",
+     "pinned-package", pinJson("@aztec/protocol-contracts", "5.2.0", Pin53["integrity"].getStr),
+     "npm:@aztec/protocol-contracts@5.2.0 FeeJuice", ""),
+    ("a listed version with a different integrity",
+     "pinned-package", pinJson("@aztec/protocol-contracts", "5.3.0-nightly.20260819",
+       "sha512-" & "A".repeat(86) & "=="), Origin53, ""),
+    ("an integrity that is not one full sha512 (truncated)",
+     "pinned-package", pinJson("@aztec/protocol-contracts", "5.3.0-nightly.20260819",
+       Pin53["integrity"].getStr[0 ..< 60]), Origin53, ""),
+    ("an integrity that is a sha384",
+     "pinned-package", pinJson("@aztec/protocol-contracts", "5.3.0-nightly.20260819",
+       "sha384-" & "A".repeat(64)), Origin53, ""),
+    ("a package the table does not list",
+     "pinned-package", pinJson("@someone/protocol-contracts", "5.3.0-nightly.20260819",
+       Pin53["integrity"].getStr), "npm:@someone/protocol-contracts@5.3.0-nightly.20260819 FeeJuice", ""),
+    ("a listed pin whose origin names another release", "pinned-package", Pin53, Origin60, ""),
+    ("a listed pin whose origin is an explorer's", "pinned-package", Pin53,
+     "aztecscan:https://api.testnet.aztecscan.xyz/l2/artifacts/0x1a57 FeeJuice", ""),
+  ]
+  for c in withheldCases:
+    let cc = c
+    test cc.name & " is shown at the bytecode level":
+      let r = ingestWith("no", proc (d: string) =
+        bindBoth(d, cc.binding, cc.pin, cc.origin, cc.refusal))
       defer: removeDir r.outDir
       expectShown(r, false)
 
-  test "a class with no provider gets the bytecode-level view":
-    let r = ingestWith("none", proc (d: string) = withProvider(d, "", present = false))
-    defer: removeDir r.outDir
-    expectShown(r, false)
-
-  test "the validator refuses a published bundle whose provider is not a pinned release":
-    let r = ingestWith("v", proc (d: string) = discard)
-    defer: removeDir r.outDir
-    ck r.ok
-    ck sourceFindings(r.outDir).len == 0
-    let cur = parseJson(readFile(shownBundleDir(r.outDir) / "current.json"))
-    let rel = cur["bundle"].getStr
-    var b = parseJson(readFile(r.outDir / rel))
-    b["provider"] = %"aztecscan FeeJuice"
-    writeFile(r.outDir / rel, b.pretty & "\n")
-    let found = sourceFindings(r.outDir)
-    if found.len == 0: checkpoint("the validator accepted it")
-    ck found.len > 0
-
   test "assertion count":
-    # 3 controls x (7 + 1), 15 withheld cases x 7, the validator arm's 3.
-    expectCount(3 * 8 + 15 * 7 + 3)
+    # `expectShown` is 9 assertions. 2 controls x (9 + the validator's 1), the
+    # committed capture's 9 + 1, and 12 withheld cases x 9.
+    expectCount(2 * 10 + 10 + 12 * 9)
 
-# THE PROVIDER PARSER ON ITS OWN, over the edges the ingest cases above do not reach,
-# and the two review findings that came with it: a step placed in a withheld bundle's
-# file is published unpositioned when another bundle of the same row is published, and
-# a generation's own `synthetic` declaration does not exempt a non-fixture provider.
-suite "the pinned-release rule: parser edges, the mixed row, and the synthetic exemption":
+suite "the class decision is one decision: scope, agreement, positions, frames, manifest":
   asserted = 0
 
-  test "the provider parser admits one exact version and at most one identifier":
-    for p in ["npm:@aztec/protocol-contracts@5.3.0",
-              "npm:@aztec/protocol-contracts@5.3.0 FeeJuice",
-              "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice",
-              "npm:@aztec/protocol-contracts@5.0.0-rc.2+build.7 Auth_Registry2",
-              "npm:@aztec-labs/protocol-contracts@0.0.1"]:
-      checkpoint(p)
-      ck sourceDisplayAdmits(p)
-    for p in ["npm:@aztec/protocol-contracts@5.3.0 FeeJuice extra",
-              "npm:@aztec/protocol-contracts@5.3.0  FeeJuice",
-              "npm:@aztec/protocol-contracts@5.3.0 ",
-              "npm:@aztec/protocol-contracts@5.3.0 Fee@Juice",
-              "npm:@aztec/protocol-contracts@5.3.0 Fee-Juice",
-              "npm:@aztec/protocol-contracts@5.3.0 9Fee",
-              "npm:@aztec/protocol-contracts@5.3.0\tFeeJuice",
-              "npm:@aztec/protocol-contracts@5.3.0\nFeeJuice",
-              "npm:@aztec/protocol-contracts@5.3.0 npm:@x/y@1.0.0",
-              "npm:@aztec/protocol-contracts@05.3.0",
-              "npm:@aztec/protocol-contracts@5.3",
-              "npm:@aztec/protocol-contracts@5.3.0.1",
-              "npm:@aztec/protocol-contracts@5.3.0-",
-              "npm:@aztec/protocol-contracts@5.3.0-01",
-              "npm:@aztec/protocol-contracts@5.3.0+",
-              "npm:@aztec/protocol-contracts@5.3.0-rc..1",
-              "npm:@aztec/protocol-contracts@*",
-              "npm:@aztec/protocol-contracts@5.3.0 - 6.0.0",
-              "npm:@aztec/protocol-contracts@v5.3.0",
-              "NPM:@aztec/protocol-contracts@5.3.0",
-              "x npm:@aztec/protocol-contracts@5.3.0"]:
-      checkpoint(p)
-      ck not sourceDisplayAdmits(p)
-
-  test "a withheld bundle's steps are published unpositioned beside a published bundle":
-    const Other = "0x" & "22".repeat(32)
-    let r = ingestWith("mixed", proc (d: string) =
-      withProvider(d, "aztecscan:https://example.invalid/0x1a57 FeeJuice")
-      let sp = d / "sources" / (PositionedTx & ".json")
-      var doc = parseJson(readFile(sp))
-      doc["bundles"].add %*{"codeHash": Other,
-                            "origin": "npm:@aztec/protocol-contracts@5.3.0 Router",
-                            "files": {"/build/router/src/main.nr": "fn main() {}"},
-                            "language": "noir"}
-      writeFile(sp, $doc))
+  test "F1: a judged chain's capture from a recorder the table does not list is refused":
+    let r = ingestWith("rec", proc (d: string) =
+      bindPinned(d)
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      snap["provenance"]["recorder"]["id"] = %"another-recorder"
+      writeFile(d / "snapshot.json", pretty(snap, 1)))
     defer: removeDir r.outDir
-    if not r.ok: checkpoint("refused: " & r.said)
+    ck not r.ok
+    ck cite("S5-SOURCE-RECORDER-KNOWN") in r.said
+    ck not dirExists(r.outDir / "src")
+
+  test "F1: the chain slug alone judges a capture, with no instruction set stated anywhere":
+    # The capture states no `vm` and its listings no `isa`, and its recorder is not
+    # listed, so only the `aztec` chain prefix can bring it into scope; without that
+    # arm it would publish FeeJuice's source past a recorder the table does not know.
+    let r = ingestWith("recslug", proc (d: string) =
+      bindPinned(d)
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      snap["provenance"]["recorder"]["id"] = %"another-recorder"
+      writeFile(d / "snapshot.json", pretty(snap, 1))
+      for f in walkDir(d / "instructions"):
+        var ins = parseJson(readFile(f.path))
+        if ins.hasKey("isa"): ins.delete("isa")
+        writeFile(f.path, $ins))
+    defer: removeDir r.outDir
+    ck not r.ok
+    ck cite("S5-SOURCE-RECORDER-KNOWN") in r.said
+
+  test "F1: an unknown recorder on another slug is still judged by its listings' instruction set":
+    let r = ingestWith("recisa", proc (d: string) =
+      bindPinned(d)
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      snap["provenance"]["recorder"]["id"] = %"another-recorder"
+      snap["provenance"]["chain"] = %"plain-test-chain"
+      writeFile(d / "snapshot.json", pretty(snap, 1)))
+    defer: removeDir r.outDir
+    ck not r.ok
+    ck cite("S5-SOURCE-RECORDER-KNOWN") in r.said
+
+  test "F1 CONTROL: with nothing that names a judged chain, the rule does not apply":
+    let r = ingestWith("recout", proc (d: string) =
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      snap["provenance"]["recorder"]["id"] = %"another-recorder"
+      snap["provenance"]["chain"] = %"plain-test-chain"
+      writeFile(d / "snapshot.json", pretty(snap, 1))
+      for f in walkDir(d / "instructions"):
+        var ins = parseJson(readFile(f.path))
+        if ins.hasKey("isa"): ins.delete("isa")
+        writeFile(f.path, $ins))
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
     ck r.ok
-    ck not dirExists(shownBundleDir(r.outDir))
+    # Outside the scope the committed capture's bundle is published as before.
+    ck dirExists(r.outDir / "src" / "plain-test-chain" / ShownClass)
+
+  for side in ["bundle", "entry"]:
+    let s0 = side
+    for what in ["binding", "pin", "origin"]:
+      let w = what
+      test "(b) the artifact entry and the bundle disagreeing on " & w & " (" & s0 &
+           " edited) is refused":
+        let r = ingestWith("agree", proc (d: string) =
+          bindPinned(d)
+          let edit = proc (n: JsonNode) =
+            case w
+            of "binding": n["binding"] = %"unbound"
+            of "pin": n["pin"] = Pin60.copy
+            else: n["origin"] = %(Origin53 & "X")
+          if s0 == "bundle": editBundle(d, edit) else: editArtifact(d, edit))
+        defer: removeDir r.outDir
+        ck not r.ok
+        ck cite("S5-SOURCE-BINDING-AGREE") in r.said
+
+  test "(b) a malformed pin is refused, not read as none":
+    let r = ingestWith("malformed", proc (d: string) =
+      bindPinned(d)
+      editBundle(d, proc (b: JsonNode) = b["pin"] = %"sha512-xyz")
+      editArtifact(d, proc (a: JsonNode) = a["pin"] = %"sha512-xyz"))
+    defer: removeDir r.outDir
+    ck not r.ok
+    ck cite("S5-SOURCE-BINDING-AGREE") in r.said
+
+  test "F2: positions with no sources file publish no positions (bound or not)":
+    for bound in [true, false]:
+      let b0 = bound
+      let r = ingestWith("nosrc", proc (d: string) =
+        if b0: bindPinned(d)
+        removeFile d / "sources" / (PositionedTx & ".json"))
+      defer: removeDir r.outDir
+      if not r.ok: checkpoint(r.said)
+      ck r.ok
+      let (m, mdir) = shownManifest(r.outDir)
+      ck m != nil and not fileExists(mdir / "positions.json")
+      ck m != nil and m["sourceBundles"].len == 0
+      ck sourceFindings(r.outDir).len == 0
+
+  test "F2: a step outside its file is published unpositioned, never clamped":
+    var outOfRange: seq[int]
+    let r = ingestWith("bounds", proc (d: string) =
+      bindPinned(d)
+      let pp = d / "positions" / (PositionedTx & ".json")
+      var pos = parseJson(readFile(pp))
+      var n = 0
+      for i in 0 ..< pos["pathId"].len:
+        if pos["pathId"][i].kind != JInt: continue
+        if n == 0: pos["line"].elems[i] = %99999
+        elif n == 1: pos["column"].elems[i] = %99999
+        elif n == 2: pos["line"].elems[i] = %0
+        else: break
+        outOfRange.add i
+        inc n
+      writeFile(pp, $pos))
+    defer: removeDir r.outDir
+    ck r.ok
     let (m, mdir) = shownManifest(r.outDir)
-    ck m != nil and not m["sourceBundles"].hasKey(ShownClass)
-    ck m != nil and m["sourceBundles"].hasKey(Other)
+    ck outOfRange.len == 3
     ck fileExists(mdir / "positions.json")
     if fileExists(mdir / "positions.json"):
       let pos = parseJson(readFile(mdir / "positions.json"))
-      # Every step of this capture was placed in a FeeJuice file, so none is left.
-      ck pos["pathId"].getElems.allIt(it.kind == JNull)
-      ck pos["line"].getElems.allIt(it.kind == JNull)
-      ck pos["positioned"].getInt == 0
-      ck pos["pathId"].len == pos["steps"].getInt
+      for i in outOfRange:
+        ck pos["pathId"][i].kind == JNull and pos["line"][i].kind == JNull
+      # Every other step the capture placed keeps its place.
+      ck pos["positioned"].getInt == 86 - 3
+    ck m != nil and not m["execution"]["sourceLevel"].getBool
     ck sourceFindings(r.outDir).len == 0
 
-  test "a live tree that declares itself synthetic is still refused a non-pinned bundle":
-    let r = ingestWith("syn", proc (d: string) = discard)
+  test "MIXED: a published file's steps keep their positions; a withheld file's do not":
+    # A second class whose bundle is withheld (unbound), with one of its files placed by
+    # three steps of the stream. FeeJuice is bound and published.
+    const Other = "0x" & "22".repeat(32)
+    const OtherAddress = "0x" & "33".repeat(32)
+    const OtherPath = "/build/other/src/main.nr"
+    var moved: seq[int]
+    let r = ingestWith("mixed", proc (d: string) =
+      bindPinned(d)
+      let sp = d / "sources" / (PositionedTx & ".json")
+      var doc = parseJson(readFile(sp))
+      doc["bundles"].add %*{"codeHash": Other, "origin": "aztecscan Other",
+                            "binding": "unbound",
+                            "files": {OtherPath: "fn main() {\n  x\n}\n"},
+                            "language": "noir"}
+      writeFile(sp, $doc)
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      for t in snap["transactions"]:
+        if t{"txHash"}.getStr != PositionedTx: continue
+        t["artifacts"].add %*{"address": OtherAddress, "contractClassId": Other,
+                              "resolved": true, "origin": "aztecscan Other",
+                              "binding": "unbound", "bindingRefusal": nil, "pin": nil}
+      writeFile(d / "snapshot.json", pretty(snap, 1))
+      let pp = d / "positions" / (PositionedTx & ".json")
+      var pos = parseJson(readFile(pp))
+      pos["paths"].add %OtherPath
+      let otherId = pos["paths"].len - 1
+      for i in 0 ..< pos["pathId"].len:
+        if pos["pathId"][i].kind == JNull and moved.len < 3:
+          pos["pathId"].elems[i] = %otherId
+          pos["line"].elems[i] = %1
+          pos["column"].elems[i] = %1
+          moved.add i
+      pos["positioned"] = %(pos["positioned"].getInt + moved.len)
+      writeFile(pp, $pos))
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    ck r.ok
+    ck dirExists(shownBundleDir(r.outDir))
+    ck not dirExists(r.outDir / "src" / ShownChain / Other)
+    let (m, mdir) = shownManifest(r.outDir)
+    ck m != nil and m["sourceBundles"].hasKey(ShownClass)
+    ck m != nil and not m["sourceBundles"].hasKey(Other)
+    ck fileExists(mdir / "positions.json")
+    if fileExists(mdir / "positions.json"):
+      let pos = parseJson(readFile(mdir / "positions.json"))
+      # THE MUTANT THAT NULLS EVERY STEP DIES HERE: FeeJuice's 86 steps keep theirs.
+      ck pos["positioned"].getInt == 86
+      ck pos["pathId"].getElems.countIt(it.kind == JInt) == 86
+      for i in moved: ck pos["pathId"][i].kind == JNull
+      # F4: the withheld file's path is not published at all.
+      ck OtherPath notin $pos["paths"]
+      ck pos["pathId"].len == pos["steps"].getInt
+    # F5: a withheld bundle means the manifest does not claim source level.
+    ck m != nil and not m["execution"]["sourceLevel"].getBool
+    ck sourceFindings(r.outDir).len == 0
+
+  test "F5: a capture that measured source level claims it only while nothing is withheld":
+    for bound in [true, false]:
+      let b0 = bound
+      let r = ingestWith("sl", proc (d: string) =
+        if b0: bindPinned(d)
+        var snap = parseJson(readFile(d / "snapshot.json"))
+        for t in snap["transactions"]:
+          if t{"txHash"}.getStr != PositionedTx: continue
+          t["recording"]["sourceLevel"] = %true
+          # Only FeeJuice ran, as far as the records say: the second context's class,
+          # which resolved nothing, would itself withhold the claim.
+          var kept = newJArray()
+          for a in t["artifacts"]:
+            if a{"contractClassId"}.getStr == ShownClass: kept.add a
+          t["artifacts"] = kept
+        writeFile(d / "snapshot.json", pretty(snap, 1)))
+      defer: removeDir r.outDir
+      if not r.ok: checkpoint(r.said)
+      ck r.ok
+      let (m, _) = shownManifest(r.outDir)
+      ck m != nil and m["execution"]["sourceLevel"].getBool == b0
+      ck sourceFindings(r.outDir).len == 0
+
+  test "(a) the call frames of a class that is not shown carry no debug-derived name, path or line":
+    let r = ingestWith("frames", proc (d: string) = discard)
+    defer: removeDir r.outDir
+    let (m, mdir) = shownManifest(r.outDir)
+    ck fileExists(mdir / "calltrace.json")
+    let cf = parseJson(readFile(mdir / "calltrace.json"))
+    var stripped = 0
+    var folded = 0
+    for f in cf["frame"]:
+      if f{"foldedBy"}.getStr("").len > 0: inc folded
+      if f{"contractAddress"}.getStr == ShownAddress and f{"name"}.getStr == BytecodeFrameName:
+        inc stripped
+        ck f["path"].kind == JNull and f["line"].kind == JNull
+    ck stripped > 0
+    # The frame count, which the manifest also states, is unchanged, and the fold
+    # summary agrees with the rows that remain.
+    ck cf["frame"].len == cf["frames"].getInt
+    ck m != nil and cf["frames"].getInt == m["execution"]["frames"].getInt + 1
+    ck cf["foldedFrames"].getInt == folded
+    ck "/fee_juice_contract/" notin $cf
+    ck sourceFindings(r.outDir).len == 0
+
+  test "an unresolved class the transaction also executed withholds the sourceLevel claim":
+    let r = ingestWith("sl-other", proc (d: string) =
+      bindPinned(d)
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      for t in snap["transactions"]:
+        if t{"txHash"}.getStr == PositionedTx: t["recording"]["sourceLevel"] = %true
+      writeFile(d / "snapshot.json", pretty(snap, 1)))
     defer: removeDir r.outDir
     ck r.ok
-    let cur = parseJson(readFile(shownBundleDir(r.outDir) / "current.json"))
-    let rel = cur["bundle"].getStr
-    var b = parseJson(readFile(r.outDir / rel))
+    let (m, _) = shownManifest(r.outDir)
+    ck m != nil and not m["execution"]["sourceLevel"].getBool
+    ck sourceFindings(r.outDir).len == 0
+
+  test "a withheld class's step at a path a shown class publishes loses its position":
+    # Step 200 ran in the second context (class 0x18e7…, which resolved nothing). It
+    # is placed at `std/cmp.nr`, which FeeJuice's bundle publishes; keyed by path
+    # alone it would keep that position and mark FeeJuice's text.
+    let r = ingestWith("poscls", proc (d: string) =
+      bindPinned(d)
+      let pp = d / "positions" / (PositionedTx & ".json")
+      var pos = parseJson(readFile(pp))
+      var cmpId = -1
+      for i, q in pos["paths"].getElems:
+        if q.getStr == "std/cmp.nr": cmpId = i
+      doAssert cmpId >= 0
+      pos["pathId"].elems[200] = %cmpId
+      pos["line"].elems[200] = %1
+      pos["column"].elems[200] = %1
+      pos["positioned"] = %(pos["positioned"].getInt + 1)
+      writeFile(pp, $pos))
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    ck r.ok
+    let (_, mdir) = shownManifest(r.outDir)
+    let pos = parseJson(readFile(mdir / "positions.json"))
+    ck pos["pathId"][200].kind == JNull
+    # FeeJuice's own 86 steps keep theirs.
+    ck pos["positioned"].getInt == 86
+    ck sourceFindings(r.outDir).len == 0
+
+  test "(a) a frame with a debug-derived NAME and no path or line is stripped too":
+    let r = ingestWith("fname", proc (d: string) =
+      let cp = d / "calltrace" / (PositionedTx & ".json")
+      var cf = parseJson(readFile(cp))
+      for f in cf["frame"]:
+        if f{"name"}.getStr == "FeeJuice::public_dispatch":
+          f["path"] = newJNull()
+          f["line"] = newJNull()
+      writeFile(cp, $cf))
+    defer: removeDir r.outDir
+    ck r.ok
+    let (_, mdir) = shownManifest(r.outDir)
+    ck "FeeJuice::public_dispatch" notin frameText(mdir)
+    ck sourceFindings(r.outDir).len == 0
+
+  test "assertion count":
+    # F1 3 + 2 + 2; (b) 6 disagreements x 2 + the malformed pin's 2; F2 without a
+    # sources file 2 x 4; out of range 6 + 3 steps; the mixed row 12 + 3 moved steps;
+    # F5 2 x 3; (a) 7 + one per stripped frame, and the committed capture's FeeJuice
+    # execution opens 44 frames that name a path or a line.
+    # The three cases after it: the unresolved class 3, the class-keyed position 4,
+    # the name-only frame 3.
+    expectCount(9 + (6 * 2 + 2) + 2 * 4 + (6 + 3) + (12 + 3) + 2 * 3 + (7 + 44) +
+                3 + 4 + 3)
+
+suite "the validator judges every published source object against the decision":
+  asserted = 0
+
+  proc boundTree(tag: string): string =
+    let r = ingestWith(tag, proc (d: string) = bindPinned(d))
+    doAssert r.ok, r.said
+    r.outDir
+
+  proc publishedBundlePath(outDir: string): string =
+    let cur = parseJson(readFile(shownBundleDir(outDir) / "current.json"))
+    outDir / cur["bundle"].getStr
+
+  test "F6: an older bundle object no manifest points at is still judged":
+    let outDir = boundTree("v-old")
+    defer: removeDir outDir
+    ck sourceFindings(outDir).len == 0
+    var b = parseJson(readFile(publishedBundlePath(outDir)))
     b["provider"] = %"aztecscan FeeJuice"
-    writeFile(r.outDir / rel, b.pretty & "\n")
+    b["debug"].delete("binding")
+    b["debug"].delete("pin")
+    writeFile(shownBundleDir(outDir) / "0000older.json", b.pretty & "\n")
+    let found = sourceFindings(outDir)
+    if found.len == 0: checkpoint("the validator accepted it")
+    ck found.anyIt("0000older.json" in it)
+
+  test "(c) a published bundle whose pin is not listed is refused":
+    let outDir = boundTree("v-pin")
+    defer: removeDir outDir
+    let p = publishedBundlePath(outDir)
+    var b = parseJson(readFile(p))
+    b["debug"]["pin"]["integrity"] = %("sha512-" & "B".repeat(86) & "==")
+    writeFile(p, b.pretty & "\n")
+    ck sourceFindings(outDir).len > 0
+
+  test "(b) a bundle recommended for a class whose pointer is absent is refused":
+    let outDir = boundTree("v-nopointer")
+    defer: removeDir outDir
+    removeFile shownBundleDir(outDir) / "current.json"
+    let found = sourceFindings(outDir)
+    if found.len == 0: checkpoint("the validator accepted it")
+    ck found.anyIt("current.json" in it and ShownClass in it)
+
+  test "(b) the decision is read from the pointer alone, never from the transaction object":
+    # A transaction object that states a display decision is not read: marking the
+    # class withheld there changes nothing, and marking it shown on an unbound tree
+    # admits nothing.
+    let outDir = boundTree("v-txonly")
+    defer: removeDir outDir
+    let tp = shownTxPath(outDir)
+    var tx = parseJson(readFile(tp))
+    for a in tx["native"]["replay"]["artifacts"]:
+      if a{"contractClassId"}.getStr == ShownClass:
+        a["sourceShown"] = %false
+        a["binding"] = %"unbound"
+    writeFile(tp, tx.pretty & "\n")
+    let found = sourceFindings(outDir)
+    if found.len > 0: checkpoint(found.join("\n"))
+    ck found.len == 0
+    # …and a pointer whose bundle states no binding withholds the class whatever the
+    # transaction object says.
+    let cur = parseJson(readFile(shownBundleDir(outDir) / "current.json"))
+    var b = parseJson(readFile(outDir / cur["bundle"].getStr))
+    b["debug"].delete("binding")
+    writeFile(outDir / cur["bundle"].getStr, b.pretty & "\n")
+    for a in tx["native"]["replay"]["artifacts"]:
+      if a{"contractClassId"}.getStr == ShownClass:
+        a["sourceShown"] = %true
+        a["binding"] = %"pinned-package"
+    writeFile(tp, tx.pretty & "\n")
+    ck sourceFindings(outDir).anyIt("that class is shown at the bytecode level" in it)
+
+  test "sourceLevel is claimed only while nothing the transaction executed is withheld":
+    let r = ingestWith("v-sl", proc (d: string) =
+      bindPinned(d)
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      for t in snap["transactions"]:
+        if t{"txHash"}.getStr != PositionedTx: continue
+        t["recording"]["sourceLevel"] = %true
+        # Only FeeJuice ran, as far as the records say: the second context's class is
+        # dropped, so the ingest may claim source level.
+        var kept = newJArray()
+        for a in t["artifacts"]:
+          if a{"contractClassId"}.getStr == ShownClass: kept.add a
+        t["artifacts"] = kept
+      writeFile(d / "snapshot.json", pretty(snap, 1)))
+    defer: removeDir r.outDir
+    doAssert r.ok, r.said
+    let (m, _) = shownManifest(r.outDir)
+    ck m != nil and m["execution"]["sourceLevel"].getBool
+    ck sourceFindings(r.outDir).len == 0
+    # The transaction executed a second class with no pointer: the claim is refused.
+    let tp = shownTxPath(r.outDir)
+    var tx = parseJson(readFile(tp))
+    tx["codeEdges"].add %*{"address": "0x" & "44".repeat(32),
+                           "codeHash": "0x" & "55".repeat(32), "boundAt": "0x00"}
+    writeFile(tp, tx.pretty & "\n")
+    ck sourceFindings(r.outDir).anyIt("claims sourceLevel although class" in it)
+
+  test "F2: a published position outside the published text is refused":
+    let outDir = boundTree("v-pos")
+    defer: removeDir outDir
+    let (_, mdir) = shownManifest(outDir)
+    var pos = parseJson(readFile(mdir / "positions.json"))
+    for i in 0 ..< pos["line"].len:
+      if pos["line"][i].kind == JInt:
+        pos["line"].elems[i] = %99999
+        break
+    writeFile(mdir / "positions.json", pos.pretty & "\n")
+    ck sourceFindings(outDir).anyIt("positions.json" in it)
+
+  test "F2: a published stream with a short column is a finding, not a crash":
+    let outDir = boundTree("v-short")
+    defer: removeDir outDir
+    let (_, mdir) = shownManifest(outDir)
+    var pos = parseJson(readFile(mdir / "positions.json"))
+    pos["column"].elems.setLen(pos["column"].len - 1)
+    writeFile(mdir / "positions.json", pos.pretty & "\n")
+    ck sourceFindings(outDir).anyIt("positions.json" in it)
+
+  test "(a) a published frame with a debug-derived NAME alone, for a class not shown, is refused":
+    let r = ingestWith("v-fname", proc (d: string) = discard)
+    defer: removeDir r.outDir
+    let (_, mdir) = shownManifest(r.outDir)
+    ck sourceFindings(r.outDir).len == 0
+    var cf = parseJson(readFile(mdir / "calltrace.json"))
+    for f in cf["frame"]:
+      if f{"name"}.getStr == BytecodeFrameName:
+        f["name"] = %"FeeJuice::public_dispatch"
+        break
+    writeFile(mdir / "calltrace.json", cf.pretty & "\n")
+    ck sourceFindings(r.outDir).anyIt("calltrace.json" in it)
+
+  test "a withheld class's step at a path a shown class publishes is refused its position":
+    # The second context (steps 108 on) ran class 0x18e7…, which resolved nothing and
+    # has no pointer. One of its steps is placed at `std/cmp.nr`, a file FeeJuice's
+    # bundle publishes: keyed by path alone the step would keep that position.
+    let outDir = boundTree("v-poscls")
+    defer: removeDir outDir
+    ck sourceFindings(outDir).len == 0
+    let (_, mdir) = shownManifest(outDir)
+    var pos = parseJson(readFile(mdir / "positions.json"))
+    var cmpId = -1
+    for i, p in pos["paths"].getElems:
+      if p.getStr == "std/cmp.nr": cmpId = i
+    ck cmpId >= 0
+    pos["pathId"].elems[200] = %cmpId
+    pos["line"].elems[200] = %1
+    pos["column"].elems[200] = %1
+    writeFile(mdir / "positions.json", pos.pretty & "\n")
+    ck sourceFindings(outDir).anyIt("positions.json" in it and "class each step" in it)
+
+  test "(a) a published frame with a path for a class not shown is refused":
+    let r = ingestWith("v-frames", proc (d: string) = discard)
+    defer: removeDir r.outDir
+    let (_, mdir) = shownManifest(r.outDir)
+    var cf = parseJson(readFile(mdir / "calltrace.json"))
+    for f in cf["frame"]:
+      if f{"name"}.getStr == BytecodeFrameName:
+        f["path"] = %"/fee_juice_contract/src/main.nr"
+        break
+    writeFile(mdir / "calltrace.json", cf.pretty & "\n")
+    ck sourceFindings(r.outDir).anyIt("calltrace.json" in it)
+
+  test "a live tree that declares itself synthetic is still refused a non-pinned bundle":
+    let outDir = boundTree("v-syn")
+    defer: removeDir outDir
+    let p = publishedBundlePath(outDir)
+    var b = parseJson(readFile(p))
+    b["provider"] = %"aztecscan FeeJuice"
+    writeFile(p, b.pretty & "\n")
     var edited = 0
-    for path in walkDirRec(r.outDir / "d" / ShownChain / "g"):
+    for path in walkDirRec(outDir / "d" / ShownChain / "g"):
       if path.extractFilename != "summary.json": continue
       var s = parseJson(readFile(path))
       s["provenance"]["kind"] = %"synthetic"
       writeFile(path, s.pretty & "\n")
       inc edited
     ck edited > 0
-    let found = sourceFindings(r.outDir)
-    if found.len == 0: checkpoint("the validator accepted it")
-    ck found.len > 0
-    # CONTROL: the demo generator's own provider on that synthetic generation is exempt.
+    ck sourceFindings(outDir).len > 0
+    # THE DEMO PROVIDER'S NAME ALONE EXEMPTS NOTHING: a bundle that names it and
+    # carries debug information is still judged.
     b["provider"] = %SyntheticFixtureProvider
-    writeFile(r.outDir / rel, b.pretty & "\n")
-    let exempt = sourceFindings(r.outDir)
+    writeFile(p, b.pretty & "\n")
+    ck sourceFindings(outDir).anyIt("src/" & ShownChain in it)
+    # CONTROL: the demo generator's exact shape on that synthetic generation is exempt:
+    # its provider, a `nargo` compiler block and an empty `debug`.
+    b["debug"] = newJObject()
+    b["compiler"] = %*{"name": "nargo", "version": "1.0.0"}
+    writeFile(p, b.pretty & "\n")
+    let exempt = sourceFindings(outDir).filterIt("src/" & ShownChain in it)
     if exempt.len > 0: checkpoint(exempt.join("\n"))
     ck exempt.len == 0
+    # …AND THE EXEMPTION COVERS THE BUNDLE, NOT THE TRANSACTION: a synthetic
+    # generation's frames and positions are still judged against the decision.
+    let (_, mdir) = shownManifest(outDir)
+    var pos = parseJson(readFile(mdir / "positions.json"))
+    var cmpId = -1
+    for i, q in pos["paths"].getElems:
+      if q.getStr == "std/cmp.nr": cmpId = i
+    pos["pathId"].elems[200] = %cmpId
+    pos["line"].elems[200] = %1
+    pos["column"].elems[200] = %1
+    writeFile(mdir / "positions.json", pos.pretty & "\n")
+    ck sourceFindings(outDir).anyIt("positions.json" in it)
 
   test "assertion count":
-    # 5 admitted + 21 refused providers, the mixed row's 10, the synthetic arm's 4.
-    expectCount(5 + 21 + 10 + 4)
+    # F6 2, (c) 1, absent pointer 1, pointer-only 2, sourceLevel 3, frame name 2,
+    # position by class 3, short column / out of range 1 + 1, frame path 1, synthetic 5.
+    expectCount(2 + 1 + 1 + 2 + 3 + 1 + 1 + 2 + 3 + 1 + 5)
+
+suite "source_display and rebuild_records on their own":
+  asserted = 0
+
+  test "originNames admits one exact version and at most one identifier":
+    for p in ["npm:@aztec/protocol-contracts@5.3.0-nightly.20260819",
+              "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice",
+              "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 Auth_Registry2"]:
+      ck originNames(p, "@aztec/protocol-contracts", "5.3.0-nightly.20260819")
+    for p in ["npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice extra",
+              "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819  FeeJuice",
+              "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 ",
+              "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 Fee-Juice",
+              "npm:@aztec/protocol-contracts@5.3.0-nightly.202608191",
+              "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819\tFeeJuice",
+              "NPM:@aztec/protocol-contracts@5.3.0-nightly.20260819",
+              "x npm:@aztec/protocol-contracts@5.3.0-nightly.20260819",
+              "npm:@aztec/protocol-contracts-fork@5.3.0-nightly.20260819"]:
+      checkpoint(p)
+      ck not originNames(p, "@aztec/protocol-contracts", "5.3.0-nightly.20260819")
+    ck not originNames("npm:@x/y@^1.0.0", "@x/y", "^1.0.0")
+
+  test "isExactVersion and isFullSha512Integrity":
+    for v in ["5.3.0", "5.0.0-rc.2+build.7", "0.0.1"]: ck isExactVersion(v)
+    for v in ["05.3.0", "5.3", "5.3.0.1", "5.3.0-", "5.3.0-01", "5.3.0+", "*", "^5.3.0",
+              "latest", ""]:
+      ck not isExactVersion(v)
+    ck isFullSha512Integrity(Pin53["integrity"].getStr)
+    ck not isFullSha512Integrity(Pin53["integrity"].getStr[0 ..< 90])
+    ck not isFullSha512Integrity("sha512-" & "A".repeat(86) & "=A")
+    ck not isFullSha512Integrity("sha512-" & "A".repeat(85) & "!==")
+
+  test "the table lists the two releases the pinned runtimes' lockfiles record":
+    let rels = allowedReleases()
+    ck rels.len == 2
+    ck rels.anyIt(it.name == "@aztec/protocol-contracts" and
+                  it.version == "5.3.0-nightly.20260819" and
+                  it.integrity == Pin53["integrity"].getStr)
+    ck rels.anyIt(it.name == "@aztec-labs/protocol-contracts" and it.version == "6.0.0" and
+                  it.integrity == Pin60["integrity"].getStr)
+
+  test "sha256 matches the FIPS 180-4 vectors":
+    ck sha256Hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    ck sha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    ck sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") ==
+       "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    ck sha256Hex("a".repeat(1_000)) ==
+       "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+
+  test "a rebuild record is read only through its list, and only when its digest matches":
+    let d = tempOut("rebuild")
+    defer: removeDir d
+    createDir d / "rebuild" / "x"
+    let body = """{"units": {}}"""
+    writeFile(d / "rebuild" / "x" / "good.json", body)
+    writeFile(d / "rebuild" / "x" / "unlisted.json", body)
+    writeFile(d / "outside.json", body)
+    let list = %*[
+      {"unit": "a::m", "path": "rebuild/x/good.json", "sha256": sha256Hex(body)},
+      {"unit": "a::n", "path": "rebuild/x/good.json", "sha256": sha256Hex(body & " ")},
+      {"unit": "a::o", "path": "rebuild/x/missing.json", "sha256": sha256Hex(body)},
+      {"unit": "a::p", "path": "../outside.json", "sha256": sha256Hex(body)},
+      {"unit": "", "path": "rebuild/x/good.json", "sha256": sha256Hex(body)}]
+    let got = readRebuildRecords(d / "rebuild" / "..", list)
+    ck got.len == 5
+    ck got[0].ok and got[0].record != nil
+    ck not got[1].ok and "sha256" in got[1].why
+    ck not got[2].ok
+    ck not got[3].ok and "inside" in got[3].why
+    ck not got[4].ok
+    ck not got.anyIt("unlisted" in it.path)
+    ck readRebuildRecords(d, nil).len == 0
+
+  test "an empty or null `paths` slot is an unpositioned slot, never a reason to drop the stream":
+    # A producer may leave a slot of the `paths` table empty (`""`) or `null` for a
+    # module whose source it withholds, with no step pointing at it. The filter keeps
+    # every other step's position, publishes no such slot, and a step that does point
+    # at one is unpositioned on its own.
+    let paths = %*["", nil, "a.nr"]
+    let files = {"a.nr": "fn a() {}\n"}.toTable
+    let one = keepPublishedPositions(%*[2, nil, 2], %*[1, nil, 1], %*[1, nil, 2], paths, files)
+    ck one.kept == 2 and one.dropped == 0
+    ck one.paths == %*["a.nr"]
+    let both = keepPublishedPositions(%*[0, 1, 2], %*[1, 1, 1], %*[1, 1, 1], paths, files)
+    ck both.kept == 1 and both.dropped == 2
+    ck both.pathId[2] == %0 and both.pathId[0].kind == JNull and both.pathId[1].kind == JNull
+    # …and the class-keyed filter reads the slots the same way.
+    let byClass = keepClassPositions(%*[0, 1, 2], %*[1, 1, 1], %*[1, 1, 1], paths,
+                                     {"c": files}.toTable, ["c", "c", "c"],
+                                     initTable[string, string]())
+    ck byClass.kept == 1 and byClass.dropped == 2 and byClass.paths == %*["a.nr"]
+
+  test "assertion count":
+    expectCount((3 + 9 + 1) + (3 + 10 + 4) + 3 + 4 + 8 + 5)
+
+# ───────────────────────────────────────────────────────────────────────────
+# REBUILD RECORDS LICENSE PER ARTIFACT, NEVER PER UNIT (chain/rebuild_records,
+# Source-Resolution.md §4.0). A capture that carries `rebuildRecords` has each source
+# file shown only when a record states its digest, and each step positioned only when
+# the record's source map is a file the tree carries with the stated digest.
+#
+# THE SUBJECT IS THE COMMITTED CAPTURE, bound (so the source-display rule shows it),
+# with one record written for its FeeJuice files. The rule is generic: the record
+# shape is §4.0's, and the unit name is the Move form (`<addr>::<module>`) the Aptos
+# producer writes, because no committed Move capture carries records yet. No mocks:
+# the real ingest over a real copy.
+
+proc addRecord(dir: string, map = "present", badFile = "", entryDigest = "") =
+  ## One rebuild record for every FeeJuice file, its source map, and the list entry.
+  ## `map`: "present", "absent" (named, not in the tree), "altered" (in the tree,
+  ## other bytes) or "other-unit" (in the tree and hash-matching, but listed under
+  ## another unit's `sourceMap:` key). `badFile`: a path whose recorded digest is wrong.
+  let unit = "0x1::fee_juice"
+  let sp = dir / "sources" / (PositionedTx & ".json")
+  var digests = newJObject()
+  for b in parseJson(readFile(sp))["bundles"]:
+    for p, c in b["files"]:
+      digests[p] = %(if p == badFile: "00".repeat(32) else: sha256Hex(c.getStr))
+  let mapBody = $(%*{"format": "example-source-map/1", "unit": unit})
+  createDir dir / "sourcemaps"
+  if map in ["present", "other-unit"]:
+    writeFile(dir / "sourcemaps" / "0x1--fee_juice.json", mapBody)
+  elif map == "altered": writeFile(dir / "sourcemaps" / "0x1--fee_juice.json", mapBody & " ")
+  let key = "sourceMap:" & (if map == "other-unit": "0x2::other" else: unit)
+  let record = %*{"sourceDigest": {"kind": "registry", "value": "x", "files": digests,
+                                   "dependencies": []},
+                  "units": {unit: {"match": {"result": "full", "rule": "move-bytes-equal@1"}}},
+                  "artifacts": {key: {"sha256": sha256Hex(mapBody),
+                                      "translation": "codetracer/aptos-source-map@1"}}}
+  createDir dir / "rebuild"
+  let body = record.pretty & "\n"
+  writeFile(dir / "rebuild" / "0x1--fee_juice.json", body)
+  var snap = parseJson(readFile(dir / "snapshot.json"))
+  snap["rebuildRecords"] = %*[{"unit": unit, "path": "rebuild/0x1--fee_juice.json",
+    "sha256": sha256Hex(body),
+    "artifacts": {key: {"path": "sourcemaps/0x1--fee_juice.json",
+      "sha256": (if entryDigest.len > 0: entryDigest else: sha256Hex(mapBody))}}}]
+  writeFile(dir / "snapshot.json", pretty(snap, 1))
+
+proc positionedIn(mdir: string): int =
+  if not fileExists(mdir / "positions.json"): return -1
+  parseJson(readFile(mdir / "positions.json"))["pathId"].getElems.countIt(it.kind == JInt)
+
+suite "rebuild records license each artifact, never the whole unit":
+  asserted = 0
+
+  test "a record with its source map present: text and positions are shown":
+    let r = ingestWith("rr-ok", proc (d: string) = bindPinned(d); addRecord(d))
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    ck r.ok
+    ck dirExists(shownBundleDir(r.outDir))
+    let (_, mdir) = shownManifest(r.outDir)
+    ck positionedIn(mdir) == 86
+
+  for map in ["absent", "altered", "other-unit"]:
+    let m0 = map
+    test "the source map " & m0 & ": the text is shown and no step is positioned":
+      let r = ingestWith("rr-" & m0, proc (d: string) = bindPinned(d); addRecord(d, map = m0))
+      defer: removeDir r.outDir
+      ck r.ok
+      ck dirExists(shownBundleDir(r.outDir))
+      let (m, mdir) = shownManifest(r.outDir)
+      ck positionedIn(mdir) <= 0
+      ck m != nil and not m["execution"]["sourceLevel"].getBool
+
+  test "one file whose digest the record does not state is withheld alone":
+    const Bad = "/home/aztec-dev/aztec-packages/noir-projects/noir-contracts/contracts/protocol/fee_juice_contract/src/main.nr"
+    let r = ingestWith("rr-file", proc (d: string) = bindPinned(d); addRecord(d, badFile = Bad))
+    defer: removeDir r.outDir
+    ck r.ok
+    let cur = parseJson(readFile(shownBundleDir(r.outDir) / "current.json"))
+    let b = parseJson(readFile(r.outDir / cur["bundle"].getStr))
+    ck not b["sources"].hasKey(Bad)
+    ck b["sources"].len == 31
+    let (_, mdir) = shownManifest(r.outDir)
+    let pos = parseJson(readFile(mdir / "positions.json"))
+    ck Bad notin $pos["paths"]
+    ck positionedIn(mdir) > 0 and positionedIn(mdir) < 86
+
+  test "an entry whose source-map digest differs from its record's is refused":
+    let r = ingestWith("rr-agree", proc (d: string) =
+      bindPinned(d); addRecord(d, entryDigest = "ab".repeat(32)))
+    defer: removeDir r.outDir
+    ck not r.ok
+    ck cite("S5-REBUILD-ARTIFACTS-AGREE") in r.said
+
+  test "a record whose file does not hash to its entry licenses nothing":
+    let r = ingestWith("rr-sha", proc (d: string) =
+      bindPinned(d); addRecord(d)
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      snap["rebuildRecords"][0]["sha256"] = %("cd".repeat(32))
+      writeFile(d / "snapshot.json", pretty(snap, 1)))
+    defer: removeDir r.outDir
+    ck r.ok
+    ck not dirExists(shownBundleDir(r.outDir))
+
+  test "assertion count":
+    expectCount(3 + 3 * 4 + 5 + 2 + 2)
+
+
+# ───────────────────────────────────────────────────────────────────────────
+# A TRANSACTION OBJECT CARRIES NO DISPLAY DECISION, SO RE-INGESTING A CAPTURE LEAVES
+# EVERY ONE OF THEM BYTE-IDENTICAL (Static-Site-Architecture.md §2.1a, §2.9).
+#
+# `/d/<chain>/tx/**` is immutable and permanent, and whether a class's source may be
+# shown is interpretation, which lives in the class's `/src` pointer. So the objects
+# the current ingest writes for the committed captures must be exactly the bytes the
+# ingest wrote before the decision existed. `tests/fixtures/tx-byte-identity.json`
+# records those bytes by digest, as measured from blocktracer 50d0c5d3's
+# `blocktracer-chain-ingest` over the same captures; it is a recorded measurement of
+# the earlier build's output, not a stand-in for anything this suite runs. The ingest
+# here is the real one, over the real captures, with the CLI's defaults
+# (generation "1", full scope, brotli containers).
+#
+# Both directions of the decision are covered: each capture as committed (every class
+# withheld, since it states no binding) and the positioned capture with FeeJuice bound
+# (shown). Neither may move a transaction byte.
+
+let txIdentity = parseJson(readFile(currentSourcePath().parentDir / "fixtures" /
+                                    "tx-byte-identity.json"))
+
+proc txObjectsDigest(outDir: string): tuple[files: int, digest: string] =
+  ## The recorded form: sha256 over `<sha256>  <path>\n` lines for every
+  ## `d/<chain>/tx/**/*.json`, sorted by path.
+  var lines: seq[tuple[path, line: string]]
+  if dirExists(outDir / "d"):
+    for path in walkDirRec(outDir / "d"):
+      let rel = relativePath(path, outDir).replace('\\', '/')
+      let parts = rel.split('/')
+      if parts.len < 4 or parts[0] != "d" or parts[2] != "tx" or
+         not rel.endsWith(".json"): continue
+      lines.add (rel, sha256Hex(readFile(path)) & "  " & rel & "\n")
+  lines.sort(proc (a, b: auto): int = cmp(a.path, b.path))
+  var all = ""
+  for l in lines: all.add l.line
+  (lines.len, sha256Hex(all))
+
+proc ingestCaptureAt(capture, outDir: string) =
+  discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: capture,
+                                      generation: "1", scope: isFull,
+                                      containerEncoding: ceBrotli))
+
+suite "transaction objects carry no display decision: re-ingest is byte-identical":
+  asserted = 0
+  let repoRoot = currentSourcePath().parentDir.parentDir
+
+  test "the recorded captures are the four this suite ingests":
+    ck txIdentity["captures"].len == 4
+
+  for rel, want in txIdentity["captures"]:
+    let rel0 = rel
+    let want0 = want
+    test "as committed: " & rel0:
+      let outDir = tempOut("txid-" & rel0.replace('/', '_'))
+      defer: removeDir outDir
+      ingestCaptureAt(repoRoot / rel0, outDir)
+      let got = txObjectsDigest(outDir)
+      ck got.files == want0["files"].getInt
+      ck got.digest == want0["digest"].getStr
+
+  test "with FeeJuice bound and shown, the transaction objects are the same bytes":
+    let inDir = tempOut("txid-bound-in")
+    let outDir = tempOut("txid-bound-out")
+    defer:
+      removeDir inDir
+      removeDir outDir
+    copyCapture(inDir)
+    bindPinned(inDir)
+    ingestCaptureAt(inDir, outDir)
+    # Shown: the pointer is published, which is where the decision went.
+    ck fileExists(shownBundleDir(outDir) / "current.json")
+    let want = txIdentity["captures"]["client/fixtures/chain/aztec-testnet-frames"]
+    let got = txObjectsDigest(outDir)
+    ck got.files == want["files"].getInt
+    ck got.digest == want["digest"].getStr
+
+  test "assertion count":
+    expectCount(1 + 4 * 2 + 3)
+
+# ───────────────────────────────────────────────────────────────────────────
+# THE GENERATION STATES WHICH RULE WROTE ITS POINTERS (Static-Site-Architecture.md
+# §2.1a): `summary.json` carries `sourceDecision: "class-decision@1"` on a full
+# generation, and on a delta only when its base generation carries it, so the first
+# generation of a chain written under the rule is a full one. The real ingest over
+# the committed capture; a base without the marker is that same tree with the member
+# removed, which is what a tree written before the rule looks like.
+
+proc summaryOf(outDir, chain: string): JsonNode =
+  let cur = parseJson(readFile(outDir / "d" / chain / "current.json"))
+  parseJson(readFile(outDir / "d" / chain / "g" / cur["generation"].getStr /
+                     "summary.json"))
+
+suite "summary.json states the source-decision rule, and a delta inherits it":
+  asserted = 0
+
+  test "a full ingest states the rule":
+    let outDir = tempOut("marker-full")
+    defer: removeDir outDir
+    ingestCaptureAt(framesCapture, outDir)
+    ck summaryOf(outDir, ShownChain){"sourceDecision"}.getStr == SourceDecisionRule
+
+  test "a delta over a base that states it states it; over one that does not, omits it":
+    for baseStates in [true, false]:
+      let b0 = baseStates
+      let baseDir = tempOut("marker-base-" & $b0)
+      let outDir = tempOut("marker-delta-" & $b0)
+      defer:
+        removeDir baseDir
+        removeDir outDir
+      ingestCaptureAt(framesCapture, baseDir)
+      if not b0:
+        let cur = parseJson(readFile(baseDir / "d" / ShownChain / "current.json"))
+        let sp = baseDir / "d" / ShownChain / "g" / cur["generation"].getStr /
+                 "summary.json"
+        var sm = parseJson(readFile(sp))
+        sm.delete("sourceDecision")
+        writeFile(sp, sm.pretty & "\n")
+      discard ingestSnapshot(IngestConfig(outDir: outDir, baseDir: baseDir,
+                                          snapshotDir: framesCapture,
+                                          generation: "2", scope: isFull,
+                                          containerEncoding: ceBrotli))
+      let sm = summaryOf(outDir, ShownChain)
+      ck sm.hasKey("sourceDecision") == b0
+      if b0: ck sm{"sourceDecision"}.getStr == SourceDecisionRule
+
+  test "assertion count":
+    expectCount(1 + 2 + 1)

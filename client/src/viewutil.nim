@@ -773,8 +773,9 @@ proc sourcesNote*(v: SourceCoverageView): string =
     if v.resolved > 0 and v.withheld == v.resolved:
       return "You will see each contract as instructions here, not its source code. " &
              "The bytecode, artifact hash and class ID match the chain. Source is " &
-             "shown only when it comes from a pinned release of the protocol " &
-             "contracts package, and the source found for this transaction does not."
+             "shown only when its records name a release of the protocol contracts " &
+             "package, by version and integrity hash, that this explorer lists, and " &
+             "the source found for this transaction does not."
     if not v.positioned:
       var s = "You will see the contract's instructions here, not its source " &
               "code. The source for this " &

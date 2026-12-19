@@ -33,8 +33,10 @@
 ## Manifest recommendation first, then the chain-wide pointer
 ## (Trace-Artifacts.md §4: `sourceBundles` "names the recommended
 ## interpretation per code hash — the interpretation the page should use").
-## This VM does not re-decide that order; `resolveSourceBundle` owns it, and a
-## second copy here would be a second thing to keep in sync.
+## This VM does not re-decide that order; `resolveDisplayedSourceBundle` owns it,
+## together with the source-display rule (where the rule judges a chain, the
+## class's pointer and its bundle decide, and a withheld class resolves to no
+## bundle), and a second copy here would be a second thing to keep in sync.
 
 import std/tables
 
@@ -42,6 +44,7 @@ import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 
 import ./contract_equality   # the facade, plus `==` for its discriminated unions
+import blocktracer/chain/source_display  # whether the rule judges a chain (SEC-962)
 import ./replay_status
 
 type
@@ -50,6 +53,14 @@ type
 
     # -- State --
     chain*: Signal[string]
+    judged*: bool
+      ## Whether the source-display rule judges the subject's chain, so every bundle
+      ## is resolved through the class's pointer (`resolveDisplayedSourceBundle`).
+      ## Set by `setSubject`: from the session when one is given, otherwise from the
+      ## slug alone, which judges every chain the table names by slug.
+    synthetic*: bool
+      ## Whether the subject's generation declares itself synthetic (the demo
+      ## fixture exemption's half).
     codeHashes*: Signal[seq[string]]
       ## The hashes this page needs source for — `codeHashes(facts)`, already
       ## deduplicated by the Client SDK.
@@ -76,7 +87,9 @@ type
       ## "someone published the wrong source" are different things to tell a
       ## user and only the second is a signal about the tree.
 
-proc setSubject*(vm: SourceBundleVM; chain: string; hashes: seq[string]) =
+proc setSubject*(vm: SourceBundleVM; chain: string; hashes: seq[string];
+                 judged = sourceDisplayInScope(chain, "", []);
+                 synthetic = false) =
   ## Point the VM at a new transaction's code hashes.
   ##
   ## The cache survives a change of subject *within a chain* — that is the
@@ -86,10 +99,17 @@ proc setSubject*(vm: SourceBundleVM; chain: string; hashes: seq[string]) =
   # One update: the new subject is never shown with the previous chain's
   # cache or the previous transaction's hashes.
   batch proc() =
-    if vm.chain.val != chain:
+    if vm.chain.val != chain or vm.judged != judged or vm.synthetic != synthetic:
       vm.bundles.val = initTable[string, BundleResult]()
       vm.chain.val = chain
+    vm.judged = judged
+    vm.synthetic = synthetic
     vm.codeHashes.val = hashes
+
+proc setSubject*(vm: SourceBundleVM; s: ChainSession; hashes: seq[string]) =
+  ## `setSubject` with the rule's scope and the synthetic declaration read from the
+  ## chain's session.
+  vm.setSubject(s.chain, hashes, sourceDisplayJudges(s), syntheticGeneration(s))
 
 proc loadFor*(vm: SourceBundleVM; hash: string;
               manifest: TraceManifest; hasManifest: bool) =
@@ -100,8 +120,9 @@ proc loadFor*(vm: SourceBundleVM; hash: string;
   # One update: a fetch is never counted before its result is in the cache.
   # The body reads only signals, which are current inside a batch.
   batch proc() =
-    let reference = resolveSourceBundle(vm.store, vm.chain.val, manifest,
-                                        hasManifest, hash)
+    let reference = resolveDisplayedSourceBundle(vm.store, vm.chain.val, manifest,
+                                                 hasManifest, hash, vm.judged,
+                                                 vm.synthetic)
     let res =
       if reference.origin == bsNone:
         # `fetchSourceBundle` would return `boNotPublished` without a read,

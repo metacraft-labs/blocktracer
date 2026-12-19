@@ -3,52 +3,60 @@
 ## A resolved contract artifact is checked against the chain's record of its
 ## class: its bytecode, its artifact hash and its class id. Until a rebuild can tie
 ## its source text and debug information to
-## the code (Source-Resolution.md §4.0, §4.4), this pipeline shows them only for an
-## artifact that is a release of a known package at one exact version, and shows
+## the code (Source-Resolution.md §4.0, §4.4), this pipeline shows them only for a
+## class whose records state the `pinned-package` binding with a pin that is exactly
+## one of the package releases `tools/chain/source-display.json` lists, and shows
 ## every other class at the bytecode level.
 ##
-## Which packages, and which captures the rule applies to, is DATA:
+## WHICH CAPTURES, WHICH RECORDERS AND WHICH RELEASES is DATA:
 ## `tools/chain/source-display.json`, read at compile time, so a malformed table fails
-## the build. The ingest (`chain/ingest.nim`) and the validator (`validator.nim`) both
-## ask this module, so the producer and the check cannot come to disagree.
+## the build. The ingest (`chain/ingest.nim`), the validator (`validator.nim`) and the
+## client (`client/src/reader.nim` and the SDK's `blocktracer_client/sources.nim`)
+## all ask this module, so the producer, the check and the page cannot come to
+## disagree.
+##
+## THE ONE DECISION. `classDecision` is the only place a class's source-level view is
+## decided. The ingest computes it once per class, from the class's records, and
+## every surface it publishes (the bundle and its `/src` pointer, the positions, the
+## call frames, the manifest's `sourceLevel`) reads that one answer.
 
-import std/[json, strutils]
+import std/[json, strutils, tables]
 
 const sourceDisplayJson = staticRead("../../../tools/chain/source-display.json")
 
-proc readTable(): tuple[recorders, prefixes: seq[string]] =
-  let doc = parseJson(sourceDisplayJson)
-  if doc{"format"}.getStr != "blocktracer/source-display@1":
-    raise newException(ValueError,
-      "tools/chain/source-display.json states no `blocktracer/source-display@1` format")
-  let recs = doc{"recorders"}
-  let pkgs = doc{"packages"}
-  if recs == nil or recs.kind != JArray or recs.len == 0 or
-     pkgs == nil or pkgs.kind != JArray or pkgs.len == 0:
-    raise newException(ValueError,
-      "tools/chain/source-display.json must list at least one recorder and one package; " &
-      "an empty list would make the rule judge nothing")
-  for r in recs: result.recorders.add r.getStr
-  for p in pkgs:
-    let prefix = p{"prefix"}.getStr
-    if prefix.len == 0 or not prefix.endsWith("@"):
-      raise newException(ValueError,
-        "tools/chain/source-display.json: a package prefix must end at the `@` before " &
-        "the version")
-    result.prefixes.add prefix
+const SourceDisplayFormat* = "blocktracer/source-display@2"
 
-const SourceDisplayTable = readTable()
+const PinnedPackageBinding* = "pinned-package"
+  ## The one `binding` (Source-Resolution.md §4.4) this pipeline shows source for.
+  ## `rebuilt` needs a rebuild record (§4.0), which no producer writes yet, so a
+  ## class that claims it is shown at the bytecode level until one exists.
 
-const SyntheticFixtureProvider* = "demo-vendored"
-  ## The provider `demo/generator.nim` writes on the bundles of the synthetic demo
-  ## chain, whose sources are the fixture programs it compiled itself. The validator
-  ## exempts a bundle from the rule only when its generation declares itself synthetic
-  ## AND the bundle names exactly this provider, so a generation's own declaration is
-  ## never enough to publish another provider's source.
+type
+  AllowedRelease* = object
+    ## One package release whose own debug information may be shown.
+    name*, version*, integrity*: string
 
-proc sourceDisplayApplies*(recorderId: string): bool =
-  ## Whether the rule judges the bundles of a capture made by this recorder.
-  recorderId in SourceDisplayTable.recorders
+  SourceDisplayTable = object
+    chainPrefixes, instructionSets, recorders: seq[string]
+    releases: seq[AllowedRelease]
+    frameNamesExact, frameNamesNumbered: seq[string]
+    fixtureProvider, fixtureCompiler: string
+
+  SourcePin* = object
+    ## The lockfile pin a `pinned-package` record carries: the package name, the
+    ## exact version and the sha512 integrity of the release.
+    name*, version*, integrity*: string
+
+  ClassBinding* = object
+    ## What ONE record — an artifact entry, or a source bundle — states about the
+    ## binding of its class's debug information. Read by `bindingOf`.
+    binding*: string     ## `""` when the record states none
+    refusal*: string     ## `""` when absent or `null`
+    hasPin*: bool
+    pin*: SourcePin
+    origin*: string      ## descriptive; never decides anything on its own
+    resolved*: bool      ## an artifact entry's `resolved`; a bundle states none
+    malformed*: string   ## non-empty when a member has the wrong shape
 
 proc isExactVersion*(v: string): bool =
   ## A full semantic version, <https://semver.org/#backusnaur-form-grammar>:
@@ -92,24 +100,489 @@ proc isExactVersion*(v: string): bool =
       if ident.len > 1 and ident.allCharsInSet(Digits) and ident[0] == '0': return false
   true
 
+proc isFullSha512Integrity*(s: string): bool =
+  ## A Subresource Integrity value for ONE sha512 digest, the form npm writes into
+  ## `package-lock.json`: `sha512-` and the 88-character base64 of 64 bytes, which is
+  ## 86 alphabet characters and `==`
+  ## (<https://w3c.github.io/webappsec-subresource-integrity/#integrity-metadata-description>).
+  const prefix = "sha512-"
+  if not s.startsWith(prefix) or s.len != prefix.len + 88: return false
+  let b64 = s[prefix.len .. ^1]
+  b64.endsWith("==") and
+    b64[0 ..< 86].allCharsInSet(Letters + Digits + {'+', '/'})
+
+proc strings(n: JsonNode, what: string): seq[string] =
+  if n == nil or n.kind != JArray or n.len == 0:
+    raise newException(ValueError,
+      "tools/chain/source-display.json: `" & what & "` must be a non-empty list; an " &
+      "empty one would make the rule judge nothing")
+  for e in n:
+    if e.kind != JString or e.getStr.len == 0:
+      raise newException(ValueError,
+        "tools/chain/source-display.json: every entry of `" & what & "` is a non-empty string")
+    result.add e.getStr
+
+proc readTable(): SourceDisplayTable =
+  let doc = parseJson(sourceDisplayJson)
+  if doc{"format"}.getStr != SourceDisplayFormat:
+    raise newException(ValueError,
+      "tools/chain/source-display.json states no `" & SourceDisplayFormat & "` format")
+  let scope = doc{"scope"}
+  if scope == nil or scope.kind != JObject:
+    raise newException(ValueError, "tools/chain/source-display.json states no `scope`")
+  result.chainPrefixes = strings(scope{"chainPrefixes"}, "scope.chainPrefixes")
+  result.instructionSets = strings(scope{"instructionSets"}, "scope.instructionSets")
+  result.recorders = strings(scope{"recorders"}, "scope.recorders")
+  let frames = doc{"recorderFrameNames"}
+  if frames == nil or frames.kind != JObject:
+    raise newException(ValueError,
+      "tools/chain/source-display.json states no `recorderFrameNames`")
+  result.frameNamesExact = strings(frames{"exact"}, "recorderFrameNames.exact")
+  result.frameNamesNumbered = strings(frames{"numbered"}, "recorderFrameNames.numbered")
+  let fixture = doc{"syntheticFixture"}
+  if fixture == nil or fixture.kind != JObject or fixture{"provider"}.getStr.len == 0 or
+     fixture{"compiler"}.getStr.len == 0:
+    raise newException(ValueError,
+      "tools/chain/source-display.json states no `syntheticFixture` provider and compiler")
+  result.fixtureProvider = fixture{"provider"}.getStr
+  result.fixtureCompiler = fixture{"compiler"}.getStr
+  let rels = doc{"releases"}
+  if rels == nil or rels.kind != JArray or rels.len == 0:
+    raise newException(ValueError,
+      "tools/chain/source-display.json must list at least one release")
+  for r in rels:
+    let rel = AllowedRelease(name: r{"name"}.getStr, version: r{"version"}.getStr,
+                             integrity: r{"integrity"}.getStr)
+    if rel.name.len == 0 or not isExactVersion(rel.version) or
+       not isFullSha512Integrity(rel.integrity):
+      raise newException(ValueError,
+        "tools/chain/source-display.json: every release names a package, one exact " &
+        "version and one full sha512 integrity; '" & $r & "' does not")
+    result.releases.add rel
+
+const SourceDisplayTableData = readTable()
+
+const SyntheticFixtureProvider* = SourceDisplayTableData.fixtureProvider
+  ## The provider `demo/generator.nim` writes on the bundles of the synthetic demo
+  ## chain, whose sources are the fixture programs it compiled itself. The validator
+  ## exempts a bundle from the rule only when its generation declares itself synthetic
+  ## AND the bundle names exactly this provider, so a generation's own declaration is
+  ## never enough to publish another provider's source.
+
+proc allowedReleases*(): seq[AllowedRelease] = SourceDisplayTableData.releases
+  ## The releases the table lists, for a test or a report that names them.
+
+proc sourceDisplayRecorderKnown*(recorderId: string): bool =
+  ## Whether captures by this recorder carry the records the rule reads.
+  recorderId in SourceDisplayTableData.recorders
+
+proc sourceDisplayInScope*(chain, recorderId: string,
+                           instructionSets: openArray[string]): bool =
+  ## Whether the rule judges a capture (or a published chain): its slug is one of the
+  ## table's chain prefixes or starts with one and a `-`, one of the instruction
+  ## sets it states is listed, or its recorder is listed.
+  ##
+  ## ANY ONE IS ENOUGH, which is the fail-closed direction: a capture of one of
+  ## these chains made by a recorder the table does not know is still judged, and
+  ## `sourceDisplayRecorderKnown` then refuses it.
+  for p in SourceDisplayTableData.chainPrefixes:
+    if chain == p or chain.startsWith(p & "-"): return true
+  for isa in instructionSets:
+    if isa in SourceDisplayTableData.instructionSets: return true
+  sourceDisplayRecorderKnown(recorderId)
+
 proc isContractName(s: string): bool =
   ## The optional contract name after the version: one identifier,
   ## `[A-Za-z_][A-Za-z0-9_]*`, and nothing else, so the suffix can carry no second
   ## version, no separator and no whitespace.
   s.len > 0 and s[0] in Letters + {'_'} and s.allCharsInSet(Letters + Digits + {'_'})
 
-proc sourceDisplayAdmits*(provider: string): bool =
-  ## Whether a resolved artifact from `provider` may have its source shown.
+proc originNames*(origin, name, version: string): bool =
+  ## Whether a resolver's provenance string names exactly this package release:
+  ## `npm:<name>@<version>` or `npm:<name>@<version> <Contract>`, with one exact
+  ## version and at most one identifier after it.
   ##
-  ## `provider` is the resolver's provenance string, e.g.
-  ## `npm:<package>@5.3.0-nightly.20260819 FeeJuice`: a listed package prefix, one
-  ## exact version, then optionally one space and the contract's name (one
-  ## identifier, `isContractName`).
-  for prefix in SourceDisplayTable.prefixes:
-    if not provider.startsWith(prefix): continue
-    let tail = provider[prefix.len .. ^1]
-    let sp = tail.find(' ')
-    let version = (if sp >= 0: tail[0 ..< sp] else: tail)
-    if sp >= 0 and not isContractName(tail[sp + 1 .. ^1]): return false
-    return isExactVersion(version)
+  ## A CONSISTENCY CHECK, NEVER A GRANT. The same string is written for a pinned and
+  ## an unpinned release of the same package, so it is compared with the pin and
+  ## never read in its place.
+  if not isExactVersion(version) or name.len == 0: return false
+  let prefix = "npm:" & name & "@" & version
+  if not origin.startsWith(prefix): return false
+  let tail = origin[prefix.len .. ^1]
+  tail.len == 0 or (tail[0] == ' ' and isContractName(tail[1 .. ^1]))
+
+proc bindingFromMembers*(binding, refusal, origin, resolved, pin,
+                         pinName, pinVersion, pinIntegrity: JsonNode): ClassBinding =
+  ## What one record states about its class's binding, from its members as the
+  ## caller read them (`nil` for an absent one). An absent member states nothing,
+  ## which never admits; a member of the wrong shape is recorded in `malformed`.
+  ##
+  ## THE MEMBERS ARE PASSED IN RATHER THAN READ HERE so that the reader
+  ## (`chain/ingest.nim`) spells every subscript itself, where its member census
+  ## (`tools/chain/lib/reader-contract.mjs`) can see each one.
+  result.resolved = resolved != nil and resolved.kind == JBool and resolved.getBool
+  if binding != nil and binding.kind != JNull:
+    if binding.kind != JString: result.malformed = "`binding` is not a string"
+    else: result.binding = binding.getStr
+  if refusal != nil and refusal.kind != JNull:
+    if refusal.kind != JString: result.malformed = "`bindingRefusal` is not a string or null"
+    else: result.refusal = (if refusal.getStr.len == 0: "(empty)" else: refusal.getStr)
+  if origin != nil and origin.kind != JNull:
+    if origin.kind != JString: result.malformed = "`origin` is not a string"
+    else: result.origin = origin.getStr
+  if pin != nil and pin.kind != JNull:
+    if pin.kind != JObject:
+      result.malformed = "`pin` is not an object or null"
+    else:
+      for (k, m) in [("name", pinName), ("version", pinVersion), ("integrity", pinIntegrity)]:
+        if m == nil or m.kind != JString:
+          result.malformed = "`pin." & k & "` is not a string"
+      result.hasPin = true
+      result.pin = SourcePin(name: pinName.getStr, version: pinVersion.getStr,
+                             integrity: pinIntegrity.getStr)
+
+proc bindingOf*(n: JsonNode): ClassBinding =
+  ## `bindingFromMembers` over one record object: `binding`, `bindingRefusal`,
+  ## `origin`, `resolved` and `pin`. For the validator and the client, which read
+  ## published objects; the reader spells its subscripts itself.
+  if n == nil or n.kind != JObject:
+    result.malformed = "the record is not an object"
+    return
+  let p = n{"pin"}
+  let isObj = p != nil and p.kind == JObject
+  bindingFromMembers(n{"binding"}, n{"bindingRefusal"}, n{"origin"}, n{"resolved"}, p,
+                     (if isObj: p{"name"} else: nil), (if isObj: p{"version"} else: nil),
+                     (if isObj: p{"integrity"} else: nil))
+
+proc sameBinding*(a, b: ClassBinding): bool =
+  ## Whether two records of one class state the same binding, pin and origin.
+  ## `resolved` is not compared: a bundle states none.
+  a.binding == b.binding and a.refusal == b.refusal and a.hasPin == b.hasPin and
+    a.pin == b.pin and a.origin == b.origin
+
+proc describe*(b: ClassBinding): string =
+  ## The binding as a refusal names it.
+  "binding=" & (if b.binding.len == 0: "(none)" else: b.binding) &
+    (if b.refusal.len > 0: " refusal=" & b.refusal else: "") &
+    (if b.hasPin: " pin=" & b.pin.name & "@" & b.pin.version & " " & b.pin.integrity
+     else: " pin=(none)") &
+    " origin=" & (if b.origin.len == 0: "(none)" else: "'" & b.origin & "'")
+
+proc sourceLevelWhyNot*(b: ClassBinding): string =
+  ## `""` when this record's class may be shown at source level, otherwise the reason
+  ## it may not. The ONE predicate; `classDecision` and the validator both call it.
+  if b.malformed.len > 0: return b.malformed
+  if b.binding != PinnedPackageBinding:
+    return "its binding is '" & (if b.binding.len == 0: "(none)" else: b.binding) &
+           "', and only '" & PinnedPackageBinding & "' is shown"
+  if b.refusal.len > 0: return "it carries the binding refusal '" & b.refusal & "'"
+  if not b.hasPin: return "a '" & PinnedPackageBinding & "' record with no pin"
+  if not isFullSha512Integrity(b.pin.integrity):
+    return "its pin's integrity is not one full sha512"
+  var listed = false
+  for r in SourceDisplayTableData.releases:
+    if r.name == b.pin.name and r.version == b.pin.version and
+       r.integrity == b.pin.integrity:
+      listed = true
+  if not listed:
+    return "its pin " & b.pin.name & "@" & b.pin.version & " " & b.pin.integrity &
+           " is not a release tools/chain/source-display.json lists"
+  if not originNames(b.origin, b.pin.name, b.pin.version):
+    return "its origin '" & b.origin & "' does not name the pinned release " &
+           b.pin.name & "@" & b.pin.version
+  ""
+
+proc sourceLevelAdmits*(b: ClassBinding): bool = sourceLevelWhyNot(b).len == 0
+
+proc classDecision*(inScope: bool, artifactEntries: openArray[ClassBinding],
+                    bundle: ClassBinding, hasBundle: bool): bool =
+  ## THE decision for one class: may its source and debug information be shown?
+  ##
+  ## Outside the rule's scope, yes, as before this rule existed. Inside it, only when
+  ## the class has at least one artifact entry, every entry is resolved and admits,
+  ## and the bundle, when there is one, admits too. Disagreement between the records is not decided
+  ## here: the ingest refuses a capture whose records disagree before it asks.
+  if not inScope: return true
+  if artifactEntries.len == 0: return false
+  for a in artifactEntries:
+    if not a.resolved or not sourceLevelAdmits(a): return false
+  if hasBundle and not sourceLevelAdmits(bundle): return false
+  true
+
+proc utf16Length*(s: string): int =
+  ## The length of `s` in UTF-16 code units, which is what a position stream's
+  ## `column` counts: the recorder computes it as a JavaScript string length over the
+  ## line's prefix (`ct-host/src/source_map.ts` `lineColumnOf`), and JavaScript
+  ## strings are UTF-16 (<https://tc39.es/ecma262/#sec-ecmascript-language-types-string-type>).
+  ## Invalid UTF-8 counts one unit per byte, the most it could decode to.
+  var i = 0
+  while i < s.len:
+    let c = s[i].uint8
+    let width =
+      if c < 0x80: 1
+      elif c shr 5 == 0b110: 2
+      elif c shr 4 == 0b1110: 3
+      elif c shr 3 == 0b11110: 4
+      else: 1
+    result += (if width == 4: 2 else: 1)
+    i += width
+
+type FilteredPositions* = object
+  ## `keepPublishedPositions`'s answer: the three columns, the rebuilt `paths`
+  ## table, and how many steps kept and lost a position.
+  pathId*, line*, column*, paths*: JsonNode
+  kept*, dropped*: int
+
+type PositionsBuilder = object
+  ## The rebuilt columns and `paths` table, as one step after another is kept or
+  ## dropped. Shared by `keepPublishedPositions` and `keepClassPositions`.
+  res: FilteredPositions
+  newIndex: Table[string, int]
+
+proc init(T: type PositionsBuilder): PositionsBuilder =
+  result.res = FilteredPositions(pathId: newJArray(), line: newJArray(),
+                                 column: newJArray(), paths: newJArray())
+  result.newIndex = initTable[string, int]()
+
+proc add(b: var PositionsBuilder, id, ln, col: JsonNode, keptPath: string) =
+  ## One step: kept at `keptPath` when it is non-empty, otherwise unpositioned.
+  if keptPath.len > 0:
+    if keptPath notin b.newIndex:
+      b.newIndex[keptPath] = b.res.paths.len
+      b.res.paths.add %keptPath
+    b.res.pathId.add %b.newIndex[keptPath]
+    b.res.line.add ln
+    b.res.column.add col
+    inc b.res.kept
+  else:
+    if id.kind != JNull: inc b.res.dropped
+    b.res.pathId.add newJNull()
+    b.res.line.add newJNull()
+    b.res.column.add newJNull()
+
+proc finish(b: PositionsBuilder): FilteredPositions = b.res
+
+proc stepPathIn(id, ln, col: JsonNode, pathList: seq[JsonNode],
+                files: Table[string, string],
+                lineLengths: var Table[string, seq[int]]): string =
+  ## The path one step is positioned in, when that position lies inside a file of
+  ## `files`; `""` otherwise (the rule `keepPublishedPositions` states).
+  if not (id.kind == JInt and id.getInt >= 0 and id.getInt < pathList.len and
+          pathList[id.getInt].kind == JString):
+    return ""
+  let path = pathList[id.getInt].getStr
+  if path notin files: return ""
+  if path notin lineLengths:
+    var lens: seq[int]
+    for l in files[path].split('\n'): lens.add utf16Length(l)
+    lineLengths[path] = lens
+  let lens = lineLengths[path]
+  # A `null` column is the stream's "no column measured", which a position may
+  # have; a column that IS stated must lie on the line.
+  let ok = ln.kind == JInt and ln.getInt >= 1 and ln.getInt <= lens.len and
+           (col.kind == JNull or
+            (col.kind == JInt and col.getInt >= 1 and
+             col.getInt <= lens[ln.getInt - 1] + 1))
+  if ok: path else: ""
+
+proc keepPublishedPositions*(pathIdCol, lineCol, columnCol, paths: JsonNode,
+                            files: Table[string, string]): FilteredPositions =
+  ## The position stream with every step that does not point into a PUBLISHED file
+  ## made unpositioned (`null` in all three columns, the stream's own word for it).
+  ##
+  ## A step keeps its position only when its `pathId` names a path of `paths` that is
+  ## a file of a published bundle, its `line` is a line of that file, and its
+  ## `column`, when stated (`null` is "not measured"), lies on that line (one past its last character included, the empty
+  ## span at its end). Anything else is REFUSED, never moved to the nearest line
+  ## (Source-Resolution.md §4): a position outside its file is not a position.
+  ##
+  ## THE `paths` TABLE IS REBUILT from the paths a kept step names, in their first
+  ## order, and the kept ids are renumbered into it, so a path whose text is not
+  ## published is not published either.
+  ##
+  ## The columns have been checked to be arrays of one length by the caller.
+  var lineLengths = initTable[string, seq[int]]()
+  let ids = pathIdCol.getElems
+  let lines = lineCol.getElems
+  let cols = columnCol.getElems
+  let pathList = (if paths != nil and paths.kind == JArray: paths.getElems
+                  else: @[])
+  var acc = PositionsBuilder.init
+  for i in 0 ..< ids.len:
+    acc.add(ids[i], lines[i], cols[i],
+            stepPathIn(ids[i], lines[i], cols[i], pathList, files, lineLengths))
+  acc.finish
+
+proc publishedBundleBinding*(bundle: JsonNode): ClassBinding =
+  ## A PUBLISHED bundle's binding, as `chain/ingest.nim` writes it: `debug.binding`,
+  ## `debug.pin`, and the bundle's `provider` as the origin. The validator judges a
+  ## published bundle with it, and the client gates what it displays with it.
+  let d = (if bundle == nil: nil else: bundle{"debug"})
+  bindingOf(%*{"binding": (if d == nil or d{"binding"} == nil: newJNull() else: d{"binding"}),
+               "pin": (if d == nil or d{"pin"} == nil: newJNull() else: d{"pin"}),
+               "origin": (if bundle == nil or bundle{"provider"} == nil: newJNull()
+                          else: bundle{"provider"})})
+
+# ── THE DECISION AS PUBLISHED: THE POINTER AND THE BUNDLE IT NAMES ──────────────
+#
+# Static-Site-Architecture.md §2.1a and Source-Resolution.md §4.4: whether a class's
+# source may be shown is interpretation, and lives where interpretation lives. The
+# ingest publishes `/src/<chain>/<class>/current.json` only for a class it admits,
+# and the bundle that pointer names carries the `binding` and `pin` the decision was
+# made from. Every reader of a published tree — the validator, the client and the
+# SDK — decides from those two objects alone, with `pointerWhyNot`. A transaction
+# object carries no display decision.
+
+const SourceDecisionRule* = "class-decision@1"
+  ## The value a generation's `summary.json` states as `sourceDecision` when its
+  ## pointers were written under this rule (Static-Site-Architecture.md §2.1a).
+
+const BytecodeFrameName* = "<internal call>"
+  ## The label a call frame carries when its class may not be shown at source level:
+  ## the frame, its depth and its step range are the recording's own facts, and its
+  ## name, path and line came from debug information whose binding to the class is
+  ## not established. It is one of the table's `recorderFrameNames`.
+
+proc isRecorderFrameName*(name: string): bool =
+  ## Whether a call frame's name is one the judged recorders write themselves
+  ## (`recorderFrameNames` in `tools/chain/source-display.json`) rather than one taken
+  ## from a contract's debug information.
+  if name in SourceDisplayTableData.frameNamesExact: return true
+  for p in SourceDisplayTableData.frameNamesNumbered:
+    if name.len > p.len and name.startsWith(p) and
+       name[p.len .. ^1].allCharsInSet(Digits):
+      return true
   false
+
+proc frameFromDebug*(name, path, line, args: JsonNode): bool =
+  ## Whether a call frame carries anything taken from debug information: a path, a
+  ## line, function arguments, or a name that is not one of the recorder's own. A
+  ## frame with none of these is the recording's own structure and is left alone.
+  ## The members are passed in for `bindingFromMembers`' reason.
+  if path != nil and path.kind != JNull: return true
+  if line != nil and line.kind != JNull: return true
+  if args != nil and args.kind == JArray and args.len > 0: return true
+  if name != nil and name.kind == JString and not isRecorderFrameName(name.getStr):
+    return true
+  false
+
+type FrameSpan* = object
+  ## One call frame's step range and contract, as `stepClasses` reads it.
+  ## `endStep < 0` is a frame open to the end of the recording.
+  step*, endStep*, depth*: int
+  address*: string
+
+proc stepClasses*(spans: openArray[FrameSpan], steps: int,
+                  classOfAddress: Table[string, string]): seq[string] =
+  ## The class each step of a recording ran in, from its call frames: the class of
+  ## the deepest frame that names a contract address and spans the step. `""` where
+  ## no frame says, or the address resolves to no class.
+  result = newSeq[string](steps)
+  var depthAt = newSeq[int](steps)
+  for i in 0 ..< steps: depthAt[i] = -1
+  for f in spans:
+    if f.address.len == 0: continue
+    let cls = classOfAddress.getOrDefault(f.address.toLowerAscii)
+    let lo = max(f.step, 0)
+    let hi = (if f.endStep < 0: steps else: min(f.endStep, steps))
+    for i in lo ..< hi:
+      if f.depth >= depthAt[i]:
+        depthAt[i] = f.depth
+        result[i] = cls
+
+proc isSyntheticFixtureBundle*(bundle: JsonNode): bool =
+  ## Whether a published bundle is exactly the shape `demo/generator.nim` writes for
+  ## its own compiled fixture programs (`syntheticFixture` in the table): its provider,
+  ## a compiler block naming its compiler, and an empty `debug` object, so it states
+  ## no binding and carries no
+  ## debug information from anyone else. The one exemption from the rule, and only
+  ## for a generation that declares itself synthetic (the caller's half).
+  if bundle == nil or bundle.kind != JObject: return false
+  let d = bundle{"debug"}
+  let c = bundle{"compiler"}
+  bundle{"provider"}.getStr == SyntheticFixtureProvider and
+    d != nil and d.kind == JObject and d.len == 0 and
+    c != nil and c.kind == JObject and
+    c{"name"}.getStr == SourceDisplayTableData.fixtureCompiler
+
+proc pointerWhyNot*(pointer, bundle: JsonNode, codeHash: string,
+                    syntheticGeneration: bool): string =
+  ## `""` when a class may be shown at source level in a published tree, otherwise
+  ## the reason it may not. `pointer` is `/src/<chain>/<codeHash>/current.json` (nil
+  ## when absent) and `bundle` the object it names (nil when absent).
+  if pointer == nil or pointer.kind != JObject:
+    return "no source pointer is published for this class"
+  if bundle == nil or bundle.kind != JObject:
+    return "the source pointer names no published bundle"
+  if bundle{"codeHash"}.getStr != codeHash:
+    return "the bundle the source pointer names is for another class"
+  if syntheticGeneration and isSyntheticFixtureBundle(bundle): return ""
+  sourceLevelWhyNot(publishedBundleBinding(bundle))
+
+proc keepClassPositions*(pathIdCol, lineCol, columnCol, paths: JsonNode,
+                         filesOf: Table[string, Table[string, string]],
+                         stepClass: openArray[string],
+                         unknownClassFiles: Table[string, string]): FilteredPositions =
+  ## `keepPublishedPositions`, keyed by CLASS: a step keeps its position only inside
+  ## a file published for the class that step ran in (`filesOf[stepClass[i]]`). A
+  ## path two classes share (a standard-library file, say) therefore keeps a shown
+  ## class's steps and drops a withheld class's.
+  ##
+  ## A step whose class is unknown (`""`, or past the end of `stepClass`) is judged
+  ## against `unknownClassFiles`, which the caller passes as every published file
+  ## when no class was withheld and as nothing otherwise.
+  var lineLengths = initTable[string, seq[int]]()
+  let ids = pathIdCol.getElems
+  let lines = lineCol.getElems
+  let cols = columnCol.getElems
+  let pathList = (if paths != nil and paths.kind == JArray: paths.getElems
+                  else: @[])
+  # Line lengths are cached per class, because two classes may publish different
+  # text under one path.
+  var lengthsOf = initTable[string, Table[string, seq[int]]]()
+  var acc = PositionsBuilder.init
+  for i in 0 ..< ids.len:
+    let cls = (if i < stepClass.len: stepClass[i] else: "")
+    var kept = ""
+    if cls.len > 0:
+      if cls in filesOf:
+        var lens = lengthsOf.getOrDefault(cls)
+        kept = stepPathIn(ids[i], lines[i], cols[i], pathList, filesOf[cls], lens)
+        lengthsOf[cls] = lens
+    else:
+      kept = stepPathIn(ids[i], lines[i], cols[i], pathList, unknownClassFiles,
+                        lineLengths)
+    acc.add(ids[i], lines[i], cols[i], kept)
+  acc.finish
+
+proc stripDebugFromFrame*(f: JsonNode) =
+  ## Reduce one call frame to what the recording itself measured — its depth, its
+  ## step range and its contract address — for a class that is shown at the
+  ## bytecode level: its name becomes `BytecodeFrameName`, its path and line `null`,
+  ## its arguments empty, and its fold marks are cleared, because which frames are
+  ## folded is decided from their paths. `add` replaces a member in `std/json`.
+  f.add("name", %BytecodeFrameName)
+  f.add("path", newJNull())
+  f.add("line", newJNull())
+  if f{"args"} != nil: f.add("args", newJArray())
+  if f{"foldedBy"} != nil: f.add("foldedBy", newJNull())
+  if f{"foldWhy"} != nil: f.add("foldWhy", newJNull())
+  if f{"hiddenDescendants"} != nil: f.add("hiddenDescendants", %0)
+  if f{"hiddenSteps"} != nil: f.add("hiddenSteps", %0)
+
+proc retallyFolds*(cf: JsonNode) =
+  ## Recompute a call trace's `foldedFrames` / `foldedSteps` from the fold marks its
+  ## frames still carry, so the summary and the rows agree after
+  ## `stripDebugFromFrame` (`S5-CALLTRACE-FOLD-TALLY`). Members the trace does not
+  ## carry are left absent.
+  if cf == nil or cf.kind != JObject: return
+  let arr = cf{"frame"}
+  if arr == nil or arr.kind != JArray: return
+  var keptFolded = 0
+  var keptFoldedSteps = 0
+  for f in arr:
+    if f.kind != JObject or f{"foldedBy"}.getStr("").len == 0: continue
+    inc keptFolded
+    keptFoldedSteps += f{"hiddenSteps"}.getInt(0)
+  if cf{"foldedFrames"} != nil: cf.add("foldedFrames", %keptFolded)
+  if cf{"foldedSteps"} != nil: cf.add("foldedSteps", %keptFoldedSteps)

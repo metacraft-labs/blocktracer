@@ -16,8 +16,9 @@
 ## `ci/test/client-sdk-boundary.sh` fails the build when a declared consumer
 ## does — the mirror of the same rule the Embed SDK enforces one layer down.
 
-import std/[algorithm, sets, strutils]
+import std/[algorithm, sets, strutils, tables]
 import blocktracer_client
+import blocktracer/chain/source_display  # the one source-display rule (SEC-962)
 export TraceAvailability, OutcomeOverall, ExecutionEnding, BlockDetail, Role, Cost
 # The read seam itself, so a consumer of THIS module can hand `newDataRoot` a
 # transport of its own — a recording wrapper, a synthetic tree, a store that
@@ -279,10 +280,11 @@ type
     origins*: seq[string]    ## the distinct distributors named, sorted
     withheld*: int
       ## How many RESOLVED contracts are shown at the bytecode level anyway, because
-      ## the tree does not mark their source `sourceShown` (`ingest.nim` publishes it
-      ## only for an artifact from a pinned package release; `chain/source_display`).
-      ## A resolved entry written before the member existed counts here too, so an
-      ## older tree never gains a source claim it did not earn.
+      ## the source-display rule withholds their class: where it judges the chain, a
+      ## class whose `/src` pointer is absent or names a bundle without an admissible
+      ## binding and pin (`txView` passes them, from `withheldClasses`). A tree
+      ## written before the rule has no binding in its bundles, so it never gains a
+      ## source claim it did not earn.
     positioned*: bool
       ## WHETHER THIS RECORDING CAN SHOW THE SOURCE IT RESOLVED, which is a
       ## SEPARATE QUESTION from whether the source resolved and became a
@@ -845,7 +847,8 @@ proc blocksFrom*(r: DataRoot, info: ChainInfo, fromHeight: int,
 
 # ── transactions ─────────────────────────────────────────────────────────
 
-proc sourceCoverage*(native: JsonNode): SourceCoverageView =
+proc sourceCoverage*(native: JsonNode,
+                     withheldClasses: openArray[string] = []): SourceCoverageView =
   ## Fold `native.replay.artifacts` — the recording's `ct.source-provenance`, as
   ## `ingest.nim` republishes it — into the one state a page may claim.
   ##
@@ -915,7 +918,7 @@ proc sourceCoverage*(native: JsonNode): SourceCoverageView =
   for a in artifacts:
     if not a{"resolved"}.getBool: continue
     inc result.resolved
-    if not a{"sourceShown"}.getBool: inc result.withheld
+    if a{"contractClassId"}.getStr in withheldClasses: inc result.withheld
     if not a{"measuredPostHoc"}.getBool: everyResolvedIsPostHoc = false
     let origin = a{"origin"}.getStr
     if origin.len > 0 and origin notin result.origins:
@@ -1040,6 +1043,18 @@ proc replayScope*(native: JsonNode): ReplayScopeView =
       result.mismatches.add EffectMismatch(field: f,
         published: e{"published"}.getStr, replayed: e{"replayed"}.getStr)
 
+proc withheldClasses*(info: ChainInfo, hashes: openArray[string]): seq[string] =
+  ## The classes among `hashes` that the source-display rule shows at the bytecode
+  ## level: where it judges the chain, every class whose `/src` pointer is absent or
+  ## names a bundle without an admissible binding (`classSourceWhyNot`). Empty
+  ## where the rule does not judge the chain.
+  if not sourceDisplayJudges(info.session): return
+  let synthetic = syntheticGeneration(info.session)
+  for h in hashes:
+    if h.len > 0 and h notin result and
+       classSourceWhyNot(info.store, info.slug, h, synthetic).len > 0:
+      result.add h
+
 proc txView*(r: DataRoot, info: ChainInfo, hash: string): TxView =
   ## The transaction-detail projection. The SDK assembles the three data-plane
   ## layers; this maps them onto the fields the page shows.
@@ -1064,7 +1079,11 @@ proc txView*(r: DataRoot, info: ChainInfo, hash: string): TxView =
   result.payloadSelector = v.facts.payloadSelector
   result.payloadTarget = v.facts.payloadTarget
   result.native = v.facts.native
-  result.sources = sourceCoverage(v.facts.native)
+  # WHICH RESOLVED CLASSES ARE SHOWN AT THE BYTECODE LEVEL is read from their `/src`
+  # pointers (`withheldClasses`), never from the transaction object, which carries
+  # no display decision (Static-Site-Architecture.md §2.1a).
+  result.sources = sourceCoverage(v.facts.native,
+                                  withheldClasses(info, codeHashes(v.facts)))
   # The same fold, over the same object, for the same §7.1 reason — see
   # `ReplayScopeView`. Read here rather than by the page so the transaction
   # page, the debugger's banner and any list row cannot come to disagree about
@@ -1296,6 +1315,92 @@ type
       ## Nil is a valid tree and renders the pane's standing note, exactly as a
       ## nil `instructions` does.
 
+proc gateTraceView*(info: ChainInfo, facts: TransactionFacts, t: var TraceView) =
+  ## THE DEBUG-DERIVED HALF OF A TRACE VIEW, THROUGH THE SAME DECISION AS ITS
+  ## BUNDLES. The bundles were already resolved through the rule; the positions and
+  ## the call frames are trace objects, written before anything was decided about a
+  ## class, so a tree written before the rule still carries a withheld class's
+  ## function names, paths, lines and positions. Where the rule judges the chain:
+  ##
+  ## * a call frame that carries anything from debug information
+  ##   (`source_display.frameFromDebug`) keeps only what the recording measured
+  ##   unless its class may be shown: its name becomes `BytecodeFrameName`, its
+  ##   path, line, arguments and fold marks are cleared;
+  ## * a step keeps its position only in a file of a bundle shown for the class it
+  ##   ran in (`keepClassPositions`);
+  ## * with no bundle shown, the positions are dropped and the manifest's
+  ##   `sourceLevel` claim is not honoured, and with any class withheld that claim
+  ##   is not honoured either, so the pane falls to the instruction listing.
+  ##
+  ## A frame or a step no recorded contract address places is treated as shown only
+  ## while the transaction executed at least one class and none is withheld.
+  if not sourceDisplayJudges(info.session): return
+  var classOf = initTable[string, string]()
+  var hashes: seq[string]
+  for e in facts.codeEdges:
+    if e.codeHash.len == 0: continue
+    if e.address.len > 0: classOf[e.address.toLowerAscii] = e.codeHash
+    if e.codeHash notin hashes: hashes.add e.codeHash
+  let withheld = withheldClasses(info, hashes)
+  # A frame no recorded address places is shown only while some executed class is
+  # shown and none is withheld: with no code edge at all, nothing is shown.
+  proc shownClass(cls: string): bool =
+    if cls.len == 0: hashes.len > 0 and withheld.len == 0 else: cls notin withheld
+  # THE FRAMES, on a copy: the view's node is the store's cached object.
+  var spans: seq[FrameSpan]
+  if t.callFrames != nil and t.callFrames.kind == JObject:
+    t.callFrames = t.callFrames.copy
+    let arr = t.callFrames{"frame"}
+    if arr != nil and arr.kind == JArray:
+      for f in arr:
+        if f.kind != JObject: continue
+        let e = f{"endStep"}
+        spans.add FrameSpan(step: f{"step"}.getInt(0),
+          endStep: (if e != nil and e.kind == JInt: e.getInt else: -1),
+          depth: f{"depth"}.getInt(0), address: f{"contractAddress"}.getStr)
+        if not frameFromDebug(f{"name"}, f{"path"}, f{"line"}, f{"args"}): continue
+        let cls = classOf.getOrDefault(f{"contractAddress"}.getStr.toLowerAscii)
+        if shownClass(cls): continue
+        stripDebugFromFrame(f)
+      retallyFolds(t.callFrames)
+  if t.sourceBundles.len == 0:
+    t.positions = nil
+    t.sourceLevel = false
+    return
+  if withheld.len > 0: t.sourceLevel = false
+  # THE POSITIONS, keyed by the class each step ran in.
+  if t.positions != nil and t.positions.kind == JObject:
+    let pos = t.positions
+    let pid = pos{"pathId"}
+    let pln = pos{"line"}
+    let pcol = pos{"column"}
+    if pid == nil or pid.kind != JArray or pln == nil or pln.kind != JArray or
+       pcol == nil or pcol.kind != JArray or pln.len != pid.len or pcol.len != pid.len:
+      t.positions = nil
+    else:
+      var filesOf = initTable[string, Table[string, string]]()
+      var allFiles = initTable[string, string]()
+      for b in t.sourceBundles:
+        let cls = b{"codeHash"}.getStr
+        let srcs = b{"sources"}
+        if cls.len == 0 or srcs == nil or srcs.kind != JObject: continue
+        for path, entry in srcs:
+          let content = entry{"content"}.getStr
+          filesOf.mgetOrPut(cls, initTable[string, string]())[path] = content
+          allFiles[path] = content
+      let kept = keepClassPositions(pid, pln, pcol, pos{"paths"}, filesOf,
+        stepClasses(spans, pid.len, classOf),
+        (if withheld.len > 0: initTable[string, string]() else: allFiles))
+      if kept.dropped > 0:
+        let gated = pos.copy
+        gated["pathId"] = kept.pathId
+        gated["line"] = kept.line
+        gated["column"] = kept.column
+        gated["paths"] = kept.paths
+        if gated{"positioned"} != nil: gated["positioned"] = %kept.kept
+        t.positions = gated
+        t.sourceLevel = false
+
 proc traceView*(r: DataRoot, info: ChainInfo, hash: string;
                 selector = ""): TraceView =
   ## Resolve the execution a Debug affordance would open, and the source
@@ -1374,6 +1479,9 @@ proc traceView*(r: DataRoot, info: ChainInfo, hash: string;
   let hashes = codeHashes(tr.view.facts)
   if hashes.len == 0:
     result.sourceBundleReason = "this transaction executed no contract code"
+    # No class to show, so the positions, the frames and the claim go through the
+    # same gate as every other trace view.
+    gateTraceView(info, tr.view.facts, result)
     return
   # EVERY BUNDLE ONLY WHERE THE POSITIONS CAN PLACE A STEP IN IT. A Move position
   # stream (`move-positions/1`, `move-disassembly-positions/1`) names each step's
@@ -1389,8 +1497,11 @@ proc traceView*(r: DataRoot, info: ChainInfo, hash: string;
                                           "move-disassembly-positions/1"]
   for i, h in hashes:
     if i > 0 and not everyBundle: break
-    let reference = resolveSourceBundle(info.store, info.slug, t.manifest,
-                                        t.hasManifest, h)
+    # THROUGH THE SOURCE-DISPLAY RULE (`resolveDisplayedSourceBundle`): where it
+    # judges the chain, the class's pointer and its bundle decide, and a withheld
+    # class resolves to no bundle at all.
+    let reference = resolveDisplayedSourceBundle(info.store, info.session, t.manifest,
+                                                 t.hasManifest, h)
     if reference.origin == bsNone:
       if i == 0: result.sourceBundleReason = reference.reason
       continue
@@ -1408,6 +1519,7 @@ proc traceView*(r: DataRoot, info: ChainInfo, hash: string;
       # under a different code hash would attribute source to code that never
       # ran (Source-Resolution.md §4).
       if i == 0: result.sourceBundleReason = fetched.reason
+  gateTraceView(info, tr.view.facts, result)
 
 # ── the chain registry, as the /chains capability inventory ────────────────
 #
@@ -1736,24 +1848,28 @@ type
     compilerName*, compilerVersion*: string
     files*: seq[SourceFile]
 
-proc sourceBundleAt*(r: DataRoot, chain, codeHash: string): SourceBundleView =
+proc sourceBundleAt*(r: DataRoot, info: ChainInfo, codeHash: string): SourceBundleView =
   ## Resolve a code hash to its best published bundle.
   ##
   ## Through the pointer (`/src/{chain}/{codeHash}/current.json`) rather than
   ## through a manifest: this page is about the code at an address, and an
   ## address is not an execution — there may be no trace to carry a
-  ## recommendation. `resolveSourceBundle` owns the order and is given no
-  ## manifest, which is the same function `traceView` calls with one.
+  ## recommendation. `resolveDisplayedSourceBundle` owns the order and the
+  ## source-display rule, and is given no manifest, which is the same function
+  ## `traceView` calls with one: where the rule judges the chain, a class whose
+  ## pointer is absent or names a bundle without an admissible binding has no
+  ## source on this page either.
+  let chain = info.slug
   result.codeHash = codeHash
-  let reference = resolveSourceBundle(r.storeFor(chain), chain, TraceManifest(), false,
-                                      codeHash)
+  let reference = resolveDisplayedSourceBundle(info.store, info.session, TraceManifest(),
+                                               false, codeHash)
   result.origin = $reference.origin
   result.sourceBundleId = reference.sourceBundleId
   result.path = reference.path
   if reference.origin == bsNone:
     result.reason = reference.reason
     return
-  let fetched = fetchSourceBundle(r.storeFor(chain), reference)
+  let fetched = fetchSourceBundle(info.store, reference)
   if fetched.outcome != boLoaded:
     # `boMismatched` in particular is REFUSED rather than displayed: a bundle
     # filed under a different code hash would attribute source to code that
