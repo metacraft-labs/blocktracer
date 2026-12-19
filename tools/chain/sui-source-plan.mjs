@@ -35,13 +35,13 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { enteredPackages, normalizeId, packagesFromTranscript } from './lib/sui-packages.mjs';
 import {
-  checkedSystemPlan, classifyLicence, decodeSnapshotPackage, fetchLimited, fetchPackageFiles,
+  checkedSystemPlan, classifyLicence, decodeSnapshotPackage, defaultSourceCacheDir, ensurePrivateDir, fetchLimited,
+  fetchPackageFiles,
   gitBlobId, gitTree, licenceFile, moveTomlDependencies, MVR_ENDPOINT, mvrSourcePlan, outcome,
   parseRepository, rawUrl, republicationFor, REPUBLICATION_RULE, safeMvrName, SNAPSHOT_DIR, SNAPSHOT_MANIFEST, SOURCE_PLAN_FORMAT, SUI_REPOSITORY,
   transactionProtocols, LIMITS,
@@ -102,7 +102,10 @@ export function planFor(e, fixture) {
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function record(cacheDir) {
-  mkdirSync(cacheDir, { recursive: true });
+  // The cache holds the files the verifier compiles, so it must be the user's own
+  // (`ensurePrivateDir`: created 0700, refused when another user owns it, others can write
+  // to it or its path holds a symbolic link).
+  ensurePrivateDir(cacheDir);
   const { entries } = enteredIdentities();
   let mvrRequests = 0;
   const mvrJson = async (path, body) => {
@@ -281,7 +284,9 @@ export function replan(fixture) {
 export async function main(argv = process.argv.slice(2)) {
   if (argv.includes('--record')) {
     const i = argv.indexOf('--cache');
-    return record(i >= 0 ? argv[i + 1] : join(process.env.TMPDIR ?? tmpdir(), 'sui-src-cache'));
+    // The default is `defaultSourceCacheDir()`: `$TMPDIR/sui-src-cache` under a TMPDIR of the
+    // user's own, else `$XDG_CACHE_HOME/blocktracer/sui-src-cache` (or under `~/.cache`).
+    return record(i >= 0 ? argv[i + 1] : defaultSourceCacheDir());
   }
   if (!existsSync(PLAN)) { console.error(`no committed plan at ${PLAN}`); return 2; }
   const fixture = JSON.parse(readFileSync(PLAN, 'utf8'));
