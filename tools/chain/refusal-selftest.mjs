@@ -1678,6 +1678,9 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // THE FOLLOWER'S FINALITY RE-CHECK, offline (the node is a function). Its EXPECTED is
     // its total, the source mutant included. Issue 2026-12-16 (orphaned reorged blocks).
     ['follower-finality-selftest.mjs', /^const EXPECTED = (\d+);/m],
+    // THE EVM INSTANCE SET AND ITS IDENTITIES, offline, so its `BASE_ARMS` is its total.
+    // Recorder-EVM CXP-EVM-1 (Arbitrum Sepolia declared, 2026-12-18).
+    ['eth-producer-facts-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
   ];
   const terms = [];
   for (const [file, re] of declared) {
@@ -1706,7 +1709,8 @@ test('the recipe\'s declared assertion total is the one the suites declare');
                    'NINE', 'TEN', 'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', 'FIFTEEN',
                    'SIXTEEN', 'SEVENTEEN', 'EIGHTEEN', 'NINETEEN', 'TWENTY', 'TWENTY-ONE',
                    'TWENTY-TWO', 'TWENTY-THREE', 'TWENTY-FOUR', 'TWENTY-FIVE', 'TWENTY-SIX',
-                   'TWENTY-SEVEN', 'TWENTY-EIGHT', 'TWENTY-NINE', 'THIRTY', 'THIRTY-ONE'];
+                   'TWENTY-SEVEN', 'TWENTY-EIGHT', 'TWENTY-NINE', 'THIRTY', 'THIRTY-ONE',
+                   'THIRTY-TWO'];
     const statedWord = m[1];
     const stated = m[2].split(' + ').map(Number);
     const statedTotal = Number(m[3]);
@@ -2017,7 +2021,10 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
 //   +1  a TWENTY-NINTH suite joined `chain-selftest` — `site-publish-selftest`, the site
 //       path's terms gate and the history backfill (Chain-Data-Ingestion §4.8, §6.2 ⑤,
 //       2026-12-03) — at the same single assertion.
-expectCount(271);
+//   +1  a THIRTY-SECOND suite joined `chain-selftest` — `eth-producer-facts-selftest`, the
+//       EVM instance set and its identities (Recorder-EVM CXP-EVM-1, Arbitrum Sepolia
+//       declared, 2026-12-18) — at the same single assertion.
+expectCount(272);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

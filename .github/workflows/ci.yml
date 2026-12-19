@@ -667,7 +667,7 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 271 assertions, and the reason it is offline is the reason it
+        # ING-3, 272 assertions, and the reason it is offline is the reason it
         # exists. A 400-block mainnet backfill exited 0 reporting "0 divergent,
         # 0 refused" and a sample of 61 mainnet transactions were all at index
         # 0 — so the refusal path has NEVER FIRED in a real run and every
@@ -1383,6 +1383,14 @@ jobs:
         # rows, and forgets a dropped transaction so it can be caught again. A source mutant
         # with the hash comparison disabled must keep the orphan.
         run: node tools/chain/follower-finality-selftest.mjs
+
+      - name: Is the EVM instance set the declared one, each with its own identity?
+        # 9 assertions, offline and needing only node. Recorder-EVM CXP-EVM-1's closed set
+        # (Ethereum Mainnet, Sepolia, Arbitrum Sepolia) and each row's CAIP-2, currency,
+        # block time and finality rule. Each arm has a control: undeclared ids (Arbitrum
+        # One among them) are refused, and a protocol-constant block time planted on the
+        # rollup is caught.
+        run: node tools/chain/eth-producer-facts-selftest.mjs
 
       - name: Does the committed `.ct` corpus reading still describe this corpus?
         # The companion of the step above: that one proves the gate decides, this
