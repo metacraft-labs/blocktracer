@@ -109,7 +109,8 @@ import { assertRefusalsAreClosed, refuseNotFirstInBlock,
 import { startBodyProxy, nodeBodyPublicCalls } from './lib/body-proxy.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
-import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat } from './lib/snapshot-format.mjs';
+import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat, assertStatedFacts }
+  from './lib/snapshot-format.mjs';
 // §5.3's six facts, stated by the producer that knows them rather than by the reader.
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
@@ -319,6 +320,11 @@ async function saveSnapshot(s) {
   // dies instead — an unexplained absence is a defect, not an outcome, and the one thing
   // that must never happen is that it is published and nobody notices.
   assertRefusalsAreClosed(s.transactions);
+  // CPC-7's gate, beside ING-3's and for its reason: `loadSnapshot` stamps the current
+  // token over a snapshot it grows, and from `@3` on that token promises §5.3's facts. A
+  // grown file that lacks one — an older capture this follower did not write — is refused
+  // here, naming each, rather than written under a token whose promise it breaks.
+  assertStatedFacts(s, join(snapDir, 'snapshot.json'));
   const p = join(snapDir, 'snapshot.json');
   const tmp = `${p}.tmp`;
   await writeFile(tmp, JSON.stringify(s, null, 1) + '\n');

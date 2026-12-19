@@ -33,7 +33,7 @@
 //       a system package at the manifest revision of its epoch's protocol, its bytes tied
 //       to that protocol's compiled snapshot, an upgraded registered package at the version
 //       that ran, an unregistered one `not found` with its reason — and the one fetch path's
-//       refusals
+//       refusals, and that it and git connect only to the address they validated
 //   §11 source verification: compiled modules against the bytes that ran, per module and per
 //       package; a mismatch discards the whole bundle (with a matching bundle in the same run
 //       as its control); a flipped chain byte turns a verified module into a mismatch; the
@@ -81,15 +81,29 @@
 // path, since every repository MVR named here is on GitHub; and the fetch-path arms, which
 // run `fetchLimited` against a STUB transport and resolver. The stub is justified because
 // what those arms test — a redirect not followed, a body cut off mid-stream, an address
-// refused before the request — needs a server that misbehaves on demand, and the suite is
-// offline; the stub returns standard `Response` objects, so `fetchLimited`'s own reading of
-// status, headers and the body stream is what runs.
+// refused before the request, the address the transport is handed — needs a server that
+// misbehaves on demand, and the suite is offline; the stub returns standard `Response`
+// objects, so `fetchLimited`'s own reading of status, headers and the body stream is what
+// runs. The resolver stubs include a REBINDING one (a public answer first, a private one on
+// every later call), which is what a DNS name whose answers change can do between a
+// check and a connect.
+//
+// The production transport (`pinnedTransport`) is also run over REAL sockets: two plain-HTTP
+// servers this suite starts on loopback, on one port, at 127.0.0.1 and 127.0.0.2. That is not
+// a mock: the request goes through Node's HTTP client, the connection's `lookup` and the
+// kernel's TCP stack exactly as in production, and which server accepted it is the
+// observation. Two seams make it offline, each said where it is used: the client is
+// `http.request` on the servers' port rather than `https.request` on 443 (TLS is Node's own,
+// unchanged), and the address rule is narrowed to accept 127.0.0.1 alone, so that address
+// stands in for the public one a real check passes. The git arms record the argv a STUB
+// process runner is given, because the pin under test is an argument; no git runs.
 //
 // Every arm that asserts a refusal or a distinction has a control beside it that takes
 // the other branch, so the arm measures the rule and not the fixture
 // (spec/Testing/Verification-Harness-Traps.md).
 
 import { createHash } from 'node:crypto';
+import { createServer as createHttpServer, request as httpRequest } from 'node:http';
 import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -108,8 +122,8 @@ import {
 } from './lib/sui-packages.mjs';
 import { ENTERED, READING as IDENTITY_READING, TRANSCRIPTS } from './sui-package-identity-check.mjs';
 import {
-  classifyLicence, fetchLimited, fetchPackageFiles, gitBlobId, mvrSourcePlan, OUTCOMES, republicationFor,
-  systemSourcePlan,
+  classifyLicence, fetchLimited, fetchPackageFiles, gitBlobId, gitPinArgs, gitTree, isNonPublicAddress, MIN_GIT_VERSION,
+  mvrSourcePlan, OUTCOMES, pinnedTransport, republicationFor, systemSourcePlan,
 } from './lib/sui-source.mjs';
 import { enteredIdentities, PLAN, planFor, replan } from './sui-source-plan.mjs';
 import {
@@ -783,25 +797,182 @@ test('§10 source resolution: provider, outcome and revision per package entered
      await refused(() => fetchLimited(raw.replace('https:', 'http:'), { resolve: publicDns }), /not https/)
      && await refused(() => fetchLimited('https://gitlab.com/x', { resolve: publicDns }), /allow-list/)
      && await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '169.254.169.254' }] }), /non-public/));
+  // The address rule, range by range: each arm refuses the range's first and last address
+  // (or an address inside it), and the forms that carry an IPv4 address are judged by it,
+  // with a public embedded address as the control beside the private one.
+  const allRefused = (xs) => xs.every((x) => isNonPublicAddress(x));
+  const noneRefused = (xs) => xs.every((x) => !isNonPublicAddress(x));
+  ck('the address rule refuses 192.0.2.0/24 (documentation)', allRefused(['192.0.2.0', '192.0.2.255'])
+     && await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '192.0.2.1', family: 4 }] }), /non-public/));
+  ck('the address rule refuses 192.88.99.0/24 (6to4 relay anycast)', allRefused(['192.88.99.0', '192.88.99.255']));
+  ck('the address rule refuses 198.51.100.0/24 (documentation)', allRefused(['198.51.100.0', '198.51.100.255']));
+  ck('the address rule refuses 203.0.113.0/24 (documentation)', allRefused(['203.0.113.0', '203.0.113.255']));
+  ck('the address rule judges 64:ff9b::/96 by its IPv4 address: 127.0.0.1 and 10.0.0.1 refused; CONTROL: 8.8.8.8 accepted',
+     allRefused(['64:ff9b::7f00:1', '64:ff9b::10.0.0.1']) && noneRefused(['64:ff9b::8.8.8.8', '64:ff9b::808:808']));
+  ck('the address rule refuses 100::/64 (discard)', allRefused(['100::', '100::ffff:ffff:ffff:ffff']));
+  ck('the address rule refuses 2001::/23 (IETF protocol assignments)', allRefused(['2001::1', '2001:1ff:ffff::1'])
+     && await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '2001::1', family: 6 }] }), /non-public/));
+  ck('the address rule refuses 2001:db8::/32 (documentation)', allRefused(['2001:db8::', '2001:db8:ffff::1']));
+  ck('the address rule judges 2002::/16 (6to4) by its IPv4 address: 127.0.0.1 and 192.168.1.1 refused; CONTROL: 8.8.8.8 accepted',
+     allRefused(['2002:7f00:1::', '2002:c0a8:101::1']) && noneRefused(['2002:808:808::1']));
+  ck('the address rule reads any IPv6 spelling: expanded loopback, an IPv4-mapped address in hex, a zone id, '
+     + 'and a non-address are refused',
+     allRefused(['0:0:0:0:0:0:0:1', '0000::0001', '::ffff:7f00:1', '0:0:0:0:0:ffff:a00:1', 'fe80::1%eth0', 'not-an-ip']));
+  ck('CONTROL: public addresses next to every range are accepted (IPv4 and IPv6, the edges just outside)',
+     noneRefused(['8.8.8.8', '185.199.108.133', '140.82.112.3', '100.63.255.255', '100.128.0.0', '172.32.0.1',
+                  '192.0.3.0', '192.88.98.255', '198.20.0.0', '198.51.101.0', '203.0.114.0', '223.255.255.255',
+                  '2606:50c0::1', '2001:200::1', '2001:db9::1', '::ffff:8.8.8.8', '::ffff:808:808', '100:0:0:1::1',
+                  'ff::1', '2a00:1450::1'])
+     && (await fetchLimited(raw, { resolve: async () => [{ address: '2606:50c0::1', family: 6 }],
+                                   transport: serve(new Response('x')) })).toString() === 'x');
   ck('fetchLimited refuses a redirect instead of following it',
      await refused(() => fetchLimited(raw, { resolve: publicDns,
-       fetchImpl: serve(new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/' } })) }), /redirects/));
+       transport: serve(new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/' } })) }), /redirects/));
   ck('fetchLimited cuts a body off while it streams, past the limit, with no length declared',
      await refused(() => fetchLimited(raw, { maxBytes: 10, resolve: publicDns,
-       fetchImpl: serve(new Response(stream([new Uint8Array(6), new Uint8Array(6)]))) }), /while streaming/));
+       transport: serve(new Response(stream([new Uint8Array(6), new Uint8Array(6)]))) }), /while streaming/));
   const ok = await fetchLimited(raw, { maxBytes: 12, resolve: publicDns,
-    fetchImpl: serve(new Response(stream([new Uint8Array(6), new Uint8Array(6)]))) });
+    transport: serve(new Response(stream([new Uint8Array(6), new Uint8Array(6)]))) });
   ck('CONTROL: the same body at the limit is returned whole', ok.length === 12);
 
   // Every fetched file is bound to the blob id its tree names (stub transport, as above).
   const toml = Buffer.from('[package]\nname = "p"\n');
   const tree = [{ path: 'p/Move.toml', mode: '100644', blobId: gitBlobId(toml) }];
   const pkgFetch = (served) => fetchPackageFiles({ owner: 'o', repo: 'r', commit: '0'.repeat(40), path: 'p',
-    entries: tree, resolve: publicDns, fetchImpl: serve(new Response(served)) });
+    entries: tree, resolve: publicDns, transport: serve(new Response(served)) });
   ck('a served file whose bytes are not the blob its tree names is refused',
      await refused(() => pkgFetch(Buffer.from('[package]\nname = "q"\n')), /not the blob/));
   const bound = await pkgFetch(toml);
   ck('CONTROL: the blob\'s own bytes are accepted', bound.files.length === 1 && bound.files[0].path === 'Move.toml');
+
+  // The address a fetch connects to is the address it checked. A resolver that answers a
+  // public address first and a private one on every later call is what a rebinding DNS name
+  // does between a check and a connect; `fetchLimited` must ask once and hand the transport
+  // the first answer.
+  const rebinding = (first, later) => {
+    const r = async () => { r.calls++; return r.calls === 1 ? first : later; };
+    r.calls = 0;
+    return r;
+  };
+  const seen = [];
+  const recording = async (u, { address }) => { seen.push(address); return new Response('x'); };
+  const rb = rebinding([{ address: '185.199.108.133', family: 4 }], [{ address: '127.0.0.1', family: 4 }]);
+  await fetchLimited(raw, { resolve: rb, transport: recording });
+  ck('fetchLimited resolves its host once and connects to the address it validated (rebinding '
+     + `resolver: public, then 127.0.0.1) — ${rb.calls} resolution(s), transport given ${seen.join(', ')}`,
+     rb.calls === 1 && seen.length === 1 && seen[0] === '185.199.108.133');
+  seen.length = 0;
+  ck('an answer holding a private address beside a public one is refused before any connection '
+     + '(10.0.0.7, 169.254.169.254)',
+     await refused(() => fetchLimited(raw, { transport: recording, resolve: async () => [
+       { address: '185.199.108.133', family: 4 }, { address: '10.0.0.7', family: 4 }] }), /non-public/)
+     && await refused(() => fetchLimited(raw, { transport: recording, resolve: async () => [
+       { address: '185.199.108.133', family: 4 }, { address: '169.254.169.254', family: 4 }] }), /non-public/)
+     && seen.length === 0);
+
+  // The production transport over real sockets (see the header): two loopback servers on one
+  // port, A on 127.0.0.1 and B on 127.0.0.2. The address rule is narrowed to accept A's
+  // address alone, so A stands in for the public address the check passes; the resolver
+  // answers A first and B afterwards. Only A may ever see the request.
+  const hits = { a: [], b: [] };
+  const listen = (host, port, tag) => new Promise((ok, bad) => {
+    const srv = createHttpServer((req, res) => {
+      hits[tag].push(req.headers.host);
+      if (req.url.endsWith('/redirect')) { res.writeHead(302, { location: 'http://127.0.0.2/' }); res.end(); return; }
+      if (req.url.endsWith('/large')) { res.write(Buffer.alloc(8)); res.end(Buffer.alloc(8)); return; }
+      res.end(tag.toUpperCase());
+    });
+    srv.once('error', bad);
+    srv.listen(port, host, () => ok(srv));
+  });
+  const srvA = await listen('127.0.0.1', 0, 'a');
+  const port = srvA.address().port;
+  const srvB = await listen('127.0.0.2', port, 'b');
+  try {
+    const local = pinnedTransport({ request: httpRequest, port });
+    const onlyA = (a) => a === '127.0.0.1';
+    const rbLocal = rebinding([{ address: '127.0.0.1', family: 4 }], [{ address: '127.0.0.2', family: 4 }]);
+    // A failure is a red arm, not a crash: a transport that connected somewhere else fails here.
+    const attempt = (opts) => fetchLimited(raw, opts).catch((e) => Buffer.from(`error: ${e.cause?.message ?? e.message}`));
+    const gotRb = await attempt({ resolve: rbLocal, addressAllowed: onlyA, transport: local });
+    ck('over a real socket, a rebinding answer does not move the connection: the validated address '
+       + `served it, the rebound one saw nothing — A ${hits.a.length}, B ${hits.b.length}, body `
+       + `'${gotRb.toString()}', Host '${hits.a[0]}'`,
+       gotRb.toString() === 'A' && hits.a.length === 1 && hits.b.length === 0
+       && hits.a[0] === `raw.githubusercontent.com:${port}` && rbLocal.calls === 1);
+    const [a0, b0] = [hits.a.length, hits.b.length];
+    const gotStable = await attempt({ resolve: async () => [{ address: '127.0.0.1', family: 4 }],
+                                      addressAllowed: onlyA, transport: local });
+    ck('CONTROL: a stable resolver fetches through the same transport, from the validated address',
+       gotStable.toString() === 'A' && hits.a.length === a0 + 1 && hits.b.length === b0);
+    ck('over a real socket, a redirect is refused and a body past the limit is cut off while it streams',
+       await refused(() => fetchLimited(raw.replace('Move.toml', 'redirect'), {
+         resolve: async () => [{ address: '127.0.0.1', family: 4 }], addressAllowed: onlyA, transport: local }), /redirects/)
+       && await refused(() => fetchLimited(raw.replace('Move.toml', 'large'), { maxBytes: 12,
+         resolve: async () => [{ address: '127.0.0.1', family: 4 }], addressAllowed: onlyA, transport: local }), /while streaming/));
+    const before = hits.a.length;
+    ck('under the production address rule a loopback answer is refused and no connection is made',
+       await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '127.0.0.1', family: 4 }],
+                                               transport: local }), /non-public/)
+       && hits.a.length === before);
+  } finally {
+    await new Promise((ok) => srvA.close(ok));
+    await new Promise((ok) => srvB.close(ok));
+  }
+
+  // git: every invocation that reaches the network carries the pin for a validated address
+  // of github.com. A stub process runner records the argv git would be run with (no git runs
+  // and nothing leaves the host); the argv IS what is under test.
+  const gitCalls = [];
+  const fakeGit = (version) => async (args) => {
+    gitCalls.push(args);
+    if (args.includes('--version')) return { stdout: `git version ${version}\n` };
+    if (args.includes('ls-remote')) return { stdout: `${'c'.repeat(40)}\trefs/tags/v1\n` };
+    if (args.includes('cat-file')) throw Object.assign(new Error('missing'), { stderr: '' });
+    if (args.includes('ls-tree')) return { stdout: `100644 blob ${'b'.repeat(40)}\tp/Move.toml\0` };
+    return { stdout: '' };
+  };
+  const networkCalls = () => gitCalls.filter((a) => a.includes('ls-remote') || a.includes('fetch'));
+  const pinOf = (a) => a.filter((x) => x.startsWith('http.curloptResolve='));
+  const gitCache = mkdtempSync(join(tmpdir(), 'sui-git-pin-selftest-'));
+  try {
+    const gitRb = rebinding([{ address: '140.82.112.3', family: 4 }], [{ address: '127.0.0.1', family: 4 }]);
+    const t = await gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache,
+                              runImpl: fakeGit('2.54.0'), resolve: gitRb });
+    const net = networkCalls();
+    // `-C <bare cache>` ahead of the verb: run in the caller's directory, git would also read
+    // that repository's configuration, whose `url.*.insteadOf` can name another host.
+    const inCache = (a) => { const i = a.indexOf('-C'); return i >= 0 && a[i + 1].startsWith(gitCache)
+      && i < a.findIndex((x) => x === 'ls-remote' || x === 'fetch'); };
+    ck('gitTree runs ls-remote and fetch inside its own bare cache, with github.com:443 pinned to the '
+       + `address it validated, resolving once (rebinding resolver) — ${net.length} network call(s), pins `
+       + `${JSON.stringify(net.map(pinOf))}, ${gitRb.calls} resolution(s), in the cache: ${net.map(inCache)}`,
+       t.commit === 'c'.repeat(40) && net.length === 2 && gitRb.calls === 1
+       && net.every((a) => JSON.stringify(pinOf(a)) === '["http.curloptResolve=github.com:443:140.82.112.3"]'
+                           && a.includes('http.sslVerify=true') && a.includes('http.followRedirects=false')
+                           && inCache(a)));
+    gitCalls.length = 0;
+    ck('gitTree is refused, and git reaches no network, when github.com resolves to a private address',
+       await refused(() => gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache,
+                                     runImpl: fakeGit('2.54.0'), resolve: async () => [{ address: '10.1.2.3', family: 4 }] }),
+                     /non-public/)
+       && networkCalls().length === 0);
+    gitCalls.length = 0;
+    const old = await refused(() => gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache,
+      runImpl: fakeGit('2.36.6'), resolve: async () => [{ address: '140.82.112.3', family: 4 }] }), /older than 2\.37\.0/);
+    const oldNet = networkCalls().length;
+    gitCalls.length = 0;
+    const atMin = await gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache,
+      runImpl: fakeGit('2.37.0'), resolve: async () => [{ address: '140.82.112.3', family: 4 }] });
+    ck('a git older than 2.37 is refused before any network call; CONTROL: 2.37.0 runs',
+       old && oldNet === 0 && atMin.commit === 'c'.repeat(40) && networkCalls().length === 2
+       && MIN_GIT_VERSION.join('.') === '2.37.0');
+    ck('the git pin brackets an IPv6 address and refuses anything that is not an address',
+       gitPinArgs('2606:50c0::1')[1] === 'http.curloptResolve=github.com:443:[2606:50c0::1]'
+       && (() => { try { gitPinArgs('evil.example'); return false; } catch { return true; } })());
+  } finally {
+    rmSync(gitCache, { recursive: true, force: true });
+  }
 
   // Republication: a repository with no licence file is republished only once a build proves it.
   const cetus = plan.licences['CetusProtocol/cetus-contracts@f7f62b49b74cf4da948c325f210638d73cdefac7'];
@@ -1207,8 +1378,8 @@ let realFailed = 0;
 
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 138) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 138 — a case was added, removed or skipped.`);
+if (asserted !== 159) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 159 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);

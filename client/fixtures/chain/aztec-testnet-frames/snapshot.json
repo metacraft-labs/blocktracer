@@ -1,5 +1,5 @@
 {
- "format": "blocktracer/chain-snapshot@2",
+ "format": "blocktracer/chain-snapshot@3",
  "provenance": {
   "kind": "live-capture",
   "chain": "aztec-testnet-frames",
