@@ -1,5 +1,5 @@
 {
-  "format": "blocktracer/chain-snapshot@3",
+  "format": "blocktracer/chain-snapshot@4",
   "provenance": {
     "chain": "example-floor",
     "recorder": {

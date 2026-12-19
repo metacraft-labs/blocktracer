@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { loadavg as osLoadavg } from 'node:os';
 
-import { TRACED_OUTCOMES, classifyRefusal } from './refusal.mjs';
+import { TRACED_OUTCOMES, classifyRefusal, positionInBlock } from './refusal.mjs';
 import { GENERIC_ERROR_CLASSES } from './replay.mjs';
 
 export const REDECIDED_FORMAT = 'blocktracer/redecided-set@1';
@@ -43,10 +43,19 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
  *   history   `not-attempted` (listed, not replayed) or `withheld-no-terms` (sealed before
  *             the store was cleared on 2026-12-16): the history pass never replays, so
  *             these are the rows the replay exists for.
+ *   both      `not-first-in-block` (Chain-Data-Ingestion §6.2 ⑥, as amended for
+ *             Aztec-Live-Chain-Replay L6). The reason it recorded — the runtime could replay
+ *             only index 0 — no longer holds once the intra-block overlay ships, which is the
+ *             "gate since lifted" case. The member is retired (`chain-snapshot@4` prohibits
+ *             it) and its rows exist only in older snapshots and sealed histories, which are
+ *             never rewritten, so ⑥ is the only way they are replaced.
+ *
+ * EVERY OTHER untraced member, on either side, stays non-replaceable: a set naming such a row
+ * is refused whole.
  */
 export const REDECIDABLE = Object.freeze({
-  follower: Object.freeze(['runtime-refused']),
-  history: Object.freeze(['not-attempted', 'withheld-no-terms']),
+  follower: Object.freeze(['runtime-refused', 'not-first-in-block']),
+  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'not-first-in-block']),
 });
 
 export function isRedecidable(row, side) {
@@ -152,15 +161,34 @@ export function readSealedRedecidedSet(dir) {
 /** WHICH ROWS a re-decide run is for (`ingest-range.mjs --redecide --select`). Every pick
  *  goes through `isRedecidable`, the predicate the site delta refuses a set with, so a run
  *  cannot select a row the delta would then refuse. */
+//
+// NO SELECTION TESTS `firstInBlock` ANY MORE (L6). Each used to, because the runtime could
+// replay index 0 only, so a pick at any other index would have been refused again. The
+// runtime now replays every index, so the history pass seals an index-k row `not-attempted`
+// like an index-0 one and ⑥ decides it (Chain-Data-Ingestion §6.2 ⑤, as amended).
+//
+// `history-undecided` therefore EXCLUDES `not-first-in-block`, which `isRedecidable` admits on
+// the history side: those rows are the two `not-first-in-block` selections' population, and a
+// row picked by two selections would be re-decided twice into two sets.
+const isNotFirstInBlock = (t) => t?.refusalReason === 'not-first-in-block';
 export const REDECIDE_SELECTIONS = Object.freeze({
   'generic-error': {
     side: 'follower',
-    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'follower')
+    pick: (t) => isRedecidable(t, 'follower') && !isNotFirstInBlock(t)
       && GENERIC_ERROR_CLASSES.includes(t.refusal),
   },
   'history-undecided': {
     side: 'history',
-    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'history'),
+    pick: (t) => isRedecidable(t, 'history') && !isNotFirstInBlock(t),
+  },
+  // L6: the rows a pre-L6 producer recorded `not-first-in-block`, one selection per side.
+  'not-first-in-block': {
+    side: 'follower',
+    pick: (t) => isNotFirstInBlock(t) && isRedecidable(t, 'follower'),
+  },
+  'history-not-first-in-block': {
+    side: 'history',
+    pick: (t) => isNotFirstInBlock(t) && isRedecidable(t, 'history'),
   },
 });
 
@@ -182,7 +210,8 @@ export function pendingRedecision(t, select, where) {
     outcome: 'not-attempted',
     ...classifyRefusal({
       condition: 'historic-range-not-replayed', where,
-      narrative: `This transaction is first in block ${t.blockNumber}. Its earlier verdict `
+      narrative: `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)}. `
+        + `Its earlier verdict `
         + `(${t.refusalReason ?? t.outcome}${t.refusal ? `, ${t.refusal}` : ''}) is being `
         + `re-decided on the current runtime and the run has not reached it yet.` }),
     redecided: {

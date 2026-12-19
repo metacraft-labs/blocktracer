@@ -51,7 +51,8 @@ import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
 import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused, awaitsRedecision,
   pendingRedecision }
   from './lib/redecided-set.mjs';
-import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason }
+import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason,
+  retiredRows, formatForGrownSnapshot, settleHeldFormat, assertWritableSnapshot }
   from './lib/snapshot-format.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 
@@ -80,6 +81,7 @@ const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 export function republishWithheldHistoryRow(t) {
   if (t?.refusalReason !== 'withheld-no-terms') return t;
   return { ...t, ...historicStoreBodyNotReplayed({ blockNumber: t.blockNumber,
+    txIndexInBlock: t.txIndexInBlock,
     where: 'site-publish.mjs delta (history sealed before the store was cleared)' }) };
 }
 
@@ -343,9 +345,18 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
 
   // THE FOLLOWER'S FORMAT, not the current one: stamping `@2` over an `@1` file whose old
   // rows carry no `refusalReason` would claim a guarantee the rows do not meet.
+  //
+  // AND NOT A TOKEN THAT PROHIBITS A ROW THE JOIN CARRIES (L6). A follower written after L6
+  // is `@4`, which prohibits `not-first-in-block`, and a history sealed before L6 still
+  // carries such rows, read whole under its own token and replaced only by a ⑥ set. Joined
+  // under `@4` they would be refused by the reader, so the delta keeps the newest token that
+  // allows every row it carries — the rule a grower applies (`formatForGrownSnapshot`).
+  const followerFormat = follower.format ?? SNAPSHOT_FORMAT;
+  const joinedFormat = retiredRows({ transactions: keptRows }, followerFormat).length === 0
+    ? followerFormat : formatForGrownSnapshot({ transactions: keptRows });
   const snapshot = {
     ...follower,
-    format: follower.format ?? SNAPSHOT_FORMAT,
+    format: joinedFormat,
     // THE SITE SLUG, when it differs from the follower's instance name: the
     // ingest names the published chain after `provenance.chain`, and the
     // follower for `aztec-mainnet` publishes the site's `aztec`.
@@ -354,8 +365,13 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     blocks: keptBlocks,
     transactions: keptRows,
   };
+  // THE HOLD ENDS IN THE JOIN. A pre-L6 follower stays `@3` because its live file keeps its
+  // legacy rows; once ⑥ sets have replaced every one of them here, the joined snapshot has
+  // none and is written at `@4` — the exit from the transitional hold.
+  settleHeldFormat(snapshot);
   recountSnapshot(snapshot);
   if (requiresRefusalReason(snapshot.format)) assertRefusalsAreClosed(snapshot.transactions);
+  assertWritableSnapshot(snapshot, 'site-publish.mjs delta');
 
   const head = keptBlocks.length ? keptBlocks[0].number : -1;
   const baseHead = base?.head ?? -1;

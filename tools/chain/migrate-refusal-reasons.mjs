@@ -159,8 +159,8 @@ import { isRefusalReason, isUntracedOutcome, memberForLegacyUntracedRow,
          storeWasAskedAndSaidNoBody, refuseBodyNotSoughtFromStore,
          refusalCounts, auditRefusals } from './lib/refusal.mjs';
 import { recountSnapshot, countsDisagreements } from './lib/recount.mjs';
-import { REFUSAL_REASON_FORMAT, assertReadableSnapshotFormat, requiresRefusalReason }
-  from './lib/snapshot-format.mjs';
+import { REFUSAL_REASON_FORMAT, assertReadableSnapshotFormat, requiresRefusalReason,
+         settleHeldFormat, assertWritableSnapshot } from './lib/snapshot-format.mjs';
 
 const args = process.argv.slice(2);
 const check = args.includes('--check');
@@ -467,6 +467,9 @@ for (const path of paths) {
     // one would land a whole-file diff in which the rows that actually changed cannot be
     // found, and a reviewer's only way to check that a frozen capture survived a migration
     // is to read the diff.
+    // L6: an `@3` file this tool rewrites keeps `@3` only while a legacy row is in it.
+    settleHeldFormat(snap);
+    assertWritableSnapshot(snap, path);
     const tmp = `${path}.tmp`;
     writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
     renameSync(tmp, path);

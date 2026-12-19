@@ -31,7 +31,7 @@ import { sealRedecidedSet, readSealedRedecidedSet, RedecidedSetRefused, REDECIDE
 import { backfillHistory, HistoryRefused } from './backfill-history.mjs';
 import { deletionList, walkTxCursors, v5BlockCursors, DeletionListRefused }
   from './v5-deletion-list.mjs';
-import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
+import { SNAPSHOT_FORMAT, STATED_FACTS_FORMAT } from './lib/snapshot-format.mjs';
 import { CLEARED_BODY_SOURCES } from './lib/refusal.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -60,8 +60,10 @@ const traced = (n, tx, extra) => ({ txHash: tx, blockNumber: n, txIndexInBlock: 
 
 const NODE = h(11), STORE = h(12), UNLAB = h(13), NFIB = h(14), STORE_REFUSED = h(15),
   LATE = h(16), RR = h(17), GHOST = h(18), HTX = h(19);
+// `@3`, A PRE-L6 FOLLOWER: it carries a `not-first-in-block` row (NFIB), which `@4` prohibits
+// and which a follower grown since before L6 keeps under `@3` (`formatForGrownSnapshot`).
 const follower = {
-  format: SNAPSHOT_FORMAT, provenance: prov, captures: [],
+  format: STATED_FACTS_FORMAT, provenance: prov, captures: [],
   blocks: [10, 11, 12, 13].map(block),
   transactions: [
     traced(10, NODE, { bodySource: 'node' }),
@@ -345,6 +347,51 @@ const redecidedRow = (n, tx, extra = {}) => traced(n, tx, { bodySource: 'store',
      dhr.snapshot.transactions.find((t) => t.txHash === HTX).outcome === 'replayed'
      && dhr.manifest.redecided.join() === HTX);
 
+  // L6 (Chain-Data-Ingestion §6.2 ⑥, as amended): `not-first-in-block` is replaceable from
+  // the follower AND from a sealed history, and the delta takes the set's row in its place.
+  // A refusal here is the failure being tested, so it is caught and reported as one rather
+  // than ending the suite before it can say which arm went red.
+  const deltaOrNull = (args) => { try { return computeDelta(args); } catch { return null; } };
+  const nfibSet = makeSet([redecidedRow(11, NFIB, { txIndexInBlock: 1,
+    redecided: { from: 'not-first-in-block' } })]);
+  const dn = deltaOrNull({ follower, redecided: [readSealedRedecidedSet(nfibSet)],
+    mirrorDir: mirror, instance: 'aztec-testnet' });
+  const nr = dn?.snapshot.transactions.find((t) => t.txHash === NFIB);
+  ck('L6: a follower `not-first-in-block` row is replaced by the re-decided trace',
+     nr?.outcome === 'replayed' && nr.refusalReason === undefined && nr.txIndexInBlock === 1
+     && dn.manifest.redecided.join() === NFIB);
+  // THE EXIT FROM THE TRANSITIONAL `@3` HOLD: that set replaced the follower's only legacy
+  // row, so the joined snapshot carries none and is written at `@4`; without the set it keeps
+  // the row and stays `@3`, which is the control.
+  const dHeld = deltaOrNull({ follower, mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('L6 hold: the join is `@4` once a set has replaced the last legacy row, `@3` before',
+     dn?.snapshot.format === SNAPSHOT_FORMAT && dHeld?.snapshot.format === STATED_FACTS_FORMAT);
+  const HNFIB = h(31);
+  const histNfib = histFor([{ txHash: HNFIB, blockNumber: 9, txIndexInBlock: 1, revertCode: 0,
+    transactionFee: '0x2', outcome: 'not-first-in-block', refusalReason: 'not-first-in-block',
+    reason: 'index 1' }]);
+  histNfib.format = STATED_FACTS_FORMAT;
+  const dhn = deltaOrNull({ follower, history: histNfib, mirrorDir: mirror,
+    instance: 'aztec-testnet', fromBlock: 10,
+    redecided: [readSealedRedecidedSet(makeSet([redecidedRow(9, HNFIB, { txIndexInBlock: 1 })]))] });
+  ck('L6: …and so is a sealed history\'s `not-first-in-block` row',
+     dhn?.snapshot.transactions.find((t) => t.txHash === HNFIB)?.outcome === 'replayed'
+     && dhn.manifest.redecided.join() === HNFIB);
+  // AND THE JOIN'S TOKEN. A post-L6 follower is `@4`; joined with that pre-L6 history its
+  // output carries a row `@4` prohibits, so the delta keeps `@3`, which the reader reads
+  // whole. Without the history's row it is `@4`, which is the control.
+  const f4 = { ...follower, format: SNAPSHOT_FORMAT,
+    transactions: follower.transactions.filter((t) => t.txHash !== NFIB) };
+  const j3 = deltaOrNull({ follower: f4, history: histNfib, mirrorDir: mirror,
+    instance: 'aztec-testnet', fromBlock: 10 });
+  const j4 = deltaOrNull({ follower: f4, history: histFor([]), mirrorDir: mirror,
+    instance: 'aztec-testnet', fromBlock: 10 });
+  ck('L6: a `@4` follower joined with a history carrying `not-first-in-block` publishes '
+     + 'under `@3`, and under `@4` without it',
+     j3?.snapshot.format === STATED_FACTS_FORMAT
+     && j3.snapshot.transactions.some((t) => t.refusalReason === 'not-first-in-block')
+     && j4?.snapshot.format === SNAPSHOT_FORMAT);
+
   // THE SEAL.
   const tamper = makeSet([redecidedRow(13, RR)]);
   writeFileSync(join(tamper, 'ct', `${RR}.ct`), 'SWAPPED');
@@ -572,7 +619,11 @@ const server = createServer((req, res) => {
   req.on('end', () => {
     if (req.url.startsWith('/store/')) {
       const tx = `0x${req.url.match(/0x([0-9a-f]+)\.bin$/)[1]}`;
-      if (tx === TX.s) { res.writeHead(206); res.end(Buffer.from(tx.slice(2), 'hex')); return; }
+      // TX.n1 is at index 1 of block 2: since L6 a store-held body at ANY index is listed
+      // and sealed `not-attempted`, as TX.s at index 0 is.
+      if (tx === TX.s || tx === TX.n1) {
+        res.writeHead(206); res.end(Buffer.from(tx.slice(2), 'hex')); return;
+      }
       if (tx === TX.outage) { res.writeHead(503); res.end(); return; }
       res.writeHead(404); res.end(); return;
     }
@@ -620,12 +671,14 @@ test('⑤ the history backfill lists every transaction as a named row, and seals
   ck(`the CLI exits 0 and seals (${r.code})`, r.code === 0 && rep.sealed === true);
   ck('every block, contiguous', rep.blocks === 6 && rep.contiguous === true);
   const m = rep.members ?? {};
+  // L6 (Chain-Data-Ingestion §6.2 ⑤, as amended): block 2's index-1 and index-2
+  // transactions take the same rows an index-0 one does — `not-first-in-block` is retired.
   ck(`each historic transaction is a named member: ${JSON.stringify(m)}`,
-     m['not-first-in-block'] === 2 && m['withheld-no-terms'] === undefined
-     && m['not-attempted'] === 2 && m['body-unavailable'] === 1
+     m['not-first-in-block'] === undefined && m['withheld-no-terms'] === undefined
+     && m['not-attempted'] === 3 && m['body-unavailable'] === 2
      && m['body-source-unreachable'] === 1);
-  ck('the store was asked only for first-in-block bodies the node no longer serves',
-     rep.storeCalls === 3);
+  ck('the store was asked for every body the node no longer serves, at every index',
+     rep.storeCalls === 5);
   const { snap } = readSealedHistory(out);
   ck('the sealed snapshot reads back through the delta\'s own check', snap.blocks.length === 6);
   const w = snap.transactions.find((t) => t.txHash === TX.s);
@@ -633,6 +686,11 @@ test('⑤ the history backfill lists every transaction as a named row, and seals
      w.refusalReason === 'not-attempted' && w.outcome === 'not-attempted'
      && w.bodySource === 'store' && w.storeOutcome === 'verified' && w.container === undefined
      && /can be re-executed/.test(w.reason));
+  const k1 = snap.transactions.find((t) => t.txHash === TX.n1);
+  ck('…and so is one at index 1, sealed for ⑥ to decide, its sentence naming its index',
+     k1.txIndexInBlock === 1 && k1.refusalReason === 'not-attempted'
+     && k1.outcome === 'not-attempted' && k1.bodySource === 'store'
+     && /at index 1 of block 2/.test(k1.reason));
   ck('a heartbeat per checkpoint is logged', (r.se.match(/"event":"heartbeat"/g) ?? []).length === 3);
   writeFileSync(join(out, 'snapshot.json'), readFileSync(join(out, 'snapshot.json'), 'utf8') + ' ');
   ck('an edited sealed history is refused by the delta', throwsAs(() => readSealedHistory(out), InputRefused));
@@ -789,6 +847,32 @@ const MUTANTS = [
    'lib/redecided-set.mjs', '  delete row.refusal; delete row.detail;\n', ''],
   ['every runtime-refused row is taken as waiting, a named refusal included',
    'lib/redecided-set.mjs', '      && GENERIC_ERROR_CLASSES.includes(t.refusal),', ','],
+  // L6 (Chain-Data-Ingestion §6.2 ⑤ and ⑥, as amended; Data-Contract §5.2a).
+  ['L6: a follower `not-first-in-block` row is not replaceable',
+   'lib/redecided-set.mjs', "  follower: Object.freeze(['runtime-refused', 'not-first-in-block']),",
+   "  follower: Object.freeze(['runtime-refused']),"],
+  ['L6: a history `not-first-in-block` row is not replaceable',
+   'lib/redecided-set.mjs',
+   "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'not-first-in-block']),",
+   "  history: Object.freeze(['not-attempted', 'withheld-no-terms']),"],
+  ['L6: the delta stamps the follower\'s `@4` over joined rows it prohibits',
+   'site-publish.mjs', '    format: joinedFormat,', '    format: followerFormat,'],
+  ['L6: the history backfill seals an index > 0 row `not-first-in-block` again',
+   'backfill-history.mjs', "    const byHash = await call('node_getTxByHash', [eff.txHash]);",
+   "    if (i !== 0) return { ...base, outcome: 'not-first-in-block', refusalReason: "
+     + "'not-first-in-block', reason: 'index > 0' };\n"
+     + "    const byHash = await call('node_getTxByHash', [eff.txHash]);"],
+  // TWO MUTANTS FOR THE HOLD, because it has two defences. With the settle removed the
+  // WRITER GATE refuses the delta outright (the fifth element: the suite must die on that
+  // refusal, which is the "production cannot drift" property); with the gate removed too,
+  // the exit arm itself must go red.
+  ['L6 hold: without the settle, the writer gate refuses a needless `@3` join',
+   'site-publish.mjs', '  settleHeldFormat(snapshot);\n', '',
+   /carries no row blocktracer\/chain-snapshot@4 prohibits/],
+  ['L6 hold: without the settle or the gate, the join keeps `@3` after its last legacy row',
+   'site-publish.mjs',
+   "  settleHeldFormat(snapshot);\n  recountSnapshot(snapshot);\n  if (requiresRefusalReason(snapshot.format)) assertRefusalsAreClosed(snapshot.transactions);\n  assertWritableSnapshot(snapshot, 'site-publish.mjs delta');",
+   "  recountSnapshot(snapshot);\n  if (requiresRefusalReason(snapshot.format)) assertRefusalsAreClosed(snapshot.transactions);"],
   ['--max-load5 admits a worker whatever the load',
    'lib/redecided-set.mjs', '  for (let load5 = loadavg()[1]; load5 >= maxLoad5 && !stop(); load5 = loadavg()[1]) {',
    '  for (let load5 = 0; false; ) {'],
@@ -798,7 +882,7 @@ const MUTANTS = [
 ];
 if (!IN_MUTANT) {
   test('falsifying mutations: each rewrite of the shipped source reddens this suite');
-  for (const [label, file, needle, repl] of MUTANTS) {
+  for (const [label, file, needle, repl, refusal] of MUTANTS) {
     const root = mkdtempSync(join(tmpdir(), 'site-publish-mutant-'));
     const chainCopy = join(root, 'tools', 'chain');
     cpSync(here, chainCopy, { recursive: true });
@@ -814,7 +898,13 @@ if (!IN_MUTANT) {
     const r = spawnSync(process.execPath, [join(chainCopy, 'site-publish-selftest.mjs')],
       { encoding: 'utf8', env: { ...process.env, SITE_PUBLISH_SELFTEST_MUTANT: '1' } });
     const reds = (r.stdout.match(/^ {2}FAIL /gm) ?? []).length;
-    bite(`${label} (${reds} arm(s) red)`, r.status !== 0 && reds > 0);
+    // A mutant with an expected REFUSAL bites when the suite dies on exactly that refusal;
+    // every other mutant must redden at least one arm.
+    if (refusal) {
+      bite(`${label} (refused: ${refusal.test(r.stderr)})`, r.status !== 0 && refusal.test(r.stderr));
+    } else {
+      bite(`${label} (${reds} arm(s) red)`, r.status !== 0 && reds > 0);
+    }
     rmSync(root, { recursive: true, force: true });
   }
 }
@@ -822,7 +912,13 @@ if (!IN_MUTANT) {
 server.close();
 rmSync(tmp, { recursive: true, force: true });
 // Behaviour arms plus one per source mutation (MUTANTS). A mutant run counts the behaviour arms only.
-const BASE_ARMS = 146;
+// +11 for L6: +4 behaviour arms (an index-1 history row sealed `not-attempted`; a
+// follower and a history `not-first-in-block` row each replaced by a re-decided set; the
+// join keeps `@3` for a row `@4` prohibits) and +4 source mutations, one per new rule.
+// and, for the L6 `@3` hold, the join's `@3` -> `@4` exit with its control (+1), and two mutants
+// (+2): the settle removed (the writer gate must refuse) and settle and gate removed (the exit
+// arm must redden).
+const BASE_ARMS = 157;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

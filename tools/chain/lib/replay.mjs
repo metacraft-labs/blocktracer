@@ -581,6 +581,75 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
       };
     }
 
+    // ── RULE 2b, L6: THE INTRA-BLOCK OVERLAY'S TWO REFUSALS ─────────────────────────────
+    //
+    // aztec-avm-runtime 0afa496b replays a transaction at any index k of its block against
+    // the parent state plus the effects of transactions 0..k-1 (the intra-block overlay,
+    // Chain-Data-Ingestion §3.1). It refuses by name in two new cases, each of which the
+    // generic sentence below would leave for the reader to decode:
+    //
+    //   IntraBlockOverlayInconsistent  the block body disagreed with the node at one of the
+    //                                  block's boundary checks, so the overlay would seed
+    //                                  values the transaction never saw;
+    //   NoteHashReadUnanswerable       the execution read a note-hash leaf the replay cannot
+    //                                  place, so the read would answer "absent" off an
+    //                                  empty tree.
+    //
+    // Both reach `runtime-refused` through REASON_FOR_RUNTIME_CLASS (lib/refusal.mjs), with
+    // the class kept as evidence, and each row says which case it is.
+    if (why === 'IntraBlockOverlayInconsistent') {
+      const m = String(r.err ?? '')
+        .match(/^IntraBlockOverlayInconsistent: .*?failed ([0-9]+) consistency check\(s\) \(([^)]*)\)/m);
+      const checks = m === null ? 'a consistency check' : `${m[1]} consistency check(s) (${m[2]})`;
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `The replay builds the state this transaction saw from the published `
+            + `effects of the transactions before it in its block, and checks that view `
+            + `against the chain's node at the block's two boundaries. The view failed `
+            + `${checks}, so the runtime declined rather than replay against values the `
+            + `transaction may never have seen. The chain's execution stands; what disagreed `
+            + `is the replay's reconstruction. No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b (L6)',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
+    if (why === 'NoteHashReadUnanswerable') {
+      const said = String(r.err ?? '');
+      const leaf = said
+        .match(/^NoteHashReadUnanswerable: .*?\bat leaf index ([0-9][0-9, ]*[0-9]|[0-9])/m)?.[1];
+      const where = leaf === undefined ? 'the note-hash tree' : `leaf ${leaf} of the note-hash tree`;
+      // The runtime names a leaf it could place from the block body but this AVM host cannot
+      // seed ("this AVM host cannot place a note-hash leaf"). That is a different gap from a
+      // leaf nothing in the block placed, and the page should say which.
+      const placeable = /this AVM host cannot place a note-hash leaf/.test(said);
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `This transaction's execution read ${where}. `
+            + (placeable
+              ? 'An earlier transaction in the same block put that note hash there, and the '
+                + 'replay knows its value, but this replay host cannot place a note-hash leaf. '
+              : 'The replay cannot place that leaf: the tree is append-only and no node '
+                + 'method serves a note hash by index. ')
+            + `So the runtime declined rather than answer the read "absent" off an empty `
+            + `tree. The chain's execution stands; what is missing is the leaf on our side. `
+            + `No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b (L6)',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
+
     // ING-3: the runtime's class name is EVIDENCE and stays in `refusal`; the published
     // reason is a member of the closed set in `lib/refusal.mjs`, chosen from that class.
     // Four classes resolve to one of the milestone's named reasons and the rest to

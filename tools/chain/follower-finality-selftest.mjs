@@ -90,9 +90,17 @@ test('a reorg replayed: block 6 was replaced after the follower recorded it');
   ck('…and forgotten, so the follower can catch it again where it was re-included',
      !seen.has(h('ORPHAN')));
   const added = snap.transactions.filter((t) => t.blockNumber === 6);
+  // Since L6 the index-1 row is the same row an index-0 one is: the runtime replays any
+  // index, so a transaction the follower did not reach is the run not reaching it, and
+  // `not-first-in-block` is retired (`blocktracer/chain-snapshot@4` prohibits it).
   ck('the canonical block\'s transactions get rows, with the reasons the backfill writes',
      added.length === 2 && added[0].firstInBlock === true && added[1].txIndexInBlock === 1
-     && added[1].refusalReason === 'not-first-in-block' && typeof added[0].refusalReason === 'string');
+     && added[1].firstInBlock === false
+     && added[0].refusalReason === 'not-attempted' && added[1].refusalReason === 'not-attempted'
+     && added[0].outcome === added[1].outcome);
+  ck('…and no row it writes carries the retired `not-first-in-block`, at any index',
+     !snap.transactions.some((t) => t.outcome === 'not-first-in-block'
+                                    || t.refusalReason === 'not-first-in-block'));
   ck('the canonical block lists its transactions', b6.transactions.join() === [h('NEW0'), h('NEW1')].join());
 }
 
@@ -240,7 +248,8 @@ test('mutation: lib/finality.mjs with its hash comparison disabled keeps the orp
   ck('the mutant replaces nothing and the orphaned blocks stay (so the arms above bite)', kept);
 }
 
-const EXPECTED = 23;
+// 23 → 24 (L6): the backfilled canonical rows carry no retired `not-first-in-block`.
+const EXPECTED = 24;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
   console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`);

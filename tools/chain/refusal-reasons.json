@@ -27,9 +27,9 @@
     "reasons": [
         {
             "id": "not-first-in-block",
-            "durability": "permanent",
-            "statedBy": "aztec-avm-runtime replay/src/historical_state.ts IntraBlockPredecessorsUnavailable",
-            "condition": "The transaction is not at index 0 of its block. The historical-state mechanism answers reads at the settling block's PARENT, and that is the state only the first transaction saw; transaction k>0 saw the parent state plus the effects of the k before it, and no node method serves that intermediate view — it exists only inside the sequencer. Replaying against the parent anyway would read every slot an earlier transaction touched at a stale value, fail nothing, and produce a confidently wrong trace."
+            "durability": "repairable",
+            "statedBy": "no current producer (retired by blocktracer/chain-snapshot@4); rows written under @1-@3 by tools/chain/lib/refusal.mjs refuseNotFirstInBlock and by aztec-avm-runtime's pre-L6 IntraBlockPredecessorsUnavailable",
+            "condition": "Recorded by a producer that did not apply intra-block predecessor effects; retired: no @4 producer writes it (Data-Contract.md §5.2, §5.2a). The row's transaction is not at index 0 of its block, and the runtime that recorded it could replay only the first transaction, against the settling block's parent. That limit was the runtime's and not the chain's: the state transaction k>0 saw is the parent state plus the published effects of transactions 0..k-1 of the same block, which the block body determines and the node always serves, and the runtime now builds it as the intra-block overlay (Chain-Data-Ingestion.md §3.1, Aztec-Live-Chain-Replay L6). So the member is REPAIRABLE: a re-decided set (Chain-Data-Ingestion.md §6.2 ⑥) replays the transaction on the current runtime and replaces the row with a trace or another member. A page grades such a row as awaiting re-decision, never as permanent. It was `permanent` until 2026-12-19; durability is a property of the member, so the new grade applies to rows under every snapshot token."
         },
         {
             "id": "body-unavailable",

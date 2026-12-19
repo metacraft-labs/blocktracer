@@ -59,10 +59,10 @@
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { assertRefusalsAreClosed, refuseNotFirstInBlock,
-         classifyRefusal } from './lib/refusal.mjs';
+import { assertRefusalsAreClosed, classifyRefusal, positionInBlock } from './lib/refusal.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
-import { assertReadableSnapshotFormat } from './lib/snapshot-format.mjs';
+import { assertReadableSnapshotFormat, settleHeldFormat, assertWritableSnapshot }
+  from './lib/snapshot-format.mjs';
 // §5.3's cost vector and execution partition, stated by the producer that knows them.
 import { costVectorForRow, executionsForRow } from './lib/producer-facts.mjs';
 
@@ -161,6 +161,8 @@ function save() {
   // ING-3's gate, the same one `follow-chain.mjs` applies at its own save: a snapshot may
   // not be written holding a transaction that is untraced for no stated reason.
   assertRefusalsAreClosed(snap.transactions);
+  settleHeldFormat(snap);                 // L6: `@3` only while a legacy row is left
+  assertWritableSnapshot(snap, snapPath);
   const tmp = `${snapPath}.tmp`;
   // INDENT 1, WHICH IS `follow-chain.mjs`'s `saveSnapshot` AND NOT A TASTE.
   // These files are 40,000 lines; a repair that re-indented one would land a
@@ -226,9 +228,10 @@ for (let n = from; n <= to; n++) {
       // sentences are the follower's own, because they describe the same two
       // situations and a second wording of them would be a second thing to keep
       // true.
-      const why = i !== 0
-        ? refuseNotFirstInBlock({ blockNumber: n, txIndexInBlock: i,
-                                  where: 'backfill-blocks.mjs' })
+      //
+      // AT ANY INDEX since L6: an index > 0 row was `refuseNotFirstInBlock` here, a member
+      // now retired (`chain-snapshot@4` prohibits it) because the runtime replays any index.
+      const why =
         // WAS `refuseBodyUnavailable`, WHOSE SENTENCE ENDS "it can no longer be
         // re-executed" — measured false on 2026-09-10. The node's pruning is real
         // and it is not the only publisher: the keyless `TxFileStore` serves the
@@ -236,10 +239,10 @@ for (let n = from; n <= to; n++) {
         // 343 historic transactions through it. A repair tool that writes no
         // container has not met an obstacle, it has not looked, and that is the
         // one thing `not-attempted` means.
-        : { outcome: 'not-attempted', ...classifyRefusal({
+        { outcome: 'not-attempted', ...classifyRefusal({
             condition: 'historic-range-not-replayed',
             where: 'backfill-blocks.mjs',
-            narrative: `This transaction is first in block ${n}, so it can be re-executed `
+            narrative: `This transaction is ${positionInBlock(n, i)}, so it can be re-executed `
               + `from published data: the node no longer serves its body, but the keyless `
               + `transaction file store does. This record was REPAIRED rather than `
               + `captured — the tool that wrote it re-reads block metadata and replays `
