@@ -491,6 +491,10 @@
           cp -r ${./.} source
           chmod -R u+w source
           cd source
+          # SEC-958: before recording what the site publishes, prove a recording carries nothing
+          # from the environment that made it (a planted canary, a real nargo recording, and a
+          # mutant that must leak it). Producers run with PATH, HOME and TMPDIR only.
+          node tools/fixtures/recorder-env-canary-selftest.mjs
           node tools/fixtures/prepare-recordings.mjs --force
           mkdir -p $out
           node --input-type=module - "$out" <<'JS'
