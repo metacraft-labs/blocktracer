@@ -3,8 +3,8 @@
 // The corpus's deepest Starknet transaction runs 18,903 steps through 354
 // frames (353 calls opened — entry points and internal Cairo functions), and
 // its source pane carries 70,727 lines of CASM listings and the Cairo sources
-// behind them. That is the shape codetracer-pm's 2026-10-20 issue names for
-// the call trace ("deep and wide") and the shape no Aztec recording has.
+// behind them. That is the shape a Starknet recording gives the call trace
+// ("deep and wide") and the shape no Aztec recording has.
 //
 // It is its own journey because its first live paint is the costly one: it
 // renders and lays out the whole listing, and before the island was decoded
@@ -18,7 +18,7 @@ import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "the-deepest-starknet-session-comes-up";
 export const claim = "The deepest Starknet session comes up, and its call tree fits the pane.";
-export const spec = "codetracer-pm issue 2026-10-20 (HSF-B2, Starknet) — BlockTracer";
+export const spec = "Starknet recordings in the shared views — BlockTracer";
 export const assertions = 5;
 export const needsEngine = true;
 

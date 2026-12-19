@@ -1,8 +1,8 @@
 // "A Starknet session shows what its recording carries, in the shared panes."
 //
 // A Starknet recording puts three shapes in front of the debugger that no
-// Aztec recording does (codetracer-pm 2026-10-20, "HSF-B2's shared views must
-// render Starknet recordings"):
+// Aztec recording does, and CodeTracer's shared views must render Starknet
+// recordings in all three:
 //
 //   1. VALUES ARE FELTS. Call arguments are `ValueRecord::BigInt` — 252-bit
 //      field elements — and `calldata` is a Sequence of them, beside String
@@ -50,7 +50,7 @@ import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "a-starknet-session-shows-what-it-recorded";
 export const claim = "A Starknet session shows what its recording carries, in the shared panes.";
-export const spec = "codetracer-pm issue 2026-10-20 (HSF-B2, Starknet) — BlockTracer";
+export const spec = "Starknet recordings in the shared views — BlockTracer";
 export const assertions = 18;
 export const needsEngine = true;
 

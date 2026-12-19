@@ -72,7 +72,7 @@ export const assertions = 3 + 2 * FRAME_ASSERTIONS;
  * The engine, held in flight (journey 26's `HOLD_ENGINE`), so the served frame
  * is the state read and not a window to beat. This journey judges the frame the SERVER sent (journey 06 judges the hydrated one). Read at `load` with nothing
  * held, hydration repaints the panes from the live engine ~2.3–2.7 s later, and
- * on a slow runner that repaint can overtake the read (codetracer-pm issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ * on a slow runner that repaint can overtake the read (see `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
  */
 const HOLD_ENGINE = ["**/replay-engine/**"];
 

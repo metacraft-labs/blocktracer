@@ -91,8 +91,8 @@ const LEAD_IN_WOULD_HAVE_CUT = (at, lines) =>
  *
  * THIS USED TO READ AT `load` with nothing held, so the one evaluate below
  * hit-tested the served pane, the pane `renderPanes` was rewriting on the
- * landing stop, or the hydrated one, depending on the runner (codetracer-pm
- * issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ * landing stop, or the hydrated one, depending on the runner (see
+ * `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
  *
  * WHY THE SERVED PANE AND NOT THE SETTLED LIVE ONE, which was tried first
  * (journey 24's `openSettled`). Every reference this journey compares against

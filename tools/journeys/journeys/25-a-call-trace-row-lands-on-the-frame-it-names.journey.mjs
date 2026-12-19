@@ -120,8 +120,8 @@ const SERVED_ROWS = ".ctview.def .ctrow";
  * found nothing, and `page.click` waited out its 30 s. Measured 2026-12-03, 16
  * local runs and both CI attempts on blocktracer #118: every run that read step
  * 59 was red (6 of 6, plus 2 of 2 in CI), every run that read step 60 green (0
- * of 10 red). codetracer-pm
- * issues/2026-12-03-blocktracer-call-trace-journey-intermittently-finds-no-live-call-trace-rows.md.
+ * of 10 red). So the journey intermittently found no live Call Trace rows,
+ * and which runs did was decided by the step the read landed on.
  *
  * WHICH SIDE OF THE PRODUCT'S DEADLINE, by probe.mjs's rule (`visit`,
  * `settleMs`): does the product leave evidence behind when its deadline fires?
@@ -277,8 +277,8 @@ export async function run({ browser, site, j }) {
     // AND FOR THE VIEW TO HAVE WRITTEN ITS ROWS, not only its first one. The
     // selector above is satisfied by the first row attached; the windowed view
     // binds the rest after it, and a group read at that instant can count a
-    // collision short or miss it (codetracer-pm
-    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // collision short or miss it (see
+    // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
     // Bounded; on a timeout the rows are read as they stand.
     await waitForStable(
       opened.page,
