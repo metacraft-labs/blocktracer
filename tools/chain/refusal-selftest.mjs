@@ -1595,6 +1595,9 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     ['watch-chain-selftest.sh', /"\$asserted" -ne (\d+) \]/],
     ['calltrace-fold-selftest.mjs', /asserted !== (\d+)\) \{/],
     ['backfill-bodies-selftest.mjs', /asserted !== (\d+)\) \{/],
+    // THE PINNED AZTEC NETWORK CONFIG AND ITS STORE ALLOW-LIST, offline (stub servers on
+    // loopback), so its `DECLARED` is its total. Chain-Data-Ingestion §4.4.
+    ['aztec-network-config-selftest.mjs', /^const DECLARED = (\d+);/m],
     ['refusal-selftest.mjs', /^expectCount\((\d+)\);/m],
     ['coverage-contiguity-selftest.mjs', /asserted !== (\d+)\) \{/],
     ['identifier-encoding-selftest.mjs', /asserted !== (\d+)\) \{/],
@@ -1673,7 +1676,7 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // loopback), so its `BASE_ARMS` is its total. Chain-Data-Ingestion §4.8 and §6.2 ⑤.
     ['site-publish-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     // THE FOLLOWER'S FINALITY RE-CHECK, offline (the node is a function). Its EXPECTED is
-    // its total, the source mutant included. Issue 2026-12-16 (orphaned reorged blocks).
+    // its total, both source mutants included (orphaned reorged blocks, and re-inclusion).
     ['follower-finality-selftest.mjs', /^const EXPECTED = (\d+);/m],
   ];
   const terms = [];
@@ -1703,7 +1706,7 @@ test('the recipe\'s declared assertion total is the one the suites declare');
                    'NINE', 'TEN', 'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', 'FIFTEEN',
                    'SIXTEEN', 'SEVENTEEN', 'EIGHTEEN', 'NINETEEN', 'TWENTY', 'TWENTY-ONE',
                    'TWENTY-TWO', 'TWENTY-THREE', 'TWENTY-FOUR', 'TWENTY-FIVE', 'TWENTY-SIX',
-                   'TWENTY-SEVEN', 'TWENTY-EIGHT', 'TWENTY-NINE', 'THIRTY'];
+                   'TWENTY-SEVEN', 'TWENTY-EIGHT', 'TWENTY-NINE', 'THIRTY', 'THIRTY-ONE'];
     const statedWord = m[1];
     const stated = m[2].split(' + ').map(Number);
     const statedTotal = Number(m[3]);
@@ -2014,7 +2017,10 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
 //   +1  a TWENTY-NINTH suite joined `chain-selftest` — `site-publish-selftest`, the site
 //       path's terms gate and the history backfill (Chain-Data-Ingestion §4.8, §6.2 ⑤,
 //       2026-12-03) — at the same single assertion.
-expectCount(270);
+//   +1  a THIRTY-FIRST suite joined `chain-selftest` — `aztec-network-config-selftest`, the
+//       pinned Aztec network config and its store allow-list (Chain-Data-Ingestion §4.4,
+//       2026-12-19) — at the same single assertion.
+expectCount(271);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

@@ -118,7 +118,7 @@ import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
 import { REDECIDED_FORMAT, sealRedecidedSet, RedecidedSetRefused,
-  REDECIDE_SELECTIONS, pendingRedecision, admitWhenLoadBelow }
+  REDECIDE_SELECTIONS, pendingRedecision, admitWhenLoadBelow, parseMaxLoad5 }
   from './lib/redecided-set.mjs';
 import { readSealedHistory, assertSameRollup } from './site-publish.mjs';
 import { rollupIdentity } from './backfill-history.mjs';
@@ -1257,7 +1257,9 @@ async function runRedecide(nodeInfoAtStart) {
   const select = arg('select', 'generic-error');
   const concurrency = Math.max(1, Number(arg('concurrency', '1')));
   const limit = Math.max(0, Number(arg('limit', '0')));
-  const maxLoad5 = Number(arg('max-load5', '0'));
+  let maxLoad5;
+  try { maxLoad5 = parseMaxLoad5(arg('max-load5', '0')); }
+  catch (e) { console.error(e.message); return 2; }
   const sel = REDECIDE_SELECTIONS[select];
   if (!input || !out || !sel) {
     console.error('usage: --redecide --input SNAPDIR --out SETDIR --runtime R '

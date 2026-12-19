@@ -661,12 +661,12 @@ jobs:
         # The tools used to read AztecProtocol/networks' network_config.json from the live
         # branch at every start, and that file picks the host bodies are fetched from. Now
         # they read a vendored copy at a recorded commit and refuse any store host off the
-        # allow-list (Chain-Data-Ingestion §4.4). Offline; each refusal has its control,
+        # allow-list (Chain-Data-Ingestion §4.4). 26 assertions, offline; each refusal has its control,
         # and one arm runs the real tool against a config naming an unlisted host.
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 270 assertions, and the reason it is offline is the reason it
+        # ING-3, 271 assertions, and the reason it is offline is the reason it
         # exists. A 400-block mainnet backfill exited 0 reporting "0 divergent,
         # 0 refused" and a sample of 61 mainnet transactions were all at index
         # 0 — so the refusal path has NEVER FIRED in a real run and every
@@ -1360,7 +1360,7 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 115 arms, host-independent: a stub node and body store on loopback, no network.
+        # 119 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
@@ -1375,7 +1375,7 @@ jobs:
         run: node tools/chain/site-publish-selftest.mjs
 
       - name: Does the follower replace a block a reorg replaced?
-        # 15 assertions, host-independent: the node is a function over a canonical chain.
+        # 23 assertions, host-independent: the node is a function over a canonical chain.
         #
         # The follower records blocks up to the proposed tip; lib/finality.mjs re-checks each
         # height once it finalizes, replaces a block the node no longer has, re-decides its
