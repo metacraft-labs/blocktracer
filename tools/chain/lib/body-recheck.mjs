@@ -4,8 +4,48 @@
 // the bytes are read back (a producer's retained copy, or a fresh fetch from the store) and checked.
 // A row whose bytes cannot be had, or do not verify, refuses the delta by name.
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join, dirname } from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+
+/** The pinned runtime: its rev is flake.lock's, its verifier files are named by sha256. */
+export const RUNTIME_PIN = Object.freeze(JSON.parse(readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), 'runtime-pin.json'), 'utf8')));
+
+export class RuntimeNotPinned extends Error {
+  constructor(runtime, problems) {
+    super(`${runtime} is not the pinned aztec-avm-runtime ${RUNTIME_PIN.repo}@${RUNTIME_PIN.rev}, `
+      + `so its verifier is not used: ${problems.join('; ')}`);
+    this.name = 'RuntimeNotPinned';
+    this.exitCode = 65;
+  }
+}
+
+/**
+ * Check `runtime` against RUNTIME_PIN WITHOUT importing anything from it: each pinned file's
+ * sha256, and each imported package's installed version against the pinned lockfile. A runtime
+ * before the payload-binding fix, or any other checkout, fails here by name.
+ */
+export function assertPinnedRuntime(runtime, pin = RUNTIME_PIN) {
+  const problems = [];
+  for (const [rel, want] of Object.entries(pin.files)) {
+    const f = join(runtime, rel);
+    if (!existsSync(f)) { problems.push(`${rel} is missing`); continue; }
+    const have = createHash('sha256').update(readFileSync(f)).digest('hex');
+    if (have !== want) problems.push(`${rel} sha256 ${have}, pinned ${want}`);
+  }
+  if (!problems.length) {
+    const lock = JSON.parse(readFileSync(join(runtime, 'replay/package-lock.json'), 'utf8'));
+    for (const p of pin.packages) {
+      const want = lock.packages?.[`node_modules/${p}`]?.version;
+      const pj = join(runtime, 'replay/node_modules', p, 'package.json');
+      const have = existsSync(pj) ? JSON.parse(readFileSync(pj, 'utf8')).version : '(not installed)';
+      if (!want || have !== want) problems.push(`${p} is ${have}, the pinned lockfile says ${want ?? '(absent)'}`);
+    }
+  }
+  if (problems.length) throw new RuntimeNotPinned(runtime, problems);
+  return { repo: pin.repo, rev: pin.rev, bodyStoreSha256: pin.files['replay/tools/body_store.mjs'] };
+}
 
 export class BodyRecheckMissing extends Error {
   constructor(failures) {
@@ -26,13 +66,18 @@ export function storeBodyRows(rows) {
   return rows.filter((r) => r?.bodySource === 'store' && !NO_BODY_OUTCOMES.has(r.outcome));
 }
 
-/** The pinned runtime's verifier: `(txHash, bytes) => Promise` that throws on anything but a valid body. */
-export async function loadRuntimeVerifier(runtime) {
-  const path = join(runtime, 'replay/tools/body_store.mjs');
-  if (!existsSync(path)) throw new Error(`${runtime} carries no replay/tools/body_store.mjs`);
-  const m = await import(pathToFileURL(path).href);
-  if (typeof m.txResultFromBody !== 'function') throw new Error(`${path} exports no txResultFromBody`);
-  return (txHash, bytes) => m.txResultFromBody(txHash, bytes);
+/**
+ * The pinned runtime's verifier: `(txHash, bytes) => Promise` that throws on anything but a valid
+ * body, with `.pin` naming the runtime it came from. The runtime is checked against RUNTIME_PIN
+ * BEFORE anything is imported from it.
+ */
+export async function loadRuntimeVerifier(runtime, pin = RUNTIME_PIN) {
+  const identity = assertPinnedRuntime(runtime, pin);
+  const m = await import(pathToFileURL(join(runtime, 'replay/tools/body_store.mjs')).href);
+  if (typeof m.txResultFromBody !== 'function') throw new RuntimeNotPinned(runtime, ['exports no txResultFromBody']);
+  const verify = (txHash, bytes) => m.txResultFromBody(txHash, bytes);
+  verify.pin = identity;
+  return verify;
 }
 
 /** `<dir>/<txHash>.bin` from the first dir that holds it, or null. */

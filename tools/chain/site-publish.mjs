@@ -412,6 +412,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
  */
 export async function publishDelta(outDir, d, gate) {
   const verified = await assertStoreBodiesVerify(d.snapshot.transactions, gate);
+  // Which verifier decided: the pinned runtime's identity, or null when no store body needed one.
+  d.manifest.bodyVerifier = gate?.verify?.pin ?? null;
   writeDelta(outDir, d);
   return verified;
 }
