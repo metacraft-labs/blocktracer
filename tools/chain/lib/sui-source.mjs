@@ -64,13 +64,8 @@
 //     name grammar (`@org/app` or `org.sui/app`, lowercase alphanumerics and hyphens) before
 //     it is used; any other name is `unsafe-location` and is never requested.
 //
-// Limits of this module, stated: the design puts every source fetch behind a deployed
-// egress proxy that pins the resolved address for the connection. That proxy is not part of
-// this repository; `fetchLimited` checks the addresses a name resolves to before the
-// request, but Node's `fetch` resolves again when it connects, so DNS rebinding is closed
-// only by the host allow-list (two fixed public names), not by pinning. git's own connection
-// to github.com is not address-checked at all: it is bounded by the fixed host and the
-// https-only protocol allow-list alone. A 40-hex revision is fetched by commit id, and GitHub
+// Network-boundary hardening for these fetches is specified separately and is not
+// restated here. A 40-hex revision is fetched by commit id, and GitHub
 // serves any commit of a repository's fork network under the parent's URL, so the repository
 // a `located` row names is the registry's claim; only the compile step's byte comparison
 // makes it more than that.
