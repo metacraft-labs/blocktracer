@@ -8,8 +8,8 @@
 // Left to itself, `sui move build` fetches every `git` dependency with its own git, from
 // whatever host the manifest names, and adds the framework (`Sui` and `MoveStdlib`) as
 // implicit git dependencies of every package that does not declare them. None of that goes
-// through the checks `sui-source.mjs` applies (GitHub only, a validated address, blobs bound
-// to the tree that names them). So the graph is resolved here instead:
+// through the checks `sui-source.mjs` applies (GitHub only, the sandboxed egress path, blobs
+// bound to the tree that names them). So the graph is resolved here instead:
 //
 //   1. Every manifest of the staged tree is parsed as TOML (`dependencyEntries`, over the
 //      table tree `move-toml.mjs` builds), so a dependency reaches the same place whichever
@@ -491,26 +491,32 @@ export function dependencyCache(dir, { uid = currentUid() } = {}) {
 
 /**
  * Fetch one dependency `(repository, commit, subdir)` into `cache` through the pinned path:
- * `gitTree` (trees only, a validated address of github.com, with the tree proof) and
+ * `gitTree` (trees only, through the egress proxy to github.com, with the tree proof) and
  * `fetchPackageFiles` (each file bound to its blob id), with `DEPENDENCY_EXTRA_FILES`. Only a
  * 40-hex commit is fetched: a named revision is bound to its commit before (see the header).
  * Returns true when stored, false when the commit or the package does not exist or exceeds the
  * limits. `gitCacheDir` holds the bare tree caches (checked by `ensurePrivateDir`); `runImpl`,
- * `resolve` and `transport` are the seams.
+ * `resolve` and `transport` are the seams, and `egress` the egress session (`openEgress`)
+ * both halves go through instead of the process's default one (`defaultEgress`): its `git`
+ * runs the tree transfers and its `transport` the file fetches, unless `runImpl` or
+ * `transport` replaces that half.
  */
-export async function fetchIntoCache({ cache, repository, commit, subdir, gitCacheDir, runImpl, resolve, transport }) {
+export async function fetchIntoCache({ cache, repository, commit, subdir, gitCacheDir, runImpl, resolve, transport,
+                                       egress }) {
   const r = parseRepository(repository);
   if (r === null) return false;
   if (!isCommit(commit)) throw new Error(`a dependency is fetched by commit id, not '${commit}'`);
   ensurePrivateDir(gitCacheDir);
   const tree = await gitTree({ owner: r.owner, repo: r.repo, revision: commit, path: subdir, cacheDir: gitCacheDir,
-                               proof: true, ...(runImpl ? { runImpl } : {}), ...(resolve ? { resolve } : {}) });
+                               proof: true, ...(runImpl ? { runImpl } : {}), ...(resolve ? { resolve } : {}),
+                               ...(egress ? { egress } : {}) });
   if (tree === null) return false;
   // The files are fetched at the commit the proof reached (`commitObject`): a 40-hex revision
   // that names a tag object resolves to that commit, whose tree is the one listed.
   const got = await fetchPackageFiles({ owner: r.owner, repo: r.repo, commit: tree.commitObject ?? tree.commit, path: subdir,
     entries: tree.entries, extra: DEPENDENCY_EXTRA_FILES,
-    ...(transport ? { transport } : {}), ...(resolve ? { resolve } : {}) });
+    ...(transport ? { transport } : egress ? { transport: (u, o) => egress.transport(u, o) } : {}),
+    ...(resolve ? { resolve } : {}) });
   if (got === null || got.limits) return false;
   cache.store(r.url, { commit: tree.commit, objects: tree.proof, files: got.files }, subdir);
   return true;
