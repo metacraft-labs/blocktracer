@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 
 import { computeDelta, auditTree, readSealedHistory, InputRefused } from './site-publish.mjs';
 import { sealRedecidedSet, readSealedRedecidedSet, RedecidedSetRefused, REDECIDED_FORMAT,
-  admitWhenLoadBelow }
+  admitWhenLoadBelow, admissionOpen }
   from './lib/redecided-set.mjs';
 import { backfillHistory, HistoryRefused } from './backfill-history.mjs';
 import { deletionList, walkTxCursors, v5BlockCursors, DeletionListRefused }
@@ -386,6 +386,22 @@ test('--max-load5: a re-decide worker starts a row only while load5 is below the
      await admitWhenLoadBelow(Number.MAX_VALUE) === 0);
 }
 
+test('--admit-for: a re-decide run starts rows only inside its admission window');
+{
+  ck('inside the window a row may start', admissionOpen(1000, 999));
+  ck('at the deadline the window is closed (no row starts at or after it)',
+     !admissionOpen(1000, 1000) && !admissionOpen(1000, 5000));
+  ck('no --admit-for (Infinity): the window never closes', admissionOpen(Infinity, Number.MAX_VALUE));
+  // The run wires the window into BOTH places a worker can start a row from: the load wait
+  // gives up when the window closes, and the admission check refuses the next row.
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'ingest-range.mjs'), 'utf8');
+  ck('ingest-range stops the load wait when the window closes, and refuses the next row',
+     src.includes("stop: () => stoppedBy !== null || !admissionOpen(admitUntil)")
+     && src.includes("if (!admissionOpen(admitUntil)) { stoppedBy ??= 'admission-window-closed'; break; }"));
+  ck('ingest-range saves every decided row as it is decided',
+     /decided\+\+;\n(?:\s*\/\/[^\n]*\n)*\s*save\(\);/.test(src));
+}
+
 test('L3 — the audit reads the TREE against the snapshots as they lie on disk');
 {
   const tree = join(tmp, 'tree');
@@ -610,6 +626,13 @@ const MUTANTS = [
   ['the gate on UNLABELLED rows only (an absent bodySource read as the store)',
    'site-publish.mjs', `    const r = redecide(t0, 'follower');`,
    `    if (t0.bodySource === undefined && TRACED_OUTCOMES.includes(t0.outcome)) { rows.push({ txHash: t0.txHash, blockNumber: t0.blockNumber, txIndexInBlock: t0.txIndexInBlock, revertCode: t0.revertCode, outcome: 'pruned', refusalReason: 'withheld-no-terms', reason: 'no terms' }); continue; }\n    const r = redecide(t0, 'follower');`],
+  ['the admission window never closes',
+   'lib/redecided-set.mjs', 'export const admissionOpen = (admitUntilMs, nowMs = Date.now()) => nowMs < admitUntilMs;',
+   'export const admissionOpen = (admitUntilMs, nowMs = Date.now()) => true;'],
+  ['ingest-range ignores the admission window when admitting a row',
+   'ingest-range.mjs', "      if (!admissionOpen(admitUntil)) { stoppedBy ??= 'admission-window-closed'; break; }\n", ''],
+  ['ingest-range saves only once a minute again',
+   'ingest-range.mjs', '      save();\n      if (Date.now() - lastProgress > 60_000)', '      if (Date.now() - lastProgress > 60_000)'],
   ['the delta drops bodySource from a published trace (provenance lost)',
    'site-publish.mjs', 'const t = { ...t0, container:', 'const t = { ...t0, bodySource: undefined, container:'],
   ['a re-decided set may replace ANY row',
@@ -677,7 +700,7 @@ if (!IN_MUTANT) {
 server.close();
 rmSync(tmp, { recursive: true, force: true });
 // 85 behaviour arms plus one per source mutation (12). A mutant run counts the 85 only.
-const BASE_ARMS = 115;
+const BASE_ARMS = 123;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

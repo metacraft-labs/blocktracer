@@ -202,6 +202,13 @@ export function pendingRedecision(t, select, where) {
  *  answer what is known to be one runtime revision's crash. */
 export const awaitsRedecision = (t) => REDECIDE_SELECTIONS['generic-error'].pick(t);
 
+/** THE ADMISSION WINDOW (`ingest-range.mjs --redecide --admit-for S`): a run may START a row
+ *  only until `admitUntilMs`; a row already replaying is never interrupted. A step with a time
+ *  cap (a 50-minute turn) closes admission early enough for its in-flight rows to finish, so
+ *  the cap throws no decided work away. `admitUntilMs` of Infinity (no `--admit-for`) never
+ *  closes. */
+export const admissionOpen = (admitUntilMs, nowMs = Date.now()) => nowMs < admitUntilMs;
+
 /** ADMISSION ON A SHARED HOST: a re-decide worker starts its next row only while the host's
  *  five-minute load average is below `maxLoad5` (`ingest-range.mjs --redecide --max-load5`).
  *  It waits, polling, while the load is at or above it, and returns how many polls it waited
