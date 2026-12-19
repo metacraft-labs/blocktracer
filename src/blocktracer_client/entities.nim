@@ -2,7 +2,7 @@
 ##
 ## A transaction is assembled from the three layers the contract separates and
 ## never merges on the producer side
-## ([Static-Site-Architecture.md](../../../codetracer-specs/BlockTracer/Static-Site-Architecture.md)
+## (the static-site architecture specification,
 ## §2.3, §2.3a, §2.3b):
 ##
 ##   1. `/d/{chain}/tx/**`            immutable facts, permanent
