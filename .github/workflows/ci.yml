@@ -1364,7 +1364,7 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 127 arms, host-independent: a stub node and body store on loopback, no network.
+        # 138 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
