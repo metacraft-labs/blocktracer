@@ -1706,8 +1706,9 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     ['flow-awkward-cases-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     // The era expectation's judge, offline, so its `BASE_ARMS` is its total.
     ['era-analysis-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
-    // The Sui producer's offline suite, in the commonest pattern.
-    ['sui-producer-selftest.mjs', /asserted !== (\d+)\) \{/],
+    // The Sui producer's offline suite. Its literal is what ran plus what a platform skipped
+    // by name (the arms that bind 127.0.0.2, on darwin), so it is read in that spelling.
+    ['sui-producer-selftest.mjs', /asserted \+ skipped !== (\d+)\) \{/],
     // The Starknet producer's offline suite, which states its figure as a constant.
     ['starknet-producer-selftest.mjs', /^const DECLARED = (\d+);/m],
     // The Solana producer's offline suite: no host configurations, so `BASE_ARMS` is its total.
