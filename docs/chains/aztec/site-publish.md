@@ -19,8 +19,7 @@ deployed.**
 
 **Read first:** [`README.md`](README.md) and
 [`../../AZTEC-NETWORK-GENERATIONS.md`](../../AZTEC-NETWORK-GENERATIONS.md). The spec
-draft this study feeds is in §10, as
-[`spec-continuous-ingestion.patch`](spec-continuous-ingestion.patch).
+change this study fed is described in §10.
 
 **Revisions read:** blocktracer `agents` `1887abb` and `design/generation-keys`
 `4c4dc5e`, infra `live` `6cf71097`, and the specs at `0ae01c86`.
@@ -695,7 +694,6 @@ transactions a day per chain, carried by the §8 ticks.
 
 ## 10. Spec text (ruling C)
 
-**The draft:** [`spec-continuous-ingestion.patch`](spec-continuous-ingestion.patch).
 **Landed 2026-12-03** as spec commit `2c358d097`. Landing it moved
 Deployment-And-Operations line numbers, so it also re-points three citations in the
 Chain-Expansion plan.
