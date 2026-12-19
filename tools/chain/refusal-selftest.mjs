@@ -1968,7 +1968,7 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════════════
-//  L6 — EVERY PUBLIC TRANSACTION REPLAYS (codetracer-pm Aztec-Live-Chain-Replay L6)
+//  L6 — EVERY PUBLIC TRANSACTION REPLAYS, NOT ONLY THE FIRST OF ITS BLOCK
 // ═══════════════════════════════════════════════════════════════════════════════════════
 //
 // The milestone's blocktracer verification, by its spec name. Four claims, each with a
