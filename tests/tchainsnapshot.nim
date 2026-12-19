@@ -981,7 +981,7 @@ suite "a refusal names the §5 rule it enforces, and the repaired snapshot inges
   # 191 → 195: ONE rule added (S5-VERSION-STATED, 2026-11-03, Aptos's
   # `globalVersion` ordering), 1 × 4 = 4.
   # 195 → 199: ONE rule added (S5-NOT-FIRST-IN-BLOCK-RETIRED, 2026-12-19,
-  # Aztec-Live-Chain-Replay L6), 1 × 4 = 4.
+  # L6, intra-block replay), 1 × 4 = 4.
   expectCount(199)
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2733,7 +2733,7 @@ suite "§5.3's facts: required by name on @3, and @1/@2 short of one is refused 
   expectCount(3 * (7 * 5 - 3) + 3 * 10)
 
 # ───────────────────────────────────────────────────────────────────────────
-# `@4` RETIRES `not-first-in-block` — Aztec-Live-Chain-Replay L6.
+# `@4` RETIRES `not-first-in-block` — L6, intra-block replay.
 #
 # Data-Contract.md §5.2a: `blocktracer/chain-snapshot@4` is `@3` plus ONE
 # PROHIBITION. No row carries `outcome` or `refusalReason` `not-first-in-block`,

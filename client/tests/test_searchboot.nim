@@ -1,5 +1,5 @@
 ## The browser's half of search, tested without a browser —
-## [Search-And-Routing.md](../../../codetracer-specs/BlockTracer/Search-And-Routing.md)
+## the search and routing specification's
 ## §4 (the direct path), §5 (the index and its two requests) and §5.4 (the
 ## fallback), over `client/searchboot/searchboot.nim`.
 ##
