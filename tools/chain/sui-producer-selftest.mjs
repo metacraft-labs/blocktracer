@@ -122,7 +122,7 @@ import {
 } from './lib/sui-packages.mjs';
 import { ENTERED, READING as IDENTITY_READING, TRANSCRIPTS } from './sui-package-identity-check.mjs';
 import {
-  classifyLicence, fetchLimited, fetchPackageFiles, gitBlobId, gitPinArgs, gitTree, MIN_GIT_VERSION,
+  classifyLicence, fetchLimited, fetchPackageFiles, gitBlobId, gitPinArgs, gitTree, isNonPublicAddress, MIN_GIT_VERSION,
   mvrSourcePlan, OUTCOMES, pinnedTransport, republicationFor, systemSourcePlan,
 } from './lib/sui-source.mjs';
 import { enteredIdentities, PLAN, planFor, replan } from './sui-source-plan.mjs';
@@ -797,6 +797,34 @@ test('§10 source resolution: provider, outcome and revision per package entered
      await refused(() => fetchLimited(raw.replace('https:', 'http:'), { resolve: publicDns }), /not https/)
      && await refused(() => fetchLimited('https://gitlab.com/x', { resolve: publicDns }), /allow-list/)
      && await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '169.254.169.254' }] }), /non-public/));
+  // The address rule, range by range: each arm refuses the range's first and last address
+  // (or an address inside it), and the forms that carry an IPv4 address are judged by it,
+  // with a public embedded address as the control beside the private one.
+  const allRefused = (xs) => xs.every((x) => isNonPublicAddress(x));
+  const noneRefused = (xs) => xs.every((x) => !isNonPublicAddress(x));
+  ck('the address rule refuses 192.0.2.0/24 (documentation)', allRefused(['192.0.2.0', '192.0.2.255'])
+     && await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '192.0.2.1', family: 4 }] }), /non-public/));
+  ck('the address rule refuses 192.88.99.0/24 (6to4 relay anycast)', allRefused(['192.88.99.0', '192.88.99.255']));
+  ck('the address rule refuses 198.51.100.0/24 (documentation)', allRefused(['198.51.100.0', '198.51.100.255']));
+  ck('the address rule refuses 203.0.113.0/24 (documentation)', allRefused(['203.0.113.0', '203.0.113.255']));
+  ck('the address rule judges 64:ff9b::/96 by its IPv4 address: 127.0.0.1 and 10.0.0.1 refused; CONTROL: 8.8.8.8 accepted',
+     allRefused(['64:ff9b::7f00:1', '64:ff9b::10.0.0.1']) && noneRefused(['64:ff9b::8.8.8.8', '64:ff9b::808:808']));
+  ck('the address rule refuses 100::/64 (discard)', allRefused(['100::', '100::ffff:ffff:ffff:ffff']));
+  ck('the address rule refuses 2001::/23 (IETF protocol assignments)', allRefused(['2001::1', '2001:1ff:ffff::1'])
+     && await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '2001::1', family: 6 }] }), /non-public/));
+  ck('the address rule refuses 2001:db8::/32 (documentation)', allRefused(['2001:db8::', '2001:db8:ffff::1']));
+  ck('the address rule judges 2002::/16 (6to4) by its IPv4 address: 127.0.0.1 and 192.168.1.1 refused; CONTROL: 8.8.8.8 accepted',
+     allRefused(['2002:7f00:1::', '2002:c0a8:101::1']) && noneRefused(['2002:808:808::1']));
+  ck('the address rule reads any IPv6 spelling: expanded loopback, an IPv4-mapped address in hex, a zone id, '
+     + 'and a non-address are refused',
+     allRefused(['0:0:0:0:0:0:0:1', '0000::0001', '::ffff:7f00:1', '0:0:0:0:0:ffff:a00:1', 'fe80::1%eth0', 'not-an-ip']));
+  ck('CONTROL: public addresses next to every range are accepted (IPv4 and IPv6, the edges just outside)',
+     noneRefused(['8.8.8.8', '185.199.108.133', '140.82.112.3', '100.63.255.255', '100.128.0.0', '172.32.0.1',
+                  '192.0.3.0', '192.88.98.255', '198.20.0.0', '198.51.101.0', '203.0.114.0', '223.255.255.255',
+                  '2606:50c0::1', '2001:200::1', '2001:db9::1', '::ffff:8.8.8.8', '::ffff:808:808', '100:0:0:1::1',
+                  'ff::1', '2a00:1450::1'])
+     && (await fetchLimited(raw, { resolve: async () => [{ address: '2606:50c0::1', family: 6 }],
+                                   transport: serve(new Response('x')) })).toString() === 'x');
   ck('fetchLimited refuses a redirect instead of following it',
      await refused(() => fetchLimited(raw, { resolve: publicDns,
        transport: serve(new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/' } })) }), /redirects/));
@@ -1350,8 +1378,8 @@ let realFailed = 0;
 
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 148) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 148 — a case was added, removed or skipped.`);
+if (asserted !== 159) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 159 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);

@@ -351,19 +351,76 @@ export function mvrSourcePlan(pkg, { name, atVersion }) {
 
 // ── THE ONE FETCH PATH ────────────────────────────────────────────────────────────────
 
-const V4_PRIVATE = [
-  [0x00000000, 8], [0x0a000000, 8], [0x64400000, 10], [0x7f000000, 8], [0xa9fe0000, 16],
-  [0xac100000, 12], [0xc0000000, 24], [0xc0a80000, 16], [0xc6120000, 15], [0xe0000000, 3],
+// The IPv4 ranges that are not globally reachable unicast, as `[base, prefix length]`: the
+// IANA IPv4 Special-Purpose Address Registry's entries that are not globally reachable
+// (https://www.iana.org/assignments/iana-ipv4-special-registry/), 6to4 relay anycast
+// 192.88.99.0/24 (deprecated by RFC 7526), multicast 224.0.0.0/4 and 240.0.0.0/4, which
+// together are 224.0.0.0/3 and hold the limited broadcast 255.255.255.255.
+const V4_NON_PUBLIC = [
+  [0x00000000, 8],   // 0.0.0.0/8       "this network"
+  [0x0a000000, 8],   // 10.0.0.0/8      private
+  [0x64400000, 10],  // 100.64.0.0/10   shared address space (CGN)
+  [0x7f000000, 8],   // 127.0.0.0/8     loopback
+  [0xa9fe0000, 16],  // 169.254.0.0/16  link-local
+  [0xac100000, 12],  // 172.16.0.0/12   private
+  [0xc0000000, 24],  // 192.0.0.0/24    IETF protocol assignments
+  [0xc0000200, 24],  // 192.0.2.0/24    documentation (TEST-NET-1)
+  [0xc0586300, 24],  // 192.88.99.0/24  6to4 relay anycast
+  [0xc0a80000, 16],  // 192.168.0.0/16  private
+  [0xc6120000, 15],  // 198.18.0.0/15   benchmarking
+  [0xc6336400, 24],  // 198.51.100.0/24 documentation (TEST-NET-2)
+  [0xcb007100, 24],  // 203.0.113.0/24  documentation (TEST-NET-3)
+  [0xe0000000, 3],   // 224.0.0.0/3     multicast, reserved, limited broadcast
 ];
-/** True for a loopback, private, link-local, CGNAT, multicast, reserved or metadata address. */
-export function isNonPublicAddress(addr) {
-  if (isIP(addr) === 4) {
-    const n = addr.split('.').reduce((a, o) => a * 256 + Number(o), 0);
-    return V4_PRIVATE.some(([base, bits]) => Math.floor(n / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits)));
+
+const v4NonPublic = (n) => V4_NON_PUBLIC.some(([base, bits]) =>
+  Math.floor(n / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits)));
+
+/**
+ * The eight 16-bit groups of an IPv6 address in any RFC 4291 §2.2 spelling
+ * (https://www.rfc-editor.org/rfc/rfc4291#section-2.2): `::` compression, leading zeros, a
+ * dotted IPv4 tail. The caller has checked `isIP(addr) === 6` and removed any zone id.
+ */
+function v6Groups(addr) {
+  let text = addr.toLowerCase();
+  const tail = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (tail) {
+    const [a, b, c, d] = tail[1].split('.').map(Number);
+    text = `${text.slice(0, tail.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
   }
-  const a = addr.toLowerCase();
-  if (a.startsWith('::ffff:')) return isNonPublicAddress(a.slice(7));
-  return a === '::' || a === '::1' || /^f[cd]/.test(a) || /^fe[89ab]/.test(a) || a.startsWith('ff');
+  const [head, rest] = text.split('::');
+  const part = (t) => (t ? t.split(':').map((g) => parseInt(g, 16)) : []);
+  const hi = part(head);
+  const lo = rest === undefined ? [] : part(rest);
+  return [...hi, ...Array(8 - hi.length - lo.length).fill(0), ...lo];
+}
+
+/**
+ * Whether `addr` must not be connected to: anything that is not an IP address, and every
+ * address that is not globally reachable unicast. IPv4 is judged by `V4_NON_PUBLIC`. IPv6
+ * refuses ::/96 (the unspecified address, loopback and the deprecated IPv4-compatible
+ * form), 100::/64 (discard), 2001::/23 (IETF protocol assignments), 2001:db8::/32
+ * (documentation), fc00::/7 (unique local), fe80::/10 (link-local) and ff00::/8 (multicast),
+ * per the IANA IPv6 Special-Purpose Address Registry
+ * (https://www.iana.org/assignments/iana-ipv6-special-registry/). The forms that carry an
+ * IPv4 address are judged by that address: ::ffff:0:0/96 (IPv4-mapped), 64:ff9b::/96
+ * (NAT64, RFC 6052) and 2002::/16 (6to4, RFC 3056, the address in bits 16-47).
+ */
+export function isNonPublicAddress(addr) {
+  const a = String(addr).replace(/%.*$/, '');
+  const kind = isIP(a);
+  if (kind === 4) return v4NonPublic(a.split('.').reduce((n, o) => n * 256 + Number(o), 0));
+  if (kind !== 6) return true;
+  const g = v6Groups(a);
+  const v4At = (i) => g[i] * 65536 + g[i + 1];
+  const zero = (from, to) => g.slice(from, to).every((x) => x === 0);
+  if (zero(0, 6)) return true;
+  if (zero(0, 5) && g[5] === 0xffff) return v4NonPublic(v4At(6));
+  if (g[0] === 0x64 && g[1] === 0xff9b && zero(2, 6)) return v4NonPublic(v4At(6));
+  if (g[0] === 0x2002) return v4NonPublic(v4At(1));
+  if (g[0] === 0x100 && zero(1, 4)) return true;
+  if (g[0] === 0x2001 && (g[1] < 0x200 || g[1] === 0xdb8)) return true;
+  return (g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xff00) === 0xff00;
 }
 
 /**
