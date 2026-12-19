@@ -202,6 +202,25 @@ export function pendingRedecision(t, select, where) {
  *  answer what is known to be one runtime revision's crash. */
 export const awaitsRedecision = (t) => REDECIDE_SELECTIONS['generic-error'].pick(t);
 
+/** ROWS LEFT PENDING (`ingest-range.mjs --redecide --leave-pending A,B`): a row this runtime
+ *  refused by one of the named runtime classes is left OUT of the sealed set, because a later
+ *  runtime or module can answer it and a sealed set can neither be topped up nor joined
+ *  beside a second set for the same transaction. Its follower row keeps waiting for
+ *  re-decision (`awaitsRedecision`), so the delta publishes it as `not-attempted`. Returns the
+ *  rows to seal and a record of each one left out (kept in the set, under the seal). */
+export function leavePending(rows, classes) {
+  const names = new Set(classes ?? []);
+  const kept = [], left = [];
+  for (const t of rows) {
+    if (names.size && t.outcome === 'refused' && names.has(t.refusal)) {
+      left.push({ txHash: t.txHash, blockNumber: t.blockNumber, txIndexInBlock: t.txIndexInBlock,
+        refusal: t.refusal, refusalReason: t.refusalReason ?? null,
+        runtimeCommit: t.redecided?.runtimeCommit ?? null });
+    } else kept.push(t);
+  }
+  return { kept, left };
+}
+
 /** THE ADMISSION WINDOW (`ingest-range.mjs --redecide --admit-for S`): a run may START a row
  *  only until `admitUntilMs`; a row already replaying is never interrupted. A step with a time
  *  cap (a 50-minute turn) closes admission early enough for its in-flight rows to finish, so

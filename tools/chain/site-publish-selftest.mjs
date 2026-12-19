@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 
 import { computeDelta, auditTree, readSealedHistory, InputRefused } from './site-publish.mjs';
 import { sealRedecidedSet, readSealedRedecidedSet, RedecidedSetRefused, REDECIDED_FORMAT,
-  admitWhenLoadBelow, admissionOpen, parseMaxLoad5 }
+  admitWhenLoadBelow, admissionOpen, parseMaxLoad5, leavePending }
   from './lib/redecided-set.mjs';
 import { backfillHistory, HistoryRefused } from './backfill-history.mjs';
 import { deletionList, walkTxCursors, v5BlockCursors, DeletionListRefused }
@@ -407,6 +407,57 @@ test('a row WAITING for re-decision publishes as not-attempted, not as its old v
      && ds.manifest.redecided.join() === RR && ds.manifest.awaitingRedecision === 0);
   ck('…and the follower\'s live snapshot is untouched', JSON.stringify(follower) === followerBytes
      && fw.transactions.find((t) => t.txHash === RR).refusal === 'Error');
+
+  // --leave-pending: a row the runtime refused by a class a later runtime can answer (L6 / L7)
+  // is left OUT of the sealed set, so the follower row keeps waiting and stays answerable.
+  const lpDir = join(tmp, 'set-left-pending');
+  mkdirSync(join(lpDir, 'ct'), { recursive: true });
+  writeFileSync(join(lpDir, 'snapshot.json'), JSON.stringify({ format: REDECIDED_FORMAT,
+    chain: 'aztec-testnet', provenance: prov, runtimeCommit: '7022c3d4', transactions: [],
+    leftPending: [{ txHash: RR, blockNumber: 13, txIndexInBlock: 0,
+      refusal: 'L1ToL2MessageReadUnanswerable', refusalReason: 'l1-to-l2-message-unseedable' }] }));
+  sealRedecidedSet(lpDir);
+  const dl = computeDelta({ follower: fw, mirrorDir: mirror, instance: 'aztec-testnet',
+    redecided: [readSealedRedecidedSet(lpDir)] });
+  const lr = dl.snapshot.transactions.find((t) => t.txHash === RR);
+  ck('a set that left a row pending is accepted, and the row still publishes as awaiting re-decision',
+     lr.outcome === 'not-attempted' && dl.manifest.awaitingRedecision === 1
+     && dl.manifest.redecided.length === 0);
+  const dk = computeDelta({ follower: fw, mirrorDir: mirror, instance: 'aztec-testnet',
+    redecided: [readSealedRedecidedSet(makeSet([redecidedRow(13, RR, { outcome: 'refused',
+      refusalReason: 'l1-to-l2-message-unseedable', refusal: 'L1ToL2MessageReadUnanswerable',
+      reason: 'r', container: undefined, containerBytes: undefined })]))] });
+  ck('control: the same refused row SEALED in a set is locked in as refused (no longer awaiting)',
+     dk.snapshot.transactions.find((t) => t.txHash === RR).outcome === 'refused'
+     && dk.manifest.awaitingRedecision === 0);
+}
+
+test('--leave-pending: rows refused by a named class are left out of the set, and recorded');
+{
+  const rows = [
+    { txHash: h(31), blockNumber: 40, txIndexInBlock: 0, outcome: 'refused',
+      refusal: 'L1ToL2MessageReadUnanswerable', refusalReason: 'l1-to-l2-message-unseedable',
+      redecided: { runtimeCommit: '7022c3d4' } },
+    { txHash: h(32), blockNumber: 41, txIndexInBlock: 0, outcome: 'refused',
+      refusal: 'IntraBlockPredecessorsUnavailable', refusalReason: 'not-first-in-block' },
+    { txHash: h(33), blockNumber: 42, txIndexInBlock: 0, outcome: 'replayed' },
+    { txHash: h(34), blockNumber: 43, txIndexInBlock: 0, outcome: 'refused',
+      refusal: 'ModuleRefusedReplay', refusalReason: 'runtime-refused' },
+  ];
+  const { kept, left } = leavePending(rows,
+    ['IntraBlockPredecessorsUnavailable', 'L1ToL2MessageReadUnanswerable']);
+  ck('the L6 and L7 refusals are left out; the trace and the other refusal are kept',
+     kept.map((t) => t.txHash).join() === [h(33), h(34)].join()
+     && left.map((t) => t.txHash).join() === [h(31), h(32)].join());
+  ck('…each left-out row is recorded with its class, reason and runtime',
+     left[0].refusal === 'L1ToL2MessageReadUnanswerable' && left[0].runtimeCommit === '7022c3d4'
+     && left[1].refusalReason === 'not-first-in-block');
+  ck('control: with no classes named, every row is kept', leavePending(rows, []).kept.length === 4
+     && leavePending(rows, []).left.length === 0);
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'ingest-range.mjs'), 'utf8');
+  ck('ingest-range applies it before sealing and keeps the record under the seal',
+     src.includes('const { kept, left } = leavePending(set.transactions, leavePendingClasses);')
+     && src.indexOf('leavePending(set.transactions') < src.indexOf('const seal = sealRedecidedSet(out);'));
 }
 
 test('--max-load5: a re-decide worker starts a row only while load5 is below the bound');
@@ -698,6 +749,12 @@ const MUTANTS = [
    'site-publish.mjs', `    const w = termsGate(t0);\n    if (w) { rows.push(w); continue; }`, ''],
   ['the delta skips the terms gate on re-decided rows',
    'site-publish.mjs', `    const w = termsGate(row);\n    if (w) { rows.push(w); return; }`, ''],
+  ['--leave-pending leaves nothing out',
+   'lib/redecided-set.mjs', "    if (names.size && t.outcome === 'refused' && names.has(t.refusal)) {",
+   "    if (false && names.size && t.outcome === 'refused' && names.has(t.refusal)) {"],
+  ['ingest-range seals without applying --leave-pending',
+   'ingest-range.mjs', '    const { kept, left } = leavePending(set.transactions, leavePendingClasses);',
+   '    const { kept, left } = { kept: set.transactions, left: [] };'],
   ['the delta drops bodySource from a published trace (provenance lost)',
    'site-publish.mjs', 'const t = { ...t0, container:', 'const t = { ...t0, bodySource: undefined, container:'],
   ['a re-decided set may replace ANY row',
@@ -765,7 +822,7 @@ if (!IN_MUTANT) {
 server.close();
 rmSync(tmp, { recursive: true, force: true });
 // Behaviour arms plus one per source mutation (MUTANTS). A mutant run counts the behaviour arms only.
-const BASE_ARMS = 138;
+const BASE_ARMS = 146;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

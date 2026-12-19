@@ -101,6 +101,10 @@
 //                 then finish and the run exits 75 (resumable). A time-capped step sets it
 //                 below its cap so the cap interrupts nothing. Every decided row is saved
 //                 as it is decided, so a stop loses only rows in flight
+//   --leave-pending  comma-separated runtime refusal classes (e.g.
+//                 IntraBlockPredecessorsUnavailable,L1ToL2MessageReadUnanswerable): a row
+//                 refused by one of them is left OUT of the sealed set and listed under
+//                 `leftPending`, so a later runtime can still answer it
 //   --no-merge    ingest ONLY this range's snapshot, not the union — the
 //                 demonstration of what whole-chain generation maps do
 //   --no-publish  fetch and ingest, stop before the object store
@@ -122,7 +126,8 @@ import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
 import { REDECIDED_FORMAT, sealRedecidedSet, RedecidedSetRefused,
-  REDECIDE_SELECTIONS, pendingRedecision, admitWhenLoadBelow, admissionOpen, parseMaxLoad5 }
+  REDECIDE_SELECTIONS, pendingRedecision, admitWhenLoadBelow, admissionOpen, parseMaxLoad5,
+  leavePending }
   from './lib/redecided-set.mjs';
 import { readSealedHistory, assertSameRollup } from './site-publish.mjs';
 import { rollupIdentity } from './backfill-history.mjs';
@@ -1265,11 +1270,13 @@ async function runRedecide(nodeInfoAtStart) {
   try { maxLoad5 = parseMaxLoad5(arg('max-load5', '0')); }
   catch (e) { console.error(e.message); return 2; }
   const admitFor = Number(arg('admit-for', '0'));
+  const leavePendingClasses = arg('leave-pending', '').split(',').map((x) => x.trim()).filter(Boolean);
   const sel = REDECIDE_SELECTIONS[select];
   if (!input || !out || !sel) {
     console.error('usage: --redecide --input SNAPDIR --out SETDIR --runtime R '
       + `[--select ${Object.keys(REDECIDE_SELECTIONS).join('|')}] [--concurrency N] `
-      + '[--replay-rps R] [--limit N] [--from N --to M] [--max-load5 L] [--admit-for S]');
+      + '[--replay-rps R] [--limit N] [--from N --to M] [--max-load5 L] [--admit-for S] '
+      + '[--leave-pending CLASS,…]');
     return 2;
   }
   if (existsSync(join(out, 'SEALED.json'))) {
@@ -1418,6 +1425,17 @@ async function runRedecide(nodeInfoAtStart) {
   if (open > 0) {
     console.log(JSON.stringify({ ...summary, sealed: false }));
     return 75;
+  }
+  // ROWS LEFT PENDING: refused by a class a later runtime can answer, so not sealed (above).
+  if (leavePendingClasses.length) {
+    const { kept, left } = leavePending(set.transactions, leavePendingClasses);
+    if (left.length) {
+      set.transactions = kept;
+      set.leftPending = [...(set.leftPending ?? []), ...left];
+      save();
+    }
+    summary.leftPending = (set.leftPending ?? []).length;
+    summary.rows = set.transactions.length;
   }
   // A refused or private-only row leaves no container worth sealing; a stray file from a
   // driver that died mid-write is not a trace anybody decided.
