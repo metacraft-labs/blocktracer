@@ -3602,6 +3602,11 @@ jobs:
   # WITHOUT one, and it is a real claim, not a smoke test: see its comment.
   chain-follower-linux:
     runs-on: [self-hosted, x86-64-v3, gpu, rr-hw-counters]
+    # Self-hosted, and run on pull_request: the token gets read access and nothing more. Every
+    # step needs only that: checkout, setup-nix's fetch token, the artifact upload (which uses
+    # its own runtime token) and the step summary.
+    permissions:
+      contents: read
     # Sized for a COLD store: the wasm32 cargo build is the long pole. A warm
     # run is minutes. If this is ever hit, note that a `timeout-minutes`
     # exhaustion is reported by the API as `cancelled`, not `failure`.
