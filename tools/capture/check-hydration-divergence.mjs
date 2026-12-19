@@ -191,8 +191,8 @@ function readTreeFile(root, route, expectHttpStatus = 200) {
  *  `<link rel="stylesheet" href="/_a/<hash>.css">` instead. The regex then
  *  matched nothing, H2 printed NOT RUN, NOT RUN exits 0, and the one assertion
  *  that can see a class only the served build carries went silent while the CI
- *  step that runs it stayed green (codetracer-pm issue 2026-11-26, "H2 never
- *  runs since the stylesheet left the page"). So both delivery forms are read
+ *  step that runs it stayed green: H2 never ran once the stylesheet left the
+ *  page. So both delivery forms are read
  *  here, and their CSS is concatenated in document order, as the cascade sees
  *  it.
  *
