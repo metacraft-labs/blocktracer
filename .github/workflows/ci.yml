@@ -2537,7 +2537,14 @@ jobs:
   # DESIGN_SYSTEM_SRC comes from the flake's pinned input. A second checkout
   # here would be a second pin for the same bytes.
   debug-route:
+    # Never for a pull request from a fork: this job runs on the self-hosted pool.
+    # Pushes and manual runs have no pull_request payload and always run.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: [self-hosted, linux, x64]
+    # Read the repository, and nothing else: the token only checks out the tree
+    # and lets Nix fetch flake inputs.
+    permissions:
+      contents: read
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
       # out of the Nix store keeps the store's 0555, and nothing can be
@@ -2579,8 +2586,24 @@ jobs:
       # measured, so this step cannot go green by skipping them.
       #
       # It runs on the self-hosted pool, which supports unprivileged user namespaces.
+      # Self-hosted runners can be persistent, so the suite gets a fresh 0700
+      # HOME, cache and TMPDIR of its own: it reads nothing an earlier job left
+      # in the runner's home or /tmp, and the next step removes what it wrote,
+      # whether it passed or not.
       - name: Does the Sui compiler's bubblewrap sandbox hold, made for real?
-        run: nix develop .#ci --command env SUI_SELFTEST_REQUIRE_SANDBOX=1 node tools/chain/sui-producer-selftest.mjs
+        run: |
+          scratch="$(mktemp -d "${RUNNER_TEMP:?}/sui-sandbox-XXXXXXXX")"
+          echo "SUI_SANDBOX_SCRATCH=$scratch" >> "$GITHUB_ENV"
+          chmod 700 "$scratch"
+          mkdir -m 700 "$scratch/home" "$scratch/cache" "$scratch/tmp"
+          nix develop .#ci --command env HOME="$scratch/home" XDG_CACHE_HOME="$scratch/cache" \
+            TMPDIR="$scratch/tmp" SUI_SELFTEST_REQUIRE_SANDBOX=1 node tools/chain/sui-producer-selftest.mjs
+
+      - name: Remove the Sui sandbox step's scratch
+        if: ${{ always() && env.SUI_SANDBOX_SCRATCH != '' }}
+        run: |
+          chmod -R u+w "$SUI_SANDBOX_SCRATCH" 2>/dev/null || true
+          rm -rf -- "${SUI_SANDBOX_SCRATCH:?}"
 
       # THE FIVE SUITES THAT RAN NOWHERE.
       #
