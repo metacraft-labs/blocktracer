@@ -143,8 +143,10 @@ function v6Groups(addr) {
  * Whether `addr` must not be connected to: anything that is not an IP address, and every
  * address that is not globally reachable unicast. IPv4 is judged by `V4_NON_PUBLIC`. IPv6
  * refuses ::/96 (the unspecified address, loopback and the deprecated IPv4-compatible
- * form), 100::/64 (discard), 2001::/23 (IETF protocol assignments), 2001:db8::/32
- * (documentation), fc00::/7 (unique local), fe80::/10 (link-local) and ff00::/8 (multicast),
+ * form), 64:ff9b:1::/48 (local-use IPv4/IPv6 translation, RFC 8215), 100::/64 (discard),
+ * 100:0:0:1::/64 (dummy prefix, RFC 9780), 2001::/23 (IETF protocol assignments),
+ * 2001:db8::/32 and 3fff::/20 (documentation, RFC 3849 and RFC 9637), 5f00::/16 (SRv6
+ * SIDs, RFC 9602), fc00::/7 (unique local), fe80::/10 (link-local) and ff00::/8 (multicast),
  * per the IANA IPv6 Special-Purpose Address Registry
  * (https://www.iana.org/assignments/iana-ipv6-special-registry/). The forms that carry an
  * IPv4 address are judged by that address: ::ffff:0:0/96 (IPv4-mapped), 64:ff9b::/96
@@ -162,8 +164,11 @@ export function isNonPublicAddress(addr) {
   if (zero(0, 5) && g[5] === 0xffff) return v4NonPublic(v4At(6));
   if (g[0] === 0x64 && g[1] === 0xff9b && zero(2, 6)) return v4NonPublic(v4At(6));
   if (g[0] === 0x2002) return v4NonPublic(v4At(1));
-  if (g[0] === 0x100 && zero(1, 4)) return true;
-  if (g[0] === 0x2001 && (g[1] < 0x200 || g[1] === 0xdb8)) return true;
+  if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 1) return true;          // 64:ff9b:1::/48
+  if (g[0] === 0x100 && zero(1, 3) && g[3] <= 1) return true;               // 100::/64, 100:0:0:1::/64
+  if (g[0] === 0x2001 && (g[1] < 0x200 || g[1] === 0xdb8)) return true;     // 2001::/23, 2001:db8::/32
+  if (g[0] === 0x3fff && (g[1] & 0xf000) === 0) return true;                // 3fff::/20
+  if (g[0] === 0x5f00) return true;                                         // 5f00::/16
   return (g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xff00) === 0xff00;
 }
 

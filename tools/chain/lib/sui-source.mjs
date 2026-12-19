@@ -568,6 +568,27 @@ export const defaultSourceCacheDir = ({ env = process.env, uid = currentUid() } 
 // handed over with `-c`, which outranks every configuration file, the repository's included
 // (https://git-scm.com/docs/git-config#SCOPES).
 
+// Four of them keep git from ever asking for, or reading, a credential or a setting of the
+// caller's (https://git-scm.com/docs/git#_environment_variables,
+// https://git-scm.com/docs/gitcredentials#_requesting_credentials):
+//   - `GIT_TERMINAL_PROMPT=0`: git never prompts on the terminal; a transfer that would need a
+//     username or password fails instead of waiting for one.
+//   - `GIT_ASKPASS=/bin/false`: the askpass program git asks before the terminal answers
+//     nothing and exits non-zero. Where `/bin/false` does not exist (NixOS, or inside the
+//     egress sandbox, whose root holds only Nix closures) git cannot start it and fails the same
+//     way ("could not read Username ...: terminal prompts disabled"), so the setting fails
+//     closed on every host. `SSH_ASKPASS` and `core.askPass`, which git also consults, are not
+//     set: the environment is an allowlist and no configuration file is read.
+//   - `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=<an empty file>`: neither the system nor
+//     the user's configuration is read (https://git-scm.com/docs/git-config#ENVIRONMENT), so no
+//     credential helper, proxy, `url.<base>.insteadOf` rewrite or include of theirs applies.
+// They are `GIT_NO_PROMPT_ENV`, which `gitEnv` starts from; the selftest runs every git of
+// its own on the host with the same four (the global configuration there is `/dev/null`).
+
+/** The settings that keep git from prompting or reading the caller's configuration (above). */
+export const GIT_NO_PROMPT_ENV = Object.freeze({ GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/bin/false',
+                                                 GIT_CONFIG_NOSYSTEM: '1' });
+
 /** The variables git runs with, each set here (see above). */
 export const GIT_ENV_KEYS = Object.freeze(['HOME', 'PATH', 'LANG', 'LC_ALL', 'GIT_TERMINAL_PROMPT',
   'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_NO_LAZY_FETCH', 'GIT_NO_REPLACE_OBJECTS',
@@ -598,9 +619,9 @@ export function gitEnv(_base, scratch) {
     throw new Error('gitEnv needs a scratch home (makeGitHome)');
   }
   const { home, config } = scratch;
-  return { HOME: home, PATH: GIT_PATH, LANG: 'C', LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0',
-           GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: config, GIT_NO_LAZY_FETCH: '1',
-           GIT_NO_REPLACE_OBJECTS: '1', GIT_ATTR_NOSYSTEM: '1', GIT_ASKPASS: '/bin/false' };
+  return { HOME: home, PATH: GIT_PATH, LANG: 'C', LC_ALL: 'C', ...GIT_NO_PROMPT_ENV,
+           GIT_CONFIG_GLOBAL: config, GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1',
+           GIT_ATTR_NOSYSTEM: '1' };
 }
 
 /**

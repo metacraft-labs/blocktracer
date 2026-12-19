@@ -1124,7 +1124,7 @@ jobs:
         run: node tools/chain/era-analysis-selftest.mjs
 
       - name: Does the Sui producer state its chain's facts and refuse a broken window?
-        # 229 assertions, offline, needing node and git. Thirteen are skipped by name where a host
+        # 237 assertions, offline, needing node and git. Thirteen are skipped by name where a host
         # cannot run them, and still counted: the two that bind 127.0.0.2 (macOS), the five that
         # make the compiler's bubblewrap sandbox for real, and the six that make the fetch
         # clients' sandbox for real and drive them through the egress proxy, which need Linux,

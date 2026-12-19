@@ -175,8 +175,8 @@ import {
 } from './lib/sui-packages.mjs';
 import { ENTERED, READING as IDENTITY_READING, TRANSCRIPTS } from './sui-package-identity-check.mjs';
 import {
-  BARE_CONFIG, CA_BUNDLES, classifyLicence, fetchLimited, fetchPackageFiles, GIT_ENV_KEYS, GIT_LOCAL_ARGS, GIT_PATH,
-  GIT_PROXY_ARGS, GIT_SAFE_ARGS, gitBlobId, gitBinary, gitObjectId, gitResolveRevision, gitTree, isNonPublicAddress,
+  BARE_CONFIG, CA_BUNDLES, classifyLicence, fetchLimited, fetchPackageFiles, GIT_ENV_KEYS, GIT_LOCAL_ARGS,
+  GIT_NO_PROMPT_ENV, GIT_PATH, GIT_PROXY_ARGS, GIT_SAFE_ARGS, gitBlobId, gitBinary, gitObjectId, gitResolveRevision, gitTree, isNonPublicAddress,
   pinnedGit, privateScratch, mvrSourcePlan, OUTCOMES, republicationFor, systemSourcePlan,
 } from './lib/sui-source.mjs';
 import {
@@ -239,6 +239,30 @@ const TEST_TLS = { key: readFileSync(join(EGRESS_FIXTURES, 'server-key.pem')),
                    cert: readFileSync(join(EGRESS_FIXTURES, 'server.pem')) };
 const TEST_CA_FILE = join(EGRESS_FIXTURES, 'ca.pem');
 const TEST_CA = readFileSync(TEST_CA_FILE, 'utf8');
+
+/**
+ * The environment of every git this suite runs on the host itself (building fixture
+ * repositories, serving them, checking git's own refusals): `extra` over the library's
+ * `GIT_NO_PROMPT_ENV` (no terminal prompt, `/bin/false` as the askpass program, no system
+ * configuration) and an empty global configuration (`/dev/null`), and nothing of the caller's,
+ * so no `SSH_ASKPASS`, credential helper, proxy or `insteadOf` rewrite of the caller's applies
+ * (https://git-scm.com/docs/git#_environment_variables). None of these runs transfers over a
+ * network; the settings make sure that one that did by mistake could not stop to ask for, or
+ * use, a credential.
+ */
+const hostGitEnv = (extra = {}) => ({ ...GIT_NO_PROMPT_ENV, GIT_CONFIG_GLOBAL: '/dev/null', ...extra });
+
+/**
+ * Seams for a git read that must stay local: a resolver and an egress session that both
+ * refuse, so an object missing from a fixture cache fails here instead of reaching real DNS or
+ * the default egress session.
+ */
+const refuseDns = async (host) => { throw new Error(`test resolver refused ${host}: this read must stay local`); };
+const refusingEgress = Object.freeze({
+  git: async () => { throw new Error('test egress refused a git transfer: this read must stay local'); },
+  transport: async () => { throw new Error('test egress refused a fetch: this read must stay local'); },
+});
+const LOCAL_ONLY = Object.freeze({ resolve: refuseDns, egress: refusingEgress });
 
 /**
  * `fetchLimited`'s transport over the proxy `px`, run IN THIS PROCESS by the fetch child's own
@@ -921,10 +945,25 @@ test('§10 source resolution: provider, outcome and revision per package entered
   ck('the address rule refuses 203.0.113.0/24 (documentation)', allRefused(['203.0.113.0', '203.0.113.255']));
   ck('the address rule judges 64:ff9b::/96 by its IPv4 address: 127.0.0.1 and 10.0.0.1 refused; CONTROL: 8.8.8.8 accepted',
      allRefused(['64:ff9b::7f00:1', '64:ff9b::10.0.0.1']) && noneRefused(['64:ff9b::8.8.8.8', '64:ff9b::808:808']));
+  ck('the address rule refuses 64:ff9b:1::/48 (local-use IPv4/IPv6 translation, RFC 8215) whatever IPv4 address it '
+     + 'carries; CONTROL: the edge just outside and the global 64:ff9b::/96 with a public IPv4 address are accepted',
+     allRefused(['64:ff9b:1::', '64:ff9b:1::8.8.8.8', '64:ff9b:1:ffff:ffff:ffff:ffff:ffff'])
+     && noneRefused(['64:ff9b:2::', '64:ff9b::8.8.8.8']));
   ck('the address rule refuses 100::/64 (discard)', allRefused(['100::', '100::ffff:ffff:ffff:ffff']));
+  ck('the address rule refuses 100:0:0:1::/64 (dummy IPv6 prefix, RFC 9780); CONTROL: the edge just outside and a '
+     + 'public address are accepted',
+     allRefused(['100:0:0:1::', '100:0:0:1:ffff:ffff:ffff:ffff']) && noneRefused(['100:0:0:2::', '2606:50c0::1']));
   ck('the address rule refuses 2001::/23 (IETF protocol assignments)', allRefused(['2001::1', '2001:1ff:ffff::1'])
      && await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '2001::1', family: 6 }] }), /non-public/));
   ck('the address rule refuses 2001:db8::/32 (documentation)', allRefused(['2001:db8::', '2001:db8:ffff::1']));
+  ck('the address rule refuses 3fff::/20 (documentation, RFC 9637); CONTROL: the edge just outside and a public '
+     + 'address are accepted',
+     allRefused(['3fff::', '3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff'])
+     && await refused(() => fetchLimited(raw, { resolve: async () => [{ address: '3fff::1', family: 6 }] }), /non-public/)
+     && noneRefused(['3fff:1000::', '2606:50c0::1']));
+  ck('the address rule refuses 5f00::/16 (SRv6 SIDs, RFC 9602); CONTROL: the edges just outside and a public '
+     + 'address are accepted',
+     allRefused(['5f00::', '5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff']) && noneRefused(['5eff:ffff::1', '5f01::', '2606:50c0::1']));
   ck('the address rule judges 2002::/16 (6to4) by its IPv4 address: 127.0.0.1 and 192.168.1.1 refused; CONTROL: 8.8.8.8 accepted',
      allRefused(['2002:7f00:1::', '2002:c0a8:101::1']) && noneRefused(['2002:808:808::1']));
   ck('the address rule reads any IPv6 spelling: expanded loopback, an IPv4-mapped address in hex, a zone id, '
@@ -933,7 +972,7 @@ test('§10 source resolution: provider, outcome and revision per package entered
   ck('CONTROL: public addresses next to every range are accepted (IPv4 and IPv6, the edges just outside)',
      noneRefused(['8.8.8.8', '185.199.108.133', '140.82.112.3', '100.63.255.255', '100.128.0.0', '172.32.0.1',
                   '192.0.3.0', '192.88.98.255', '198.20.0.0', '198.51.101.0', '203.0.114.0', '223.255.255.255',
-                  '2606:50c0::1', '2001:200::1', '2001:db9::1', '::ffff:8.8.8.8', '::ffff:808:808', '100:0:0:1::1',
+                  '2606:50c0::1', '2001:200::1', '2001:db9::1', '::ffff:8.8.8.8', '::ffff:808:808', '100:0:0:2::1',
                   'ff::1', '2a00:1450::1'])
      && (await fetchLimited(raw, { resolve: async () => [{ address: '2606:50c0::1', family: 6 }],
                                    transport: serve(new Response('x')) })).toString() === 'x');
@@ -1226,6 +1265,48 @@ test('§10 source resolution: provider, outcome and revision per package entered
        && realEnv.lines.includes('LANG=C') && realEnv.lines.includes('GIT_NO_REPLACE_OBJECTS=1')
        // git puts its own exec path ahead of the PATH it was given, for what it runs.
        && realEnv.lines.some((l) => l === `PATH=${GIT_PATH}` || (l.startsWith('PATH=') && l.endsWith(`:${GIT_PATH}`))));
+    // No prompt and no credential: every environment the library hands git sets
+    // GIT_TERMINAL_PROMPT=0, GIT_ASKPASS=/bin/false and GIT_CONFIG_NOSYSTEM=1 and carries no
+    // SSH_ASKPASS, whatever the caller's says; and real git, run through pinnedGit from such a
+    // caller, asked for a credential (`git credential fill`, which reads nothing from the
+    // network) answers none: the askpass program is /bin/false and terminal prompts are off.
+    const ASKING = { ...POLLUTED, GIT_TERMINAL_PROMPT: '1', GIT_ASKPASS: '/home/u/askpass', SSH_ASKPASS: '/home/u/ssh-askpass',
+                     GIT_CONFIG_NOSYSTEM: '0', GIT_CONFIG_GLOBAL: '/home/u/gitconfig' };
+    envCalls.length = 0;
+    await gitTree({ owner: 'o', repo: 'r', revision: 'v1', path: 'p', cacheDir: gitCache, runImpl: envGit(),
+                    resolve: async () => [{ address: '140.82.112.3', family: 4 }], baseEnv: ASKING,
+                    exists: onlyBundle('/etc/ssl/certs/ca-certificates.crt') });
+    const credential = await (async () => {
+      const g = pinnedGit({ baseEnv: ASKING });
+      try {
+        await g(['-c', 'alias.ask=!printf \'protocol=https\\nhost=example.invalid\\n\\n\' | git credential fill', 'ask']);
+        return 'a credential was answered';
+      } catch (e) { return String(e.stderr ?? e.message); } finally { g.dispose(); }
+    })();
+    ck('every git environment the library builds refuses to prompt or read the caller\'s configuration — '
+       + 'GIT_TERMINAL_PROMPT=0, GIT_ASKPASS=/bin/false, GIT_CONFIG_NOSYSTEM=1, an empty scratch global configuration '
+       + `and no SSH_ASKPASS, over a caller that sets each otherwise (${envCalls.length} invocation(s)); real git asked for `
+       + `a credential through pinnedGit answers none ('${credential.trim().split('\n').join(' / ')}')`,
+       envCalls.length > 0 && envCalls.every((c) => c.env.GIT_TERMINAL_PROMPT === '0' && c.env.GIT_ASKPASS === '/bin/false'
+         && c.env.GIT_CONFIG_NOSYSTEM === '1' && !('SSH_ASKPASS' in c.env) && c.globalConfig === ''
+         && c.env.GIT_CONFIG_GLOBAL.startsWith(`${c.env.HOME}/`))
+       && JSON.stringify(GIT_NO_PROMPT_ENV) === JSON.stringify({ GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/bin/false', GIT_CONFIG_NOSYSTEM: '1' })
+       && /terminal prompts disabled/.test(credential) && /'\/bin\/false'/.test(credential) && !/\/home\/u\//.test(credential));
+    // The same for the git this suite runs on the host itself (`hostGitEnv`).
+    const hostCredential = (() => {
+      try {
+        execFileSync('git', ['credential', 'fill'], { input: 'protocol=https\nhost=example.invalid\n\n', timeout: 30_000,
+          env: hostGitEnv({ PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: gitCache }), stdio: ['pipe', 'pipe', 'pipe'] });
+        return 'a credential was answered';
+      } catch (e) { return String(e.stderr ?? e.message); }
+    })();
+    const hostEnv = hostGitEnv({ PATH: '/x' });
+    ck('every git this suite runs on the host has the same settings (hostGitEnv: GIT_TERMINAL_PROMPT=0, '
+       + 'GIT_ASKPASS=/bin/false, GIT_CONFIG_NOSYSTEM=1, GIT_CONFIG_GLOBAL=/dev/null, no SSH_ASKPASS), and real git '
+       + `under it asked for a credential answers none ('${hostCredential.trim().split('\n').join(' / ')}')`,
+       hostEnv.GIT_TERMINAL_PROMPT === '0' && hostEnv.GIT_ASKPASS === '/bin/false' && hostEnv.GIT_CONFIG_NOSYSTEM === '1'
+       && hostEnv.GIT_CONFIG_GLOBAL === '/dev/null' && !('SSH_ASKPASS' in hostEnv)
+       && /terminal prompts disabled/.test(hostCredential) && /'\/bin\/false'/.test(hostCredential));
     // git's file transport is refused for the module's own git, by its own transport check.
     const fileBare = join(gitCache, 'file-remote.git');
     const g2 = pinnedGit({});
@@ -1820,7 +1901,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
   // Real git under exactly that environment: an https remote and a file remote are both refused
   // by git's own transport check, before any connection.
   const gitHome = mkdtempSync(join(scratch, 'git-home-'));
-  const gitEnvOffline = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: gitHome, ...compilerNetworkEnv(gitHome) };
+  const gitEnvOffline = hostGitEnv({ PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: gitHome, ...compilerNetworkEnv(gitHome) });
   const realGit = (args, env = gitEnvOffline) => new Promise((ok) => execFileCb('git', args, { env, timeout: 30_000 },
     (err, stdout, stderr) => ok({ code: err ? (err.code ?? 1) : 0, stdout: String(stdout), stderr: String(stderr) })));
   const https = await realGit(['ls-remote', 'https://github.com/MystenLabs/sui.git']);
@@ -2132,7 +2213,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
   // commit, and a tag of a tag naming the merge. A 40-hex revision may be either kind of
   // object: git checks a tag id out to the commit it names.
   const realGit = (cwd, args, input) => execFileSync('git', args, {
-    cwd, input, env: { PATH: process.env.PATH ?? '', HOME: cwd, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+    cwd, input, env: hostGitEnv({ PATH: process.env.PATH ?? '', HOME: cwd }),
   }).toString('latin1').trim();
   const realCache = mkdtempSync(join(scratch, 'real-git-'));
   const realBare = join(realCache, 'git', 'acme__fw.git');
@@ -2149,7 +2230,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
   const commitEnv = { GIT_AUTHOR_NAME: 'A', GIT_AUTHOR_EMAIL: 'a@example.com', GIT_AUTHOR_DATE: '1700000000 +0000',
                       GIT_COMMITTER_NAME: 'C', GIT_COMMITTER_EMAIL: 'c@example.com', GIT_COMMITTER_DATE: '1700000000 +0000' };
   const commitTree = (tree, parents, msg) => execFileSync('git', ['commit-tree', tree, ...parents.flatMap((p) => ['-p', p]), '-m', msg],
-    { cwd: realBare, env: { PATH: process.env.PATH ?? '', HOME: realBare, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...commitEnv } })
+    { cwd: realBare, env: hostGitEnv({ PATH: process.env.PATH ?? '', HOME: realBare, ...commitEnv }) })
     .toString().trim();
   const base = commitTree(rootT, [], 'base');
   const side = commitTree(rootT, [base], 'side');
@@ -2167,7 +2248,8 @@ test('§11 source verification: compiled modules against the bytes that ran');
   const tagTag = tagObj(tagMerge, 'tag', 'v2-again');
   const proveReal = async (rev) => {
     try {
-      const t = await gitTree({ owner: 'acme', repo: 'fw', revision: rev, path: 'pkg', cacheDir: realCache, proof: true });
+      const t = await gitTree({ owner: 'acme', repo: 'fw', revision: rev, path: 'pkg', cacheDir: realCache, proof: true,
+                                ...LOCAL_ONLY });
       const p = verifyTreeProof({ commit: rev, subdir: 'pkg', objects: t.proof });
       return { t, p, files: p.files.map((f) => f.path).join() };
     } catch (e) { return { error: e.message }; }
@@ -2205,7 +2287,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
   };
   const tagCache = dependencyCache(mkdtempSync(join(scratch, 'deps-tag-')));
   const tagStored = await fetchIntoCache({ cache: tagCache, repository: 'https://github.com/acme/fw', commit: tagSigned, subdir: 'pkg',
-    gitCacheDir: realCache, resolve: publicDns, transport: realServe }).then((x) => x, (e) => e.message);
+    gitCacheDir: realCache, resolve: publicDns, transport: realServe, egress: refusingEgress }).then((x) => x, (e) => e.message);
   const tagHit = tagCache.lookup('https://github.com/acme/fw', tagSigned, 'pkg');
   // And through the graph a build resolves: the reading's resolved row names the tag's id as
   // its commit (the manifest's revision) and the commit that tag reaches as `commitObject`.
@@ -2223,6 +2305,35 @@ test('§11 source verification: compiled modules against the bytes that ran');
      && tagHit?.commit === tagSigned && tagHit.commitObject === signed && tagHit.files.length === 3 && !tagHit.refused
      && tagGraph.ok === true && tagGraph.resolved.length === 1 && tagRow.commit === tagSigned && tagRow.commitObject === signed);
 
+  // fetchIntoCache hands the egress session it is given to both halves: the file fetches go
+  // through its `transport`, and a tree the bare cache lacks is transferred through its `git`
+  // (refused by this one), so no default egress session is needed and none is reached.
+  const viaEgress = [];
+  const recordingEgress = {
+    git: async (file, args) => { viaEgress.push(`git ${args.includes('fetch') ? 'fetch' : args.find((a) => !a.startsWith('-'))}`);
+      throw new Error('recording egress refused the git transfer'); },
+    transport: async (u) => { viaEgress.push(`fetch ${u.pathname}`); return realServe(u); },
+  };
+  const egressStored = await fetchIntoCache({ cache: dependencyCache(mkdtempSync(join(scratch, 'deps-egress-'))),
+    repository: 'https://github.com/acme/fw', commit: signed, subdir: 'pkg', gitCacheDir: realCache, resolve: publicDns,
+    egress: recordingEgress }).then((x) => x, (e) => e.message);
+  const storedFetches = viaEgress.splice(0);
+  const egressMissing = await fetchIntoCache({ cache: dependencyCache(mkdtempSync(join(scratch, 'deps-egress-'))),
+    repository: 'https://github.com/acme/fw', commit: 'e'.repeat(40), subdir: 'pkg',
+    gitCacheDir: mkdtempSync(join(scratch, 'bare-egress-')), resolve: publicDns, egress: recordingEgress })
+    .then((x) => String(x), (e) => e.message);
+  ck('fetchIntoCache takes an egress session and uses it for both halves: a cached tree\'s files are fetched through '
+     + `its transport (${storedFetches.length} fetch(es), ${egressStored === true ? 'stored' : egressStored}), and a tree `
+     + `missing from the bare cache is transferred through its git (${viaEgress.join(', ') || 'not reached'}: '${egressMissing}')`,
+     egressStored === true && storedFetches.length === 3 && storedFetches.every((x) => x.startsWith(`fetch /acme/fw/${signed}/pkg/`))
+     && viaEgress.length === 1 && viaEgress[0] === 'git fetch' && /recording egress refused the git transfer/.test(egressMissing));
+  // A local read of the fixture cache that misses stops at its own seams: an object the
+  // cache lacks is refused by the refusing resolver, before any DNS lookup or egress.
+  const absent = await gitTree({ owner: 'acme', repo: 'fw', revision: 'd'.repeat(40), path: 'pkg', cacheDir: realCache,
+                                 proof: true, ...LOCAL_ONLY }).then(() => 'read', (e) => e.message);
+  ck(`a fixture read whose commit is missing from the cache is refused by the test resolver, never looked up ('${absent}')`,
+     /test resolver refused github\.com: this read must stay local/.test(absent));
+
   // ── A link or a submodule where a package's files are taken from refuses the package ──
   const linkBlob = blobOf('../../elsewhere.move');
   const withSrc = (rows) => {
@@ -2238,11 +2349,12 @@ test('§11 source verification: compiled modules against the bytes that ran');
     ['040000', 'tree', srcT, 'sources']]), 'pkg']]), [], 'toml-link');
   const fetchVariant = (c) => fetchIntoCache({ cache: dependencyCache(mkdtempSync(join(scratch, 'deps-var-'))),
     repository: 'https://github.com/acme/fw', commit: c, subdir: 'pkg', gitCacheDir: realCache, resolve: publicDns,
-    transport: async (u) => { const m = /\/pkg\/(.*)$/.exec(u.pathname); const p = m && decodeURIComponent(m[1]);
+    egress: refusingEgress, transport: async (u) => { const m = /\/pkg\/(.*)$/.exec(u.pathname); const p = m && decodeURIComponent(m[1]);
       return Object.hasOwn(RF, p) ? new Response(RF[p]) : new Response('', { status: 404 }); } })
     .then((x) => (x === true ? 'stored' : String(x)), (e) => e.message);
   const proofOf = async (c) => {
-    const t = await gitTree({ owner: 'acme', repo: 'fw', revision: c, path: 'pkg', cacheDir: realCache, proof: true });
+    const t = await gitTree({ owner: 'acme', repo: 'fw', revision: c, path: 'pkg', cacheDir: realCache, proof: true,
+                              ...LOCAL_ONLY });
     try { verifyTreeProof({ commit: c, subdir: 'pkg', objects: t.proof }); return 'proved'; } catch (e) { return e.message; }
   };
   const [fLink, fSub, fToml, fOk] = await inOrder([linkC, subC, linkTomlC, okC], fetchVariant);
@@ -2859,9 +2971,9 @@ process.stdout.write(JSON.stringify(out));
         skipArms(GIT_ARMS, 'NOT MEASURED: the git on PATH is not a Nix store path, so its closure cannot be bound');
       } else {
         const gitRoot = privateScratch('sui-egress-gitsrv-selftest');
-        const gEnv = { PATH: process.env.PATH ?? '', HOME: gitRoot, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+        const gEnv = hostGitEnv({ PATH: process.env.PATH ?? '', HOME: gitRoot,
                        GIT_AUTHOR_NAME: 'A', GIT_AUTHOR_EMAIL: 'a@example.com', GIT_AUTHOR_DATE: '1700000000 +0000',
-                       GIT_COMMITTER_NAME: 'C', GIT_COMMITTER_EMAIL: 'c@example.com', GIT_COMMITTER_DATE: '1700000000 +0000' };
+                       GIT_COMMITTER_NAME: 'C', GIT_COMMITTER_EMAIL: 'c@example.com', GIT_COMMITTER_DATE: '1700000000 +0000' });
         const hg = (args, input) => execFileSync(prereq.git, args, { env: gEnv, input }).toString('latin1').trim();
         const srvRepo = join(gitRoot, 'acme', 'pkg');
         mkdirSync(srvRepo, { recursive: true });
@@ -2878,11 +2990,11 @@ process.stdout.write(JSON.stringify(out));
         const gitSrv = createHttpsServer(TEST_TLS, (req, res) => {
           const u = new URL(req.url, 'https://github.com');
           gitHits.push(`${req.method} ${u.pathname}`);
-          const cgi = execFileCb(backend, [], { encoding: 'buffer', maxBuffer: 64 << 20, env: {
+          const cgi = execFileCb(backend, [], { encoding: 'buffer', maxBuffer: 64 << 20, env: hostGitEnv({
             GIT_PROJECT_ROOT: gitRoot, GIT_HTTP_EXPORT_ALL: '1', PATH_INFO: u.pathname, QUERY_STRING: u.search.slice(1),
             REQUEST_METHOD: req.method, CONTENT_TYPE: req.headers['content-type'] ?? '', REMOTE_ADDR: '127.0.0.1',
             HTTP_CONTENT_ENCODING: req.headers['content-encoding'] ?? '', GIT_PROTOCOL: req.headers['git-protocol'] ?? '',
-            GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', HOME: gitRoot } }, (err, stdout) => {
+            HOME: gitRoot }) }, (err, stdout) => {
             const at = stdout.indexOf('\r\n\r\n');
             if (err || at < 0) { res.writeHead(500); res.end(); return; }
             let status = 200;
@@ -2992,8 +3104,8 @@ let realFailed = 0;
 // cross-checks it against the Justfile header and ci.yml. Arms skipped by name on this
 // platform are added to what ran, never counted as passes.
 const skipped = skips.count;
-if (asserted + skipped !== 229) {
-  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 229 — a case was added, `
+if (asserted + skipped !== 237) {
+  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 237 — a case was added, `
     + 'removed or skipped without its name.');
   failed++;
 } else {

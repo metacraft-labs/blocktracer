@@ -496,21 +496,27 @@ export function dependencyCache(dir, { uid = currentUid() } = {}) {
  * 40-hex commit is fetched: a named revision is bound to its commit before (see the header).
  * Returns true when stored, false when the commit or the package does not exist or exceeds the
  * limits. `gitCacheDir` holds the bare tree caches (checked by `ensurePrivateDir`); `runImpl`,
- * `resolve` and `transport` are the seams.
+ * `resolve` and `transport` are the seams, and `egress` the egress session (`openEgress`)
+ * both halves go through instead of the process's default one (`defaultEgress`): its `git`
+ * runs the tree transfers and its `transport` the file fetches, unless `runImpl` or
+ * `transport` replaces that half.
  */
-export async function fetchIntoCache({ cache, repository, commit, subdir, gitCacheDir, runImpl, resolve, transport }) {
+export async function fetchIntoCache({ cache, repository, commit, subdir, gitCacheDir, runImpl, resolve, transport,
+                                       egress }) {
   const r = parseRepository(repository);
   if (r === null) return false;
   if (!isCommit(commit)) throw new Error(`a dependency is fetched by commit id, not '${commit}'`);
   ensurePrivateDir(gitCacheDir);
   const tree = await gitTree({ owner: r.owner, repo: r.repo, revision: commit, path: subdir, cacheDir: gitCacheDir,
-                               proof: true, ...(runImpl ? { runImpl } : {}), ...(resolve ? { resolve } : {}) });
+                               proof: true, ...(runImpl ? { runImpl } : {}), ...(resolve ? { resolve } : {}),
+                               ...(egress ? { egress } : {}) });
   if (tree === null) return false;
   // The files are fetched at the commit the proof reached (`commitObject`): a 40-hex revision
   // that names a tag object resolves to that commit, whose tree is the one listed.
   const got = await fetchPackageFiles({ owner: r.owner, repo: r.repo, commit: tree.commitObject ?? tree.commit, path: subdir,
     entries: tree.entries, extra: DEPENDENCY_EXTRA_FILES,
-    ...(transport ? { transport } : {}), ...(resolve ? { resolve } : {}) });
+    ...(transport ? { transport } : egress ? { transport: (u, o) => egress.transport(u, o) } : {}),
+    ...(resolve ? { resolve } : {}) });
   if (got === null || got.limits) return false;
   cache.store(r.url, { commit: tree.commit, objects: tree.proof, files: got.files }, subdir);
   return true;
