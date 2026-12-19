@@ -10,8 +10,8 @@
 // `<style>` in a built page; the whole-site export moved the stylesheet to a
 // content-addressed `<link rel="stylesheet" href="/_a/<hash>.css">`, the regex
 // matched nothing, and H2 reported NOT RUN — which exits 0 — on every run from
-// then on (codetracer-pm issue 2026-11-26, "H2 never runs since the stylesheet
-// left the page"). The CI step that runs the checker stayed green throughout.
+// then on: H2 never ran once the stylesheet left the page. The CI step that
+// runs the checker stayed green throughout.
 //
 // So every arm of H2's stylesheet resolution is driven here over a tree this
 // file writes, and each verdict is asserted — including the two that must NOT

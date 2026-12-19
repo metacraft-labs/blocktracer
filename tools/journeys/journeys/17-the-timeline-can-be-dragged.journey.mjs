@@ -422,8 +422,8 @@ async function steppingReadings(page, total, times = 4) {
     // satisfied by a late answer to an earlier move (the landing, or a drag's
     // superseded seek), and a click on an `.off` control is dropped. The click
     // still swallows its own error: a step that does not move is a RESULT the
-    // CONTROL below counts (codetracer-pm
-    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // CONTROL below counts (see
+    // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
     await gestureAnswered(
       page,
       () => page.click('.dcbtn[data-action="step-forward"]').catch(() => {}),
@@ -820,8 +820,8 @@ async function chainArm(browser, site, j, subject) {
     // its landing in about nine seconds (`lastPositionTick`), after `ready`:
     // the first drag's `before` was then still the served frame, and the
     // landing's answer could arrive during the drag's settle and be read as its
-    // result. codetracer-pm
-    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md.
+    // result. See
+    // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT".
     await waitForLanding(page);
     await waitForFacts(page, (f) => f.timeline?.seekable === true, 8000);
     const t = await readTrack(page);

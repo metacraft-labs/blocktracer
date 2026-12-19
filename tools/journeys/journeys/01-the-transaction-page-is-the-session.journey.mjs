@@ -31,7 +31,7 @@ export const assertions = 10;
  * The engine, held in flight (journey 26's `HOLD_ENGINE`), so the served frame
  * is the state read and not a window to beat. §7.0's claim is that the page SERVES the debugger's first frame — "the landing is correct without" hydration — so the served frame is the subject; the live session is not needed. Only `srclinesShown` was exposed to the repaint. Read at `load` with nothing
  * held, hydration repaints the panes from the live engine ~2.3–2.7 s later, and
- * on a slow runner that repaint can overtake the read (codetracer-pm issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ * on a slow runner that repaint can overtake the read (see `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
  */
 const HOLD_ENGINE = ["**/replay-engine/**"];
 

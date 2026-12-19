@@ -68,8 +68,8 @@ export async function run({ browser, site, j }) {
     // frame (see 9. below), and they used to be read off an ordinary visit with
     // no settle — while the bundle was booting and could repaint the pane
     // between the facts `visit` returned and the pane read here, joining a step
-    // from one rendering to a marked row from another (codetracer-pm
-    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // from one rendering to a marked row from another (see
+    // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
     // The engine is now held in flight (journey 26's `HOLD_ENGINE`), so no
     // stop is ever applied, and the step, the mark and the rows are read in ONE
     // evaluate below.

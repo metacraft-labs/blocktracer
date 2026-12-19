@@ -35,10 +35,10 @@
 // publish Flow: Flow's `0x18eb4ee6b3c026d2` and the Ethereum, Starknet, Sui and
 // demo addresses each landed on their address page. Solana's system program
 // `111…1` did NOT: it is 32 characters, outside §2's 43–44 base58 band, so the
-// classifier returns "unsupported" for a published address. That is recorded as
-// its own issue (codetracer-pm `issues/2026-10-23-search-refuses-a-published-
-// solana-address-shorter-than-43-characters.md`) and is why this journey was red on
-// that build.
+// classifier returns "unsupported" for a published address. That is a search
+// defect of its own (search refused a published Solana address shorter than 43
+// characters), separate from this journey's claim, and is why this journey was red
+// on that build.
 // Remeasured 2026-10-28 at e8d74ce7 plus the 32–44-character base58 fix over
 // `.#site-staging`: all six sampled chains' addresses land on their pages,
 // including the System Program; all five assertions pass with no skips. As a
@@ -71,8 +71,8 @@ async function subdirs(p) {
  * This waited for the URL to leave `/search` and swallowed the timeout. A miss
  * never navigates, so every miss spent the whole 15 s and then read the slot
  * at whatever instant the budget ran out — on a slow index read, before the
- * slot was written (codetracer-pm
- * issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ * slot was written (see
+ * `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
  * `waitForSearchOutcome` ends on either answer: the page left `/search`, or
  * the slot carries a terminal state. A hit that navigated is then waited to
  * `load`, so the page read below is the one it arrived at.

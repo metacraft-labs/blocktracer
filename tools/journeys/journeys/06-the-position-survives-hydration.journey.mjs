@@ -312,8 +312,8 @@ async function hydratedArm(browser, site, j, subject, arm) {
     // `ready` is published with the controls, before the landing's own answer
     // is rendered, so `live.facts` could still be the SERVED frame: "the
     // position survives hydration" was then the served page judged under the
-    // hydrated label (codetracer-pm
-    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // hydrated label (see
+    // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
     // Waited for: the landing's tick on `data-step` (`waitForLanding`), and the
     // first live reveal (`data-reveal-seq`, which the exporter does not write),
     // since "the marked line is on screen" is a statement about the scroll that
@@ -369,8 +369,8 @@ async function hydratedArm(browser, site, j, subject, arm) {
     // because by the time either reading above is taken the engine has
     // answered with a step that is not 0 — measured today, step 5 of 1315 on
     // the demo arm and step 1 of 790 on the chain arm. The two `step 0`
-    // landings this header records are gone (codetracer-pm
-    // issues/2026-12-07-blocktracer-hydration-moves-an-ordinary-visit-off-the-served-landing-position.md),
+    // landings this header records are gone (hydration no longer moves an
+    // ordinary visit off the landing position the page was served at),
     // and with them the only subject the sentinel was ever wrong on.
     //
     // So the session is TAKEN to step 0, by the gesture a visitor uses: the

@@ -180,8 +180,8 @@ async function walk(page) {
     // still in flight — it spun its full 15s and then took a reading of a
     // position that had already settled.
     //
-    // AND THE ANSWER IS ATTRIBUTED, to a live control (codetracer-pm
-    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // AND THE ANSWER IS ATTRIBUTED, to a live control (see
+    // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
     // The first position line after the click used to end the wait, and a
     // late echo of the previous position is such a line; a click on an `.off`
     // control is dropped without one. `gestureAnswered` waits for step-forward
@@ -290,8 +290,8 @@ async function arm(browser, site, j, subject, tag) {
     // position answer, and until the mount `stateRows` reads the served
     // `.strow` rows — so reading 0 could be the export's pane and every later
     // one the shared view's, a transition between two renderings judged as a
-    // motion (codetracer-pm
-    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // motion (see
+    // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
     // No fallback: a view that never mounts keeps this subject and fails the
     // "went live" record below by name.
     const mounted = await waitForSharedView(page, SHARED_STATE);
