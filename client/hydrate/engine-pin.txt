@@ -288,7 +288,7 @@
 # WHAT THE NEW PIN BUYS, which is the other half of the coupling this section
 # describes. `9f332ae0ddfabe6b…` is the FIRST published engine carrying CCP-5's
 # compact loader. Probed on its own bytes with `grep -a` (never `-I`), using the
-# needle table `CTFS-Compact-Profile.milestones.org` CCP-6 finding 1 wrote for
+# needle table CCP-6 finding 1 wrote for
 # the previous engine, so the two readings are comparable line by line:
 #
 #   needle                                      842c7164  9f332ae0  role

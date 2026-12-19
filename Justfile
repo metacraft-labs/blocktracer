@@ -1421,8 +1421,7 @@ noir-frames-fixture:
     node tools/chain/calltrace-fold-selftest.mjs
 
 # ── @blocktracer/client — the Client SDK (M12a) ─────────────────────────────
-# The chain-aware layer above the CodeTracer Embed SDK. See
-# codetracer-specs/BlockTracer/Client-SDK.md.
+# The chain-aware layer above the CodeTracer Embed SDK.
 
 # The consumer-side conformance suite. Deliberately needs NO debugger on the
 # Nim path: that the chain half compiles without one is the layering.

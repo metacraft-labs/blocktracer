@@ -52,7 +52,7 @@
     #
     # ── THE ORGANISATION'S ONE CODETRACER PIN, NOT A REVISION OF OUR OWN ───
     #
-    # metacraft-pm milestones/Single-Tool-Pins.milestones.org, STP3: CodeTracer
+    # STP3: CodeTracer
     # has ONE pin, `pins/codetracer.json` in metacraft-github-actions, and every
     # consumer reads it. This input is that pin set: a flake with no inputs and
     # one output, `pins`. `nix/codetracer-pin.nix` fetches `pins.codetracer` by
@@ -207,8 +207,8 @@
     # avm.wasm's `fd_write` goes through node:wasi's V8 fast API callback. uvwasi's
     # allocation in that callback can start a full GC, and the GC's stack walk
     # segfaults (exit 139, no output). That was the 104 unnamed refusals in
-    # aztec-avm-runtime#24, and it is reproduced without Aztec in reprobuild-pm's
-    # upstream-bugs/node-wasi-fast-call-gc-segfault (nodejs/node#46777).
+    # aztec-avm-runtime#24, and it is reproduced without Aztec as an upstream
+    # Node.js garbage-collector segfault (nodejs/node#46777).
     # #25 does two things:
     #   1. node-host's loader turns V8 fast API calls off
     #      (`--no-turbo-fast-api-calls`) before any module is compiled.
