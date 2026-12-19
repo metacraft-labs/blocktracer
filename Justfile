@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY-ONE suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 271 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 138 + 47 + 15 + 36 + 24 + 134 + 25 + 15 + 34 + 119 + 23 = 1960 counted assertions —
+# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 272 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 159 + 47 + 15 + 36 + 24 + 134 + 25 + 15 + 34 + 119 + 23 + 9 = 1991 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -683,6 +683,11 @@ chain-selftest:
     # Offline: the follower re-checks its block record at finality and replaces a block a
     # reorg replaced, with its rows re-decided (lib/finality.mjs).
     node tools/chain/follower-finality-selftest.mjs
+    # Offline and toolchain-free: Recorder-EVM CXP-EVM-1's declared instance set and
+    # each instance's identity (CAIP-2, currency, block time, finality), each arm beside
+    # its control — an undeclared id refused, a planted protocol-constant block time on
+    # the rollup caught.
+    node tools/chain/eth-producer-facts-selftest.mjs
 
 # ── RECORD the one container a current reader can open ─────────────────────
 #
