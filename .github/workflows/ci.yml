@@ -238,7 +238,7 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # Step 4 resolves the trigger's branch names against real refs. A
           # shallow clone has none, and the check would SKIP — which this job
@@ -314,9 +314,9 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           # 22, matching flake.nix's `nodejs_22`. These GitHub-hosted jobs
           # deliberately do NOT use the Nix shell (a gate that needs the busy
@@ -1574,10 +1574,10 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -1716,10 +1716,10 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -1871,7 +1871,7 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # B4 compares each `ledger@<rev>:` citation against the ledger AS IT
           # STOOD at the revision cited, which it reads out of git history. A
@@ -1887,7 +1887,7 @@ jobs:
           # DID change still fails.
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           # 22, matching flake.nix's `nodejs_22`. These GitHub-hosted jobs
           # deliberately do NOT use the Nix shell (a gate that needs the busy
@@ -1924,7 +1924,7 @@ jobs:
           echo "design system pinned at $rev"
 
       - name: Check out the pinned design system
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: metacraft-labs/codetracer-design-system
           ref: ${{ steps.ds.outputs.rev }}
@@ -2060,10 +2060,10 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -2401,7 +2401,7 @@ jobs:
       - name: Keep the verdict and the manifest
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: visual-design-canary
           # The verdict and the manifests, not the 64 images: what a later run
@@ -2433,10 +2433,10 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -2533,10 +2533,10 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -2778,10 +2778,10 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -3016,7 +3016,7 @@ jobs:
 
       - name: Evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: journey-report
           path: journey-report.json
@@ -3175,10 +3175,10 @@ jobs:
   journeys-starknet:
     runs-on: [self-hosted, linux, x64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -3220,7 +3220,7 @@ jobs:
 
       - name: Evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: journey-starknet-report
           path: journey-starknet-report.json
@@ -3234,10 +3234,10 @@ jobs:
   journeys-aptos:
     runs-on: [self-hosted, linux, x64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -3279,7 +3279,7 @@ jobs:
 
       - name: Evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: journey-aptos-report
           path: journey-aptos-report.json
@@ -3332,10 +3332,10 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -3460,7 +3460,7 @@ jobs:
         # say WHICH shard did not finish instead of reporting a subset as a
         # verdict.
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: journey-selftest-journal-${{ matrix.shard }}
           path: tools/journeys/.selftest-journal.shard-${{ matrix.shard }}of12.json
@@ -3536,14 +3536,14 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
       - name: Collect every shard's journal
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: journey-selftest-journal-*
           merge-multiple: true
@@ -3632,10 +3632,10 @@ jobs:
       - name: Make this runner's leftover workspace removable
         run: chmod -R u+w . 2>/dev/null || true
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
@@ -4159,7 +4159,7 @@ jobs:
 
       - name: Upload the report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: chain-follower-linux-report
           path: ${{ env.REPORT_DIR }}/
