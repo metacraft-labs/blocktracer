@@ -23,7 +23,7 @@ draft this study feeds is in §10, as
 [`spec-continuous-ingestion.patch`](spec-continuous-ingestion.patch).
 
 **Revisions read:** blocktracer `agents` `1887abb` and `design/generation-keys`
-`4c4dc5e`, infra `live` `6cf71097`, codetracer-pm `latest` `0ae01c86`.
+`4c4dc5e`, infra `live` `6cf71097`, and the specs at `0ae01c86`.
 
 **Live sources, all read-only:** blocktracer.org, high-mem-server's Prometheus, and
 `aztec.drpc.org` / `aztec-testnet.drpc.org`, 2026-12-01..02.
@@ -348,7 +348,7 @@ also strengthens the pointer CAS in §8.5. Proposed as a follow-up, not a blocke
 ## 6. Order of landing
 
 ```
-0. codetracer-pm: the spec patch (§10)
+0. the specs: the spec change (§10)
 1. blocktracer PR-1 → agents
      publisher: R1–R5, listMeta scoping, SIGTERM lease release, --pointer-cas
      site-publish.mjs (delta, audit) + `withheld-no-terms` (D3)
@@ -696,9 +696,9 @@ transactions a day per chain, carried by the §8 ticks.
 ## 10. Spec text (ruling C)
 
 **The draft:** [`spec-continuous-ingestion.patch`](spec-continuous-ingestion.patch).
-**Landed 2026-12-03** on codetracer-pm `latest` as `2c358d097`; the patch is a
-`git format-patch` of that commit. Landing it moved Deployment-And-Operations line
-numbers, so it also re-points three citations in `milestones/Chain-Expansion`.
+**Landed 2026-12-03** as spec commit `2c358d097`. Landing it moved
+Deployment-And-Operations line numbers, so it also re-points three citations in the
+Chain-Expansion plan.
 
 **No existing spec owns the operated pipeline end to end.** Pipeline-Architecture
 owns the abstract stages ①–③, and each operated piece has a natural owner. So the

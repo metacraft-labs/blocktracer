@@ -7,10 +7,9 @@ itself said "the infra unit lists it in `SuccessExitStatus`". Nothing in the rep
 said where ingestion ran. Now it does.
 
 **How the pipeline is meant to work, end to end** (follower, archive, site publish,
-incremental render, history backfill, alerts, operator controls) is codetracer-pm
-`spec/BlockTracer/Chain-Data-Ingestion.md` §6.2, landed on codetracer-pm `latest` as
-`2c358d097` ([`spec-continuous-ingestion.patch`](spec-continuous-ingestion.patch)); the
-design study behind it is [`site-publish.md`](site-publish.md).
+incremental render, history backfill, alerts, operator controls) is specified in the
+Chain-Data-Ingestion spec, §6.2, which landed as spec commit `2c358d097`; the design
+study behind it is [`site-publish.md`](site-publish.md).
 
 Network-specific facts — why the chain restarts from genesis, and what that voids
 — are in [`../../AZTEC-NETWORK-GENERATIONS.md`](../../AZTEC-NETWORK-GENERATIONS.md).
@@ -133,8 +132,8 @@ a separate input on the revision in front of you.**
 - The GC's stack walk then segfaults in `InnerPointerToCodeCache::GetCacheEntry`.
 
 A 151-byte wasm module with no Aztec code reproduces it on the official node
-binaries. The entry is reprobuild-pm `upstream-bugs/node-wasi-fast-call-gc-segfault`:
-it is ready to file as a comment on nodejs/node#46777 and not submitted. The old
+binaries. A write-up is ready to file as a comment on the upstream issue
+nodejs/node#46777; it has not been submitted yet. The old
 reproducer, block 69,236's `0x0a0f4e7c…`, still holds: `9e9ba381` exits 139.
 
 **The fix** is aztec-avm-runtime `6c28eb93` (#25), pinned by this repository's
