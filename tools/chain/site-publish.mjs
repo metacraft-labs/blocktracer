@@ -11,12 +11,16 @@
 // Chain-Data-Ingestion §4.8, as amended 2026-12-16: the operator cleared the keyless Aztec
 // TxFileStore for fetching, mirroring and publication. A store-sourced body publishes
 // exactly like a node-sourced one. From 2026-12-02 until then this file withheld every
-// store-only row as `withheld-no-terms`; that gate is gone. What each layer does now:
+// store-only row as `withheld-no-terms`. The gate stays as an ALLOW-LIST: a row is
+// published as recorded only when its `bodySource` is in `CLEARED_BODY_SOURCES`
+// (lib/refusal.mjs: the node, and the Aztec TxFileStore); any other source is withheld by
+// default. What each layer does now:
 //
 //   L1  the ingest publish script archives every capture, whatever its `bodySource` (infra);
 //   L2  `delta` takes containers only from the archive mirror, or from a sealed re-decided
 //       set's own directory (§6.2 ⑥), and publishes each row as recorded, `bodySource`
-//       included as provenance;
+//       included as provenance, when that source is cleared; a row from any other source
+//       is published as `withheld-no-terms` and listed in the manifest's `withheld`;
 //   L3  `audit` reads the BUILT TREE against the snapshots as they lie on disk — the
 //       follower's own and any sealed history — and refuses (exit 65) if a published trace
 //       or traced row names a transaction neither records.
@@ -41,7 +45,8 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readd
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES }
+import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
+  isClearedBodySource, withholdNoTerms }
   from './lib/refusal.mjs';
 import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused, awaitsRedecision,
   pendingRedecision }
@@ -254,7 +259,17 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   const rows = [];
   const copies = [];
   let firstPending = Infinity;
+  // THE TERMS GATE (§4.8, §8.2): a row whose body came from a source that is not cleared is
+  // withheld, whatever its outcome, before anything derived from the body is published.
+  const withheld = [];
+  const termsGate = (row) => {
+    if (isClearedBodySource(row.bodySource)) return null;
+    withheld.push(row.txHash);
+    return withholdNoTerms(row, { where: 'site-publish.mjs delta (body source not cleared)' });
+  };
   const takeRedecided = ({ row, dir }) => {
+    const w = termsGate(row);
+    if (w) { rows.push(w); return; }
     if (TRACED_OUTCOMES.includes(row.outcome)) {
       const ct = join(dir, 'ct', `${row.txHash}.ct`);
       copies.push([ct, `ct/${row.txHash}.ct`]);
@@ -270,7 +285,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       if (!fromHistory.has(t.blockNumber)) continue;
       const r = redecide(t, 'history');
       if (r) takeRedecided(r);
-      else rows.push(republishWithheldHistoryRow(t));
+      else rows.push(termsGate(t) ?? republishWithheldHistoryRow(t));
     }
   }
   for (const t0 of follower.transactions ?? []) {
@@ -289,6 +304,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       awaiting.push(t0.txHash);
       continue;
     }
+    const w = termsGate(t0);
+    if (w) { rows.push(w); continue; }
     if (TRACED_OUTCOMES.includes(t0.outcome)) {
       const ct = join(capDir, `${t0.txHash}.ct`);
       if (!existsSync(ct)) { firstPending = Math.min(firstPending, t0.blockNumber); }
@@ -356,9 +373,9 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     transactions: keptRows.length,
     newBlocks: keptBlocks.filter((b) => b.number > baseHead).map((b) => b.number).sort((a, b) => a - b),
     newTransactions: keptRows.filter((t) => t.blockNumber > baseHead).map((t) => t.txHash),
-    // Nothing is withheld for terms any longer (§4.8, 2026-12-16). Kept, empty, so a reader
-    // of the manifest format sees an answer rather than an absent field.
-    withheld: [],
+    // Rows withheld because their body source is not cleared (§4.8, §8.2). Empty for Aztec
+    // since 2026-12-16: both of its sources are cleared.
+    withheld: withheld.filter((h) => keptHashes.has(h)),
     redecided: replaced.filter((h) => keptHashes.has(h)),
     // Rows published as waiting for re-decision: answered by a later `--redecided` set.
     awaitingRedecision: awaiting.filter((h) => keptHashes.has(h)).length,
