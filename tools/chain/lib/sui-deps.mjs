@@ -49,10 +49,15 @@
 //     resolved from the cache.
 //   - Each cache entry carries the raw commit object and the raw tree objects from the
 //     commit's root down to the package and through its `sources/` (the "proof", gathered by
-//     `gitTree(..., proof: true)`). `verifyTreeProof` hashes each object and checks it against
-//     the id that names it — the commit object against the commit id, each tree against the
-//     id its parent names — and then reads the package's file list and every file's blob id
-//     out of the proved trees. The index's own file list is not used.
+//     `gitTree(..., proof: true)`), and, when the 40-hex revision a manifest names is an
+//     annotated TAG object rather than a commit (git checks either out to the same tree), the
+//     raw tag objects between it and its commit. `verifyTreeProof` hashes each object and
+//     checks it against the id that names it — a tag against the revision (or the tag before
+//     it), the commit object against the revision or the commit the last tag names, each tree
+//     against the id its parent names — and then reads the package's file list and every
+//     file's blob id out of the proved trees. The index's own file list is not used. A
+//     symbolic link, a submodule or any other non-file entry where the package's files are
+//     taken from refuses the package.
 //   - Every cached file is read (without following a symbolic link) and its git blob id
 //     computed from the bytes as read; a file whose id is not the one the proved tree names
 //     refuses the node.
@@ -81,16 +86,20 @@
 
 import { createHash } from 'node:crypto';
 import {
-  closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync,
+  closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, relative, resolve as resolvePath, sep } from 'node:path';
+import { join, relative, sep } from 'node:path';
 
 import { parseToml } from './move-toml.mjs';
 import {
-  fetchPackageFiles, gitBlobId, gitObjectId, gitTree, parseGitTree, parseRepository, safeRepoPath, safeRevision,
+  blocktracerCacheDir, CacheRefusal, currentUid, ensurePrivateDir, fetchPackageFiles, gitBlobId, gitObjectId, gitTree, isRegularMode,
+  MAX_TAG_CHAIN, packageTreeRefusal, parseGitTree, parseRepository, safeRepoPath, safeRevision, tagTarget,
 } from './sui-source.mjs';
+
+// The private-directory check lives with the fetch path, which every cache directory goes
+// through; it is re-exported here, where the dependency cache uses it.
+export { CacheRefusal, ensurePrivateDir };
 // sui-verify.mjs imports this module too; the two functions are only called at run time, so
 // the cycle is resolved before either is used.
 import { localDependencyPath, stageFiles } from './sui-verify.mjs';
@@ -272,59 +281,8 @@ const repoKey = (r) => `${r.owner}__${r.repo}`;
 const encodePath = (p) => encodeURIComponent(p === '' ? '.' : p);
 const NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
-/** A cache entry or directory that is refused (see the header); its message names why. */
-export class CacheRefusal extends Error {}
-
 /** The default dependency cache: per user, under `$XDG_CACHE_HOME` or `~/.cache`. */
-export function defaultDependencyCacheDir(env = process.env) {
-  const xdg = env.XDG_CACHE_HOME;
-  const base = typeof xdg === 'string' && xdg.startsWith('/') ? xdg : join(env.HOME || homedir(), '.cache');
-  return join(base, 'blocktracer', 'sui-deps');
-}
-
-const currentUid = () => (typeof process.getuid === 'function' ? process.getuid() : -1);
-
-/**
- * `dir`, created (each missing component mode 0700) and checked: every component of its path
- * is a directory that is not a symbolic link (a root-owned link above `dir` is followed and
- * its target checked: that is the system's own layout), each ancestor is owned by root or the
- * user and, when group- or world-writable, has the sticky bit; and `dir` itself is owned by
- * the user (`uid`) and writable by nobody else. Returns the checked absolute path, or throws a
- * `CacheRefusal`.
- */
-export function ensurePrivateDir(dir, { uid = currentUid(), create = true } = {}) {
-  const parts = resolvePath(String(dir)).split(sep).filter(Boolean);
-  let cur = sep;
-  for (let k = 0; k < parts.length; k++) {
-    const last = k === parts.length - 1;
-    let next = join(cur, parts[k]);
-    let st;
-    try { st = lstatSync(next); } catch (e) {
-      if (e.code !== 'ENOENT' || !create) throw new CacheRefusal(`${next}: ${e.code ?? e.message}`);
-      mkdirSync(next, { mode: 0o700 });
-      st = lstatSync(next);
-    }
-    if (st.isSymbolicLink()) {
-      if (last || st.uid !== 0) throw new CacheRefusal(`${next} is a symbolic link; the cache path may hold none`);
-      next = realpathSync(next);
-      st = lstatSync(next);
-    }
-    if (!st.isDirectory()) throw new CacheRefusal(`${next} is not a directory`);
-    if (last) {
-      if (st.uid !== uid) throw new CacheRefusal(`${next} is not owned by this user (uid ${st.uid})`);
-      if (st.mode & 0o022) {
-        throw new CacheRefusal(`${next} is writable by its group or by others (mode ${(st.mode & 0o777).toString(8)})`);
-      }
-    } else {
-      if (st.uid !== 0 && st.uid !== uid) throw new CacheRefusal(`${next} is owned by another user (uid ${st.uid})`);
-      if ((st.mode & 0o022) && !(st.mode & 0o1000)) {
-        throw new CacheRefusal(`${next} is writable by its group or by others without the sticky bit`);
-      }
-    }
-    cur = next;
-  }
-  return cur;
-}
+export const defaultDependencyCacheDir = (env = process.env) => blocktracerCacheDir('sui-deps', env);
 
 /** The directories `segs` under `root`, each checked (lstat: a directory of the user's, no link). */
 function checkedDirs(root, segs, { create, uid }) {
@@ -391,18 +349,37 @@ function writeInside(root, rel, bytes, uid) {
 }
 
 /**
- * Prove a package's file list from its commit id: `objects` is `{ commit, trees }` (base64 raw
- * objects, as `gitTree(..., proof: true)` gathers them). The commit object must hash to
- * `commit`, each tree to the id its parent names, down to `subdir`; the package's files are
- * then read out of the proved trees exactly as `selectPackageFiles` chooses them: `Move.toml`,
- * the `extra` files present, and every regular `.move` file under `sources/`. Returns
- * `{ treeId, files: [{ path, blobId }] }` (paths package-relative) or throws naming what failed.
+ * Prove a package's file list from its 40-hex revision: `objects` is `{ commit, tags, trees }`
+ * (base64 raw objects, as `gitTree(..., proof: true)` gathers them). When the revision names
+ * an annotated tag, `tags` holds that tag object and any tag it names in turn: each must hash
+ * to the id that names it (the first to `commit`), and the last must name a commit. The commit
+ * object must hash to the revision itself or to the commit the last tag names, each tree to
+ * the id its parent names, down to `subdir`; the package's files are then read out of the
+ * proved trees exactly as `selectPackageFiles` chooses them: `Move.toml`, the `extra` files
+ * present, and every regular `.move` file under `sources/`. A symbolic link, a submodule or
+ * any other non-file entry in those places refuses the package (`packageTreeRefusal`).
+ * Returns `{ treeId, commitObject, files: [{ path, blobId }] }` (paths package-relative) or
+ * throws naming what failed.
  */
 export function verifyTreeProof({ commit, subdir, objects, extra = DEPENDENCY_EXTRA_FILES }) {
   if (!isCommit(commit)) throw new Error(`'${commit}' is not a commit id`);
   if (objects === null || typeof objects !== 'object') throw new Error('the entry holds no tree proof');
+  const tags = objects.tags === undefined ? [] : objects.tags;
+  if (!Array.isArray(tags) || tags.length > MAX_TAG_CHAIN) throw new Error('the tree proof\'s tag chain is malformed');
+  let commitId = commit;
+  for (const [i, t] of tags.entries()) {
+    const raw = Buffer.from(String(t), 'base64');
+    if (gitObjectId('tag', raw) !== commitId) throw new Error(`the cached tag object is not tag ${commitId}`);
+    const target = tagTarget(raw);
+    const last = i === tags.length - 1;
+    if (target === null || target.type !== (last ? 'commit' : 'tag')) {
+      throw new Error(`the tag ${commitId} names ${target === null ? 'nothing' : `a ${target.type}`}, `
+        + `not the ${last ? 'commit' : 'tag'} the proof holds next`);
+    }
+    commitId = target.object;
+  }
   const commitRaw = Buffer.from(String(objects.commit ?? ''), 'base64');
-  if (gitObjectId('commit', commitRaw) !== commit) throw new Error(`the cached commit object is not commit ${commit}`);
+  if (gitObjectId('commit', commitRaw) !== commitId) throw new Error(`the cached commit object is not commit ${commitId}`);
   const top = /^tree ([0-9a-f]{40})\n/.exec(commitRaw.subarray(0, 46).toString('latin1'));
   if (top === null) throw new Error(`commit ${commit} names no tree`);
   const trees = objects.trees !== null && typeof objects.trees === 'object' ? objects.trees : {};
@@ -423,7 +400,15 @@ export function verifyTreeProof({ commit, subdir, objects, extra = DEPENDENCY_EX
     id = e.id;
     here = treeOf(id);
   }
-  const regular = (e) => e !== undefined && (e.mode === '100644' || e.mode === '100755');
+  const regular = (e) => e !== undefined && isRegularMode(e.mode);
+  // The package directory's own entries, then (below) every entry under `sources/`, each
+  // refused when it is a link, a submodule or anything but a file (or a directory to walk).
+  const refuse = (entries, base) => {
+    const r = packageTreeRefusal(entries, { base, extra });
+    if (r !== null) throw new Error(`${sub || '.'} at ${commit}: ${r}`);
+  };
+  refuse([...here].map(([name, e]) => ({ path: name, mode: e.mode }))
+    .filter((e) => !(e.path === 'sources' && e.mode === '40000')), '');
   const toml = here.get('Move.toml');
   if (!regular(toml)) throw new Error(`${sub || '.'} at ${commit} holds no Move.toml`);
   const files = [{ path: 'Move.toml', blobId: toml.id }];
@@ -432,14 +417,15 @@ export function verifyTreeProof({ commit, subdir, objects, extra = DEPENDENCY_EX
   const walk = (t, prefix) => {
     for (const [name, e] of t) {
       const p = `${prefix}/${name}`;
-      if (e.mode === '40000') walk(treeOf(e.id), p);
-      else if (regular(e) && name.endsWith('.move')) sources.push({ path: safeRepoPath(p), blobId: e.id });
+      if (e.mode === '40000') { walk(treeOf(e.id), p); continue; }
+      refuse([{ path: p, mode: e.mode }], '');
+      if (name.endsWith('.move')) sources.push({ path: safeRepoPath(p), blobId: e.id });
     }
   };
   const src = here.get('sources');
   if (src !== undefined && src.mode === '40000') walk(treeOf(src.id), 'sources');
   sources.sort((a, b) => (a.path < b.path ? -1 : 1));
-  return { treeId: id, files: [...files, ...sources] };
+  return { treeId: id, commitObject: commitId, files: [...files, ...sources] };
 }
 
 /**
@@ -448,8 +434,9 @@ export function verifyTreeProof({ commit, subdir, objects, extra = DEPENDENCY_EX
  *   <owner>__<repo>/tree/<commit>/<subdir>/…      the files
  * `lookup(repository, commit, subdir)` takes a 40-hex commit only, and answers null (no entry),
  * `{ refused: reason }` (an entry that fails `verifyTreeProof`, a file that is not its proved
- * blob, a symbolic link, a directory that is not private) or `{ commit, treeId, files, read }`,
- * where `files` is the proved list with each file's size and SHA-256 taken from the bytes as
+ * blob, a symbolic link, a directory that is not private) or `{ commit, commitObject, treeId, files,
+ * read }`, where `commitObject` is the commit the proof reached (the revision itself, or the
+ * commit an annotated tag at that id names), where `files` is the proved list with each file's size and SHA-256 taken from the bytes as
  * read, and `read(path)` returns those bytes. `store` writes one fetched package. `uid` is the
  * owner seam.
  */
@@ -482,7 +469,7 @@ export function dependencyCache(dir, { uid = currentUid() } = {}) {
           bytesOf.set(f.path, b);
           files.push({ path: f.path, size: b.length, sha256: sha256(b), blobId: f.blobId });
         }
-        return { commit, treeId: proved.treeId, files, read: (p) => bytesOf.get(p) ?? null };
+        return { commit, commitObject: proved.commitObject, treeId: proved.treeId, files, read: (p) => bytesOf.get(p) ?? null };
       } catch (e) {
         if (e instanceof CacheRefusal) return { refused: e.message };
         throw e;
@@ -519,7 +506,9 @@ export async function fetchIntoCache({ cache, repository, commit, subdir, gitCac
   const tree = await gitTree({ owner: r.owner, repo: r.repo, revision: commit, path: subdir, cacheDir: gitCacheDir,
                                proof: true, ...(runImpl ? { runImpl } : {}), ...(resolve ? { resolve } : {}) });
   if (tree === null) return false;
-  const got = await fetchPackageFiles({ owner: r.owner, repo: r.repo, commit: tree.commit, path: subdir,
+  // The files are fetched at the commit the proof reached (`commitObject`): a 40-hex revision
+  // that names a tag object resolves to that commit, whose tree is the one listed.
+  const got = await fetchPackageFiles({ owner: r.owner, repo: r.repo, commit: tree.commitObject ?? tree.commit, path: subdir,
     entries: tree.entries, extra: DEPENDENCY_EXTRA_FILES,
     ...(transport ? { transport } : {}), ...(resolve ? { resolve } : {}) });
   if (got === null || got.limits) return false;
@@ -570,7 +559,8 @@ export function committedBindings(rows) {
  *
  * Returns `{ ok: true, resolved, rewritten }` or `{ ok: false, reason, missing, problems }`.
  * `resolved` is the dependency set, one row per node: `{ repository, revision, commit, subdir,
- * treeId, binding, files, via: ['<package> -> <name> (git|local|implicit)'] }`. Nothing is
+ * treeId, binding, files, via: ['<package> -> <name> (git|local|implicit)'] }`, plus
+ * `commitObject` (the commit the proved tag chain reaches) when `commit` is an annotated tag's id. Nothing is
  * written into the tree unless the whole graph resolves.
  */
 export async function resolveOfflineGraph({ packages, work, cache, fetch, resolveRevision, bindings = new Map(),
@@ -726,6 +716,8 @@ export async function resolveOfflineGraph({ packages, work, cache, fetch, resolv
   }
   const resolved = [...nodes.values()].map((n) => ({
     repository: n.spec.repository, revision: n.spec.revision, commit: n.hit.commit, subdir: n.spec.subdir,
+    // A revision that names an annotated tag records the commit the proved tag reaches too.
+    ...(n.hit.commitObject !== undefined && n.hit.commitObject !== n.hit.commit ? { commitObject: n.hit.commitObject } : {}),
     treeId: n.hit.treeId, binding: n.binding, files: n.hit.files.length, via: n.via,
   })).sort((a, b) => (keyOf(a) < keyOf(b) ? -1 : 1));
   return { ok: true, resolved, rewritten };

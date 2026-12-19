@@ -51,7 +51,12 @@
 //       dependency table is read (and rewritten) or refused, a root `local` path that leaves
 //       the repository is refused in each spelling, each cache entry is proved from its commit
 //       id (a file edited with its index, or the whole entry rebuilt, is refused), symbolic
-//       links and a cache directory others can write are refused, a tag is bound by the
+//       links and a cache directory others can write are refused, the proof is gathered by
+//       real git from a signed commit, a merge commit, an annotated tag object and a tag of a
+//       tag (a 40-hex revision may name a tag object), a link or a submodule where a package's
+//       files are taken from refuses the package, every git run in a tree cache and every
+//       build scratch is in a private directory (a fresh 0700 one under a private TMPDIR or the
+//       user's cache directory), a tag is bound by the
 //       committed records and refused when it moved, and the compiler's environment leaves git
 //       no transport at all (checked with the real git). The compiler is started through
 //       bubblewrap with the production argument list, and refused where no sandbox can be
@@ -158,13 +163,13 @@ import {
 import { ENTERED, READING as IDENTITY_READING, TRANSCRIPTS } from './sui-package-identity-check.mjs';
 import {
   BARE_CONFIG, CA_BUNDLES, classifyLicence, fetchLimited, fetchPackageFiles, GIT_ENV_KEYS, GIT_PATH, GIT_SAFE_ARGS, gitBlobId,
-  gitObjectId, gitPinArgs, gitTree, isNonPublicAddress, MIN_GIT_VERSION, pinnedGit,
+  gitObjectId, gitPinArgs, gitResolveRevision, gitTree, isNonPublicAddress, MIN_GIT_VERSION, pinnedGit, privateScratch,
   mvrSourcePlan, OUTCOMES, pinnedTransport, republicationFor, systemSourcePlan,
 } from './lib/sui-source.mjs';
 import { enteredIdentities, PLAN, planFor, replan } from './sui-source-plan.mjs';
 import {
   committedBindings, defaultDependencyCacheDir, dependencyCache, dependencyEntries, ensurePrivateDir, fetchIntoCache,
-  needsImplicit, SYSTEM_DEPENDENCIES,
+  needsImplicit, resolveOfflineGraph, SYSTEM_DEPENDENCIES, verifyTreeProof,
 } from './lib/sui-deps.mjs';
 import {
   ASSUMED_SANDBOX, BUILD_PROFILES, buildPackage, CLASSIFICATIONS, compareModules, COMPILER_NETWORK, compilerNetworkEnv,
@@ -173,7 +178,7 @@ import {
   verifyBundle, verifyPackage, ZERO_ADDRESS,
 } from './lib/sui-verify.mjs';
 import {
-  checkReading, FIXTURE_DIR, FIXTURE_EXPECTED, fixtureBundle, planBindingRows, READING as VERIFY_READING,
+  checkReading, FIXTURE_DIR, FIXTURE_EXPECTED, fixtureBundle, planBindingRows, READING as VERIFY_READING, sourceDir, verifyRow,
 } from './sui-source-verify.mjs';
 
 let asserted = 0;
@@ -1387,6 +1392,7 @@ test('§11 source verification: compiled modules against the bytes that ran');
       return { stdout: c ? `${c}\trefs/tags/${t}\n` : '' };
     }
     if (verb === 'cat-file' && rest[0] === '-e') return repos.has(rest[1].replace('^{commit}', '')) ? { stdout: '' } : bad();
+    if (verb === 'cat-file' && rest[0] === '-t') return objs.has(rest[1]) ? { stdout: `${objs.get(rest[1]).type}\n` } : bad();
     if (verb === 'cat-file') {
       const o = objs.get(rest[1]);
       if (o === undefined || o.type !== rest[0]) bad();
@@ -1834,6 +1840,231 @@ test('§11 source verification: compiled modules against the bytes that ran');
   ck(`gitTree checks every object of the proof against its id as it reads it — ${forgedObject.split(': ').pop()}`,
      /the tree object [0-9a-f]{40} is not that object/.test(forgedObject));
 
+  {
+  // ── Raw objects of every shape a pinned revision can name, from REAL git ─────────────
+  // A scratch repository is built here with git itself (`git hash-object -w`, `git mktree`,
+  // `git commit-tree`), offline, in the bare tree cache `gitTree` reads, so the proof is
+  // gathered by the production runner (`pinnedGit` over the real git binary) from objects in
+  // git's own format: a signed commit (a multi-line `gpgsig` header and an `encoding`
+  // header), a merge commit (two parents), an annotated tag object naming the signed
+  // commit, and a tag of a tag naming the merge. A 40-hex revision may be either kind of
+  // object: git checks a tag id out to the commit it names.
+  const realGit = (cwd, args, input) => execFileSync('git', args, {
+    cwd, input, env: { PATH: process.env.PATH ?? '', HOME: cwd, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+  }).toString('latin1').trim();
+  const realCache = mkdtempSync(join(scratch, 'real-git-'));
+  const realBare = join(realCache, 'git', 'acme__fw.git');
+  mkdirSync(realBare, { recursive: true, mode: 0o700 });
+  realGit(realBare, ['init', '-q', '--bare']);
+  const RF = { 'Move.toml': '[package]\nname = "Fw"\nimplicit-dependencies = false\n\n[addresses]\nfw = "0x7"\n', 'sources/fw.move': 'module fw::fw;\n',
+               'sources/deep/inner.move': 'module fw::inner;\n' };
+  const blobOf = (text) => realGit(realBare, ['hash-object', '-w', '--stdin'], Buffer.from(text));
+  const mktree = (rows) => realGit(realBare, ['mktree'], `${rows.map(([mode, type, id, name]) => `${mode} ${type} ${id}\t${name}`).join('\n')}\n`);
+  const deepT = mktree([['100644', 'blob', blobOf(RF['sources/deep/inner.move']), 'inner.move']]);
+  const srcT = mktree([['040000', 'tree', deepT, 'deep'], ['100644', 'blob', blobOf(RF['sources/fw.move']), 'fw.move']]);
+  const pkgT = mktree([['100644', 'blob', blobOf(RF['Move.toml']), 'Move.toml'], ['040000', 'tree', srcT, 'sources']]);
+  const rootT = mktree([['040000', 'tree', pkgT, 'pkg']]);
+  const commitEnv = { GIT_AUTHOR_NAME: 'A', GIT_AUTHOR_EMAIL: 'a@example.com', GIT_AUTHOR_DATE: '1700000000 +0000',
+                      GIT_COMMITTER_NAME: 'C', GIT_COMMITTER_EMAIL: 'c@example.com', GIT_COMMITTER_DATE: '1700000000 +0000' };
+  const commitTree = (tree, parents, msg) => execFileSync('git', ['commit-tree', tree, ...parents.flatMap((p) => ['-p', p]), '-m', msg],
+    { cwd: realBare, env: { PATH: process.env.PATH ?? '', HOME: realBare, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...commitEnv } })
+    .toString().trim();
+  const base = commitTree(rootT, [], 'base');
+  const side = commitTree(rootT, [base], 'side');
+  const signed = realGit(realBare, ['hash-object', '-t', 'commit', '-w', '--stdin'], Buffer.concat([Buffer.from(
+    `tree ${rootT}\nparent ${base}\nauthor A <a@example.com> 1700000000 +0000\ncommitter C <c@example.com> 1700000000 +0000\n`
+    + 'encoding ISO-8859-1\n'
+    + 'gpgsig -----BEGIN PGP SIGNATURE-----\n \n iHUEABYKAB0WIQRm9Yc1Ua7xkX3hY8bXq2s0wJq0EwUCZ0AAAAAACgkQ1qrbNMCa\n'
+    + ' tBN0hAD/ZmFrZSBzaWduYXR1cmUgYnl0ZXMgZm9yIGEgZml4dHVyZQ==\n =Ab3d\n -----END PGP SIGNATURE-----\n\n', 'latin1'),
+    Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a])]));
+  const merge = commitTree(rootT, [signed, side], 'merge');
+  const tagObj = (object, type, name) => realGit(realBare, ['hash-object', '-t', 'tag', '-w', '--stdin'],
+    Buffer.from(`object ${object}\ntype ${type}\ntag ${name}\ntagger T <t@example.com> 1700000000 +0000\n\nrelease ${name}\n`));
+  const tagSigned = tagObj(signed, 'commit', 'v1');
+  const tagMerge = tagObj(merge, 'commit', 'v2');
+  const tagTag = tagObj(tagMerge, 'tag', 'v2-again');
+  const proveReal = async (rev) => {
+    try {
+      const t = await gitTree({ owner: 'acme', repo: 'fw', revision: rev, path: 'pkg', cacheDir: realCache, proof: true });
+      const p = verifyTreeProof({ commit: rev, subdir: 'pkg', objects: t.proof });
+      return { t, p, files: p.files.map((f) => f.path).join() };
+    } catch (e) { return { error: e.message }; }
+  };
+  const realCases = [['signed commit', signed, signed, 0], ['merge commit', merge, merge, 0],
+                     ['tag of the signed commit', tagSigned, signed, 1], ['tag of a tag of the merge', tagTag, merge, 2]];
+  // One after another: the cases share one bare cache, and `bareCache` re-initialises it
+  // (`git init`, a fresh config) before each read, which two concurrent reads would race on.
+  const inOrder = async (xs, f) => { const out = []; for (const x of xs) out.push(await f(x)); return out; };
+  const proved = await inOrder(realCases, ([, rev]) => proveReal(rev));
+  ck('a tree proof gathered by real git from a signed commit (multi-line gpgsig, encoding header), a merge commit, '
+     + 'an annotated tag object and a tag of a tag is proved from the 40-hex revision alone, each to the commit it '
+     + `names — ${realCases.map(([n], i) => `${n}: ${proved[i].error ?? `${proved[i].t.proof.tags.length} tag(s), ${proved[i].files}`}`).join('; ')}`,
+     proved.every((r, i) => r.error === undefined && r.t.commitObject === realCases[i][2] && r.p.commitObject === realCases[i][2]
+       && r.t.proof.tags.length === realCases[i][3] && r.p.treeId === pkgT
+       && r.files === 'Move.toml,sources/deep/inner.move,sources/fw.move'));
+  // Without a gathered proof (the arm above failed) the edits below have nothing to edit.
+  const tagProof = proved[2].t?.proof ?? { commit: '', tags: [''], trees: {} };
+  const noTags = (() => { try { verifyTreeProof({ commit: tagSigned, subdir: 'pkg', objects: { ...tagProof, tags: [] } }); return 'accepted'; } catch (e) { return e.message; } })();
+  const altTag = (() => {
+    const raw = Buffer.from(tagProof.tags[0], 'base64').toString('latin1').replace('release v1', 'release v9');
+    try { verifyTreeProof({ commit: tagSigned, subdir: 'pkg', objects: { ...tagProof, tags: [Buffer.from(raw, 'latin1').toString('base64')] } }); return 'accepted'; } catch (e) { return e.message; }
+  })();
+  const wrongCommit = (() => { try { verifyTreeProof({ commit: tagSigned, subdir: 'pkg', objects: { ...tagProof, commit: proved[1].t.proof.commit } }); return 'accepted'; } catch (e) { return e.message; } })();
+  ck(`ANTI-VACUITY: the tag revision's proof is refused without its tag object (${noTags}), with the tag object `
+     + `edited (${altTag}), and with another commit object behind the tag (${wrongCommit})`,
+     /commit object is not commit/.test(noTags) && /tag object is not tag/.test(altTag) && /commit object is not commit/.test(wrongCommit));
+  // Through the fetch into the cache: the files are fetched at the commit the tag names.
+  const asked = [];
+  const realServe = async (u) => {
+    asked.push(u.pathname);
+    const m = /^\/acme\/fw\/([0-9a-f]{40})\/pkg\/(.*)$/.exec(u.pathname);
+    const p = m && decodeURIComponent(m[2]);
+    return m && m[1] === signed && Object.hasOwn(RF, p) ? new Response(RF[p]) : new Response('', { status: 404 });
+  };
+  const tagCache = dependencyCache(mkdtempSync(join(scratch, 'deps-tag-')));
+  const tagStored = await fetchIntoCache({ cache: tagCache, repository: 'https://github.com/acme/fw', commit: tagSigned, subdir: 'pkg',
+    gitCacheDir: realCache, resolve: publicDns, transport: realServe }).then((x) => x, (e) => e.message);
+  const tagHit = tagCache.lookup('https://github.com/acme/fw', tagSigned, 'pkg');
+  // And through the graph a build resolves: the reading's resolved row names the tag's id as
+  // its commit (the manifest's revision) and the commit that tag reaches as `commitObject`.
+  const tagRoot = mkdtempSync(join(scratch, 'tag-root-'));
+  writeFileSync(join(tagRoot, 'Move.toml'), '[package]\nname = "Root"\nimplicit-dependencies = false\n\n[dependencies]\n'
+    + `Fw = { git = "https://github.com/acme/fw", rev = "${tagSigned}", subdir = "pkg" }\n`);
+  const tagGraph = await resolveOfflineGraph({ packages: [{ dir: tagRoot, label: 'root' }], work: mkdtempSync(join(scratch, 'tag-work-')),
+    cache: tagCache, compilerVersion: SYS.compiler }).catch((e) => ({ ok: false, reason: e.message }));
+  const tagRow = tagGraph.resolved?.[0];
+  ck(`a dependency pinned to an annotated tag's id is fetched into the cache at the commit the tag names `
+     + `(${asked.length} file(s), each URL at ${signed.slice(0, 8)}) and read back proved, under the id the manifest named, `
+     + `with the commit it reaches recorded (${String(tagHit?.commitObject).slice(0, 8)}; in the resolved row: `
+     + `${tagRow ? `commit ${tagRow.commit.slice(0, 8)}, commitObject ${String(tagRow.commitObject).slice(0, 8)}` : tagGraph.reason})`,
+     tagStored === true && asked.length === 3 && asked.every((p) => p.includes(`/${signed}/`))
+     && tagHit?.commit === tagSigned && tagHit.commitObject === signed && tagHit.files.length === 3 && !tagHit.refused
+     && tagGraph.ok === true && tagGraph.resolved.length === 1 && tagRow.commit === tagSigned && tagRow.commitObject === signed);
+
+  // ── A link or a submodule where a package's files are taken from refuses the package ──
+  const linkBlob = blobOf('../../elsewhere.move');
+  const withSrc = (rows) => {
+    const s2 = mktree([['100644', 'blob', blobOf(RF['sources/fw.move']), 'fw.move'], ...rows]);
+    const p2 = mktree([['100644', 'blob', blobOf(RF['Move.toml']), 'Move.toml'], ['040000', 'tree', s2, 'sources'],
+                       ['120000', 'blob', linkBlob, 'README.link']]);
+    return commitTree(mktree([['040000', 'tree', p2, 'pkg']]), [], 'variant');
+  };
+  const linkC = withSrc([['120000', 'blob', linkBlob, 'link.move']]);
+  const subC = withSrc([['160000', 'commit', base, 'vendored']]);
+  const okC = withSrc([]);
+  const linkTomlC = commitTree(mktree([['040000', 'tree', mktree([['120000', 'blob', linkBlob, 'Move.toml'],
+    ['040000', 'tree', srcT, 'sources']]), 'pkg']]), [], 'toml-link');
+  const fetchVariant = (c) => fetchIntoCache({ cache: dependencyCache(mkdtempSync(join(scratch, 'deps-var-'))),
+    repository: 'https://github.com/acme/fw', commit: c, subdir: 'pkg', gitCacheDir: realCache, resolve: publicDns,
+    transport: async (u) => { const m = /\/pkg\/(.*)$/.exec(u.pathname); const p = m && decodeURIComponent(m[1]);
+      return Object.hasOwn(RF, p) ? new Response(RF[p]) : new Response('', { status: 404 }); } })
+    .then((x) => (x === true ? 'stored' : String(x)), (e) => e.message);
+  const proofOf = async (c) => {
+    const t = await gitTree({ owner: 'acme', repo: 'fw', revision: c, path: 'pkg', cacheDir: realCache, proof: true });
+    try { verifyTreeProof({ commit: c, subdir: 'pkg', objects: t.proof }); return 'proved'; } catch (e) { return e.message; }
+  };
+  const [fLink, fSub, fToml, fOk] = await inOrder([linkC, subC, linkTomlC, okC], fetchVariant);
+  const [pLink, pSub, pToml, pOk] = await inOrder([linkC, subC, linkTomlC, okC], proofOf);
+  ck('a symbolic link under sources/, a submodule under sources/ and a Move.toml that is a link each REFUSE the '
+     + `package, both in the fetch (${[fLink, fSub, fToml].map((x) => x.split('refused: ').pop().split(';')[0]).join(' / ')}) `
+     + `and in the tree proof (${[pLink, pSub, pToml].map((x) => (x.split(': ')[1] ?? x).split(';')[0]).join(' / ')}); CONTROL: a `
+     + `link elsewhere in the package directory is not taken and refuses nothing (${fOk}, ${pOk})`,
+     /pkg\/sources\/link\.move is a symbolic link/.test(fLink) && /pkg\/sources\/vendored is a submodule/.test(fSub)
+     && /pkg\/Move\.toml is a symbolic link/.test(fToml)
+     && /sources\/link\.move is a symbolic link/.test(pLink) && /sources\/vendored is a submodule/.test(pSub)
+     && /Move\.toml is a symbolic link/.test(pToml) && fOk === 'stored' && pOk === 'proved');
+
+  // ── Every git run in a tree cache runs in a private directory ─────────────────────────
+  const lookupCalls = [];
+  const lsGit = async (args) => {
+    lookupCalls.push(args.filter((a) => !a.startsWith('-') && !a.includes('=')).slice(0, 1).join());
+    if (args.includes('--version')) return { stdout: 'git version 2.54.0\n' };
+    if (args.includes('ls-remote')) return { stdout: `${C_LIB}\trefs/tags/v1.0.0\n` };
+    return { stdout: '' };
+  };
+  const resolveIn = (cacheDir) => gitResolveRevision({ owner: 'acme', repo: 'lib', revision: 'v1.0.0', cacheDir, runImpl: lsGit,
+    resolve: publicDns, exists: () => true }).then((x) => x, (e) => e.message);
+  const openDir = mkdtempSync(join(scratch, 'git-open-'));
+  chmodSync(openDir, 0o775);
+  const linkedDir = join(scratch, 'git-linked');
+  symlinkSync(mkdtempSync(join(scratch, 'git-target-')), linkedDir);
+  const before = lookupCalls.length;
+  const [rOpen, rLinked] = [await resolveIn(openDir), await resolveIn(linkedDir)];
+  const refusedCalls = lookupCalls.slice(before);
+  const rOk = await resolveIn(mkdtempSync(join(scratch, 'git-ok-')));
+  const treeOpen = await gitTree({ owner: 'acme', repo: 'lib', revision: C_LIB, path: '', cacheDir: openDir, runImpl: repoGit,
+    resolve: publicDns }).then(() => 'read', (e) => e.message);
+  const tail = (m) => m.split(': ').slice(-1)[0].split(scratch).join('<scratch>');
+  ck(`a revision lookup refuses a tree cache others can write to (${tail(rOpen)}) and one reached through `
+     + `a symbolic link (${tail(rLinked)}) before git runs in it (git started ${refusedCalls.length} time(s)); so does a `
+     + `tree read (${tail(treeOpen)}); CONTROL: a private cache resolves the tag (${rOk === C_LIB ? 'its commit' : rOk})`,
+     /writable by its group or by others/.test(rOpen) && /is a symbolic link/.test(rLinked)
+     && refusedCalls.length === 0 && /writable by its group or by others/.test(treeOpen) && rOk === C_LIB);
+
+  // ── The build scratch: fresh, private, removed ────────────────────────────────────────
+  const xdg = join(mkdtempSync(join(scratch, 'xdg-')), 'cache');
+  const groupTmp = mkdtempSync(join(scratch, 'tmp-group-'));
+  chmodSync(groupTmp, 0o775);
+  const privTmp = mkdtempSync(join(scratch, 'tmp-priv-'));
+  const homeOnly = mkdtempSync(join(scratch, 'home-'));
+  const placed = [['the shared /tmp', { TMPDIR: '/tmp', XDG_CACHE_HOME: xdg }], ['a group-writable TMPDIR', { TMPDIR: groupTmp, XDG_CACHE_HOME: xdg }],
+                  ['a private TMPDIR', { TMPDIR: privTmp, XDG_CACHE_HOME: xdg }], ['no TMPDIR and no XDG_CACHE_HOME', { HOME: homeOnly }]]
+    .map(([n, env]) => {
+      try { const d = privateScratch('sui-build', { env }); const st = statSync(d); rmSync(d, { recursive: true }); return { n, d, st }; } catch (e) {
+        return { n, d: `refused: ${e.message}`, st: { mode: 0, uid: -1 } };
+      }
+    });
+  const want = [join(xdg, 'blocktracer', 'sui-build'), join(xdg, 'blocktracer', 'sui-build'), privTmp, join(homeOnly, '.cache', 'blocktracer', 'sui-build')];
+  const linkXdg = join(scratch, 'xdg-link');
+  symlinkSync(xdg, linkXdg);
+  const viaLink = (() => { try { privateScratch('sui-build', { env: { XDG_CACHE_HOME: linkXdg } }); return 'accepted'; } catch (e) { return e.message; } })();
+  const hereNow = privateScratch('sui-build');
+  rmSync(hereNow, { recursive: true });
+  ck(`a build scratch is a fresh 0700 directory of the user's, under TMPDIR only when TMPDIR is private: `
+     + `${placed.map((x) => `${x.n} -> ${dirname(x.d).replace(scratch, '<scratch>')}`).join('; ')}; a cache path through a `
+     + `symbolic link is refused (${viaLink.split(' ').slice(-6).join(' ')}); this run's own: ${dirname(hereNow)}`,
+     placed.every((x, i) => dirname(x.d) === want[i] && /\/sui-build-[^/]+$/.test(x.d) && (x.st.mode & 0o777) === 0o700
+       && x.st.uid === process.getuid?.()) && /is a symbolic link/.test(viaLink)
+     && (process.env.TMPDIR ? true : dirname(hereNow).endsWith('/blocktracer/sui-build')));
+  const scratchRefusal = async (dir) => verifyBundle({ bundle: memBundle('p', { 'Move.toml': toml('MoveStdlib') }), chainModules: std25,
+    sui: '/nonexistent/sui', scratch: dir, runImpl: stub(std25).runImpl }).then((v) => v.outcome, (e) => e.message);
+  const linkScratch = join(scratch, 'scratch-link');
+  symlinkSync(mkdtempSync(join(scratch, 'scratch-target-')), linkScratch);
+  const [sGroup, sLink, sOk] = [await scratchRefusal(groupTmp), await scratchRefusal(linkScratch), await scratchRefusal(privTmp)];
+  ck(`a build refuses a scratch directory others can write to (${sGroup.split(' is ').pop()}) or one that is a symbolic link `
+     + `(${sLink.split(' is ').pop()}); CONTROL: a private one builds (${sOk})`,
+     /writable by its group or by others/.test(sGroup) && /a symbolic link/.test(sLink) && sOk === 'verified');
+  // verifyRow, the per-package entry of sui-source-verify.mjs, builds in a fresh private
+  // scratch and removes it. TMPDIR is pointed at a group-writable directory for the call, so
+  // the scratch must land under XDG_CACHE_HOME instead.
+  const rowCache = mkdtempSync(join(scratch, 'row-cache-'));
+  const rowSource = { repository: 'https://github.com/acme/lib', commit: C_LIB, path: '' };
+  const rowToml = toml('MoveStdlib');
+  mkdirSync(sourceDir(rowCache, rowSource), { recursive: true });
+  writeFileSync(join(sourceDir(rowCache, rowSource), 'Move.toml'), rowToml);
+  const rowStub = stub(std25);
+  const savedEnv = { TMPDIR: process.env.TMPDIR, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+  process.env.TMPDIR = groupTmp;
+  process.env.XDG_CACHE_HOME = xdg;
+  let rowResult;
+  try {
+    rowResult = await verifyRow({ row: { storageId: '0x1', originalId: '0x1', version: 25, system: true, provider: 'framework-snapshot',
+      source: rowSource, files: [{ path: 'Move.toml', size: rowToml.length, sha256: createHash('sha256').update(rowToml).digest('hex') }] },
+      plan: { packages: [] }, chainModules: std25, cache: rowCache, sui: '/nonexistent/sui', runImpl: rowStub.runImpl,
+      depCache: mkdtempSync(join(scratch, 'row-deps-')), compilerVersion: SYS.compiler });
+  } catch (e) {
+    rowResult = { error: e.message };
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+  const rowDir = rowStub.calls[0]?.dir ?? '';
+  const rowScratch = rowDir.split('/build-')[0];
+  ck(`sui-source-verify's per-package build runs in a fresh private scratch — with a group-writable TMPDIR, under `
+     + `${rowResult.error ?? dirname(rowScratch).replace(scratch, '<scratch>')} — and removes it afterwards (${existsSync(rowScratch) ? 'still there' : 'gone'})`,
+     rowResult?.classification === 'verified' && dirname(rowScratch) === join(xdg, 'blocktracer', 'sui-build')
+     && /\/sui-build-[^/]+$/.test(rowScratch) && !existsSync(rowScratch));
+  }
+
   // The profiles are named, recorded, and exactly two.
   const suiAt = (c) => c.args.indexOf('/nonexistent/sui');
   ck('the build runs under a named profile, recorded: `default`, whose argv names the mainnet '
@@ -2102,7 +2333,8 @@ test('§11 source verification: compiled modules against the bytes that ran');
 // listener this suite opens on the host's loopback, the outside name lookup is `localhost`
 // (the host's own files), and the two network probes that could leave the host (a TEST-NET-1
 // address, github.com) run only inside, where there is no route. Where bubblewrap, a Nix
-// `node` or user namespaces are unavailable, every arm is SKIPPED BY NAME as NOT MEASURED.
+// `node` or user namespaces are unavailable, every arm is SKIPPED BY NAME as NOT MEASURED —
+// and with SUI_SELFTEST_REQUIRE_SANDBOX=1 (CI's sandbox step) the run then FAILS instead.
 test('§11c the compiler\'s sandbox, made by bubblewrap for real');
 {
   const prereq = (() => {
@@ -2123,6 +2355,12 @@ test('§11c the compiler\'s sandbox, made by bubblewrap for real');
   const ARMS = ['network', 'names', 'filesystem', 'writes', 'environment'];
   if (prereq.skip) {
     for (const a of ARMS) { skips.count++; skips.names.push(`sandbox ${a}`); console.error(`  SKIP  (${prereq.skip}): sandbox ${a}`); }
+    // A run that exists to measure these arms (CI's sandbox step sets this) fails rather than
+    // reporting them skipped: an arm that was not measured is never a pass there.
+    if (process.env.SUI_SELFTEST_REQUIRE_SANDBOX === '1') {
+      failed++;
+      console.error(`  FAIL  SUI_SELFTEST_REQUIRE_SANDBOX=1, and the ${ARMS.length} sandbox arms were NOT MEASURED (${prereq.skip})`);
+    }
   } else {
     const work = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'sui-sandbox-selftest-'));
     const rwDir = join(work, 'package');
@@ -2140,6 +2378,7 @@ out.visible = Object.fromEntries(['/run', '/run/systemd/resolve', '/run/systemd/
   '/run/dbus/system_bus_socket', '/var/run/docker.sock', '/nix/var/nix/daemon-socket/socket', '/etc', '/usr', '/var', '/tmp/.X11-unix', repo]
   .map((p) => [p, fs.existsSync(p)]));
 out.home = fs.existsSync('/home') ? fs.readdirSync('/home') : null;
+out.var = fs.existsSync('/var') ? fs.readdirSync('/var') : null;
 out.nixStore = fs.existsSync('/nix/store') ? fs.readdirSync('/nix/store').length : 0;
 out.tmp = fs.readdirSync('/tmp');
 try { fs.writeFileSync(rwDir + '/written-' + where, 'x'); out.rw = 'written'; } catch (e) { out.rw = e.code; }
@@ -2173,17 +2412,30 @@ process.stdout.write(JSON.stringify(out));
        + `\`getent hosts\` would (the same getaddrinfo); CONTROL: outside, localhost resolves (${o.localhost})`,
        typeof i.github === 'string' && !i.github.startsWith('resolved') && typeof i.localhost === 'string'
        && !i.localhost.startsWith('resolved') && String(o.localhost).startsWith('resolved'));
+    // The build directory is bound at its own path, so the directories on that path exist
+    // inside, each holding only the next step down: /home or /tmp (their listings are checked
+    // below), or /var when the host's TMPDIR is under /var/tmp. /var is the ONLY one of the
+    // twelve probed paths that may then exist, and only with its listing that one step: /run,
+    // /etc, /usr, /nix/var, the sockets and this repository must be absent wherever the build
+    // directory is, so a TMPDIR under /run (say /run/user/<uid>) fails this arm rather than
+    // excusing /run.
+    const onPath = (p) => work === p || work.startsWith(`${p}/`);
+    const below = (top) => (onPath(top) ? [work.slice(top.length + 1).split('/')[0]] : []);
     const hidden = Object.keys(i.visible ?? {});
+    const allowed = hidden.filter((p) => p === '/var' && onPath(p));
+    const absent = hidden.filter((p) => !allowed.includes(p));
     const seenOutside = hidden.filter((p) => o.visible?.[p]);
     const notMeasured = hidden.filter((p) => !o.visible?.[p]);
-    const workTop = work.split('/')[1] === 'home' ? [work.split('/')[2]] : [];
     ck('sandbox filesystem: inside, none of /run, systemd-resolved\'s socket, nscd, D-Bus, docker, the Nix daemon '
-       + 'socket, /etc, /usr, /var, X11 or this repository exists, /home holds only the path down to the build '
-       + `directory (${JSON.stringify(i.home)}), /tmp is empty and /nix/store holds the closure alone (${i.nixStore} of `
+       + 'socket, /etc, /usr, /var, X11 or this repository exists (but a directory on the path down to the build '
+       + `directory, /var only: ${allowed.length ? `/var holding ${JSON.stringify(i.var)}` : 'none'}), /home holds only that path (${JSON.stringify(i.home)}), `
+       + `/tmp is empty but for it (${JSON.stringify(i.tmp)}) and /nix/store holds the closure alone (${i.nixStore} of `
        + `${prereq.closure.length} paths); CONTROL: outside, ${seenOutside.length} of them exist `
        + `(NOT MEASURED, absent on this host as well: ${notMeasured.join(', ') || 'none'})`,
-       hidden.length === 12 && hidden.every((p) => i.visible[p] === false)
-       && JSON.stringify(i.home ?? []) === JSON.stringify(workTop) && Array.isArray(i.tmp) && i.tmp.length === 0
+       hidden.length === 12 && absent.length === 12 - allowed.length && absent.every((p) => i.visible[p] === false)
+       && (allowed.length === 0 || JSON.stringify(i.var) === JSON.stringify(below('/var')))
+       && JSON.stringify(i.home ?? []) === JSON.stringify(below('/home'))
+       && Array.isArray(i.tmp) && JSON.stringify(i.tmp) === JSON.stringify(below('/tmp'))
        && i.nixStore === prereq.closure.length
        && o.visible?.['/etc'] === true && o.visible?.[repoDir] === true && o.visible?.['/nix/var/nix/daemon-socket/socket'] !== undefined);
     ck(`sandbox writes: inside, the read-write package directory takes a file (${i.rw}, and it is there outside: `
@@ -2262,8 +2514,8 @@ let realFailed = 0;
 // cross-checks it against the Justfile header and ci.yml. Arms skipped by name on this
 // platform are added to what ran, never counted as passes.
 const skipped = skips.count;
-if (asserted + skipped !== 202) {
-  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 202 — a case was added, `
+if (asserted + skipped !== 210) {
+  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 210 — a case was added, `
     + 'removed or skipped without its name.');
   failed++;
 } else {

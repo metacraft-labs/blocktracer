@@ -80,12 +80,12 @@ import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import {
-  accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync,
-  statSync, writeFileSync,
+  accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  realpathSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { request as httpsRequest } from 'node:https';
-import { join } from 'node:path';
+import { join, resolve as resolvePath, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 
@@ -548,6 +548,112 @@ export async function fetchLimited(url, {
 export const rawUrl = (owner, repo, commit, path) => `https://raw.githubusercontent.com/${owner}/${repo}/${
   safeRevision(commit)}/${safeRepoPath(path).split('/').map(encodeURIComponent).join('/')}`;
 
+// ── PRIVATE DIRECTORIES ───────────────────────────────────────────────────────────────
+//
+// Every directory this module and its callers write into — the bare tree caches, git's
+// scratch HOME, a build's scratch directory, the dependency cache — must be the user's own:
+// a directory under a shared, world-writable parent with a predictable name (`/tmp/x`) can be
+// made first by another user, or be a symbolic link to somewhere else, and whatever is then
+// read back from it is theirs. `ensurePrivateDir` is the one check, and `privateScratch`
+// makes a fresh directory under a checked parent: `$TMPDIR` when it passes the check, else a
+// directory of the user's cache (`$XDG_CACHE_HOME/blocktracer/<name>` or
+// `~/.cache/blocktracer/<name>`). A `$TMPDIR` that is the shared `/tmp` does not pass (it is
+// root's), so a host with no private TMPDIR builds under the cache directory instead.
+
+/** A directory that is refused by `ensurePrivateDir`; its message names why. */
+export class CacheRefusal extends Error {}
+
+/** This process's uid, or -1 where the platform has none. */
+export const currentUid = () => (typeof process.getuid === 'function' ? process.getuid() : -1);
+
+/**
+ * `dir`, created (each missing component mode 0700) and checked: every component of its path
+ * is a directory that is not a symbolic link (a root-owned link above `dir` is followed and
+ * its target checked: that is the system's own layout, such as macOS's `/var` ->
+ * `/private/var`), each ancestor is owned by root or the user and, when group- or
+ * world-writable, has the sticky bit; and `dir` itself is owned by the user (`uid`) and
+ * writable by nobody else — with `exclusive`, accessible by nobody else (no group or other
+ * bit at all, as 0700). Returns the checked absolute path, or throws a `CacheRefusal`.
+ */
+export function ensurePrivateDir(dir, { uid = currentUid(), create = true, exclusive = false } = {}) {
+  const parts = resolvePath(String(dir)).split(sep).filter(Boolean);
+  let cur = sep;
+  for (let k = 0; k < parts.length; k++) {
+    const last = k === parts.length - 1;
+    let next = join(cur, parts[k]);
+    let st;
+    try { st = lstatSync(next); } catch (e) {
+      if (e.code !== 'ENOENT' || !create) throw new CacheRefusal(`${next}: ${e.code ?? e.message}`);
+      mkdirSync(next, { mode: 0o700 });
+      st = lstatSync(next);
+    }
+    if (st.isSymbolicLink()) {
+      if (last || st.uid !== 0) throw new CacheRefusal(`${next} is a symbolic link; the cache path may hold none`);
+      next = realpathSync(next);
+      st = lstatSync(next);
+    }
+    if (!st.isDirectory()) throw new CacheRefusal(`${next} is not a directory`);
+    if (last) {
+      if (st.uid !== uid) throw new CacheRefusal(`${next} is not owned by this user (uid ${st.uid})`);
+      if (st.mode & 0o022) {
+        throw new CacheRefusal(`${next} is writable by its group or by others (mode ${(st.mode & 0o777).toString(8)})`);
+      }
+      if (exclusive && (st.mode & 0o077)) {
+        throw new CacheRefusal(`${next} is accessible by its group or by others (mode ${(st.mode & 0o777).toString(8)}, not 0700)`);
+      }
+    } else {
+      if (st.uid !== 0 && st.uid !== uid) throw new CacheRefusal(`${next} is owned by another user (uid ${st.uid})`);
+      if ((st.mode & 0o022) && !(st.mode & 0o1000)) {
+        throw new CacheRefusal(`${next} is writable by its group or by others without the sticky bit`);
+      }
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+/** `$XDG_CACHE_HOME/blocktracer/<name>` (an absolute XDG_CACHE_HOME only), else `~/.cache/blocktracer/<name>`. */
+export function blocktracerCacheDir(name, env = process.env) {
+  const xdg = env.XDG_CACHE_HOME;
+  const base = typeof xdg === 'string' && xdg.startsWith('/') ? xdg : join(env.HOME || homedir(), '.cache');
+  return join(base, 'blocktracer', name);
+}
+
+/** `$TMPDIR` when it is set, absolute and passes `ensurePrivateDir` as it is (nothing created), else null. */
+export function privateTmpdir({ env = process.env, uid = currentUid() } = {}) {
+  const t = env.TMPDIR;
+  if (typeof t !== 'string' || !t.startsWith('/')) return null;
+  try { return ensurePrivateDir(t, { uid, create: false }); } catch (e) {
+    if (e instanceof CacheRefusal) return null;
+    throw e;
+  }
+}
+
+/**
+ * A FRESH directory `<base>/<name>-XXXXXX` (`mkdtemp`), checked owned by the user and 0700,
+ * where `<base>` is `privateTmpdir()` or else `blocktracerCacheDir(name)` (created 0700 and
+ * checked). The caller removes it. `env` and `uid` are the seams.
+ */
+export function privateScratch(name, { env = process.env, uid = currentUid() } = {}) {
+  if (!/^[a-z0-9-]+$/.test(name)) throw new Error(`'${name}' is not a scratch name`);
+  const base = privateTmpdir({ env, uid }) ?? ensurePrivateDir(blocktracerCacheDir(name, env), { uid });
+  const dir = mkdtempSync(join(base, `${name}-`));
+  try { return ensurePrivateDir(dir, { uid, create: false, exclusive: true }); } catch (e) {
+    rmSync(dir, { recursive: true, force: true });
+    throw e;
+  }
+}
+
+/**
+ * The default directory of the plan's source cache and bare tree caches: `$TMPDIR/sui-src-cache`
+ * under a private TMPDIR (`privateTmpdir`), else `blocktracerCacheDir('sui-src-cache')`. Not
+ * created here; every git run in it checks it (`bareCache`).
+ */
+export const defaultSourceCacheDir = ({ env = process.env, uid = currentUid() } = {}) => {
+  const t = privateTmpdir({ env, uid });
+  return t !== null ? join(t, 'sui-src-cache') : blocktracerCacheDir('sui-src-cache', env);
+};
+
 // git, run with no inherited configuration and no way to prompt, fetch blobs, follow a
 // redirect, go through a proxy or skip certificate verification. Its environment is an
 // ALLOWLIST (`gitEnv`): a scratch `HOME`, a fixed `PATH`, the C locale and the `GIT_*`
@@ -572,12 +678,12 @@ export const GIT_ENV_KEYS = Object.freeze(['HOME', 'PATH', 'LANG', 'LC_ALL', 'GI
 export const GIT_PATH = '/usr/bin:/bin';
 
 /**
- * A fresh scratch HOME for one git session, holding an empty file that is its global
- * configuration. `pinnedGit` makes one on first use and removes it (`dispose`); `gitTree` and
+ * A fresh scratch HOME for one git session (`privateScratch`: under a private TMPDIR or the
+ * user's cache directory, 0700), holding an empty file that is its global configuration. `pinnedGit` makes one on first use and removes it (`dispose`); `gitTree` and
  * `gitResolveRevision` dispose of theirs in a `finally`.
  */
 export function makeGitHome() {
-  const home = mkdtempSync(join(tmpdir(), 'sui-git-home-'));
+  const home = privateScratch('sui-git-home');
   const config = join(home, 'gitconfig');
   writeFileSync(config, '', { mode: 0o600 });
   return { home, config };
@@ -759,13 +865,35 @@ export function parseGitTree(raw) {
   return out;
 }
 
-/** The bare tree cache of a repository under `cacheDir`, made ready for this module's git. */
+/**
+ * The object a raw annotated tag object names: its header begins `object <id>` then
+ * `type <type>` (https://git-scm.com/docs/git-mktag). Returns `{ object, type }`, or null when
+ * the header is not that.
+ */
+export function tagTarget(raw) {
+  const m = /^object ([0-9a-f]{40})\ntype (commit|tree|blob|tag)\n/.exec(raw.subarray(0, 64).toString('latin1'));
+  return m === null ? null : { object: m[1], type: m[2] };
+}
+
+/** How many annotated tags may stand between a 40-hex revision and the commit it names. */
+export const MAX_TAG_CHAIN = 8;
+
+/**
+ * The bare tree cache of a repository under `cacheDir`, made ready for this module's git.
+ * `cacheDir` and every directory down to the bare repository are checked by
+ * `ensurePrivateDir` (the user's own, writable by nobody else, no symbolic link) BEFORE git
+ * runs in it, so every git invocation here — a tree read and a revision lookup alike — runs
+ * only in a directory of the user's.
+ */
 function bareCache(git, cacheDir, parsed) {
-  const bare = join(cacheDir, 'git', `${parsed.owner}__${parsed.repo}.git`);
   return (async () => {
-    mkdirSync(bare, { recursive: true });
-    if (lstatSync(bare).isSymbolicLink() || !lstatSync(bare).isDirectory()) {
-      throw new Error(`git refused: the tree cache ${bare} is not a plain directory`);
+    let bare;
+    try {
+      const root = ensurePrivateDir(cacheDir);
+      bare = ensurePrivateDir(join(root, 'git', `${parsed.owner}__${parsed.repo}.git`));
+    } catch (e) {
+      if (e instanceof CacheRefusal) throw new Error(`git refused: the tree cache is not private: ${e.message}`);
+      throw e;
     }
     await git(['init', '-q', '--bare', bare]);
     // Only the configuration written here, whatever the cache held before (see BARE_CONFIG).
@@ -816,10 +944,13 @@ async function resolveWith(git, owner, repo, rev, cacheDir) {
  * when the revision does not exist. `treeId` is git's id of the tree at `path` (null when git
  * does not answer one).
  *
- * With `proof: true` the result also carries `proof: { commit, trees }`: the raw commit object
- * and every raw tree object from the commit's root tree down to `path`, and below `path` the
- * trees of `sources/` (base64). Each object's id is its own hash, so the set proves, from the
- * 40-hex commit id alone, which blob every package file is (`verifyTreeProof` in sui-deps.mjs).
+ * With `proof: true` the result also carries `proof: { commit, tags, trees }`: the raw
+ * annotated tag objects a 40-hex revision passes through before its commit (none when the
+ * revision is a commit id), the raw commit object, and every raw tree object from the
+ * commit's root tree down to `path`, and below `path` the trees of `sources/` (base64), and
+ * `commitObject`, the id of that commit. Each object's id is its own hash, so the set proves,
+ * from the 40-hex revision alone, which blob every package file is (`verifyTreeProof` in
+ * sui-deps.mjs).
  */
 export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, resolve, addressAllowed,
                                 baseEnv, caBundles, exists, proof = false }) {
@@ -856,7 +987,11 @@ async function gitTreeWith(git, { owner, repo, revision, path, cacheDir, proof }
       return { mode, type, blobId, path: p };
     });
     if (rows.length > LIMITS.maxTreeEntries) throw new Error(`${url}@${commit}: tree too large`);
-    return rows.filter((r) => r.type === 'blob').map(({ path: p, blobId, mode }) => ({ path: p, blobId, mode }));
+    // Files, symbolic links (blobs of mode 120000) and submodules (mode 160000, type
+    // `commit`) are all kept, so `selectPackageFiles` can refuse a package that holds a link
+    // or a submodule where its files are taken from rather than never seeing it.
+    return rows.filter((r) => r.type === 'blob' || r.type === 'commit')
+      .map(({ path: p, blobId, mode }) => ({ path: p, blobId, mode }));
   };
   const entries = await list(['-r', commit, '--', ...(sub === '' ? [] : [`${sub}/`])]);
   const root = await list([commit]);
@@ -864,16 +999,36 @@ async function gitTreeWith(git, { owner, repo, revision, path, cacheDir, proof }
   const treeId = /^[0-9a-f]{40}$/.test(String(tid).trim()) ? String(tid).trim() : null;
   if (!proof) return { commit, treeId, entries, root };
 
-  // The proof: raw objects, read with `cat-file <type> <id>` (which prints the object's
-  // content exactly), each checked against its id here so a cache that holds a different
-  // object under that id is caught before anything is stored.
+  // The proof: raw objects, each read as ITS OWN type. `cat-file <type> <id>` prints an
+  // object's content exactly when `<type>` is the object's real type, but when it is not, git
+  // dereferences: `cat-file commit <tag id>` prints the commit the tag points at
+  // (https://git-scm.com/docs/git-cat-file, `<type>`). A 40-hex revision may name an
+  // annotated TAG object rather than a commit (git resolves either to the same tree), so the
+  // type is asked first (`cat-file -t`), and a tag's own raw object is kept and followed to
+  // the object it names, up to `MAX_TAG_CHAIN` tags, until a commit. Each object is checked
+  // against its id here, so a cache that holds a different object under that id is caught
+  // before anything is stored.
+  const typeOf = async (id) => String((await git(['-C', bare, 'cat-file', '-t', id])).stdout).trim();
   const rawObject = async (type, id) => {
     const { stdout } = await git(['-C', bare, 'cat-file', type, id], { encoding: 'buffer' });
     const raw = Buffer.from(stdout);
     if (gitObjectId(type, raw) !== id) throw new Error(`${url}@${commit}: the ${type} object ${id} is not that object`);
     return raw;
   };
-  const commitRaw = await rawObject('commit', commit);
+  const tagsRaw = [];
+  let commitId = commit;
+  for (let type = await typeOf(commitId); type !== 'commit'; type = await typeOf(commitId)) {
+    if (type !== 'tag') throw new Error(`${url}@${commit}: ${commitId} is a ${type} object, not a commit or a tag`);
+    if (tagsRaw.length >= MAX_TAG_CHAIN) throw new Error(`${url}@${commit}: more than ${MAX_TAG_CHAIN} tags before a commit`);
+    const raw = await rawObject('tag', commitId);
+    const t = tagTarget(raw);
+    if (t === null || (t.type !== 'commit' && t.type !== 'tag')) {
+      throw new Error(`${url}@${commit}: the tag object ${commitId} names no commit`);
+    }
+    tagsRaw.push(raw);
+    commitId = t.object;
+  }
+  const commitRaw = await rawObject('commit', commitId);
   const top = /^tree ([0-9a-f]{40})\n/.exec(commitRaw.subarray(0, 46).toString('latin1'));
   if (top === null) throw new Error(`${url}@${commit}: the commit names no tree`);
   const trees = {};
@@ -897,19 +1052,49 @@ async function gitTreeWith(git, { owner, repo, revision, path, cacheDir, proof }
   };
   const sources = here.get('sources');
   if (sources !== undefined && sources.mode === '40000') await below(await treeAt(sources.id));
-  return { commit, treeId: id, entries, root, proof: { commit: commitRaw.toString('base64'), trees } };
+  return { commit, commitObject: commitId, treeId: id, entries, root,
+           proof: { commit: commitRaw.toString('base64'), tags: tagsRaw.map((t) => t.toString('base64')), trees } };
+}
+
+/** Git's modes for a regular file (https://git-scm.com/docs/gitformat-index, "mode"). */
+export const isRegularMode = (mode) => mode === '100644' || mode === '100755';
+
+/** What a non-regular tree entry is, for a refusal's reason. */
+const entryKind = (mode) => (mode === '120000' ? 'a symbolic link' : mode === '160000' ? 'a submodule'
+  : `an entry of mode ${mode}`);
+
+/**
+ * Why a package's tree cannot be taken as it is, or null: an entry where the package's files
+ * are taken from — `Move.toml`, one of `extra`, `sources` itself or anything under
+ * `sources/` — that is not a regular file (a symbolic link, a submodule, any other mode). Such
+ * a package is REFUSED, not trimmed: the compiler would follow the link or see the submodule
+ * as missing, so the files taken would not be the package the tree holds. `entries` are
+ * `{ path, mode }` relative to the package (`base` is the prefix to strip).
+ */
+export function packageTreeRefusal(entries, { base = '', extra = [] } = {}) {
+  const named = new Set(['Move.toml', ...extra, 'sources']);
+  for (const e of entries) {
+    if (!e.path.startsWith(base)) continue;
+    const rel = e.path.slice(base.length);
+    if (!(named.has(rel) || rel.startsWith('sources/')) || isRegularMode(e.mode)) continue;
+    return `${e.path} is ${entryKind(e.mode)}; a package whose Move.toml, lock files or sources/ hold `
+      + 'a symbolic link or a submodule is refused';
+  }
+  return null;
 }
 
 /**
  * The files of a Move package at `path`, chosen from a tree listing: its `Move.toml`, the
  * files named in `extra` that the package directory holds (package-relative; a dependency
  * fetch asks for its lock files), and every `.move` file under `sources/`. Null when there is
- * no `Move.toml`. Symlinks and submodules are not followed (only regular files, modes
- * 100644/100755, are taken).
+ * no `Move.toml`. Throws when one of those places holds a symbolic link, a submodule or any
+ * other entry that is not a regular file (`packageTreeRefusal`).
  */
 export function selectPackageFiles(entries, path, { extra = [] } = {}) {
   const base = path === '' ? '' : `${path}/`;
-  const regular = entries.filter((e) => e.mode === '100644' || e.mode === '100755');
+  const refusal = packageTreeRefusal(entries, { base, extra });
+  if (refusal !== null) throw new Error(`the package at ${path || '.'} is refused: ${refusal}`);
+  const regular = entries.filter((e) => isRegularMode(e.mode));
   const toml = regular.find((e) => e.path === `${base}Move.toml`);
   if (toml === undefined) return null;
   const extras = extra.map((x) => regular.find((e) => e.path === `${base}${x}`)).filter(Boolean);

@@ -97,9 +97,10 @@
 //     read-only (`nix-store --query --requisites`, so its loader and libraries and nothing
 //     else of /nix/store); the build directory, read-only, with the package directory, HOME
 //     and MOVE_HOME read-write over it; a fresh tmpfs at /tmp; and its own /proc and a minimal
-//     /dev. No /etc, /run, /var, /usr, /home (beyond the path down to the build directory) or
-//     /nix/var is there, so the sockets under them — systemd-resolved, nscd, D-Bus, the
-//     container engines, the Nix daemon, agents, X11 and Wayland — do not exist inside;
+//     /dev. Only those paths are bound into the sandbox, and no socket is bound into it at
+//     all: no /etc, /run, /var, /usr, /home (beyond the path down to the build directory) or
+//     /nix/var is there, so no host socket — systemd-resolved's, nscd's, D-Bus's, a container
+//     engine's, the Nix daemon's, an agent's, X11's or Wayland's — exists inside;
 //   - the environment is cleared (`--clearenv`) and set from the list above; the session is
 //     new (`--new-session`), and the sandbox ends with this process (`--die-with-parent`).
 //
@@ -123,7 +124,7 @@ import {
   defaultDependencyCacheDir, dependencyCache, dependencyEntries, resolveOfflineGraph, SYSTEM_DEPENDENCIES,
 } from './sui-deps.mjs';
 import { moduleSelfId } from './sui-packages.mjs';
-import { safeRepoPath } from './sui-source.mjs';
+import { ensurePrivateDir, safeRepoPath } from './sui-source.mjs';
 
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
@@ -678,7 +679,10 @@ export async function suiVersion(sui, runImpl = runProcess) {
  *   chainModules  `[{ name, bytes }]`: the package that ran, at its storage id and version
  *   resolveLocal  as `stageTree`
  *   sui           the compiler binary; `profile` a key of `BUILD_PROFILES`
- *   scratch       a directory to build in (created; removed afterwards unless `keep`)
+ *   scratch       a private directory to build in (`ensurePrivateDir`: created 0700 when
+ *                 missing, refused when another user owns it, others can write to it or its
+ *                 path holds a symbolic link); each build gets a fresh `build-XXXXXX` in it,
+ *                 removed afterwards unless `keep`
  *   moveHome      the compiler's own cache directory (default: inside scratch); with the
  *                 dependencies staged locally it should stay empty
  *   depCache      the dependency cache directory (default: `<scratch>/dependencies`)
@@ -707,8 +711,9 @@ export async function verifyBundle({ bundle, chainModules, resolveLocal = async 
   if (!Array.isArray(chainModules) || chainModules.length === 0) {
     throw new Error('verification needs the module bytes that ran');
   }
-  mkdirSync(scratch, { recursive: true });
-  const work = mkdtempSync(join(scratch, 'build-'));
+  // The scratch directory must be the user's own and private (`ensurePrivateDir`): what the
+  // compiler reads is staged in it, so a directory someone else can write to is refused.
+  const work = mkdtempSync(join(ensurePrivateDir(scratch), 'build-'));
   try {
     let staged;
     try {

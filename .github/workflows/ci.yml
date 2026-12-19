@@ -1124,11 +1124,12 @@ jobs:
         run: node tools/chain/era-analysis-selftest.mjs
 
       - name: Does the Sui producer state its chain's facts and refuse a broken window?
-        # 202 assertions, offline, needing node and git. Seven are skipped by name where a host
+        # 210 assertions, offline, needing node and git. Seven are skipped by name where a host
         # cannot run them, and still counted: the two that bind 127.0.0.2 (macOS), and the five
         # that make the compiler's bubblewrap sandbox for real, which need Linux, user namespaces,
         # SUI_SANDBOX_BWRAP (the flake's dev shells set it) and a node from the Nix store. This
-        # runner has no Nix shell, so they report NOT MEASURED here; they run locally.
+        # runner has no Nix shell, so they report NOT MEASURED here; the `debug-route` job runs
+        # the same suite in `.#ci` and fails if they are not measured there.
         #
         # The Sui producer's roles (sponsored, self-paid, system), its signed
         # storage-rebate cost entry, the seven-fact effects comparison a traced
@@ -1161,7 +1162,10 @@ jobs:
         # every TOML spelling of a dependency table is read or refused, each cache
         # entry is proved from its commit id (a file and its index edited together,
         # or the whole entry rebuilt, are refused; so are symbolic links and a cache
-        # directory others can write), a tag is bound by the committed records and
+        # directory others can write), the proof is gathered by real git from a
+        # signed commit, a merge commit and an annotated tag object, a package
+        # with a link or a submodule in its sources is refused, every git run and
+        # every build scratch is in a private directory, a tag is bound by the committed records and
         # refused when it moved, and the compiler is started in a bubblewrap sandbox
         # (no network, a root holding only its Nix closure and the build directory,
         # its environment set in full) and refused where none can be made. Git's
@@ -2563,6 +2567,35 @@ jobs:
 
       - name: The static export still round-trips with the new route in it
         run: nix develop .#ci --command bash -c 'cd client && just test-export'
+
+      # THE SUI COMPILER'S SANDBOX, MADE FOR REAL. `deploy-gates` runs the Sui
+      # producer's suite on a GitHub-hosted runner with no Nix shell, where the
+      # five arms that build the compiler's bubblewrap sandbox and observe it from
+      # inside (network, name lookup, filesystem, writes, environment) can only
+      # report NOT MEASURED. They run here, in `.#ci`, which sets
+      # SUI_SANDBOX_BWRAP to the flake's pinned bubblewrap and whose `node` is a
+      # Nix store path (the probe the arms bind by its own closure). With
+      # SUI_SELFTEST_REQUIRE_SANDBOX=1 the suite FAILS when those arms are not
+      # measured, so this step cannot go green by skipping them.
+      #
+      # WHY THIS JOB AND NOT `deploy-gates`. The arms need unprivileged user
+      # namespaces and a fresh /proc inside a user + pid namespace. GitHub's
+      # `ubuntu-latest` is Ubuntu 24.04, whose AppArmor default
+      # (`kernel.apparmor_restrict_unprivileged_userns = 1`) refuses an
+      # unconfined process (a Nix-store bwrap has no AppArmor profile) the
+      # capabilities it needs in a new user namespace, and lifting that takes a
+      # `sudo sysctl` on the host: changing the runner to pass the test. The
+      # self-hosted `[self-hosted, linux, x64]` pool is configured for exactly
+      # this in `infra` (services/github-runners/default.nix, read at infra
+      # 2c0184cf: user namespaces allowed in the runner unit and procfs left
+      # mountable inside a user + pid namespace; the ephemeral Incus guests run
+      # with `security.nesting=true`). This job is already on that pool and
+      # already in `.#ci`. NOT YET MEASURED ON A RUNNER: the step was added
+      # without a CI run, so its first run is the measurement; a red here that
+      # says "bubblewrap cannot make the namespaces" is a runner posture to fix
+      # in `infra`, not an arm to skip.
+      - name: Does the Sui compiler's bubblewrap sandbox hold, made for real?
+        run: nix develop .#ci --command env SUI_SELFTEST_REQUIRE_SANDBOX=1 node tools/chain/sui-producer-selftest.mjs
 
       # THE FIVE SUITES THAT RAN NOWHERE.
       #
