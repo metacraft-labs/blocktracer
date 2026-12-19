@@ -52,7 +52,9 @@
 // plus the source of every other module whose code the compiler inlined into it (the
 // framework is built with cross-module inlining, so an instruction's position can be in
 // another module's file). And `sources.json` names every module the trace entered with its
-// outcome. The producer turns that report into the row's `artifacts` and source bundles.
+// outcome. The producer turns that report into the row's `artifacts` and source bundles —
+// but publishes a verified module's source only after rebuilding it itself, in a sandbox,
+// and finding these files byte-equal to what it rebuilt (`aptos-rebuild.mjs`).
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -519,10 +521,12 @@ function workspaceManifest(manifest, accountHex, depDirs) {
  *   aptos    the Aptos CLI that compiles
  *   work     a scratch directory for build workspaces; reused by identity across calls
  *   cache    a Map shared across calls in one run (registries and builds)
+ *   runCompiler  how one `aptos move compile` is started (`defaultCompiler`: a child process
+ *            with the caller's environment); the snapshot producer passes a sandboxed one
  */
 export async function resolveSources({ replayDir, version, base, aptos, work, log = () => {},
                                        cache = new Map(), fetchImpl = fetch,
-                                       timeoutMs = 900_000 }) {
+                                       timeoutMs = 900_000, runCompiler = defaultCompiler }) {
   const stateVersion = (BigInt(version) - 1n).toString();
   const entered = [];
   for (const d of readdirSync(replayDir).sort()) {
@@ -601,14 +605,18 @@ export async function resolveSources({ replayDir, version, base, aptos, work, lo
     }
     let b = builds.find((x) => x.account === m.address && x.pkg === pkg);
     if (!b) {
-      b = { account: m.address, pkg, closure: closure.order, modules: [] };
+      b = { account: m.address, pkg, closure: closure.order, modules: [],
+            // Every OTHER package of the closure, with the source digest its registry holds.
+            dependencies: closure.order.filter((x) => !(x.account === m.address && x.pkg === pkg))
+              .map((x) => ({ name: `${shortAddress(x.account)}::${x.pkg.name}`,
+                             digest: x.pkg.sourceDigest })) };
       builds.push(b);
     }
     b.modules.push({ m, meta });
   }
 
   for (const b of builds) {
-    const outcome = await buildAndCompare({ b, work, aptos, log, cache, timeoutMs });
+    const outcome = await buildAndCompare({ b, work, aptos, log, cache, timeoutMs, runCompiler });
     for (const { m, meta } of b.modules) {
       const r = outcome.modules.get(m.module);
       if (!r.verified) {
@@ -617,6 +625,7 @@ export async function resolveSources({ replayDir, version, base, aptos, work, lo
       }
       const files = writeVerified({ replayDir, m, r, build: outcome });
       verdict(m, 'verified', { ...meta, reason: OUTCOMES.verified, build: r.build,
+                               builtSha256: r.builtSha256, dependencies: b.dependencies,
                                sourcePath: files.own, sourceMapPath: files.map,
                                files: files.all });
     }
@@ -630,11 +639,22 @@ export async function resolveSources({ replayDir, version, base, aptos, work, lo
 }
 
 /**
+ * The default way one compile is started: `file args` as a child process in `cwd`, with the
+ * caller's environment and `env` over it. Resolves to `{ stdout, stderr }` on exit status 0
+ * and rejects otherwise, the error carrying `stdout` and `stderr` (as `execFile` does).
+ * `root` is the build tree the compile reads and writes; this runner needs nothing of it.
+ */
+export function defaultCompiler({ file, args, cwd, env, timeoutMs }) {
+  return run(file, args, { cwd, env: { ...process.env, ...env }, maxBuffer: 1 << 28,
+                           timeout: timeoutMs });
+}
+
+/**
  * Lay out one package's closure, compile it (blanking the specification syntax the compiler
  * rejects, to a fixed point), and compare each entered module's bytes under each profile.
  * Builds are cached by the closure's content, so one run compiles a package once.
  */
-async function buildAndCompare({ b, work, aptos, log, cache, timeoutMs }) {
+async function buildAndCompare({ b, work, aptos, log, cache, timeoutMs, runCompiler }) {
   const identity = sha256(JSON.stringify(b.closure.map(({ account, pkg }) => [
     account, pkg.name, pkg.upgradeNumber, sha256(pkg.manifest),
     pkg.modules.map((x) => [x.name, sha256(x.source)])])));
@@ -677,11 +697,10 @@ async function buildAndCompare({ b, work, aptos, log, cache, timeoutMs }) {
     if (versions.compilerVersion) args.push('--compiler-version', versions.compilerVersion);
     if (versions.languageVersion) args.push('--language-version', versions.languageVersion);
     if (versions.bytecodeVersion) args.push('--bytecode-version', String(versions.bytecodeVersion));
-    const env = { ...process.env, HOME: join(root, 'home'), MVC_EXP: profile.experiments.join(','),
-                  NO_COLOR: '1' };
+    const env = { HOME: join(root, 'home'), MVC_EXP: profile.experiments.join(','), NO_COLOR: '1' };
     try {
-      const { stdout, stderr } = await run(aptos, args, { cwd: root, env, maxBuffer: 1 << 28,
-                                                          timeout: timeoutMs });
+      const { stdout, stderr } = await runCompiler({ file: aptos, args, cwd: root, env, root,
+                                                     timeoutMs });
       writeFileSync(logPath, `${stdout}\n${stderr}`);
       return { ok: true, out };
     } catch (e) {
@@ -778,6 +797,7 @@ async function buildAndCompare({ b, work, aptos, log, cache, timeoutMs }) {
       pending.delete(m.module);
       result.modules.set(m.module, {
         verified: true,
+        builtSha256: sha256(ours),
         sourceMap: decodeSourceMap(readFileSync(join(pkgOut(built.out), 'source_maps',
                                                      `${m.module}.mvsm`))),
         build: { profile: built.profile.name, experiments: [...built.profile.experiments],

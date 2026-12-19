@@ -75,7 +75,7 @@ const USAGE = `usage: capture-aptos-range.mjs --recorder PATH --recorder-commit 
          --from N --to M [--node mainnet|URL] [--max N]
          [--work DIR] [--out DIR] [--ct-print PATH] [--positions-reader PATH]
          [--fixed-time ISO] [--transcript DIR [--prune-transcript] | --record DIR]
-         [--rate-per-min N] [--fresh] [--plan]
+         [--rate-per-min N] [--fresh] [--plan] [--aptos-closure FILE]
        capture-aptos-range.mjs --fetch-only --record ROOT [--aptos PATH | --no-replay]
          [--from N --to M] [--node URL] [--work DIR] [--rate-per-min N]
          [--max-wait-min N] [--min-free-gb N] [--free-path DIR]`;
@@ -405,6 +405,12 @@ async function main(argv) {
       '--recorder-commit', recorderCommit, '--recorder-binary', resolve(recorder), '--out', out,
       ...(a.get('ct-print') ? ['--ct-print', a.get('ct-print')] : []),
       ...(a.get('positions-reader') ? ['--positions-reader', a.get('positions-reader')] : []),
+      // The producer rebuilds every verified module itself, from the registries this run's
+      // transcript holds and with the same CLI, in its sandbox; without a transcript it
+      // rebuilds nothing and publishes no source.
+      ...(transcriptDir ? ['--transcript', resolve(transcriptDir)] : []),
+      '--aptos', resolve(aptos),
+      ...(a.get('aptos-closure') ? ['--aptos-closure', resolve(a.get('aptos-closure'))] : []),
       ...recDirs.flatMap((d) => ['--rec', d])];
     const code = await runLogged(process.execPath, produce, join(work, 'produce.log'), process.env);
     process.stdout.write(readFileSync(join(work, 'produce.log'), 'utf8'));

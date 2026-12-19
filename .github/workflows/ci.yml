@@ -1294,7 +1294,7 @@ jobs:
         run: node tools/chain/classification-selftest.mjs
 
       - name: Does the Aptos producer state its chain's facts and refuse a broken window?
-        # 134 assertions, host-independent: every arm is offline and needs only node (the
+        # 160 assertions, host-independent: every arm is offline and needs only node (the
         # fetch phase's arms run against a stub upstream on loopback).
         #
         # The Aptos producer's identity, ordering and prestate declarations, its fee as
@@ -1315,9 +1315,14 @@ jobs:
         # expected dominant variable left undeclared rather than copied from Sui's; and the
         # fetch phase: the record proxy's pacer, its jittered backoff on a 429 and a 5xx, its
         # total-wait ceiling, a restart served from the cache, the module reads derived from
-        # the CLI's state keys, the per-window progress file and the disk floor. Recorded rows,
-        # and compiling published source, need a container or the aptos CLI and are run by
-        # `just aptos-capture` from the committed transcript.
+        # the CLI's state keys, the per-window progress file and the disk floor; and the
+        # producer's own rebuild of a verified module, with the rebuild injected: a
+        # substituted source map or source file is withheld, a rewritten report or planted
+        # record does not get it accepted, a build that did not match yields no record, no
+        # sandbox means no source, and each accepted module's rebuild record binds what is
+        # published. Recorded rows need a container and are run by `just aptos-capture`;
+        # the rebuild with the real aptos CLI in its sandbox is counted apart and runs in the
+        # self-hosted job's sandbox step.
         run: node tools/chain/aptos-producer-selftest.mjs
 
       - name: Does Solana's depth-yield measurement count divergence against yield, and can its prediction fail?
@@ -2614,6 +2619,37 @@ jobs:
         run: |
           chmod -R u+w "$SUI_SANDBOX_SCRATCH" 2>/dev/null || true
           rm -rf -- "${SUI_SANDBOX_SCRATCH:?}"
+
+      # THE APTOS PRODUCER'S REBUILD, WITH THE REAL CLI IN THE SAME SANDBOX.
+      # The Aptos producer rebuilds every module a capture calls verified, from
+      # the committed REST transcript's package registries, with the fork's
+      # `aptos` CLI inside the bubblewrap sandbox above, and publishes a source
+      # and its source map only where the rebuilt files are byte-equal. The
+      # `deploy-gates` step runs those arms with the rebuild injected; the arms
+      # that compile for real (a genuine verified directory accepted, a
+      # substituted source map and a substituted source file withheld, and the
+      # compile shown to need the sandbox's own closure) need the CLI and can
+      # only report NOT MEASURED there. They run here, with APTOS_BIN from the
+      # flake's `aptos-cli` (substituted from the cache `journeys-aptos` fills;
+      # about an hour to build cold), and with APTOS_SELFTEST_REQUIRE_REBUILD=1
+      # the suite FAILS when they are not measured. Same fresh 0700 HOME, cache
+      # and TMPDIR as the Sui step, removed afterwards whether it passed or not.
+      - name: Does the Aptos producer's sandboxed rebuild withhold what it does not reproduce, made for real?
+        run: |
+          scratch="$(mktemp -d "${RUNNER_TEMP:?}/aptos-rebuild-XXXXXXXX")"
+          echo "APTOS_REBUILD_SCRATCH=$scratch" >> "$GITHUB_ENV"
+          chmod 700 "$scratch"
+          mkdir -m 700 "$scratch/home" "$scratch/cache" "$scratch/tmp"
+          aptos="$(nix build --no-link --print-out-paths .#aptos-cli)/bin/aptos"
+          nix develop .#ci --command env HOME="$scratch/home" XDG_CACHE_HOME="$scratch/cache" \
+            TMPDIR="$scratch/tmp" APTOS_BIN="$aptos" APTOS_SELFTEST_REQUIRE_REBUILD=1 \
+            node tools/chain/aptos-producer-selftest.mjs
+
+      - name: Remove the Aptos rebuild step's scratch
+        if: ${{ always() && env.APTOS_REBUILD_SCRATCH != '' }}
+        run: |
+          chmod -R u+w "$APTOS_REBUILD_SCRATCH" 2>/dev/null || true
+          rm -rf -- "${APTOS_REBUILD_SCRATCH:?}"
 
       # THE FIVE SUITES THAT RAN NOWHERE.
       #

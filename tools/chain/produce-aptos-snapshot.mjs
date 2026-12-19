@@ -27,12 +27,24 @@
 //
 // ── SOURCE ────────────────────────────────────────────────────────────────────────────
 //
-// A module is `resolved` exactly when the report says `verified`: its published source,
-// read from `0x1::code::PackageRegistry` at V−1, compiled to the very bytes the chain held
-// (Source-Resolution.md §4, a full match). Its bundle carries that source and every other
-// published file the compiler positioned its code in (inlined code); every other module
-// keeps its disassembly bundle, and its artifact states why (§4's "not found" and "no
-// match" rows, in the report's own words).
+// A module is `resolved` when the report says `verified` AND this producer's own rebuild
+// reproduces what the replay directory holds for it (`lib/aptos-rebuild.mjs`): its published
+// source, read from `0x1::code::PackageRegistry` at V−1, compiled again here — from the
+// registries in the capture's REST transcript (`--transcript`), with the same CLI (`--aptos`),
+// inside the bubblewrap sandbox, offline — to the very bytes the chain held, and the source
+// map and every published file it names byte-equal to the directory's. The report alone is
+// never enough: a source file or source map that was not reproduced is not published, and
+// neither is anything else of that module's source. Its bundle carries that source and every
+// other published file the compiler positioned its code in (inlined code); every other module
+// keeps its disassembly bundle, and its artifact states why (§4's "not found" and "no match"
+// rows, in the report's own words).
+//
+// Each module that is resolved this way gets a REBUILD RECORD, `rebuild/aptos/<address>--
+// <module>.json`, outside every source bundle, listed with its SHA-256 in the snapshot's
+// `rebuildRecords`. Without a sandbox, or without the transcript and the CLI, nothing is
+// rebuilt, so nothing publishes source: the compiler is never run outside the sandbox.
+// Inside a Nix build, where `nix-store` cannot be asked for the CLI's runtime closure,
+// `--aptos-closure` names it as a list of store paths (`closureInfo`'s `store-paths`).
 //
 // ── THE ORDERING ──────────────────────────────────────────────────────────────────────
 //
@@ -76,6 +88,9 @@ import {
   reachReasonFor, rolesForRow,
 } from './lib/aptos-producer-facts.mjs';
 import { SOURCE_RESOLUTION_FORMAT, artifactFromResolution } from './lib/aptos-source.mjs';
+import {
+  aptosSandbox, artifactWithheld, recordPath, sandboxedRebuild, verifyDebugArtifacts,
+} from './lib/aptos-rebuild.mjs';
 
 const run = promisify(execFile);
 const HERE = 'tools/chain/produce-aptos-snapshot.mjs';
@@ -95,7 +110,9 @@ export const REPLAY_MISMATCH = 'TransactionOutput does not match TransactionInfo
 const USAGE = `usage: produce-aptos-snapshot.mjs --acquisition FILE --replay-root DIR
          --recorder-commit SHA --out DIR [--rec DIR]... [--ct-print PATH]
          [--recorder-binary PATH] [--chain SLUG] [--label TEXT] [--captured-at ISO]
-         [--positions-reader PATH] [--dry-run]`;
+         [--positions-reader PATH]
+         [--transcript DIR --aptos PATH [--bwrap PATH] [--aptos-closure FILE]]
+         [--dry-run]`;
 
 const parseArgs = (argv) => parseProducerArgs(argv, { usage: USAGE });
 
@@ -167,7 +184,14 @@ function readRecording(dir) {
 /** The code identity of a module that ran: `0x` + SHA-256 of its bytecode at V−1. */
 const moduleCodeHash = (bytes) => `0x${createHash('sha256').update(bytes).digest('hex')}`;
 
-async function main(argv) {
+/**
+ * The producer. `seams` replaces two of its readers for the selftest: `readContainer`
+ * (opening a container needs `ct-print` and the recorder) and `rebuild` (the sandboxed
+ * rebuild needs the Aptos CLI and bubblewrap); `rebuildCache` is shared with the rebuild so
+ * a test that produces several trees compiles a closure once.
+ */
+async function main(argv, seams = {}) {
+  const readContainerImpl = seams.readContainer ?? readContainer;
   const args = parseArgs(argv);
   if (args.has('help')) { console.log(USAGE); return; }
   const need = (n) => {
@@ -263,9 +287,31 @@ async function main(argv) {
     throw refuse(CONFIG_REFUSAL, '--positions-reader (a codetracer-move-recorder build) is '
       + 'required to read the containers\' steps and calls');
   }
+  // THE REBUILD, made once for the run and only when a report calls something verified.
+  let rebuild = seams.rebuild ?? null;
+  const rebuildFor = () => {
+    if (rebuild !== null) return rebuild;
+    const transcript = args.one('transcript');
+    const aptos = args.one('aptos');
+    if (!transcript || !aptos) {
+      const why = 'no sandboxed rebuild was possible: the producer was given no REST transcript '
+        + 'and Aptos CLI to rebuild with (--transcript, --aptos)';
+      rebuild = async () => ({ refusal: why });
+      return rebuild;
+    }
+    const closureFile = args.one('aptos-closure');
+    const isolation = aptosSandbox({ aptos: resolve(aptos), bwrap: args.one('bwrap'),
+                                     closureFile: closureFile ? resolve(closureFile) : undefined });
+    rebuild = sandboxedRebuild({ transcript: resolve(transcript),
+      isolation: isolation.refusal
+        ? { refusal: `no sandboxed rebuild was possible: ${isolation.refusal}` } : isolation,
+      cache: seams.rebuildCache ?? new Map(),
+      log: (m) => console.error(`rebuild: ${m}`) });
+    return rebuild;
+  };
   const traced = new Map();
   for (const rec of withContainer) {
-    const c = await readContainer(ctPrint, positionsReader, rec.container);
+    const c = await readContainerImpl(ctPrint, positionsReader, rec.container);
     const replayDir = join(replayRoot, rec.version);
     // The resolution report, when the capture asked for source. A report that names a module
     // the replay did not enter, or misses one it did, is refused: the artifacts are built
@@ -276,8 +322,18 @@ async function main(argv) {
       throw refuse(SOURCE_REFUSAL, `${reportPath} is format '${report.format}'; this producer `
         + `reads ${SOURCE_RESOLUTION_FORMAT}.`);
     }
-    const verified = new Map((report?.modules ?? []).filter((m) => m.outcome === 'verified')
-      .map((m) => [`${m.address}/source/${m.module}.move`, m]));
+    if (report !== null && report.ledgerVersion !== String(BigInt(rec.version) - 1n)) {
+      throw refuse(SOURCE_REFUSAL, `${reportPath} answers for ledger version `
+        + `${report.ledgerVersion}; a transaction at ${rec.version} ran on ${BigInt(rec.version) - 1n}.`);
+    }
+    // What the report CLAIMS, and what the producer's own rebuild reproduced of it. Only the
+    // second is published; the first only tells a withheld source path from a stray one.
+    const claimed = (report?.modules ?? []).filter((m) => m.outcome === 'verified');
+    const check = claimed.length > 0
+      ? await verifyDebugArtifacts({ replayDir, version: rec.version, report, rebuild: rebuildFor() })
+      : { accepted: new Map(), refused: new Map() };
+    const verified = new Map([...check.accepted.values()].map((a) => [
+      `${a.entry.address}/source/${a.entry.module}.move`, { ...a.entry, texts: a.texts, record: a.record }]));
     // Every interned path is a module disassembly the recorder wrote, relative to the
     // replay directory (`0x<address>/bytecode/<module>.mv.masm`), or a published source a
     // verified module is positioned in (`0x<address>/source/<module>.move`) — except its
@@ -287,13 +343,22 @@ async function main(argv) {
       const abs = join(replayDir, p);
       if (!p.startsWith('/') && !p.includes('..') && existsSync(abs) && p.endsWith('.move')
           && p.split('/')[1] === 'source') {
-        // A published source is shown only as part of a verified module's bundle.
+        // A published source is shown only as part of a verified module's bundle, and only
+        // in the bytes the producer's rebuild reproduced.
         const owners = [...verified.values()].filter((m) => (m.files ?? []).includes(p));
         if (owners.length === 0) {
+          // A path a claimed-verified module names, and whose module the rebuild did not
+          // reproduce, is WITHHELD: no text, so its steps stay unpositioned.
+          const withheldBy = claimed.find((m) => check.refused.has(`${m.address}::${m.module}`)
+            && ((m.files ?? []).includes(p) || `${m.address}/source/${m.module}.move` === p));
+          if (withheldBy) {
+            return { path: p, address: p.split('/')[0], text: null, codeHash: null,
+                     module: basename(p).replace(/\.move$/, ''), withheld: true };
+          }
           throw refuse(SOURCE_REFUSAL, `version ${rec.version}: the container interns '${p}', `
             + 'and no module the resolution report verified names it.');
         }
-        return { path: p, address: p.split('/')[0], text: readFileSync(abs, 'utf8'),
+        return { path: p, address: p.split('/')[0], text: owners[0].texts[p],
                  codeHash: null, module: basename(p).replace(/\.move$/, ''), source: true };
       }
       if (!p.startsWith('/') && !p.includes('..') && existsSync(abs)) {
@@ -335,7 +400,7 @@ async function main(argv) {
           + 'answers for every module the transaction entered.');
       }
     }
-    traced.set(rec.version, { rec, c, files, positionable, report, verified,
+    traced.set(rec.version, { rec, c, files, positionable, report, verified, check,
                               containerBytes: statSync(rec.container).size });
   }
 
@@ -397,7 +462,7 @@ async function main(argv) {
                     refusalReason: 'runtime-refused', refusal: rec.refusal });
         return;
       }
-      const { c, files, containerBytes, positionable, report } = t;
+      const { c, files, containerBytes, positionable, report, check } = t;
       const effects = effectsFromReplay(tx, rec.outcome === 'divergent' ? rec.mismatch : null);
       const steps = c.counts.steps;
       const positioned = c.steps.filter((s) => files[s.path_id]?.text != null && s.line > 0).length;
@@ -436,7 +501,14 @@ async function main(argv) {
                              positions: `positions/${tx.hash}.json` } : {}),
         callTrace: `calltrace/${tx.hash}.json`,
         artifacts: report !== null
-          ? report.modules.map((m) => artifactFromResolution(m, report.ledgerVersion))
+          ? report.modules.map((m) => {
+            const unit = `${m.address}::${m.module}`;
+            if (check.refused.has(unit)) {
+              return artifactWithheld(m, check.refused.get(unit), report.ledgerVersion);
+            }
+            // A resolved module is described by the REBUILD's entry, not the directory's.
+            return artifactFromResolution(check.accepted.get(unit)?.entry ?? m, report.ledgerVersion);
+          })
           : [...ran.values()].map((f) => ({
             address: f.address,
             contractClassId: f.codeHash,
@@ -516,6 +588,27 @@ async function main(argv) {
       })),
     }],
   };
+  // THE REBUILD RECORDS: one per module whose artifacts the rebuild reproduced, written
+  // below outside every bundle. The same unit at the same bytes is one record; the same
+  // address and module at other bytes (an upgrade inside the window) gets a path of its own.
+  const records = new Map();
+  for (const version of [...traced.keys()].sort((x, y) => (BigInt(x) < BigInt(y) ? -1 : 1))) {
+    for (const [unit, a] of traced.get(version).check.accepted) {
+      const bytes = `${JSON.stringify(a.record, null, 1)}\n`;
+      const deployed = a.record.units[unit].deployed;
+      if ([...records.values()].some((r) => r.unit === unit && r.bytes === bytes)) continue;
+      const taken = [...records.values()].some((r) => r.unit === unit);
+      const path = taken ? recordPath(a.entry.address, `${a.entry.module}.${deployed}`)
+        : recordPath(a.entry.address, a.entry.module);
+      records.set(path, { unit, path, bytes });
+    }
+  }
+  if (records.size > 0) {
+    snapshot.rebuildRecords = [...records.values()]
+      .sort((x, y) => (x.path < y.path ? -1 : 1))
+      .map((r) => ({ unit: r.unit, path: r.path,
+                     sha256: createHash('sha256').update(r.bytes).digest('hex') }));
+  }
   snapshot.counts = recountSnapshot(snapshot);
 
   if (dryRun) {
@@ -567,8 +660,7 @@ async function main(argv) {
         sourceBundles.push({
           address: m.address,
           codeHash: m.codeHash,
-          files: Object.fromEntries(m.files.map((p) => [p, readFileSync(join(replayRoot, version,
-                                                                             p), 'utf8')])),
+          files: Object.fromEntries(m.files.map((p) => [p, m.texts[p]])),
           origin: `the published source of ${m.package} (upgrade ${m.upgradeNumber}) from `
             + `0x1::code::PackageRegistry at ${m.address}, ledger version `
             + `${report.ledgerVersion}, compiled to the module's bytes exactly`,
@@ -654,6 +746,12 @@ async function main(argv) {
       measuredBy: `${HERE} (read from the container)`,
       frame: frames,
     });
+  }
+  for (const r of records.values()) {
+    const p = join(out, r.path);
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(`${p}.tmp`, r.bytes);
+    renameSync(`${p}.tmp`, p);
   }
   writeJson('snapshot.json', snapshot);
   console.log(`wrote ${out}: blocks ${lo}..${hi}, ${rows.length} transaction(s), `

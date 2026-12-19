@@ -139,6 +139,33 @@ function loadDir(dir) {
 }
 
 /**
+ * A `fetch` that answers from the transcript directory `dir` and from nothing else: no socket
+ * is opened, so a reader handed it reaches no network by construction. A request the directory
+ * does not hold is answered 599, as replay mode answers it. Each body is checked against its
+ * name (the SHA-256 of its bytes) before it is served, so a body changed on disk is refused
+ * rather than read.
+ */
+export function transcriptFetch(dir) {
+  const calls = loadDir(dir);
+  return async (url, { method = 'GET', headers = {}, body } = {}) => {
+    const u = new URL(url);
+    const path = `${u.pathname}${u.search}`;
+    const accept = headers.accept ?? headers.Accept ?? '';
+    const { key } = requestKey({ method: method.toUpperCase(), path, accept,
+                                 body: body === undefined ? Buffer.alloc(0) : Buffer.from(body) });
+    const r = calls.get(key);
+    if (!r) {
+      return new Response(`transcript MISS: no recorded answer for ${method} ${path}`, { status: 599 });
+    }
+    const bytes = decodeBody(readFileSync(join(dir, 'bodies', r.body), 'utf8'));
+    if (createHash('sha256').update(bytes).digest('hex') !== r.body) {
+      throw new Error(`${join(dir, 'bodies', r.body)} does not hold the body its name is the digest of`);
+    }
+    return new Response(bytes, { status: r.status, headers: r.headers });
+  };
+}
+
+/**
  * A token-bucket pacer: at most `ratePerMinute` acquisitions per minute on average, and at
  * most `burst` back to back. `acquire()` resolves when a token is available; callers are
  * served in the order they asked. The archive's anonymous budget is 40,000 compute units
