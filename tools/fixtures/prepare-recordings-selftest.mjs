@@ -9,7 +9,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, mkdirSync, cpSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { ROOT, validateManifest } from './prepare-recordings.mjs';
+import { ROOT, validateManifest, recorderEnv, RECORDER_ENV_NAMES } from './prepare-recordings.mjs';
+import { spawnSync } from 'node:child_process';
 import { prepareTemplate } from './template-placeholders.mjs';
 import { versionsOf, shippedEngine, engineRefusal } from '../chain/lib/container-versions.mjs';
 
@@ -80,4 +81,27 @@ try {
     + 'and refuses meta.dat 6, container 3 and an unreadable header by name');
 } finally {
   rmSync(temp, { recursive: true, force: true });
+}
+
+// A producer inherits PATH, HOME and TMPDIR and nothing else from the shell that runs this script
+// (SEC-958): a token, key or agent socket in that shell cannot reach a recording. Checked on the
+// function, through a real child process, and on the one spawn site that runs every producer.
+{
+  const shell = { PATH: '/p', HOME: '/h', TMPDIR: '/t', SSH_AUTH_SOCK: '/s', GITHUB_TOKEN: 'x',
+    AWS_SECRET_ACCESS_KEY: 'x', ATTIC_TOKEN: 'x', CLOUDFLARE_API_TOKEN: 'x', GH_TOKEN: 'x' };
+  const env = recorderEnv(shell);
+  assert.deepEqual(Object.keys(env).sort(), ['HARDWARE_CONCURRENCY', 'HOME', 'PATH', 'RAYON_NUM_THREADS', 'TMPDIR']);
+  assert.equal(env.PATH, '/p'); assert.equal(env.HOME, '/h'); assert.equal(env.TMPDIR, '/t');   // control
+  assert.deepEqual([...RECORDER_ENV_NAMES], ['PATH', 'HOME', 'TMPDIR']);
+  const seen = spawnSync(process.execPath, ['-e', 'console.log(Object.keys(process.env).join(","))'],
+    { encoding: 'utf8', env: recorderEnv({ ...process.env, SSH_AUTH_SOCK: '/s', GITHUB_TOKEN: 'x' }) });
+  const names = seen.stdout.trim().split(',');
+  assert.ok(!names.includes('SSH_AUTH_SOCK') && !names.includes('GITHUB_TOKEN'), `a child saw ${names}`);
+  assert.ok(names.includes('PATH'), 'control: the child still has PATH');
+  const src = readFileSync(join(ROOT, 'tools/fixtures/prepare-recordings.mjs'), 'utf8');
+  const spawns = src.match(/spawnSync\([^;]*?env: ([^}]*?)\s*\}\);/gs) ?? [];
+  assert.equal(spawns.length, 1, 'one spawn site runs every producer');
+  assert.match(spawns[0], /env: recorderEnv\(\)/, 'that spawn passes recorderEnv(), not the shell env');
+  console.log('recorder env selftest: producers inherit only PATH, HOME, TMPDIR (and the thread caps); '
+    + 'a shell token and agent socket do not reach a child');
 }
