@@ -4011,12 +4011,38 @@ suite "13 — a transaction list says which transactions can be debugged fully":
     let p0 = readFile(dir / "p0.html")
     ck run("") == 65
     ck readFile(dir / "p0.html") == p0 and readFile(dir / "odd.html").contains("odd")
+    # NOTHING OUTSIDE THE TREE IS READ, WRITTEN OR USED AS A TEMP FILE. A victim page outside ROOT
+    # that a key reaches by an absolute path, `..`, a symlinked page or a symlinked directory is
+    # refused before anything is written; a leftover `.reword-tmp` symlink is removed, not followed.
+    let outside = getTempDir() / "sec962-outside-" & $getCurrentProcessId()
+    createDir(outside)
+    let victim = outside / "victim.html"
+    let previous = page(previousNote(views[0]))
+    proc arm(listBody: string): (int, bool) =
+      writeFile(victim, previous)
+      writeFile(dir / "list.txt", listBody & "\n")
+      let e = run("")
+      (e, readFile(victim) == previous and not fileExists(victim & ".reword-tmp"))
+    createSymlink(victim, dir / "link.html")
+    createSymlink(outside, dir / "sub")
+    for key in [victim, "../" & outside.lastPathPart & "/victim.html", "link.html", "sub/victim.html"]:
+      let (e, intact) = arm(key)
+      ck e == 65                             # absolute, "..", symlinked page, symlinked parent
+      ck intact
+    writeFile(dir / "t.html", previous)
+    createSymlink(victim, dir / "t.html.reword-tmp")
+    let (e, intact) = arm("t.html")
+    ck e == 0
+    ck intact                                # the planted temp link was removed, not written through
+    ck readFile(dir / "t.html") == page(sourcesNote(views[0]))
+    removeDir(outside)
     removeDir(dir)
 
   test "assertion count":
     # 138, + 2 for the SEC-962 wording asserted in place of the previous one, + 12 for the
-    # patcher: 2 check-mode exits, 1 apply, 7 pages byte-equal to today's render, 2 for the refusal.
-    expectCount(138 + 2 + 12)
+    # patcher: 2 check-mode exits, 1 apply, 7 pages byte-equal to today's render, 2 for the refusal,
+    # + 11 for its confinement: 4 escaping keys x (refused, victim intact), and the temp-link arm's 3.
+    expectCount(138 + 2 + 12 + 11)
 
 # ───────────────────────────────────────────────────────────────────────────
 # SUITE 14 — ONE CHAIN, TWO RECORDERS, NEITHER MISFILED
