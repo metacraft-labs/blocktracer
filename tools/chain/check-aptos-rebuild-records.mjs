@@ -19,12 +19,18 @@
 //   * a record names no source map for its unit, or names one that is not a file under
 //     `sourcemaps/aptos/` in the tree, or whose bytes do not hash to the SHA-256 the record
 //     gives for it;
-//   * a published source text is not bound, by its SHA-256 and path, in some record.
+//   * a file under `sourcemaps/aptos/` is named by no record (a stray map);
+//   * a source bundle is tied to no record of its own: one whose unit is at the bundle's
+//     address and whose `deployed` SHA-256 is the bundle's code hash, and which binds EVERY
+//     text the bundle shows, whole, by path and SHA-256 of all its bytes in its own
+//     `sourceDigest.files` (a text bound only by some other record does not count);
+//   * a module a row calls resolved has not exactly one record (its address, and its code
+//     hash as the record's `deployed`).
 //
 // Exit 0 with a one-line summary, 1 with every problem found.
 
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,7 +42,8 @@ export function checkRebuildRecords(root) {
   const snap = JSON.parse(readFileSync(join(root, 'snapshot.json'), 'utf8'));
   const list = Array.isArray(snap.rebuildRecords) ? snap.rebuildRecords : [];
   if (list.length === 0) problems.push('the snapshot lists no rebuild record, so no module of it was rebuilt');
-  const bound = new Map();   // path -> set of sha256 a record binds it to
+  const records = [];   // { address, deployed, files } of every record that hashed as listed
+  const mapPaths = new Set();
   let maps = 0;
   for (const e of list) {
     const where = `record ${e?.path} (${e?.unit})`;
@@ -65,21 +72,58 @@ export function checkRebuildRecords(root) {
         problems.push(`${where}: its source map ${map.path} does not hash to the SHA-256 the record gives`);
       } else maps++;
     }
-    for (const [path, digest] of Object.entries(r.sourceDigest?.files ?? {})) {
-      if (!bound.has(path)) bound.set(path, new Set());
-      bound.get(path).add(digest);
+    if (typeof map?.path === 'string') mapPaths.add(map.path);
+    records.push({ path: e.path, address: String(e.unit ?? '').split('::')[0], deployed: u?.deployed,
+                   files: r.sourceDigest?.files ?? {} });
+  }
+  // A map file no record names is not the producer's: the producer writes one per record.
+  const mapDir = join(root, 'sourcemaps', 'aptos');
+  if (existsSync(mapDir)) {
+    for (const f of readdirSync(mapDir, { recursive: true }).map(String).sort()) {
+      const rel = `sourcemaps/aptos/${f.split('\\').join('/')}`;
+      if (!mapPaths.has(rel) && !lstatSync(join(root, rel)).isDirectory()) {
+        problems.push(`${rel}: a source map no rebuild record names`);
+      }
     }
   }
+  const strip = (h) => String(h ?? '').replace(/^0x/, '');
+  const ownRecords = (address, codeHash) => records.filter((x) => x.address === address
+    && typeof x.deployed === 'string' && x.deployed === strip(codeHash));
   let texts = 0;
   for (const row of snap.transactions ?? []) {
+    // Every module the row calls resolved stands on exactly one record.
+    for (const a of row.artifacts ?? []) {
+      if (a?.resolved !== true) continue;
+      const n = ownRecords(a.address, a.contractClassId).length;
+      if (n !== 1) {
+        problems.push(`${row.txHash}: the resolved module ${a.address} (code ${a.contractClassId}) has ${n} `
+          + 'rebuild records; it must have exactly one');
+      }
+    }
     if (!row.sourceBundles) continue;
     const doc = JSON.parse(readFileSync(join(root, row.sourceBundles), 'utf8'));
     for (const b of doc.bundles ?? []) {
       if (b.shape !== 'source') continue;
-      for (const [path, text] of Object.entries(b.files ?? {})) {
-        texts++;
-        if (!bound.get(path)?.has(sha256(Buffer.from(text, 'utf8')))) {
-          problems.push(`${row.sourceBundles}: the source text ${path} is bound by no rebuild record`);
+      const shown = Object.entries(b.files ?? {});
+      texts += shown.length;
+      // The bundle is held to the records of ITS code hash, and one of them must bind every
+      // text it shows, whole: a text another module's record binds does not count.
+      const own = ownRecords(b.address, b.codeHash);
+      const binds = (x) => shown.every(([path, text]) => typeof text === 'string'
+        && x.files[path] === sha256(Buffer.from(text, 'utf8')));
+      if (own.length === 0) {
+        problems.push(`${row.sourceBundles}: the source bundle of ${b.address} (code ${b.codeHash}) is tied to no `
+          + 'rebuild record of its code hash');
+        for (const [path] of shown) {
+          problems.push(`${row.sourceBundles}: the source text ${path} is bound by no rebuild record of its bundle's `
+            + `code hash (${b.codeHash})`);
+        }
+      } else if (!own.some(binds)) {
+        const loose = shown.filter(([path, text]) => !own.some((x) => typeof text === 'string'
+          && x.files[path] === sha256(Buffer.from(text, 'utf8')))).map(([path]) => path);
+        for (const path of loose.length > 0 ? loose : shown.map(([p]) => p)) {
+          problems.push(`${row.sourceBundles}: the source text ${path} is bound by no rebuild record of its bundle's `
+            + `code hash (${b.codeHash})`);
         }
       }
     }

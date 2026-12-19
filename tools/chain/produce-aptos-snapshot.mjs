@@ -31,11 +31,13 @@
 // reproduces what the replay directory holds for it (`lib/aptos-rebuild.mjs`): its published
 // source, read from `0x1::code::PackageRegistry` at V−1, compiled again here — from the
 // registries in the capture's REST transcript (`--transcript`), with the same CLI (`--aptos`),
-// inside the bubblewrap sandbox, offline — to the very bytes the chain held, and the source
+// inside the bubblewrap sandbox, offline — to the very bytes the chain held (the module read
+// at V−1 that the transcript recorded, which the directory's `.mv` must equal), and the source
 // map and every published file it names byte-equal to the directory's. The report alone is
 // never enough: a source file or source map that was not reproduced is not published, and
 // neither is anything else of that module's source. Its bundle carries that source and every
-// other published file the compiler positioned its code in (inlined code); every other module
+// other published file the compiler positioned its code in (inlined code), each bound whole by
+// that module's own record; every other module
 // keeps its disassembly bundle, and its artifact states why (§4's "not found" and "no match"
 // rows, in the report's own words).
 //
@@ -649,6 +651,17 @@ async function main(argv, seams = {}) {
       const sourceBundles = [];
       for (const m of [...verified.values()].sort((x, y) => (x.codeHash < y.codeHash ? -1 : 1))) {
         if (!(m.files ?? []).some((p) => steppedPaths.has(p))) continue;
+        // Every file a bundle shows is shown WHOLE, its own module's and every other module's
+        // whose code was inlined into it alike, so each must be bound whole by THIS module's
+        // rebuild record: the SHA-256 of all of its published bytes in the record's
+        // `sourceDigest.files`. A file the record does not bind in full is not shown.
+        const unbound = m.files.filter((p) => typeof m.texts[p] !== 'string'
+          || m.record?.sourceDigest?.files?.[p]
+            !== createHash('sha256').update(Buffer.from(m.texts[p], 'utf8')).digest('hex'));
+        if (unbound.length > 0) {
+          throw refuse(SOURCE_REFUSAL, `version ${version}: the bundle of ${m.address}::${m.module} would show `
+            + `${unbound.join(', ')}, which its rebuild record does not bind in full`);
+        }
         sourceBundles.push({
           address: m.address,
           codeHash: m.codeHash,

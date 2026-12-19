@@ -22,6 +22,13 @@
 //   * and it accepts the directory's artifacts only when the rebuilt ones are byte-equal to
 //     them, file by file, by SHA-256 (`verifyDebugArtifacts`).
 //
+// The module bytes the rebuild starts from, and holds its build to, are not the replay
+// directory's either: they are the chain's answer for the module at the version before the
+// transaction (`GET /v1/accounts/<address>/module/<name>?ledger_version=V−1`, its `bytecode`
+// field), as the capture's REST transcript recorded it (`chainModules`). The directory's `.mv`
+// must equal that answer byte for byte; a module whose `.mv` differs, or whose read the
+// transcript does not hold, is withheld, and only the transcript's bytes are compiled against.
+//
 // A module whose artifacts are not reproduced publishes neither its source nor its source map,
 // and its artifact entry says which file differed. Where no sandbox can be made, nothing is
 // rebuilt and no module publishes source: the compile is never started outside the sandbox.
@@ -30,8 +37,10 @@
 //
 // Each accepted module yields one JSON record (`rebuildRecord`): the toolchain and the build
 // profile that matched, the registry's source digest with the SHA-256 of every published file
-// the module's code is positioned in, the dependency packages with their own digests, the
-// module's built and deployed SHA-256 under the byte-equality rule, the source map's path in
+// the module's code is positioned in (and, for each of those files whose specification syntax
+// was blanked before compiling, the SHA-256 of the text the compiler was given), the
+// dependency packages with their own digests, the module's built SHA-256 and its deployed
+// SHA-256 (the transcript's bytes) under the byte-equality rule, the source map's path in
 // the snapshot tree with its SHA-256 and translation id, and the module bytes the recorder
 // replays. The producer writes it outside every source bundle and lists it in the snapshot. A
 // record exists only for a build that matched; a record-shaped file found in the replay
@@ -46,7 +55,7 @@
 
 import { createHash } from 'node:crypto';
 import {
-  copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync,
+  existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 
@@ -153,12 +162,24 @@ async function sandboxedVersion(iso, runImpl = runProcess) {
   return r.code === 0 ? r.stdout.trim() : null;
 }
 
+/** The REST path the recorder reads a module's bytes at (`aptos_replay.rs`, `fetch_module_bytecode`). */
+export const moduleReadPath = (address, module, ledgerVersion) =>
+  `/v1/accounts/${address}/module/${module}?ledger_version=${ledgerVersion}`;
+
 /**
- * Copy the module bytes of `replayDir` (`0x<address>/bytecode/<module>.mv`, regular files
- * only) into `into`, and nothing else: the rebuild starts from the chain's bytes and never
- * sees the directory's sources, source maps or report.
+ * The bytes the chain held for every module of `replayDir` (`0x<address>/bytecode/<module>.mv`,
+ * regular files only), read from the capture's REST transcript through `fetchImpl` (as
+ * `transcriptFetch`) at ledger version `version − 1`: the module resource's `bytecode`
+ * field, hex, asked for exactly as the recorder asks (with curl's default `Accept` header).
+ * Returns `{ ledgerVersion, chain, withheld }`, both Maps keyed `0x<address>::<module>`:
+ * `chain` the transcript's bytes of each module whose `.mv` equals them byte for byte, and
+ * `withheld` the reason for each other one (the transcript holds no read of it, the read is
+ * not a module, or the `.mv` is not the bytes it carries). Nothing is read from the network.
  */
-function copyModuleBytes(replayDir, into) {
+export async function chainModules({ replayDir, version, fetchImpl }) {
+  const ledgerVersion = (BigInt(version) - 1n).toString();
+  const chain = new Map();
+  const withheld = new Map();
   for (const d of readdirSync(replayDir).sort()) {
     const bytecode = join(replayDir, d, 'bytecode');
     if (!/^0x[0-9a-f]{64}$/.test(d) || !existsSync(bytecode) || !lstatSync(bytecode).isDirectory()) continue;
@@ -166,16 +187,44 @@ function copyModuleBytes(replayDir, into) {
       if (!/^[A-Za-z_][A-Za-z0-9_]*\.mv$/.test(f)) continue;
       const src = join(bytecode, f);
       if (!lstatSync(src).isFile()) continue;
-      mkdirSync(join(into, d, 'bytecode'), { recursive: true });
-      copyFileSync(src, join(into, d, 'bytecode', f));
+      const module = f.slice(0, -3);
+      const unit = `${d}::${module}`;
+      const path = moduleReadPath(d, module, ledgerVersion);
+      let res = null;
+      try { res = await fetchImpl(`http://transcript.invalid${path}`, { headers: { accept: '*/*' } }); } catch (e) {
+        withheld.set(unit, `the capture's transcript cannot serve the chain's read of its bytes at ledger version `
+          + `${ledgerVersion} (${String(e.message).split('\n')[0]})`);
+        continue;
+      }
+      const body = Buffer.from(await res.arrayBuffer());
+      if (res.status !== 200) {
+        withheld.set(unit, `the capture's transcript holds no read of its bytes at ledger version ${ledgerVersion} `
+          + `(GET ${path} answered ${res.status}), so the bytes the chain held are not known`);
+        continue;
+      }
+      let hex = null;
+      try { hex = JSON.parse(body.toString('utf8'))?.bytecode; } catch { /* not a module resource */ }
+      if (typeof hex !== 'string' || !/^0x(?:[0-9a-fA-F]{2})+$/.test(hex)) {
+        withheld.set(unit, `the capture's transcript answer for GET ${path} carries no module bytecode`);
+        continue;
+      }
+      const bytes = Buffer.from(hex.slice(2), 'hex');
+      if (!readFileSync(src).equals(bytes)) {
+        withheld.set(unit, `its module bytes in the replay directory are not the bytes the chain held at ledger `
+          + `version ${ledgerVersion} (sha256 ${sha256(bytes)}, as the capture's transcript read them)`);
+        continue;
+      }
+      chain.set(unit, bytes);
     }
   }
+  return { ledgerVersion, chain, withheld };
 }
 
 /**
- * The producer's rebuild: `async ({ replayDir, version }) => { dir, report, toolchain }` or
- * `{ refusal }`. It copies the replay directory's module bytes into a fresh private scratch
- * directory and runs `resolveSources` there, with the registries read from `transcript`
+ * The producer's rebuild: `async ({ replayDir, version }) => { dir, report, toolchain, chain,
+ * withheld }` or `{ refusal }`. It writes the transcript's bytes of each module whose `.mv`
+ * equals them (`chainModules`; `chain` and `withheld` are its answer) into a fresh private
+ * scratch directory and runs `resolveSources` there, with the registries read from `transcript`
  * (`transcriptFetch`, no socket) and every compile in the sandbox (`sandboxedCompiler`).
  * `dir` holds what the rebuild wrote; the caller removes it with `cleanup()`. Without a
  * sandbox (`isolation`'s refusal) every call answers that refusal and nothing is compiled.
@@ -197,18 +246,42 @@ export function sandboxedRebuild({ transcript, isolation, cache = new Map(), log
       if (version === null) version = (await sandboxedVersion(isolation, runImpl)) ?? '';
       const dir = join(scratch, 'replay');
       mkdirSync(dir);
-      copyModuleBytes(replayDir, dir);
+      // The rebuild starts from the CHAIN's bytes, read from the transcript, and never sees
+      // the directory's sources, source maps or report.
+      const { chain, withheld } = await chainModules({ replayDir, version: txVersion, fetchImpl });
+      for (const [unit, bytes] of chain) {
+        const [d, module] = unit.split('::');
+        mkdirSync(join(dir, d, 'bytecode'), { recursive: true });
+        writeFileSync(join(dir, d, 'bytecode', `${module}.mv`), bytes);
+      }
       const report = await resolveSources({
         replayDir: dir, version: txVersion, base: 'http://transcript.invalid',
         aptos: isolation.executable, work: join(scratch, 'builds'), cache, fetchImpl, log,
         runCompiler, ...(timeoutMs ? { timeoutMs } : {}),
       });
-      return { dir, report, toolchain: { name: 'aptos', version }, cleanup };
+      return { dir, report, toolchain: { name: 'aptos', version }, cleanup, chain, withheld };
     } catch (e) {
       cleanup();
       return { refusal: `the rebuild failed: ${String(e.message).split('\n')[0]}` };
     }
   };
+}
+
+/**
+ * The CAPTURE's source resolution (`capture-aptos-range.mjs`), with every compile inside the
+ * same sandbox as the producer's rebuild: `resolveSources` with `sandboxedCompiler(isolation)`.
+ * The published source a live capture compiles is the chain's data, so it is never compiled
+ * outside the sandbox: where `isolation` is a refusal nothing is compiled and nothing is
+ * written, and the answer is `{ refusal }` (no `sources.json`, so the producer publishes no
+ * source for the transaction). Otherwise `{ report }`. `runImpl` is the process seam.
+ */
+export async function captureSources({ isolation, runImpl = runProcess, ...args }) {
+  if (!isolation || isolation.refusal || isolation.kind !== 'bwrap') {
+    return { refusal: `no source was resolved: the compiler cannot be sandboxed (${isolation?.refusal ?? 'no sandbox'})` };
+  }
+  const report = await resolveSources({ ...args, aptos: isolation.executable,
+                                        runCompiler: sandboxedCompiler(isolation, { runImpl }) });
+  return { report };
 }
 
 /** The bytes of `rel` under `root`, or null when it is not a regular file there. */
@@ -221,7 +294,14 @@ function readRegular(root, rel) {
 /**
  * The rebuild record of one accepted module (see the header). `d` is the rebuilt report's
  * entry, `files` the SHA-256 of each published file, `mapSha` the source map's, `deployed`
- * the SHA-256 of the module bytes the chain held.
+ * the SHA-256 of the module bytes the chain held (the transcript's).
+ *
+ * `sourceDigest.files` binds each file as PUBLISHED, which is what is shown.
+ * `sourceDigest.compiled` gives, for each of those files whose text the compiler was given
+ * differs from it, the SHA-256 of that compiled text: the specification syntax the compiler
+ * rejects is blanked to spaces (line breaks kept) before compiling, so the module's bytes are
+ * the product of the compiled text and the published one is shown with every byte in place.
+ * It is the rebuild's own account (`d.compiledFiles`), restricted to the files bound here.
  */
 export function rebuildRecord({ d, files, mapSha, deployed, toolchain }) {
   const unit = unitOf(d);
@@ -239,6 +319,9 @@ export function rebuildRecord({ d, files, mapSha, deployed, toolchain }) {
       kind: 'registry',
       value: d.sourceDigest,
       files: Object.fromEntries(Object.entries(files).sort(([x], [y]) => (x < y ? -1 : 1))),
+      compiled: Object.fromEntries(Object.entries(d.compiledFiles ?? {})
+        .filter(([p, h]) => Object.hasOwn(files, p) && typeof h === 'string')
+        .sort(([x], [y]) => (x < y ? -1 : 1))),
       dependencies: (d.dependencies ?? []).map((x) => ({ name: x.name, digest: x.digest })),
     },
     units: { [unit]: { built: d.builtSha256, deployed,
@@ -259,9 +342,11 @@ export function rebuildRecord({ d, files, mapSha, deployed, toolchain }) {
  *             the map yet, because only the producer knows where it places it (`placeRecords`)
  *   refused   the reason, naming the artifact that was not reproduced
  *
- * A module is accepted only when the rebuild verified it, its rebuilt bytes equal the bytes
- * in the replay directory, and its source map and every published file its source map names
- * are byte-equal to the rebuild's. `rebuild` is the seam (`sandboxedRebuild`).
+ * A module is accepted only when the transcript's read of its bytes at the parent version
+ * equals its `.mv` in the replay directory (the rebuild's `chain`; a module it does not hold
+ * is refused), the rebuild verified it, its rebuilt bytes equal those bytes, and its source
+ * map and every published file its source map names are byte-equal to the rebuild's.
+ * `rebuild` is the seam (`sandboxedRebuild`).
  */
 export async function verifyDebugArtifacts({ replayDir, version, report, rebuild }) {
   const accepted = new Map();
@@ -275,17 +360,33 @@ export async function verifyDebugArtifacts({ replayDir, version, report, rebuild
   try {
     if (r.report?.format !== SOURCE_RESOLUTION_FORMAT) return refuseAll('the rebuild wrote no resolution');
     const rebuilt = new Map(r.report.modules.map((x) => [unitOf(x), x]));
+    const chain = r.chain instanceof Map ? r.chain : new Map();
+    const withheld = r.withheld instanceof Map ? r.withheld : new Map();
     for (const m of claimed) {
       const unit = unitOf(m);
       const d = rebuilt.get(unit);
       const mvRel = `${m.address}/bytecode/${m.module}.mv`;
       const mv = readRegular(replayDir, mvRel);
+      // THE DEPLOYED BYTES are the chain's, as the transcript read them at the parent
+      // version; the directory's `.mv` is held to them, never taken in their place.
+      if (withheld.has(unit)) { refused.set(unit, withheld.get(unit)); continue; }
+      const onChain = chain.get(unit);
+      if (!Buffer.isBuffer(onChain)) {
+        refused.set(unit, 'the capture\'s transcript holds no read of its bytes at the parent ledger '
+          + 'version, so the bytes the chain held are not known');
+        continue;
+      }
+      if (mv === null || !mv.equals(onChain)) {
+        refused.set(unit, 'its module bytes in the replay directory are not the bytes the chain held, as '
+          + 'the capture\'s transcript read them');
+        continue;
+      }
       if (!d || d.outcome !== 'verified') {
         refused.set(unit, `the rebuild did not verify it (${d ? d.outcome : 'not rebuilt'})`);
         continue;
       }
-      const deployed = mv === null ? null : sha256(mv);
-      if (deployed === null || typeof d.builtSha256 !== 'string' || d.builtSha256 !== deployed) {
+      const deployed = sha256(onChain);
+      if (typeof d.builtSha256 !== 'string' || d.builtSha256 !== deployed) {
         refused.set(unit, 'the rebuilt module bytes are not the bytes the chain held');
         continue;
       }
