@@ -49,13 +49,19 @@
 //     character or an empty segment is refused, as is a revision that is not a plain
 //     ref name or a 40-hex commit.
 //   - Bytes are fetched by `fetchLimited` alone: `https:` only, a fixed host allow-list
-//     (`FETCH_HOSTS`), every resolved address checked public before the request, redirects
-//     refused rather than followed, and a byte cap and a deadline enforced WHILE the body
-//     streams, so a response that never ends or is larger than declared is cut off.
+//     (`FETCH_HOSTS`), the host resolved once and every address it resolves to checked
+//     public, the connection made to the checked address and no other (the name stays the
+//     Host header, the TLS server name and the name the certificate is verified for), no
+//     proxy, redirects refused rather than followed, and a byte cap and a deadline enforced
+//     WHILE the body streams, so a response that never ends or is larger than declared is
+//     cut off.
 //   - The tree a revision holds is read with git over https from github.com — trees only
 //     (`--depth 1 --filter=blob:none`, lazy fetching disabled with `GIT_NO_LAZY_FETCH`),
-//     with no user or system git configuration, no credential helper and redirects off.
-//     Its blob ids then bind each fetched file: a file whose git blob id is not the one
+//     with no user or system git configuration, no credential helper, no proxy, certificate
+//     verification on and redirects off. github.com is resolved and checked the same way,
+//     and git is handed the checked address (`http.curloptResolve`, git 2.37 or later), so
+//     its transfers connect only to it.
+//     The tree's blob ids then bind each fetched file: a file whose git blob id is not the one
 //     the tree names at that commit is refused. Listing first also means the file-count
 //     limit is applied before any file is fetched.
 //   - A tag is resolved to its commit once (`git ls-remote`), and the commit is what is
@@ -64,18 +70,18 @@
 //     name grammar (`@org/app` or `org.sui/app`, lowercase alphanumerics and hyphens) before
 //     it is used; any other name is `unsafe-location` and is never requested.
 //
-// Network-boundary hardening for these fetches is specified separately and is not
-// restated here. A 40-hex revision is fetched by commit id, and GitHub
-// serves any commit of a repository's fork network under the parent's URL, so the repository
-// a `located` row names is the registry's claim; only the compile step's byte comparison
-// makes it more than that.
+// A 40-hex revision is fetched by commit id, and GitHub serves any commit of a repository's
+// fork network under the parent's URL, so the repository a `located` row names is the
+// registry's claim; only the compile step's byte comparison makes it more than that.
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { request as httpsRequest } from 'node:https';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 
 import { Bcs } from './aptos-source.mjs';
@@ -361,26 +367,88 @@ export function isNonPublicAddress(addr) {
 }
 
 /**
- * Fetch `url` under §4a's rules and return its body as a Buffer. `https:` to an allow-listed
- * host only; every address the host resolves to must be public; no redirect is followed; the
- * body is read as a stream and refused the moment it passes `maxBytes` or `timeoutMs`.
- * `resolve` and `fetchImpl` are the DNS and HTTP seams (the selftest passes stubs).
+ * The one address `name` may be connected to: `resolve(name)` is asked ONCE, every address it
+ * answers must pass `addressAllowed`, and the first is returned as `{ address, family }`.
+ * Every connection this module makes goes to the address this returns and to no other, so a
+ * name whose answer changes after the check cannot redirect the connection.
+ */
+export async function validatedAddress(name, {
+  resolve = (h) => lookup(h, { all: true }), addressAllowed = (a) => !isNonPublicAddress(a),
+} = {}) {
+  const addrs = await resolve(name);
+  if (!Array.isArray(addrs) || !addrs.length
+      || addrs.some((a) => isIP(String(a?.address)) === 0 || !addressAllowed(a.address))) {
+    throw new Error(`fetch refused: ${name} resolves to a non-public address`);
+  }
+  const { address } = addrs[0];
+  return { address, family: isIP(address) };
+}
+
+/**
+ * The HTTP transport `fetchLimited` uses: one request on a fresh connection to the address it
+ * is given, never to whatever the name resolves to at connect time. The URL's host stays the
+ * request's name: it is the `Host` header, the TLS SNI and the name the server certificate is
+ * verified against (Node's default verification, left on). The socket's `lookup` answers the
+ * pinned address for any name (https://nodejs.org/api/net.html#socketconnectoptions-connectlistener),
+ * and `agent: false` keeps a pooled connection made elsewhere from being reused.
+ * `request` and `port` select the client and port; production uses `https.request` on 443.
+ * Returns a standard `Response` whose body is the socket's stream.
+ */
+export const pinnedTransport = ({ request = httpsRequest, port } = {}) => (u, {
+  address, family, method = 'GET', headers = {}, body, signal,
+}) => new Promise((resolvePromise, reject) => {
+  const pinned = (_name, opts, cb) => {
+    if (typeof opts === 'function') { cb = opts; opts = {}; }
+    if (opts?.all) cb(null, [{ address, family }]);
+    else cb(null, address, family);
+  };
+  const req = request({
+    host: u.hostname, servername: u.hostname, port: port ?? (u.port || 443),
+    path: `${u.pathname}${u.search}`, method, headers, signal, lookup: pinned, agent: false,
+  }, (res) => {
+    // A header or status `Response` will not hold rejects the request instead of throwing
+    // out of this callback.
+    try {
+      const h = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        for (const x of Array.isArray(v) ? v : [v]) h.append(k, String(x));
+      }
+      const noBody = [204, 205, 304].includes(res.statusCode) || method === 'HEAD';
+      if (noBody) res.resume();
+      resolvePromise(new Response(noBody ? null : Readable.toWeb(res),
+                                  { status: res.statusCode, headers: h }));
+    } catch (e) {
+      res.destroy();
+      reject(e);
+    }
+  });
+  req.on('error', reject);
+  req.end(body);
+});
+
+/**
+ * Fetch `url` and return its body as a Buffer. `https:` to an allow-listed host only; the host
+ * is resolved once, every address it resolves to must be public, and the connection goes to
+ * the address that was checked (`validatedAddress`, `pinnedTransport`); no redirect is
+ * followed; the body is read as a stream and refused the moment it passes `maxBytes` or
+ * `timeoutMs`. `resolve` is the DNS seam, `transport` the HTTP one (called with the URL and
+ * the validated `{ address, family }`), and `addressAllowed` the address rule; the selftest
+ * replaces them.
  */
 export async function fetchLimited(url, {
   maxBytes = LIMITS.maxFileBytes, timeoutMs = LIMITS.timeoutMs, method = 'GET', body,
-  headers = {}, fetchImpl = fetch, resolve = (h) => lookup(h, { all: true }),
+  headers = {}, transport = pinnedTransport(), resolve = (h) => lookup(h, { all: true }),
+  addressAllowed,
 } = {}) {
   const u = new URL(url);
   if (u.protocol !== 'https:') throw new Error(`fetch refused: '${u.protocol}' is not https`);
   if (!FETCH_HOSTS.includes(u.hostname) || u.port !== '' || u.username !== '') {
     throw new Error(`fetch refused: host '${u.host}' is not on the allow-list`);
   }
-  const addrs = await resolve(u.hostname);
-  if (!addrs.length || addrs.some((a) => isNonPublicAddress(a.address))) {
-    throw new Error(`fetch refused: ${u.hostname} resolves to a non-public address`);
-  }
+  const { address, family } = await validatedAddress(u.hostname,
+    { resolve, ...(addressAllowed ? { addressAllowed } : {}) });
   const signal = AbortSignal.timeout(timeoutMs);
-  const res = await fetchImpl(u.href, { method, body, signal, redirect: 'manual',
+  const res = await transport(u, { address, family, method, body, signal,
     headers: { 'accept-encoding': 'identity', ...headers } });
   if (res.status >= 300 && res.status < 400) {
     throw new Error(`fetch refused: ${u.href} redirects (HTTP ${res.status}); redirects are not followed`);
@@ -418,22 +486,92 @@ export async function fetchLimited(url, {
 export const rawUrl = (owner, repo, commit, path) => `https://raw.githubusercontent.com/${owner}/${repo}/${
   safeRevision(commit)}/${safeRepoPath(path).split('/').map(encodeURIComponent).join('/')}`;
 
-// git, run with no inherited configuration and no way to prompt, fetch blobs or follow a redirect.
-const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
-                  GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_ASKPASS: '/bin/false' };
+// git, run with no inherited configuration and no way to prompt, fetch blobs, follow a
+// redirect, go through a proxy or skip certificate verification. The environment variables
+// that would inject configuration (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG`),
+// select another repository and so its configuration (`GIT_DIR`, `GIT_COMMON_DIR`,
+// `GIT_WORK_TREE`), disable verification (`GIT_SSL_NO_VERIFY`) or route through a proxy
+// (curl's `*_proxy`) are dropped.
+const GIT_ENV = (() => {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
+                GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_ASKPASS: '/bin/false' };
+  for (const k of Object.keys(env)) {
+    if (/^(GIT_CONFIG(_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+))?|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_SSL_NO_VERIFY|GIT_PROXY_COMMAND)$/.test(k)
+        || /^(https?|all|no)_proxy$/i.test(k)) delete env[k];
+  }
+  return env;
+})();
 const GIT_SAFE = ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
-                  '-c', 'credential.helper=', '-c', 'http.followRedirects=false'];
-const git = (args, opts = {}) => run('git', [...GIT_SAFE, ...args],
+                  '-c', 'credential.helper=', '-c', 'http.followRedirects=false',
+                  '-c', 'http.sslVerify=true', '-c', 'http.proxy='];
+
+/** The host every git transfer here talks to, and the port it is reached on. */
+export const GIT_HOST = 'github.com';
+/**
+ * The oldest git that pins a connection's address: `http.curloptResolve` (git 2.37,
+ * https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpcurloptResolve) hands
+ * curl a `host:port:address` entry (CURLOPT_RESOLVE, https://curl.se/libcurl/c/CURLOPT_RESOLVE.html),
+ * so the transfer connects to that address while TLS still verifies the certificate for the
+ * host name.
+ */
+export const MIN_GIT_VERSION = Object.freeze([2, 37, 0]);
+
+/** The `-c` arguments that pin `GIT_HOST:443` to `address` for one git invocation. */
+export const gitPinArgs = (address) => {
+  if (isIP(address) === 0) throw new Error(`'${address}' is not an IP address`);
+  return ['-c', `http.curloptResolve=${GIT_HOST}:443:${isIP(address) === 6 ? `[${address}]` : address}`];
+};
+
+/** `[major, minor, patch]` from `git --version`'s output, or null. */
+export const parseGitVersion = (out) => {
+  const m = /git version (\d+)\.(\d+)(?:\.(\d+))?/.exec(String(out));
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : null;
+};
+
+const defaultGitRun = (args, opts = {}) => run('git', args,
   { env: GIT_ENV, timeout: LIMITS.timeoutMs * 4, maxBuffer: 64 << 20, ...opts });
+
+/**
+ * A git runner for `gitTree`: every invocation carries `GIT_SAFE`, and every invocation that
+ * reaches the network (`network: true`) also carries the pin for an address of `GIT_HOST`
+ * resolved once and validated like `fetchLimited`'s, so git connects only to the address
+ * that was checked. Refuses a git older than `MIN_GIT_VERSION`, which would ignore the pin.
+ * `runImpl(args, opts)` is the process seam, `resolve` and `addressAllowed` the DNS ones.
+ */
+export function pinnedGit({ runImpl = defaultGitRun, resolve, addressAllowed } = {}) {
+  let pin = null;
+  let checked = null;
+  const ensureVersion = () => (checked ??= (async () => {
+    const { stdout } = await runImpl(['--version']);
+    const v = parseGitVersion(stdout);
+    const ok = v !== null && (v[0] - MIN_GIT_VERSION[0] || v[1] - MIN_GIT_VERSION[1]
+                              || v[2] - MIN_GIT_VERSION[2]) >= 0;
+    if (!ok) {
+      throw new Error(`git refused: '${String(stdout).trim()}' is older than `
+        + `${MIN_GIT_VERSION.join('.')}, which cannot pin the address it connects to (http.curloptResolve)`);
+    }
+  })());
+  const ensurePin = () => (pin ??= validatedAddress(GIT_HOST, {
+    ...(resolve ? { resolve } : {}), ...(addressAllowed ? { addressAllowed } : {}),
+  }).then(({ address }) => gitPinArgs(address)));
+  return async (args, { network = false, ...opts } = {}) => {
+    await ensureVersion();
+    const extra = network ? await ensurePin() : [];
+    return runImpl([...GIT_SAFE, ...extra, ...args], opts);
+  };
+}
 
 /**
  * The commit `revision` names in `https://github.com/<owner>/<repo>` and the tree under
  * `path` at it (plus the repository root's top level, where a LICENSE is), read with git
- * into a bare cache under `cacheDir`. Trees only: no blob is fetched.
+ * into a bare cache under `cacheDir`. Trees only: no blob is fetched. git runs through
+ * `pinnedGit`, so the transfers connect only to a validated address of github.com; `runImpl`,
+ * `resolve` and `addressAllowed` are its seams.
  * Returns `{ commit, entries: [{ path, blobId }], root: [{ path, blobId }] }`, or null when
  * the revision does not exist.
  */
-export async function gitTree({ owner, repo, revision, path, cacheDir }) {
+export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, resolve, addressAllowed }) {
+  const git = pinnedGit({ runImpl, resolve, addressAllowed });
   const parsed = parseRepository(`https://github.com/${owner}/${repo}`);
   const url = parsed.url;
   const rev = safeRevision(revision);
@@ -443,8 +581,10 @@ export async function gitTree({ owner, repo, revision, path, cacheDir }) {
   await git(['init', '-q', '--bare', bare]);
   let commit = /^[0-9a-f]{40}$/.test(rev) ? rev : null;
   if (commit === null) {
-    const { stdout } = await git(['ls-remote', url, `refs/tags/${rev}`, `refs/tags/${rev}^{}`,
-                                  `refs/heads/${rev}`]);
+    // Inside the bare cache, so the only repository configuration git reads is the one
+    // `init` just wrote, not that of whatever repository the caller's directory is in.
+    const { stdout } = await git(['-C', bare, 'ls-remote', url, `refs/tags/${rev}`,
+                                  `refs/tags/${rev}^{}`, `refs/heads/${rev}`], { network: true });
     const refs = new Map(stdout.trim().split('\n').filter(Boolean)
       .map((l) => l.split('\t')).map(([sha, ref]) => [ref, sha]));
     commit = refs.get(`refs/tags/${rev}^{}`) ?? refs.get(`refs/tags/${rev}`)
@@ -456,7 +596,7 @@ export async function gitTree({ owner, repo, revision, path, cacheDir }) {
   } catch {
     try {
       await git(['-C', bare, '-c', 'remote.origin.promisor=true', 'fetch', '-q', '--depth', '1',
-                 '--filter=blob:none', '--no-tags', url, commit]);
+                 '--filter=blob:none', '--no-tags', url, commit], { network: true });
     } catch (e) {
       if (/not our ref|couldn't find remote ref|unadvertised object/i.test(e.stderr ?? '')) return null;
       throw e;
@@ -562,7 +702,7 @@ export function moveTomlDependencies(text) {
  * blob id its tree names, and return the file list (`path` relative to the package, `size`,
  * `sha256`) and the bytes. Refuses on the limits; null when the path is not a Move package.
  */
-export async function fetchPackageFiles({ owner, repo, commit, path, entries, fetchImpl, resolve,
+export async function fetchPackageFiles({ owner, repo, commit, path, entries, transport, resolve,
                                          pace = () => Promise.resolve() }) {
   const chosen = selectPackageFiles(entries, path);
   if (chosen === null) return null;
@@ -571,7 +711,8 @@ export async function fetchPackageFiles({ owner, repo, commit, path, entries, fe
   let total = 0;
   for (const e of chosen) {
     const bytes = await fetchLimited(rawUrl(owner, repo, commit, e.path),
-                                     { maxBytes: LIMITS.maxFileBytes, fetchImpl,
+                                     { maxBytes: LIMITS.maxFileBytes,
+                                       ...(transport ? { transport } : {}),
                                        ...(resolve ? { resolve } : {}) });
     await pace();
     if (gitBlobId(bytes) !== e.blobId) {
