@@ -1294,7 +1294,7 @@ jobs:
         run: node tools/chain/classification-selftest.mjs
 
       - name: Does the Aptos producer state its chain's facts and refuse a broken window?
-        # 246 assertions, host-independent: every arm is offline and needs only node (the
+        # 251 assertions, host-independent: every arm is offline and needs only node (the
         # fetch phase's arms run against a stub upstream on loopback).
         #
         # The Aptos producer's identity, ordering and prestate declarations, its fee as

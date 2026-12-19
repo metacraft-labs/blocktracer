@@ -1566,9 +1566,9 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
       for (const [k, x] of Object.entries(v)) { yield k; yield* jsonStrings(x); }
     }
   };
-  const treeHolds = (bytes) => {
+  const treeHolds = (bytes, root = tree) => {
     const text = Buffer.from(bytes).toString('utf8');
-    return allFiles(tree).some((p) => {
+    return allFiles(root).some((p) => {
       const raw = readFileSync(p);
       if (raw.includes(bytes)) return true;
       if (!p.endsWith('.json')) return false;
@@ -1587,6 +1587,32 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
   const ON_N = [1, 2, 5];
   const UNPLACED = [null, null, null];
   const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+  // THE VIEWER'S DECODE OF A POSITIONS SIDECAR, rule for rule: `decodeStepPositions` in
+  // client/src/debugger/demo_session.nim (lines 992-1033). A stream is read (`has`) only when
+  // its schema is one the viewer knows, all four arrays are present, the three columns agree
+  // in length and are not empty, and EVERY `paths` entry is a string — one entry of another
+  // type (a `null`) and the whole stream is dropped (line 1018). A step is positioned when its
+  // `pathId` is an integer inside the table and its line is an integer of at least 1; any
+  // other step is unpositioned (-1), never clamped.
+  const VIEWER_POSITION_SCHEMAS = ['avm-source-positions/1', 'cairo-casm-positions/1',
+                                   'move-positions/1', 'move-disassembly-positions/1'];
+  const viewerDecode = (node) => {
+    const none = { has: false, positioned: 0, pathId: [], paths: [] };
+    if (node === null || typeof node !== 'object' || Array.isArray(node)) return none;
+    if (!VIEWER_POSITION_SCHEMAS.includes(node.schema)) return none;
+    const { pathId: ids, line: lines, column: cols, paths } = node;
+    if (![ids, lines, cols, paths].every(Array.isArray)) return none;
+    if (ids.length !== lines.length || ids.length !== cols.length || ids.length === 0) return none;
+    if (!paths.every((p) => typeof p === 'string')) return none;
+    const out = { has: true, positioned: 0, pathId: [], paths };
+    for (let i = 0; i < ids.length; i++) {
+      const id = Number.isInteger(ids[i]) ? ids[i] : -1;
+      const ok = id >= 0 && id < paths.length && Number.isInteger(lines[i]) && lines[i] > 0;
+      out.pathId.push(ok ? id : -1);
+      if (ok) out.positioned++;
+    }
+    return out;
+  };
 
   // CONTROL: the unmodified directory.
   lay(replayDir);
@@ -1605,6 +1631,8 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
      same(placedAt(ok), [ON_M, ON_M, ON_N, ON_N]) && ok.positions.positioned === 4
      && ok.row.recording.stepsPositioned === 4
      && ok.calltrace.frame[1].path === `${ADDR}/source/m.move` && ok.calltrace.frame[1].line === 2);
+  ck('CONTROL: both modules verified — the positions table lists both source paths, each at its own id',
+     same(ok.positions?.paths, [`${ADDR}/source/m.move`, `${ADDR}/source/n.move`]));
   ck('CONTROL: one rebuild record per module, outside every bundle, listed with the SHA-256 of its file',
      ok.snap?.rebuildRecords?.length === 2
      && ok.snap.rebuildRecords.every((x) => x.path.startsWith('rebuild/aptos/') && !x.path.startsWith('sources/')
@@ -1702,6 +1730,24 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
      && a.calltrace.frame[1].contractAddress === ADDR);
   ck(`MIXED: the tree check passes the mixed tree, n's text bound by n's record and nothing of m's (${mixedChk.problems.join('; ') || 'no problem'})`,
      mixedChk.problems.length === 0 && mixedChk.records === 1 && mixedChk.texts === 1 && mixedChk.maps === 1);
+  // THE POSITIONS TABLE OF A MIXED ROW: m's entry is the empty string, not its path, and n's
+  // path stays at its id, so every path id keeps its meaning. The empty string, not `null`:
+  // the viewer drops a whole stream holding a table entry that is not a string.
+  ck('MIXED: the withheld module\'s positions-table entry is \'\' and the verified module\'s path is at its own id',
+     a.positions?.paths?.length === 2 && a.positions.paths[0] === ''
+     && a.positions.paths[1] === `${ADDR}/source/n.move`
+     && same(a.positions.pathId.slice(2), [1, 1]));
+  // SCOPED TO positions/: the artifact reason may name a file the rebuild did not reproduce
+  // (ATTACK B below), which is diagnostic text about the chain's package metadata and not a
+  // position; the positions sidecars are where a withheld path must not be listed.
+  ck('MIXED: the withheld module\'s .move path is nowhere under positions/, raw or in a decoded JSON string',
+     existsSync(join(tree, 'positions')) && !treeHolds(Buffer.from(`${ADDR}/source/m.move`), join(tree, 'positions')));
+  const mixedDecoded = viewerDecode(a.positions ?? null);
+  ck('MIXED: the viewer\'s decode reads the stream (has) and places n\'s two steps in n\'s source, m\'s nowhere',
+     mixedDecoded.has === true && mixedDecoded.positioned === 2
+     && same(mixedDecoded.pathId, [-1, -1, 1, 1])
+     && mixedDecoded.paths[mixedDecoded.pathId[2]] === `${ADDR}/source/n.move`
+     && viewerDecode({ ...a.positions, paths: [null, `${ADDR}/source/n.move`] }).has === false);
 
   // ATTACK B: n's source file substituted, its source map genuine.
   lay(replayDir);
@@ -1712,6 +1758,10 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
      b.error === null && art(b, 'n')?.resolved === false && art(b, 'n').reason.includes(`${ADDR}/source/n.move`));
   ck('ATTACK B: the substituted text is nowhere in the tree, no record names n, and m is still resolved with its record',
      !treeHolds(Buffer.from(forged)) && !recordFor(b, 'n') && art(b, 'm')?.resolved === true && recordFor(b, 'm') !== undefined);
+  ck('ATTACK B: the artifact reason names n\'s file, and positions/ does not — n\'s table entry is \'\', m\'s path at its id',
+     art(b, 'n')?.reason.includes(`${ADDR}/source/n.move`) === true
+     && same(b.positions?.paths, [`${ADDR}/source/m.move`, ''])
+     && !treeHolds(Buffer.from(`${ADDR}/source/n.move`), join(tree, 'positions')));
   ck('ATTACK B: n withholds only itself — m\'s steps keep their source positions and its bundle, n\'s steps are unpositioned',
      same(placedAt(b), [ON_M, ON_M, UNPLACED, UNPLACED]) && bundleOf(b, 'm')?.files[`${ADDR}/source/m.move`] === MODS.m
      && !shownFiles(b).includes(`${ADDR}/source/n.move`));
@@ -2133,8 +2183,8 @@ let realFailed = 0;
 
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 246) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 246 — a case was added, removed or skipped.`);
+if (asserted !== 251) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 251 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);

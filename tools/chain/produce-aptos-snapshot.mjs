@@ -711,7 +711,10 @@ async function main(argv, seams = {}) {
         positioned: row.recording.stepsPositioned,
         measuredPostHoc: false,
         measuredBy: `${HERE} (read from the container)`,
-        paths: files.map((f) => f.path),
+        // A withheld module's path is listed as '' — its source is not published and no
+        // step points at it — so every other path id keeps its index. The entry stays a
+        // string, the element type every reader of this table takes.
+        paths: files.map((f) => (f.withheld ? '' : f.path)),
         // A step in a withheld module is unpositioned: null in all three columns, the form
         // `derive-positions.mjs` gives a step it does not place, and which the reader reads
         // as a step with no source position.
