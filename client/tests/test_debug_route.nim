@@ -990,7 +990,7 @@ suite "M8a — the source pane renders real source, with stable line identity":
     ## reader sees one at a time, and hydration's first paint rebuilt every one of
     ## them from the island anyway. Pre-rendering the documents a reader has not
     ## opened buys no speed, and it put two Aptos pages and a Starknet one over
-    ## Cloudflare Pages' 25 MiB per-file limit (codetracer-pm #103).
+    ## Cloudflare Pages' 25 MiB per-file limit.
     ##
     ## So the served pane carries rows for the active document only, still WHOLE
     ## (the test above), and every other document a panel that names it and says
