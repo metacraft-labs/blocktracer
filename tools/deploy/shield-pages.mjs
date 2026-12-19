@@ -38,20 +38,26 @@ function rawTextEnd(s, lower, start, tag) {
   return gt < 0 ? s.length : gt + 1;
 }
 
-/** Works on a latin1 string so every byte stays one code unit: the rule only looks at ASCII. */
+/** Works on a latin1 string so every byte stays one code unit: the rule only looks at ASCII.
+ *  Jumps between `<` and `@` and copies whole chunks: building the result one character at a
+ *  time was ~120x slower on Node 22 (8 ms per 7 KB page), which made a 260k-page tree take hours. */
 export function shieldEmailLike(html) {
   const lower = html.toLowerCase();
-  let out = '', i = 0;
-  while (i < html.length) {
-    const c = html[i];
-    if (c === '<') {
+  const re = /[<@]/g;
+  const parts = [];
+  let last = 0, m;
+  while ((m = re.exec(html)) !== null) {
+    const i = m.index;
+    if (html[i] === '<') {
       const raw = lower.startsWith('<script', i) ? 'script' : lower.startsWith('<style', i) ? 'style' : '';
-      if (raw) { const stop = rawTextEnd(html, lower, i + 1, raw); out += html.slice(i, stop); i = stop; continue; }
+      if (raw) re.lastIndex = rawTextEnd(html, lower, i + 1, raw);
+      continue;
     }
-    out += (c === '@' && addressShapedAt(html, i)) ? '&#64;' : c;
-    i++;
+    if (addressShapedAt(html, i)) { parts.push(html.slice(last, i), '&#64;'); last = i + 1; }
   }
-  return out;
+  if (last === 0) return html;
+  parts.push(html.slice(last));
+  return parts.join('');
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
