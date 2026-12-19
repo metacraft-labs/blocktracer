@@ -49,6 +49,8 @@ import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
 import { costVectorForRow, executionsForRow } from './lib/producer-facts.mjs';
 import { classify, storeBasePath, bodyUrl, HASH_BYTES } from './backfill-bodies.mjs';
+import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
+  from './lib/aztec-network-config.mjs';
 
 export class HistoryRefused extends Error {
   constructor(msg) { super(msg); this.name = 'HistoryRefused'; }
@@ -290,11 +292,15 @@ async function cli(argv) {
   };
   let storeBase = arg('store-base', '');
   if (!storeBase) {
-    const ref = arg('config', 'https://raw.githubusercontent.com/AztecProtocol/networks/main/network_config.json');
+    const ref = arg('config', PINNED_NETWORK_CONFIG);
     const network = arg('network', '');
-    const cfg = /^https?:/.test(ref) ? await (await fetch(ref)).json()
-      : JSON.parse(readFileSync(ref, 'utf8'));
-    storeBase = cfg?.[network]?.txCollectionFileStoreUrls?.[0] ?? '';
+    try {
+      storeBase = storeBases(await readNetworkConfig(ref), network,
+        { allowHosts: allowStoreHostsFromArgv(process.argv.slice(2)) })[0] ?? '';
+    } catch (e) {
+      console.error(`refusing: ${ref}: ${e.message}`);
+      return 1;
+    }
     if (!storeBase) {
       console.error(`refusing: ${ref} declares no txCollectionFileStoreUrls for "${network}"`);
       return 1;
@@ -304,7 +310,7 @@ async function cli(argv) {
   const fetchBody = async (txHash) => {
     try {
       const r = await fetch(bodyUrl(storeBase, basePath, txHash),
-                            { headers: { range: `bytes=0-${HASH_BYTES - 1}` } });
+                            { headers: { range: `bytes=0-${HASH_BYTES - 1}` }, redirect: 'error' });
       const bytes = new Uint8Array(await r.arrayBuffer());
       return { status: r.status === 206 ? 200 : r.status, bytes };
     } catch { return { status: 0, bytes: null }; }

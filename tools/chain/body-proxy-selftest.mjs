@@ -39,7 +39,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { startBodyProxy, nodeBodyPublicCalls, TX_BY_HASH } from './lib/body-proxy.mjs';
+import { startBodyProxy, nodeBodyPublicCalls, TX_BY_HASH, PROXY_KEEP_ALIVE_MS }
+  from './lib/body-proxy.mjs';
 import { bareHash } from './backfill-bodies.mjs';
 
 const argv = process.argv.slice(2);
@@ -183,6 +184,17 @@ try {
     storeBase: storeUrl, storeBasePath: 'aztec-1-1-0xdeadbeef',
     bodyDir: join(dir, 'bodies'), rps: 0, attempts: 2,
   });
+
+  test('keep-alive outlives a replay\'s idle gap between rounds (no ECONNRESET on reuse)');
+  {
+    const r = await post(proxy.url, [{ jsonrpc: '2.0', id: 1, method: 'node_getBlockNumber',
+      params: [] }], true);
+    const t = Number((/timeout=(\d+)/.exec(r.headers.get('keep-alive') ?? '') ?? [])[1]);
+    await r.text();
+    ck(`the proxy advertises keep-alive timeout=${t} s, longer than a 30 s round gap`,
+       t >= 60 && t === PROXY_KEEP_ALIVE_MS / 1000);
+    upstream.log.length = 0;   // the probe was forwarded; the body-half cases below count from zero
+  }
 
   // ── 1. the body half ──────────────────────────────────────────────────────────────────
 
@@ -403,7 +415,7 @@ try {
   await rm(dir, { recursive: true, force: true });
 }
 
-expectCount(38);
+expectCount(39);
 console.error(failed === 0
   ? '\nPASS — the seam serves bodies, refuses misses, forwards the rest and stops when banned'
   : `\nFAIL — ${failed} assertion(s)`);

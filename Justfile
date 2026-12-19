@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY suites — 122 + 18 + 19 + 24 + 24 + 57 + 270 + 33 + 162 + 53 + 118 + 221 + 83 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 56 + 25 + 15 + 34 + 115 + 15 = 1734 counted assertions —
+# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 276 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 159 + 47 + 15 + 36 + 24 + 134 + 25 + 15 + 34 + 138 + 23 + 9 = 2014 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -419,6 +419,13 @@ test-runquota-bridge:
 # producer regression. Three of the five chain columns are sound; those two are
 # recorded rather than trusted.
 #
+# AND A FIGURE IS ONE CHAIN'S. Sui and Aptos are both Move, and a figure pooled
+# over them is an average neither has. `Y-ONE-CHAIN` refuses a reading keyed by
+# no chain, by several, by a family, VM or recorder token the producers
+# declare (`move`, `sui-move`), or by a key no producer declares as a chain's. The control pools an accepted Sui reading and an
+# accepted Aptos stand-in under a planted `move` pin, and that rule alone
+# refuses it; Aptos, with no reading yet, is reported as having no figure.
+#
 # THEY WERE REFERENCED BY NOTHING. Not by `just test`, not by any CI job, not
 # by `ci-coverage.sh` — whose enumeration covers `ci/test/*.sh` and
 # `client/Justfile`'s aggregate and reaches nothing under `tools/`. That is the
@@ -580,6 +587,7 @@ chain-selftest:
     bash tools/chain/watch-chain-selftest.sh
     node tools/chain/calltrace-fold-selftest.mjs
     node tools/chain/backfill-bodies-selftest.mjs
+    node tools/chain/aztec-network-config-selftest.mjs
     node tools/chain/refusal-selftest.mjs
     node tools/chain/coverage-contiguity-selftest.mjs
     node tools/chain/identifier-encoding-selftest.mjs
@@ -648,8 +656,9 @@ chain-selftest:
     # unit price in octas with the storage refund signed, the sponsored fee payer, the
     # entry-function payload), the CLI's own mismatch sentence read back into the one
     # fact that differed, rows carrying their ledger version with the protocol's
-    # transactions as system transactions, and the REST transcript. Rows with a
-    # recording need a container and are exercised by `just aptos-capture`.
+    # transactions as system transactions, and the REST transcript; and the endpoint-
+    # horizon probe's ladder, answer classification, age search and tolerance rule. Rows
+    # with a recording need a container and are exercised by `just aptos-capture`.
     node tools/chain/aptos-producer-selftest.mjs
     # Offline and toolchain-free: Recorder-Solana CXP-SOL-5's accounting (four populations,
     # divergent and unchecked counted against the yield, T2 read from the listings) and
@@ -674,6 +683,11 @@ chain-selftest:
     # Offline: the follower re-checks its block record at finality and replaces a block a
     # reorg replaced, with its rows re-decided (lib/finality.mjs).
     node tools/chain/follower-finality-selftest.mjs
+    # Offline and toolchain-free: Recorder-EVM CXP-EVM-1's declared instance set and
+    # each instance's identity (CAIP-2, currency, block time, finality), each arm beside
+    # its control — an undeclared id refused, a planted protocol-constant block time on
+    # the rollup caught.
+    node tools/chain/eth-producer-facts-selftest.mjs
 
 # ── RECORD the one container a current reader can open ─────────────────────
 #
@@ -2075,6 +2089,30 @@ journeys-aptos APTOS_TREE=".aptos-capture/tree":
 sui-horizon *ARGS:
     node tools/chain/sui-horizon-probe.mjs {{ARGS}}
 
+# How far back does each Aptos REST endpoint (the public fullnode, the public API host,
+# the keyless archive) serve the state a replay reads at V−1, and is that still what the
+# committed reading says? tools/chain/aptos-horizon-probe.mjs maps a ladder of ages
+# (1 h … 2 y, and version 1,000,000) to versions against the archive, asks each endpoint
+# for state there, brackets each endpoint's self-reported oldest version, and requires a
+# version past the head to be refused. Exit 1 names a rung inside the window that stopped
+# being served, or a window that shrank by more than 5%. `--record` re-takes
+# tools/chain/measurements/aptos-endpoint-horizon.json. Needs the network (~80 paced
+# requests), so it is not in `chain-selftest`; its verdict logic is.
+aptos-horizon *ARGS:
+    node tools/chain/aptos-horizon-probe.mjs {{ARGS}}
+
+# Aptos mainnet's five yield windows: chosen by the rule in tools/chain/lib/aptos-windows.mjs
+# (four fractions of the chain's elapsed time and one day back, ten blocks each), counted
+# against the keyless archive (user / system / other transactions and the distinct entry
+# modules), and the archive's anonymous rate limit read over one window's fetch set and
+# over the committed capture transcript's replay reads. Writes
+# tools/chain/measurements/aptos-yield-windows.json after every phase; `--resume` finishes a
+# phase a rate limit stopped without re-selecting the windows. Needs the network, so it is
+# not in `chain-selftest`; the selection rule and the committed pin are
+# (`aptos-producer-selftest.mjs` §9).
+aptos-yield-windows *ARGS:
+    node tools/chain/aptos-yield-windows.mjs {{ARGS}}
+
 # Publish a generated tree into a local object-store directory (M8 delta publisher).
 # Idempotent + resumable: re-run to upload only new objects and flip current.json.
 # SIGTERM releases the publisher's held lease (Publishing-And-Caching §2.5),
@@ -2687,6 +2725,15 @@ byte-identity REF:
 
 byte-identity-mutant REF:
     tools/chain/byte-identity.sh --ref {{REF}} --mutant
+
+# CPC-7's verification, RE-BASED across the `@2` -> `@3` snapshot-token bump: the BEFORE
+# build reads each capture as REF committed it (the pre-bump build refuses `@3` and writes
+# nothing), after proving the two inputs differ in `format` alone, and the mutant control
+# runs. REF must be a PRE-bump commit (it writes `@2`); the script refuses otherwise, and
+# refuses by name on any missing tool or generated container. Heavy, like the two above:
+# run it on a capable host, at the next full re-run of the producers.
+byte-identity-cpc7 REF:
+    tools/chain/byte-identity-cpc7.sh --ref {{REF}}
 
 # ── Flow mainnet (Chain-Delivery DEL-6) ─────────────────────────────────────────
 #

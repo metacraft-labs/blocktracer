@@ -34,6 +34,16 @@
 // serves DIR on loopback in replay mode and reaches no network at all — a request it does
 // not hold fails the run. The aptos CLI and the recorder both read through the same URL.
 //
+// FETCH-ONLY (`--fetch-only --record ROOT`) is the network half of a capture on its own: for
+// each window (the pinned Aptos windows of `yield-method.json` by default, or `--from
+// --to`) it records into `ROOT/<from>-<to>/` every answer the capture will later ask for,
+// running `aptos move replay` WITHOUT `--trace` through the paced record proxy and then
+// asking for the modules and registries the recorder and the source provider will read
+// (`lib/aptos-fetch.mjs`). It writes no trace, no recording and no tree; the capture then
+// runs offline with `--transcript ROOT/<from>-<to>`. `--no-replay` reads the ledger and the
+// blocks only. Before each transaction it reads the free space under `--free-path` (default
+// ROOT) and stops cleanly below `--min-free-gb` (default 80).
+//
 // Work layout, resumable: `<work>/replay/<version>/` (the replay's trace and each entered
 // module's `.mv` and `.mv.masm`, shared by reruns), `<work>/rec/<version>/{capture/,
 // run.log, done.json}`.
@@ -53,6 +63,9 @@ import { isUserTransaction } from './lib/aptos-producer-facts.mjs';
 import { resolveSources } from './lib/aptos-source.mjs';
 import { pruneTranscript, startTranscriptServer } from './aptos-rest-transcript.mjs';
 import {
+  ARCHIVE, TRANSIENT_CLI, aptosReplayRunner, fetchWindow, freeBytesAt,
+} from './lib/aptos-fetch.mjs';
+import {
   ACQUISITION_FORMAT, NO_TRACE_EVENTS, REPLAY_MISMATCH, TRACE_TOO_LARGE,
 } from './produce-aptos-snapshot.mjs';
 
@@ -62,7 +75,10 @@ const USAGE = `usage: capture-aptos-range.mjs --recorder PATH --recorder-commit 
          --from N --to M [--node mainnet|URL] [--max N]
          [--work DIR] [--out DIR] [--ct-print PATH] [--positions-reader PATH]
          [--fixed-time ISO] [--transcript DIR [--prune-transcript] | --record DIR]
-         [--fresh] [--plan]`;
+         [--rate-per-min N] [--fresh] [--plan]
+       capture-aptos-range.mjs --fetch-only --record ROOT [--aptos PATH | --no-replay]
+         [--from N --to M] [--node URL] [--work DIR] [--rate-per-min N]
+         [--max-wait-min N] [--min-free-gb N] [--free-path DIR]`;
 
 function parse(argv) {
   const v = new Map();
@@ -71,7 +87,10 @@ function parse(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) throw new Error(`unexpected argument '${a}'\n${USAGE}`);
     const name = a.slice(2);
-    if (['fresh', 'plan', 'help', 'prune-transcript'].includes(name)) { f.add(name); continue; }
+    if (['fresh', 'plan', 'help', 'prune-transcript', 'fetch-only', 'no-replay'].includes(name)) {
+      f.add(name);
+      continue;
+    }
     if (argv[i + 1] === undefined) throw new Error(`--${name} needs a value`);
     v.set(name, argv[++i]);
   }
@@ -107,9 +126,61 @@ async function instructionsIn(trace) {
   return n;
 }
 
+/** The pinned Aptos mainnet windows, as `yield-method.json` states them. */
+function pinnedWindows() {
+  const method = JSON.parse(readFileSync(join(HERE, 'yield-method.json'), 'utf8'));
+  const w = method.pinned?.['aptos-mainnet']?.windows;
+  if (!Array.isArray(w) || w.length === 0) throw new Error('yield-method.json pins no aptos-mainnet windows');
+  return w.map(([lo, hi]) => [Number(lo), Number(hi)]);
+}
+
+/** `--fetch-only`: record every answer the capture will ask for, and nothing else. */
+async function fetchOnly(a) {
+  const root = a.get('record');
+  if (!root || a.get('transcript')) throw new Error(`--fetch-only needs --record ROOT and no --transcript\n${USAGE}`);
+  const noReplay = a.has('no-replay');
+  const aptos = a.get('aptos');
+  if (!noReplay && (!aptos || !existsSync(aptos))) {
+    throw new Error('--fetch-only runs `aptos move replay`: --aptos PATH (an existing file) is '
+      + 'required, or --no-replay');
+  }
+  const lo = int(a.get('from'), 'from');
+  const hi = int(a.get('to'), 'to');
+  if ((lo === undefined) !== (hi === undefined)) throw new Error('--from and --to go together');
+  const windows = lo === undefined ? pinnedWindows() : [[lo, hi]];
+  const minFreeGb = Number(a.get('min-free-gb', '80'));
+  const rate = Number(a.get('rate-per-min', '30'));
+  const maxWaitMin = Number(a.get('max-wait-min', '30'));
+  for (const [n, v] of [['min-free-gb', minFreeGb], ['rate-per-min', rate], ['max-wait-min', maxWaitMin]]) {
+    if (!(v >= 0) || (n === 'rate-per-min' && !(v > 0))) throw new Error(`--${n} must be a positive number`);
+  }
+  const rootAbs = resolve(root);
+  mkdirSync(rootAbs, { recursive: true });
+  const work = resolve(a.get('work', join(rootAbs, '..', 'work')));
+  const upstream = restBaseFor(a.get('node', ARCHIVE));
+  const log = (m) => console.error(`${new Date().toISOString()} ${m}`);
+  for (const window of windows) {
+    log(`window ${window.join('-')}: fetching from ${upstream} into ${join(rootAbs, window.join('-'))}`);
+    const r = await fetchWindow({
+      window, root: rootAbs, upstream, noReplay, log,
+      runReplay: noReplay ? null : aptosReplayRunner(resolve(aptos), work),
+      freeBytes: freeBytesAt(resolve(a.get('free-path', rootAbs))),
+      minFreeBytes: minFreeGb * 1e9,
+      proxyOptions: { ratePerMinute: rate, retry: { maxWaitMs: maxWaitMin * 60_000 } },
+    });
+    console.log(JSON.stringify(r));
+    if (r.stopped) {
+      log(`stopped: ${r.stopped}. Everything fetched so far is kept; rerun to continue.`);
+      process.exitCode = 75;
+      return;
+    }
+  }
+}
+
 async function main(argv) {
   const a = parse(argv);
   if (a.has('help')) { console.log(USAGE); return; }
+  if (a.has('fetch-only')) { await fetchOnly(a); return; }
   const recorder = a.get('recorder');
   const recorderCommit = a.get('recorder-commit');
   const aptos = a.get('aptos');
@@ -125,9 +196,9 @@ async function main(argv) {
   const transcript = transcriptDir
     ? await startTranscriptServer({ mode: a.get('transcript') ? 'replay' : 'record',
                                     dir: resolve(transcriptDir), upstream,
-                                    // Slow enough that the public node's anonymous limit is
-                                    // rarely reached; each 429 costs a replay a retry.
-                                    minGapMs: 600,
+                                    // Paced below the anonymous limit; each 429 costs a
+                                    // replay a retry.
+                                    ratePerMinute: Number(a.get('rate-per-min', '30')),
                                     log: (m) => console.error(`transcript: ${m}`) })
     : null;
   const base = transcript ? transcript.url : upstream;
@@ -252,7 +323,7 @@ async function main(argv) {
       // every read the last attempt completed, so it gets further, and the replay is only
       // judged once a run completes without one. In replay mode nothing waits, so this never
       // fires there.
-      const TRANSIENT = /error sending request for url \(http:\/\/127\.0\.0\.1[^)]*\): (?:operation timed out|error sending request|connection closed)|Per anonymous IP rate limit exceeded/;
+      const TRANSIENT = TRANSIENT_CLI;
       for (let attempt = 1; code !== 0 && TRANSIENT.test(log) && attempt <= 8; attempt++) {
         console.error(`version ${version}: a state read timed out against the rate-limited `
           + `node (attempt ${attempt}); replaying again from the transcript so far`);

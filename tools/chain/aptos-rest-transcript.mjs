@@ -17,6 +17,7 @@
 //            answered 599 with a body naming it, and counted
 //
 //   node tools/chain/aptos-rest-transcript.mjs record --dir D --upstream URL [--port P]
+//        [--rate-per-min N] [--max-wait-ms MS]
 //   node tools/chain/aptos-rest-transcript.mjs replay --dir D [--port P]
 //
 // ── THE KEY ───────────────────────────────────────────────────────────────────────────
@@ -42,11 +43,23 @@
 //
 // ── WHAT IS KEPT ──────────────────────────────────────────────────────────────────────
 //
-// 2xx answers and 404s. A 404 from a state read at a version is a FACT — the resource did
-// not exist then — and the replay depends on hearing it again. A 429 or a 5xx is a fact
-// about the run and is never kept: in record mode a 429 is WAITED OUT and retried (the
-// public fullnode allows an anonymous IP 40,000 compute units per 300 s), so the client
-// behind the proxy never sees the rate limit, and requests are spaced by `--min-gap-ms`.
+// Every answer except a retryable failure. A 404 from a state read at a version is a FACT —
+// the resource did not exist then — and the replay depends on hearing it again; any other
+// 4xx is likewise the endpoint's answer to that request, recorded as-is. A 429, a 5xx or a
+// transport failure is a fact about the run and is never kept: record mode RETRIES it
+// (exponential backoff with full jitter, a `retry-after` honoured as a floor, the 429s and
+// the 5xx counted apart) until a per-request ceiling on the total wait, after which the
+// request FAILS LOUDLY with a 502 and is counted in `stats().failures`. Requests are paced
+// by a token bucket (`--rate-per-min`, default 30 — the archive's anonymous budget is
+// 40,000 compute units per 300 s), so the client behind the proxy sees a slow answer
+// rather than the rate limit.
+//
+// ── RESUMABLE ─────────────────────────────────────────────────────────────────────────
+//
+// Every answer is written as it arrives, atomically (a temporary file under `.partial/`,
+// renamed into place), so a run killed at any point leaves only whole records. A record
+// run started on a directory that already holds answers serves those locally and asks
+// the upstream only for what it lacks.
 //
 // ── WHAT IS NOT IMMUTABLE, AND IS MARKED ──────────────────────────────────────────────
 //
@@ -54,9 +67,11 @@
 // now; it is recorded like any other, and the manifest marks it `tipDependent`. So is every
 // response's `x-aptos-ledger-version` header, which no capture reads.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 
@@ -100,7 +115,7 @@ export function storeBody(dir, buf) {
   const name = createHash('sha256').update(buf).digest('hex');
   const p = join(dir, 'bodies', name);
   mkdirSync(join(dir, 'bodies'), { recursive: true });
-  if (!existsSync(p)) writeFileSync(p, `${encodeBody(buf)}\n`);
+  if (!existsSync(p)) writeFileAtomic(dir, p, `${encodeBody(buf)}\n`);
   return name;
 }
 
@@ -123,70 +138,162 @@ function loadDir(dir) {
   return calls;
 }
 
-/** Start the server; resolves to `{url, close, misses}` once it is listening. */
+/**
+ * A token-bucket pacer: at most `ratePerMinute` acquisitions per minute on average, and at
+ * most `burst` back to back. `acquire()` resolves when a token is available; callers are
+ * served in the order they asked. The archive's anonymous budget is 40,000 compute units
+ * per 300 s and names no per-request cost, so the default (30 a minute, burst 1) is set
+ * below the 33–36 a minute that was measured to draw a 429 about every fifty requests
+ * (`measurements/aptos-yield-windows.json`).
+ */
+export function createPacer({ ratePerMinute = 30, burst = 1, now = Date.now,
+                              sleepFn = sleep } = {}) {
+  if (!(ratePerMinute > 0)) throw new Error(`ratePerMinute must be positive, got ${ratePerMinute}`);
+  if (!(burst >= 1)) throw new Error(`burst must be at least 1, got ${burst}`);
+  const perMs = ratePerMinute / 60_000;
+  let tokens = burst;
+  let at = now();
+  let chain = Promise.resolve();
+  const take = async () => {
+    for (;;) {
+      const t = now();
+      tokens = Math.min(burst, tokens + (t - at) * perMs);
+      at = t;
+      if (tokens >= 1) { tokens -= 1; return; }
+      await sleepFn(Math.ceil((1 - tokens) / perMs));
+    }
+  };
+  return {
+    acquire() {
+      const run = chain.then(take);
+      chain = run.catch(() => {});
+      return run;
+    },
+  };
+}
+
+/**
+ * The wait before retry `attempt` (0-based) of one kind of failure: "full jitter"
+ * (https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/), a uniform
+ * draw from [0, min(capMs, baseMs · 2^attempt)), so that the ceiling grows and two clients
+ * that failed together do not retry together. A `retry-after` the server sent is a floor:
+ * the wait is never shorter than it.
+ */
+export function backoffDelay({ attempt, baseMs, capMs, random = Math.random, retryAfterMs = 0 }) {
+  const ceiling = Math.min(capMs, baseMs * 2 ** attempt);
+  return Math.max(Math.floor(random() * ceiling), retryAfterMs);
+}
+
+/** `retry-after` in milliseconds: delta-seconds or an HTTP date (RFC 9110 §10.2.3); else 0. */
+export function retryAfterMs(value, now = Date.now()) {
+  if (value === null || value === undefined || value === '') return 0;
+  if (/^\d+$/.test(String(value).trim())) return Number(value) * 1000;
+  const t = Date.parse(value);
+  return Number.isFinite(t) ? Math.max(0, t - now) : 0;
+}
+
+/** Write a file so a reader never sees half of it: a temporary file beside it, renamed. */
+export function writeFileAtomic(dir, path, data) {
+  const partial = join(dir, '.partial');
+  mkdirSync(partial, { recursive: true });
+  const tmp = join(partial, `${process.pid}.${randomBytes(6).toString('hex')}`);
+  writeFileSync(tmp, data);
+  renameSync(tmp, path);
+}
+
+/** The default retry policy of record mode; see `startTranscriptServer`. */
+export const DEFAULT_RETRY = Object.freeze({
+  baseMs: 5_000, capMs: 300_000, maxWaitMs: 1_800_000, maxAttempts: 64, backoff: true,
+});
+
+/**
+ * Start the server; resolves to `{url, close, misses, stats, idle}` once it is listening.
+ *
+ * Record mode asks the upstream ONE REQUEST AT A TIME, each one first taking a token from
+ * the pacer (`ratePerMinute`, `burst`; `pacing: false` turns it off). A 429, a 5xx and a
+ * transport failure are retried after `backoffDelay` — each kind with its own attempt
+ * count and its own counter — and the retry holds the upstream gate while it waits: the
+ * limit is per IP, so when one request is told to wait, every request waits. Each retry
+ * takes a pacer token like any other request. A request that has waited `maxWaitMs` in
+ * all, or been tried `maxAttempts` times, FAILS LOUDLY: it is answered 502 naming the
+ * ceiling, logged, and counted in `stats().failures`, which a driver must check.
+ * `retry.backoff: false` retries at once, which exists only so a test can show what the
+ * backoff prevents. Any other status is an answer: it is passed through and kept.
+ */
 export async function startTranscriptServer({ mode, dir, upstream = null, port = 0,
-                                              minGapMs = 250, fetchImpl = fetch,
-                                              log = () => {} }) {
+                                              ratePerMinute = 30, burst = 1, pacing = true,
+                                              retry = {}, random = Math.random,
+                                              fetchImpl = fetch, log = () => {} }) {
   if (mode !== 'record' && mode !== 'replay') throw new Error('mode must be record or replay');
   if (mode === 'record' && !upstream) throw new Error('record mode needs --upstream');
+  const policy = { ...DEFAULT_RETRY, ...retry };
   mkdirSync(join(dir, 'calls'), { recursive: true });
   const calls = loadDir(dir);
   let misses = 0;
   const hits = new Set();
-  let upstreamRequests = 0;
-  let waited429 = 0;
-  // ONE upstream request at a time, spaced: the rate limit is per IP and per window, and a
-  // burst that trips it costs a whole window of waiting.
+  const stats = { upstreamRequests: 0, rateLimited: 0, serverErrors: 0, transportErrors: 0,
+                  failures: 0, waitedMs: 0, waits: [] };
+  const pacer = pacing ? createPacer({ ratePerMinute, burst }) : null;
+  // ONE upstream request at a time: the rate limit is per IP and per window, and a burst
+  // that trips it costs a whole window of waiting.
   let gate = Promise.resolve();
-  let last = 0;
-  const throttled = (fn) => {
-    const run = gate.then(async () => {
-      const gap = last + minGapMs - Date.now();
-      if (gap > 0) await sleep(gap);
-      try { return await fn(); } finally { last = Date.now(); }
-    });
+  const exclusive = (fn) => {
+    const run = gate.then(fn);
     gate = run.catch(() => {});
     return run;
   };
-  const askUpstream = async (method, path, accept, contentType, body) => {
-    for (let attempt = 0; ; attempt++) {
-      let res;
-      let buf;
+  // A request already on its way upstream is not asked twice. The aptos CLI gives up on a
+  // request after a few seconds and the driver runs it again; the rerun's identical read
+  // joins the one still waiting instead of spending a second unit of the budget on it.
+  const inflight = new Map();
+  const askUpstream = (method, path, accept, contentType, body) => exclusive(async () => {
+    const attempts = { 429: 0, '5xx': 0, transport: 0 };
+    let waited = 0;
+    for (let tries = 1; ; tries++) {
+      if (pacer) await pacer.acquire();
+      let res = null;
+      let buf = null;
+      let failure = null;
       try {
-        res = await throttled(() => {
-          upstreamRequests++;
-          return fetchImpl(`${upstream.replace(/\/$/, '')}${path}`, {
-            method,
-            headers: { ...(accept ? { accept } : {}),
-                       ...(contentType ? { 'content-type': contentType } : {}) },
-            body: method === 'GET' || method === 'HEAD' ? undefined : body,
-          });
+        stats.upstreamRequests++;
+        res = await fetchImpl(`${upstream.replace(/\/$/, '')}${path}`, {
+          method,
+          headers: { ...(accept ? { accept } : {}),
+                     ...(contentType ? { 'content-type': contentType } : {}) },
+          body: method === 'GET' || method === 'HEAD' ? undefined : body,
         });
         buf = Buffer.from(await res.arrayBuffer());
       } catch (e) {
-        // A transport failure (reset, TLS, timeout) says nothing about the chain. It is
-        // retried like a 5xx; passing it through would hand the replay a failed state
-        // read, which `aptos move replay` turns into a STORAGE_ERROR and a false
-        // divergence — measured, on version 7881330401, before this retry existed.
-        if (attempt < 20) {
-          log(`upstream transport failure on ${method} ${path}: ${e.message}; retrying`);
-          await sleep(5_000 * (attempt + 1));
-          continue;
-        }
-        throw e;
+        failure = e;
       }
-      if ((res.status === 429 || res.status >= 500) && attempt < 20) {
-        const ra = Number(res.headers.get('retry-after'));
-        const wait = res.status === 429 ? (Number.isFinite(ra) && ra > 0 ? ra * 1000 : 30_000)
-          : 5_000 * (attempt + 1);
-        if (res.status === 429) waited429++;
-        log(`upstream ${res.status} on ${method} ${path}; waiting ${wait} ms (attempt ${attempt + 1})`);
-        await sleep(wait);
-        continue;
+      // A transport failure (reset, TLS, timeout) says nothing about the chain, and
+      // passing it through would hand the replay a failed state read, which
+      // `aptos move replay` turns into a STORAGE_ERROR and a false divergence — measured on
+      // version 7881330401. It is retried like a 5xx.
+      const kind = failure ? 'transport'
+        : res.status === 429 ? '429' : res.status >= 500 ? '5xx' : null;
+      if (kind === null) return { status: res.status, headers: keptHeaders(res.headers), body: buf };
+      if (kind === '429') stats.rateLimited++;
+      else if (kind === '5xx') stats.serverErrors++;
+      else stats.transportErrors++;
+      const what = failure ? `transport failure (${failure.message})` : `${res.status}`;
+      const floor = res ? retryAfterMs(res.headers.get('retry-after')) : 0;
+      const wait = policy.backoff
+        ? backoffDelay({ attempt: attempts[kind]++, baseMs: policy.baseMs,
+                         capMs: policy.capMs, random, retryAfterMs: floor })
+        : 0;
+      if (tries >= policy.maxAttempts || waited + wait > policy.maxWaitMs) {
+        throw new Error(`GAVE UP on ${method} ${path} after ${tries} attempt(s) and `
+          + `${waited} ms of waiting (ceiling ${policy.maxWaitMs} ms, ${policy.maxAttempts} `
+          + `attempts); last answer: ${what}`);
       }
-      return { status: res.status, headers: keptHeaders(res.headers), body: buf };
+      log(`upstream ${what} on ${method} ${path}; waiting ${wait} ms (attempt ${tries})`);
+      stats.waits.push({ kind, ms: wait });
+      waited += wait;
+      stats.waitedMs += wait;
+      if (wait > 0) await sleep(wait);
     }
-  };
+  });
 
   const server = createServer((req, res) => {
     const chunks = [];
@@ -217,25 +324,40 @@ export async function startTranscriptServer({ mode, dir, upstream = null, port =
         return;
       }
       try {
-        const up = await askUpstream(method, path, accept, req.headers['content-type'], body);
-        // Kept: answers that are facts about the chain (see the header).
-        if ((up.status >= 200 && up.status < 300) || up.status === 404) {
-          const rec = {
-            key,
-            request: { method, path, accept, bodySha256: bodySha,
-                       ...(body.length > 0 ? { body: body.toString('base64') } : {}) },
-            tipDependent: isTipDependent(path),
-            status: up.status,
-            headers: up.headers,
-            // CONTENT-ADDRESSED: the body is stored once under its own SHA-256, because the
-            // same module is answered at every version a window's transactions read it at.
-            body: storeBody(dir, up.body),
-          };
-          writeFileSync(join(dir, 'calls', `${hint}.${key}.json`), `${JSON.stringify(rec)}\n`);
-          calls.set(key, rec);
-        } else {
-          log(`not kept: ${up.status} on ${method} ${path}: ${up.body.toString('utf8').slice(0, 300)}`);
+        let pending = inflight.get(key);
+        if (!pending) {
+          pending = askUpstream(method, path, accept, req.headers['content-type'], body)
+            .then((up) => {
+              // KEPT: every answer that is not a retryable failure. A 404 from a state read
+              // at a version is a FACT — the resource did not exist then — and so is any
+              // other 4xx: it is the endpoint's answer to that request, and the replay must
+              // hear it again. A 429 or a 5xx never reaches here (see `askUpstream`).
+              const rec = {
+                key,
+                request: { method, path, accept, bodySha256: bodySha,
+                           ...(body.length > 0 ? { body: body.toString('base64') } : {}) },
+                tipDependent: isTipDependent(path),
+                status: up.status,
+                headers: up.headers,
+                // CONTENT-ADDRESSED: the body is stored once under its own SHA-256, because
+                // the same module is answered at every version a window's transactions read
+                // it at.
+                body: storeBody(dir, up.body),
+              };
+              writeFileAtomic(dir, join(dir, 'calls', `${hint}.${key}.json`),
+                              `${JSON.stringify(rec)}\n`);
+              calls.set(key, rec);
+              return up;
+            })
+            // A FAILURE, counted once per upstream ask however many clients joined it: a
+            // GAVE UP, or an answer that could not be kept (a failed write). Either way the
+            // client is answered 502 and nothing is kept, so a driver must not treat the
+            // reads behind it as complete; `stats().failures` is what it checks.
+            .catch((e) => { stats.failures++; throw e; })
+            .finally(() => inflight.delete(key));
+          inflight.set(key, pending);
         }
+        const up = await pending;
         send(up.status, up.headers, up.body);
       } catch (e) {
         log(`upstream FAILED for ${method} ${path}: ${e.message}`);
@@ -249,10 +371,15 @@ export async function startTranscriptServer({ mode, dir, upstream = null, port =
     server.closeAllConnections?.();
     server.close(() => {
       if (mode === 'record') writeManifest(dir, upstream);
-      ok({ misses, calls: calls.size, upstreamRequests, waited429, hits });
+      ok({ misses, calls: calls.size, upstreamRequests: stats.upstreamRequests,
+           waited429: stats.rateLimited, hits, ...stats });
     });
   });
-  return { url, close, misses: () => misses };
+  // Resolves once no request is on its way upstream.
+  const idle = async () => { while (inflight.size > 0) await Promise.allSettled([...inflight.values()]); };
+  return { url, close, misses: () => misses, idle,
+           stats: () => ({ ...stats, calls: calls.size, inflight: inflight.size }),
+           has: (k) => calls.has(k), records: () => [...calls.values()] };
 }
 
 /**
@@ -292,9 +419,10 @@ export function writeManifest(dir, upstream) {
   // manifest counts them rather than hashing them twice.
   const b = join(dir, 'bodies');
   const bodies = existsSync(b) ? readdirSync(b).length : 0;
-  writeFileSync(join(dir, 'manifest.json'), `${JSON.stringify({ format: TRANSCRIPT_FORMAT,
+  writeFileAtomic(dir, join(dir, 'manifest.json'), `${JSON.stringify({ format: TRANSCRIPT_FORMAT,
     upstream, calls: rows.length, bodies,
     tipDependent: rows.filter((r) => r.tipDependent).length, files: rows }, null, 1)}\n`);
+  rmSync(join(dir, '.partial'), { recursive: true, force: true });
 }
 
 async function main(argv) {
@@ -302,11 +430,13 @@ async function main(argv) {
   const get = (n) => { const i = rest.indexOf(`--${n}`); return i === -1 ? undefined : rest[i + 1]; };
   const dir = get('dir');
   if (!dir) {
-    console.error('usage: record|replay --dir D [--upstream URL] [--port P] [--min-gap-ms MS]');
+    console.error('usage: record|replay --dir D [--upstream URL] [--port P] [--rate-per-min N] '
+      + '[--max-wait-ms MS]');
     process.exit(2);
   }
   const srv = await startTranscriptServer({ mode, dir, upstream: get('upstream'),
-    port: Number(get('port') ?? 0), minGapMs: Number(get('min-gap-ms') ?? 250),
+    port: Number(get('port') ?? 0), ratePerMinute: Number(get('rate-per-min') ?? 30),
+    retry: get('max-wait-ms') ? { maxWaitMs: Number(get('max-wait-ms')) } : {},
     log: (m) => console.error(m) });
   console.log(`listening ${srv.url}`);
   const stop = async () => {

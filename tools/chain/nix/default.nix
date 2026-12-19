@@ -251,6 +251,8 @@ let
       # The continuous site publisher's two tools (Chain-Data-Ingestion §6.2 ③⑤).
       test -f "$out/tools/chain/site-publish.mjs"
       test -f "$out/tools/chain/backfill-history.mjs"
+      # The pinned Aztec network config (lib/aztec-network-config.mjs reads it by path).
+      test -f "$out/tools/chain/vendor/aztec-networks/network_config.json"
       runHook postInstall
     '';
 

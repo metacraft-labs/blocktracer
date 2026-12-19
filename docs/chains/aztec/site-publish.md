@@ -173,10 +173,17 @@ then the site path withheld anything traceable only to the store, in three layer
 The follower still records `bodySource` (`node` | `store`) on every row, and every
 layer carries it through as provenance.
 
+**The terms gate is an allow-list of cleared sources.** `CLEARED_BODY_SOURCES`
+(`tools/chain/lib/refusal.mjs`) lists the node and the Aztec TxFileStore, each with the
+decision that cleared it; a row with no `bodySource` is the node's (recorded before the
+field existed). The delta publishes a row whose `bodySource` is any other value as
+`withheld-no-terms`, keeping only what the block supplies, and lists it in the manifest's
+`withheld`. A new source therefore publishes nothing until it is cleared and listed.
+
 | layer | where | guarantee now |
 |---|---|---|
 | L1 | ingest publish script (infra, `services/blocktracer-ingest/default.nix`) | Every capture is archived, whatever its `bodySource`; the archived row keeps the field. `withheldFromPublication` is gone from the observation record |
-| L2 | `site-publish.mjs delta` | Containers come only from the archive mirror, or from a sealed re-decided set's own directory (§5). A row is published as the follower recorded it, `bodySource` included. A history row sealed `withheld-no-terms` before the decision is published as `not-attempted` (`historic-range-not-replayed`) until a re-decided set replaces it |
+| L2 | `site-publish.mjs delta` | Containers come only from the archive mirror, or from a sealed re-decided set's own directory (§5). A row is published as the follower recorded it, `bodySource` included, when that source is cleared; a row from any other source is published as `withheld-no-terms`. A history row sealed `withheld-no-terms` before the decision is published as `not-attempted` (`historic-range-not-replayed`) until a re-decided set replaces it |
 | L3 | `site-publish.mjs audit`, before any write | Every `t/**` container and every traced overlay row of the chain in the **tree** must map to a transaction row in the follower's **own** `snapshot.json`, or in a sealed history the delta joined. Otherwise exit 65 and nothing is published. It still reads a different source from L2: the tree, against the inputs as they lie on disk |
 
 **Proof before shipping:**

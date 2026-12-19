@@ -224,6 +224,52 @@ proc blockRefsNewestFirst*(store: ObjectStore,
         "memo outside a whole-site export.")
     blockRefMemo[memoKey] = result
 
+# ── ONE WALK PER GENERATION, FOR THE CURSOR PAGES ───────────────────────────
+#
+# `blocksFrom` and `txsFrom` each asked for the list above and then checked
+# every row's parent with `parentHash in indexed` over a `seq` of the whole
+# chain, and skipped to their cell by scanning the list from the head. One page
+# was therefore O(chain), and a render that walks every page to exhaustion
+# (`staticRoutes`, and a render pack with `prevHead -1`) was O(chain²):
+# MEASURED on the aztec-testnet opening (110,841 blocks, 2026-12-16), the
+# enumeration ran ~2,500 heights a minute and wrote no page for over an hour.
+# The memo above was ON for the whole-site export but never for the pack.
+#
+# `blockWalk` is the list AND its hash set, built once and shared by reference,
+# so a page costs O(page): a binary search to its cell, a set lookup per parent.
+# It caches under exactly the gate and key `blockRefMemo` uses, because it is the
+# same fact (a sealed generation's block list) in a second shape.
+type
+  BlockWalk* = ref object
+    refs*: seq[BlockRef]          ## newest first, as `blockRefsNewestFirst`
+    hashes*: HashSet[string]      ## every hash in `refs`
+
+var blockWalkMemo: TableRef[string, BlockWalk] = nil
+
+proc blockWalk*(store: ObjectStore, session: ChainSession): BlockWalk =
+  let memoKey =
+    if blockRefMemo != nil: store.name & "\0" & session.chain & "\0" & session.generation
+    else: ""
+  if memoKey.len > 0 and blockWalkMemo != nil and blockWalkMemo.hasKey(memoKey):
+    return blockWalkMemo[memoKey]
+  result = BlockWalk(refs: blockRefsNewestFirst(store, session))
+  result.hashes = initHashSet[string](result.refs.len * 2)
+  for b in result.refs: result.hashes.incl b.hash
+  if memoKey.len > 0:
+    if blockWalkMemo == nil: blockWalkMemo = newTable[string, BlockWalk]()
+    blockWalkMemo[memoKey] = result   # bounded by `blockRefMemo`'s gate above
+
+proc firstAtOrBelow*(w: BlockWalk, top: int): int =
+  ## The index of the first ref whose height is `<= top` (`refs.len` if none).
+  ## `refs` is sorted by height, descending, so this is where a walk from the
+  ## head that skips `height > top` would start.
+  var lo = 0
+  var hi = w.refs.len
+  while lo < hi:
+    let mid = (lo + hi) div 2
+    if w.refs[mid].height > top: lo = mid + 1 else: hi = mid
+  lo
+
 proc canonicalHashAtHeight*(store: ObjectStore, session: ChainSession,
                             height: int): string =
   ## The hash this generation's height map gives for `height`, or `""`.

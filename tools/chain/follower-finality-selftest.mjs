@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // follower-finality-selftest.mjs — the follower re-checks its block record at finality and
-// replaces a block a reorg replaced (lib/finality.mjs; codetracer-pm issue
-// 2026-12-16-blocktracer-follower-keeps-blocks-a-reorg-replaced.md). Host-independent: the
-// node is a function over a canonical chain the test owns.
+// replaces a block a reorg replaced (lib/finality.mjs). Host-independent: the node is a
+// function over a canonical chain the test owns.
 
 import { reconcileFinalized } from './lib/finality.mjs';
 
@@ -135,6 +134,88 @@ test('a snapshot that predates the field starts at the finalized height, asking 
      && snap.finalityCheckedTo === 7 && calls.length === 0);
 }
 
+/** The case pass two exists for: T was replayed in orphaned block 6, and the canonical chain
+ *  holds it at `at` instead. `recordedAbove` says the record already holds that block (the tip
+ *  loop recorded it while T was still "seen", so it wrote no row). */
+function reinclusion({ at, finalized, recordedTo = 10 }) {
+  const T = h('T');
+  const canon = chain(1, 12, 'x');
+  withTxs(canon, at, [T]);
+  withTxs(canon, 6, [h('NEW0')]);
+  const recorded = recordOf(chain(1, recordedTo, 'o', 5))
+    .map((b) => (b.number >= 7 || (at === 5 ? false : b.number === 5) ? recordOf(canon)[b.number - 1] : b));
+  recorded[5].transactions = [T];                 // the orphaned 6 held T, and T was replayed there
+  if (at === 5) recorded[4].transactions = [];    // the orphaned 5 did not hold it
+  const snap = { blocks: recorded, transactions: [traced(T, 6)], finalityCheckedTo: 4 };
+  return { T, canon, snap, seen: new Set([T]) };
+}
+const rowsOf = (snap, t) => snap.transactions.filter((x) => x.txHash === t);
+
+test('re-included LOWER: T orphaned at 6, canonical at 5, both re-checked in one walk');
+{
+  const { T, canon, snap, seen } = reinclusion({ at: 5, finalized: 8 });
+  const r = await reconcileFinalized(snap, { finalized: 8, getBlock: node(canon).getBlock, seen });
+  const rows = rowsOf(snap, T);
+  ck('T keeps exactly one row, at its canonical height 5', rows.length === 1 && rows[0].blockNumber === 5);
+  ck('…recorded as re-included, and seen again', r.reincluded.some((x) => x.txHash === T && x.block === 5)
+     && seen.has(T));
+}
+
+test('re-included in a block the record already holds, above finality (9)');
+{
+  const { T, canon, snap, seen } = reinclusion({ at: 9, finalized: 8 });
+  const r = await reconcileFinalized(snap, { finalized: 8, getBlock: node(canon).getBlock, seen });
+  const rows = rowsOf(snap, T);
+  ck('T gets its row at 9, where the record places it', rows.length === 1 && rows[0].blockNumber === 9
+     && rows[0].txIndexInBlock === 0);
+  ck('CONTROL: the orphaned 6 still loses its row (it is dropped, not moved in place)',
+     r.droppedRows.some((d) => d.txHash === T));
+}
+
+test('a re-inclusion whose block cannot be fetched is kept and finished next tick');
+{
+  const { T, canon, snap, seen } = reinclusion({ at: 9, finalized: 8 });
+  const { getBlock: inner } = node(canon);
+  let down = true;
+  const getBlock = async (n, full) => (down && n === 9 ? { __err: 'timeout' } : inner(n, full));
+  await reconcileFinalized(snap, { finalized: 8, getBlock, seen });
+  ck('no row yet, and T is pending', rowsOf(snap, T).length === 0
+     && (snap.reinclusionPending ?? []).join() === T);
+  down = false;
+  const r2 = await reconcileFinalized(snap, { finalized: 8, getBlock, seen });
+  ck('the next call (nothing new finalized) writes it and clears the pending list',
+     rowsOf(snap, T).length === 1 && r2.reincluded.length === 1 && snap.reinclusionPending === undefined);
+}
+
+test('CONTROL: a transaction no recorded block lists stays forgotten for the backfill');
+{
+  const { T, canon, snap, seen } = reinclusion({ at: 11, finalized: 8, recordedTo: 10 });
+  const r = await reconcileFinalized(snap, { finalized: 8, getBlock: node(canon).getBlock, seen });
+  ck('no row and nothing pending: block 11 is not recorded yet, so the backfill will write it',
+     rowsOf(snap, T).length === 0 && !seen.has(T) && r.reinclusionPending.length === 0);
+}
+
+test('mutation: lib/finality.mjs without pass two loses the re-included transaction');
+{
+  const { readFileSync, writeFileSync, rmSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const lib = fileURLToPath(new URL('./lib/finality.mjs', import.meta.url));
+  const needle = 'await rowReincluded(snap, report, { getBlock, seen, log });';
+  const src = readFileSync(lib, 'utf8');
+  const mutant = lib.replace(/finality\.mjs$/, `.finality-mutant2-${process.pid}.mjs`);
+  let lost = false;
+  if (src.split(needle).length === 2) {
+    writeFileSync(mutant, src.replace(needle, ''));
+    try {
+      const m = await import(mutant);
+      const { T, canon, snap, seen } = reinclusion({ at: 5, finalized: 8 });
+      await m.reconcileFinalized(snap, { finalized: 8, getBlock: node(canon).getBlock, seen });
+      lost = rowsOf(snap, T).length === 0;
+    } finally { rmSync(mutant, { force: true }); }
+  }
+  ck('the mutant leaves T with no row (so the arms above bite)', lost);
+}
+
 test('mutation: lib/finality.mjs with its hash comparison disabled keeps the orphan');
 {
   // The SHIPPED SOURCE, one needle rewritten, imported from beside the original so its
@@ -159,7 +240,7 @@ test('mutation: lib/finality.mjs with its hash comparison disabled keeps the orp
   ck('the mutant replaces nothing and the orphaned blocks stay (so the arms above bite)', kept);
 }
 
-const EXPECTED = 15;
+const EXPECTED = 23;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
   console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`);
