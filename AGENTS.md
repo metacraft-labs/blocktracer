@@ -153,7 +153,7 @@ The chain-aware read layer lives in **`src/blocktracer_client.nim`** (the
 facade) plus `src/blocktracer_client/**` (private). It reads the published
 `/d/**` tree, pins a generation, resolves a transaction to a trace, parses and
 emits debug deep links, and resolves source bundles per code hash. Spec:
-[`../codetracer-specs/BlockTracer/Client-SDK.md`](../codetracer-specs/BlockTracer/Client-SDK.md).
+`Client-SDK.md`, in the private spec checkout configured for your workspace.
 
 **Two layers, one direction.** The Client SDK depends on the CodeTracer **Embed
 SDK** (`codetracer_embed`, in the `codetracer` repo) and never the reverse. The
@@ -909,10 +909,10 @@ explicitly: running jobs are lost and the queue is unchanged.
 `zahary`, who is in `super-admins`, so it can decrypt every service secret in
 the tree — including the R2 credential — and reaches `incus`/`virsh` without
 sudo and GARM through a `super-admins`-scoped passwordless `garm-admin` wrapper.
-`codetracer-specs/BlockTracer/Deployment-And-Operations.md` §6c says agents never
-hold production credentials; this host is a deliberate, operator-approved
-exception, written down so a future reader knows it was chosen and not
-overlooked.
+`Deployment-And-Operations.md` §6c, in the private spec checkout configured for
+your workspace, says agents never hold production credentials; this host is a
+deliberate, operator-approved exception, written down so a future reader knows
+it was chosen and not overlooked.
 
 ## 7. Private repositories in CI — the mechanism, and why nothing here uses it
 

@@ -8,7 +8,8 @@
 This file is read by every review sub-agent. It is read from disk, not pasted
 into prompts — the brief is input tokens, and an inline copy per iteration would
 be output tokens at three to five times the cost
-([visual-design-iteration.md](../../codetracer-specs/Methodologies/visual-design-iteration.md)).
+(`visual-design-iteration.md`, in the private spec checkout configured for your
+workspace).
 
 **If you are a review sub-agent, read §1–§3, then your view's block in §4, then
 the rubric §5 or §6 named by your view's register, then your assigned lens in §7
