@@ -352,7 +352,7 @@ test('§1 the facts module');
 
   ck('the declarations: slug `sui`, a Move recorder, version-addressed prestate',
      CHAIN_SLUG === 'sui' && RECORDER.id === 'sui-move' && PRESTATE_STRATEGY === 'version-addressed');
-  ck('digests are base58 and addresses hex — not base64 (codetracer-pm issue 2026-10-20)',
+  ck('digests are base58 and addresses hex — not base64',
      IDENTIFIER_ENCODING.transaction === 'base58' && IDENTIFIER_ENCODING.block === 'base58'
      && IDENTIFIER_ENCODING.address === 'hex');
   ck('the traced floor is defined by protocol version 38', MIN_TRACED_PROTOCOL === 38);
