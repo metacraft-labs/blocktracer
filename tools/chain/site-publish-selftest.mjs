@@ -571,6 +571,7 @@ test('a store-body row is published only after its bytes verify at publish');
       throw Object.assign(new Error('refused'), { outcome: 'hash-recomputation-failed' });
     }
   };
+  verify.pin = { repo: 'stub', rev: 'stub-rev', bodyStoreSha256: 'stub-sha' };
   const bodies = (files) => {
     const d = join(tmp, `bodies-${Math.random().toString(36).slice(2)}`);
     mkdirSync(d, { recursive: true });
@@ -600,6 +601,8 @@ test('a store-body row is published only after its bytes verify at publish');
   await publishDelta(out, dStore, { verify, readRetained: bodies({ [STORE]: GOOD[STORE] }) });
   ck('CONTROL: a retained body that verifies publishes the row',
      JSON.parse(readFileSync(join(out, 'snap', 'snapshot.json'), 'utf8')).transactions.some((t) => t.txHash === STORE));
+  ck('the delta records which verifier decided (its pin), in manifest.bodyVerifier',
+     JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8')).bodyVerifier?.rev === 'stub-rev');
   r = await refusal(dStore, { verify, readRetained: bodies({ [STORE]: GOOD[STORE_REFUSED] }) });
   ck('a retained body that is another transaction\'s is refused, and nothing is written',
      r.e instanceof BodyRecheckMissing && r.e.message.includes('hash-recomputation-failed') && !r.wrote);
@@ -1010,7 +1013,7 @@ rmSync(tmp, { recursive: true, force: true });
 // and, for the L6 `@3` hold, the join's `@3` -> `@4` exit with its control (+1), and two mutants
 // (+2): the settle removed (the writer gate must refuse) and settle and gate removed (the exit
 // arm must redden).
-const BASE_ARMS = 169;
+const BASE_ARMS = 170;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

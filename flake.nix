@@ -222,7 +222,7 @@
     # `238a3a5b` is an ANCESTOR of 9e9ba381fd, and 9e9ba381fd is an ancestor of
     # 6c28eb93, so both moves are linear.
     aztec-avm-runtime = {
-      url = "github:metacraft-labs/aztec-avm-runtime/0afa496b3715aec5588068344801b7447c43a084";
+      url = "github:metacraft-labs/aztec-avm-runtime/c53f4ee4417c9eca3534b754cd821435a52a179f";
       flake = false;
     };
     # THE HISTORICAL RUNTIME, AND IT IS PINNED SEPARATELY BECAUSE THE WIRE FORMAT

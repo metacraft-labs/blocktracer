@@ -1364,7 +1364,7 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 169 arms, host-independent: a stub node and body store on loopback, no network.
+        # 170 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
@@ -3950,12 +3950,17 @@ jobs:
           '
 
       - name: The publish gate verifies store bodies with the pinned runtime's own verifier
-        # 8 assertions, offline: the genuine body is stdlib's own transaction mock, built in
+        # 13 assertions, offline: the genuine body is stdlib's own transaction mock, built in
         # CHAIN_RUNTIME's node_modules (v6), and the store is a loopback `http.Server`. The
-        # subject is `txResultFromBody` at the pin, as `site-publish.mjs delta` calls it.
+        # subject is `txResultFromBody` at the pin, as `site-publish.mjs delta` calls it, and
+        # the pin itself: CHAIN_RUNTIME must match lib/runtime-pin.json (whose rev must be
+        # flake.lock's), and chain-runtime-historical, an older runtime, must be refused.
+        # Reads no secret and needs no token; the only fetch is the nix build of a public input.
         run: |
           set -euo pipefail
-          "${FOLLOWER_NODE}/bin/node" tools/chain/body-recheck-selftest.mjs --runtime "${CHAIN_RUNTIME}"
+          histo="$(nix build .#chain-runtime-historical -L --no-link --print-out-paths)"
+          "${FOLLOWER_NODE}/bin/node" tools/chain/body-recheck-selftest.mjs \
+            --runtime "${CHAIN_RUNTIME}" --stale-runtime "${histo}"
 
       - name: The historic-replay seam's own suite, against the runtime this job built
         # 32 assertions, offline: the transaction file store and the node are two

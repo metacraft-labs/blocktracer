@@ -253,6 +253,8 @@ let
       test -f "$out/tools/chain/backfill-history.mjs"
       # The pinned Aztec network config (lib/aztec-network-config.mjs reads it by path).
       test -f "$out/tools/chain/vendor/aztec-networks/network_config.json"
+      # The runtime pin the publish gate checks a --runtime against (lib/body-recheck.mjs).
+      test -f "$out/tools/chain/lib/runtime-pin.json"
       runHook postInstall
     '';
 

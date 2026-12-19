@@ -3,25 +3,30 @@
 // pinned runtime's `txResultFromBody`. A stub verifier is used by site-publish-selftest for the
 // wiring; here the subject is the verifier's verdict on real bytes.
 //
-//   node tools/chain/body-recheck-selftest.mjs --runtime <path-to-aztec-avm-runtime>
+//   node tools/chain/body-recheck-selftest.mjs --runtime <pinned runtime> --stale-runtime <older runtime>
+//
+// --runtime is the runtime flake.lock pins (chain-runtime); --stale-runtime is one from before the
+// payload-binding fix (aztec-avm-runtime 83f7d041), e.g. chain-runtime-historical, which the gate
+// must refuse by name before importing anything from it.
 //
 // The genuine body is stdlib's own transaction mock (public calls, teardown, bound calldata), built
 // in the runtime's node_modules, so the suite needs no network: the store fetch is a stub on loopback.
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
 import { createServer } from 'node:http';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 
 import { assertStoreBodiesVerify, loadRuntimeVerifier, retainedBodyReader, storeBodyFetcher,
-  BodyRecheckMissing } from './lib/body-recheck.mjs';
+  BodyRecheckMissing, RUNTIME_PIN, RuntimeNotPinned, assertPinnedRuntime } from './lib/body-recheck.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (n, d) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i + 1] : d; };
 const runtime = resolve(arg('runtime', process.env.AVM_RUNTIME ?? ''));
-if (!runtime || !existsSync(join(runtime, 'replay/tools/body_store.mjs'))) {
-  console.error('body-recheck-selftest: --runtime <path-to-aztec-avm-runtime> is required (with '
-    + 'replay/node_modules installed): the verifier under test lives there.');
+const stale = arg('stale-runtime', '') ? resolve(arg('stale-runtime', '')) : '';
+if (!runtime || !existsSync(join(runtime, 'replay/tools/body_store.mjs')) || !stale || !existsSync(stale)) {
+  console.error('body-recheck-selftest: --runtime <pinned runtime, with replay/node_modules> and '
+    + '--stale-runtime <a runtime from before 83f7d041> are both required.');
   process.exit(2);
 }
 
@@ -62,6 +67,40 @@ const outcome = async (rows, gate) => {
     return e instanceof BodyRecheckMissing ? e.message : `threw ${e}`;
   }
 };
+
+test('only the pinned runtime is used');
+{
+  const here = dirname(fileURLToPath(import.meta.url));
+  const lockRev = JSON.parse(readFileSync(join(here, '../../flake.lock'), 'utf8')).nodes['aztec-avm-runtime'].locked.rev;
+  ck(`the pin is flake.lock's aztec-avm-runtime rev (${lockRev})`, RUNTIME_PIN.rev === lockRev);
+  ck('vacuity: the pinned runtime is admitted and its identity recorded',
+     verify.pin?.rev === RUNTIME_PIN.rev && verify.pin?.bodyStoreSha256 === RUNTIME_PIN.files['replay/tools/body_store.mjs']);
+  const refused = async (dir) => { try { await loadRuntimeVerifier(dir); return null; } catch (e) { return e; } };
+  const e1 = await refused(stale);
+  ck('a runtime from before the payload-binding fix is refused by name, before any import',
+     e1 instanceof RuntimeNotPinned && e1.message.includes('replay/tools/body_store.mjs') && e1.message.includes(RUNTIME_PIN.rev));
+  // A copy of the pinned runtime's verifier files with ONE byte of body_store.mjs changed.
+  const fake = join(tmp, 'fake-runtime');
+  mkdirSync(join(fake, 'replay/tools'), { recursive: true });
+  const bs = readFileSync(join(runtime, 'replay/tools/body_store.mjs'));
+  writeFileSync(join(fake, 'replay/tools/body_store.mjs'), Buffer.concat([bs, Buffer.from('\n')]));
+  writeFileSync(join(fake, 'replay/package-lock.json'), readFileSync(join(runtime, 'replay/package-lock.json')));
+  const e2 = await refused(fake);
+  ck('a verifier one byte different from the pinned one is refused, naming the file and both digests',
+     e2 instanceof RuntimeNotPinned && e2.message.includes(RUNTIME_PIN.files['replay/tools/body_store.mjs']));
+  // The pinned files, but an imported package at a version the pinned lockfile does not name.
+  writeFileSync(join(fake, 'replay/tools/body_store.mjs'), bs);
+  for (const p of RUNTIME_PIN.packages) {
+    mkdirSync(join(fake, 'replay/node_modules', p), { recursive: true });
+    writeFileSync(join(fake, 'replay/node_modules', p, 'package.json'), readFileSync(join(runtime, 'replay/node_modules', p, 'package.json')));
+  }
+  let e3 = null; try { assertPinnedRuntime(fake); } catch (e) { e3 = e; }
+  const pj = join(fake, 'replay/node_modules', RUNTIME_PIN.packages[2], 'package.json');
+  writeFileSync(pj, JSON.stringify({ ...JSON.parse(readFileSync(pj, 'utf8')), version: '0.0.1' }));
+  let e4 = null; try { assertPinnedRuntime(fake); } catch (e) { e4 = e; }
+  ck('an installed package at a version the pinned lockfile does not name is refused (control: the right versions pass)',
+     e3 === null && e4 instanceof RuntimeNotPinned && e4.message.includes(RUNTIME_PIN.packages[2]));
+}
 
 test('the pinned verifier, on retained bytes');
 {
@@ -106,7 +145,7 @@ test('the pinned verifier, on bytes fetched from a store');
   await new Promise((r) => server.close(r));
 }
 
-const EXPECTED = 8;
+const EXPECTED = 13;
 if (asserted !== EXPECTED) {
   failed++;
   console.error(`\nASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`);
