@@ -15,6 +15,12 @@
 # publish  the opening tree to the production bucket exactly as rehearse.sh staging did,
 #          minus the seeding: production already holds the registry, the pointer and idx/hash.
 #          Pointer CAS from the generation production serves now; refuses if it is not v5.
+#          FIRST, before any credential is read: every row of the opening's snapshot decided
+#          from a store body is verified HERE by the pinned runtime's verifier
+#          (`site-publish.mjs verify-bodies`), and the tree must be that snapshot's generation.
+#          env: NODE (node binary), TOOLS (dir holding site-publish.mjs), RUNTIME (the pinned
+#          aztec-avm-runtime, chain-runtime), STORE_BASE (txCollectionFileStoreUrls[0]), and
+#          optional BODIES (space-separated dirs of retained <txHash>.bin bodies).
 # delete   D10: deletes exactly the keys in $W/v5-delete.txt, after checking its sha256
 #          against LIST_SHA256 and that production's pointer is already the opening
 #          generation. DeleteObjects in batches of 1000, 8 at a time. Any per-key error,
@@ -68,6 +74,16 @@ prepare)
   ;;
 publish)
   [[ -s "$W/idx-base.sha256" && -s "$W/scope-dropped.txt" ]] || { log "REFUSED: run prepare first"; exit 65; }
+  # Store bodies: verified now, by the pinned verifier, over the snapshot this tree was built from.
+  SNAP=$W/delta/snap
+  [[ -n "${NODE:-}" && -n "${TOOLS:-}" && -n "${RUNTIME:-}" && -n "${STORE_BASE:-}" ]] \
+    || { log "REFUSED: NODE, TOOLS, RUNTIME and STORE_BASE are required to verify store bodies"; exit 65; }
+  [[ "$OPENGEN" == "r$(sha256sum "$SNAP/snapshot.json" | cut -c1-12)" ]] \
+    || { log "REFUSED: the tree's generation $OPENGEN is not the one $SNAP/snapshot.json derives"; exit 65; }
+  BARGS=(); for d in ${BODIES:-}; do BARGS+=(--bodies "$d"); done
+  VB=$("$NODE" "$TOOLS/site-publish.mjs" verify-bodies --snapshot "$SNAP" --runtime "$RUNTIME" \
+       --store-base "$STORE_BASE" "${BARGS[@]}") || { log "REFUSED: store bodies did not verify (above)"; exit 65; }
+  log "store bodies verified: $VB"
   [[ "$(idxmeta)" == "$(cat "$W/idx-base.sha256")" ]] || { log "REFUSED: production's idx/hash/meta.json changed since prepare (another publish?); run prepare again"; exit 65; }
   BASEGEN=$(served)
   [[ "$BASEGEN" =~ ^r(testnet|aztec)0+1$ ]] || { log "REFUSED: production serves $BASEGEN, not the v5 generation"; exit 65; }

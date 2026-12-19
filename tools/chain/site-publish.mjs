@@ -580,7 +580,35 @@ export async function main(argv) {
     if (r.problems.length) throw new TreeAuditFailed(r.problems);
     return 0;
   }
-  console.error('usage: site-publish.mjs delta|audit …');
+  if (cmd === 'verify-bodies') {
+    // The same check `delta` makes before it writes, over a delta that was ALREADY written: every
+    // row of SNAPDIR/snapshot.json decided from a store body must verify with the pinned
+    // runtime's verifier, from a retained copy (SNAPDIR/bodies, --bodies) or a store fetch.
+    // `cutover.sh publish` runs it on the opening's snapshot before anything is published.
+    if (!a.snapshot || typeof a.runtime !== 'string') {
+      console.error('usage: verify-bodies --snapshot SNAPDIR --runtime DIR [--bodies DIR]... [--store-base URL]');
+      return 2;
+    }
+    const snapPath = join(a.snapshot, 'snapshot.json');
+    const snap = readJson(snapPath);
+    let fetchBody = null;
+    if (typeof a['store-base'] === 'string') {
+      const why = storeUrlRefusal(a['store-base']);
+      if (why) { console.error(`site-publish: --store-base refused: ${why}`); return 2; }
+      const p = snap.provenance ?? {};
+      fetchBody = storeBodyFetcher(a['store-base'],
+        `aztec-${p.l1ChainId}-${p.rollupVersion}-${String(p.rollupAddress).toLowerCase()}`);
+    }
+    const verify = await loadRuntimeVerifier(a.runtime);   // refuses a runtime that is not the pin
+    const verified = await assertStoreBodiesVerify(snap.transactions ?? [], {
+      verify,
+      readRetained: retainedBodyReader([join(a.snapshot, 'bodies'), ...repeated(rest, '--bodies')]),
+      fetchBody });
+    console.log(JSON.stringify({ verified, rows: (snap.transactions ?? []).length, verifier: verify.pin,
+      snapshotSha256: createHash('sha256').update(readFileSync(snapPath)).digest('hex') }));
+    return 0;
+  }
+  console.error('usage: site-publish.mjs delta|audit|verify-bodies …');
   return 2;
 }
 

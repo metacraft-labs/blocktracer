@@ -3962,6 +3962,20 @@ jobs:
           "${FOLLOWER_NODE}/bin/node" tools/chain/body-recheck-selftest.mjs \
             --runtime "${CHAIN_RUNTIME}" --stale-runtime "${histo}"
 
+      - name: The opening cutover's own gates (rollback, and the pre-publish store-body check)
+        # Both offline: a python http.server on loopback is the origin, a stub stands in for the
+        # publisher or `aws`. The pre-publish suite (7 arms) runs `cutover.sh publish` with
+        # CHAIN_RUNTIME (must pass the pin) and chain-runtime-historical (must be refused).
+        # python3/jq/curl come from THIS flake's pinned nixpkgs (--inputs-from .), not the
+        # registry. Reads no secret and needs no token.
+        run: |
+          set -euo pipefail
+          histo="$(nix build .#chain-runtime-historical -L --no-link --print-out-paths)"
+          nix shell --inputs-from . nixpkgs#python3 nixpkgs#jq nixpkgs#curl -c \
+            bash tools/chain/opening/cutover-rollback-selftest.sh
+          NODE="${FOLLOWER_NODE}/bin/node" nix shell --inputs-from . nixpkgs#python3 nixpkgs#jq nixpkgs#curl -c \
+            bash tools/chain/opening/cutover-prepublish-selftest.sh "${CHAIN_RUNTIME}" "${histo}"
+
       - name: The historic-replay seam's own suite, against the runtime this job built
         # 32 assertions, offline: the transaction file store and the node are two
         # `http.Server`s the suite starts itself, and the subject body is built
