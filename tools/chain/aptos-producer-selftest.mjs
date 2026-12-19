@@ -59,6 +59,9 @@
 //       module bytes that are not the built ones, yield no record; no sandbox means no source.
 //       Each accepted module's source map is a tree file the record names by path and SHA-256,
 //       a withheld module has none, and the tree check refuses a map missing or changed.
+//       A withheld module withholds only itself: its steps are published unpositioned while
+//       the row's verified modules keep their positions and bundles; a row whose every
+//       module is withheld publishes neither.
 //       The deployed bytes are the transcript's read of the module at V−1: a `.mv` that differs
 //       from it, or a read the transcript lacks, withholds the module. The tree check ties each
 //       source bundle to the record of its own code hash, wants exactly one record per resolved
@@ -1541,7 +1544,9 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
       const snap = JSON.parse(readFileSync(join(tree, 'snapshot.json'), 'utf8'));
       const row = snap.transactions.find((t) => t.txHash === h('b'));
       const sources = row.sourceBundles ? JSON.parse(readFileSync(join(tree, row.sourceBundles), 'utf8')) : null;
-      return { snap, row, sources, error: null };
+      const positions = row.positions ? JSON.parse(readFileSync(join(tree, row.positions), 'utf8')) : null;
+      const calltrace = JSON.parse(readFileSync(join(tree, row.callTrace), 'utf8'));
+      return { snap, row, sources, positions, calltrace, error: null };
     } catch (e) { return { error: e.message }; }
   };
   const art = (r, name) => r.row?.artifacts.find((a) => a.address === ADDR && a.contractClassId === `0x${sha(mvOf(name))}`);
@@ -1551,7 +1556,37 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
   // Every file under the produced tree, so an arm can say what is NOT anywhere in it.
   const allFiles = (root) => readdirSync(root, { recursive: true }).map((p) => join(root, p))
     .filter((p) => { try { return readFileSync(p) && true; } catch { return false; } });
-  const treeHolds = (bytes) => allFiles(tree).some((p) => readFileSync(p).includes(bytes));
+  // A text is "in the tree" when any file holds its bytes, OR when any string (value or key)
+  // of a JSON file holds it once decoded: inside a JSON document a multi-line text is stored
+  // with its newlines escaped, so the raw bytes alone would never find a published source.
+  const jsonStrings = function* (v) {
+    if (typeof v === 'string') yield v;
+    else if (Array.isArray(v)) for (const x of v) yield* jsonStrings(x);
+    else if (v !== null && typeof v === 'object') {
+      for (const [k, x] of Object.entries(v)) { yield k; yield* jsonStrings(x); }
+    }
+  };
+  const treeHolds = (bytes) => {
+    const text = Buffer.from(bytes).toString('utf8');
+    return allFiles(tree).some((p) => {
+      const raw = readFileSync(p);
+      if (raw.includes(bytes)) return true;
+      if (!p.endsWith('.json')) return false;
+      let doc;
+      try { doc = JSON.parse(raw.toString('utf8')); } catch { return false; }
+      for (const s of jsonStrings(doc)) if (s.includes(text)) return true;
+      return false;
+    });
+  };
+  // Each step's published position as [pathId, line, column] (null when the row has no
+  // stream), and every file any source bundle shows: what a tree places, and what it shows.
+  const placedAt = (r) => (r.positions
+    ? r.positions.pathId.map((p, i) => [p, r.positions.line[i], r.positions.column[i]]) : null);
+  const shownFiles = (r) => (r.sources?.bundles ?? []).flatMap((x) => Object.keys(x.files));
+  const ON_M = [0, 2, 5];
+  const ON_N = [1, 2, 5];
+  const UNPLACED = [null, null, null];
+  const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
 
   // CONTROL: the unmodified directory.
   lay(replayDir);
@@ -1563,6 +1598,13 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
      art(ok, 'm')?.resolved === true && art(ok, 'n')?.resolved === true
      && bundleOf(ok, 'm')?.files[`${ADDR}/source/m.move`] === MODS.m
      && bundleOf(ok, 'n')?.files[`${ADDR}/source/n.move`] === MODS.n && ok.row.recording.sourceLevel === true);
+  ck('CONTROL: the tree search finds a published multi-line source inside the JSON that carries it, and the raw bytes alone do not',
+     MODS.m.includes('\n') && treeHolds(Buffer.from(MODS.m)) && treeHolds(Buffer.from(MODS.n))
+     && !allFiles(tree).some((p) => readFileSync(p).includes(Buffer.from(MODS.m))));
+  ck('CONTROL: both modules verified — every step keeps its source position, and the frame entered in m names its line',
+     same(placedAt(ok), [ON_M, ON_M, ON_N, ON_N]) && ok.positions.positioned === 4
+     && ok.row.recording.stepsPositioned === 4
+     && ok.calltrace.frame[1].path === `${ADDR}/source/m.move` && ok.calltrace.frame[1].line === 2);
   ck('CONTROL: one rebuild record per module, outside every bundle, listed with the SHA-256 of its file',
      ok.snap?.rebuildRecords?.length === 2
      && ok.snap.rebuildRecords.every((x) => x.path.startsWith('rebuild/aptos/') && !x.path.startsWith('sources/')
@@ -1637,12 +1679,29 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
      !bundleOf(a, 'm') && !treeHolds(Buffer.from(MODS.m)) && !recordFor(a, 'm')
      && !(a.snap?.rebuildRecords ?? []).some((x) => readFileSync(join(tree, x.path), 'utf8').includes(`sourceMap:${ADDR}::m`)));
   ck('ATTACK A: the steps placed in m\'s withheld source are unpositioned and the row is not source level; n keeps its record',
-     a.row?.recording.sourceLevel === false && a.row.recording.stepsUnpositioned >= 2 && !a.row.positions
+     a.row?.recording.sourceLevel === false && a.row.recording.stepsUnpositioned === 2
      && recordFor(a, 'n') !== undefined);
   ck('ATTACK A: no source map file is written for m and no record names one; n\'s is the only one',
      !existsSync(join(tree, sourceMapPath(ADDR, 'm'))) && mapFiles().join() === `${ADDR}--n.json`
      && !(a.snap?.rebuildRecords ?? []).some((x) => readFileSync(join(tree, x.path), 'utf8').includes(sourceMapPath(ADDR, 'm')))
      && mapEntry(a, 'n')?.path === sourceMapPath(ADDR, 'n'));
+  // ONE MODULE WITHHELD WITHHOLDS ONLY ITSELF: the row keeps its positions and the source
+  // bundle of n, the verified module, and only m's steps are published unpositioned.
+  const mixedChk = checkRebuildRecords(tree);
+  ck('MIXED: m withheld, n verified — the row keeps its positions and source bundles, and n\'s steps keep their source positions',
+     a.row?.positions === `positions/${h('b')}.json` && a.row.sourceBundles === `sources/${h('b')}.json`
+     && same(placedAt(a)?.slice(2), [ON_N, ON_N]) && a.positions.positioned === 2
+     && a.row.recording.stepsPositioned === 2 && a.positions.schema === ok.positions.schema
+     && bundleOf(a, 'n')?.files[`${ADDR}/source/n.move`] === MODS.n && recordFor(a, 'n') !== undefined);
+  ck('MIXED: m\'s steps are unpositioned (no path, line or column), no bundle shows m\'s source, and its artifact says why',
+     same(placedAt(a)?.slice(0, 2), [UNPLACED, UNPLACED]) && !shownFiles(a).includes(`${ADDR}/source/m.move`)
+     && !bundleOf(a, 'm') && art(a, 'm')?.resolved === false
+     && /neither its source nor its source map is published/.test(art(a, 'm').reason));
+  ck('MIXED: the call frame entered in m names its module and no source position',
+     a.calltrace?.frames === 2 && a.calltrace.frame[1].path === null && a.calltrace.frame[1].line === null
+     && a.calltrace.frame[1].contractAddress === ADDR);
+  ck(`MIXED: the tree check passes the mixed tree, n's text bound by n's record and nothing of m's (${mixedChk.problems.join('; ') || 'no problem'})`,
+     mixedChk.problems.length === 0 && mixedChk.records === 1 && mixedChk.texts === 1 && mixedChk.maps === 1);
 
   // ATTACK B: n's source file substituted, its source map genuine.
   lay(replayDir);
@@ -1653,6 +1712,9 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
      b.error === null && art(b, 'n')?.resolved === false && art(b, 'n').reason.includes(`${ADDR}/source/n.move`));
   ck('ATTACK B: the substituted text is nowhere in the tree, no record names n, and m is still resolved with its record',
      !treeHolds(Buffer.from(forged)) && !recordFor(b, 'n') && art(b, 'm')?.resolved === true && recordFor(b, 'm') !== undefined);
+  ck('ATTACK B: n withholds only itself — m\'s steps keep their source positions and its bundle, n\'s steps are unpositioned',
+     same(placedAt(b), [ON_M, ON_M, UNPLACED, UNPLACED]) && bundleOf(b, 'm')?.files[`${ADDR}/source/m.move`] === MODS.m
+     && !shownFiles(b).includes(`${ADDR}/source/n.move`));
   ck('ATTACK B: no source map file is written for n (its map was genuine, its source was not) and no record names one',
      !existsSync(join(tree, sourceMapPath(ADDR, 'n'))) && mapFiles().join() === `${ADDR}--m.json`
      && !(b.snap?.rebuildRecords ?? []).some((x) => readFileSync(join(tree, x.path), 'utf8').includes(sourceMapPath(ADDR, 'n'))));
@@ -1673,6 +1735,19 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
   ck('ATTACK C: no planted record, and nothing the rewritten report names, reaches the tree',
      !treeHolds(Buffer.from('record-shaped file')) && !treeHolds(Buffer.from('ForgedPackage'))
      && !treeHolds(Buffer.from('forged-profile')));
+  ck('ATTACK C: m withholds only itself under the rewritten report — n\'s steps keep their positions, m\'s are unpositioned',
+     same(placedAt(c), [UNPLACED, UNPLACED, ON_N, ON_N]) && bundleOf(c, 'n')?.files[`${ADDR}/source/n.move`] === MODS.n
+     && !shownFiles(c).includes(`${ADDR}/source/m.move`));
+  // BOTH WITHHELD: each module's source map replaced by the other's.
+  lay(replayDir);
+  writeFileSync(join(replayDir, ADDR, 'source', 'm.json'), mapOf('n'));
+  writeFileSync(join(replayDir, ADDR, 'source', 'n.json'), mapOf('m'));
+  const bw = await produceWith({ rebuild: reproducing() });
+  ck(`BOTH WITHHELD: the row publishes no positions and no source bundles, no record, and neither text (${bw.error ?? 'produced'})`,
+     bw.error === null && art(bw, 'm')?.resolved === false && art(bw, 'n')?.resolved === false
+     && /source map/.test(art(bw, 'm').reason) && /source map/.test(art(bw, 'n').reason)
+     && !bw.row.positions && !bw.row.sourceBundles && bw.row.recording.stepsPositioned === 0
+     && bw.snap.rebuildRecords === undefined && !treeHolds(Buffer.from(MODS.m)) && !treeHolds(Buffer.from(MODS.n)));
   // …and a report claiming the module verified, whose rebuild did NOT match: no record.
   lay(replayDir);
   const mismatched = { ...entry('m'), outcome: 'bytecode-mismatch', reason: 'no build profile reproduces the bytes' };
@@ -1719,6 +1794,8 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
   ck('a rebuild that answers no chain bytes at all withholds every module: nothing is taken from the directory instead',
      tn.error === null && art(tn, 'm')?.resolved === false && art(tn, 'n')?.resolved === false
      && /holds no read of its bytes/.test(art(tn, 'm').reason) && tn.snap.rebuildRecords === undefined);
+  ck('…and that row, every step in a withheld module, publishes no positions and no source bundles',
+     !tn.row.positions && !tn.row.sourceBundles && tn.row.recording.stepsPositioned === 0);
   lay(replayDir);
   const tb = await produceWith({ rebuild: reproducing({ report: reportOf([{ ...entry('m'), builtSha256: sha('other') }, entry('n')]) }) });
   ck('the transcript and the replay agreeing, a rebuild that built other bytes is still refused, with no record',
@@ -1901,6 +1978,7 @@ let realFailed = 0;
     if (!cond) { realFailed++; console.error(`  FAIL  ${label}`); } else console.error(`  ok    ${label}`);
   };
   const REAL_ARMS = ['real control', 'real source map is a tree file', 'real attack A (source map)',
+                     'real mixed row (one module withheld)',
                      'real attack B (source file)', 'real compile is the sandbox\'s',
                      'real closure handed over as a list', 'real deployed bytes are the transcript\'s'];
   const APTOS = process.env.APTOS_BIN;
@@ -1968,7 +2046,8 @@ let realFailed = 0;
                        '--transcript', T, '--aptos', APTOS], { readContainer: async () => container() });
         const snap = JSON.parse(readFileSync(join(tree, 'snapshot.json'), 'utf8'));
         const row = snap.transactions[0];
-        return { snap, row, sources: row.sourceBundles ? JSON.parse(readFileSync(join(tree, row.sourceBundles), 'utf8')) : null };
+        return { snap, row, sources: row.sourceBundles ? JSON.parse(readFileSync(join(tree, row.sourceBundles), 'utf8')) : null,
+                 positions: row.positions ? JSON.parse(readFileSync(join(tree, row.positions), 'utf8')) : null };
       } catch (x) { return { error: x.message }; }
     };
     const resolvedOf = (r, m) => r.row?.artifacts.find((x) => x.contractClassId === `0x${createHash('sha256').update(readFileSync(join(replayDir, A1, 'bytecode', `${m}.mv`))).digest('hex')}`)?.resolved;
@@ -2004,6 +2083,11 @@ let realFailed = 0;
        a.error === undefined && resolvedOf(a, 'chain_id') === false && recordOf(a, 'chain_id') === undefined
        && resolvedOf(a, 'timestamp') === true && recordOf(a, 'timestamp') !== undefined
        && /source map/.test(a.row.artifacts.find((x) => x.resolved === false)?.reason ?? ''));
+    rk('real mixed row (one module withheld): chain_id\'s step is unpositioned and its source shown nowhere; timestamp\'s step keeps its position and its bundle',
+       a.error === undefined && JSON.stringify(a.positions?.pathId) === JSON.stringify([null, 1])
+       && JSON.stringify(a.positions.line) === JSON.stringify([null, 1]) && a.positions.positioned === 1
+       && (a.sources?.bundles ?? []).some((x) => x.shape === 'source' && x.files[`${A1}/source/timestamp.move`] === genuine.timestamp)
+       && !(a.sources?.bundles ?? []).some((x) => `${A1}/source/chain_id.move` in x.files));
     await capture();
     writeFileSync(join(replayDir, A1, 'source', 'timestamp.move'), `${genuine.timestamp}// an appended line\n`);
     const b = await produceReal();
@@ -2049,8 +2133,8 @@ let realFailed = 0;
 
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 236) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 236 — a case was added, removed or skipped.`);
+if (asserted !== 246) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 246 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);

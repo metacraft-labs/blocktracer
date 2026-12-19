@@ -381,9 +381,16 @@ async function main(argv, seams = {}) {
       throw refuse(SOURCE_REFUSAL, `version ${rec.version}: the container interns '${p}', which `
         + `is not a file under ${replayDir}.`);
     });
+    // A WITHHELD module withholds only itself: its steps are unpositioned (they are published
+    // with no path, line or column) and every other module's steps keep their positions. Any
+    // other path with no text (the fallback `transaction.masm`) still leaves the whole row
+    // without positions, and so does a row whose every step is in a withheld module, since
+    // its stream would place nothing.
     let positionable = true;
+    let withheldSteps = 0;
     for (const s of c.steps) {
       const f = files[s.path_id];
+      if (f?.withheld === true) { withheldSteps++; continue; }
       if (f !== undefined && f.text === null) { positionable = false; continue; }
       const lines = f === undefined ? 0 : f.text.split('\n').length;
       if (f === undefined || !(s.line >= 1 && s.line <= lines)) {
@@ -391,6 +398,7 @@ async function main(argv, seams = {}) {
           + `${s.path_id} line ${s.line}, outside the disassembly it names.`);
       }
     }
+    if (withheldSteps > 0 && withheldSteps === c.steps.length) positionable = false;
     if (report !== null) {
       const named = new Set(report.modules.map((m) => `${m.address}::${m.module}`));
       const entered = readdirSync(replayDir).filter((d) => d.startsWith('0x')
@@ -704,9 +712,12 @@ async function main(argv, seams = {}) {
         measuredPostHoc: false,
         measuredBy: `${HERE} (read from the container)`,
         paths: files.map((f) => f.path),
-        pathId: c.steps.map((s) => s.path_id),
-        line: c.steps.map((s) => s.line),
-        column: c.steps.map((s) => s.column ?? null),
+        // A step in a withheld module is unpositioned: null in all three columns, the form
+        // `derive-positions.mjs` gives a step it does not place, and which the reader reads
+        // as a step with no source position.
+        pathId: c.steps.map((s) => (files[s.path_id]?.withheld ? null : s.path_id)),
+        line: c.steps.map((s) => (files[s.path_id]?.withheld ? null : s.line)),
+        column: c.steps.map((s) => (files[s.path_id]?.withheld ? null : s.column ?? null)),
       });
     }
     const frames = [
@@ -717,12 +728,14 @@ async function main(argv, seams = {}) {
     for (const ce of c.callEntries) {
       const s = c.steps[ce.entry_step] ?? null;
       const f = s === null ? null : files[s.path_id] ?? null;
+      // A frame entered in a withheld module names its module but no source position.
+      const placed = f !== null && f.withheld !== true;
       frames.push({
         name: ce.function ?? '<toplevel>',
         depth: (ce.depth ?? 0) + 1,
         step: ce.entry_step ?? 0,
-        path: f === null ? null : f.path,
-        line: s === null ? null : s.line,
+        path: placed ? f.path : null,
+        line: s === null || (f !== null && !placed) ? null : s.line,
         args: [],
         contractAddress: f === null ? null : f.address,
         endStep: ce.exit_step ?? null,
