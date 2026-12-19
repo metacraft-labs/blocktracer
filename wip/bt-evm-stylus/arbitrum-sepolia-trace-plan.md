@@ -33,8 +33,7 @@ account first. Opening an account is the operator's action, because it uses the 
 identity. Whether the trial requires a card was not checked.
 
 **Not requested:** an own Nitro archive node, which needs multi-TB disk; Arbitrum One
-coverage; any provider key in CI. A key would be a per-chain secret in the pipeline's
-private configuration, and that is a separate decision.
+coverage; any provider key in CI. Whether to use a provider key at all is undecided.
 
 Sources: [QuickNode Arbitrum debug_traceTransaction](https://www.quicknode.com/docs/arbitrum/debug_traceTransaction),
 [QuickNode Arbitrum](https://www.quicknode.com/chains/arbitrum),

@@ -49,14 +49,3 @@ pane. It pins codetracer-wasm-recorder `78969c75` and its repro.lock siblings, c
 22 GB floor before each step, stops if the dev shell would build more than 6 derivations
 locally, runs under `heavy-slot --mem 8`, and removes its run directory. The step is the
 ct-print build + `go test ./internal/stylus/ ./cmd/wazero/`. Not run yet.
-
-## Host findings (gpu-server-001)
-
-- `/nix/store/hynrwk3…-libvirt-12.2.0/etc/ssh/ssh_config.d/30-libvirt-ssh-proxy.conf`:
-  "Bad owner or permissions" breaks plain ssh.
-- The Agent Harbor branch view clones /home. Inside it, `~/.ssh/agent/*` sockets are dead
-  copies, and `~/.local/state/fleet-questions` is the clone's, so fleet-ask never reaches the
-  hub and the questions stay in the clone. Possibly an agent-harbor defect to record (pass
-  those two through).
-- RunQuota's `/run/runquota` shows as uid 65534 inside the view; pushes need
-  `REPROBUILD_NO_RUNQUOTA=1`.
