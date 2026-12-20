@@ -260,6 +260,10 @@
             "why": "the Starknet producer's selftest asserts that the tree it produces DECLARES the member (hex for every kind). It reads one produced snapshot's member and derives nothing from it."
           },
           {
+            "path": "tools/chain/check-served-trees-selftest.mjs",
+            "why": "the served-trees check's selftest writes the registry row of its fixture trees, so it DECLARES the member (hex for every kind) the way a published registry does; the check under test reads that row through the reader's own parser to find each transaction object. It derives nothing from the member itself."
+          },
+          {
             "path": "tools/chain/snapshot-contract-selftest.mjs",
             "why": "§5.2b's census check. It joined this set when §5.6's declaration became reachable: the member is now in the census, so this suite names it, and its §15 asserts the STRUCTURE of the reader's one binding — that `ingest.nim` builds one declaration, publishes that value and keys every path from it. That is a claim about the reader's source which no behavioural test can make, and it derives nothing"
           },

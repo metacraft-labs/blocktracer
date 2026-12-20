@@ -2504,7 +2504,10 @@ suite "the boundary: who knows about each half of the seam":
     #
     # TEN AND NOT NINE (2026-11-03): `produce-aptos-snapshot.mjs`, the fourth producer
     # that declares the member (hex for every kind).
-    ck expectedLen("declaration", "tools") == 10
+    #
+    # ELEVEN AND NOT TEN (2026-12-20): `check-served-trees-selftest.mjs` writes the
+    # registry row of its fixture trees, so it declares the member (hex for every kind).
+    ck expectedLen("declaration", "tools") == 11
     ck expectedLen("caseRule", "src") == 6
     ck expectedLen("caseRule", "client") == 3
     ck expectedLen("caseRule", "tools") == 1
