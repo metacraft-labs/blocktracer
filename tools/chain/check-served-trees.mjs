@@ -58,7 +58,8 @@
 //     `native.replay.artifacts[].bindingRefusal` set — then in the same tree no
 //     trace of that tx (its manifest's `chain` and `tx`) names a source bundle,
 //     serves positions or claims source level; the container its manifest names
-//     exists, and it and every other container in its trace directory decode and
+//     (whose absence 6a fails for every trace) and every other container in its
+//     trace directory decode and
 //     hold no source path, no source-level function name and no source view; its
 //     `calltrace.json` and `instructions.json` place nothing in source; the facts
 //     claim no source level and name no source path (`native.replay.artifacts[].sources`
@@ -70,7 +71,8 @@
 //     (`traceManifestCheck`, `txFactsLayoutCheck`). Every trace directory `t/**`
 //     holds a `manifest.json` stating its `chain` and `tx`, and that pair derives a
 //     key (a chain no registry lists, an encoding outside the closed set or a
-//     malformed tx fails), so no trace escapes the per-transaction checks; every
+//     malformed tx fails), so no trace escapes the per-transaction checks; the
+//     container it names is in the directory, for every trace; every
 //     facts object is named by its tx's key form and
 //     sits in the shard that tx derives (the chain's declared transaction encoding
 //     over `identifier-encodings.json`, the rule `contract/shards.nim` writes by).
@@ -552,6 +554,12 @@ function deepKeysSet(json, keys, at = '', out = []) {
  * its row declares an encoding the shared derivation reads, and the tx is well formed
  * in it). A trace that states neither, or whose tx cannot be keyed, would escape
  * every per-transaction judgement: no facts object could ever be matched to it.
+ *
+ * And the container the manifest names (`container.file`, default `trace.ct`) must
+ * be in the trace directory, whatever the transaction: a deploy that serves a
+ * manifest whose container is not there serves a trace whose bytes are missing, and
+ * no check can judge bytes that are not there. (A name outside the directory is
+ * check 6's finding for a withheld transaction; here it is judged by name only.)
  */
 export function traceManifestCheck({ roots, walk, fail, ids }) {
   for (const [dir, labels] of walk.traceDirs) {
@@ -567,6 +575,13 @@ export function traceManifestCheck({ roots, walk, fail, ids }) {
           fail('trace-manifest', at, `states no ${k}, so no served facts can be judged against the trace`);
           stated = false;
         }
+      }
+      const c = m.json.container;
+      const cfile = c && typeof c === 'object' && c.file !== undefined ? c.file : 'trace.ct';
+      if (typeof cfile !== 'string' || cfile === '' || cfile.includes('/') || cfile.includes('\\') || cfile === '.' || cfile === '..') {
+        fail('trace-manifest', at, 'names a container outside its trace directory');
+      } else if (!existsSync(join(roots.get(label), dir, cfile))) {
+        fail('trace-manifest', at, `names the container ${cfile}, which the trace directory does not hold`);
       }
       if (!stated) continue;
       const a = ids.keyOf(label, m.json.chain, m.json.tx);
@@ -620,8 +635,8 @@ export function txFactsLayoutCheck({ walk, fail, ids }) {
  *    directory, named by the manifest or not: a path-table entry other than the
  *    transaction's instruction path, a function name other than an instruction-level
  *    frame (`REGISTER_FRAME`), or any source view fails, and so does a container that
- *    did not decode; a manifest naming a container the directory does not hold
- *    fails, naming the manifest and the missing member;
+ *    did not decode (a manifest naming a container the directory does not hold
+ *    fails for every trace, in `traceManifestCheck`);
  *  - that trace's `calltrace.json` and `instructions.json`: a frame name other than
  *    an instruction-level frame, or a source-placing key (`SOURCE_KEYS`) with a value
  *    other than `null`, fails (the listing's own `path` must be the instruction
@@ -754,9 +769,7 @@ export function executedClassDisplayCheck({ roots, walk, fail, ids, decoded }) {
         } else if (existsSync(join(root, dir, cfile))) {
           named = `${dir}/${cfile}`;
           judgeContainer(named);
-        } else {
-          shows(at, `names the container ${cfile}, which the trace directory does not hold`);
-        }
+        }   // a named container the directory lacks fails for every trace (traceManifestCheck)
         for (const crel of containersOf(label, dir)) {
           if (crel !== named) judgeContainer(crel);
         }

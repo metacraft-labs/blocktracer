@@ -413,6 +413,14 @@ await arm('private path, in the LIVE copy', (t) => writeFileSync(t(join(live, SH
 await arm('private path, in a container no manifest names',
   (t) => writeFileSync(t(join(live, 'x/99/99/9999orphan/trace.ct')), C.flat),
   fails('[private-path] live:x/99/99/9999orphan/trace.ct'));
+// An unnamed container inside a NON-withheld trace directory is decoded and judged
+// like every other container (check 2 and 3 cover every *.ct in both trees).
+await arm('private path, in an unnamed container of a trace that withholds nothing',
+  (t) => put(site, t(join(site, SITE_ONLY, 'extra.ct')) && `${SITE_ONLY}/extra.ct`, C.flat),
+  fails(`[private-path] upload:${SITE_ONLY}/extra.ct: values: record 0, value of variable #0 holds`));
+await arm('an undecodable unnamed container of a trace that withholds nothing',
+  (t) => put(site, t(join(site, SITE_ONLY, 'extra.ct')) && `${SITE_ONLY}/extra.ct`, 'not a container'),
+  fails(`[container] upload:${SITE_ONLY}/extra.ct: undecodable`));
 await arm('private path, in a brotli-encoded container',
   (t) => writeFileSync(t(join(live, LIVE_ONLY, 'trace.ct')), brotliCompressSync(C.callArg)),
   fails(`[private-path] live:${LIVE_ONLY}/trace.ct`));
@@ -875,6 +883,8 @@ const W_ARMS = [
     wPut(live, W_FACTS, wFacts())(t);
     // Its own trace address, so the unchanged-trace check has nothing to compare.
     wPut(live, 't/wl/ld/withheldlive/manifest.json', wManifest({ sourceBundles: { [W_CLASS]: W_BUNDLE_ID } }))(t);
+    // With the container it names: a missing one fails for any trace (check 6a).
+    wPut(live, 't/wl/ld/withheldlive/trace.ct', C.wClean)(t);
   }, needle: '[executed-class] live:t/wl/ld/withheldlive/manifest.json: names 1 source bundle(s)' },
   // The trace's OWN container, as decoded, and its call trace and instruction listing.
   ...[['wSourcePath', 'a source path in the path table', 'its path table holds 1 source path(s)'],
@@ -966,9 +976,6 @@ const W2_ARMS = [
   { name: 'the withheld facts name a relative source path', mutate: wPut(site, W_FACTS,
     wFacts({}, { sources: ['contracts/secret/src/main.nr'] })),
   needle: `[executed-class] upload:${W_FACTS}: names 1 source path(s) in native.replay.artifacts[0].sources` },
-  { name: 'the manifest names a container the trace directory lacks', mutate: wPut(site, `${W_DIR}/manifest.json`,
-    wManifest({ container: { file: 'missing.ct' } })),
-  needle: `[executed-class] upload:${W_DIR}/manifest.json: names the container missing.ct, which the trace directory does not hold` },
   { name: 'a container the manifest does not name shows source', mutate: (t) => put(site, t(join(site, W_DIR, 'extra.ct')) && `${W_DIR}/extra.ct`, C.wSourcePath),
     needle: `[executed-class] upload:${W_DIR}/extra.ct: its path table holds 1 source path(s)` },
   { name: 'a container in a subdirectory of the trace shows source', mutate: (t) => put(site, t(join(site, W_DIR, 'sub/x.ct')) && `${W_DIR}/sub/x.ct`, C.wFunction),
@@ -996,9 +1003,6 @@ async function mutantLoses(m, arms) {
 await mutantLoses({ name: 'the withheld facts\' sources not judged',
   edits: [["if (n > 0) fail('executed-class', object, `names ${n} source path(s)", "if (false) fail('executed-class', object, `names ${n} source path(s)"]],
   arms: ['the withheld facts name a relative source path'] }, W2_ARMS);
-await mutantLoses({ name: 'a missing named container skipped',
-  edits: [['shows(at, `names the container ${cfile}, which', 'void (at, `names the container ${cfile}, which']],
-  arms: ['the manifest names a container the trace directory lacks'] }, W2_ARMS);
 await mutantLoses({ name: 'only the named container judged',
   edits: [['for (const crel of containersOf(label, dir)) {', 'for (const crel of []) {']],
   arms: ['a container the manifest does not name shows source', 'a container in a subdirectory of the trace shows source',
@@ -1023,6 +1027,17 @@ const L_ARMS = [
   { name: 'a trace manifest whose tx holds a path separator', mutate: wPut(site, `${W_DIR}/manifest.json`,
     wManifest({ tx: `${W_TX.slice(0, 10)}/${W_TX.slice(10)}`, sourceBundles: { [W_CLASS]: W_BUNDLE_ID } })),
   needle: `[trace-manifest] upload:${W_DIR}/manifest.json: its chain and tx cannot be keyed` },
+  // A manifest naming a container its directory lacks fails for EVERY trace, not
+  // only a withheld one: the deploy would serve a trace whose bytes are not there.
+  { name: 'a trace manifest naming a container its directory lacks', mutate: (t) => put(site,
+    t(join(site, SITE_ONLY, 'manifest.json')) && `${SITE_ONLY}/manifest.json`,
+    { schema: 1, chain: 'chain-a', tx: traceTx(SITE_ONLY), container: { file: 'missing.ct' } }),
+  needle: `[trace-manifest] upload:${SITE_ONLY}/manifest.json: names the container missing.ct, which the trace directory does not hold` },
+  { name: 'a trace manifest in the LIVE copy whose trace.ct is gone', mutate: (t) => rmSync(t(join(live, LIVE_ONLY, 'trace.ct'))),
+    needle: `[trace-manifest] live:${LIVE_ONLY}/manifest.json: names the container trace.ct, which the trace directory does not hold` },
+  { name: 'a withheld trace manifest naming a container its directory lacks', mutate: wPut(site, `${W_DIR}/manifest.json`,
+    wManifest({ container: { file: 'missing.ct' } })),
+  needle: `[trace-manifest] upload:${W_DIR}/manifest.json: names the container missing.ct, which the trace directory does not hold` },
   { name: 'transaction facts in the wrong shard', mutate: (t) => {
     rmSync(t(join(site, W_FACTS)));
     wPut(site, `d/chain-a/tx/0000/${W_TX}.json`, wFacts())(t);
@@ -1040,6 +1055,10 @@ await mutantArms({ name: 'trace keys not required', edits: [
   ["      if (!a?.ok) {\n        fail('trace-manifest', at, `its chain and tx cannot be keyed", "      if (false) {\n        fail('trace-manifest', at, `its chain and tx cannot be keyed"]],
 arms: ['a trace manifest whose tx is malformed', 'a trace manifest naming a chain no registry lists',
   'a trace manifest whose tx holds a path separator'] }, L_ARMS);
+await mutantArms({ name: 'a missing named container not required', edits: [
+  ["fail('trace-manifest', at, `names the container ${cfile}, which", "void ('trace-manifest', at, `names the container ${cfile}, which"]],
+arms: ['a trace manifest naming a container its directory lacks', 'a trace manifest in the LIVE copy whose trace.ct is gone',
+  'a withheld trace manifest naming a container its directory lacks'] }, L_ARMS);
 await mutantArms({ name: 'facts layout not judged', edits: [
   ['export const PER_CLASS_CHECKS = [traceManifestCheck, txFactsLayoutCheck, ', 'export const PER_CLASS_CHECKS = [traceManifestCheck, ']],
 arms: ['transaction facts in the wrong shard', 'transaction facts not named by the key form'] }, L_ARMS);
