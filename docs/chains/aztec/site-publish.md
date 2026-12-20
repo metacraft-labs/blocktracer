@@ -231,7 +231,7 @@ chain:
    `site.fromBlock`, filtered (§3), then a full ingest and a **full render** on
    high-mem-server.
    - This is a one-off, run in `builds.slice` and throttled. Disk write bandwidth is
-     that host's binding resource (~78 MB/s; see AGENTS.md §6).
+     that host's binding resource (~78 MB/s).
    - No staging is needed: the data is local.
 3. **Rehearse** against `blocktracer-staging`, seeded with production's registry and
    pointers.
