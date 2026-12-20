@@ -46,6 +46,140 @@ import { resolve } from 'node:path';
 
 import { classifyRefusal } from './refusal.mjs';
 
+/** THE REPLAY'S TIME BUDGET, in whole seconds: passed to the driver as `--budget-s`.
+ *
+ *  1200 s because the slowest replay measured that still converged took 902 s (aztec mainnet,
+ *  2026-12-19: rows at blocks 89,250-89,321, 22 hydration rounds each, 317-902 s). Every
+ *  measured converging replay fits with about 30% to spare, and the worst case the runtime's
+ *  round bound allows (64 rounds at up to 30 s, about 32 min) is cut to 20. The runtime refuses
+ *  over budget by name (`ReplayBudgetExceeded`, aztec-avm-runtime `replay/src/replay_budget.ts`). */
+export const DEFAULT_REPLAY_BUDGET_S = 1200;
+/** Parse `--replay-budget-s` (whole seconds; `undefined` or `''` means the default). Throws a
+ *  RangeError naming the problem, because a typo must not silently mean "the default" or "no
+ *  budget". Shared by every tool that takes the flag, so they cannot disagree on what is valid. */
+export function parseReplayBudgetS(raw) {
+  if (raw === undefined || raw === '') return DEFAULT_REPLAY_BUDGET_S;
+  const s = String(raw);
+  if (!/^[0-9]+$/.test(s) || Number(s) <= 0 || !Number.isSafeInteger(Number(s) * 1000)) {
+    throw new RangeError(`--replay-budget-s must be a positive whole number of seconds, got [${s}]. `
+      + `The default is ${DEFAULT_REPLAY_BUDGET_S} s, the slowest measured converging replay `
+      + `(902 s) with margin; a replay still running at budget + ${REPLAY_KILL_GRACE_S} s is stopped.`);
+  }
+  return Number(s);
+}
+
+/** THE BUDGET OF ONE BLOCK, in whole seconds. A block's transactions are replayed one after
+ *  another, each within its own budget, so without this a block of N slow transactions would
+ *  hold the pipeline for N x (budget + grace). 3600 s is three full per-transaction budgets: a
+ *  block whose transactions all converge as slowly as the slowest measured (902 s) still fits
+ *  three of them, and no block holds the pipeline for more than about an hour. */
+export const DEFAULT_BLOCK_BUDGET_S = 3600;
+
+/** Parse `--block-budget-s` as `parseReplayBudgetS` parses `--replay-budget-s`. */
+export function parseBlockBudgetS(raw) {
+  if (raw === undefined || raw === '') return DEFAULT_BLOCK_BUDGET_S;
+  const s = String(raw);
+  if (!/^[0-9]+$/.test(s) || Number(s) <= 0 || !Number.isSafeInteger(Number(s) * 1000)) {
+    throw new RangeError(`--block-budget-s must be a positive whole number of seconds, got [${s}]. `
+      + `The default is ${DEFAULT_BLOCK_BUDGET_S} s.`);
+  }
+  return Number(s);
+}
+
+/**
+ * PER-BLOCK TIME, shared by every replay of one block. `budgetFor(block, perTxS)` is the
+ * budget the next replay of that block may have: its own budget, or what is left of the
+ * block's if that is less, or 0 when the block's is spent (the caller then files
+ * `blockBudgetSpent` instead of replaying). `spend(block, ms)` records a replay's wall time.
+ * `now` is injectable for a selftest.
+ */
+export class BlockBudgets {
+  constructor(blockBudgetS = DEFAULT_BLOCK_BUDGET_S) {
+    this.blockBudgetMs = blockBudgetS * 1000;
+    this.spentMs = new Map();
+  }
+  remainingMs(block) {
+    return this.blockBudgetMs - (this.spentMs.get(block) ?? 0);
+  }
+  budgetFor(block, perTxS) {
+    const left = this.remainingMs(block);
+    if (left < 1000) return 0;
+    return Math.min(perTxS, Math.floor(left / 1000));
+  }
+  spend(block, ms) {
+    this.spentMs.set(block, (this.spentMs.get(block) ?? 0) + Math.max(0, ms));
+  }
+}
+
+/** The row of a transaction whose BLOCK's budget was spent before its replay started. The
+ *  same member as a replay that ran out of time (`runtime-budget-exceeded`, repairable): the
+ *  budget is a property of the run, and `--select budget-exceeded` retries it. */
+export function blockBudgetSpent(blockNumber, blockBudgetS) {
+  return {
+    replayed: false,
+    outcome: 'refused',
+    refusal: 'ReplayBudgetExceeded',
+    ...classifyRefusal({
+      condition: 'replay-budget-exhausted',
+      narrative: `This transaction was not replayed within the time budget: block `
+        + `${blockNumber}'s budget of ${blockBudgetS} s was spent on the transactions before it, `
+        + `so its replay did not start. Nothing here says the transaction cannot be `
+        + `re-executed; a later pass with a larger budget may trace it. No trace was recorded `
+        + `for it.`,
+      where: 'lib/replay.mjs blockBudgetSpent',
+    }),
+    detail: `block ${blockNumber}'s budget of ${blockBudgetS} s was spent before this replay started`,
+  };
+}
+
+/** How long past the budget `run` waits before it STOPS the driver itself. The runtime checks
+ *  its budget between steps and cannot interrupt a round in flight (simulation is synchronous,
+ *  6-30 s a round), and a driver too old to know `--budget-s` never checks at all. 120 s covers
+ *  four of the slowest rounds; past it, the process group is killed. */
+export const REPLAY_KILL_GRACE_S = 120;
+/** SIGTERM first, so a driver can exit cleanly; SIGKILL to the whole group this long after. */
+export const TERM_TO_KILL_MS = 10_000;
+/** The most stdout `run` keeps. The driver's stdout is its JSON report, kilobytes in practice
+ *  (source text goes to a file, never the report); past this the report cannot be trusted
+ *  whole, so the run is stopped and the overflow is named. */
+export const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
+/** The most stderr `run` keeps: the LAST this many bytes, because a refusal's name and message
+ *  are printed at the end. The dropped head is replaced by a marker that says how much went. */
+export const MAX_STDERR_BYTES = 8 * 1024 * 1024;
+
+// ── THE PARENT'S DEATH TAKES ITS DRIVERS WITH IT ───────────────────────────────────────
+//
+// `run` starts each child as the leader of its OWN process group (below), which is what lets a
+// stop reach the whole group. The price is that a terminal's ^C, or `kill <pid>` of this
+// process, no longer reaches the child: it is in another group. So every live group is
+// registered here, and this process kills them all with SIGKILL when it is told to stop
+// (SIGINT, SIGTERM, SIGHUP) or exits for any reason, a crash included (Node emits 'exit' on an
+// uncaught exception as on a normal exit). A signal is then re-raised with the default action,
+// so the process ends by the signal as it would have without the handler, unless the program
+// has its own handler for it, which then decides. SIGKILL of this process cannot be caught;
+// under systemd the unit's cgroup is killed whole, so a service is covered there.
+const liveGroups = new Set();
+let parentHandlersInstalled = false;
+const PARENT_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+function killLiveGroups() {
+  for (const pid of liveGroups) {
+    try { process.kill(-pid, 'SIGKILL'); } catch { /* ESRCH: already gone */ }
+  }
+}
+function installParentHandlers() {
+  if (parentHandlersInstalled) return;
+  parentHandlersInstalled = true;
+  process.on('exit', killLiveGroups);
+  for (const sig of PARENT_SIGNALS) {
+    process.once(sig, () => {
+      killLiveGroups();
+      // Ours was the only listener (`once` has removed it): end by the signal, as the default
+      // action would have. Otherwise the program's own handler is in charge of exiting.
+      if (process.listenerCount(sig) === 0) process.kill(process.pid, sig);
+    });
+  }
+}
+
 /** Run a command to completion, capturing both streams. Never rejects: the caller's
  *  decision is made from the streams, and a spawn failure is reported as an empty
  *  report with a non-zero code, which rule 2 turns into a named refusal.
@@ -57,23 +191,115 @@ import { classifyRefusal } from './refusal.mjs';
  *  real exit status — so `preflightToolchain`'s interpreter gate was satisfied by
  *  ENOENT, which is not the condition it names. Its own selftest then passed on NixOS
  *  by pointing at `/bin/false`, a path that does not exist there. The field carries the
- *  libuv message (`spawn /x ENOENT`, `EACCES`, …); it is `''` when the child ran. */
-export function run(cmd, args, cwd) {
+ *  libuv message (`spawn /x ENOENT`, `EACCES`, …); it is `''` when the child ran.
+ *
+ *  THE BOUNDS (all optional, so a caller that passes none gets the old behaviour apart from the
+ *  output caps): `timeoutMs` stops the child's whole process group (SIGTERM, then SIGKILL after
+ *  `termToKillMs`) and sets `timedOut`; stdout past `maxStdoutBytes` stops it too and sets
+ *  `outTruncated`; stderr keeps its last `maxStderrBytes` and counts the rest in
+ *  `errDroppedBytes`. Unbounded buffering of a child's output is the same class of defect as an
+ *  unbounded run, so the caps apply whether or not a timeout is given. */
+export function run(cmd, args, cwd, {
+  timeoutMs = 0, termToKillMs = TERM_TO_KILL_MS,
+  maxStdoutBytes = MAX_STDOUT_BYTES, maxStderrBytes = MAX_STDERR_BYTES,
+} = {}) {
   return new Promise((res) => {
-    const p = spawn(cmd, args, { cwd, env: { ...process.env } });
-    let out = '';
-    let err = '';
-    p.stdout.on('data', (d) => { out += d; });
-    p.stderr.on('data', (d) => { err += d; });
-    p.on('error', (e) => res({ code: -1, signal: null, out,
-                               err: `${err}\nspawn: ${e.message}`,
-                               spawnFailed: e.message }));
+    // ── ITS OWN PROCESS GROUP, SO A STOP REACHES EVERYTHING IT STARTED ─────────────────
+    //
+    // The driver is not one process: the runtime's crash guard runs it as a child, and the
+    // driver starts `bb` and other helpers. Killing only the PID we spawned would leave those
+    // running, holding CPU, memory and our stdout pipe. `detached: true` makes the child the
+    // leader of a new process group, and every stop below signals the GROUP (`-pid`).
+    // Stopping the service still stops it: systemd kills the unit's whole cgroup, which does
+    // not depend on process groups.
+    installParentHandlers();
+    const p = spawn(cmd, args, { cwd, env: { ...process.env }, detached: true });
+    if (Number.isInteger(p.pid)) liveGroups.add(p.pid);
+    const outChunks = [];
+    let outBytes = 0;
+    let outTruncated = false;
+    const errChunks = [];
+    let errBytes = 0;
+    let errDroppedBytes = 0;
+    let timedOut = false;
+    let settled = false;
+    const timers = [];
+    const killGroup = (sig) => {
+      if (!Number.isInteger(p.pid)) return;
+      try { process.kill(-p.pid, sig); } catch { /* ESRCH: the group is already gone */ }
+    };
+    const stop = () => {
+      killGroup('SIGTERM');
+      timers.push(setTimeout(() => {
+        killGroup('SIGKILL');
+        // AND THE CALLER IS NEVER HELD. If something still keeps our pipes open after the
+        // group's SIGKILL (a process that left the group), `close` would never come; the
+        // streams are dropped and the run is answered anyway, marked as stopped.
+        timers.push(setTimeout(() => {
+          p.stdout.destroy();
+          p.stderr.destroy();
+          finish({ code: null, signal: 'SIGKILL', spawnFailed: '' });
+        }, termToKillMs));
+      }, termToKillMs));
+    };
+    if (timeoutMs > 0) {
+      timers.push(setTimeout(() => { timedOut = true; stop(); }, timeoutMs));
+    }
+    p.stdout.on('data', (d) => {
+      if (outTruncated) return;
+      if (outBytes + d.length > maxStdoutBytes) {
+        // A REPORT THIS LARGE IS NOT A REPORT. Keeping a prefix would hand `decideOutcome` a
+        // truncated JSON document; the run is stopped instead and the overflow is named.
+        outTruncated = true;
+        stop();
+        return;
+      }
+      outChunks.push(d);
+      outBytes += d.length;
+    });
+    p.stderr.on('data', (d) => {
+      // THE TAIL IS KEPT: the refusal's `Name: message` line is printed last.
+      errChunks.push(d);
+      errBytes += d.length;
+      while (errBytes > maxStderrBytes && errChunks.length > 0) {
+        const over = errBytes - maxStderrBytes;
+        if (errChunks[0].length <= over) {
+          errBytes -= errChunks[0].length;
+          errDroppedBytes += errChunks.shift().length;
+        } else {
+          errChunks[0] = errChunks[0].subarray(over);
+          errBytes -= over;
+          errDroppedBytes += over;
+        }
+      }
+    });
+    const finish = (fields, errSuffix = '') => {
+      if (settled) return;
+      settled = true;
+      liveGroups.delete(p.pid);
+      for (const t of timers) clearTimeout(t);
+      const err = (errDroppedBytes > 0
+        ? `[run(): the first ${errDroppedBytes} byte(s) of stderr were dropped; the last ${errBytes} are kept]\n`
+        : '') + Buffer.concat(errChunks).toString('utf8') + errSuffix;
+      res({ out: Buffer.concat(outChunks).toString('utf8'), err, timedOut,
+            timeoutMs: timeoutMs > 0 ? timeoutMs : null, outTruncated, errDroppedBytes, ...fields });
+    };
+    p.on('error', (e) => finish({ code: -1, signal: null, spawnFailed: e.message },
+                                `\nspawn: ${e.message}`));
+    // ── WHEN THE DRIVER EXITS, ANYTHING IT LEFT BEHIND GOES TOO ────────────────────────
+    //
+    // A grandchild that outlives the driver keeps our stdout pipe open, so `close` would not
+    // arrive until the timeout and a finished replay would be filed as one that ran out of
+    // time. The group is killed on `exit`, which is what lets `close` arrive. Our group's id
+    // cannot be reused while a member is alive, and once the group is empty the signal is
+    // ESRCH and ignored.
+    p.on('exit', () => killGroup('SIGKILL'));
     // `signal` IS THE SECOND ARGUMENT AND IT USED TO BE DROPPED, which is how a SIGSEGV
     // became `refusal: "unknown"`. On a signal death Node reports `code === null` and the
     // signal name here, so without it the row carries no exit status at all: 7 of 13
     // transactions in one measured window were filed as unnamed refusals when the exit
     // status named every one of them. See `decideOutcome` rule 2a.
-    p.on('close', (code, signal) => res({ code, signal, out, err, spawnFailed: '' }));
+    p.on('close', (code, signal) => finish({ code, signal, spawnFailed: '' }));
   });
 }
 
@@ -463,6 +689,53 @@ export async function preflightToolchain({ nodeBin, runtime, avm, ctWriter }) {
  *  @param {number}  containerBytes  its size, measured (0 when absent)
  */
 export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
+  // ── RULE 0: A RUN THAT WAS STOPPED HAS NO VERDICT ─────────────────────────────────────
+  //
+  // Before rule 1, because whatever a stopped run printed is not its report: a driver killed
+  // mid-write can leave a container on disk and a document that happens to parse, and
+  // reading either as an outcome could publish a trace of an execution that never finished.
+  //
+  // (a) THE HARD STOP. `run` killed the driver's process group at budget + grace
+  //     (`replayTransaction`). NOT `runtime-crashed`, though the process died by a signal:
+  //     we killed it, for time, and the row says so. `runtime-budget-exceeded` is
+  //     repairable: a later pass with a larger budget, or on a faster host, may trace it.
+  if (r.timedOut) {
+    const s = Number.isFinite(r.timeoutMs) ? Math.round(r.timeoutMs / 1000) : null;
+    return {
+      replayed: false,
+      outcome: 'refused',
+      refusal: 'ReplayBudgetExceeded',
+      ...classifyRefusal({
+        condition: 'replay-budget-exhausted',
+        narrative: `This transaction was not replayed within the time budget: the replay was `
+          + `still running ${s === null ? 'when its time ran out' : `after ${s} s`} and was `
+          + `stopped. Nothing here says the transaction cannot be re-executed; a later pass `
+          + `with a larger budget may trace it. No trace was recorded for it.`,
+        where: 'lib/replay.mjs decideOutcome rule 0a',
+      }),
+      detail: `stopped by run() after ${s === null ? 'its timeout' : `${s} s`}`
+        + (r.signal ? ` (${r.signal})` : ''),
+    };
+  }
+  // (b) A REPORT TOO LARGE TO BE ONE. `run` stopped the driver when its stdout passed the
+  //     cap, so there is no whole report to decide from. The driver misbehaved; it did not
+  //     decline, which is `runtime-crashed`'s condition.
+  if (r.outTruncated) {
+    return {
+      replayed: false,
+      outcome: 'refused',
+      refusal: 'stdout-over-cap',
+      ...classifyRefusal({
+        condition: 'driver-died-without-declining',
+        narrative: `The replay runtime did not decline this transaction: it wrote more output `
+          + `than a report can be, so it was stopped and no report could be read. Nothing `
+          + `here says the transaction cannot be re-executed. No trace was recorded for it.`,
+        where: 'lib/replay.mjs decideOutcome rule 0b',
+      }),
+      detail: `the driver's stdout passed run()'s cap and the run was stopped`,
+    };
+  }
+
   // Rule 1: the report decides.
   let facts = null;
   try { facts = JSON.parse(r.out); } catch { /* fall through to rule 2 */ }
@@ -558,6 +831,33 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
     // decode a class name to learn that the transaction consumed a message and that
     // nothing is wrong with it. So, as rule 2a does for a crash, this row says what
     // happened, and names the leaf the runtime read.
+    // ── RULE 2d: THE RUNTIME STOPPED ITSELF FOR TIME ────────────────────────────────────
+    //
+    // aztec-avm-runtime `replay/src/replay_budget.ts`: the replay checks its wall-clock
+    // budget (`--budget-s`) between steps and, over it, throws `ReplayBudgetExceeded` with
+    // no outcome. The same member as rule 0a, reached by the runtime's own name rather than
+    // by our kill, and the sentence carries the figures the runtime printed.
+    if (why === 'ReplayBudgetExceeded') {
+      const m = String(r.err ?? '').match(
+        /^ReplayBudgetExceeded: .*?not replayed within the time budget: ([0-9]+) s elapsed of ([0-9]+) s after ([0-9]+) hydration round/m);
+      const figures = m === null ? ''
+        : ` (${m[1]} s of a ${m[2]} s budget, after ${m[3]} hydration round(s))`;
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `This transaction was not replayed within the time budget${figures}. The `
+            + `replay stopped itself rather than report an execution that had not finished. `
+            + `Nothing here says the transaction cannot be re-executed; a later pass with a `
+            + `larger budget may trace it. No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2d',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
     // A READ THE NODE DID NOT CONFIRM (aztec-avm-runtime l1_to_l2_message_seed.ts). The runtime
     // knew the hash the transaction tested and asked the node for it at the settling block;
     // the node did not place it at the tested leaf. Same member as the class below, its own
@@ -849,7 +1149,12 @@ async function sourceBundleCount(path) {
 export async function replayTransaction({
   nodeBin, runtime, url, txHash, ctPath, ctRelative, sourcesPath, sourcesRelative,
   avm, ctWriter, compactThreshold = 0, bodyStore = '',
+  budgetS = DEFAULT_REPLAY_BUDGET_S, killGraceS = REPLAY_KILL_GRACE_S,
 }) {
+  if (!Number.isSafeInteger(budgetS) || budgetS <= 0 || !Number.isSafeInteger(killGraceS) || killGraceS < 0) {
+    throw new RangeError(`replayTransaction: budgetS must be a positive whole number of seconds `
+      + `and killGraceS a non-negative one, got ${budgetS} and ${killGraceS}`);
+  }
   const r = await run(nodeBin, [
     '--experimental-wasm-exnref',
     'replay/tools/replay_settled_transaction.mjs',
@@ -898,8 +1203,16 @@ export async function replayTransaction({
     // asks, and a driver too old to know it fails on the run that asks.
     ...(bodyStore ? ['--body-store', String(bodyStore)] : []),
     ...(sourcesPath ? ['--sources', sourcesPath] : []),
+    // ── THE TIME BUDGET, IN TWO LAYERS ──────────────────────────────────────
+    //
+    // `--budget-s` asks the runtime to stop itself (rule 2d); it checks between steps, so it
+    // can overrun by one round. The `timeoutMs` below is the hard stop around it, at budget +
+    // grace (rule 0a): it bounds the round in flight, a hung node call, and a driver too old
+    // to know the flag (such a driver ignores an argument it does not read, so sending it is
+    // safe). Either way the row is `runtime-budget-exceeded`, never a trace.
+    '--budget-s', String(budgetS),
     '--json',
-  ], runtime);
+  ], runtime, { timeoutMs: (budgetS + killGraceS) * 1000 });
 
   const onDisk = existsSync(ctPath);
   const bytes = onDisk ? (await readFile(ctPath)).length : 0;

@@ -37,12 +37,16 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
  * WHICH ROWS A RE-DECIDED SET MAY REPLACE, by the side the row comes from.
  *
  *   follower  `runtime-refused`: the runtime revision that recorded it is the thing that
- *             was wrong (v5-era decode errors, a since-fixed path fault). A traced row, a
+ *             was wrong (v5-era decode errors, a since-fixed path fault).
+ *             `runtime-budget-exceeded`: the replay ran out of its time budget, which is a
+ *             fact about that run and not about the transaction; `ingest-range --redecide`
+ *             retries it, with `--replay-budget-s` raised when the operator chooses. A traced row, a
  *             private-only row, or any other member is the follower's own current answer
  *             and is never overwritten from outside it.
  *   history   `not-attempted` (listed, not replayed) or `withheld-no-terms` (sealed before
  *             the store was cleared on 2026-12-16): the history pass never replays, so
- *             these are the rows the replay exists for.
+ *             these are the rows the replay exists for. And `runtime-budget-exceeded`, which
+ *             `ingest-range --replay` writes on this side when a replay runs out of time.
  *   both      `not-first-in-block` (Chain-Data-Ingestion §6.2 ⑥, as amended for
  *             L6, intra-block replay). The reason it recorded — the runtime could replay
  *             only index 0 — no longer holds once the intra-block overlay ships, which is the
@@ -54,8 +58,9 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
  * is refused whole.
  */
 export const REDECIDABLE = Object.freeze({
-  follower: Object.freeze(['runtime-refused', 'not-first-in-block']),
-  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'not-first-in-block']),
+  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block']),
+  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',
+    'not-first-in-block']),
 });
 
 export function isRedecidable(row, side) {
@@ -171,6 +176,7 @@ export function readSealedRedecidedSet(dir) {
 // the history side: those rows are the two `not-first-in-block` selections' population, and a
 // row picked by two selections would be re-decided twice into two sets.
 const isNotFirstInBlock = (t) => t?.refusalReason === 'not-first-in-block';
+const isOverBudget = (t) => t?.refusalReason === 'runtime-budget-exceeded';
 export const REDECIDE_SELECTIONS = Object.freeze({
   'generic-error': {
     side: 'follower',
@@ -179,7 +185,18 @@ export const REDECIDE_SELECTIONS = Object.freeze({
   },
   'history-undecided': {
     side: 'history',
-    pick: (t) => isRedecidable(t, 'history') && !isNotFirstInBlock(t),
+    pick: (t) => isRedecidable(t, 'history') && !isNotFirstInBlock(t) && !isOverBudget(t),
+  },
+  // THE ROWS A REPLAY RAN OUT OF TIME ON, one selection per side. A budget is a fact about the
+  // run, so these are retried, usually with a larger `--replay-budget-s`. `history-undecided`
+  // excludes them for the reason it excludes `not-first-in-block`: one row, one selection.
+  'budget-exceeded': {
+    side: 'follower',
+    pick: (t) => isOverBudget(t) && isRedecidable(t, 'follower'),
+  },
+  'history-budget-exceeded': {
+    side: 'history',
+    pick: (t) => isOverBudget(t) && isRedecidable(t, 'history'),
   },
   // L6: the rows a pre-L6 producer recorded `not-first-in-block`, one selection per side.
   'not-first-in-block': {

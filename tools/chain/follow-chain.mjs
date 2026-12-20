@@ -102,6 +102,9 @@
 //                    a different and weaker thing. Counted over the whole snapshot, so
 //                    blocks captured by earlier sessions count toward it.
 //   --deadline-min   stop after this many minutes regardless (default 480 = 8h)
+//   --block-budget-s B   the time one block's replays may take together (default 3600)
+//   --replay-budget-s S  the time one replay may take (default 1200); past S + 120 s its
+//                    process group is stopped and the row is `runtime-budget-exceeded`
 //   --dry-run        watch and log, never replay and never write the snapshot
 //   --log <file>     append one JSON object per poll. Written even when nothing is caught,
 //                    because "caught nothing" is only an honest claim if the looking is on
@@ -116,7 +119,8 @@ import { existsSync } from 'node:fs';
 import { appendFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers }
+import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers,
+         parseReplayBudgetS, parseBlockBudgetS, BlockBudgets, blockBudgetSpent }
   from './lib/replay.mjs';
 import { assertRefusalsAreClosed, refuseBodyNotSoughtFromStore,
          chainPublishedNoPublicExecution } from './lib/refusal.mjs';
@@ -241,6 +245,36 @@ const compactThreshold = (() => {
   return String(raw);
 })();
 
+// ── `--replay-budget-s`, THE TIME A REPLAY MAY TAKE ───────────────────────────
+//
+// Forwarded to every replay as the runtime's `--budget-s`, and `run` stops the
+// driver's process group at budget + `REPLAY_KILL_GRACE_S`. Over it the row is
+// `runtime-budget-exceeded` (repairable), never a trace. Default 1200 s: see
+// `DEFAULT_REPLAY_BUDGET_S` in lib/replay.mjs for the 902 s measurement behind it.
+// Replays run one after another here, so without it one slow transaction holds
+// every transaction behind it.
+const replayBudgetS = (() => {
+  try {
+    return parseReplayBudgetS(arg('replay-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
+})();
+
+// ── `--block-budget-s`, THE TIME ONE BLOCK'S REPLAYS MAY TAKE TOGETHER ─────────
+//
+// Each replay's budget is its own or what is left of its block's, whichever is less, and a
+// transaction whose block's budget is spent before it starts is filed
+// `runtime-budget-exceeded` without a replay. Default 3600 s: `DEFAULT_BLOCK_BUDGET_S`.
+const blockBudgetS = (() => {
+  try {
+    return parseBlockBudgetS(arg('block-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
+})();
+const blockBudgets = new BlockBudgets(blockBudgetS);
+
 const nodeBin = arg('node', process.execPath);
 const intervalS = Number(arg('interval', 60));
 const deadlineMin = Number(arg('deadline-min', 480));
@@ -252,7 +286,10 @@ const logPath = arg('log', '');
 const dryRun = flag('dry-run');
 const backfillCap = Number(arg('backfill-cap', 400));
 
-const die = (m) => { console.error(`follow-chain: ${m}`); process.exit(2); };
+// A FUNCTION DECLARATION, SO IT IS HOISTED. It was `const die = (m) => ...` here, below the
+// argument parsing that calls it, so a bad `--compact-threshold` died with "ReferenceError: Cannot
+// access 'die' before initialization" instead of the sentence it was meant to print.
+function die(m) { console.error(`follow-chain: ${m}`); process.exit(2); }
 
 if (!dryRun) {
   if (!runtime) die('--runtime <path-to-aztec-avm-runtime> is required. This repository carries no AVM.');
@@ -745,9 +782,15 @@ async function main() {
                 consequence: 'replayed; its outcome is whatever the driver does' });
         }
       }
+      // THE BLOCK'S BUDGET (`--block-budget-s`): this replay gets its own budget or what is
+      // left of its block's, whichever is less, and none at all once the block's is spent.
+      const txBudgetS = publicCalls === 0 ? 0 : blockBudgets.budgetFor(c.blockNumber, replayBudgetS);
+      const replayStarted = Date.now();
       const decided = publicCalls === 0
         ? { replayed: false, publicCalls: 0,
             ...chainPublishedNoPublicExecution({ blockNumber: c.blockNumber }) }
+        : txBudgetS === 0
+        ? blockBudgetSpent(c.blockNumber, blockBudgetS)
         : await replayTransaction({
             // THROUGH THE PROXY when one is up: it answers `getTxByHash` from the file store
             // and forwards everything else, so a body the node has pruned is transparent to
@@ -756,8 +799,11 @@ async function main() {
             nodeBin, runtime, url: replayUrl, txHash: c.txHash,
             ctPath: join(snapDir, ctRel), ctRelative: ctRel,
             sourcesPath: join(snapDir, srcRel), sourcesRelative: srcRel,
-            avm, ctWriter, compactThreshold,
+            avm, ctWriter, compactThreshold, budgetS: txBudgetS,
           });
+      // THE BLOCK'S TIME IS SPENT FIRST, before anything below can `continue`: a replay discarded
+      // for a cross-check disagreement still ran, and its time counts against its block's budget.
+      if (publicCalls !== 0 && txBudgetS !== 0) blockBudgets.spend(c.blockNumber, Date.now() - replayStarted);
       // A disagreement that arrived DURING this replay is not this transaction's outcome:
       // the proxy refused a call, and the driver's death on it says nothing about the
       // transaction. Write no row; the loop head above stops further replays this run.

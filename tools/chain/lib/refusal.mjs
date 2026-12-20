@@ -243,6 +243,15 @@ const CONDITIONS = Object.freeze({
   // `runtime-refused` publishes a judgement the runtime never made — the same one-clause
   // observation onto two-clause claim that `instruction-unimplemented` was added to stop.
   'driver-died-without-declining': 'runtime-crashed',
+  // ── THE REPLAY RAN OUT OF TIME, AND WE STOPPED IT ─────────────────────────────────────
+  //
+  // `lib/replay.mjs` `run` killed the driver's process group at its budget plus grace
+  // (decideOutcome rule 0a). It died by a signal, but NOT `runtime-crashed`: that member
+  // says the runtime died on its own, and this one we stopped, for time. Nor
+  // `not-attempted`: every narrative of that member says the run did not look, and this run
+  // looked for twenty minutes. Repairable, because a larger budget or a faster host may
+  // trace it, and a re-decided set retries it (lib/redecided-set.mjs).
+  'replay-budget-exhausted': 'runtime-budget-exceeded',
   'beyond-this-run-budget': 'not-attempted',
   // ── THREE CONDITIONS, ONE REASON, AND THAT IS THE POINT OF THE INDIRECTION ──────────
   //
@@ -391,6 +400,11 @@ const REASON_FOR_RUNTIME_CLASS = Object.freeze({
   // did NOT confirm at that index (no such message, another index, or a zero hash). The same
   // member: the message is still not on our side, and `decideOutcome` says which way.
   L1ToL2MessageNotConfirmed: 'l1-to-l2-message-unseedable',
+  // aztec-avm-runtime `replay/src/historical_state.ts` / `replay_budget.ts`, kind
+  // 'replay-budget-exceeded'. The replay checked its wall-clock budget (`--budget-s`)
+  // between steps and stopped itself with no outcome. The same member as our own hard stop
+  // (condition `replay-budget-exhausted`); `decideOutcome` rule 2d gives it its sentence.
+  ReplayBudgetExceeded: 'runtime-budget-exceeded',
 });
 
 /** Which reason a runtime error class produces. Never throws: an unrecognised class is
