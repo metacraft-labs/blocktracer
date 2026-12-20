@@ -41,6 +41,7 @@ type
     chainPrefixes, instructionSets, recorders: seq[string]
     releases: seq[AllowedRelease]
     frameNamesExact, frameNamesNumbered: seq[string]
+    registerNames: seq[string]
     fixtureProvider, fixtureCompiler: string
 
   SourcePin* = object
@@ -140,6 +141,7 @@ proc readTable(): SourceDisplayTable =
       "tools/chain/source-display.json states no `recorderFrameNames`")
   result.frameNamesExact = strings(frames{"exact"}, "recorderFrameNames.exact")
   result.frameNamesNumbered = strings(frames{"numbered"}, "recorderFrameNames.numbered")
+  result.registerNames = strings(doc{"recorderRegisterNames"}, "recorderRegisterNames")
   let fixture = doc{"syntheticFixture"}
   if fixture == nil or fixture.kind != JObject or fixture{"provider"}.getStr.len == 0 or
      fixture{"compiler"}.getStr.len == 0:
@@ -689,6 +691,16 @@ proc isRecorderFrameName*(name: string): bool =
        name[p.len .. ^1].allCharsInSet(Digits):
       return true
   false
+
+proc isRecorderRegisterName*(recorderId, name: string): bool =
+  ## THE ONE DEFINITION of a recorder register (SEC-962): whether a variable or
+  ## call argument named `name` is one the judged recorder `recorderId` writes
+  ## itself (`recorderRegisterNames` in `tools/chain/source-display.json`). Any
+  ## other variable present for a class the decision withholds is that class's
+  ## debug data, whatever its value. A recorder the table does not judge writes
+  ## none, so every variable of its recordings is judged.
+  sourceDisplayRecorderKnown(recorderId) and
+    name in SourceDisplayTableData.registerNames
 
 proc frameFromDebug*(name, path, line, args: JsonNode): bool =
   ## Whether a call frame carries anything taken from debug information: a path, a

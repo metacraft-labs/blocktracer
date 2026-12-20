@@ -278,6 +278,152 @@ console.log('containers: every served container decodes, and carries no withheld
      'a served container the upload does not touch is scanned too');
 }
 
+console.log('variable values: decoded in full; names unscanned, values judged (SEC-962)');
+{
+  // The withheld class's source bundle, left in the served tree after its pointer
+  // was withdrawn: the check learns the class's paths and source lines from it.
+  const SECRET_PATH = '/contracts/foo/src/main.nr';
+  const SECRET_LINE = 'let fee_basis_points = amount * 3;';
+  const bundle = (dir) => put(dir, `src/${CHAIN}/${CLS}/${hex('old-bundle', 40)}.json`, {
+    codeHash: CLS, sources: { [SECRET_PATH]: { content: `fn secret_transfer(amount: Field) -> Field {\n    ${SECRET_LINE}\n}\n` } } });
+  // A bytecode-level container whose step inside the withheld class's call
+  // carries `values`, and optionally extra function-table names.
+  const withValues = (values, functions = []) => ({ ...bytecodeOnly,
+    functions: [...bytecodeOnly.functions, ...functions],
+    body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values } : b)) });
+  const valueCase = (values, { functions = [], shown = false, withBundle = true } = {}) =>
+    scenario((t) => { servedMarked(t, withValues(values, functions)); if (withBundle) bundle(t.live); if (shown) admit(t.live); });
+  // `opcode` is a recorder register, so these arms judge the value alone.
+  const v = (value, name = 'opcode') => [{ name, value }];
+  // Private-path-shaped test values are synthetic: `example-user` is no account,
+  // and the store hash is 32 repeated characters of the store alphabet.
+  const PRIVATE = '/home/example-user/project/src/x.nr';
+
+  ok((await run(valueCase(v({ string: 'transfer ok: 0x2a' })))).code === 0,
+     'CONTROL: a clean value of a withheld class passes');
+  ok((await run(valueCase(v({ string: `at ${SECRET_PATH}:5` }), { shown: true }))).code === 0,
+     'CONTROL: a shown class\'s value may name its own path');
+  ok((await run(valueCase([{ name: SECRET_PATH, value: { int: 1 } }, { name: PRIVATE, value: { int: 2 } }],
+    { shown: true }))).code === 0,
+     'CONTROL: a shown class\'s variable NAMED like a withheld path or a private path passes (names are not matched)');
+  for (const [what, value, needle] of [
+    ['a withheld class\'s path', { string: `at ${SECRET_PATH}:5` }, `names the path '${SECRET_PATH}'`],
+    ['a withheld class\'s path, nested', { struct: [{ int: 1 }, { seq: [{ string: SECRET_PATH }] }], fields: ['a', 'b'] },
+      `names the path '${SECRET_PATH}'`],
+    ['a withheld class\'s source line', { string: SECRET_LINE }, 'holds the source line'],
+    ['a withheld class\'s source line, nested', { variant: 'Some', of: { tuple: [{ int: 0 }, { string: `    ${SECRET_LINE}` }] } },
+      'holds the source line'],
+    ['a private-path-shaped value', { string: PRIVATE }, 'private-path-shaped text (/home/<user>)'],
+    ['a private-path-shaped value, nested', { struct: [{ error: 'open C:\\Users\\example-user\\x failed' }] },
+      'private-path-shaped text (<drive>:\\Users\\<user>)'],
+  ]) {
+    const r = await run(valueCase(v(value)));
+    ok(failsWith(r, needle) && !r.text.includes(PRIVATE) && !r.text.includes('example-user'),
+       `${what} in a variable value fails (values), and the finding does not repeat a private path`);
+  }
+  for (const [what, value] of [['a withheld class\'s function name', { string: 'called Foo::secret_fee' }],
+    ['a withheld class\'s function name, nested', { seq: [{ raw: 'Foo::secret_fee(3)' }] }]]) {
+    ok(failsWith(await run(valueCase(v(value), { functions: ['Foo::secret_fee'] })), "values: 1 value(s) naming a withheld function"),
+       `${what} in a variable value fails (values)`);
+  }
+  for (const [shape, value] of [['/Users/<user>', '/Users/example-user/x'], ['/root/<name>', 'cd /root/build'],
+    ['/nix/store/<hash>-<name>', `/nix/store/${'a'.repeat(32)}-example`], ['<drive>:\\Users\\<user>', 'd:/users/example-user']]) {
+    ok(failsWith(await run(valueCase(v({ string: value }), { withBundle: false })), `(${shape})`),
+       `the private-path matcher recognises ${shape}`);
+  }
+  ok((await run(valueCase([{ name: 'opcode', value: { string: 'src/home/user.nr' } }, { name: 'contextId', value: { string: '/home/' } },
+    { name: 'l2Gas', value: { string: 'homework/home/x' } }, { name: 'daGas', value: { string: '/nix/store/short-x' } }],
+    { withBundle: false }))).code === 0,
+     'CONTROL: relative paths, a bare /home/ and a short store-like text are not private-path-shaped');
+  ok(failsWith(await run(valueCase(v({ cborHex: 'a1ff' }))), '[container]') ,
+     'an undecodable variable value fails the container, never skipped');
+
+  // The cache: neither a pre-change verdict nor one reached without the bundle answers.
+  const cache = join(WORK, 'cache-values');
+  const t = valueCase(v({ string: `at ${SECRET_PATH}:5` }), { withBundle: false });
+  const helperRun = () => {
+    const r = spawnSync(HELPER, ['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
+      '--cache', cache, '--drops', join(HERE, 'source-display-drops.json')], { encoding: 'utf8' });
+    return { code: r.status, out: JSON.parse(r.stdout) };
+  };
+  const first = helperRun();
+  ok(first.code === 0 && first.out.stats.scanned === 1, 'CONTROL: without the bundle the path is unknown and the value passes');
+  bundle(t.live);
+  const second = helperRun();
+  ok(second.code === 1 && second.out.stats.cacheHits === 0
+     && second.out.findings.some((f) => f.what.startsWith('values:')),
+     'a bundle that appears is never answered from a verdict reached without it');
+  // A verdict the previous checker would have cached for the same container and
+  // decision, under its own key (container hash, decision, checker version).
+  const files = [];
+  const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) {
+    if (e.isDirectory()) walk(join(d, e.name)); else if (e.name.endsWith('.json')) files.push(join(d, e.name));
+  } };
+  walk(cache);
+  const rec = JSON.parse(readFileSync(files[0], 'utf8'));
+  const oldVersion = rec.checkerVersion.replace(/^served-trees\/\d+\+container-scan\/\d+/, 'served-trees/1+container-scan/1');
+  ok(oldVersion !== rec.checkerVersion, 'CONTROL: the checker version moved from the previous one');
+  rmSync(cache, { recursive: true });
+  const oldKey = createHash('sha256').update(`${rec.containerHash}\n${rec.displayDecisionId}\n${oldVersion}`).digest('hex');
+  put(cache, `${oldKey.slice(0, 2)}/${oldKey}.json`, { containerHash: rec.containerHash,
+    displayDecisionId: rec.displayDecisionId, checkerVersion: oldVersion, findings: [] });
+  const third = helperRun();
+  ok(third.code === 1 && third.out.stats.cacheHits === 0 && third.out.stats.scanned === 1,
+     'a clean verdict cached by the previous checker version is not reused');
+}
+
+console.log('variables, call arguments, tables, unmapped calls, unnamed containers and events (SEC-962)');
+{
+  const withBody = (body, over = {}) => ({ ...bytecodeOnly, body, ...over });
+  const stepWith = (values) => bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values } : b));
+  const withheldWith = (spec, extra = () => {}) => scenario((t) => { servedMarked(t, spec); extra(t); });
+  // Variables: any variable or argument that is not a recorder register is debug data.
+  ok((await run(withheldWith(withBody(stepWith([{ name: 'opcode', value: { int: 7 } },
+    { name: 'contextId', value: { int: 1 } }]))))).code === 0,
+     'CONTROL: recorder registers on a withheld class\'s step pass');
+  ok((await run(scenario((t) => { servedMarked(t, withBody(stepWith([{ name: 'amount', value: { int: 5 } }])));
+    admit(t.live); }))).code === 0,
+     'CONTROL: a shown class\'s step may carry a variable from debug information');
+  ok(failsWith(await run(withheldWith(withBody(stepWith([{ name: 'amount', value: { int: 5 } }])))),
+    "variables: 1 variable(s) or argument(s) that are not recorder registers"),
+     'a non-register variable on a withheld class\'s step fails, whatever its value (variables)');
+  ok(failsWith(await run(withheldWith(withBody(bytecodeOnly.body.map((b, i) => (i === 2
+    ? { ...b, args: [{ name: 'recipient', value: { int: 1 } }] } : b))))), 'argument #'),
+     'a call argument other than the address, on a withheld class\'s call, fails (variables)');
+  ok(failsWith(await run(withheldWith({ ...bytecodeOnly, varnames: ['secret_local'] })),
+    "varnames: the variable-name table names 'secret_local'"),
+     'a variable name in the table that no register or shown class uses fails (varnames)');
+  ok(failsWith(await run(withheldWith({ ...bytecodeOnly, types: ['FeeJuiceStorage'] })),
+    "types: the type table names 'FeeJuiceStorage'"),
+     'a type name in the table that no register or shown class uses fails (types)');
+  // Every doubt withholds: a call at an address the transaction maps to no class.
+  const B = `0x${hex('address-b')}`;
+  const unmapped = await run(scenario((t) => {
+    servedMarked(t, withBody(bytecodeOnly.body.map((b) => (b.address ? { ...b, address: B } : b))));
+    admit(t.live);
+  }));
+  ok(failsWith(unmapped, `calls: call 1 ('enqueued-call-0') runs at address ${B}`) && unmapped.text.includes(TRACE),
+     'a call at an address that maps to no class fails, naming the address and the trace, though no class is withheld');
+  // Every container in either tree, not only the ones a manifest names.
+  const ORPHAN = 't/zz/zz/zzzzorphan0000000000000000';
+  ok(failsWith(await run(scenario((t) => { servedMarked(t); writeContainer(join(t.live, ORPHAN, 'trace.ct'), bytecodeOnly); })),
+    `[container] ${ORPHAN}/trace.ct: no manifest names this container`),
+     'a container no manifest names fails');
+  ok(failsWith(await run(scenario((t) => { servedMarked(t); writeContainer(join(t.site, ORPHAN, 'trace.ct'), withDebug()); })),
+    `[withheld-debug-data] ${ORPHAN}/trace.ct: funcs:`),
+     'a container no manifest names is still decoded and judged');
+  // Events: a withheld function name, or a path a withheld class's bundle names.
+  const eventBody = (text) => [...bytecodeOnly.body.slice(0, 4), { event: text }, ...bytecodeOnly.body.slice(5)];
+  ok(failsWith(await run(withheldWith(withBody(eventBody('calling Foo::secret_fee now'),
+    { functions: [...bytecodeOnly.functions, 'Foo::secret_fee'] }))), "events: I/O event 0: it names the function 'Foo::secret_fee'"),
+     'an event naming a withheld class\'s function fails (events)');
+  ok(failsWith(await run(withheldWith(withBody(eventBody('loaded /contracts/foo/src/main.nr')), (t) =>
+    put(t.live, `src/${CHAIN}/${CLS}/${hex('old-bundle', 40)}.json`, { codeHash: CLS,
+      sources: { '/contracts/foo/src/main.nr': { content: 'fn f() {}' } } }))),
+    "events: I/O event 0: it names the path '/contracts/foo/src/main.nr'"),
+     'an event naming a path from a withheld class\'s bundle fails (events)');
+}
+
 console.log('the verdict cache: reused only for the same container, decision and checker');
 {
   const cache = join(WORK, 'cache-arm');
@@ -338,6 +484,6 @@ console.log('unchanged traces and the served pointers');
 }
 
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + 5 + 3);
+assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 6 + 2 + 4 + 2 + 4) + 11 + 5 + 3);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

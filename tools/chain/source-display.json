@@ -30,6 +30,11 @@
     "`numbered` prefix followed by a decimal number. A frame of a class that is not shown may",
     "carry only these names; any other name came from debug information.",
     "",
+    "`recorderRegisterNames` are the per-step values the judged recorders write for every",
+    "instruction, whatever the class: registers, not variables named by debug information. A",
+    "step or call of a class that is not shown may carry only these variables; any other",
+    "variable or call argument came from debug information (SEC-962).",
+    "",
     "`syntheticFixture` is the exact shape of the bundles the synthetic demo generator writes",
     "for the fixture programs it compiled itself: that provider, a compiler block naming that",
     "compiler, and an empty `debug`. Only such a bundle, on a generation that declares itself",
@@ -51,6 +56,7 @@
     "exact": ["<toplevel>", "<internal call>"],
     "numbered": ["enqueued-call-", "context"]
   },
+  "recorderRegisterNames": ["contractAddress", "opcode", "contextId", "l2Gas", "daGas"],
   "releases": [
     {
       "name": "@aztec/protocol-contracts",

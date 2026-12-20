@@ -2778,4 +2778,7 @@ suite "the boundary: who knows about each half of the seam":
 # they ask the Client SDK for the listed path now — one `ck fileExists(...)` each.
 # 923 -> 925 (2026-12-16): `hash_index.nim` and `test_render_pack.nim` joined the
 # `indexKey` census (#139 moved the index writer out of `static_export.nim`).
-expectCount(925)
+# 925 -> 926 (2026-12-20): `check-served-trees-selftest.mjs` joined the
+# `declaration`/`tools` census (SEC-962), one more `ck fileExists(...)` by the same
+# arithmetic. The census size above moved to eleven with it; this total did not.
+expectCount(926)

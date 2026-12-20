@@ -7,15 +7,58 @@
 ## Usage: served_trees_fixture SPEC.json
 ##
 ## SPEC: `{out, paths: [{path, lineCount?}], lineCountTable, functions: [name],
-## body: [{call, address} | {step, line} | {return} | {event}], sourceViews:
-## [{path, text}], extraMember, truncate}`. `call` and `step` index `functions` and
+## body: [{call, address, args?} | {step, line, values?} | {return} | {event}],
+## sourceViews: [{path, text}], varnames: [name], types: [name], extraMember,
+## truncate}`. `varnames` and `types` are interned and used by nothing. `call` and `step` index `functions` and
 ## `paths`; `event` is a trace-log event's text, recorded at the current step.
+## A step's `values` and a call's `args` are `[{name, value}]`: the variable's
+## name, and a value as
+## `{string}`, `{int}`, `{seq: [value]}`, `{tuple: [value]}`, `{struct: [value],
+## fields?: [name]}`, `{variant, of: value}`, `{raw}`, `{error}`, `{enum}`, or
+## `{cborHex}` — bytes written as they are, for a value that does not decode.
 
-import std/[json, os]
+import std/[json, os, strutils]
 import results
 import codetracer_trace_types
 import codetracer_ctfs/[compact, base40]
-import codetracer_trace_writer/[multi_stream_writer, compact_profile, cbor, call_stream]
+import codetracer_trace_writer/[multi_stream_writer, compact_profile, cbor, call_stream,
+  value_stream]
+
+proc valueOf(j: JsonNode, typeId: TypeId): ValueRecord =
+  ## The ValueRecord a fixture spec describes (see the module comment).
+  if j.hasKey("string"): ValueRecord(kind: vrkString, text: j["string"].getStr, strTypeId: typeId)
+  elif j.hasKey("int"): ValueRecord(kind: vrkInt, intVal: j["int"].getInt, intTypeId: typeId)
+  elif j.hasKey("raw"): ValueRecord(kind: vrkRaw, rawStr: j["raw"].getStr, rawTypeId: typeId)
+  elif j.hasKey("error"): ValueRecord(kind: vrkError, errorMsg: j["error"].getStr, errorTypeId: typeId)
+  elif j.hasKey("enum"): ValueRecord(kind: vrkEnum, enumName: j["enum"].getStr, enumTypeId: typeId)
+  elif j.hasKey("seq"):
+    var e: seq[ValueRecord]
+    for x in j["seq"]: e.add valueOf(x, typeId)
+    ValueRecord(kind: vrkSequence, seqElements: e, seqTypeId: typeId)
+  elif j.hasKey("tuple"):
+    var e: seq[ValueRecord]
+    for x in j["tuple"]: e.add valueOf(x, typeId)
+    ValueRecord(kind: vrkTuple, tupleElements: e, tupleTypeId: typeId)
+  elif j.hasKey("struct"):
+    var e: seq[ValueRecord]
+    var names: seq[string]
+    for x in j["struct"]: e.add valueOf(x, typeId)
+    for n in j{"fields"}.getElems: names.add n.getStr
+    ValueRecord(kind: vrkStruct, fieldValues: e, fieldNames: names, structTypeId: typeId)
+  elif j.hasKey("variant"):
+    ValueRecord(kind: vrkVariant, discriminator: j["variant"].getStr,
+                contents: @[valueOf(j["of"], typeId)], variantTypeId: typeId)
+  else:
+    raise newException(ValueError, "unknown value spec " & $j)
+
+proc valueBytes(j: JsonNode, typeId: TypeId): seq[byte] =
+  if j.hasKey("cborHex"):
+    let h = j["cborHex"].getStr
+    for i in countup(0, h.len - 2, 2): result.add byte(parseHexInt(h[i .. i + 1]))
+  else:
+    var enc = CborEncoder.init()
+    enc.encodeCborValueRecord(valueOf(j, typeId))
+    result = enc.getBytes
 
 proc main(): int =
   let spec = parseJson(readFile(paramStr(1)))
@@ -33,6 +76,8 @@ proc main(): int =
   for f in spec["functions"]: funcIds.add w.registerFunction(f.getStr).get
   let strType = w.registerType("Field", uint8(ord(tkString))).get
   let addrVar = w.registerVarname("contractAddress").get
+  for n in spec{"varnames"}.getElems: discard w.registerVarname(n.getStr).get
+  for t in spec{"types"}.getElems: discard w.registerType(t.getStr, uint8(ord(tkString))).get
   for sv in spec{"sourceViews"}.getElems:
     let t = sv["text"].getStr
     var content = newSeq[byte](t.len)
@@ -46,9 +91,16 @@ proc main(): int =
         enc.encodeCborValueRecord(ValueRecord(kind: vrkString, text: item["address"].getStr,
                                               strTypeId: TypeId(strType)))
         args.add CallArg(varnameId: addrVar, value: enc.getBytes)
+      for a in item{"args"}.getElems:
+        args.add CallArg(varnameId: w.registerVarname(a["name"].getStr).get,
+                         value: valueBytes(a["value"], TypeId(strType)))
       doAssert w.registerCall(funcIds[item["call"].getInt], args).isOk
     elif item.hasKey("step"):
-      doAssert w.registerStep(pathIds[item["step"].getInt], uint64(item["line"].getInt), []).isOk
+      var vals: seq[VariableValue]
+      for v in item{"values"}.getElems:
+        vals.add VariableValue(varnameId: w.registerVarname(v["name"].getStr).get,
+                               data: valueBytes(v["value"], TypeId(strType)))
+      doAssert w.registerStep(pathIds[item["step"].getInt], uint64(item["line"].getInt), vals).isOk
     elif item.hasKey("return"):
       doAssert w.registerReturn(@[VoidReturnMarker]).isOk
     elif item.hasKey("event"):

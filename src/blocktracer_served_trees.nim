@@ -28,8 +28,16 @@
 ##   in full with the pinned library (`verify/container_scan`) and judged against
 ##   the current decision for its transaction's classes; an undecodable container,
 ##   one with a member the check does not know, and any debug data of a withheld
-##   class fail. A verdict is cached under (container hash, displayDecisionId,
-##   checker version) and reused only when all three are equal;
+##   class fail. Every variable value is decoded too and fails when it names a
+##   withheld class's path, function name or source line — known from the
+##   container and from every source bundle either tree holds for that class
+##   (`src/<chain>/<class>/*.json`) — or is shaped like a private path. A verdict
+##   is cached under (container hash, displayDecisionId, checker version, digest of
+##   those bundle references) and reused only when all four are equal;
+## * EVERY OTHER CONTAINER: a `.ct` file anywhere in either tree that no manifest
+##   names fails, since its transaction and classes cannot be
+##   judged; it is still decoded and judged as a transaction that shows no class,
+##   so the finding says what it carries;
 ## * UNCHANGED TRACES: a trace directory in both trees must carry byte-identical
 ##   `positions.json`, `calltrace.json` and `instructions.json`.
 ##
@@ -45,7 +53,7 @@ import blocktracer/contract/[sha256, identifier_encoding, shards, container_enco
 import blocktracer/publish/[objectstore, publisher, encoding]
 import blocktracer/verify/container_scan
 
-const ServedTreesVersion* = "served-trees/1"
+const ServedTreesVersion* = "served-trees/3"
 const TraceFormatSrc {.strdefine.} = ""
   ## The pinned library's source path the build was handed (its store path names
   ## its content), part of the checker version.
@@ -154,6 +162,41 @@ proc isSynthetic(roots: openArray[string], chain: string): bool =
   let s = readJsonAt(roots, "d" / chain / "g" / cur{"generation"}.getStr / "summary.json")
   s != nil and s{"provenance"}{"kind"}.getStr == "synthetic"
 
+proc bundleReferences(store: ObjectStore, chain, cls: string): ValueReferences =
+  ## What the trees know of a class's debug data from its source bundles: every
+  ## bundle object either tree holds under `src/<chain>/<class>/` (the pointer,
+  ## `current.json`, is not one), whatever the pointer says now. Each bundle's
+  ## `sources` keys are paths, and the lines of their `content` are source lines
+  ## (`sourceLinesOf`). An object that does not parse names nothing.
+  let prefix = "src/" & chain & "/" & cls & "/"
+  var lines = initHashSet[string]()
+  for key in store.list(prefix):
+    if not key.endsWith(".json") or key.endsWith("/current.json"): continue
+    let (data, ok) = store.get(key)
+    if not ok: continue
+    var b: JsonNode
+    try: b = parseJson(data)
+    except CatchableError: continue
+    let srcs = (if b.kind == JObject: b{"sources"} else: nil)
+    if srcs == nil or srcs.kind != JObject: continue
+    for path, entry in srcs:
+      if path.len > 0 and path notin result.paths: result.paths.add path
+      if entry.kind == JObject and entry{"content"} != nil and entry{"content"}.kind == JString:
+        for l in sourceLinesOf(entry{"content"}.getStr): lines.incl l
+  for l in lines: result.sourceLines.add l
+  result.paths.sort()
+  result.sourceLines.sort()
+
+proc referencesDigest(r: ValueReferences): string =
+  ## The fourth half of a verdict's cache key: the bundle references the verdict
+  ## was judged against, so a bundle that appears or changes is never answered
+  ## from a verdict reached without it.
+  var h = ""
+  for p in r.paths: h.add "p\t" & p & "\n"
+  for n in r.names: h.add "n\t" & n & "\n"
+  for l in r.sourceLines: h.add "l\t" & l & "\n"
+  sha256Hex(h)
+
 proc main(): int =
   var site, live, cacheDir, dropsPath = ""
   var chains: seq[string]
@@ -208,6 +251,8 @@ proc main(): int =
   # Every object of both trees, once.
   var objects = 0
   var traceDirs = initOrderedTable[string, seq[string]]()   # rel dir -> roots holding it
+  var allContainers = initOrderedTable[string, string]()     # rel .ct path -> first root holding it
+  var namedContainers = initHashSet[string]()
   var livePointers: seq[string]
   let started = getMonoTime()
   for r in roots:
@@ -218,17 +263,27 @@ proc main(): int =
           $traceDirs.len & " trace directories, " &
           $((getMonoTime() - started).inMilliseconds) & " ms"
       let rel = p.replace('\\', '/')
+      if rel.endsWith(".ct") and rel notin allContainers:
+        allContainers[rel] = r
       if rel.startsWith("t/") and rel.endsWith("/manifest.json"):
         let d = rel[0 ..< rel.len - "/manifest.json".len]
         traceDirs.mgetOrPut(d, @[]).add r
       elif r == live and rel.startsWith("src/") and rel.endsWith("/current.json"):
         livePointers.add rel
 
+  # The containers some manifest names, whatever its chain: the rest are judged
+  # below as containers no manifest names.
+  for d, _ in traceDirs:
+    let m = readJsonAt(roots, d / "manifest.json")
+    if m != nil and m.kind == JObject and m{"container"} != nil and
+       m{"container"}.kind == JObject:
+      namedContainers.incl (d / m{"container"}{"file"}.getStr("trace.ct")).replace('\\', '/')
   let store = OverlayStore(roots: roots)
   var stats = %*{"objects": 0, "traces": 0, "containers": 0, "scanned": 0,
                  "cacheHits": 0, "containerBytes": 0, "scanMicros": 0,
                  "peakRssKiB": 0, "checkerVersion": CheckerVersion}
   var perContainer = newJArray()
+  var refsOfClass = initTable[string, ValueReferences]()
 
   for chain in chains:
     let judged = chainJudgedBySourceDisplay(site, chain)
@@ -337,6 +392,16 @@ proc main(): int =
         let a = admissionOf(chain, cls, true, synthetic, read)
         if a.error.len > 0: decisionError = a.error
         if a.admitted: subject.shown.incl cls else: subject.withheld.incl cls
+      for cls in codeHashes:
+        if cls notin subject.withheld: continue
+        let k = chain & "/" & cls
+        if k notin refsOfClass: refsOfClass[k] = bundleReferences(store, chain, cls)
+        for p in refsOfClass[k].paths:
+          if p notin subject.references.paths: subject.references.paths.add p
+        for l in refsOfClass[k].sourceLines: subject.references.sourceLines.add l
+      subject.references.paths.sort()
+      subject.references.sourceLines.sort()
+      let refDigest = referencesDigest(subject.references)
       let decision = decisionFromPointers(chain, codeHashes, true, synthetic, read)
       if decisionError.len > 0 or decision.error.len > 0:
         fail("container", chain, crel, "the current decision for its classes cannot be " &
@@ -345,16 +410,17 @@ proc main(): int =
       let stored = readFile(holder / crel)
       stats["containerBytes"] = %(stats["containerBytes"].getInt + stored.len)
       let storedHash = "sha256:" & sha256Hex(stored)
-      let key = sha256Hex(storedHash & "\n" & decision.id & "\n" & CheckerVersion)
+      let key = sha256Hex(storedHash & "\n" & decision.id & "\n" & CheckerVersion & "\n" & refDigest)
       let cachePath = (if cacheDir.len > 0: cacheDir / key[0 .. 1] / key & ".json" else: "")
       var verdict: JsonNode = nil
       if cachePath.len > 0 and fileExists(cachePath):
         try:
           let cached = parseJson(readFile(cachePath))
-          # Reused only when all three halves of the key are the ones in hand.
+          # Reused only when all four parts of the key are the ones in hand.
           if cached{"containerHash"}.getStr == storedHash and
              cached{"displayDecisionId"}.getStr == decision.id and
              cached{"checkerVersion"}.getStr == CheckerVersion and
+             cached{"referencesDigest"}.getStr == refDigest and
              cached{"findings"} != nil and cached{"findings"}.kind == JArray:
             verdict = cached{"findings"}
             stats["cacheHits"] = %(stats["cacheHits"].getInt + 1)
@@ -370,11 +436,13 @@ proc main(): int =
         elif parsed.enc != ceIdentity:
           let dec = decodeContainer(stored, parsed.enc)
           if dec.ok: raw = dec.data else: decodeWhy = dec.why
+        var valuesDecoded = 0
         if decodeWhy.len == 0:
           let facts = decodeContainerFacts(raw)
           if facts.isErr:
             decodeWhy = facts.error
           else:
+            valuesDecoded = facts.get.values
             for sf in withheldDebugFindings(facts.get, subject):
               verdict.add %*{"member": sf.member, "what": sf.what}
         if decodeWhy.len > 0:
@@ -382,18 +450,37 @@ proc main(): int =
         let us = (getMonoTime() - t0).inMicroseconds
         stats["scanned"] = %(stats["scanned"].getInt + 1)
         stats["scanMicros"] = %(stats["scanMicros"].getInt + int(us))
-        perContainer.add %*{"container": crel, "bytes": stored.len, "us": us}
+        perContainer.add %*{"container": crel, "bytes": stored.len, "us": us,
+                            "values": valuesDecoded}
         if cachePath.len > 0:
           createDir parentDir(cachePath)
           let tmp = cachePath & ".tmp." & $getCurrentProcessId()
           writeFile(tmp, $(%*{"containerHash": storedHash,
             "displayDecisionId": decision.id, "checkerVersion": CheckerVersion,
-            "findings": verdict}))
+            "referencesDigest": refDigest, "findings": verdict}))
           moveFile(tmp, cachePath)
       for v in verdict:
         fail(if v{"member"}.getStr == "container": "container" else: "withheld-debug-data",
              chain, crel, v{"member"}.getStr & ": " & v{"what"}.getStr)
 
+  # ── Every container no manifest names. It fails as such, and is decoded and
+  # judged as a transaction that shows no class, by a recorder this check does not
+  # know (so its every path is judged), so the finding says what it carries.
+  var orphans = 0
+  for rel, holder in allContainers:
+    if rel in namedContainers: continue
+    inc orphans
+    fail("container", "", rel, "no manifest names this container, " &
+      "so its transaction and classes cannot be judged")
+    let facts = decodeContainerFacts(readFile(holder / rel))
+    if facts.isErr:
+      fail("container", "", rel, "undecodable: " & facts.error)
+      continue
+    let subject = ScanSubject(classOfAddress: initTable[string, string](),
+      shown: initHashSet[string](), withheld: initHashSet[string]())
+    for sf in withheldDebugFindings(facts.get, subject):
+      fail("withheld-debug-data", "", rel, sf.member & ": " & sf.what)
+  stats["orphanContainers"] = %orphans
   stats["objects"] = %objects
   stats["peakRssKiB"] = %vmHwmKiB()
   var fs = newJArray()
