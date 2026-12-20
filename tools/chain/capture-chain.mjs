@@ -57,6 +57,7 @@
 // for a fact.
 
 import { spawn } from 'node:child_process';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
   from './lib/node-trust.mjs';
@@ -566,6 +567,7 @@ const snapshot = {
 // ING-3's gate, applied before this becomes a file, exactly as the follower applies it.
 assertRefusalsAreClosed(snapshot.transactions);
 assertWritableSnapshot(snapshot, join(outDir, 'snapshot.json'));
+assertPublishableProvenance(snapshot, 'tools/chain/capture-chain.mjs'); // §4.9, the write-time gate
 await writeFile(join(outDir, 'snapshot.json'), JSON.stringify(snapshot, null, 1) + '\n');
 console.error(`capture-chain: wrote ${join(outDir, 'snapshot.json')}`);
 console.error(`capture-chain: ${snapshot.counts.replayed} reproduced, ${snapshot.counts.divergent} divergent `

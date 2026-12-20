@@ -46,6 +46,7 @@
 // other sporks' nodes, so the registry's `historyFloor` reason says which it is.
 
 import { execFile } from 'node:child_process';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync,
          writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -516,6 +517,7 @@ async function main() {
   });
   // Recounted here, after the sources: a discarded bundle changes a row.
   snapshot.counts = recountSnapshot(snapshot);
+  assertPublishableProvenance(snapshot, 'tools/chain/produce-flow-snapshot.mjs'); // §4.9, the write-time gate
   writeJson('snapshot.json', snapshot);
 
   console.log(`${HERE}: wrote ${out}`);

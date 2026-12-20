@@ -109,6 +109,7 @@
 //                    about it vacuously true, so the LOG is the evidence, not the snapshot.
 
 import { mkdir, writeFile, readFile, rename } from 'node:fs/promises';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { existsSync } from 'node:fs';
@@ -371,6 +372,7 @@ async function loadSnapshot() {
  *  half-written committed fixture would be a corrupt data plane rather than a missed
  *  capture. */
 async function saveSnapshot(s) {
+  assertPublishableProvenance(s, 'tools/chain/follow-chain.mjs'); // §4.9, the write-time gate
   // ING-3's GATE, and it is here rather than in `recount` on purpose: this is the moment
   // the claim becomes a committed file. `assertRefusalsAreClosed` throws
   // `UnexplainedAbsence` naming every transaction that is untraced with no reason from the

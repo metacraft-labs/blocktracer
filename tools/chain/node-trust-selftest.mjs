@@ -288,5 +288,121 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
   ok(d.length > 0 && !/drpc|10\.1\.2\.3/.test(d), `J3 refusalDetail (every row detail) publishes no URL or host: ${JSON.stringify(d)}`);
 }
 
+// ── K. the scan reads every way a member reaches provenance ──────────────────────────────────
+{
+  const { scanSource } = await import('./lib/provenance-scan.mjs');
+  const t = (src) => scanSource(src).map((h) => h.path).join();
+  for (const [src, want, what] of [
+    ["provenance: { 'endpoint': u, \"rpcUrl\": v, ok: 1 }", 'provenance.endpoint,provenance.rpcUrl', 'QUOTED keys'],
+    ['snap.provenance.endpoint = url;', 'provenance.endpoint', 'a member ASSIGNMENT'],
+    ["snap.provenance['nodeUrl'] = url;", 'provenance.nodeUrl', 'a bracketed member assignment'],
+    ['snap.provenance.meta = { host };', 'provenance.meta.host', 'an object literal assigned to a member'],
+    ['Object.assign(snap.provenance, { url }, { ok: 1, accessNode: n });', 'provenance.url,provenance.accessNode', 'Object.assign literals'],
+    ["Object.assign(s.provenance['x'], { rpcUrl });", 'provenance.x.rpcUrl', 'Object.assign into a bracketed member'],
+    ['provenance: { chain, ...{ endpoint }, ...(c ? { host: h } : {}) }', 'provenance.endpoint,provenance.host', 'object literals inside a SPREAD'],
+  ]) ok(t(src) === want, `K1 the scan catches ${what}: ${t(src) || '(nothing)'}`);
+  for (const [src, what] of [
+    ['if (snap.provenance.endpoint === u) {} const e = snap.provenance.endpoint;', 'comparisons and reads'],
+    ["provenance: { chain: url, label: 'url', ...meta } // endpoint: x", 'values, strings, opaque spreads and comments'],
+    ['provenance: { endpointControl: { http: 1 }, rollupAddress: 3 }', 'a measurement and a contract address'],
+    ["// snap.provenance.endpoint = u\nconst s = 'snap.provenance.url = u';", 'an assignment inside a comment or a string'],
+  ]) ok(t(src) === '', `K2 control: not reported: ${what}`);
+}
+
+// ── L. the WRITE-TIME gate: a snapshot is refused before it reaches disk ─────────────────────
+{
+  const { publishableProblems } = await import('./lib/publishable.mjs');
+  const { producerFiles } = await import('./lib/provenance-scan.mjs');
+  const base = () => ({ provenance: { chain: 'aztec-mainnet', kind: 'live-capture', label: 'g',
+    replayNode: { kind: 'operator-run', label: 'operator-run node' } } });
+  ok(publishableProblems(base()).length === 0, 'L1 control: a clean provenance passes');
+  const legacy = base(); legacy.provenance.endpoint = N; legacy.provenance.rerecordings = [{ at: 'x', url: N }];
+  ok(publishableProblems(legacy).length === 0 && !('endpoint' in legacy.provenance) && !('url' in legacy.provenance.rerecordings[0]),
+    'L2 the two legacy members (endpoint, rerecordings[].url) are DROPPED, as the reader drops them');
+  for (const [mut, what] of [
+    [(p) => { p.dataSource = 'https://n.example.org'; }, 'a URL under any other key'],
+    [(p) => { p.note = 'taken via 10.0.0.5'; }, 'an IP inside prose'],
+    [(p) => { p.replayNode.url = 'https://n.example.org'; }, 'a URL inside replayNode'],
+    [(p) => { p.replayNode.host = 'x'; }, 'a replayNode member other than kind, label, decision'],
+    [(p) => { p.replayNode.decision = 'the operator said yes on chat'; }, 'a decision in PROSE'],
+    [(p) => { p.replayNode.decision = 'q-2026-12-20-fa1ce4'; }, 'a malformed decision id'],
+    [(p) => { p.replayNode.label = 'node.example.org'; }, 'a host passed off as a label'],
+    [(p) => { p.replayNode.kind = 'public'; }, 'an unknown kind'],
+  ]) { const x = base(); mut(x.provenance); ok(publishableProblems(x).length > 0, `L3 refused at write time: ${what}`); }
+  const okDecision = base(); okDecision.provenance.replayNode.decision = 'q-20261220T083345-fa1ce4';
+  ok(publishableProblems(okDecision).length === 0, 'L3 control: a decision that is a fleet-ask id passes');
+  // DISCOVERED: every tool that writes a snapshot calls the gate at least once per write
+  // a write call whose LINE names snapshot.json or serialises a snapshot-shaped variable
+  const writeRe = /(?:writeFile(?:Sync)?|writeJson)\([^\n]*(?:'snapshot\.json'|JSON\.stringify\((?:snap|snapshot|merged)\b)/g;
+  const missing = [];
+  let writers = 0;
+  for (const f of producerFiles(HERE)) {
+    const src = readFileSync(f, 'utf8');
+    const writes = (src.match(writeRe) ?? []).length;
+    if (!writes) continue;
+    writers++;
+    const gates = (src.match(/assertPublishableProvenance\(/g) ?? []).length;
+    if (gates < writes) missing.push(`${f.split('/').pop()} (${writes} write(s), ${gates} gate(s))`);
+  }
+  ok(writers >= 15 && missing.length === 0, `L4 every one of the ${writers} snapshot writers gates each write${missing.length ? `: ${missing.join(', ')}` : ''}`);
+  ok((readFileSync(join(HERE, 'follow-chain.mjs'), 'utf8').match(/async function saveSnapshot\(s\) \{\n[^\n]*assertPublishableProvenance\(s,/) ?? []).length === 1,
+    'L4 follow-chain gates inside saveSnapshot, the one place it writes');
+  // REAL BOUNDARY: a writer run as a process refuses a hostile snapshot and leaves the file as it was
+  {
+    const { mkdtempSync: mk, writeFileSync: wf, rmSync: rm } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { createHash } = await import('node:crypto');
+    const { spawnSync } = await import('node:child_process');
+    const fx = JSON.parse(readFileSync(join(HERE, '../../tests/fixtures/chain-snapshots/aztec-mainnet-live/snapshot.json'), 'utf8'));
+    fx.counts.blocks += 7; // a stale tally, so the tool has a reason to write
+    const d = mk(join(tmpdir(), 'gate-'));
+    const run = (snap) => {
+      const f = join(d, 'snapshot.json');
+      wf(f, `${JSON.stringify(snap, null, 1)}\n`);
+      const before = createHash('sha256').update(readFileSync(f)).digest('hex');
+      const r = spawnSync(process.execPath, [join(HERE, 'migrate-refusal-reasons.mjs'), f], { encoding: 'utf8' });
+      return { rc: r.status, err: r.stderr, changed: createHash('sha256').update(readFileSync(f)).digest('hex') !== before, after: JSON.parse(readFileSync(f, 'utf8')) };
+    };
+    const hostile = run({ ...fx, provenance: { ...fx.provenance, dataSource: 'https://n.example.org' } });
+    ok(hostile.rc !== 0 && /ProvenanceNotPublishable/.test(hostile.err) && !hostile.changed,
+      `L5 migrate-refusal-reasons REFUSES a hostile provenance and leaves the file byte-identical (rc ${hostile.rc})`);
+    const clean = run(fx);
+    ok(clean.rc === 0 && clean.changed && !('endpoint' in clean.after.provenance),
+      `L5 control: the same stale snapshot without it is written, legacy endpoint dropped (rc ${clean.rc})`);
+    rm(d, { recursive: true, force: true });
+  }
+}
+
+// ── M. publishableProvenance is an ALLOW-list ─────────────────────────────────────────────────
+{
+  const { PUBLISHED_PROVENANCE_MEMBERS } = await import('./lib/node-trust.mjs');
+  const got = publishableProvenance({ chain: 'c', kind: 'live-capture', endpoint: N, rpcUrl: N, nodeHost: 'n.example.org',
+    recorder: { r: 1 }, replayNode: { kind: 'trusted', label: 'x', url: N, decision: 'q-20261220T083345-fa1ce4' },
+    rerecordings: [{ at: 't', url: N }] });
+  ok(JSON.stringify(got) === JSON.stringify({ kind: 'live-capture', chain: 'c', replayNode: { kind: 'trusted', label: 'x', decision: 'q-20261220T083345-fa1ce4' }, recorder: { r: 1 }, rerecordings: [{ at: 't' }] }),
+    `M1 only named members survive; replayNode cut to kind/label/decision; re-recordings lose url: ${JSON.stringify(got)}`);
+  const { URLISH_RE } = await import('./lib/provenance-scan.mjs');
+  ok(PUBLISHED_PROVENANCE_MEMBERS.length > 10 && !PUBLISHED_PROVENANCE_MEMBERS.some((k) => URLISH_RE.test(k)),
+    'M2 the allow-list names no member the scan reads as URL-ish');
+  const { DECISION_ID_RE } = await import('./lib/node-trust.mjs');
+  ok(DECISION_ID_RE.test('q-20261220T083345-fa1ce4') && !DECISION_ID_RE.test('yes, per chat') && !DECISION_ID_RE.test('q-20261220T083345-fa1ce4 approved'),
+    'M3 a decision is an id only: prose, or an id with prose after it, is not one');
+}
+
+// ── N. each VALUE exemption allows exact values at an exact path on one chain ──────────────────
+{
+  const { provenanceValueProblems: vp, EXEMPT_VALUE_PATHS } = await import('./lib/provenance-scan.mjs');
+  ok(EXEMPT_VALUE_PATHS.length === 2, 'N1 exactly two value exemptions (Solana attribution, Starknet executor registry)');
+  const sn = (e, chain = 'starknet-mainnet') => vp({ provenance: { chain, executor: e } }).length;
+  ok(sn('blockifier 0.20.0-rc.1 (crates.io) + blockifier-patch') === 0, 'N2 control: the Starknet executor may name crates.io');
+  ok(sn('blockifier via node.example.io') === 1 && sn('https://crates.io/x') === 1 && sn('crates.io and rpc.example.org') === 1,
+    'N2 any OTHER host, or a URL, in the executor string is refused');
+  ok(sn('x (crates.io)', 'aztec-mainnet') === 1 && vp({ provenance: { chain: 'starknet-mainnet', note: 'crates.io' } }).length === 1,
+    'N2 crates.io on another chain, or at another path, is refused');
+  const so = (u) => vp({ provenance: { chain: 'solana-mainnet', accountProviders: [u] } }).length;
+  ok(so('https://api.mainnet-beta.solana.com') === 0 && so('https://evil.example.org') === 1,
+    'N3 a Solana attribution must be a source the committed terms table lists');
+}
+
 console.log(`\n${n - failed}/${n} passed`);
 process.exit(failed ? 1 : 0);

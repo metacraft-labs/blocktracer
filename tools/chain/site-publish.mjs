@@ -42,6 +42,7 @@
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readdirSync,
          statSync, renameSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -426,6 +427,7 @@ function writeDelta(outDir, { snapshot, copies, manifest }) {
     if (existsSync(src)) copyFileSync(src, join(snapDir, rel));
   }
   const tmp = join(snapDir, 'snapshot.json.tmp');
+  assertPublishableProvenance(snapshot, 'tools/chain/site-publish.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snapshot, null, 1) + '\n');
   renameSync(tmp, join(snapDir, 'snapshot.json'));
   writeFileSync(join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');

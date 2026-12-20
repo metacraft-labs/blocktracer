@@ -48,6 +48,7 @@
 // freeze is the safe outcome; publishing a frozen claim over an unverified snapshot is not.
 
 import { readFile, writeFile, rename } from 'node:fs/promises';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -196,6 +197,7 @@ snap.provenance = {
   completeBlocks: verifiedComplete,
 };
 const tmp = `${snapPath}.tmp`;
+assertPublishableProvenance(snap, 'tools/chain/freeze-snapshot.mjs'); // §4.9, the write-time gate
 await writeFile(tmp, JSON.stringify(snap, null, 1) + '\n');
 await rename(tmp, snapPath);
 console.error(`\nfreeze-snapshot: FROZEN — ${verifiedComplete.length} complete block(s): ${verifiedComplete.join(', ')}`);

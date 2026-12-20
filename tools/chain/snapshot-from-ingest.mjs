@@ -49,6 +49,7 @@
 // network and no token — the same reason `static_export.nim` takes a directory.
 
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join, basename } from 'node:path';
 
 const args = process.argv.slice(2);
@@ -276,6 +277,7 @@ if (missingContainers.length > 0) {
     'the follower\'s publish unit, whose ordering rule makes this impossible on a healthy bucket');
 }
 
+assertPublishableProvenance(snapshot, 'tools/chain/snapshot-from-ingest.mjs'); // §4.9, the write-time gate
 writeFileSync(join(outDir, 'snapshot.json'), `${JSON.stringify(snapshot, null, 2)}\n`);
 
 const report = {

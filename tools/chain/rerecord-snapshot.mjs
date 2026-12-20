@@ -56,6 +56,7 @@
 // was expected.
 
 import { readFile, writeFile, mkdir, rm, copyFile, mkdtemp } from 'node:fs/promises';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
   from './lib/node-trust.mjs';
@@ -435,6 +436,7 @@ async function main() {
     ),
     replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) }),
   });
+  assertPublishableProvenance(snapshot, 'tools/chain/rerecord-snapshot.mjs'); // §4.9, the write-time gate
   await writeFile(snapPath, `${JSON.stringify(snapshot, null, indent)}\n`);
   await rm(stage, { recursive: true, force: true });
   console.log(`installed ${subjects.length} container(s) and updated ${snapPath}.`);

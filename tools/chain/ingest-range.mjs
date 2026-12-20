@@ -125,6 +125,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, statSync,
          linkSync, copyFileSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
   publishableProvenance } from './lib/node-trust.mjs';
@@ -289,6 +290,8 @@ const redecideMode = flag('redecide');
 // THE REPLAY NODE IS DECLARED BEFORE ANYTHING IS FETCHED (Chain-Data-Ingestion §4.9): a run
 // that will replay refuses here, exit 2, with zero requests to the node, rather than after
 // it has fetched the range. The replay session checks again before it starts the proxy.
+// the re-decide's own arguments first: a usage error is reported without a node or a request
+if (redecideMode && redecideUsageProblem()) process.exit(2);
 if (doReplay || redecideMode) {
   const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
   if (problems.length) {
@@ -753,6 +756,7 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
   assertRefusalsAreClosed(snap.transactions);
   assertWritableSnapshot(snap, p);
   const tmp = `${p}.tmp`;
+  assertPublishableProvenance(snap, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
   renameSync(tmp, p);
 
@@ -1147,6 +1151,7 @@ async function replayRange(dir) {
   settleHeldFormat(snap);
   assertWritableSnapshot(snap, p);
   const tmp = `${p}.tmp`;
+  assertPublishableProvenance(snap, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
   renameSync(tmp, p);
 
@@ -1270,6 +1275,7 @@ function mergeSnapshots(keys) {
   // rows as a snapshot the reader refuses; such a union is `@3`, and only while it has one.
   merged.format = formatForGrownSnapshot(merged);
   assertWritableSnapshot(merged, join(dir, 'snapshot.json'));
+  assertPublishableProvenance(merged, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(join(dir, 'snapshot.json'), JSON.stringify(merged, null, 1) + '\n');
   return { dir, blocks: blocks.length, transactions: transactions.length, linked,
            blockHashes: blocks.map((b) => b.hash) };
@@ -1351,25 +1357,32 @@ function treeStats(dir) {
 
 const isOpen = (t) => t.outcome === 'not-attempted';
 
+/** The re-decide's own arguments, checked at START-UP, before the node declaration and before
+ *  any request: prints the problem and returns true when the command cannot run. */
+function redecideUsageProblem() {
+  try { parseMaxLoad5(arg('max-load5', '0')); }
+  catch (e) { console.error(e.message); return true; }
+  if (!arg('input', '') || !arg('out', '') || !REDECIDE_SELECTIONS[arg('select', 'generic-error')]) {
+    console.error('usage: --redecide --input SNAPDIR --out SETDIR --runtime R '
+      + `[--select ${Object.keys(REDECIDE_SELECTIONS).join('|')}] [--concurrency N] `
+      + '[--replay-rps R] [--limit N] [--from N --to M] [--max-load5 L] [--admit-for S] '
+      + '[--leave-pending CLASS,…]');
+    return true;
+  }
+  return false;
+}
+
 async function runRedecide(nodeInfoAtStart) {
   const input = arg('input', '');
   const out = arg('out', '');
   const select = arg('select', 'generic-error');
   const concurrency = Math.max(1, Number(arg('concurrency', '1')));
   const limit = Math.max(0, Number(arg('limit', '0')));
-  let maxLoad5;
-  try { maxLoad5 = parseMaxLoad5(arg('max-load5', '0')); }
-  catch (e) { console.error(e.message); return 2; }
+  const maxLoad5 = parseMaxLoad5(arg('max-load5', '0')); // checked at start-up (redecideUsageProblem)
   const admitFor = Number(arg('admit-for', '0'));
   const leavePendingClasses = arg('leave-pending', '').split(',').map((x) => x.trim()).filter(Boolean);
   const sel = REDECIDE_SELECTIONS[select];
-  if (!input || !out || !sel) {
-    console.error('usage: --redecide --input SNAPDIR --out SETDIR --runtime R '
-      + `[--select ${Object.keys(REDECIDE_SELECTIONS).join('|')}] [--concurrency N] `
-      + '[--replay-rps R] [--limit N] [--from N --to M] [--max-load5 L] [--admit-for S] '
-      + '[--leave-pending CLASS,…]');
-    return 2;
-  }
+  if (redecideUsageProblem()) return 2;
   if (existsSync(join(out, 'SEALED.json'))) {
     throw new RedecidedSetRefused(`${out} is already sealed; a sealed set is never extended`);
   }

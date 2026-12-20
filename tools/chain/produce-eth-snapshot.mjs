@@ -163,6 +163,7 @@
 // not pass them behaves exactly as before.
 
 import { execFile, spawn } from 'node:child_process';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync,
          writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -1897,6 +1898,7 @@ async function main() {
     });
   }
 
+  assertPublishableProvenance(snapshot, 'tools/chain/produce-eth-snapshot.mjs'); // §4.9, the write-time gate
   writeJson('snapshot.json', snapshot);
 
   // ── what was written, and the one skew it carries ────────────────────────

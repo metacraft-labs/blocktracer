@@ -21,7 +21,7 @@ export const URLISH_RE = /(url|uri|endpoint|host|hostname|rpc|providers?|server|
 export const EXEMPT = Object.freeze([
   { file: 'produce-sol-snapshot.mjs', path: 'provenance.accountProviders' },
 ]);
-const OPENERS = /provenance\s*[:=]\s*\{|provenance(?:\.\w+)+\s*=\s*\{|provenance(?:\.\w+)+\.push\(\s*\{/g;
+const OPENERS = /\bprovenance\s*[:=]\s*\{|\bprovenance(?:\??\.\w+)+\.push\(\s*\{/g;
 
 /** The source with comments and string/template contents replaced by spaces (positions kept). */
 function blank(src) {
@@ -40,22 +40,42 @@ function blank(src) {
   return out;
 }
 
-/** Every URL-ish key written into provenance in one source: [{line, key, opener}]. */
+/** Every URL-ish key written into provenance in one source: [{line, key, path}].
+ *
+ * Every way a member gets there is read: an object literal assigned or pushed to provenance
+ * (`provenance: {`, `x.provenance = {`, `p.rerecordings.push({`), recursively, with QUOTED keys
+ * (`'endpoint':`, `"url":`) and the object literals inside a SPREAD (`...{ url }`,
+ * `...(c ? { host } : {})`); a member ASSIGNMENT (`snap.provenance.endpoint = u`,
+ * `snap.provenance['url'] = u`); the object literals passed to `Object.assign(…provenance…, …)`;
+ * and every artifact-resolution sidecar object. */
 const SIDECAR = /format\s*:\s*(?:['"]blocktracer\/artifact-resolution@\d+['"]|ARTIFACT_RESOLUTION_FORMAT)/g;
+// member chain after `provenance`, in the comment- and string-blanked source: `.x` or `['…']`
+const MEMBER = String.raw`(?:\??\.[A-Za-z_$][\w$]*|\[\s*['"][^'"\n]*['"]\s*\])`;
+const ASSIGN = new RegExp(String.raw`\bprovenance((?:${MEMBER})+)\s*=(?![=>])`, 'g');
+const OBJ_ASSIGN = /\bObject\.assign\(\s*[\w$.?]*\bprovenance\b[\w$.?[\]'" ]*,/g;
 
 export function scanSource(src) {
   const b = blank(src);
   const hits = [];
-  // the literals to scan: provenance objects, and every artifact-resolution sidecar object (its
-  // enclosing `{`, found by walking back from its `format:` key in the comment-free source)
-  const opens = [...b.matchAll(OPENERS)].map((m) => ({ at: m.index + m[0].length, opener: m[0] }));
-  for (const m of src.matchAll(SIDECAR)) {
-    let i = m.index - 1, depth = 0;
-    while (i >= 0) { if (b[i] === '}') depth++; else if (b[i] === '{') { if (depth === 0) break; depth--; } i--; }
-    if (i >= 0) opens.push({ at: i + 1, opener: 'artifact-resolution sidecar' });
-  }
-  const walk = (start, end, path) => {
-    // property segments at THIS literal's top level
+  const lineAt = (i) => src.slice(0, i).split('\n').length;
+  const closeOf = (open) => { // index of the brace closing the `{` at `open`
+    let i = open + 1, d = 1;
+    while (i < b.length && d > 0) { if (b[i] === '{') d++; else if (b[i] === '}') d--; i++; }
+    return i - 1;
+  };
+  // member names of a chain like `.rerecordings['url']`, read from the ORIGINAL source
+  const members = (from, to) => [...src.slice(from, to).matchAll(/\.([A-Za-z_$][\w$]*)|\[\s*['"]([^'"\n]*)['"]\s*\]/g)]
+    .map((m) => m[1] ?? m[2]);
+  const report = (key, at, path) => { if (URLISH_RE.test(key)) hits.push({ line: lineAt(at), key, path }); };
+
+  // every TOP-LEVEL `{…}` inside [from, to): the object literals of a spread or an argument list
+  const literalsIn = (from, to) => {
+    const out = [];
+    for (let i = from; i < to; i++) if (b[i] === '{') { const c = closeOf(i); out.push([i, c]); i = c; }
+    return out;
+  };
+
+  const walk = (start, end, path) => { // the literal's body is b[start, end)
     let d = 0, segStart = start;
     const segs = [];
     for (let i = start; i <= end; i++) {
@@ -66,32 +86,65 @@ export function scanSource(src) {
     }
     for (const [s0, s1] of segs) {
       const seg = b.slice(s0, s1);
-      if (/^\s*\.\.\./.test(seg)) continue;
-      const k = /^\s*([A-Za-z_$][\w$]*)\s*(:|$)/.exec(seg);
-      if (!k) continue;
-      const at = s0 + seg.indexOf(k[1]);
-      const kp = `${path}.${k[1]}`;
-      if (URLISH_RE.test(k[1])) hits.push({ line: src.slice(0, at).split('\n').length, key: k[1], path: kp });
-      if (k[2] === ':') {
-        // recurse into an object literal value, or the object literals of an array value
-        const v0 = s0 + k.index + k[0].length;
+      const lead = seg.search(/\S/);
+      if (lead < 0) continue;
+      if (seg.startsWith('...', lead)) { // a spread: walk the object literals it spreads, same path
+        for (const [o, c] of literalsIn(s0 + lead + 3, s1)) walk(o + 1, c, path);
+        continue;
+      }
+      let key, after;
+      const q = b[s0 + lead];
+      if (q === "'" || q === '"') { // a QUOTED key, read from the original source
+        const close = b.indexOf(q, s0 + lead + 1);
+        key = src.slice(s0 + lead + 1, close);
+        after = close + 1;
+      } else {
+        const k = /^[A-Za-z_$][\w$]*/.exec(seg.slice(lead));
+        if (!k) continue;
+        key = k[0];
+        after = s0 + lead + key.length;
+      }
+      const colon = /^\s*:/.exec(b.slice(after, s1));
+      if (!colon && !/^\s*$/.test(b.slice(after, s1)) && !/^\s*\(/.test(b.slice(after, s1))) continue;
+      const kp = `${path}.${key}`;
+      report(key, s0 + lead, kp);
+      if (colon) { // recurse into an object literal value, or the object literals of an array value
+        const v0 = after + colon[0].length;
         const vm = /^\s*(\[\s*)?\{/.exec(b.slice(v0, s1));
-        if (vm) {
-          let i = v0 + vm[0].length, dd = 1;
-          const inner = i;
-          while (i < s1 && dd > 0) { if (b[i] === '{') dd++; else if (b[i] === '}') dd--; i++; }
-          walk(inner, i - 1, vm[1] ? `${kp}[]` : kp);
-        }
+        if (vm) { const o = v0 + vm[0].length - 1; walk(o + 1, closeOf(o), vm[1] ? `${kp}[]` : kp); }
       }
     }
   };
-  for (const m of opens) {
-    let i = m.at, depth = 1;
-    while (i < b.length && depth > 0) { if (b[i] === '{') depth++; else if (b[i] === '}') depth--; i++; }
-    const root = /push\(/.test(m.opener) ? `${m.opener.replace(/\.push\(.*$/, '').replace(/^.*?(provenance)/, '$1')}[]`
-      : m.opener === 'artifact-resolution sidecar' ? 'artifact-resolution'
-      : m.opener.replace(/\s*[:=]\s*\{$/, '').replace(/^.*?(provenance)/, '$1');
-    walk(m.at, i - 1, root);
+
+  // 1. object literals written to provenance, and artifact-resolution sidecars
+  for (const m of b.matchAll(OPENERS)) {
+    const o = m.index + m[0].length - 1;
+    const root = /push\(/.test(m[0]) ? `${m[0].replace(/\.push\(.*$/s, '').replace(/^.*?(provenance)/s, '$1')}[]`
+      : m[0].replace(/\s*[:=]\s*\{$/s, '').replace(/^.*?(provenance)/s, '$1');
+    walk(o + 1, closeOf(o), root.replace(/\s+/g, ''));
+  }
+  for (const m of src.matchAll(SIDECAR)) {
+    if (b.slice(m.index, m.index + 6) !== 'format') continue; // inside a comment or string
+    let i = m.index - 1, depth = 0;
+    while (i >= 0) { if (b[i] === '}') depth++; else if (b[i] === '{') { if (depth === 0) break; depth--; } i--; }
+    if (i >= 0) walk(i + 1, closeOf(i), 'artifact-resolution');
+  }
+  // 2. a member ASSIGNED: the last member named is the key; an object literal value is walked
+  for (const m of b.matchAll(ASSIGN)) {
+    const chainFrom = m.index + 'provenance'.length;
+    const names = members(chainFrom, chainFrom + m[1].length);
+    const path = ['provenance', ...names].join('.');
+    report(names[names.length - 1], m.index, path);
+    const v = /^\s*\{/.exec(b.slice(m.index + m[0].length));
+    if (v) { const o = m.index + m[0].length + v[0].length - 1; walk(o + 1, closeOf(o), path); }
+  }
+  // 3. Object.assign(<…provenance…>, {…}, …): every literal argument, at the target's path
+  for (const m of b.matchAll(OBJ_ASSIGN)) {
+    const pv = b.indexOf('provenance', m.index) + 'provenance'.length;
+    const path = ['provenance', ...members(pv, m.index + m[0].length - 1)].join('.');
+    let d = 1, i = m.index + m[0].length;
+    while (i < b.length && d > 0) { if (b[i] === '(') d++; else if (b[i] === ')') d--; i++; }
+    for (const [o, c] of literalsIn(m.index + m[0].length, i - 1)) walk(o + 1, c, path);
   }
   return hits;
 }
@@ -114,8 +167,18 @@ export function scanAll(dir) {
 }
 
 const VALUE_RE = /[a-z][a-z0-9+.-]*:\/\/|\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|org|net|io|dev|xyz|app|cloud|network|tech|co|ai|internal|local|lan|arpa)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b/i;
-const EXEMPT_VALUE_PATHS = Object.freeze([
-  { chain: /^solana(-|$)/, path: /^provenance\.accountProviders\[\d+\]$/ },
+// THE ONLY VALUE EXEMPTIONS, each by CHAIN, EXACT PATH and the exact VALUES it allows
+// (Data-Contract, snapshot.provenance: attributed public sources may be named, nodes never):
+//   - Solana `provenance.accountProviders[n]`: a public data source, and ONLY one the committed
+//     terms table (sol-source-terms.json) lists, so the attribution cannot name anything else;
+//   - Starknet `provenance.executor`: the executor's build string may name its package registry
+//     `crates.io` and no other host.
+const SOL_TERMS = Object.keys(JSON.parse(readFileSync(new URL('../sol-source-terms.json', import.meta.url), 'utf8')).sources ?? {});
+const HOSTLIKE = new RegExp(VALUE_RE.source, 'gi');
+export const EXEMPT_VALUE_PATHS = Object.freeze([
+  { chain: /^solana(-|$)/, path: /^provenance\.accountProviders\[\d+\]$/, allows: (v) => SOL_TERMS.includes(v) },
+  { chain: /^starknet(-|$)/, path: /^provenance\.executor$/,
+    allows: (v) => !/:\/\//.test(v) && (v.match(HOSTLIKE) ?? []).every((h) => h.toLowerCase() === 'crates.io') },
 ]);
 
 /** VALUE check on a produced snapshot: every string under provenance that holds a URL, host or
@@ -127,7 +190,7 @@ export function provenanceValueProblems(snapshot) {
     if (Array.isArray(v)) v.forEach((x, i) => walk(x, `${path}[${i}]`));
     else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) walk(x, `${path}.${k}`);
     else if (typeof v === 'string' && VALUE_RE.test(v)
-      && !EXEMPT_VALUE_PATHS.some((e) => e.chain.test(chain) && e.path.test(path))) out.push(path);
+      && !EXEMPT_VALUE_PATHS.some((e) => e.chain.test(chain) && e.path.test(path) && e.allows(v))) out.push(path);
   };
   walk(snapshot?.provenance, 'provenance');
   return out;
