@@ -22,7 +22,9 @@
     "",
     "Every entry in both lists carries `review`: who reviewed it (`by`) and the review records",
     "it was bound under (`record`, a list of one or more `{id, date}` objects, each record with",
-    "its own non-empty `id` and the ISO date `YYYY-MM-DD` of that record). tools/chain/frozen-bundles-selftest.mjs fails",
+    "its own non-empty `id` and the ISO date `YYYY-MM-DD` of that record, and optionally `bound`,",
+    "the commit that record's review section binds, as 40 lowercase hex; no other member).",
+    "tools/chain/frozen-bundles-selftest.mjs fails",
     "on an empty `reason`, a missing or incomplete `review`, a revision listed in both lists, a",
     "`pinned` entry for an input that writes no sidecar, and a `pinned` set that differs from",
     "flake.lock, so a pin move updates this list in the same change.",
@@ -41,7 +43,8 @@
       "review": {
         "by": "security review",
         "record": [
-          { "id": "review-blocktracer-runtime-pin-e0f75963-457b2c7e.md", "date": "2026-12-20" },
+          { "id": "review-blocktracer-runtime-pin-e0f75963-457b2c7e.md", "date": "2026-12-20",
+            "bound": "c2e74f6c6e3867c3fc0482d31a44fde731bd3a0c" },
           { "id": "review-aztec-runtime-range-abd5aade-f12b2495.md", "date": "2026-12-20" }
         ]
       },

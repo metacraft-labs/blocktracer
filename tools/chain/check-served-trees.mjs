@@ -9,14 +9,23 @@
 // against the current decision on every deploy.
 //
 //   node tools/chain/check-served-trees.mjs --site DIR --origin URL|DIR \
-//        [--pointer-targets DIR] [--cache DIR] [--drops FILE] [--helper BIN]
+//        --pointer-targets DIR [--cache DIR] [--drops FILE] [--helper BIN]
 //   node tools/chain/check-served-trees.mjs --origin URL|DIR --chain C \
-//        --generation G --upload-tree DIR [--pointer-targets DIR] …
+//        --generation G --upload-tree DIR --pointer-targets DIR …
 //
 // The first form checks every chain in the registry of the tree about to be
 // uploaded (`--site`); the second checks one chain, whose generation `G` this
 // upload makes current. `--upload-tree` is `--site` by another name. It reads the
 // origin and two local directories and WRITES NOTHING to any origin.
+//
+// `--pointer-targets` IS REQUIRED, on every deploy. It is a staged copy of what the
+// origin serves now (`tools/chain/stage-live-data-plane.sh`), and the drop rule, the
+// pointer check over the origin as the upload leaves it and the unchanged-trace check
+// all read it. There is no form that checks the upload alone: the check refuses, by
+// name and with exit 2, when the flag is missing, when the directory does not exist,
+// and when it lacks `d/{chain}/current.json` for any chain in the client's registry,
+// because a directory without the pointers the origin serves is not a staged live copy
+// and every rule that reads it would pass against absence.
 //
 // For each chain:
 //
@@ -40,7 +49,8 @@
 //     of `positions.json`, `calltrace.json` and `instructions.json` for a trace
 //     address both trees hold.
 //
-// Exit 0 when every check passes, 1 on a finding, 2 on a usage error.
+// Exit 0 when every check passes, 1 on a finding, 2 on a usage error or a refused
+// `--pointer-targets`.
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -106,6 +116,19 @@ const readLocal = (dir, rel) => {
   if (!existsSync(p)) return null;
   try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return undefined; }
 };
+
+/**
+ * Why `live` is not a staged live copy for `chains`, or `[]`: it must be a directory, and hold
+ * `d/{chain}/current.json` for every chain the client being deployed reads.
+ */
+export function liveCopyRefusals(live, chains) {
+  if (!existsSync(live) || !statSync(live).isDirectory()) {
+    return [`--pointer-targets ${live} does not exist; stage the live data plane first`];
+  }
+  const missing = chains.filter((c) => !existsSync(join(live, 'd', c, 'current.json')));
+  return missing.length === 0 ? [] : [`--pointer-targets ${live} is not a staged live copy: it holds `
+    + `no d/{chain}/current.json for ${missing.join(', ')}`];
+}
 
 /** The site's chain registry (`registry/chains.v*.json`), or null. */
 export function siteRegistry(site) {
@@ -241,6 +264,10 @@ function parseArgs(argv) {
   }
   if (!o.site) throw new Error('--site DIR (or --upload-tree DIR) is required');
   if (!o.origin) throw new Error('--origin URL|DIR is required');
+  if (!o.live) {
+    throw new Error('--pointer-targets DIR is required: every deploy is checked against a staged '
+      + 'copy of what the origin serves now (tools/chain/stage-live-data-plane.sh)');
+  }
   if (o.generation && o.chains.length !== 1) throw new Error('--generation needs exactly one --chain');
   return o;
 }
@@ -257,6 +284,12 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
   const registered = reg && reg.chains && typeof reg.chains === 'object' ? Object.keys(reg.chains).sort() : null;
   if (!registered) fail('', `the upload carries no readable registry/chains.v*.json, so the client's chains are unknown`);
   const chains = o.chains.length ? o.chains : (registered ?? []);
+  // Every chain the client reads, not only the ones this run checks: the client serves them all.
+  const refused = liveCopyRefusals(o.live, [...new Set([...(registered ?? []), ...o.chains])].sort());
+  if (refused.length) {
+    for (const r of refused) console.error(`check-served-trees: REFUSED: ${r}`);
+    return 2;
+  }
   for (const c of o.chains) if (registered && !registered.includes(c)) fail(c, 'is not in the client registry');
   // The allow-list's shape is checked by the helper, which is what reads it.
   const drops = o.drops ?? join(HERE, 'source-display-drops.json');
@@ -276,7 +309,7 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
   let stats = null;
   if (helper && chains.length) {
     const args = ['--site', o.site, '--cache', join(cacheDir, 'verdicts'), '--drops', drops];
-    if (o.live) args.push('--pointer-targets', o.live);
+    args.push('--pointer-targets', o.live);
     for (const c of chains) args.push('--chain', c);
     const r = spawnSync(helper, args, { encoding: 'utf8', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'inherit'] });
     let out = null;

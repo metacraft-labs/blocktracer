@@ -1249,6 +1249,7 @@ proc seedServedClass(store: ObjectStore, codeHash: string, pin: JsonNode): strin
                               "sourceBundleId": id, "bundle": bundleRel}) & "\n")
 
 suite "§2.1a — the publish withdraws an unjudged class the current list no longer admits":
+  # Only behind `withdrawUnadmittedUnjudged`, which is off by default.
   let rel = listedRelease()
   let admittedPin = %*{"name": rel["name"], "version": rel["version"],
                        "integrity": rel["integrity"]}
@@ -1270,7 +1271,9 @@ suite "§2.1a — the publish withdraws an unjudged class the current list no lo
     let keptKey = seedServedClass(store, kept, admittedPin)
     let keptBefore = store.get(keptKey).data
     check not fileExists(tree / droppedKey) and not fileExists(tree / keptKey)
-    let res = publishTree(store, tree, defaultOptions())
+    var opts = defaultOptions()
+    opts.withdrawUnadmittedUnjudged = true
+    let res = publishTree(store, tree, opts)
     check res.len == 1 and res[0].pointerFlipped
     check res[0].pointersWithdrawn == @[droppedKey]
     check parseJson(store.get(droppedKey).data) == withdrawalPointer(DemoChain, dropped)
@@ -1284,7 +1287,9 @@ suite "§2.1a — the publish withdraws an unjudged class the current list no lo
       if p.endsWith("/current.json"): own = p.relativePath(tree); break
     check own.len > 0
     let store = newLocalObjectStore(tmp("b1-own-store"))
-    let res = publishTree(store, tree, defaultOptions())
+    var opts = defaultOptions()
+    opts.withdrawUnadmittedUnjudged = true
+    let res = publishTree(store, tree, opts)
     check own notin res[0].pointersWithdrawn
     check store.get(own).data == readFile(tree / own)
 
@@ -1297,9 +1302,38 @@ suite "§2.1a — the publish withdraws an unjudged class the current list no lo
     # The pointer names a bundle the origin does not hold: the list would admit its
     # pin, and the admission function does not admit it.
     store.del(parseJson(store.get(key).data)["bundle"].getStr)
-    let res = publishTree(store, tree, defaultOptions())
+    var opts = defaultOptions()
+    opts.withdrawUnadmittedUnjudged = true
+    let res = publishTree(store, tree, opts)
     check key in res[0].pointersWithdrawn
     check parseJson(store.get(key).data) == withdrawalPointer(DemoChain, missing)
+
+  test "OFF BY DEFAULT: the unjudged unadmitted pointer is left in place and the deploy check fails":
+    # Fail-closed: without the option nothing is withdrawn, so the served pointer still
+    # names a bundle the current list does not admit, and the deploy-time check
+    # (`checkServedPointers`) refuses it: the chain is not switched, and the class is
+    # never served as admitted.
+    let tree = tmp("b1-off-tree")
+    genGen1(tree, seed)
+    let store = newLocalObjectStore(tmp("b1-off-store"))
+    let droppedKey = seedServedClass(store, dropped, droppedPin)
+    let before = store.get(droppedKey).data
+    check not defaultOptions().withdrawUnadmittedUnjudged
+    var said = ""
+    try:
+      discard publishTree(store, tree, defaultOptions())
+    except PublishError as e:
+      said = e.msg
+    check "fail the deploy-time check" in said and droppedKey in said and
+          "the admitted pointer's bundle is not admitted" in said
+    check store.get(droppedKey).data == before
+    check not store.exists("d" / DemoChain / "current.json")
+    var direct = ""
+    try:
+      discard checkServedPointers(store, tree, DemoChain)
+    except PublishError as e:
+      direct = e.msg
+    check droppedKey in direct
 
 # ---------------------------------------------------------------------------
 # THE SERVED POINTERS ARE CHECKED LAST AND THE SWITCH IS CONDITIONAL

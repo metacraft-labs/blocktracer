@@ -3466,6 +3466,26 @@ suite "a sidecar may fill a missing binding, never replace one":
     ck "`rev`" in refusal(table(%[entry("ABC")], %[]))
     ck "lists no runtime revision" in refusal(table(%[], %[]))
 
+    # A record may carry `bound`, the commit its review section binds: exactly 40
+    # lowercase hex. Any other member of a record is refused.
+    block:
+      var withBound = entry(A)
+      withBound["review"] = review.copy
+      withBound["review"]["record"] = %*[{"id": "r", "date": "2026-12-20",
+                                          "bound": "c".repeat(40)}, dated]
+      ck refusal(table(%[withBound], %[])) == ""
+    for bad in [%"C".repeat(40), %"c".repeat(39), %"c".repeat(41), %"", %"g".repeat(40),
+                %1]:
+      var partial = entry(A)
+      partial["review"] = review.copy
+      partial["review"]["record"] = %*[{"id": "r", "date": "2026-12-20", "bound": bad}]
+      ck "`bound`" in refusal(table(%[partial], %[]))
+    block:
+      var extra = entry(A)
+      extra["review"] = review.copy
+      extra["review"]["record"] = %*[{"id": "r", "date": "2026-12-20", "commit": "c"}]
+      ck "carries `commit`" in refusal(table(%[extra], %[]))
+
   test "the capture's binding wins over a sidecar that would withhold it":
     # The capture states the listed pin; the sidecar says unbound. The page stays up.
     let r = ingestWith("ph-wins-up", proc (d: string) =
@@ -3572,9 +3592,10 @@ suite "a sidecar may fill a missing binding, never replace one":
     # 9 + 2; capture wins up 9 + 2; capture wins down 10; no entries 4.
     # The fixtures' runtime: 9 + 2. A named input: 9, then 3 x (9 + 1), then 2. The
     # table's shape: 1 + 1 + 2 + 1 + 1 (`by`) + 11 (records, each with its own id
-    # and ISO date) + 1 (two dated records) + 1 (`isIsoDate`) + 1 + 1 + 1 + 1.
+    # and ISO date) + 1 (two dated records) + 1 (`isIsoDate`) + 1 + 1 + 1 + 1, then
+    # `bound`: 1 accepted + 6 refused + 1 unknown member.
     expectCount(13 + 9 + 3 * 10 + 10 + 10 + 10 + 10 + 11 + 11 + 10 + 4 + 13 + 2 + 2 +
-                11 + (9 + 3 * 10 + 2) + 23)
+                11 + (9 + 3 * 10 + 2) + 23 + 8)
 
 suite "the class decision is one decision: scope, agreement, positions, frames, manifest":
   asserted = 0

@@ -113,7 +113,12 @@ proc usage() =
 
   --parallelism N            aws processes run at once for listings and read-backs (16)
   --transfer-concurrency N   requests one bulk upload keeps in flight (64)
-  --quiet                    no per-phase progress on stderr"""
+  --quiet                    no per-phase progress on stderr
+  --withdraw-unadmitted-unjudged
+                             withdraw a served pointer of a class the tree does not judge
+                             whose bundle the current list no longer admits. Off by
+                             default: such a pointer is left in place and the deploy-time
+                             check fails the publish on it"""
 
 proc main() =
   var
@@ -165,6 +170,7 @@ proc main() =
       of "merge-registry": opts.mergeRegistry = true
       of "allow-new-chain": opts.allowNewChain = true
       of "pointer-cas": opts.pointerCas = true
+      of "withdraw-unadmitted-unjudged": opts.withdrawUnadmittedUnjudged = true
       of "recover-own-lease": recoverOwn = true
       of "quiet": opts.progress = false
       of "help", "h": usage(); return

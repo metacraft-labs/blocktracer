@@ -196,6 +196,22 @@ console.log('the sidecar runtime trust table is reviewed, and pins exactly the s
     ok(onlyBy(broken((t) => { t.pinned[0].review = { ...review, record }; }), 'review'),
        `a review with ${what} is refused`);
   }
+  // A record may carry `bound`, the commit its review section binds: exactly 40 lowercase hex.
+  // Any other member of a record is refused.
+  for (const [what, record] of [
+    ['a `bound` in upper case', [rec({ bound: 'C'.repeat(40) })]],
+    ['a `bound` one digit short', [rec({ bound: 'c'.repeat(39) })]],
+    ['a `bound` one digit long', [rec({ bound: 'c'.repeat(41) })]],
+    ['an empty `bound`', [rec({ bound: '' })]],
+    ['a `bound` that is not hex', [rec({ bound: 'g'.repeat(40) })]],
+    ['a `bound` that is a number', [rec({ bound: 1 })]],
+    ['a member other than id, date and bound', [rec({ commit: 'c'.repeat(40) })]]]) {
+    ok(onlyBy(broken((t) => { t.pinned[0].review = { ...review, record }; }), 'review'),
+       `a review with ${what} is refused`);
+  }
+  ok(broken((t) => { t.pinned[0].review = { ...review, record: [rec({ bound: 'c'.repeat(40) }), rec({ id: 'y' })] }; })
+       .length === 0,
+     'CONTROL: a record with a 40-hex `bound` beside one without is accepted');
   ok(isIsoDate('2026-12-19') && isIsoDate('2024-02-29') && !isIsoDate('2026-02-29')
      && !isIsoDate('2026-1-09') && !isIsoDate(20261219),
      'CONTROL: the ISO date rule accepts real days and refuses the rest');
@@ -208,6 +224,15 @@ console.log('the sidecar runtime trust table is reviewed, and pins exactly the s
   ok(records.every((r) => typeof r.id === 'string' && r.id.length > 0 && isIsoDate(r.date))
        && new Set(records.map((r) => r.id)).size === records.length,
      'each committed record names itself once and carries its own date');
+  {
+    // The pin review's record binds the commit its section names; the other record is {id, date}.
+    const bound = records.filter((r) => 'bound' in r);
+    ok(bound.length === 1 && bound[0] === records[0]
+         && bound[0].bound === 'c2e74f6c6e3867c3fc0482d31a44fde731bd3a0c',
+       'the committed pin record carries the commit its section binds, and only it does');
+    ok(records.slice(1).every((r) => Object.keys(r).sort().join() === 'date,id'),
+       'the committed range-audit record carries {id, date} only');
+  }
   ok(table.pinned.every((e) => !('date' in e.review)),
      'no review carries a date shared across its records');
   ok(JSON.stringify(table.pinned[0].conditions) === JSON.stringify(['live conditions: (a) a per-request '
@@ -268,5 +293,5 @@ console.log('a release the runtime cannot verify is named, never resolved silent
 }
 
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 19 + 8 + 3 + 5 + 37 + 4);
+assert.equal(n, 19 + 8 + 3 + 5 + 37 + 10 + 4);
 console.log('PASS');

@@ -239,6 +239,13 @@ type
                                  ## when present, after the pointer, guarded by `bt-head`
     baseGeneration*: string    ## with pointerCas: the generation this tree built on
                                ## ("" = the store's pointer must be absent)
+    withdrawUnadmittedUnjudged*: bool
+      ## Write a withdrawal for a served pointer of a class this generation does not
+      ## judge whose bundle the current source-display list no longer admits
+      ## (`withdrawDroppedClasses`). OFF by default, pending a decision on whether a
+      ## publish may withdraw a class it did not judge. Off, such a pointer is left
+      ## in place and the deploy-time check fails on it (`checkServedPointers`), so
+      ## the chain is not switched: fail-closed, never served.
 
   ## ── `refreshContent`, and why "present ⇒ skip" is not enough on its own ────
   ##
@@ -1206,15 +1213,19 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     return
 
   # ── A CLASS THIS GENERATION DOES NOT JUDGE, WHOSE SERVED BUNDLE THE CURRENT LIST
-  # NO LONGER ADMITS, IS WITHDRAWN (Static-Site-Architecture.md §2.1a) ──────────
+  # NO LONGER ADMITS, IS WITHDRAWN ONLY BEHIND `withdrawUnadmittedUnjudged`
+  # (Static-Site-Architecture.md §2.1a) ────────────────────────────────────────
   #
   # The generation wrote its own pointer for every class it judges; every other
   # class keeps the pointer already served. When that pointer admits a bundle the
   # source-display list has since dropped, it would go on showing source no rule
-  # allows, so the publish writes a withdrawal for it here: after this cycle's
-  # objects, before the flip and before any deploy-time check reads the served
-  # pointers. A pointer that still admits is not rewritten.
-  result.pointersWithdrawn = withdrawDroppedClasses(store, treeDir, chain)
+  # allows. With the option, the publish writes a withdrawal for it here: after this
+  # cycle's objects, before the flip and before any deploy-time check reads the
+  # served pointers; a pointer that still admits is not rewritten. Without it (the
+  # default, pending a decision), the pointer is left in place and the deploy-time
+  # check below fails on it, so the chain is not switched: fail-closed.
+  if opts.withdrawUnadmittedUnjudged:
+    result.pointersWithdrawn = withdrawDroppedClasses(store, treeDir, chain)
 
   # Step 12: the visibility flip. Everything it can reference is already present.
   #

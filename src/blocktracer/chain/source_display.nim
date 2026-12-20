@@ -403,6 +403,20 @@ proc parseSidecarRuntimes*(text: string): seq[SidecarRuntime] =
           file & ": every `" & member & "` entry carries a `review` whose `record` " &
           "lists one or more `{id, date}` records, each with a non-empty id and an " &
           "ISO date; '" & $e & "' does not")
+      # A record may also carry `bound`: the commit its review section binds, exactly
+      # 40 lowercase hex. No other member is accepted.
+      for r in records:
+        for k, v in r:
+          if k notin ["id", "date", "bound"]:
+            raise newException(ValueError,
+              file & ": a review record carries only `id`, `date` and an optional " &
+              "`bound`; '" & $r & "' carries `" & k & "`")
+        let bound = r{"bound"}
+        if bound != nil and (bound.kind != JString or bound.getStr.len != 40 or
+                             not bound.getStr.allCharsInSet({'0'..'9', 'a'..'f'})):
+          raise newException(ValueError,
+            file & ": a review record's `bound` is the commit its review section " &
+            "binds, 40 lowercase hex; '" & $r & "' is not")
       for prior in result:
         if prior.rev == rev and prior.pinned != isPinned:
           raise newException(ValueError,

@@ -8,7 +8,7 @@
 ## it reads two LOCAL directories and writes nothing but its cache:
 ##
 ##   --site DIR             the tree this deploy uploads
-##   --pointer-targets DIR  a copy of what the origin serves now (optional)
+##   --pointer-targets DIR  a copy of what the origin serves now (required)
 ##
 ## Every object is read through `display_decision.fileReader([site, live])`: the
 ## site first, then the live copy, which is what the origin serves once the upload
@@ -225,10 +225,16 @@ proc main(): int =
   if site.len == 0 or not dirExists(site):
     stderr.writeLine "blocktracer-served-trees: --site DIR is required and must exist"
     return 2
-  if live.len > 0 and not dirExists(live):
+  # A staged copy of what the origin serves is required: without it the drop rule, the
+  # pointer check over the origin as the upload leaves it and the unchanged-trace check
+  # would all read the upload alone and pass against absence.
+  if live.len == 0:
+    stderr.writeLine "blocktracer-served-trees: --pointer-targets DIR is required"
+    return 2
+  if not dirExists(live):
     stderr.writeLine "blocktracer-served-trees: --pointer-targets " & live & " does not exist"
     return 2
-  let roots = (if live.len > 0: @[site, live] else: @[site])
+  let roots = @[site, live]
   let read = fileReader(roots)
   var findings: seq[Finding]
   proc fail(check, chain, obj, what: string) =
@@ -310,7 +316,7 @@ proc main(): int =
 
     # ── Drops: what the served tree showed before, against the current decision.
     var before = initOrderedTable[string, string]()   # class -> where it was shown
-    if live.len > 0:
+    block:
       for d, rs in traceDirs:
         if live notin rs: continue
         let m = readJsonAt([live], d / "manifest.json")

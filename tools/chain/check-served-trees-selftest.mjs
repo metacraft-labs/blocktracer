@@ -84,13 +84,15 @@ function txObject(dir, edges = [{ address: A, codeHash: CLS }]) {
   put(dir, `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`, { chain: CHAIN, codeEdges: edges });
 }
 function admit(dir, cls = CLS, extra = {}) {
-  const id = hex(`bundle-${cls}`, 40);
-  put(dir, `src/${CHAIN}/${cls}/current.json`,
-    { chain: CHAIN, codeHash: cls, sourceBundleId: `sha1:${id}`, bundle: `src/${CHAIN}/${cls}/${id}.json` });
-  put(dir, `src/${CHAIN}/${cls}/${id}.json`, { codeHash: cls,
+  // The id is the sha1 of the bundle's bytes, as every producer derives it.
+  const bytes = `${JSON.stringify({ codeHash: cls,
     provider: `npm:${RELEASE.name}@${RELEASE.version}`,
     debug: { binding: 'pinned-package', pin: { name: RELEASE.name, version: RELEASE.version,
-      integrity: RELEASE.integrity }, ...extra } });
+      integrity: RELEASE.integrity }, ...extra } }, null, 1)}\n`;
+  const id = createHash('sha1').update(bytes).digest('hex');
+  put(dir, `src/${CHAIN}/${cls}/current.json`,
+    { chain: CHAIN, codeHash: cls, sourceBundleId: `sha1:${id}`, bundle: `src/${CHAIN}/${cls}/${id}.json` });
+  put(dir, `src/${CHAIN}/${cls}/${id}.json`, bytes);
   return `sha1:${id}`;
 }
 function withdraw(dir, cls = CLS) {
@@ -183,7 +185,9 @@ console.log('the served generation: marked, rebuilt, or the deploy fails');
   ok(failsWith(await run(scenario((t) => servedMarked(t)), [],
     { originUrl: 'https://origin.invalid', fetchImpl: status500 }), 'HTTP 500'),
      'an origin that answers current.json with an error fails');
-  ok(failsWith(await run(scenario(({ live }) => { txObject(live); withdraw(live); })),
+  // The live copy is staged (M2 refuses one without the chain's pointer); the ORIGIN does
+  // not serve the chain, and the upload does not build it.
+  ok(failsWith(await run(scenario(({ live }) => { generation(live, '1'); txObject(live); withdraw(live); })),
     'does not serve d/aztec-testnet/current.json'),
      'a chain the origin does not serve and the upload does not build fails');
   ok(JSON.stringify(generationsReadBy({ maps: { h: ['d/c/g/3/x', 'd/c/g/1/y'] } }, 'c')) === '["1","3"]',
@@ -483,7 +487,71 @@ console.log('unchanged traces and the served pointers');
      'a malformed pointer fails through the deploy-time pointer check');
 }
 
+console.log('--pointer-targets is required, and must be a staged live copy (SEC-962)');
+{
+  const t = scenario((x) => servedMarked(x));
+  const refused = async (args) => {
+    const lines = [];
+    const orig = console.error;
+    console.error = (...a) => { lines.push(a.join(' ')); };
+    let code;
+    try { code = await main(args); } finally { console.error = orig; }
+    return { code, text: lines.join('\n') };
+  };
+  const base = ['--site', t.site, '--origin', t.origin, '--cache', CACHE, '--helper', HELPER];
+  const missing = await refused(base);
+  ok(missing.code === 2 && missing.text.includes('--pointer-targets DIR is required'),
+     'a check without --pointer-targets is refused by name (no upload-only form)');
+  const gone = await refused([...base, '--pointer-targets', join(t.site, 'no-such-dir')]);
+  ok(gone.code === 2 && gone.text.includes('does not exist'),
+     'a --pointer-targets directory that does not exist is refused by name');
+  const empty = join(WORK, 'empty-live');
+  mkdirSync(empty, { recursive: true });
+  const unstaged = await refused([...base, '--pointer-targets', empty]);
+  ok(unstaged.code === 2 && unstaged.text.includes(`no d/{chain}/current.json for ${CHAIN}`),
+     'a --pointer-targets directory without the chain\'s current.json is refused, naming the chain');
+  ok((await refused([...base, '--pointer-targets', t.live])).code === 0,
+     'CONTROL: the same check over the staged live copy passes');
+  const h = spawnSync(HELPER, ['--site', t.site, '--chain', CHAIN, '--drops',
+    join(HERE, 'source-display-drops.json')], { encoding: 'utf8' });
+  ok(h.status === 2 && h.stderr.includes('--pointer-targets DIR is required'),
+     'the tree helper refuses to run without --pointer-targets');
+}
+
+console.log('the live data plane is staged read-only, by one script');
+{
+  // A stand-in `aws` on PATH records every call and serves a fixed bucket listing: the
+  // script's only job is the calls it makes, and no test may reach a real bucket.
+  const bin = join(WORK, 'fake-aws-bin');
+  const log = join(WORK, 'fake-aws.log');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'aws'), `#!/usr/bin/env bash
+echo "$*" >> "${log}"
+[ "$FAKE_EMPTY" = 1 ] && exit 0
+dest="$4"; prefix="\${3##*/}"
+mkdir -p "$dest" && echo x > "$dest/one-\${prefix}.json"
+`, { mode: 0o755 });
+  const script = join(HERE, 'stage-live-data-plane.sh');
+  const stage = (dest, env = {}) => spawnSync('bash', [script, 'live-bucket', 'https://r2.invalid', dest],
+    { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`,
+      AWS_ACCESS_KEY_ID: 'id', AWS_SECRET_ACCESS_KEY: 'secret', GITHUB_ENV: '', ...env } });
+  writeFileSync(log, '');
+  const dest = join(WORK, 'staged');
+  const r = stage(dest);
+  const calls = readFileSync(log, 'utf8').trim().split('\n');
+  ok(r.status === 0 && calls.length === 5
+       && calls.every((c) => /^s3 sync s3:\/\/live-bucket\/(d|idx|t|src|registry) \S+ --endpoint-url https:\/\/r2\.invalid --only-show-errors$/.test(c)),
+     'the script only ever syncs FROM the bucket, one call per data-plane prefix');
+  ok(['d', 'idx', 't', 'src', 'registry'].every((p) => existsSync(join(dest, p))),
+     'every data-plane prefix is staged');
+  ok(stage(join(WORK, 'staged-empty'), { FAKE_EMPTY: '1' }).status === 1,
+     'a stage that brought nothing is refused');
+  ok(stage(join(WORK, 'staged-nocred'), { AWS_ACCESS_KEY_ID: '' }).status === 1,
+     'a stage without a credential is refused');
+}
+
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 6 + 2 + 4 + 2 + 4) + 11 + 5 + 3);
+assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 6 + 2 + 4 + 2 + 4) + 11 + 5 + 3
+  + 5 + 4);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

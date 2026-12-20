@@ -43,9 +43,14 @@ export function isIsoDate(s) {
   return t.getUTCFullYear() === y && t.getUTCMonth() === mo - 1 && t.getUTCDate() === d;
 }
 
-/** Whether `r` is one review record: an object with a non-empty `id` and an ISO `date`. */
+/**
+ * Whether `r` is one review record: an object with a non-empty `id`, an ISO `date` and, optionally,
+ * `bound`, the commit its review section binds (exactly 40 lowercase hex), and no other member.
+ */
 const isReviewRecord = (r) => r !== null && typeof r === 'object' && !Array.isArray(r)
-  && nonEmpty(r.id) && isIsoDate(r.date);
+  && nonEmpty(r.id) && isIsoDate(r.date)
+  && Object.keys(r).every((k) => ['id', 'date', 'bound'].includes(k))
+  && (r.bound === undefined || (typeof r.bound === 'string' && /^[0-9a-f]{40}$/.test(r.bound)));
 
 /** The `aztec-avm-runtime` inputs `flake.lock` records for the root flake: `{input: rev}`. */
 export function runtimeInputsOf(lock) {
@@ -106,10 +111,12 @@ export function trustTableFindings(table, lock) {
       } else {
         if (!nonEmpty(r.by)) find('review', `${at} (${e?.rev}) review states no \`by\``);
         // `record` lists the review records the entry was bound under: at least one, each
-        // with its own id and the ISO date of that record.
+        // with its own id and the ISO date of that record, and optionally the commit its
+        // review section binds (`bound`); no other member.
         if (!Array.isArray(r.record) || r.record.length === 0 || !r.record.every(isReviewRecord)) {
           find('review', `${at} (${e?.rev}) review states no \`record\` list of `
-            + '`{id, date}` records, each with a non-empty id and an ISO date');
+            + '`{id, date}` records, each with a non-empty id and an ISO date (and, '
+            + 'optionally, `bound`: 40 lowercase hex), and nothing else');
         }
       }
       // `conditions`, where an entry carries them: the review's requirements, verbatim.
