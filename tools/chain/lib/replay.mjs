@@ -44,6 +44,8 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
+import { containerVersion } from './producer-runtime.mjs';
+import { RECORDER } from './producer-facts.mjs';
 import { classifyRefusal } from './refusal.mjs';
 
 /** THE REPLAY'S TIME BUDGET, in whole seconds: passed to the driver as `--budget-s`.
@@ -688,6 +690,16 @@ export async function preflightToolchain({ nodeBin, runtime, avm, ctWriter }) {
  *  @param {boolean} containerOnDisk whether it is actually there
  *  @param {number}  containerBytes  its size, measured (0 when absent)
  */
+/** '' when the CTFS container at `file` is the version `label` names (`ctfs/v<N>`, N the
+ *  header's version byte); otherwise why not. The label is a term of every trace address. */
+export function containerLabelProblem(file, label) {
+  const v = containerVersion(file);
+  if (`ctfs/v${v}` === label) return '';
+  return `a CTFS v${v} container, and this producer labels its traces ${label}. The label is a `
+    + 'term of every trace address; label the producer from the container header '
+    + '(lib/producer-facts.mjs RECORDER).';
+}
+
 export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
   // ── RULE 0: A RUN THAT WAS STOPPED HAS NO VERDICT ─────────────────────────────────────
   //
@@ -1217,6 +1229,14 @@ export async function replayTransaction({
   const onDisk = existsSync(ctPath);
   const bytes = onDisk ? (await readFile(ctPath)).length : 0;
   const decided = decideOutcome(r, ctRelative ?? ctPath, onDisk, bytes);
+  // THE LABEL IS THE BYTES: a container this recorder wrote must be the CTFS version the
+  // producer publishes it under (`RECORDER.traceSchema`), because that string is a term of the
+  // trace's address. A mismatch is a stale label, and every trace under it would be published
+  // where no page looks — refused here, naming both, before anything is written downstream.
+  if (onDisk && decided.replayed) {
+    const problem = containerLabelProblem(ctPath, RECORDER.traceSchema);
+    if (problem) throw new Error(`replayTransaction: ${ctRelative ?? ctPath}: ${problem}`);
+  }
   if (decided.replayed) {
     decided.container = ctRelative ?? ctPath;
     // Absent rather than empty when there is nothing: an absent key reads as "this capture
