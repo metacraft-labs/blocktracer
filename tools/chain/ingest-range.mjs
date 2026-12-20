@@ -80,7 +80,7 @@
 //
 //   node tools/chain/ingest-range.mjs --redecide --input SNAPDIR --out SETDIR \
 //     --runtime R [--select generic-error|history-undecided] [--concurrency N] \
-//     [--replay-rps R] [--limit N] [--from N --to M] [--body-dir DIR]
+//     [--replay-rps R] [--replay-budget-s S] [--limit N] [--from N --to M] [--body-dir DIR]
 //
 //   --redecide    RE-DECIDE named rows instead of ingesting a range (Chain-Data-Ingestion
 //                 §6.2 ⑥): replay exactly the selected rows of SNAPDIR/snapshot.json (a
@@ -120,7 +120,7 @@ import { spawnSync } from 'node:child_process';
 import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
          refuseBodyUnavailable, refuseBodySourceUnreachable,
          chainPublishedNoPublicExecution, positionInBlock } from './lib/refusal.mjs';
-import { preflightToolchain, replayTransaction } from './lib/replay.mjs';
+import { parseReplayBudgetS, preflightToolchain, replayTransaction } from './lib/replay.mjs';
 import { startBodyProxy } from './lib/body-proxy.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT, settleHeldFormat, assertWritableSnapshot, formatForGrownSnapshot }
@@ -225,6 +225,24 @@ const compactThreshold = (() => {
         'raw size asks for nothing.');
   }
   return String(raw);
+})();
+
+// ── `--replay-budget-s`, THE TIME A REPLAY MAY TAKE ───────────────────────────
+//
+// Forwarded to every replay as the runtime's `--budget-s`, and `run` stops the
+// driver's process group at budget + `REPLAY_KILL_GRACE_S`. Over it the row is
+// `runtime-budget-exceeded` (repairable), never a trace. Default 1200 s: see
+// `DEFAULT_REPLAY_BUDGET_S` in lib/replay.mjs for the 902 s measurement behind it.
+// Replays run one after another here, so without it one slow transaction holds
+// every transaction behind it.
+const replayBudgetS = (() => {
+  try {
+    return parseReplayBudgetS(arg('replay-budget-s', ''));
+  } catch (e) {
+    // Not `die`: this runs before it is declared (a call would be a TDZ ReferenceError).
+    console.error(`ingest-range: ${e.message}`);
+    process.exit(2);
+  }
 })();
 
 // 0 = every transaction in the range (every index since L6). A budget is a statement
@@ -974,7 +992,7 @@ async function decideRow(t, ctx) {
     nodeBin, runtime, url: proxy.url, txHash: t.txHash,
     ctPath: join(ctx.dir, ctRel), ctRelative: ctRel,
     sourcesPath: join(ctx.dir, srcRel), sourcesRelative: srcRel,
-    avm, ctWriter, compactThreshold,
+    avm, ctWriter, compactThreshold, budgetS: replayBudgetS,
   });
   const ms = Date.now() - started;
 
@@ -1291,7 +1309,7 @@ async function runRedecide(nodeInfoAtStart) {
   if (!input || !out || !sel) {
     console.error('usage: --redecide --input SNAPDIR --out SETDIR --runtime R '
       + `[--select ${Object.keys(REDECIDE_SELECTIONS).join('|')}] [--concurrency N] `
-      + '[--replay-rps R] [--limit N] [--from N --to M] [--max-load5 L] [--admit-for S] '
+      + '[--replay-rps R] [--replay-budget-s S] [--limit N] [--from N --to M] [--max-load5 L] [--admit-for S] '
       + '[--leave-pending CLASS,…]');
     return 2;
   }

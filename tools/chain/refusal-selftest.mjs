@@ -266,6 +266,18 @@ function untracedRowOfEveryReason() {
   rows.push(withholdNoTerms({ txHash: '0x0d', blockNumber: 110, txIndexInBlock: 0,
                               revertCode: 0, transactionFee: '0x1', bodySource: 'store',
                               outcome: 'replayed', refusalReason: undefined }));
+  // 14. runtime-budget-exceeded — THE REPLAY RAN OUT OF TIME. Reached through
+  //     `decideOutcome` with the runtime's own throw (aztec-avm-runtime
+  //     `ReplayBudgetExceeded`), for row 10's reason: a hand-written row would pass while the
+  //     class still published as `runtime-refused`. replay-selftest case 15 drives the other
+  //     path to it, a driver `run` stopped at budget + grace.
+  rows.push({ txHash: '0x0e', blockNumber: 111, txIndexInBlock: 0,
+              ...decideOutcome({ code: 1, out: '',
+                                 err: nodeThrow('ReplayBudgetExceeded',
+                                   '0x0e was not replayed within the time budget: 1201 s '
+                                   + 'elapsed of 1200 s after 21 hydration round(s), noticed '
+                                   + 'before round 22.') },
+                               'ct/m.ct', false, 0) });
   return rows;
 }
 
@@ -1016,9 +1028,13 @@ test('the committed captures are inside the closed set');
   // EIGHT BECAME TEN on 2026-12-03: `runtime-threw-unnamed` and `withheld-no-terms`. The
   // first was being filed as `runtime-refused` with `refusal: "Error"` by every committed
   // capture's producer; the second exists only on the site path, which postdates them all.
-  ck('ten members are not yet reached by any committed capture, and that is stated '
+  //
+  // TEN BECAME ELEVEN on 2026-12-20 with `runtime-budget-exceeded`: the replay's time budget
+  // (aztec-avm-runtime `ReplayBudgetExceeded`, and `run`'s hard stop) postdates every
+  // committed capture, whose replays ran without one.
+  ck('eleven members are not yet reached by any committed capture, and that is stated '
      + `rather than silent: ${REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).join(', ')}`,
-     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 10);
+     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 11);
 }
 
 // ── the version policy, and the four store outcomes that are not one fact ───────────────
@@ -2104,7 +2120,9 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
      && late.refusalReason !== 'not-first-in-block' && late.firstInBlock === false);
 
   // ── 3. the re-decide set: what each side may replace, over the WHOLE closed set ────────
-  const want = { follower: ['runtime-refused', 'not-first-in-block'],
+  // `runtime-budget-exceeded` joined the follower side on 2026-12-20: it is a fact about the
+  // run's time budget, not the transaction, so `ingest-range --redecide` must be able to retry it.
+  const want = { follower: ['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block'],
                  history: ['not-attempted', 'withheld-no-terms', 'not-first-in-block'] };
   for (const side of ['follower', 'history']) {
     const accepted = REFUSAL_REASON_IDS.filter((id) =>
@@ -2442,7 +2460,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //   +4  `L1ToL2MessageNotConfirmed` (aztec-avm-runtime l1_to_l2_message_seed.ts): its mapping
 //       to `l1-to-l2-message-unseedable`, the refused row under that member, and its rule-2b
 //       sentence (names the message, the leaf and the node's answer; not the cannot-hold one).
-expectCount(309);
+expectCount(310);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

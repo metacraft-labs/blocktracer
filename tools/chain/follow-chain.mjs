@@ -90,6 +90,8 @@
 //                    a different and weaker thing. Counted over the whole snapshot, so
 //                    blocks captured by earlier sessions count toward it.
 //   --deadline-min   stop after this many minutes regardless (default 480 = 8h)
+//   --replay-budget-s S  the time one replay may take (default 1200); past S + 120 s its
+//                    process group is stopped and the row is `runtime-budget-exceeded`
 //   --dry-run        watch and log, never replay and never write the snapshot
 //   --log <file>     append one JSON object per poll. Written even when nothing is caught,
 //                    because "caught nothing" is only an honest claim if the looking is on
@@ -101,7 +103,8 @@ import { existsSync } from 'node:fs';
 import { appendFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers }
+import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers,
+         parseReplayBudgetS }
   from './lib/replay.mjs';
 import { assertRefusalsAreClosed, refuseBodyNotSoughtFromStore,
          chainPublishedNoPublicExecution } from './lib/refusal.mjs';
@@ -209,6 +212,24 @@ const compactThreshold = (() => {
         'raw size asks for nothing.');
   }
   return String(raw);
+})();
+
+// ── `--replay-budget-s`, THE TIME A REPLAY MAY TAKE ───────────────────────────
+//
+// Forwarded to every replay as the runtime's `--budget-s`, and `run` stops the
+// driver's process group at budget + `REPLAY_KILL_GRACE_S`. Over it the row is
+// `runtime-budget-exceeded` (repairable), never a trace. Default 1200 s: see
+// `DEFAULT_REPLAY_BUDGET_S` in lib/replay.mjs for the 902 s measurement behind it.
+// Replays run one after another here, so without it one slow transaction holds
+// every transaction behind it.
+const replayBudgetS = (() => {
+  try {
+    return parseReplayBudgetS(arg('replay-budget-s', ''));
+  } catch (e) {
+    // Not `die`: this runs before it is declared (a call would be a TDZ ReferenceError).
+    console.error(`follow-chain: ${e.message}`);
+    process.exit(2);
+  }
 })();
 
 const nodeBin = arg('node', process.execPath);
@@ -697,7 +718,7 @@ async function main() {
             nodeBin, runtime, url: replayUrl, txHash: c.txHash,
             ctPath: join(snapDir, ctRel), ctRelative: ctRel,
             sourcesPath: join(snapDir, srcRel), sourcesRelative: srcRel,
-            avm, ctWriter, compactThreshold,
+            avm, ctWriter, compactThreshold, budgetS: replayBudgetS,
           });
 
       const row = {

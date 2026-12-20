@@ -944,8 +944,8 @@ const MUTANTS = [
    'lib/redecided-set.mjs', '      && GENERIC_ERROR_CLASSES.includes(t.refusal),', ','],
   // L6 (Chain-Data-Ingestion §6.2 ⑤ and ⑥, as amended; Data-Contract §5.2a).
   ['L6: a follower `not-first-in-block` row is not replaceable',
-   'lib/redecided-set.mjs', "  follower: Object.freeze(['runtime-refused', 'not-first-in-block']),",
-   "  follower: Object.freeze(['runtime-refused']),"],
+   'lib/redecided-set.mjs', "  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block']),",
+   "  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded']),"],
   ['L6: a history `not-first-in-block` row is not replaceable',
    'lib/redecided-set.mjs',
    "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'not-first-in-block']),",

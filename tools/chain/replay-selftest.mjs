@@ -29,8 +29,10 @@ import { join } from 'node:path';
 
 import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericThrowClass,
          completeBlockNumbers, preflightToolchain, resolverPresence, RESOLVER_PATH,
-         replayTransaction }
+         replayTransaction, run, parseReplayBudgetS, DEFAULT_REPLAY_BUDGET_S,
+         REPLAY_KILL_GRACE_S }
   from './lib/replay.mjs';
+import { REDECIDABLE } from './lib/redecided-set.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -942,8 +944,146 @@ async function main() {
          /^\s*([A-Z][A-Za-z0-9_]{2,}):\s+\S/.exec('Error: boom')?.[1] === 'Error');
   }
 
+  // ── case 15: THE TIME BUDGET, decided and enforced ─────────────────────────────────
+  //
+  // A replay is bounded in rounds by the runtime and, until this case, in nothing else: one
+  // slow transaction held the serial follower for as long as it ran. The budget has two
+  // layers and both are driven here. The runtime stops itself by name (rule 2d), and
+  // `run` stops the driver's whole PROCESS GROUP at budget + grace (rule 0a). Whichever
+  // fires, the row is `runtime-budget-exceeded` (repairable), never a trace and never a
+  // crash. The process arms use real processes, `/bin/sh` and `sleep`, because what is
+  // asserted is that nothing the driver started outlives the stop, and only a real
+  // grandchild can show that.
+  console.error('\ncase 15 — the time budget: decided, and enforced on the whole process group');
+  {
+    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    // How Node prints an uncaught throw: the `Name: message` line, then the stack.
+    const nodeThrow = (name, msg) => `${name}: ${msg}\n    at replay (driver.mjs:1:1)\n`;
+    const settle = () => new Promise((r) => setTimeout(r, 300));
+
+    // 15a. DECIDED: our hard stop is the budget member, even though the driver died by a
+    //      signal, and even when what it left behind looks like a report and a container.
+    const killed = decideOutcome({ code: null, signal: 'SIGTERM', out: '', err: 'round 7\n',
+                                   timedOut: true, timeoutMs: 1_320_000 }, 'ct/t.ct', false, 0);
+    ck('a run stopped by the hard stop is `runtime-budget-exceeded`, not `runtime-crashed`',
+       killed.refusalReason === 'runtime-budget-exceeded' && killed.refusal === 'ReplayBudgetExceeded');
+    ck('…its reason states the time and that a later pass may trace it',
+       /not replayed within the time budget/.test(killed.reason) && /1320 s/.test(killed.reason)
+       && /larger budget/.test(killed.reason));
+    const halfWritten = decideOutcome({ code: null, signal: 'SIGKILL', timedOut: true,
+                                        timeoutMs: 1_320_000, out: JSON.stringify(reproducedReport),
+                                        err: '' }, 'ct/h.ct', true, 4096);
+    ck('a stopped run is refused even with a report that parses and a container on disk',
+       halfWritten.replayed === false && halfWritten.refusalReason === 'runtime-budget-exceeded');
+    // MUTATION: without rule 0a the same input is read by rule 1 as a REPRODUCED TRACE.
+    bite('mutation: dropping rule 0a would publish the stopped run as a trace',
+         decideOutcome({ ...{ code: null, signal: 'SIGKILL', out: JSON.stringify(reproducedReport),
+                              err: '' } }, 'ct/h.ct', true, 4096).replayed === true);
+    // The runtime's own refusal, with its message verbatim (aztec-avm-runtime
+    // `ReplayBudgetExceeded`, `replay/src/historical_state.ts`).
+    const named = decideOutcome({ code: 1, out: '', err: nodeThrow('ReplayBudgetExceeded',
+      '0xabc was not replayed within the time budget: 1204 s elapsed of 1200 s after 19 '
+      + 'hydration round(s), noticed after the simulation of round 20 (1150 s of CPU). No '
+      + 'outcome is reported from a run that was stopped.') }, 'ct/n.ct', false, 0);
+    ck('the runtime\'s `ReplayBudgetExceeded` is `runtime-budget-exceeded`, its class kept',
+       named.refusalReason === 'runtime-budget-exceeded' && named.refusal === 'ReplayBudgetExceeded');
+    ck('…and its reason carries the runtime\'s figures',
+       /1204 s of a 1200 s budget, after 19 hydration round/.test(named.reason));
+    const overflow = decideOutcome({ code: null, signal: 'SIGTERM', out: '{"verdict":', err: '',
+                                     outTruncated: true }, 'ct/o.ct', true, 10);
+    ck('a report over the stdout cap is `runtime-crashed`, never decided from its prefix',
+       overflow.replayed === false && overflow.refusalReason === 'runtime-crashed');
+    ck('the member is REPAIRABLE on the follower side: a re-decided set may retry it',
+       REDECIDABLE.follower.includes('runtime-budget-exceeded'));
+
+    // 15b. THE FLAG: the default and its measurement, and what is refused.
+    ck('the default budget is 1200 s (the slowest measured converging replay took 902 s)',
+       DEFAULT_REPLAY_BUDGET_S === 1200 && parseReplayBudgetS('') === 1200
+       && parseReplayBudgetS(undefined) === 1200 && DEFAULT_REPLAY_BUDGET_S >= 902);
+    ck('a budget that is not a positive whole number is refused',
+       ['0', '-1', '1.5', 'abc', ' 60', '1e3'].every((b) => {
+         try { parseReplayBudgetS(b); return false; } catch (e) { return e instanceof RangeError; }
+       }) && parseReplayBudgetS('300') === 300);
+
+    // 15c. ENFORCED ON THE WHOLE GROUP. The child starts a grandchild that IGNORES SIGTERM
+    //      (an ignored signal is inherited across exec), prints its pid and waits. Only the
+    //      SIGKILL to the group can stop the grandchild.
+    const t0 = Date.now();
+    const stopped = await run('/bin/sh', ['-c', 'trap "" TERM; sleep 300 & echo $!; wait'], dir,
+                              { timeoutMs: 400, termToKillMs: 300 });
+    const grandchild = Number(stopped.out.trim());
+    await settle();
+    ck('a run past its timeout is stopped and says so', stopped.timedOut === true
+       && Date.now() - t0 < 10_000);
+    ck('…and the grandchild it started, which ignores SIGTERM, did not outlive it',
+       Number.isInteger(grandchild) && grandchild > 1 && !alive(grandchild));
+    // CONTROL: a child that finishes in time is not marked, and its output is whole.
+    const quick = await run('/bin/sh', ['-c', 'echo report; echo said >&2'], dir, { timeoutMs: 30_000 });
+    ck('control: a run that finishes in time is not marked stopped, and its output is whole',
+       quick.timedOut === false && quick.code === 0 && quick.out === 'report\n'
+       && quick.err === 'said\n');
+    // A DRIVER THAT EXITS LEAVING A GRANDCHILD ON ITS STDOUT: `close` would wait for the
+    // grandchild, and a finished replay would be filed as out of time. The group is killed on
+    // exit, so the run ends promptly, unmarked.
+    const t1 = Date.now();
+    const leftover = await run('/bin/sh', ['-c', 'sleep 300 & echo $!'], dir, { timeoutMs: 30_000 });
+    const orphan = Number(leftover.out.trim());
+    await settle();
+    ck('a driver that exits leaving a grandchild on its stdout ends promptly, not timed out',
+       leftover.timedOut === false && Date.now() - t1 < 10_000);
+    ck('…and the grandchild it left is gone', Number.isInteger(orphan) && !alive(orphan));
+
+    // 15d. THE OUTPUT CAPS. Unbounded buffering is the same class of defect as an unbounded
+    //      run, so both streams are capped whether or not a timeout is given.
+    const big = await run('/bin/sh', ['-c', 'head -c 3000000 /dev/zero; sleep 300'], dir,
+                          { maxStdoutBytes: 1_000_000, termToKillMs: 300, timeoutMs: 20_000 });
+    ck('stdout past its cap stops the run and is marked, keeping no more than the cap',
+       big.outTruncated === true && big.timedOut === false && big.out.length <= 1_000_000);
+    const noisy = await run('/bin/sh', ['-c', 'head -c 3000000 /dev/zero | tr "\\0" x >&2; '
+                            + 'echo >&2; echo "ReplayBudgetExceeded: the last line" >&2'], dir,
+                            { maxStderrBytes: 1_000_000 });
+    ck('stderr keeps its TAIL under the cap, so the refusal line printed last survives',
+       noisy.err.trimEnd().endsWith('ReplayBudgetExceeded: the last line')
+       && noisy.errDroppedBytes > 0 && noisy.err.length <= 1_000_200
+       && /^\[run\(\): the first [0-9]+ byte\(s\) of stderr were dropped/.test(noisy.err));
+
+    // 15e. THE BUDGET IS FORWARDED, and the hard stop is wired to it. The stub driver writes
+    //      its argv and then sleeps past a 1 s budget with no grace.
+    const rt15 = join(dir, 'runtime-budget');
+    await mkdir(rt15, { recursive: true });
+    const argv15 = join(dir, 'argv15.txt');
+    const slowNode = join(dir, 'stub-node-sleeps');
+    await writeFile(slowNode, '#!/bin/sh\n'
+      + `for a in "$@"; do echo "$a"; done > ${argv15}\nsleep 300 & wait\n`);
+    await chmod(slowNode, 0o755);
+    const t2 = Date.now();
+    const slow = await replayTransaction({
+      nodeBin: slowNode, runtime: rt15, url: 'http://unused', txHash: '0xbeef',
+      ctPath: join(dir, 'unwritten15.ct'), ctRelative: 'ct/0xbeef.ct',
+      avm: slowNode, ctWriter: slowNode, budgetS: 1, killGraceS: 0,
+    });
+    const sent = (await readFile(argv15, 'utf8')).split('\n');
+    ck('the budget is forwarded as --budget-s', sent[sent.indexOf('--budget-s') + 1] === '1');
+    ck('…and a driver that never stops itself is stopped at budget + grace and filed for time',
+       slow.refusalReason === 'runtime-budget-exceeded' && Date.now() - t2 < 20_000);
+    const dfltArgv = sent; // the default is checked by value below, not by a second slow run
+    void dfltArgv;
+    ck('the default budget sent with no budget given is DEFAULT_REPLAY_BUDGET_S',
+       (await (async () => {
+         const quickNode = join(dir, 'stub-node-quick');
+         await writeFile(quickNode, `#!/bin/sh\nfor a in "$@"; do echo "$a"; done > ${argv15}\nexit 0\n`);
+         await chmod(quickNode, 0o755);
+         await replayTransaction({ nodeBin: quickNode, runtime: rt15, url: 'http://unused',
+           txHash: '0xbeef', ctPath: join(dir, 'unwritten15b.ct'), avm: quickNode, ctWriter: quickNode });
+         const a = (await readFile(argv15, 'utf8')).split('\n');
+         return a[a.indexOf('--budget-s') + 1] === String(DEFAULT_REPLAY_BUDGET_S);
+       })()) && REPLAY_KILL_GRACE_S === 120);
+  }
+
   // 116 before case 14. +1: the TypeError control split in two. +5: case 14.
-  expectCount(122);
+  // 122 before case 15. +20: the time budget (decided 8 incl. 1 mutation, the flag 2, the
+  // process group 5, the caps 2, forwarding and the hard stop 3).
+  expectCount(142);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

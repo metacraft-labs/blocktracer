@@ -37,7 +37,10 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
  * WHICH ROWS A RE-DECIDED SET MAY REPLACE, by the side the row comes from.
  *
  *   follower  `runtime-refused`: the runtime revision that recorded it is the thing that
- *             was wrong (v5-era decode errors, a since-fixed path fault). A traced row, a
+ *             was wrong (v5-era decode errors, a since-fixed path fault).
+ *             `runtime-budget-exceeded`: the replay ran out of its time budget, which is a
+ *             fact about that run and not about the transaction; `ingest-range --redecide`
+ *             retries it, with `--replay-budget-s` raised when the operator chooses. A traced row, a
  *             private-only row, or any other member is the follower's own current answer
  *             and is never overwritten from outside it.
  *   history   `not-attempted` (listed, not replayed) or `withheld-no-terms` (sealed before
@@ -54,7 +57,7 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
  * is refused whole.
  */
 export const REDECIDABLE = Object.freeze({
-  follower: Object.freeze(['runtime-refused', 'not-first-in-block']),
+  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block']),
   history: Object.freeze(['not-attempted', 'withheld-no-terms', 'not-first-in-block']),
 });
 

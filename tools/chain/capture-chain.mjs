@@ -56,12 +56,12 @@
 // count. If a datum could not be read, the row says so by name; there is no default that stands in
 // for a fact.
 
-import { spawn } from 'node:child_process';
 import { mkdir, rm, writeFile, readFile, copyFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-import { resolverPresence, refusalName, refusalDetail } from './lib/replay.mjs';
+import { DEFAULT_REPLAY_BUDGET_S, REPLAY_KILL_GRACE_S, resolverPresence, refusalName, refusalDetail,
+         run } from './lib/replay.mjs';
 import { reasonForRuntimeClass } from './lib/refusal.mjs';
 import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
          refuseBodyNotSoughtFromStore, positionInBlock } from './lib/refusal.mjs';
@@ -230,16 +230,9 @@ await rm(outDir, { recursive: true, force: true });
 await mkdir(join(outDir, 'ct'), { recursive: true });
 await mkdir(join(outDir, 'sources'), { recursive: true });
 
-function run(cmd, args, cwd) {
-  return new Promise((res) => {
-    const p = spawn(cmd, args, { cwd, env: { ...process.env } });
-    let out = '';
-    let err = '';
-    p.stdout.on('data', (d) => { out += d; });
-    p.stderr.on('data', (d) => { err += d; });
-    p.on('close', (code) => res({ code, out, err }));
-  });
-}
+// `run` IS THE LIBRARY'S. This file had its own copy, without the process-group stop, the
+// time budget or the output caps, so the tool an operator drives by hand was the one a slow
+// replay could hold indefinitely. The argv below is still this file's own; see its comment.
 
 const replays = new Map();
 for (const c of candidates) {
@@ -276,8 +269,11 @@ for (const c of candidates) {
     '--compact-threshold', String(compactThreshold),
     ...(bodyStore ? ['--body-store', String(bodyStore)] : []),
     '--sources', srcPath,
+    // THE TIME BUDGET, as `replayTransaction` sends it: the runtime stops itself at
+    // `--budget-s`, and `run` stops the process group at budget + grace.
+    '--budget-s', String(DEFAULT_REPLAY_BUDGET_S),
     '--json',
-  ], runtime);
+  ], runtime, { timeoutMs: (DEFAULT_REPLAY_BUDGET_S + REPLAY_KILL_GRACE_S) * 1000 });
   // A NON-ZERO EXIT IS NOT THE SAME QUESTION AS "DID IT REPLAY".
   //
   // The driver exits 1 when the replay's effects do not reproduce the block's — and still
@@ -315,7 +311,10 @@ for (const c of candidates) {
     // A capture is rare and a refused body prunes within the hour, so the detail is frequently
     // the only surviving evidence of why a transaction was lost. Duplicating the logic meant
     // fixing it twice; this asks the library instead, so it is fixed once.
-    const why = refusalName(r.err);
+    // A RUN `run` STOPPED FOR TIME names nothing on stderr (it was killed), so the name is
+    // given here: the class the runtime itself uses for the same condition, which
+    // `reasonForRuntimeClass` maps to `runtime-budget-exceeded`, not `runtime-refused`.
+    const why = r.timedOut ? 'ReplayBudgetExceeded' : refusalName(r.err);
     // ── THE CLOSED-SET REASON, WHICH THIS ROW DID NOT CARRY ────────────────
     //
     // `refusal` is THEIRS — the runtime's own error class, kept as evidence —
