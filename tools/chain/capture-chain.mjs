@@ -57,6 +57,7 @@
 // for a fact.
 
 import { spawn } from 'node:child_process';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
   from './lib/node-trust.mjs';
 import { mkdir, rm, writeFile, readFile, copyFile } from 'node:fs/promises';
@@ -111,6 +112,7 @@ if (!ctWriter) die('--ct-writer <aztec_ct_writer.wasm> (or $CT_WRITER_WASM_PATH)
   const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
   if (problems.length) die(new ReplayNodeNotDeclared(problems).message);
 }
+await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 const REPLAY_NODE = (() => {
   try { return replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }); }
   catch (e) { die(e.message); }

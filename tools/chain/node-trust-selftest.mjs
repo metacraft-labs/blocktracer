@@ -257,6 +257,31 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
     ['error at [2001:db8::1]:8545', '2001:db8'],
     ['ws://node.example.org/ws closed', 'node.example.org'],
   ]) ok(!redactNodeRefs(t).includes(gone), `J1 redacted: ${t}`);
+  for (const [t, gone] of [
+    ['connect ECONNREFUSED fd00::5:8545', 'fd00'],
+    ['at 2001:db8:0:0:0:0:0:1 port', '2001'],
+    ['aztec-node-01:8080 refused', 'aztec-node-01'],
+    ['localhost:8545 down', 'localhost'],
+    ['GET https%3A%2F%2Fnode.example.org%2Frpc failed', 'example'],
+    ['host node%2Eexample%2Eorg', 'example'],
+    ['node.example.sh:8545', 'example'],
+    ['peer evil.md', 'evil'],
+    ['peer x.rs and y.py', 'x.rs'],
+  ]) ok(!redactNodeRefs(t).includes(gone), `J4 redacted (IPv6 bare, single label:port, percent-encoded, ccTLD): ${t}`);
+  ok(redactNodeRefs('peer x.rs and y.py').includes('<host> and <host>'), 'J4 .rs and .py are ccTLDs, never kept as file names');
+  ok(redactNodeRefs('at 10:27:20, 2026-12-20T10:27:20.123Z, ratio 3:4, abcd:ef01, replay.mjs:42') === 'at 10:27:20, 2026-12-20T10:27:20.123Z, ratio 3:4, abcd:ef01, replay.mjs:42',
+    'J4 control: times, ratios, short hex pairs and file:line are kept');
+  {
+    const { registerNodeRef, resolveNodeRefs, declaredNodeRefs } = await import('./lib/redact-node-refs.mjs');
+    const { replayNodeProblems: rnp } = await import('./lib/node-trust.mjs');
+    rnp({ url: 'https://my-aztec-box.lan:8080', trustedNode: 'https://my-aztec-box.lan:8080', nodeTrust: 'operator-run' });
+    registerNodeRef('localhost');
+    await resolveNodeRefs();
+    ok(declaredNodeRefs().includes('my-aztec-box.lan'), 'J5 replayNodeProblems registers the declared node');
+    ok(declaredNodeRefs().some((a) => a === '127.0.0.1' || a === '::1'), 'J5 a registered host\'s resolved addresses are registered (localhost)');
+    const d5 = redactNodeRefs('MY-AZTEC-BOX.lan said no; peer my-aztec-box.lan%3A8080 reset');
+    ok(!/aztec-box/i.test(d5), `J5 the DECLARED host is replaced literally, any case, any shape: ${JSON.stringify(d5)}`);
+  }
   ok(redactNodeRefs('in historical_state.ts via replay.mjs and ingest.nim at 0x2e17') === 'in historical_state.ts via replay.mjs and ingest.nim at 0x2e17',
     'J2 control: file names and hex values are kept');
   const d = refusalDetail('NodeUnreachable: fetch https://aztec.drpc.org failed at 10.1.2.3:80', 'NodeUnreachable');

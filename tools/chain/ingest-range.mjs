@@ -125,6 +125,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, statSync,
          linkSync, copyFileSync } from 'node:fs';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
   publishableProvenance } from './lib/node-trust.mjs';
 import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
@@ -294,6 +295,7 @@ if (doReplay || redecideMode) {
     console.error(`ingest-range: ${new ReplayNodeNotDeclared(problems).message}`);
     process.exit(2);
   }
+  await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 }
 if (!redecideMode
     && (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from)) {

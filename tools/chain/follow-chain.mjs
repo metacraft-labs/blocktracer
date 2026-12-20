@@ -109,6 +109,7 @@
 //                    about it vacuously true, so the LOG is the evidence, not the snapshot.
 
 import { mkdir, writeFile, readFile, rename } from 'node:fs/promises';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { existsSync } from 'node:fs';
 import { appendFileSync } from 'node:fs';
@@ -263,6 +264,7 @@ if (!dryRun) {
   // before any request, unless that node is the declared one.
   try { assertReplayNodeDeclared({ url, ...nodeDeclarationFromArgv(argv) }); }
   catch (e) { console.error(`follow-chain: ${e.message}`); process.exit(e.exitCode ?? 65); }
+  await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 }
 
 let rpcId = 0;

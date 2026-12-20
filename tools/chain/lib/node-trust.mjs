@@ -11,6 +11,8 @@
 // `--url` IS that declared node. With no declaration the replay refuses: there is no default
 // node and no default trust.
 
+import { registerNodeRef } from './redact-node-refs.mjs';
+
 export const NODE_TRUST_KINDS = Object.freeze(['operator-run', 'trusted']);
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
@@ -52,6 +54,10 @@ export function normaliseNodeUrl(u) {
 
 /** The problems with a replay's node declaration; empty when the replay may run. */
 export function replayNodeProblems({ url, trustedNode, nodeTrust }) {
+  // Every node named here is replaced literally in every published row detail (B3), whether
+  // or not the declaration passes: a refused run's stderr names it too.
+  registerNodeRef(url);
+  registerNodeRef(trustedNode);
   const problems = [];
   if (!trustedNode) problems.push('no --trusted-node is declared');
   if (!NODE_TRUST_KINDS.includes(nodeTrust)) {

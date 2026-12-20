@@ -56,6 +56,7 @@
 // was expected.
 
 import { readFile, writeFile, mkdir, rm, copyFile, mkdtemp } from 'node:fs/promises';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
   from './lib/node-trust.mjs';
 import { existsSync, readFileSync } from 'node:fs';
@@ -247,6 +248,7 @@ async function main() {
     const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
     if (problems.length) die(new ReplayNodeNotDeclared(problems).message);
   }
+  await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 
   const subjects = subjectsOf(snapshot);
   if (subjects.length === 0) die(`${snapPath} names no transaction carrying a container.`);
