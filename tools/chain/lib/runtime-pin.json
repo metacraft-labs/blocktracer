@@ -1,7 +1,7 @@
 {
   "note": "The aztec-avm-runtime whose verifier (txResultFromBody) may decide which store bodies are published. rev MUST equal flake.lock's aztec-avm-runtime rev (body-recheck-selftest asserts it); refresh with `just runtime-pin-update` on every pin bump.",
   "repo": "metacraft-labs/aztec-avm-runtime",
-  "rev": "f12b2495d71d1305bde505ac6f6ee76b3bf35f71",
+  "rev": "78be08de75c4ff55b9b995f772b72120762496e7",
   "files": {
     "replay/tools/body_store.mjs": "fe77b416d1fc0eb54f0cdbfb961ec29a71a409dedac989f8bc58684d8f4373be",
     "replay/package-lock.json": "b12f6b78635b21ca2bac6c489e9c21b5b66e830ce81b11dc406cb44c9c793493"
