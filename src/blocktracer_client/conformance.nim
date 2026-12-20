@@ -12,8 +12,9 @@
 ## things that were produced independently, so a bug in this package's decoding
 ## cannot make the check agree with it:
 ##
-##   * the `traceArtifactId` this package DERIVES from `executionInputId` plus
-##     the registry pin, against the id the manifest STATES for itself. These
+##   * the `traceArtifactId` this package DERIVES from `executionInputId`, the
+##     registry pin and the display decision the `/src` pointers give, against
+##     the id the manifest STATES for itself. These
 ##     have no common code path — one is `deriveTraceArtifactId`, the other is
 ##     bytes the producer wrote — so a derivation that drifts is caught here
 ##     rather than by both ends agreeing (Trace-Artifacts.md §2.1);

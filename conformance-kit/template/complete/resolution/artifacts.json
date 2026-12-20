@@ -3,7 +3,8 @@
   "chain": "example-chain",
   "measuredAt": "2026-01-01T01:00:00.000Z",
   "measuredBy": {
-    "runtimeCommit": "4444444444444444444444444444444444444444"
+    "runtimeCommit": "4444444444444444444444444444444444444444",
+    "flakeInput": "aztec-avm-runtime"
   },
   "transactions": [
     {
@@ -12,12 +13,24 @@
         {
           "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "resolved": true,
-          "origin": "example-registry"
+          "origin": "example-registry",
+          "artifactHash": "0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "debugDigest": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+          "admitted": true,
+          "binding": "pinned-package",
+          "bindingRefusal": null,
+          "pin": {
+            "name": "example-package",
+            "version": "1.0.0",
+            "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+          }
         },
         {
           "contractClassId": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
-          "corroboration": "single-distributor"
-        }
+          "corroboration": "single-distributor",
+          "pin": {}
+        },
+        {}
       ],
       "positions": {
         "schema": "example-positions/1",

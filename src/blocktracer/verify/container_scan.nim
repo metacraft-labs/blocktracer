@@ -1,0 +1,692 @@
+## THE ONE DECODER FOR WHAT A PUBLISHED TRACE CONTAINER CARRIES (SEC-962).
+##
+## Source-Resolution.md §4.4 ("Blocktracer's current list decides") and
+## Static-Site-Architecture.md §2.1a: a recording may carry debug data — function
+## names, source paths, lines, per-line length tables — only for a class it may
+## show, because the published `/t/**/trace.ct` is a static asset whether or not a
+## view draws it. This module reads a container with the PINNED trace-format
+## library (`codetracer-trace-format-nim`, the flake's `codetracer-trace-format-nim`
+## input, `$CT_TRACE_FORMAT_NIM_SRC` in the dev shell) and judges it against the
+## CURRENT class decision. It is the one module every consumer that judges a
+## container's contents uses; it never shells out to `ct-print`.
+##
+## Two halves:
+##
+## * `decodeContainerFacts` decodes a raw container IN FULL — every function,
+##   path, exec record and its position, call (with its `contractAddress`
+##   argument), value record, I/O event, source view, per-line length table and
+##   the step map — and refuses a container it cannot decode, one that is not a
+##   compact (version 6) image whose members it can list, and one that carries a
+##   member this module does not know (`KnownMembers`). A refusal is a finding,
+##   never a skip: a member nobody reads is a member nobody checked. Every
+##   variable VALUE is decoded to the end of its bytes, nested values included
+##   (`ValueText`); a value that does not decode, or a value-stream event this
+##   module cannot read, refuses the container too.
+## * `withheldDebugFindings` judges the decoded facts against the decision: the
+##   classes the transaction executed, split into shown and withheld by the one
+##   admission function (`source_display.admissionOf`), and the address each class
+##   ran at. Attribution follows the validator's rule
+##   (`validator.checkPublishedPositionsAndFrames`): a call belongs to the class of
+##   its own `contractAddress`, a step to the class of the deepest call that spans
+##   it (`source_display.stepClasses`), and anything no recorded address places is
+##   judged as shown only while no executed class is withheld.
+##
+## Variables (Source-Resolution §4.4, "What the container check judges as debug
+## data", SEC-962). The recorder's own registers (`isRecorderRegisterName`) are
+## its fixed schema; any OTHER variable or call argument present in a step or call
+## of a withheld class came from debug information and fails, whatever its value —
+## the definition the live-frame gate applies to a class it leaves ungated. A
+## variable's name is not otherwise matched. Every text a variable VALUE carries,
+## a register's included, is judged for a withheld class like any other member: it
+## fails when it names one of that class's paths, function names or source lines
+## (`ValueReferences`), or when it is shaped like a private path
+## (`privatePathShape`). No class of values is excluded; the spec names none.
+##
+## This module needs the pinned library on the Nim path, so it is compiled only by
+## the tools that run it (`tools/chain/check-served-trees.mjs` builds
+## `src/blocktracer_served_trees.nim` against it); nothing in the default build
+## imports it.
+
+import std/[json, options, sets, strutils, tables]
+import results
+import codetracer_ctfs/types
+import codetracer_ctfs/compact
+from codetracer_ctfs/container import readWholeFileCompression
+import codetracer_trace_types
+import codetracer_trace_writer/[new_trace_reader, step_map_builder, call_stream,
+  io_event_stream, full_document_json, cbor, value_stream, step_encoding]
+
+import ../chain/source_display
+
+const ContainerScanVersion* = "container-scan/4"
+  ## Part of every cache key a caller derives from this module's verdict: a change
+  ## to what is decoded or how it is judged changes this, so no verdict reached by
+  ## an older rule is reused. `/2`: variable values are decoded and judged. `/3`:
+  ## every variable and call argument that is not a recorder register, the
+  ## variable-name and type tables, calls at an address that maps to no class,
+  ## and withheld function names in events are judged too.
+
+const MinSourceLineChars* = 12
+  ## A source line is matched only when it holds at least this many characters
+  ## once leading and trailing whitespace is removed. Shorter lines (`}`, `fn f() {`)
+  ## are shared by most source files and by ordinary values, so matching them would
+  ## say nothing about which class a value came from.
+
+const KnownMembers* = [
+  "meta.dat",
+  "paths.dat", "paths.off",
+  "funcs.dat", "funcs.off",
+  "types.dat", "types.off",
+  "varnames.dat", "varnames.off",
+  "steps.dat", "steps.idx",
+  "values.dat", "values.idx",
+  "calls.dat", "calls.idx",
+  "events.dat", "events.idx",
+  "srcviews.dat", "srcviews.off",
+  "step-map.ns"]
+  ## The members this module decodes. Any other member is refused by name: it may
+  ## carry debug data, and nothing here reads it.
+
+const ContractAddressArg* = "contractAddress"
+  ## The call argument the judged recorder names the executing contract with
+  ## (`tools/chain/derive-calltrace.mjs` reads the same argument).
+
+type
+  ContainerCall* = object
+    ## One call record: its function's name, the steps it spans and the address
+    ## its `contractAddress` argument names (`""` when it names none).
+    function*: string
+    entryStep*, exitStep*: uint64
+    depth*: int
+    address*: string
+
+  ValueText* = object
+    ## One text a decoded variable value carries — a string, a raw or error text,
+    ## a char, a variant's discriminator, a struct's field name, an enum's name, at
+    ## any depth of a compound value — and where the value sits.
+    record*: int  ## the exec record whose value record holds it; -1 for a call's
+    call*: int    ## the call whose argument, return value or exception it is; -1 otherwise
+    at*: string   ## where, for a finding ("record 12, value of variable #3")
+    text*: string
+
+  ValueUse* = object
+    ## One decoded value: whose it is, and every type id it and its nested values
+    ## name. `varnameId` is the variable or call argument it is the value of; -1 for
+    ## a place's value, a return value or an exception.
+    record*, call*, varnameId*: int
+    at*: string
+    typeIds*: seq[uint64]
+
+  ContainerFacts* = object
+    ## Everything `withheldDebugFindings` judges, as the pinned reader decoded it.
+    members*: seq[string]
+    functions*: seq[string]
+    paths*: seq[string]
+    stepPath*: seq[int]
+      ## Per exec record, the path id its position resolves to; `-1` for a record
+      ## that is not a step.
+    calls*: seq[ContainerCall]
+    events*: seq[string]
+      ## Per I/O event, its content and metadata as text.
+    lineTablePaths*: seq[int]
+      ## The path ids `paths.dat` records a per-line length table or a line count for.
+    sourceViewPaths*: seq[int]
+      ## The path ids a source view (`srcviews.dat`) carries text for.
+    stepMapPaths*: seq[int]
+      ## The path ids the step map (`step-map.ns`) lists lines of.
+    values*: int  ## how many variable values were decoded
+    valueTexts*: seq[ValueText]
+      ## Every text those values carry (`collectValueTexts`).
+    valueUses*: seq[ValueUse]
+      ## Every decoded value, by owner and the types it names.
+    varnames*: seq[string]  ## the variable-name table
+    types*: seq[string]     ## the type table
+    sourceViewTexts*: seq[tuple[pathId: int, text: string]]
+      ## The text of every source view, by the path it is a view of.
+
+  ScanSubject* = object
+    ## What one container is judged against: its transaction, the recorder that
+    ## wrote it, and the CURRENT decision for every class the transaction executed.
+    txHash*: string
+    recorderId*: string
+    classOfAddress*: Table[string, string]  ## lowercase address -> class
+    shown*: HashSet[string]
+    withheld*: HashSet[string]
+    references*: ValueReferences
+      ## What the caller knows of the withheld classes from outside the container
+      ## (their source bundles); the container's own unjustified paths, function
+      ## names and source-view lines are added to it when values are judged.
+
+  ValueReferences* = object
+    ## A withheld class's debug data, as variable values are matched against it.
+    paths*: seq[string]        ## matched as a substring of a value's text
+    names*: seq[string]        ## matched as a whole token (`containsToken`)
+    sourceLines*: seq[string]  ## matched as a whole line, whitespace-stripped
+
+  ScanFinding* = object
+    ## One piece of a withheld class's debug data, by the member that carries it.
+    member*: string
+      ## funcs | paths | steps | events | line-lengths | source-views | step-map |
+      ## values | variables | varnames | types | calls
+    what*: string
+
+proc toBytes(s: string): seq[byte] =
+  result = newSeq[byte](s.len)
+  if s.len > 0: copyMem(addr result[0], unsafeAddr s[0], s.len)
+
+proc text(b: openArray[byte]): string =
+  result = newString(b.len)
+  if b.len > 0: copyMem(addr result[0], unsafeAddr b[0], b.len)
+
+proc spellsText*(typeName: string): bool =
+  ## Whether a value of this type (by its name in the container's type table)
+  ## spells text (Source-Resolution §4.4, "What the container check judges as debug
+  ## data"): a byte array or slice (`[u8; N]`, `[u8]`, `&[u8]`, `&[u8; N]`) or a
+  ## string (`str<N>`, `str`). Such a value is a sequence of bytes, and it is
+  ## decoded to text and judged like any string; only an isolated numeric scalar
+  ## (an integer or a field element) is a number that carries no text.
+  var n = ""
+  for c in typeName:
+    if c notin Whitespace: n.add c
+  if n.startsWith("&"): n = n[1 .. ^1]
+  n == "str" or (n.startsWith("str<") and n.endsWith(">")) or n == "[u8]" or
+    (n.startsWith("[u8;") and n.endsWith("]"))
+
+proc bytesText(v: ValueRecord): tuple[ok: bool, text: string] =
+  ## The text a sequence of byte values spells: every element an integer in
+  ## 0..255. Anything else (a field element, a wider integer) spells nothing that
+  ## can be read without guessing its packing, and is not decoded.
+  if v.kind != vrkSequence: return
+  for e in v.seqElements:
+    if e.kind != vrkInt or e.intVal < 0 or e.intVal > 255: return
+    result.text.add char(e.intVal)
+  result.ok = true
+
+proc collectValueTexts(v: ValueRecord, types: openArray[string], acc: var seq[string]) =
+  ## Every text `v` carries, at any depth. An isolated numeric scalar (int, float,
+  ## bool, big integer) carries none. A sequence whose type (`types`, the
+  ## container's type table) spells text (`spellsText`) is decoded to that text,
+  ## wherever it is nested. A string packed into field elements is not typed as one
+  ## and is not decoded: its packing cannot be read without guessing. A `ValueRef`
+  ## names a compound value encoded earlier in the same stream, whose texts are
+  ## collected where it is encoded; a `Cell` names a place, whose value arrives in
+  ## its own value-stream event.
+  case v.kind
+  of vrkString: acc.add v.text
+  of vrkRaw: acc.add v.rawStr
+  of vrkError: acc.add v.errorMsg
+  of vrkChar: acc.add $v.charVal
+  of vrkEnum: acc.add v.enumName
+  of vrkSequence:
+    let t = int(topLevelTypeId(v))
+    if t >= 0 and t < types.len and spellsText(types[t]):
+      let b = bytesText(v)
+      if b.ok: acc.add b.text
+    for e in v.seqElements: collectValueTexts(e, types, acc)
+  of vrkTuple:
+    for e in v.tupleElements: collectValueTexts(e, types, acc)
+  of vrkSet:
+    for e in v.setMembers: collectValueTexts(e, types, acc)
+  of vrkStruct:
+    for n in v.fieldNames: acc.add n
+    for e in v.fieldValues: collectValueTexts(e, types, acc)
+  of vrkVariant:
+    acc.add v.discriminator
+    for e in v.contents: collectValueTexts(e, types, acc)
+  of vrkReference:
+    for e in v.dereferenced: collectValueTexts(e, types, acc)
+  of vrkInt, vrkFloat, vrkBool, vrkNone, vrkCell, vrkBigInt, vrkValueRef: discard
+
+proc collectTypeIds(v: ValueRecord, acc: var seq[uint64]) =
+  ## The type id of `v` and of every value nested in it. A `Cell` and a
+  ## `ValueRef` carry none of their own.
+  if v.kind notin {vrkCell, vrkValueRef}:
+    let t = topLevelTypeId(v)
+    if t notin acc: acc.add t
+  case v.kind
+  of vrkSequence:
+    for e in v.seqElements: collectTypeIds(e, acc)
+  of vrkTuple:
+    for e in v.tupleElements: collectTypeIds(e, acc)
+  of vrkSet:
+    for e in v.setMembers: collectTypeIds(e, acc)
+  of vrkStruct:
+    for e in v.fieldValues: collectTypeIds(e, acc)
+  of vrkVariant:
+    for e in v.contents: collectTypeIds(e, acc)
+  of vrkReference:
+    for e in v.dereferenced: collectTypeIds(e, acc)
+  else: discard
+
+proc addValue(facts: var ContainerFacts, record, call, varnameId: int, at: string,
+              data: openArray[byte]): Result[void, string] =
+  ## Decode one CBOR value to its last byte and keep the texts it carries.
+  var dec = CborDecoder.init(data)
+  let v = decodeCborValueRecord(dec)
+  if v.isErr:
+    return err(at & ": the value does not decode: " & v.unsafeError)
+  if dec.remaining != 0:
+    return err(at & ": " & $dec.remaining & " byte(s) follow the value")
+  inc facts.values
+  var use = ValueUse(record: record, call: call, varnameId: varnameId, at: at)
+  collectTypeIds(v.get, use.typeIds)
+  facts.valueUses.add use
+  var texts: seq[string]
+  collectValueTexts(v.get, facts.types, texts)
+  for t in texts:
+    if t.len > 0:
+      facts.valueTexts.add ValueText(record: record, call: call, at: at, text: t)
+  ok()
+
+proc decodeContainerFacts*(raw: string): Result[ContainerFacts, string] =
+  ## Decode a RAW container (after any transport encoding is undone) in full with
+  ## the pinned reader. `err` names what could not be decoded.
+  var facts: ContainerFacts
+  let data = toBytes(raw)
+  if data.len < 6 or data[5] != CtfsVersionV6:
+    return err("not a version-6 (compact) container, so its members cannot be listed")
+  let scheme = ? readWholeFileCompression(data)
+  let image = ? reconstructImage(data)
+  facts.members = ? compactMemberNames(image, bodyReconstructed = scheme != wfcNone)
+  for m in facts.members:
+    if m notin KnownMembers:
+      return err("the container carries the member '" & m & "', which this check " &
+                 "does not decode")
+  var r = ? openNewTraceFromBytes(data)
+  for i in 0'u64 ..< r.functionCount():
+    facts.functions.add(? r.function(i))
+  for i in 0'u64 ..< r.pathCount():
+    facts.paths.add(? r.path(i))
+    let kind = r.pathTableKind(i)
+    if (kind.isSome and kind.get == ptkLines) or r.recordedLineCount(i) > 0:
+      facts.lineTablePaths.add int(i)
+  for i in 0'u64 ..< r.typeCount(): facts.types.add(? r.typeName(i))
+  for i in 0'u64 ..< r.varnameCount(): facts.varnames.add(? r.varname(i))
+  for i in 0'u64 ..< r.sourceViewCount():
+    let v = ? r.sourceView(i)
+    if int(v.pathId) notin facts.sourceViewPaths: facts.sourceViewPaths.add int(v.pathId)
+    facts.sourceViewTexts.add (int(v.pathId), text(v.content))
+  # Every exec record, and the position of every step.
+  let records = ? r.execRecords()
+  let n = ? r.stepCount()
+  if uint64(records.len) != n:
+    return err("the exec stream holds " & $records.len & " records and declares " & $n)
+  var glis = newSeq[uint64](n)
+  if n > 0:
+    let fetched = ? r.stepAbsoluteGlobalLineIndices(0'u64, n, glis)
+    if fetched != n:
+      return err("only " & $fetched & " of " & $n & " step positions could be read")
+  let space = r.globalPositionSpace()
+  facts.stepPath = newSeq[int](n)
+  for i in 0 ..< int(n):
+    if not records[i].isStepRecord:
+      facts.stepPath[i] = -1
+      continue
+    let loc = resolveStepLocation(r, space, glis[i])
+    if loc.isErr:
+      return err("step " & $i & ": " & loc.error)
+    let (pathId, _) = loc.get
+    if pathId < 0 or pathId >= facts.paths.len:
+      return err("step " & $i & " resolves to path " & $pathId & ", which the path table lacks")
+    facts.stepPath[i] = pathId
+  # Every variable value of every exec record, decoded in full. A raise record's
+  # message is the value of the exception, so it is kept with them.
+  for i in 0 ..< int(n):
+    if records[i].kind == sekRaise and records[i].message.len > 0:
+      facts.valueTexts.add ValueText(record: i, call: -1,
+        at: "record " & $i & ", raised exception message", text: text(records[i].message))
+  if "values.dat" in facts.members:
+    let vc = ? r.valueCount()
+    if vc != n:
+      return err("the value stream holds " & $vc & " records and the exec stream " & $n)
+    for i in 0'u64 ..< vc:
+      let evs = ? r.valueEvents(i)
+      let skipped = r.lastSkippedValueTags()
+      if skipped.len > 0:
+        return err("value record " & $i & " carries value-stream event tag(s) " &
+                   $skipped & ", which this check cannot decode")
+      for ev in evs:
+        case ev.kind
+        of veStepValues:
+          for v in ev.values:
+            ? facts.addValue(int(i), -1, int(v.varnameId), "record " & $i &
+                             ", value of variable #" & $v.varnameId, v.data)
+        of veCellValue, veCompoundValue, veAssignCell:
+          ? facts.addValue(int(i), -1, -1, "record " & $i & ", value of place " &
+                           $ev.place, ev.valueCbor)
+        of veAssignment:
+          var dec = CborDecoder.init(ev.assignment.rvalueCbor)
+          let rv = decodeCborRValue(dec)
+          if rv.isErr or dec.remaining != 0:
+            return err("record " & $i & ": an assignment's right-hand side does not decode")
+          if rv.get.kind == rvkFieldAccess and rv.get.faField.len > 0:
+            facts.valueTexts.add ValueText(record: int(i), call: -1,
+              at: "record " & $i & ", assignment field", text: rv.get.faField)
+        of veBindVariable, veDropVariable, veDropVariables, veAssignCompoundItem,
+           veVariableCell: discard
+  elif n > 0:
+    return err("the container records " & $n & " exec records and no value stream")
+  # Calls, with the address each names.
+  for k in 0'u64 ..< (? r.callCount()):
+    let c = ? r.call(k)
+    if c.functionId >= uint64(facts.functions.len):
+      return err("call " & $k & " names function " & $c.functionId &
+                 ", which the function table lacks")
+    var call = ContainerCall(function: facts.functions[c.functionId],
+      entryStep: c.entryStep, exitStep: c.exitStep, depth: int(c.depth))
+    let ck = facts.calls.len
+    for a in c.args:
+      let name = ? r.varname(a.varnameId)
+      if name == ContractAddressArg:
+        let v = decodeValueBytesToJson(a.value)
+        call.address = (if v.kind == JObject: v{"text"}.getStr else: "")
+      ? facts.addValue(-1, ck, int(a.varnameId), "call " & $k & ", argument #" &
+                       $a.varnameId, a.value)
+    if c.returnValue.len > 0 and
+       not (c.returnValue.len == 1 and c.returnValue[0] == VoidReturnMarker):
+      ? facts.addValue(-1, ck, -1, "call " & $k & ", return value", c.returnValue)
+    if c.exception.len > 0:
+      ? facts.addValue(-1, ck, -1, "call " & $k & ", exception", c.exception)
+    facts.calls.add call
+  for k in 0'u64 ..< (? r.ioEventCount()):
+    let e = ? r.ioEvent(k)
+    facts.events.add text(e.data) & (if e.metadata.len > 0: " " & text(e.metadata) else: "")
+  if "step-map.ns" in facts.members:
+    var m = ? openStepMapIn(data)
+    let idx = ? m.loadAll()
+    for i in 0 ..< idx.len:
+      let p = int(idx.pathId(i))
+      if p notin facts.stepMapPaths: facts.stepMapPaths.add p
+  ok(facts)
+
+proc recorderOwnPath*(recorderId, txHash: string): string =
+  ## The one path the judged recorder writes itself: the transaction's bytecode
+  ## pseudo-file (`/aztec/<txHash>.avm`, the `workdir` the recorder states and the
+  ## hash). `""` for a recorder this module does not know, so every path of such a
+  ## container is judged as debug data.
+  if recorderId == "aztec-avm": "/aztec/" & txHash.toLowerAscii & ".avm" else: ""
+
+const
+  PathNameChars = {'A'..'Z', 'a'..'z', '0'..'9', '.', '_', '-', '~'}
+    ## A character that may precede `/home` inside a RELATIVE path
+    ## (`a/home/x`, `./home/x`); such a text is not an absolute path.
+  SegmentStop = {'/', '\\', '"', '\'', '`', '\0'} + Whitespace
+    ## Characters that end a path segment.
+  NixBase32 = {'0'..'9', 'a'..'d', 'f'..'n', 'p'..'s', 'v'..'z'}
+    ## The alphabet of a store path's 32-character hash.
+
+proc privatePathShape*(text: string): string =
+  ## THE ONE DEFINITION of a private-path-shaped value (SEC-962). `""` when `text`
+  ## holds none; otherwise the shape it holds (never the text itself, which may be
+  ## a real path or credential). A text holds one when, at the start of the text or
+  ## after a character that cannot continue a relative path (`PathNameChars`), it
+  ## holds an absolute path of one of these shapes, each followed by a non-empty
+  ## segment (a run of characters up to `SegmentStop`):
+  ##
+  ## * `/home/<user>` — a Linux home directory;
+  ## * `/Users/<user>` — a macOS home directory;
+  ## * `<drive>:\Users\<user>` or `<drive>:/Users/<user>`, any letter case — a
+  ##   Windows profile directory;
+  ## * `/root/<name>` — the superuser's home directory;
+  ## * `/nix/store/<32 base-32 characters>-<name>` and the same under
+  ##   `/gnu/store/` — a build store path, which names the host's build inputs.
+  ##
+  ## Each shape names a host's account or build layout, which a published trace
+  ## must never carry (Source-Resolution §4.4).
+  proc segmentAt(t: string, j: int): bool = j < t.len and t[j] notin SegmentStop
+  proc boundary(t: string, i: int): bool = i == 0 or t[i - 1] notin PathNameChars
+  for i in 0 ..< text.len:
+    if not boundary(text, i): continue
+    let c = text[i]
+    if c == '/':
+      for (prefix, shape) in [("/home/", "/home/<user>"), ("/Users/", "/Users/<user>"),
+                              ("/root/", "/root/<name>")]:
+        if text.continuesWith(prefix, i) and segmentAt(text, i + prefix.len):
+          return shape
+      for (prefix, shape) in [("/nix/store/", "/nix/store/<hash>-<name>"),
+                              ("/gnu/store/", "/gnu/store/<hash>-<name>")]:
+        if text.continuesWith(prefix, i):
+          let h = i + prefix.len
+          if h + 33 <= text.len and text[h ..< h + 32].allCharsInSet(NixBase32) and
+             text[h + 32] == '-' and segmentAt(text, h + 33):
+            return shape
+    elif c in {'A'..'Z', 'a'..'z'} and i + 9 < text.len and text[i + 1] == ':' and
+         text[i + 2] in {'\\', '/'} and text[i + 3 .. i + 7].toLowerAscii == "users" and
+         text[i + 8] in {'\\', '/'} and segmentAt(text, i + 9):
+      return "<drive>:\\Users\\<user>"
+  ""
+
+proc containsToken*(text, name: string): bool =
+  ## Whether `name` occurs in `text` with no identifier character (letter, digit
+  ## or `_`) immediately before or after it, so a function named `add` matches
+  ## `add(1, 2)` and not `address`.
+  const Ident = {'A'..'Z', 'a'..'z', '0'..'9', '_'}
+  if name.len == 0: return false
+  var at = text.find(name)
+  while at >= 0:
+    let e = at + name.len
+    if (at == 0 or text[at - 1] notin Ident) and (e >= text.len or text[e] notin Ident):
+      return true
+    at = text.find(name, at + 1)
+  false
+
+proc sourceLinesOf*(text: string): seq[string] =
+  ## The lines of a source text that a value is matched against: each
+  ## whitespace-stripped line of at least `MinSourceLineChars` characters.
+  for line in text.splitLines:
+    let t = line.strip
+    if t.len >= MinSourceLineChars: result.add t
+
+proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding] =
+  ## Every piece of debug data the container carries for a class the current
+  ## decision withholds, by member. Empty when some executed class is shown and none
+  ## is withheld: then everything in the container may be shown. A transaction whose
+  ## object names no class at all shows nothing, so all of its debug data is judged.
+  ##
+  ## Whatever the decision, a call at an address the transaction maps to no class
+  ## fails: which class ran there is a doubt, and every doubt withholds.
+  for k, c in f.calls:
+    if c.address.len > 0 and c.address.toLowerAscii notin s.classOfAddress:
+      result.add ScanFinding(member: "calls", what: "call " & $k & " ('" & c.function &
+        "') runs at address " & c.address & ", which the transaction maps to no class")
+  if s.withheld.len == 0 and s.shown.len > 0: return
+  let own = recorderOwnPath(s.recorderId, s.txHash)
+  proc isOwn(p: string): bool = own.len > 0 and p.toLowerAscii == own
+  proc classShown(cls: string): bool = cls.len > 0 and cls in s.shown
+  var spans: seq[FrameSpan]
+  var shownFunctions = initHashSet[string]()
+  var badFunctions: seq[string]
+  for c in f.calls:
+    let cls = s.classOfAddress.getOrDefault(c.address.toLowerAscii)
+    spans.add FrameSpan(step: int(c.entryStep), endStep: int(c.exitStep) + 1,
+                        depth: c.depth, address: c.address)
+    if classShown(cls):
+      shownFunctions.incl c.function
+    elif not isRecorderFrameName(c.function) and c.function notin badFunctions:
+      badFunctions.add c.function
+  for name in badFunctions:
+    result.add ScanFinding(member: "funcs", what: "a call of a class shown at the " &
+      "bytecode level is named '" & name & "'")
+  for name in f.functions:
+    if not isRecorderFrameName(name) and name notin shownFunctions and
+       name notin badFunctions:
+      result.add ScanFinding(member: "funcs", what: "the function table names '" &
+        name & "', and no call of a shown class uses it")
+  let stepClass = stepClasses(spans, f.stepPath.len, s.classOfAddress)
+  var justified = initHashSet[int]()
+  var badSteps = 0
+  var firstBad = -1
+  for i, p in f.stepPath:
+    if p < 0: continue
+    if classShown(stepClass[i]): justified.incl p
+    elif not isOwn(f.paths[p]):
+      inc badSteps
+      if firstBad < 0: firstBad = i
+  if badSteps > 0:
+    result.add ScanFinding(member: "steps", what: $badSteps & " step(s) of a class " &
+      "shown at the bytecode level are positioned in a source file, first step " &
+      $firstBad & " in '" & f.paths[f.stepPath[firstBad]] & "'")
+  for p, path in f.paths:
+    if isOwn(path) or p in justified: continue
+    result.add ScanFinding(member: "paths", what: "the path table names '" & path &
+      "', and no step of a shown class runs in it")
+  for p in f.lineTablePaths:
+    if p < f.paths.len and not isOwn(f.paths[p]) and p notin justified:
+      result.add ScanFinding(member: "line-lengths", what: "'" & f.paths[p] &
+        "' carries a per-line length table, and no step of a shown class runs in it")
+  for p in f.sourceViewPaths:
+    if p >= f.paths.len or (not isOwn(f.paths[p]) and p notin justified):
+      result.add ScanFinding(member: "source-views", what: "a source view carries " &
+        "text for path " & $p & ", and no step of a shown class runs in it")
+  for p in f.stepMapPaths:
+    if p >= f.paths.len or (not isOwn(f.paths[p]) and p notin justified):
+      result.add ScanFinding(member: "step-map", what: "the step map lists lines of " &
+        "path " & $p & ", and no step of a shown class runs in it")
+  # The references: the withheld classes' debug data, as events and values are
+  # matched against it — what the caller knows from their source bundles, and what
+  # this container names for no shown class (the same paths, function names and
+  # source views judged above).
+  var refPaths = s.references.paths
+  var refNames = s.references.names
+  var refLines = initHashSet[string]()
+  for l in s.references.sourceLines: refLines.incl l
+  for p, path in f.paths:
+    if path.len > 0 and not isOwn(path) and p notin justified and path notin refPaths:
+      refPaths.add path
+  for name in f.functions:
+    if not isRecorderFrameName(name) and name notin shownFunctions and name notin refNames:
+      refNames.add name
+  for name in badFunctions:
+    if name notin refNames: refNames.add name
+  for (p, t) in f.sourceViewTexts:
+    if p >= f.paths.len or (not isOwn(f.paths[p]) and p notin justified):
+      for l in sourceLinesOf(t): refLines.incl l
+  # I/O events: the provenance records. A withheld class's record names only its
+  # address, its rung and the words `binding` and `admitted=no` (Source-Resolution
+  # §4.4), so a record that names a withheld address beside a source-level rung, an
+  # artifact or an admission fails; so does any event that names a withheld path or
+  # function name (the references), and, when no executed class is shown, one that
+  # counts Noir frames.
+  # `artifact=NONE-PROVED` is the bytecode-level record and is not debug data.
+  var withheldAddrs: seq[string]
+  for a, cls in s.classOfAddress:
+    if cls in s.withheld: withheldAddrs.add a.toLowerAscii
+  for k, ev in f.events:
+    let low = ev.toLowerAscii
+    var bad = ""
+    for seg in low.split("||"):
+      for a in withheldAddrs:
+        if a in seg:
+          for marker in ["rung=1", "rung=2", "admitted=yes"]:
+            if marker in seg:
+              bad = "it states '" & marker & "' for withheld address " & a
+              break
+          # `artifact=NONE-…` says no artifact was proved; any other value names one.
+          let at = seg.find("artifact=")
+          if bad.len == 0 and at >= 0 and
+             not seg[at + "artifact=".len .. ^1].startsWith("none"):
+            bad = "it names an artifact for withheld address " & a
+        if bad.len > 0: break
+      if bad.len > 0: break
+    if bad.len == 0:
+      for path in refPaths:
+        if path in ev:
+          bad = "it names the path '" & path & "'"
+          break
+    if bad.len == 0:
+      for name in refNames:
+        if containsToken(ev, name):
+          bad = "it names the function '" & name & "'"
+          break
+    if bad.len == 0 and s.shown.len == 0:
+      for key in ["noirframes=", "noirfunctions="]:
+        let at = low.find(key)
+        if at >= 0:
+          var j = at + key.len
+          var digits = ""
+          while j < low.len and low[j] in Digits:
+            digits.add low[j]
+            inc j
+          if digits.len > 0 and digits.strip(trailing = false, chars = {'0'}).len > 0:
+            bad = "it counts " & key & digits & " with no class shown"
+            break
+    if bad.len > 0:
+      result.add ScanFinding(member: "events", what: "I/O event " & $k & ": " & bad)
+  # Variable values. A value belongs to the class of the step its record is (a
+  # call's argument, return value and exception to the call's own class), and is
+  # judged unless that class is shown. Its text is matched against the references
+  # built above; the variable it is the value of is judged below.
+  proc ownerClass(record, call: int): string =
+    if call >= 0 and call < f.calls.len:
+      let c = f.calls[call]
+      result = s.classOfAddress.getOrDefault(c.address.toLowerAscii)
+      if result.len == 0 and int(c.entryStep) < stepClass.len:
+        result = stepClass[int(c.entryStep)]
+    elif record >= 0 and record < stepClass.len:
+      result = stepClass[record]
+  var counts: array[4, int]
+  var firsts: array[4, string]
+  proc note(kind: int, what: string) =
+    inc counts[kind]
+    if firsts[kind].len == 0: firsts[kind] = what
+  for vt in f.valueTexts:
+    if classShown(ownerClass(vt.record, vt.call)): continue
+    let shape = privatePathShape(vt.text)
+    if shape.len > 0:
+      note(0, vt.at & " holds a private-path-shaped text (" & shape & ")")
+    for p in refPaths:
+      if p in vt.text:
+        note(1, vt.at & " names the path '" & p & "'")
+        break
+    for name in refNames:
+      if containsToken(vt.text, name):
+        note(2, vt.at & " names the function '" & name & "'")
+        break
+    if refLines.len > 0:
+      for l in sourceLinesOf(vt.text):
+        if l in refLines:
+          note(3, vt.at & " holds the source line '" &
+            (if l.len > 60: l[0 ..< 60] & "…" else: l) & "'")
+          break
+  for kind, what in ["private-path-shaped value(s)", "value(s) naming a withheld path",
+                     "value(s) naming a withheld function", "value(s) holding a withheld source line"]:
+    if counts[kind] > 0:
+      result.add ScanFinding(member: "values", what: $counts[kind] & " " & what &
+        " of a class shown at the bytecode level, first: " & firsts[kind])
+  # Variables and call arguments (Source-Resolution §4.4; the same definition the
+  # live-frame gate applies to a class it leaves ungated): a variable or argument
+  # that is not a recorder register (`source_display.isRecorderRegisterName`) came
+  # from debug information, so its presence in a step or call of a withheld class
+  # fails, whatever its value. The variable-name and type tables are judged like
+  # the function table: an entry no register and no value of a shown class uses
+  # fails.
+  var usedVarnames = initHashSet[int]()
+  var usedTypes = initHashSet[uint64]()
+  var varCount = 0
+  var firstVar = ""
+  for u in f.valueUses:
+    let name = (if u.varnameId >= 0 and u.varnameId < f.varnames.len: f.varnames[u.varnameId]
+                else: "")
+    let register = u.varnameId >= 0 and isRecorderRegisterName(s.recorderId, name)
+    if register or classShown(ownerClass(u.record, u.call)):
+      if u.varnameId >= 0: usedVarnames.incl u.varnameId
+      for t in u.typeIds: usedTypes.incl t
+    elif u.varnameId >= 0:
+      inc varCount
+      if firstVar.len == 0:
+        firstVar = u.at & " is the variable '" & name & "'"
+  if varCount > 0:
+    result.add ScanFinding(member: "variables", what: $varCount & " variable(s) or " &
+      "argument(s) that are not recorder registers, of a class shown at the bytecode " &
+      "level, first: " & firstVar)
+  for i, name in f.varnames:
+    if i notin usedVarnames and not isRecorderRegisterName(s.recorderId, name):
+      result.add ScanFinding(member: "varnames", what: "the variable-name table names '" &
+        name & "', and no register or value of a shown class uses it")
+  for i, name in f.types:
+    # Type id 0 is the trace format's reserved `None` type (`NoneTypeId`), the type
+    # of an absent value, which a recording carries whatever its classes.
+    if uint64(i) == uint64(NoneTypeId) and name == "None": continue
+    if uint64(i) notin usedTypes:
+      result.add ScanFinding(member: "types", what: "the type table names '" & name &
+        "', and no register or value of a shown class uses it")

@@ -1,0 +1,74 @@
+{
+  "_comment": [
+    "WHICH RESOLVED ARTIFACTS MAY HAVE THEIR SOURCE AND DEBUG INFORMATION SHOWN.",
+    "",
+    "Read at compile time by src/blocktracer/chain/source_display.nim, which the ingest, the",
+    "validator and the client all use, so the three cannot come to disagree. It is data and not",
+    "code for the reason snapshot-contract.json is: the reader names no chain, so the one rule",
+    "that is about one ecosystem's chains and packages lives here.",
+    "",
+    "A resolved contract artifact is checked against the chain's record of it: its bytecode, its",
+    "artifact hash and its class id. Until a rebuild of the contract can tie its source text and",
+    "debug information to the code (Source-Resolution",
+    "§4.0, §4.4), they are shown only for a class whose records state",
+    "`binding: \"pinned-package\"` with a `pin` of `{name, version, integrity}` that is EXACTLY",
+    "one of the `releases` below, on the artifact entry and on the source bundle alike. The",
+    "`origin` string is descriptive: it must name the same package and version as the pin, and",
+    "on its own it never admits anything. Every other class gets the bytecode-level view: no",
+    "source bundle, no source positions, and call frames with no name, path or line taken from",
+    "debug information.",
+    "",
+    "`scope` says which captures the rule judges. A capture is judged when its chain slug is one",
+    "of `chainPrefixes` or starts with one followed by `-`, when it or one of its instruction",
+    "listings states an instruction set in `instructionSets`, or when its recorder is one of",
+    "`recorders`. A judged capture whose recorder is NOT in `recorders` is refused outright:",
+    "this pipeline knows what those recorders write, and a capture from any other recorder of",
+    "these chains has no record of the binding this rule reads.",
+    "",
+    "`recorderFrameNames` are the call-frame names the judged recorders write themselves, from",
+    "the recording and not from a contract's debug information: an `exact` name, or a",
+    "`numbered` prefix followed by a decimal number. A frame of a class that is not shown may",
+    "carry only these names; any other name came from debug information.",
+    "",
+    "`recorderRegisterNames` are the per-step values the judged recorders write for every",
+    "instruction, whatever the class: registers, not variables named by debug information. A",
+    "step or call of a class that is not shown may carry only these variables; any other",
+    "variable or call argument came from debug information (SEC-962).",
+    "",
+    "`syntheticFixture` is the exact shape of the bundles the synthetic demo generator writes",
+    "for the fixture programs it compiled itself: that provider, a compiler block naming that",
+    "compiler, and an empty `debug`. Only such a bundle, on a generation that declares itself",
+    "synthetic, is exempt from the rule.",
+    "",
+    "`releases` are measured, not chosen: each is the name, version and sha512 integrity that",
+    "the package-lock.json of a runtime revision this repository's flake pins records for the",
+    "protocol contracts package. `measuredFrom` names that revision. A new release is added",
+    "here when a pin moves to a runtime that installs it."
+  ],
+  "format": "blocktracer/source-display@2",
+  "scope": {
+    "chainPrefixes": ["aztec"],
+    "instructionSets": ["aztec-avm"],
+    "recorders": ["aztec-avm"]
+  },
+  "syntheticFixture": {"provider": "demo-vendored", "compiler": "nargo"},
+  "recorderFrameNames": {
+    "exact": ["<toplevel>", "<internal call>"],
+    "numbered": ["enqueued-call-", "context"]
+  },
+  "recorderRegisterNames": ["contractAddress", "opcode", "contextId", "l2Gas", "daGas"],
+  "releases": [
+    {
+      "name": "@aztec/protocol-contracts",
+      "version": "5.3.0-nightly.20260819",
+      "integrity": "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg==",
+      "measuredFrom": "aztec-avm-runtime 238a3a5b9fe9346868cc7fab84a8aa54513287dd (flake input aztec-avm-runtime-historical), replay/package-lock.json node_modules/@aztec/protocol-contracts"
+    },
+    {
+      "name": "@aztec-labs/protocol-contracts",
+      "version": "6.0.0",
+      "integrity": "sha512-8wcD7vDKr7XxQDGpa1YOJTFioHmcRqQ7C5SNjs+3DWOQ37yqBWakkTJEcUOfTEwHElt5bzRmqKlOXhZFw8GzVA==",
+      "measuredFrom": "aztec-avm-runtime c53f4ee4417c9eca3534b754cd821435a52a179f (flake input aztec-avm-runtime), replay/package-lock.json node_modules/@aztec-labs/protocol-contracts; f12b2495 records the same version and integrity"
+    }
+  ]
+}

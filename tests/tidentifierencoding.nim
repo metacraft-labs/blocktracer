@@ -515,10 +515,12 @@ suite "the additive rule: an older client reads it and behaves identically":
     #    nothing but the registry they came from.
     let newTid = deriveTraceArtifactId("exec-1", newPin.recorder.id,
                                        newPin.recorder.build,
-                                       newPin.profile.hash, newPin.traceSchema)
+                                       newPin.profile.hash, newPin.traceSchema,
+        deriveDisplayDecisionId([]))
     let oldTid = deriveTraceArtifactId("exec-1", oldPin.recorder.id,
                                        oldPin.recorder.build,
-                                       oldPin.profile.hash, oldPin.traceSchema)
+                                       oldPin.profile.hash, oldPin.traceSchema,
+        deriveDisplayDecisionId([]))
     ck newTid == oldTid
     ck newTid.len > 0
 
@@ -576,7 +578,8 @@ suite "the additive rule: an older client reads it and behaves identically":
     let beforeTid = deriveTraceArtifactId("exec-1", before.recorder.id,
                                           before.recorder.build,
                                           before.profile.hash,
-                                          before.traceSchema)
+                                          before.traceSchema,
+        deriveDisplayDecisionId([]))
     var reg = rawRegistry(tree)
     reg["chains"][slug]["traceSchema"] = %"ctfs/v99"
     writeRegistry(tree, reg)
@@ -584,7 +587,8 @@ suite "the additive rule: an older client reads it and behaves identically":
     ck after.traceSchema == "ctfs/v99"
     let afterTid = deriveTraceArtifactId("exec-1", after.recorder.id,
                                          after.recorder.build,
-                                         after.profile.hash, after.traceSchema)
+                                         after.profile.hash, after.traceSchema,
+        deriveDisplayDecisionId([]))
     ck afterTid != beforeTid
     removeDir tree
 
@@ -2500,7 +2504,10 @@ suite "the boundary: who knows about each half of the seam":
     #
     # TEN AND NOT NINE (2026-11-03): `produce-aptos-snapshot.mjs`, the fourth producer
     # that declares the member (hex for every kind).
-    ck expectedLen("declaration", "tools") == 10
+    #
+    # ELEVEN AND NOT TEN (2026-12-20): `check-served-trees-selftest.mjs` writes the
+    # registry row of its fixture trees, so it declares the member (hex for every kind).
+    ck expectedLen("declaration", "tools") == 11
     ck expectedLen("caseRule", "src") == 6
     ck expectedLen("caseRule", "client") == 3
     ck expectedLen("caseRule", "tools") == 1
@@ -2771,4 +2778,7 @@ suite "the boundary: who knows about each half of the seam":
 # they ask the Client SDK for the listed path now — one `ck fileExists(...)` each.
 # 923 -> 925 (2026-12-16): `hash_index.nim` and `test_render_pack.nim` joined the
 # `indexKey` census (#139 moved the index writer out of `static_export.nim`).
-expectCount(925)
+# 925 -> 926 (2026-12-20): `check-served-trees-selftest.mjs` joined the
+# `declaration`/`tools` census (SEC-962), one more `ck fileExists(...)` by the same
+# arithmetic. The census size above moved to eleven with it; this total did not.
+expectCount(926)

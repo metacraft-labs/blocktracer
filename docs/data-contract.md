@@ -75,11 +75,107 @@ direction, one source) is the additive way to add it without a second truth.
   name shards decode, place their terms correctly and carry provenance (§ D4–D6).
 
 The `traceArtifactId` is *derived* (not stored in the overlay), exactly as the
-browser derives it: `H(executionInputId ‖ recorder ‖ profile ‖ traceSchema)`.
-`executionInputId` comes from the immutable facts (`executions[].executionInputId`)
-and the profile and `traceSchema` from `/registry/chains.v1.json` — so the
-validator finds each artifact with **no lookup**, the same property the client
-relies on.
+browser derives it: `H(executionInputId ‖ recorder ‖ profile ‖ traceSchema ‖
+displayDecisionId)`. `executionInputId` comes from the immutable facts
+(`executions[].executionInputId`), the profile and `traceSchema` from
+`/registry/chains.v1.json`, and `displayDecisionId` from the
+`/src/{chain}/{codeHash}/current.json` pointers of the code hashes the transaction
+lists — so the validator finds each artifact with **no lookup**, the same property
+the client relies on.
+
+### The display decision is part of the address
+
+The objects beside a trace container (its manifest, position stream and call
+trace) depend on which contract classes' source may be shown, and every object
+under `/t/` is immutable. So which classes are shown is an input of the address
+(`artifactSchemaVersion` 2), computed by `deriveDisplayDecisionId` in
+`contract/ids.nim`:
+
+```
+displayDecisionId = "sha256:" ‖ lowercase-hex(SHA-256(UTF-8(
+    "blocktracer/display-decision/v1\n"
+    for each shown class, sorted bytewise by codeHash then sourceBundleId:
+        codeHash ‖ "\t" ‖ sourceBundleId ‖ "\n")))
+```
+
+`sourceBundleId` is the id the class's pointer names. With no class shown the
+preimage is the prefix alone. A changed decision is a new address; the objects at
+the old one are never rewritten, and a reader whose derived address answers 404
+shows the transaction without its trace rather than trying another address. The
+publisher uploads every `/t/` object before any `/src` pointer, so a pointer never
+names a decision whose trace is not there yet. The shared test vectors are in
+`tests/fixtures/display-decision-vectors.json`.
+
+### A source pointer
+
+`/src/{chain}/{codeHash}/current.json` is the one object that moves for a contract
+class, and it has exactly two shapes. Every reader decides through one function,
+`admissionOf` in `src/blocktracer/chain/source_display.nim`: the ingest, the
+validator, the Client SDK's source pane and the display decision above.
+
+- **A pointer that names a bundle** names it twice, and both names must be one
+  bundle:
+
+  ```json
+  {"chain": "<chain>", "codeHash": "<codeHash>",
+   "sourceBundleId": "<algorithm>:<lowercase hex>",
+   "bundle": "src/<chain>/<codeHash>/<hex after the algorithm tag>.json"}
+  ```
+
+  `sourceBundleId` enters the trace's address; `bundle` is the object a reader
+  opens. `bundle` must be exactly the path `sourceBundleId` gives. Where the
+  source-display rule judges the chain, the class is shown only when that bundle
+  also states an admissible binding and pin.
+- **A withdrawal** says the class is shown at the bytecode level and names no
+  bundle:
+
+  ```json
+  {"chain": "<chain>", "codeHash": "<codeHash>", "withheld": true}
+  ```
+
+  A published object is never deleted, so a pointer an earlier run wrote (in a
+  delta's base, or in an older full generation) stays in the store until a later
+  one replaces it. Where the rule judges a transaction, the ingest therefore writes
+  a withdrawal for every class the transaction ran that it does not show, whether or
+  not the transaction has a trace, unless the same run published an admitting
+  pointer for that class. A class withheld by several transactions gets one
+  withdrawal.
+
+An absent pointer and a withdrawal admit nothing. Any other pointer admits nothing
+either, and is refused by name by the ingest and the validator: one that states only
+one of `sourceBundleId` and `bundle`, one whose two name different bundles, a
+withdrawal that also names a bundle, a `withheld` that is not `true`, and a `chain`
+or `codeHash` other than the pointer's own path.
+
+**A class the generation judges always gets a pointer the generation wrote.** A
+class its records show and whose capture offers no source bundle is the one case
+that needs a rule of its own. A full generation withdraws it. A delta writes its
+own pointer naming the bundle its base serves only when it re-derives that bundle
+from first principles: the class's binding is `pinned-package`, its pin is exactly
+a release `tools/chain/source-display.json` lists, that release's tarball matches
+the list's `integrity`, the class's debug digest recomputed from it
+(`tools/chain/lib/release-rederive.mjs`) is the one the capture's records state,
+the admission function admits the served bundle, every served source file hashes
+to the release's, and the served bundle equals the one re-derived, byte for byte.
+Anything else is a withdrawal. No digest stored in the served store is trusted.
+The ingest re-derives only when given `--rederive-tool`; without it every such
+class is withdrawn.
+
+**The publish withdraws what the current list no longer admits, then checks, then
+switches conditionally.** A class the generation does not judge keeps the pointer
+already served, unless the admission function no longer admits that pointer's
+bundle: the publish then writes a withdrawal for it. The publish then reads every
+`/src/{chain}/*/current.json` the origin serves and fails on a malformed pointer,
+on an admitted pointer the admission function does not admit, and on a judged
+class served a pointer other than the one the generation wrote. The switch of
+`/d/{chain}/current.json` is a compare-and-swap against the value that check read
+(S3 and R2 `If-Match` / `If-None-Match`; a local directory's `O_EXCL` compare),
+and an origin that cannot do one is refused before anything is written. After the
+switch the publish reads back every source pointer it wrote. If one differs, a
+concurrent publish raced it: a withdrawal it wrote is written again, and the
+publish fails naming the class and both pointers, with `blocktracer-publish` exit
+status 4. `tools/chain/ingest-range.mjs` marks the range `publishRaced`, and the
+next `follow-to-tip.mjs` tick runs that range again before any new one.
 
 ### The recorder term is per container, not per chain
 

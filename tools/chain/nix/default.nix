@@ -256,6 +256,8 @@ let
       test -f "$out/tools/chain/vendor/aztec-networks/network_config.json"
       # The runtime pin the publish gate checks a --runtime against (lib/body-recheck.mjs).
       test -f "$out/tools/chain/lib/runtime-pin.json"
+      test -f "$out/tools/chain/check-served-trees.mjs"
+      test -f "$out/tools/chain/source-display-drops.json"
       runHook postInstall
     '';
 

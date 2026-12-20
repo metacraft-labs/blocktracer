@@ -521,6 +521,64 @@ between reporting a measurement and inventing one:
   written.
 * **never anonymously.** Every published entry carries `measuredPostHoc`, and
   the tree records when and by which resolver.
+* **only from a named runtime.** Where `tools/chain/source-display.json` judges
+  the capture, the sidecar is read only when `measuredBy.runtimeCommit` is a
+  revision `tools/chain/sidecar-runtimes.json` lists, and, when the sidecar also
+  names its flake input in `measuredBy.flakeInput`, lists under that input. The
+  file is a security-reviewed trust table: `pinned` holds the flake pin of each
+  input whose runtime writes sidecars (only `aztec-avm-runtime`; the historical
+  runtime only replays the v5-era transcripts), `allowListed` holds further
+  revisions, each with a reason, and every entry names the review it was bound
+  under. `allowListed` stays empty until the repository's CODEOWNERS names the
+  security reviewers who own the file. `tools/chain/frozen-bundles-selftest.mjs`
+  checks the table against `flake.lock`. Any other sidecar is ignored and
+  reported. That includes the committed sidecars of `client/fixtures/chain/aztec`
+  and `aztec-testnet`, which were written by a revision the table does not list:
+  they are published as if they had none until they are re-resolved with the
+  pinned runtime. `--write` refuses a dirty runtime checkout, or one that cannot
+  name its commit.
+
+**A binding, too, is filled and never replaced.** A sidecar entry may supply the
+`binding` and `pin` of a class whose capture entry states none. It does so only
+when its class id, `artifactHash` and `debugDigest` equal the capture's, on the
+artifact entry and on the source bundle (where the entry carries neither, the
+bundle's are used, and where neither does, nothing is filled); when it carries
+`admitted: true`, the admission the resolving runtime recorded (an entry without
+it reads as not admitted); and when the current `source-display.json` admits the
+pin. The published bundle then carries `measuredPostHoc: true`. Any mismatch
+withholds the class's source and is reported. Where the capture states a
+binding, it is kept, and a sidecar entry that disagrees is ignored and reported:
+the capture is the answer recorded at execution, and a later answer that could
+override it could also take a correct page down.
+
+**A transaction known only through the sidecar inherits the capture's decision.**
+A class's source pointer is published once and enters every trace address that
+executed the class, so there is one decision per class per capture. A
+transaction that recorded no artifact entries of its own takes a class's binding
+only when the capture decided that class from its own entries elsewhere, and
+only when its sidecar entry states the decided bundle's `artifactHash` and
+`debugDigest`, `admitted: true` and the decided binding; it then publishes the
+same bundle, byte for byte. If the capture decided the class and the entry
+differs, the capture is refused (`S5-SIDECAR-DECIDED-CLASS`). If the capture has
+no decision of its own for the class, nothing is filled and the class stays at
+the bytecode level.
+
+**Transactions with entries of their own must decide a class the same way.** Two
+transactions of one capture whose own records decide the same class differently
+(one shows it at source level and another withholds it, or they state different
+bindings or pins) refuse the capture (`S5-CLASS-DECISIONS-DISAGREE`). The order of
+the two transactions does not matter, and nothing is published. The ingest never
+picks one of the two decisions. Transactions that withhold a class while stating
+the same binding make one decision, and `origin` is not compared. A binding the
+sidecar fills into an artifact entry the capture itself recorded is that
+transaction's own decision and is compared like any other; a transaction known
+only through the sidecar makes no decision of its own (it inherits, above).
+
+`--write` copies the runtime's `admitted` and `verifiedWith` (the stdlib release
+that verified the artifact) into each entry, verifies candidates with the
+runtime's per-major `artifactLoaders` where it exports them, and names every
+listed release it cannot verify rather than reporting its classes as merely
+unresolved.
 
 A transaction whose run did not answer for *every* address its container
 interned is written `artifacts: null` — the same `null` that means "nobody

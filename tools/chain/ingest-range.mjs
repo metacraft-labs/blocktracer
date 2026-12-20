@@ -203,6 +203,8 @@ const pad = Number(arg('pad', 9));
 const stateDir = resolve(arg('state', `.chain-state/${chain}`));
 const ingestBin = arg('ingest-bin', 'blocktracer-chain-ingest');
 const publishBin = arg('publish-bin', 'blocktracer-publish');
+// `blocktracer-publish`'s "re-run" status (`ExitPublishRaced` in publisher.nim).
+const EXIT_PUBLISH_RACED = 4;
 const backend = arg('backend', 'local');
 const dest = arg('dest', join(stateDir, 'store'));
 const bucket = arg('bucket', '');
@@ -1972,9 +1974,20 @@ if (!noPublish) {
   if (pub.status !== 0) {
     report.publish.stdout = pub.stdout.slice(0, 4000);
     report.publish.stderr = pub.stderr.slice(0, 4000);
+    // EXIT 4 FROM `blocktracer-publish` MEANS "RE-RUN": the chain was switched and a
+    // concurrent publish then changed a source pointer this one wrote. The range is
+    // marked, so the next `follow-to-tip.mjs` tick runs it again before any new
+    // range, and this exits 4 too so the unit is red until it has.
+    if (pub.status === EXIT_PUBLISH_RACED) {
+      ledger.ranges[rangeKey].publishRaced = true;
+      saveLedger(ledger);
+      console.log(JSON.stringify(report, null, 2));
+      process.exit(EXIT_PUBLISH_RACED);
+    }
     console.log(JSON.stringify(report, null, 2));
     process.exit(1);
   }
+  delete ledger.ranges[rangeKey].publishRaced;
   ledger.ranges[rangeKey].publishedAt = new Date().toISOString();
   ledger.ranges[rangeKey].publishedTo = report.publish.dest;
   // WHICH GENERATION MADE THIS RANGE VISIBLE. A range's content objects are

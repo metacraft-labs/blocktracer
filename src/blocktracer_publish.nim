@@ -118,7 +118,12 @@ proc usage() =
 
   --parallelism N            aws processes run at once for listings and read-backs (16)
   --transfer-concurrency N   requests one bulk upload keeps in flight (64)
-  --quiet                    no per-phase progress on stderr"""
+  --quiet                    no per-phase progress on stderr
+  --withdraw-unadmitted-unjudged
+                             withdraw a served pointer of a class the tree does not judge
+                             whose bundle the current list no longer admits. Off by
+                             default: such a pointer is left in place and the deploy-time
+                             check fails the publish on it"""
 
 proc main() =
   var
@@ -174,6 +179,7 @@ proc main() =
       of "merge-registry": opts.mergeRegistry = true
       of "allow-new-chain": opts.allowNewChain = true
       of "pointer-cas": opts.pointerCas = true
+      of "withdraw-unadmitted-unjudged": opts.withdrawUnadmittedUnjudged = true
       of "recover-own-lease": recoverOwn = true
       of "quiet": opts.progress = false
       of "help", "h": usage(); return
@@ -250,6 +256,14 @@ proc main() =
         incidents += r.determinismIncidents.len
         echo "  DETERMINISM INCIDENTS   : ", r.determinismIncidents.len
         for k in r.determinismIncidents: echo "    ! ", k
+  except PublishRaceError as e:
+    # EXIT 4 MEANS "RE-RUN": the chain was switched, and a concurrent publish then
+    # changed a source pointer this one wrote (Static-Site-Architecture.md §2.1a).
+    # `tools/chain/ingest-range.mjs` marks the range `publishRaced` on this status,
+    # and the next `follow-to-tip.mjs` tick runs that range again before any new
+    # one, which re-publishes this generation's pointers.
+    stderr.writeLine "publish raced, re-run required: " & e.msg
+    quit ExitPublishRaced
   except PublishError as e:
     stderr.writeLine "publish failed: " & e.msg
     quit 1

@@ -1179,6 +1179,364 @@ suite "throughput — the bulk transfer's concurrency is set, never imposed":
   if saved.len > 0: putEnv("AWS_CONFIG_FILE", saved) else: delEnv("AWS_CONFIG_FILE")
   if savedProfile.len > 0: putEnv("AWS_PROFILE", savedProfile) else: delEnv("AWS_PROFILE")
 
+# ---------------------------------------------------------------------------
+# THE TRACE OBJECTS GO UP BEFORE THE SOURCE POINTERS (Trace-Artifacts.md §2.1a).
+#
+# A reader derives a trace's address from the `/src` pointers of the classes the
+# transaction ran, so a pointer must never name a display decision whose `/t/`
+# objects are not yet in the store. The publisher's rank order is what makes that
+# true: every `/t/` object ranks below every `/src/**/current.json`. The store
+# below is the real local backend with the order of its writes recorded; nothing
+# about the publish is stood in for.
+# ---------------------------------------------------------------------------
+
+type OrderStore = ref object of LocalObjectStore
+  writes: seq[string]   ## every key written, in the order it was written
+
+method put(s: OrderStore, key, data: string) =
+  s.writes.add key
+  procCall put(LocalObjectStore(s), key, data)
+
+suite "§2.1a — a generation uploads its trace objects before it moves a source pointer":
+  test "by rank: every /t/ object class sorts before a source pointer":
+    let pointer = rankOf(classOf("src/demo/0x01/current.json"))
+    for k in ["t/ab/cd/abcd/trace.ct", "t/ab/cd/abcd/manifest.json",
+              "t/ab/cd/abcd/positions.json", "t/ab/cd/abcd/calltrace.json",
+              "t/ab/cd/abcd/instructions.json"]:
+      check rankOf(classOf(k)) < pointer
+
+  test "in a real publish, no source pointer is written before the last /t/ object":
+    let tree = tmp("order-tree")
+    genGen1(tree, seed)
+    let store = OrderStore(root: tmp("order-store"))
+    discard publishTree(store, tree, defaultOptions())
+    var lastTrace = -1
+    var firstPointer = high(int)
+    for i, k in store.writes:
+      if k.startsWith("t/"): lastTrace = i
+      if k.startsWith("src/") and k.endsWith("/current.json"):
+        firstPointer = min(firstPointer, i)
+    check lastTrace >= 0
+    check firstPointer < high(int)
+    check lastTrace < firstPointer
+
+# ---------------------------------------------------------------------------
+# A CLASS THE GENERATION DOES NOT JUDGE, WHOSE SERVED BUNDLE THE CURRENT LIST NO
+# LONGER ADMITS, IS WITHDRAWN BY THE PUBLISH (Static-Site-Architecture.md §2.1a;
+# SEC-962).
+#
+# The demo chain is judged by the source-display rule through the recorder it pins.
+# The store already serves pointers for two classes the demo tree does not judge:
+# one names a bundle whose pin the list does not hold (dropped), the other a bundle
+# stating a release the list does hold (still admitting). The publish withdraws the
+# first, before the flip, and leaves the second byte for byte.
+# ---------------------------------------------------------------------------
+
+import ../src/blocktracer/chain/source_display
+
+proc listedRelease(): JsonNode =
+  parseJson(readFile(currentSourcePath().parentDir.parentDir / "tools" / "chain" /
+                     "source-display.json"))["releases"][0]
+
+proc seedServedClass(store: ObjectStore, codeHash: string, pin: JsonNode): string =
+  ## Serve a pointer and a bundle for `codeHash`; returns the pointer key.
+  let id = "sha1:" & repeat(codeHash[2 .. 3], 20)
+  let bundleRel = sourceBundleObjectPath(DemoChain, codeHash, id)
+  store.put(bundleRel, pretty(%*{
+    "schema": 1, "codeHash": codeHash, "chain": DemoChain,
+    "provider": "npm:" & pin["name"].getStr & "@" & pin["version"].getStr,
+    "language": "noir", "sources": {},
+    "debug": {"binding": "pinned-package", "pin": pin}}) & "\n")
+  result = sourcePointerPath(DemoChain, codeHash)
+  store.put(result, pretty(%*{"chain": DemoChain, "codeHash": codeHash,
+                              "sourceBundleId": id, "bundle": bundleRel}) & "\n")
+
+suite "§2.1a — the publish withdraws an unjudged class the current list no longer admits":
+  # Only behind `withdrawUnadmittedUnjudged`, which is off by default.
+  let rel = listedRelease()
+  let admittedPin = %*{"name": rel["name"], "version": rel["version"],
+                       "integrity": rel["integrity"]}
+  let droppedPin = %*{"name": rel["name"], "version": "0.0.1-dropped",
+                      "integrity": "sha512-" & repeat("A", 86) & "=="}
+  let dropped = "0x" & repeat("d1", 32)
+  let kept = "0x" & repeat("a2", 32)
+
+  test "the demo chain is judged, so the rule applies":
+    let tree = tmp("b1-judged-tree")
+    genGen1(tree, seed)
+    check chainJudgedBySourceDisplay(tree, DemoChain)
+
+  test "dropped: withdrawn before the flip; still admitting: untouched":
+    let tree = tmp("b1-tree")
+    genGen1(tree, seed)
+    let store = newLocalObjectStore(tmp("b1-store"))
+    let droppedKey = seedServedClass(store, dropped, droppedPin)
+    let keptKey = seedServedClass(store, kept, admittedPin)
+    let keptBefore = store.get(keptKey).data
+    check not fileExists(tree / droppedKey) and not fileExists(tree / keptKey)
+    var opts = defaultOptions()
+    opts.withdrawUnadmittedUnjudged = true
+    let res = publishTree(store, tree, opts)
+    check res.len == 1 and res[0].pointerFlipped
+    check res[0].pointersWithdrawn == @[droppedKey]
+    check parseJson(store.get(droppedKey).data) == withdrawalPointer(DemoChain, dropped)
+    check store.get(keptKey).data == keptBefore
+
+  test "a class the generation judges keeps the pointer the generation wrote":
+    let tree = tmp("b1-own-tree")
+    genGen1(tree, seed)
+    var own = ""
+    for p in walkDirRec(tree / "src" / DemoChain):
+      if p.endsWith("/current.json"): own = p.relativePath(tree); break
+    check own.len > 0
+    let store = newLocalObjectStore(tmp("b1-own-store"))
+    var opts = defaultOptions()
+    opts.withdrawUnadmittedUnjudged = true
+    let res = publishTree(store, tree, opts)
+    check own notin res[0].pointersWithdrawn
+    check store.get(own).data == readFile(tree / own)
+
+  test "the whole admission verdict: an unjudged pointer whose bundle is missing is withdrawn":
+    let tree = tmp("b1-missing-tree")
+    genGen1(tree, seed)
+    let store = newLocalObjectStore(tmp("b1-missing-store"))
+    let missing = "0x" & repeat("b3", 32)
+    let key = seedServedClass(store, missing, admittedPin)
+    # The pointer names a bundle the origin does not hold: the list would admit its
+    # pin, and the admission function does not admit it.
+    store.del(parseJson(store.get(key).data)["bundle"].getStr)
+    var opts = defaultOptions()
+    opts.withdrawUnadmittedUnjudged = true
+    let res = publishTree(store, tree, opts)
+    check key in res[0].pointersWithdrawn
+    check parseJson(store.get(key).data) == withdrawalPointer(DemoChain, missing)
+
+  test "OFF BY DEFAULT: the unjudged unadmitted pointer is left in place and the deploy check fails":
+    # Fail-closed: without the option nothing is withdrawn, so the served pointer still
+    # names a bundle the current list does not admit, and the deploy-time check
+    # (`checkServedPointers`) refuses it: the chain is not switched, and the class is
+    # never served as admitted.
+    let tree = tmp("b1-off-tree")
+    genGen1(tree, seed)
+    let store = newLocalObjectStore(tmp("b1-off-store"))
+    let droppedKey = seedServedClass(store, dropped, droppedPin)
+    let before = store.get(droppedKey).data
+    check not defaultOptions().withdrawUnadmittedUnjudged
+    var said = ""
+    try:
+      discard publishTree(store, tree, defaultOptions())
+    except PublishError as e:
+      said = e.msg
+    check "fail the deploy-time check" in said and droppedKey in said and
+          "the admitted pointer's bundle is not admitted" in said
+    check store.get(droppedKey).data == before
+    check not store.exists("d" / DemoChain / "current.json")
+    var direct = ""
+    try:
+      discard checkServedPointers(store, tree, DemoChain)
+    except PublishError as e:
+      direct = e.msg
+    check droppedKey in direct
+
+# ---------------------------------------------------------------------------
+# THE SERVED POINTERS ARE CHECKED LAST AND THE SWITCH IS CONDITIONAL
+# (Static-Site-Architecture.md §2.1a; SEC-962).
+#
+# WHY STUB ORIGINS, AND WHY THEY ARE JUSTIFIED. The origins the publisher writes
+# are a local directory and an S3-compatible object store (R2 in production). The
+# S3 backend's conditional writes cannot be exercised here without network and a
+# credential, and no S3-compatible server is in the development shell, so the
+# contract it relies on is the one its API documents (S3:
+# https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html; R2:
+# https://developers.cloudflare.com/r2/api/s3/api/): a PutObject with If-Match
+# succeeds only while the stored ETag is the one given, and one with
+# If-None-Match: * only while the key is absent, evaluated atomically. The local
+# directory implements exactly that (`putIfMatch` / `putIfAbsent`), so these cases
+# run on it. Two stubs derive from it and change one thing each:
+#   * `InterleavingStore` runs a second, complete publish on the same origin at the
+#     moment the first one switches, which is the race the conditional write exists
+#     for; every write still goes through the real directory store.
+#   * `NoCasStore` declares that it cannot switch conditionally, which is the one
+#     property the publisher must refuse on.
+# ---------------------------------------------------------------------------
+
+type InterleavingStore = ref object of LocalObjectStore
+  interleave: proc ()    ## runs just before this store's switch
+  afterSwitch: proc ()   ## runs just after this store's switch succeeded
+
+proc around(s: InterleavingStore, key: string, write: proc (): bool): bool =
+  let isSwitch = key.endsWith("d/" & DemoChain & "/current.json")
+  if isSwitch and s.interleave != nil:
+    let other = s.interleave
+    s.interleave = nil
+    other()
+  result = write()
+  if isSwitch and result and s.afterSwitch != nil:
+    let other = s.afterSwitch
+    s.afterSwitch = nil
+    other()
+
+method putIfMatch(s: InterleavingStore, key, data, etag: string): bool =
+  s.around(key, proc (): bool = procCall putIfMatch(LocalObjectStore(s), key, data, etag))
+
+method putIfAbsent(s: InterleavingStore, key, data: string): bool =
+  s.around(key, proc (): bool = procCall putIfAbsent(LocalObjectStore(s), key, data))
+
+type NoCasStore = ref object of LocalObjectStore
+
+method supportsConditionalSwitch(s: NoCasStore): bool = false
+
+suite "§2.1a — the switch is a compare-and-swap on what the served-pointer check read":
+  var noLease = defaultOptions()
+  noLease.takeLease = false
+
+  proc genAt(dir, generation: string, extra: seq[int]) =
+    discard generate(DemoConfig(outDir: dir, seed: seed, traceFixturePath: fixture,
+      traceSourcesDir: sourcesDir, generation: generation, extraBlocks: extra))
+
+  test "two interleaved publishes on one origin: the second switch fails":
+    let first = tmp("cas-first")
+    genAt(first, "1", @[])
+    let mine = tmp("cas-mine")
+    genAt(mine, "2", @[103])
+    let theirs = tmp("cas-theirs")
+    genAt(theirs, "3", @[103, 104])
+    let dir = tmp("cas-store")
+    let store = InterleavingStore(root: dir)
+    discard publishTree(store, first, noLease)
+    store.interleave = proc () =
+      discard publishTree(newLocalObjectStore(dir), theirs, noLease)
+    var said = ""
+    try:
+      discard publishTree(store, mine, noLease)
+    except PublishError as e:
+      said = e.msg
+    check "conditional switch lost" in said
+    # The publish that switched first is the one served; it was not overwritten.
+    check readSyncState(store, DemoChain).generation == "3"
+
+  test "CONTROL: the same publish with no interleaving switches":
+    let first = tmp("cas-ctl-first")
+    genAt(first, "1", @[])
+    let mine = tmp("cas-ctl-mine")
+    genAt(mine, "2", @[103])
+    let store = InterleavingStore(root: tmp("cas-ctl-store"))
+    discard publishTree(store, first, noLease)
+    let res = publishTree(store, mine, noLease)
+    check res[0].pointerFlipped
+    check readSyncState(store, DemoChain).generation == "2"
+
+  test "a concurrent publish that rewrites a source pointer after the switch fails the re-verify":
+    # Theirs is the same generation with one class's pointer turned into a
+    # withdrawal: a conflicting decision about one served pointer. It writes its
+    # objects after ours switched, and stops before its own switch.
+    let first = tmp("rv-first")
+    genAt(first, "1", @[])
+    let mine = tmp("rv-mine")
+    genAt(mine, "2", @[103])
+    let theirs = tmp("rv-theirs")
+    copyDir(mine, theirs)
+    var cls = ""
+    for p in walkDirRec(theirs / "src" / DemoChain):
+      if p.endsWith("/current.json"):
+        cls = p.parentDir.extractFilename
+        writeFile(p, pretty(withdrawalPointer(DemoChain, cls)) & "\n")
+        break
+    check cls.len > 0
+    let dir = tmp("rv-store")
+    let store = InterleavingStore(root: dir)
+    discard publishTree(store, first, noLease)
+    var halted = noLease
+    halted.haltBeforePointer = true
+    store.afterSwitch = proc () =
+      discard publishTree(newLocalObjectStore(dir), theirs, halted)
+    var said = ""
+    var rerun = false
+    try:
+      discard publishTree(store, mine, noLease)
+    except PublishRaceError as e:
+      said = e.msg
+      rerun = true
+    except PublishError as e:
+      said = e.msg
+    # By name, with what it wrote and what it found, and as the re-run status.
+    check rerun and ExitPublishRaced == 4
+    check "concurrent publish changed source pointer" in said and ("class " & cls) in said and
+          "this publish wrote" in said and "the origin serves" in said
+    # Theirs did not switch, and its own switch would now fail: it read nothing
+    # newer than generation 1 and the origin serves 2.
+    check readSyncState(store, DemoChain).generation == "2"
+    var lost = ""
+    try:
+      discard publishTree(newLocalObjectStore(dir), theirs, noLease)
+    except PublishError as e:
+      lost = e.msg
+    check lost.len == 0 or "conditional switch lost" in lost or
+          "concurrent publish" in lost
+
+  test "a concurrent publish that re-admits a class this one withdrew: the withdrawal is served again":
+    # Mine withdraws one class; theirs (the same generation as written) admits it,
+    # and writes its objects after mine switched.
+    let first = tmp("rw-first")
+    genAt(first, "1", @[])
+    let theirs = tmp("rw-theirs")
+    genAt(theirs, "2", @[103])
+    let mine = tmp("rw-mine")
+    copyDir(theirs, mine)
+    var cls = ""
+    for p in walkDirRec(mine / "src" / DemoChain):
+      if p.endsWith("/current.json"):
+        cls = p.parentDir.extractFilename
+        writeFile(p, pretty(withdrawalPointer(DemoChain, cls)) & "\n")
+        break
+    check cls.len > 0
+    let dir = tmp("rw-store")
+    let store = InterleavingStore(root: dir)
+    discard publishTree(store, first, noLease)
+    var halted = noLease
+    halted.haltBeforePointer = true
+    store.afterSwitch = proc () =
+      discard publishTree(newLocalObjectStore(dir), theirs, halted)
+    var said = ""
+    try:
+      discard publishTree(store, mine, noLease)
+    except PublishRaceError as e:
+      said = e.msg
+    check ("class " & cls) in said and "the withdrawal was written again" in said
+    let served = parseJson(store.get(sourcePointerPath(DemoChain, cls)).data)
+    check served == withdrawalPointer(DemoChain, cls)
+
+  test "an origin that cannot switch conditionally is refused, and nothing is written":
+    let tree = tmp("nocas-tree")
+    genGen1(tree, seed)
+    let dir = tmp("nocas-store")
+    let store = NoCasStore(root: dir)
+    var said = ""
+    try:
+      discard publishTree(store, tree, noLease)
+    except PublishError as e:
+      said = e.msg
+    check "cannot switch" in said and "refusing to publish" in said
+    var written = 0
+    for _ in walkDirRec(dir): inc written
+    check written == 0
+
+  test "a malformed served pointer fails the check, and the chain is not switched":
+    let tree = tmp("check-tree")
+    genGen1(tree, seed)
+    let store = newLocalObjectStore(tmp("check-store"))
+    let cls = "0x" & repeat("c4", 32)
+    let key = sourcePointerPath(DemoChain, cls)
+    store.put(key, $(%*{"chain": DemoChain, "codeHash": cls,
+                        "sourceBundleId": "sha1:" & repeat("ab", 20)}))
+    var said = ""
+    try:
+      discard publishTree(store, tree, noLease)
+    except PublishError as e:
+      said = e.msg
+    check key in said and "deploy-time check" in said
+    check not readSyncState(store, DemoChain).present
+
 suite "§2.5 R6 — a tree addressing its traces under another traceSchema is refused":
   test "the pure check: same, missing on either side, and different (naming both)":
     let a = %*{"chains": {"x": {"traceSchema": "ctfs/v6"}}}

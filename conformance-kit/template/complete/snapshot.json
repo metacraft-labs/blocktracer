@@ -86,6 +86,26 @@
     }
   ],
   "artifactResolution": "resolution/artifacts.json",
+  "rebuildRecords": [
+    {
+      "unit": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "path": "rebuild/example-chain/0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1.json",
+      "sha256": "51fcf9785865ebc9b10bf10dbf3992c47a50bf0a05a43701fc3cb6a25618069b",
+      "artifacts": {
+        "sourceMap:0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1": {
+          "path": "sourcemaps/example-chain/0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1.json",
+          "sha256": "83ad3e8dc25cef372c6677fd94a795f4967de249ed060f7db9cfcbe111bdd7ad"
+        }
+      }
+    },
+    {
+      "unit": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+    },
+    {
+      "path": "rebuild/example-chain/0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1.json",
+      "sha256": "51fcf9785865ebc9b10bf10dbf3992c47a50bf0a05a43701fc3cb6a25618069b"
+    }
+  ],
   "addressHistory": [
     {
       "address": "0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
@@ -171,12 +191,23 @@
         {
           "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "resolved": true,
-          "origin": "example-registry"
+          "origin": "example-registry",
+          "artifactHash": "0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+          "debugDigest": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
+          "binding": "pinned-package",
+          "bindingRefusal": null,
+          "pin": {
+            "name": "example-package",
+            "version": "1.0.0",
+            "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+          }
         },
         {
           "contractClassId": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
-          "corroboration": "single-distributor"
-        }
+          "corroboration": "single-distributor",
+          "pin": {}
+        },
+        {}
       ],
       "bodyRetained": true,
       "effectVisible": true,

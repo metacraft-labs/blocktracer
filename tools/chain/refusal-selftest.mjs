@@ -1801,6 +1801,15 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // is offline and needs only node is registered in `declared` instead, with its count in
     // its own `ci.yml` step: `node-trust`, `body-proxy-crosscheck` and `rerecord-snapshot`
     // were listed here, run only by their own recipes, until they were moved there.
+    // SEC-962's suites, run by `just sec962-selftest`. check-served-trees needs the dev
+    // shell (it builds its helper against the trace-format library), which this job lacks.
+    // The other three are offline and need only node, so they belong in `declared` with a
+    // count in their own `ci.yml` step; that is a workflow change, which waits for its own
+    // review, so until it lands they are listed here with the recipe that runs them.
+    ['check-served-trees-selftest.mjs', 'tools/chain/check-served-trees-selftest.mjs'],
+    ['follow-to-tip-raced-selftest.mjs', 'tools/chain/follow-to-tip-raced-selftest.mjs'],
+    ['frozen-bundles-selftest.mjs', 'tools/chain/frozen-bundles-selftest.mjs'],
+    ['release-rederive-selftest.mjs', 'tools/chain/release-rederive-selftest.mjs'],
   ];
   const terms = [];
   for (const [file, re] of declared) {

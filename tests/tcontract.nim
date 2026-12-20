@@ -579,7 +579,9 @@ suite "M5b — the contract names no producer":
         validation: ValidationSummary(status: vsMatch, strength: 2)))
     writeJsonNl(d / "d" / chain / "ts" / "1" / shardKeyFor("hex", tx) / tx & ".json", ov.toJson)
     # the derived artifact
-    let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema)
+    # No code edges, so the display decision is the empty one (§2.1a).
+    let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema,
+                                    deriveDisplayDecisionId([]))
     let sh = traceShards(tid)
     let adir = d / "t" / sh.a / sh.b / tid
     createDir adir
@@ -839,13 +841,29 @@ suite "M5b — malformed trees fail conformance":
     var mp = ""
     for p in walkDirRec(d / "t"):
       if p.endsWith("manifest.json"): mp = p; break
-    let n = parseFile(mp)
-    # Delete the bundle the manifest recommends, leaving the reference dangling.
-    for codeHash, _ in n["sourceBundles"]:
-      removeDir(d / "src" / DemoChain / codeHash)
+    var n = parseFile(mp)
+    # Name a bundle for a class nothing published. The class is not one the
+    # transaction ran, so the display decision and the trace's address are
+    # unchanged and the manifest is still the one the validator reaches.
+    n["sourceBundles"]["0x" & repeat("e", 64)] = %("sha1:" & repeat("0", 40))
+    writeFile(mp, n.pretty & "\n")
     let errs = validateTree(d)
     check errs.len > 0
     check errs.anyIt("with no published" in it)
+
+  test "a trace whose class lost its source pointer is not at the address it was written to":
+    # Deleting the class's pointer and bundle changes the display decision the
+    # pointers give (Trace-Artifacts.md §2.1a), so the address a reader derives no
+    # longer holds the trace that was published for the old decision.
+    let d = freshDemo("neg-bundle-withdrawn")
+    var mp = ""
+    for p in walkDirRec(d / "t"):
+      if p.endsWith("manifest.json"): mp = p; break
+    let n = parseFile(mp)
+    for codeHash, _ in n["sourceBundles"]:
+      removeDir(d / "src" / DemoChain / codeHash)
+    let errs = validateTree(d)
+    check errs.anyIt("no trace is published at" in it)
 
   test "a source bundle whose pointer dangles fails":
     let d = freshDemo("neg-bundle-pointer")
@@ -853,8 +871,12 @@ suite "M5b — malformed trees fail conformance":
     for p in walkDirRec(d / "src"):
       if p.endsWith("current.json"): cp = p; break
     check cp.len > 0
+    # The pointer still names one bundle by both its id and its path (a pointer whose
+    # two names disagree is refused for that instead), and that bundle is absent.
     var n = parseFile(cp)
-    n["bundle"] = %("src/" & DemoChain & "/nope/deadbeef.json")
+    let codeHash = cp.parentDir.extractFilename
+    n["sourceBundleId"] = %("sha1:" & "deadbeef".repeat(5))
+    n["bundle"] = %("src/" & DemoChain & "/" & codeHash & "/" & "deadbeef".repeat(5) & ".json")
     writeFile(cp, n.pretty & "\n")
     let errs = validateTree(d)
     check errs.len > 0
@@ -877,8 +899,73 @@ suite "M5b — malformed trees fail conformance":
 
 suite "contract version wiring":
   test "the artifact-schema constant is in lock-step with version.nim":
-    check ArtifactSchemaVersion == 1
+    check ArtifactSchemaVersion == 2
     check ContractVersion == 1
+
+# ═══════════════════════════════════════════════════════════════════════════
+# `displayDecisionId`, the last input of `traceArtifactId` (Trace-Artifacts.md
+# §2.1a). The vectors are a shared fixture: the client's tests read the same file
+# (client/tests/test_chain_viewmodels.nim), so the producer and the client are
+# held to one set of values rather than each to its own.
+# ═══════════════════════════════════════════════════════════════════════════
+
+const DisplayDecisionVectors = currentSourcePath().parentDir /
+  "fixtures" / "display-decision-vectors.json"
+
+suite "display decision — the shared vectors and the trace address":
+  test "every shared vector derives its stated id":
+    let vs = parseFile(DisplayDecisionVectors)["vectors"]
+    check vs.len == 3
+    for v in vs:
+      var pairs: seq[DisplayDecisionPair]
+      for p in v["pairs"]: pairs.add (codeHash: p[0].getStr, sourceBundleId: p[1].getStr)
+      let got = deriveDisplayDecisionId(pairs)
+      checkpoint v["name"].getStr & ": " & got
+      check got == v["displayDecisionId"].getStr
+
+  test "the empty decision is the SHA-256 of the prefix alone":
+    check DisplayDecisionPrefix == "blocktracer/display-decision/v1\n"
+    check deriveDisplayDecisionId([]) ==
+      "sha256:fee83f59a5f5546e2b60f3c9a2def642709ba86b876d46787437fbfd6767198e"
+
+  test "the input order does not change the id":
+    let a = (codeHash: "0x01", sourceBundleId: "sha1:aa")
+    let b = (codeHash: "0x02", sourceBundleId: "sha1:bb")
+    check deriveDisplayDecisionId([a, b]) == deriveDisplayDecisionId([b, a])
+
+  test "a tab or a newline in a pair, or a class named twice, is refused":
+    expect DisplayDecisionError:
+      discard deriveDisplayDecisionId([(codeHash: "0x01\t", sourceBundleId: "sha1:aa")])
+    expect DisplayDecisionError:
+      discard deriveDisplayDecisionId([(codeHash: "0x01", sourceBundleId: "sha1:a\na")])
+    expect DisplayDecisionError:
+      discard deriveDisplayDecisionId([(codeHash: "0x01", sourceBundleId: "sha1:aa"),
+                                       (codeHash: "0x01", sourceBundleId: "sha1:bb")])
+
+  test "the decision is an input of the trace address, and the same one gives the same address":
+    let none = deriveDisplayDecisionId([])
+    let one = deriveDisplayDecisionId([(codeHash: "0x01", sourceBundleId: "sha1:aa")])
+    let t0 = deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1", none)
+    check t0 == deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1", none)
+    check t0 != deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1", one)
+    check t0.len == 26
+
+  test "the trace address is the §2.1 preimage, field for field":
+    # Computed independently of this package, from the spec's text alone:
+    # base32(SHA-1("blocktracer/trace/v1" ␟ "2" ␟ exec ␟ recorder ␟ build ␟
+    # profile ␟ schema ␟ displayDecisionId))[0..25], and "1" with no decision
+    # for version 1.
+    check deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1",
+                                deriveDisplayDecisionId([])) ==
+      "pr3kdkqhket2lqgx5kgmdndfpm"
+    check deriveTraceArtifactIdV1("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1") ==
+      "h5fru53nt6qoufit3du57qwns7"
+
+  test "a version 1 address can still be derived, and it is not a version 2 one":
+    let v1 = deriveTraceArtifactIdV1("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1")
+    check v1.len == 26
+    for d in [deriveDisplayDecisionId([]), ""]:
+      check v1 != deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1", d)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # The §5 hash index, once it stopped being hex-only.

@@ -684,10 +684,12 @@ suite "the additive rule: a client built for the current schema reads all four":
     #    container, which is what the additive rule exists to prevent.
     let newTid = deriveTraceArtifactId("exec-1", newPin.recorder.id,
                                        newPin.recorder.build,
-                                       newPin.profile.hash, newPin.traceSchema)
+                                       newPin.profile.hash, newPin.traceSchema,
+        deriveDisplayDecisionId([]))
     let oldTid = deriveTraceArtifactId("exec-1", oldPin.recorder.id,
                                        oldPin.recorder.build,
-                                       oldPin.profile.hash, oldPin.traceSchema)
+                                       oldPin.profile.hash, oldPin.traceSchema,
+        deriveDisplayDecisionId([]))
     ck newTid == oldTid
     ck newTid.len > 0
 
@@ -730,7 +732,8 @@ suite "the additive rule: a client built for the current schema reads all four":
     let beforeTid = deriveTraceArtifactId("exec-1", before.recorder.id,
                                           before.recorder.build,
                                           before.profile.hash,
-                                          before.traceSchema)
+                                          before.traceSchema,
+        deriveDisplayDecisionId([]))
     reg = rawRegistry(tree)
     reg["chains"][slug]["traceSchema"] = %"ctfs/v99"
     writeRegistry(tree, reg)
@@ -739,7 +742,8 @@ suite "the additive rule: a client built for the current schema reads all four":
     let afterTid = deriveTraceArtifactId("exec-1", afterRequired.recorder.id,
                                          afterRequired.recorder.build,
                                          afterRequired.profile.hash,
-                                         afterRequired.traceSchema)
+                                         afterRequired.traceSchema,
+        deriveDisplayDecisionId([]))
     ck afterTid != beforeTid
 
     # (c) a REQUIRED member's absence: refused BY NAME. A reader that tolerated

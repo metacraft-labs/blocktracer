@@ -559,6 +559,22 @@ check-chain-compat *ARGS:
 check-chain-compat-selftest:
     node tools/chain/check-chain-compat-selftest.mjs
 
+# ── SEC-962's selftests, outside `chain-selftest` ──────────────────────────
+#
+# Re-deriving a class from its pinned release (the shared digest rule against the
+# runtime's vector, the integrity check, the tar reader; its arm over the real
+# release runs when BT_PROTOCOL_CONTRACTS_53_TGZ names the tarball), the sidecar
+# runtime trust table, the follower re-running a raced publish, and the check of
+# the trees a new client will serve (check-served-trees.mjs builds its helper and
+# its fixture writer against $CT_TRACE_FORMAT_NIM_SRC, so it needs the dev shell).
+# They are kept out of `chain-selftest` because that recipe's membership and
+# counts are mirrored in the CI workflow, which this change does not edit.
+sec962-selftest:
+    node tools/chain/release-rederive-selftest.mjs
+    node tools/chain/frozen-bundles-selftest.mjs
+    node tools/chain/follow-to-tip-raced-selftest.mjs
+    node tools/chain/check-served-trees-selftest.mjs
+
 # The replay-node declaration (Chain-Data-Ingestion §4.9): offline. Also a row of
 # `chain-selftest`; this recipe runs it alone.
 node-trust-selftest:
