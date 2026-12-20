@@ -1260,7 +1260,15 @@ chain-replay-range from to runtime node avm ctwriter *ARGS:
 # Putting it in the stock suite would make the stock suite need a checkout, which
 # is how a suite starts getting skipped.
 #
-#     just body-proxy-selftest ../aztec-avm-runtime
+# IT TAKES THE HISTORICAL RUNTIME. Its subject body is built from the runtime's own
+# `replay/fixtures/testnet_replay_tx.json`, a recording from a 5.2.0 node, so the bytes
+# are in the v5 wire format. A v6 stdlib (`.#chain-runtime`) cannot read them — its
+# BlockHeader reads v5 bytes four bytes off — so the suite compares the fixture's
+# `nodeVersion` with the runtime stdlib's version and refuses a different major version
+# with exit 2 before it parses anything. A runtime that ships a v6 recording passes it
+# unchanged.
+#
+#     just body-proxy-selftest "$(nix build .#chain-runtime-historical --no-link --print-out-paths)"
 body-proxy-selftest runtime:
     node tools/chain/body-proxy-selftest.mjs --runtime {{runtime}}
 

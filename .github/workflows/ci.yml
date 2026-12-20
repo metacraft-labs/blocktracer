@@ -4085,7 +4085,7 @@ jobs:
             --runtime "${CHAIN_RUNTIME}" --stale-runtime "${histo}"
 
       - name: The historic-replay seam's own suite, against the runtime this job built
-        # 32 assertions, offline: the transaction file store and the node are two
+        # 39 assertions, offline: the transaction file store and the node are two
         # `http.Server`s the suite starts itself, and the subject body is built
         # from the runtime's own committed fixture.
         #
