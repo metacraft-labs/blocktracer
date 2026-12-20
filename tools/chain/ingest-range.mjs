@@ -97,6 +97,10 @@
 //   --limit       select only the first N rows (oldest first): the measured trial
 //   --max-load5   start a row only while the host's 5-minute load average is below L
 //                 (a shared host's co-tenant bound); a row in flight is never interrupted
+//   --admit-for   start rows only during the first S seconds of the run; rows in flight
+//                 then finish and the run exits 75 (resumable). A time-capped step sets it
+//                 below its cap so the cap interrupts nothing. Every decided row is saved
+//                 as it is decided, so a stop loses only rows in flight
 //   --no-merge    ingest ONLY this range's snapshot, not the union — the
 //                 demonstration of what whole-chain generation maps do
 //   --no-publish  fetch and ingest, stop before the object store
@@ -118,10 +122,12 @@ import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
 import { REDECIDED_FORMAT, sealRedecidedSet, RedecidedSetRefused,
-  REDECIDE_SELECTIONS, pendingRedecision, admitWhenLoadBelow }
+  REDECIDE_SELECTIONS, pendingRedecision, admitWhenLoadBelow, admissionOpen, parseMaxLoad5 }
   from './lib/redecided-set.mjs';
 import { readSealedHistory, assertSameRollup } from './site-publish.mjs';
 import { rollupIdentity } from './backfill-history.mjs';
+import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
+  from './lib/aztec-network-config.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (name, dflt) => {
@@ -239,8 +245,8 @@ const storeTimeoutMs = Math.max(1000, Number(arg('store-timeout-ms', '30000')));
 // chain is ADDED to the store's existing rows rather than replacing them. See
 // the block beside `treeDir`.
 const registrySeed = arg('registry-seed', '');
-const configRef = arg('config',
-  'https://raw.githubusercontent.com/AztecProtocol/networks/main/network_config.json');
+const configRef = arg('config', PINNED_NETWORK_CONFIG);
+const allowStoreHosts = allowStoreHostsFromArgv(argv);
 
 // `!from` REFUSED HEIGHT ZERO, which is the one height a genesis-to-tip pass
 // starts at. The guard means "were numbers supplied", so it has to ask that
@@ -781,19 +787,17 @@ async function openReplaySession() {
   // ── where the bodies come from ────────────────────────────────────────────
   //
   // DERIVED, NEVER PASTED — the rule `backfill-bodies.mjs` states at length. The
-  // base URL is `txCollectionFileStoreUrls` out of `AztecProtocol/networks`, and
+  // base URL is `txCollectionFileStoreUrls` out of the pinned `AztecProtocol/networks` copy
+  // (lib/aztec-network-config.mjs, hosts allow-listed), and
   // the path segment beneath it is computed from THIS node's own answer, so a
   // store location cannot silently drift onto a different deployment from the one
   // the hashes came from.
   let base = bodyStore;
   if (!base) {
     try {
-      const res = await fetch(configRef);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const cfg = await res.json();
-      base = cfg?.[network]?.txCollectionFileStoreUrls?.[0] ?? '';
+      base = storeBases(await readNetworkConfig(configRef), network, { allowHosts: allowStoreHosts })[0] ?? '';
     } catch (e) {
-      return { ok: false, problems: [`could not read ${configRef}: ${e.message}. `
+      return { ok: false, problems: [`could not use ${configRef}: ${e.message}. `
         + `Pass --body-store <url> to name the transaction file store directly.`] };
     }
   }
@@ -1257,12 +1261,15 @@ async function runRedecide(nodeInfoAtStart) {
   const select = arg('select', 'generic-error');
   const concurrency = Math.max(1, Number(arg('concurrency', '1')));
   const limit = Math.max(0, Number(arg('limit', '0')));
-  const maxLoad5 = Number(arg('max-load5', '0'));
+  let maxLoad5;
+  try { maxLoad5 = parseMaxLoad5(arg('max-load5', '0')); }
+  catch (e) { console.error(e.message); return 2; }
+  const admitFor = Number(arg('admit-for', '0'));
   const sel = REDECIDE_SELECTIONS[select];
   if (!input || !out || !sel) {
     console.error('usage: --redecide --input SNAPDIR --out SETDIR --runtime R '
       + `[--select ${Object.keys(REDECIDE_SELECTIONS).join('|')}] [--concurrency N] `
-      + '[--replay-rps R] [--limit N] [--from N --to M] [--max-load5 L]');
+      + '[--replay-rps R] [--limit N] [--from N --to M] [--max-load5 L] [--admit-for S]');
     return 2;
   }
   if (existsSync(join(out, 'SEALED.json'))) {
@@ -1345,7 +1352,8 @@ async function runRedecide(nodeInfoAtStart) {
   let decided = 0;
   let stoppedBy = null;
   const t0 = Date.now();
-  let lastSave = Date.now();
+  const admitUntil = admitFor > 0 ? t0 + admitFor * 1000 : Infinity;
+  let lastProgress = Date.now();
   const progress = (event) => {
     const el = (Date.now() - t0) / 1000;
     const ms = [...ctx.perTxMs].sort((a, b) => a - b);
@@ -1360,9 +1368,12 @@ async function runRedecide(nodeInfoAtStart) {
     while (queue.length && !stoppedBy) {
       if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
       if (proxy.storeThrottled) { stoppedBy = 'body-store-unreachable-this-run'; break; }
-      await admitWhenLoadBelow(maxLoad5, { stop: () => stoppedBy !== null,
+      await admitWhenLoadBelow(maxLoad5, {
+        stop: () => stoppedBy !== null || !admissionOpen(admitUntil),
         onWait: (load5) => progress(`load-wait (load5 ${load5.toFixed(1)} >= ${maxLoad5})`) });
       if (!queue.length || stoppedBy) break;
+      // THE WINDOW CLOSED: start nothing new; the rows other workers hold still finish.
+      if (!admissionOpen(admitUntil)) { stoppedBy ??= 'admission-window-closed'; break; }
       const i = queue.shift();
       const work = structuredClone(set.transactions[i]);
       const r = await decideRow(work, ctx);
@@ -1374,7 +1385,10 @@ async function runRedecide(nodeInfoAtStart) {
                          runtimeCommit };
       set.transactions[i] = work;
       decided++;
-      if (Date.now() - lastSave > 60_000) { lastSave = Date.now(); save(); progress('checkpoint'); }
+      // EVERY DECIDED ROW IS SAVED AS IT IS DECIDED (atomic: tmp + rename), so a stop loses
+      // only the rows in flight; the progress line stays once a minute.
+      save();
+      if (Date.now() - lastProgress > 60_000) { lastProgress = Date.now(); progress('checkpoint'); }
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, queue.length)) }, worker));

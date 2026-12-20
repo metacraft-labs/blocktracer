@@ -3,7 +3,8 @@
 //
 //   node tools/chain/aptos-producer-selftest.mjs
 //
-// Offline and toolchain-free: no network, no recorder, no `ct-print`, no aptos CLI.
+// Offline and toolchain-free: no network (§10's stub upstream is on loopback), no recorder,
+// no `ct-print`, no aptos CLI.
 // Everything is driven from literals shaped exactly as Aptos's REST API (`/v1/blocks/
 // by_height/{h}?with_transactions=true`) and `aptos move replay` write them — field names
 // and nesting copied from mainnet block 1,158,421,321 read on 2026-11-03. A row WITH a
@@ -28,12 +29,33 @@
 //       from BCS, the compiler versions read from a module, the specification syntax it
 //       may change and how, and what a row says for a verified and an unverified module.
 //       Compiling and comparing need the aptos CLI and run in `just aptos-capture`
+//   §8  the endpoint-horizon probe's offline parts (`aptos-horizon-probe.mjs`): its ladder,
+//       the classification of an answer (a 410 is "pruned" only with the node's own code),
+//       the bounded age search, and the comparison rule with its 5% tolerance — a rung
+//       inside the window that stops being served fails by name, a boundary rung does not,
+//       the archive has no boundary. The live reading is `just aptos-horizon`
+//   §9  the yield windows' selection rule (`lib/aptos-windows.mjs`): the five targets from a
+//       fixed head, the exact first-block search, the bracket a pin is held to, the window
+//       census; then the committed pin in `yield-method.json` held to the committed
+//       evidence (`measurements/aptos-yield-windows.json`), with a one-block shift as the
+//       control, and the pin's expectation, which is undeclared rather than copied from
+//       another chain's. The live reading is `node tools/chain/aptos-yield-windows.mjs`
+//   §10 the fetch phase (`aptos-rest-transcript.mjs` record mode, `lib/aptos-fetch.mjs`)
+//       against a STUB upstream on loopback (its header says why): the pacer's rate, a 429
+//       retried after growing jittered waits, `retry-after`, 5xx counted apart, another 4xx
+//       kept as an answer, the total-wait ceiling failing loudly, a restart served from the
+//       cache, the module reads derived from the CLI's state keys (held to the committed
+//       capture), the per-window progress file, and the disk floor
 //
 // Every arm that asserts a refusal or a distinction has a control beside it that takes
 // the other branch, so the arm measures the rule and not the fixture
 // (spec/Testing/Verification-Harness-Traps.md).
 
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:http';
+import { performance } from 'node:perf_hooks';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -45,13 +67,22 @@ import {
 import { derivedRecordingId } from './lib/aptos-rest.mjs';
 import { ACQUISITION_FORMAT, REPLAY_MISMATCH, main as produce } from './produce-aptos-snapshot.mjs';
 import {
-  decodeBody, encodeBody, isTipDependent, requestKey, startTranscriptServer,
+  backoffDelay, createPacer, decodeBody, encodeBody, isTipDependent, requestKey, retryAfterMs,
+  startTranscriptServer,
 } from './aptos-rest-transcript.mjs';
+import { decodeStateKey, fetchWindow, loadedModules, stateVersionOf } from './lib/aptos-fetch.mjs';
 import {
   artifactFromResolution, compilationMetadata, compilerErrorLocations, decodePackageRegistry,
   decodeSourceMap, rewriteSpecStatement, inlineSpecStatements, specRegions,
 } from './lib/aptos-source.mjs';
 import { gzipSync } from 'node:zlib';
+import {
+  LADDER, TOLERANCE, classifyAnswer, compareReadings, searchBlockAtTime, validateLadder,
+} from './aptos-horizon-probe.mjs';
+import {
+  BLOCKS_PER_WINDOW, FRACTIONS, RECENT_AGE_SECONDS, bracketsTarget, firstBlockAtOrAfter,
+  targetTimesUs, transactionClass, windowCensus, windowFrom,
+} from './lib/aptos-windows.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -60,6 +91,7 @@ const ck = (label, cond) => {
   if (!cond) { failed++; console.error(`  FAIL  ${label}`); } else console.error(`  ok    ${label}`);
 };
 const test = (name) => console.error(`\n${name}`);
+const sleepMs = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
 const A = `0x${'a'.repeat(64)}`;
 const B = `0x${'b'.repeat(64)}`;
@@ -272,7 +304,7 @@ test('§5 the REST transcript');
                                                            'x-aptos-chain-id': '1' } });
   };
   const rec = await startTranscriptServer({ mode: 'record', dir, upstream: 'http://upstream.invalid',
-                                            fetchImpl: fakeUpstream, minGapMs: 0 });
+                                            fetchImpl: fakeUpstream, pacing: false });
   await (await fetch(`${rec.url}/v1`, { headers: { accept: 'application/json' } })).text();
   await rec.close();
   const rep = await startTranscriptServer({ mode: 'replay', dir });
@@ -403,10 +435,690 @@ test('§7 the source provider, offline');
      none.resolved === false && none.reason.includes('no source was published'));
 }
 
+test('§8 the endpoint-horizon probe, offline');
+{
+  // The ladder.
+  ck('the ladder is usable: unique names, ages strictly older, one fixed rung near genesis',
+     validateLadder(LADDER).length === 0 && LADDER.at(-1).version === 1_000_000);
+  const badLadder = validateLadder([{ name: '1d', ageSeconds: 86400 }, { name: '1d', ageSeconds: 3600 },
+                                    { name: 'g', version: 0 }]);
+  ck('CONTROL: a ladder with a repeated name, an age out of order and a version 0 is refused, naming each',
+     badLadder.length === 3);
+
+  // The answers. The 410 body is mainnet's own, read on 2026-12-18.
+  const pruned410 = JSON.stringify({ error_code: 'version_pruned',
+    message: 'Ledger version(1000000) has been pruned', oldest_ledger_version: '8407625310',
+    oldest_block_height: '1236123481', archival_endpoint: 'https://archive.mainnet.aptoslabs.com/v1' });
+  ck('a 200 is served', classifyAnswer(200, '{"type":"0x1::account::Account"}').outcome === 'served');
+  const p = classifyAnswer(410, pruned410);
+  ck('a 410 version_pruned is pruned, with the node\'s oldest version and the archive it names',
+     p.outcome === 'pruned' && p.oldestLedgerVersion === '8407625310'
+     && p.archivalEndpoint === 'https://archive.mainnet.aptoslabs.com/v1');
+  ck('a 410 block_pruned is pruned', classifyAnswer(410, '{"error_code":"block_pruned"}').outcome === 'pruned');
+  ck('CONTROL: a 410 without the node\'s pruning code is an error, never a pruned verdict',
+     classifyAnswer(410, '<html>gone</html>').outcome === 'error'
+     && classifyAnswer(410, '{"error_code":"something_else"}').outcome === 'error');
+  ck('a 404 version_not_found is absent (what the control must be answered)',
+     classifyAnswer(404, '{"error_code":"version_not_found"}').outcome === 'absent');
+  ck('CONTROL: a 429 is an error, so a rate limit is never read as a verdict',
+     classifyAnswer(429, '{"error_code":"rate_limited"}').outcome === 'error');
+
+  // The age search, over a synthetic chain whose block rate quadruples at height 5e8 —
+  // interpolation alone is wrong across the knee, so the bound and the bisection step are
+  // what is exercised. The chain is a function, not a mock of a server: the search takes a
+  // header reader, and this is one.
+  const tsAt = (hgt) => (hgt <= 5e8 ? hgt * 1e6 : 5e8 * 1e6 + (hgt - 5e8) * 0.25e6);
+  let reads = 0;
+  const hdr = async (hgt) => { reads++; return { height: hgt, timestampUs: tsAt(hgt), version: hgt * 3 }; };
+  const lo = { height: 1, timestampUs: tsAt(1), version: 3 };
+  const hi = { height: 1_200_000_000, timestampUs: tsAt(1_200_000_000), version: 3_600_000_000 };
+  let within = true;
+  let maxReads = 0;
+  for (const target of [1e13, 3e14, 4.99e14, 5.2e14, 6.7e14]) {
+    reads = 0;
+    const b = await searchBlockAtTime(hdr, lo, hi, target, 600e6);
+    within = within && Math.abs(b.timestampUs - target) <= 600e6;
+    maxReads = Math.max(maxReads, reads);
+  }
+  ck(`the age search lands within its tolerance on both sides of a rate change, in at most 16 reads (${maxReads})`,
+     within && maxReads <= 16);
+  let refusedBound = null;
+  try { await searchBlockAtTime(hdr, lo, hi, 4.99e14, 1, 1); } catch (e) { refusedBound = e.message; }
+  ck('CONTROL: a search that runs out of reads throws rather than returning a block at the wrong age',
+     refusedBound !== null && refusedBound.includes('after 1 reads'));
+  let refusedRange = null;
+  try { await searchBlockAtTime(hdr, lo, hi, 1e18, 600e6); } catch (e) { refusedRange = e.message; }
+  ck('CONTROL: a target outside the known interval is refused', refusedRange?.includes('outside') === true);
+
+  // The comparison. One pruning endpoint (window ≥ 1000 versions) and one archive.
+  const ep = () => ({
+    name: 'public', url: 'https://n', measuredAt: '2026-12-18T00:00:00Z',
+    window: { selfReportedOldest: 9000, consistent: true, lowerBound: 1000, upperBound: 1020,
+              prunedAt: 8980, servedAnswer: { outcome: 'served' }, prunedAnswer: { outcome: 'pruned' } },
+    control: { refused: true, status: 404 },
+    rungs: [{ name: '1d', askedAt: 9900, depth: 100, outcome: 'served' },
+            { name: '7d', askedAt: 9300, depth: 700, outcome: 'served' },
+            { name: '14d', askedAt: 8600, depth: 1400, outcome: 'pruned', status: 410 }],
+  });
+  const arc = () => ({
+    name: 'archive', url: 'https://a', measuredAt: '2026-12-18T00:00:00Z',
+    window: { selfReportedOldest: 0, consistent: true, lowerBound: 10000, upperBound: 10000,
+              prunedAt: null, servedAnswer: { outcome: 'served' }, prunedAnswer: null },
+    control: { refused: true, status: 404 },
+    rungs: [{ name: '7d', askedAt: 9300, depth: 700, outcome: 'served' },
+            { name: 'genesis+1M', askedAt: 9, depth: 9991, outcome: 'served' }],
+  });
+  const reading = (mutate = () => {}) => {
+    const r = { endpoints: [ep(), arc()] };
+    mutate(r.endpoints[0], r.endpoints[1]);
+    return r;
+  };
+  const base = reading();
+  const same = compareReadings(base, reading());
+  ck('an unchanged reading holds, with nothing to note', same.problems.length === 0 && same.notes.length === 0);
+  const inside = compareReadings(base, reading((e) => { e.rungs[1].outcome = 'pruned'; e.rungs[1].status = 410; }));
+  ck('a rung inside the window, served then and pruned now, fails by name: the horizon shrank',
+     inside.problems.length === 1 && inside.problems[0].includes('rung 7d') && inside.problems[0].includes('shrank'));
+  const boundary = compareReadings(base, reading((e) => {
+    e.rungs[1].outcome = 'pruned'; e.rungs[1].status = 410; e.rungs[1].depth = 960;
+  }));
+  ck('CONTROL: the same flip at a boundary rung (depth now ≥ 95% of the window) is a note, not a failure',
+     boundary.problems.length === 0 && boundary.notes.length === 1 && boundary.notes[0].includes('boundary'));
+  const shrank = compareReadings(base, reading((e) => { e.window.lowerBound = 900; }));
+  ck(`a window that shrank by 10% fails (tolerance ${TOLERANCE * 100}%)`,
+     shrank.problems.length === 1 && shrank.problems[0].includes('window shrank'));
+  ck('CONTROL: a window that moved by 3% holds — the public horizon moves daily by design',
+     compareReadings(base, reading((e) => { e.window.lowerBound = 970; })).problems.length === 0);
+  const lost = compareReadings(base, reading((e, a) => {
+    a.rungs[1].outcome = 'pruned'; a.rungs[1].status = 410;
+  }));
+  // 9991 of a 10,000-version window is past the 95% boundary line, as genesis+1M is on the
+  // real archive: only the archive's no-boundary rule can fail this rung.
+  ck('the archive losing history fails by name, though the rung is as deep as its whole window',
+     lost.problems.length === 1 && lost.problems[0].includes('archive: rung genesis+1M'));
+  ck('a control answered 200 fails, even with every rung unchanged',
+     compareReadings(base, reading((e) => { e.control = { refused: false, status: 200 }; })).problems.length === 1);
+  ck('a self-report the endpoint\'s own answers contradict fails',
+     compareReadings(base, reading((e) => { e.window.consistent = false; })).problems.length === 1);
+  const errored = compareReadings(base, reading((e) => {
+    e.rungs[0].outcome = 'error'; e.rungs[0].status = 429;
+  }));
+  ck('a rung answered with an error fails as not measured, never as served or pruned',
+     errored.problems.length === 1 && errored.problems[0].includes('not measured: answered 429'));
+  ck('an endpoint the fresh reading lacks fails',
+     compareReadings(base, { endpoints: [ep()] }).problems.some((x) => x.includes('archive was not measured')));
+  const grew = compareReadings(base, reading((e) => { e.rungs[2].outcome = 'served'; }));
+  ck('a rung far past the committed window that is served now fails: the reading under-states reach',
+     grew.problems.length === 1 && grew.problems[0].includes('re-record'));
+  const grewEdge = compareReadings(base, reading((e) => { e.rungs[2].outcome = 'served'; e.rungs[2].depth = 1050; }));
+  ck('CONTROL: the same rung inside the tolerance of the window is a note',
+     grewEdge.problems.length === 0 && grewEdge.notes.length === 1);
+
+  // The committed reading itself.
+  const committed = JSON.parse(readFileSync(new URL('./measurements/aptos-endpoint-horizon.json',
+    import.meta.url), 'utf8'));
+  const archive = committed.endpoints.find((x) => x.name === 'archive');
+  ck('the committed reading: every endpoint\'s control refused and self-report confirmed, and the '
+     + 'archive served every rung',
+     committed.endpoints.length === 3 && committed.endpoints.every((x) => x.control.refused && x.window.consistent)
+     && archive.rungs.length === LADDER.length && archive.rungs.every((r) => r.outcome === 'served'));
+}
+
+test('§9 the yield windows: chosen by a rule, before their contents were read');
+{
+  // THE TARGETS, from a fixed head. Block 1 of mainnet and the archive's head as read on
+  // 2026-12-18; the literals are the rule worked by hand, so a changed constant reddens.
+  const G = 1665609760857472;
+  const H = 1797604252181431;
+  const t = targetTimesUs(G, H);
+  const span = H - G;
+  ck('five targets from a fixed head: four fractions of the elapsed time, then one day back',
+     t.length === 5 && FRACTIONS.length === 4
+     && t.map((x) => x.targetUs).join() === [G + Math.floor(0.02 * span), G + Math.floor(0.25 * span),
+       G + Math.floor(0.5 * span), G + Math.floor(0.75 * span), H - 86_400_000_000].join()
+     && RECENT_AGE_SECONDS === 86_400 && BLOCKS_PER_WINDOW === 10);
+  ck('…the first target precedes 2023 and the recent one is one day before the head',
+     t[0].targetUs < Date.UTC(2023, 0, 1) * 1000 && H - t[4].targetUs === 86_400e6);
+  let young = null;
+  try { targetTimesUs(G, G + 86_400e6); } catch (e) { young = e.message; }
+  let backwards = null;
+  try { targetTimesUs(H, G); } catch (e) { backwards = e.message; }
+  ck('CONTROL: a chain one day old (recent target before the last fraction) and a head before '
+     + 'genesis are refused, not given windows',
+     young?.includes('too young') === true && backwards !== null);
+
+  // THE SEARCH, over the synthetic chain of §8 (block rate quadruples at 5e8). The answer is
+  // checked against the chain's own inverse, so "first" is exact, not approximate.
+  const tsAt = (hgt) => (hgt <= 5e8 ? hgt * 1e6 : 5e8 * 1e6 + (hgt - 5e8) * 0.25e6);
+  const firstAt = (T) => (T <= 5e14 ? Math.ceil(T / 1e6) : 5e8 + Math.ceil((T - 5e14) / 0.25e6));
+  let reads = 0;
+  const hdr = async (hgt) => { reads++; return { height: hgt, timestampUs: tsAt(hgt) }; };
+  const lo = { height: 1, timestampUs: tsAt(1) };
+  const hi = { height: 1_200_000_000, timestampUs: tsAt(1_200_000_000) };
+  let exact = true;
+  let maxReads = 0;
+  for (const T of [1.5e13 + 0.5, 3e14 + 0.25, 4.999999e14 + 0.7, 5.2e14 + 0.1, 6.7e14 + 0.3]) {
+    reads = 0;
+    const r = await firstBlockAtOrAfter(hdr, lo, hi, T);
+    exact = exact && r.block.height === firstAt(T) && bracketsTarget(r.predecessor, r.block, T);
+    maxReads = Math.max(maxReads, reads);
+  }
+  ck(`the search finds the exact first block on both sides of a rate change, in at most 64 reads (${maxReads})`,
+     exact && maxReads <= 64);
+  const onBlock = await firstBlockAtOrAfter(hdr, lo, hi, tsAt(777_000_000));
+  const justAfter = await firstBlockAtOrAfter(hdr, lo, hi, tsAt(777_000_000) + 1);
+  ck('CONTROL: a target equal to a block\'s timestamp is that block; one microsecond later is the next',
+     onBlock.block.height === 777_000_000 && justAfter.block.height === 777_000_001);
+  let exhausted = null;
+  try { await firstBlockAtOrAfter(hdr, lo, hi, 6.7e14 + 0.3, 2); } catch (e) { exhausted = e.message; }
+  ck('CONTROL: a search that runs out of reads throws rather than returning a block that may not be first',
+     exhausted?.includes('after 2 reads') === true);
+  const s = { height: 101, timestampUs: 1000 };
+  const p = { height: 100, timestampUs: 990 };
+  ck('the bracket holds for a predecessor before the target and a start at or after it',
+     bracketsTarget(p, s, 995) && bracketsTarget(p, s, 1000));
+  ck('CONTROL: …and fails for a start one block late, one block early, or with a gap',
+     !bracketsTarget(p, s, 990) && !bracketsTarget(p, s, 1001)
+     && !bracketsTarget({ height: 99, timestampUs: 990 }, s, 995));
+  ck('a window is ten consecutive blocks from its start', windowFrom(500).join() === '500,509');
+
+  // THE CENSUS of a window's blocks.
+  const ms = { type: 'multisig_payload',
+               transaction_payload: { type: 'entry_function_payload', function: '0xAB::m::f' } };
+  const blocks = [{
+    first_version: '10', last_version: '15',
+    transactions: [
+      sysTx('block_metadata_transaction', 10, h('1')),
+      userTx({ version: 11, hash: h('2') }),
+      userTx({ version: 12, hash: h('3'), fn: '0x1::coin::transfer' }),
+      { ...userTx({ version: 13, hash: h('4') }), payload: ms },
+      { ...userTx({ version: 14, hash: h('7') }), payload: { type: 'script_payload', code: {} } },
+      sysTx('state_checkpoint_transaction', 15, h('8')),
+    ],
+  }, { first_version: '16', last_version: '17',
+       transactions: [sysTx('block_epilogue_transaction', 16, h('9')), sysTx('mystery_transaction', 17, h('a'))] }];
+  const c = windowCensus(blocks);
+  ck('a census counts every transaction by class, and the payload kinds of the user ones',
+     c.transactions === 8 && c.user === 4 && c.system === 3 && c.other === 1
+     && c.payloadKinds.entry_function_payload === 2 && c.payloadKinds.multisig_payload === 1
+     && c.payloadKinds.script_payload === 1);
+  ck('…and the distinct ENTRY modules, a multisig read through and a script naming none',
+     c.distinctEntryModules === 3
+     && JSON.stringify(Object.keys(c.entryModules)) === '["0x1::aptos_account","0x1::coin","0xab::m"]');
+  let gap = null;
+  try { windowCensus([{ ...blocks[0], transactions: blocks[0].transactions.slice(0, 5) }]); } catch (e) { gap = e.message; }
+  ck('CONTROL: a block holding fewer transactions than its versions span is refused, not counted',
+     gap?.includes('span 6 versions and hold 5') === true);
+  ck('CONTROL: an unknown transaction type is "other", never silently "system"',
+     transactionClass({ type: 'mystery_transaction' }) === 'other'
+     && transactionClass({ type: 'validator_transaction' }) === 'system');
+
+  // THE COMMITTED PIN, held to the committed evidence without the network.
+  const M = JSON.parse(readFileSync(new URL('./measurements/aptos-yield-windows.json', import.meta.url), 'utf8'));
+  const method = JSON.parse(readFileSync(new URL('./yield-method.json', import.meta.url), 'utf8'));
+  const pin = method.pinned['aptos-mainnet'];
+  const recomputed = targetTimesUs(M.genesis.timestampUs, M.head.timestampUs);
+  ck('the measurement recorded the rule\'s own constants, and its targets recompute from its head',
+     JSON.stringify(M.rule.fractions) === JSON.stringify(FRACTIONS)
+     && M.rule.recentAgeSeconds === RECENT_AGE_SECONDS && M.rule.blocksPerWindow === BLOCKS_PER_WINDOW
+     && recomputed.map((x) => x.targetUs).join() === M.windows.map((w) => w.targetUs).join());
+  ck('every window starts at the first block at or after its target, by the two recorded headers',
+     M.windows.length === 5
+     && M.windows.every((w, i) => bracketsTarget(w.predecessor, w.start, recomputed[i].targetUs)
+       && w.window.join() === windowFrom(w.start.height).join()));
+  const pinIsMeasured = (pn) => pn !== undefined && pn.blocksPerWindow === BLOCKS_PER_WINDOW
+    && JSON.stringify(pn.windows) === JSON.stringify(M.windows.map((w) => w.window));
+  ck('the pinned windows in yield-method.json are exactly the measured ones', pinIsMeasured(pin));
+  ck('CONTROL: a pin whose third window starts one block later is not the measured set',
+     !pinIsMeasured({ ...pin, windows: pin.windows.map((w, i) => (i === 2 ? [w[0] + 1, w[1] + 1] : w)) }));
+  const shifted = M.windows.map((w, i) => (i === 2 ? { ...w, start: { ...w.start, height: w.start.height + 1 } } : w));
+  ck('CONTROL: a pin moved by one block no longer brackets its target',
+     !shifted.every((w, i) => bracketsTarget(w.predecessor, w.start, recomputed[i].targetUs)));
+  // THE THREE REQUIREMENTS, from the committed horizon reading, not restated.
+  const horizon = JSON.parse(readFileSync(new URL('./measurements/aptos-endpoint-horizon.json',
+    import.meta.url), 'utf8'));
+  const pub = horizon.endpoints.find((x) => x.name === 'public-fullnode');
+  const depth = (w) => Number(M.head.ledgerVersion) - Number(w.start.firstVersion);
+  const spansRequirements = (ws) => ws.some((w) => w.start.timestampUs < Date.UTC(2023, 0, 1) * 1000)
+    && ws.some((w) => depth(w) > pub.window.upperBound)
+    && ws.some((w) => depth(w) < pub.window.lowerBound);
+  ck(`the set has a window before 2023, one past the public node's window (≥ ${pub.window.upperBound} `
+     + 'versions deep) and one inside it', spansRequirements(M.windows));
+  ck('CONTROL: without its pre-2023 window, or without its recent one, the set fails the requirements',
+     !spansRequirements(M.windows.slice(1)) && !spansRequirements(M.windows.slice(0, 4)));
+  const totalsAdd = (doc) => ['transactions', 'user', 'system', 'other'].every((k) =>
+    doc.totals[k] === doc.windows.reduce((n, w) => n + w.census[k], 0))
+    && doc.windows.every((w) => w.census.transactions === w.census.user + w.census.system + w.census.other);
+  ck('the census totals are the sum of the windows, column by column', totalsAdd(M));
+  const moved = JSON.parse(JSON.stringify(M));
+  moved.windows[1].census.user += 1; moved.windows[1].census.system -= 1;
+  ck('CONTROL: one transaction moved from system to user in one window breaks the column sums',
+     !totalsAdd(moved));
+
+  // THE EXPECTATION. `Y-EXPECTED-VARIABLE` asks for a prediction declared before the reading,
+  // and the method's why says no chain inherits another's answer. The pin first carried
+  // Sui's `endpoint-retention`, which against an archive serving every version predicts
+  // nothing that is not already measured. So the entry declares none until one is decided,
+  // and a declaration copied verbatim from another chain's entry is refused here. A
+  // paraphrased copy cannot be told apart mechanically; this arm catches the verbatim one.
+  const others = Object.entries(method.pinned).filter(([k]) => k !== 'aptos-mainnet').map(([, v]) => v);
+  const ownExpectation = (pn) => (pn.expectationDeclaredInAdvance === false
+    ? pn.expectedDominantVariable === null && pn.expectedOn === undefined
+      && Array.isArray(pn.expectationNotDeclaredBecause) && pn.expectationNotDeclaredBecause.length > 0
+    : method.expectedVariableVocabulary.includes(pn.expectedDominantVariable)
+      && typeof pn.expectedOn === 'string' && Array.isArray(pn.expectationReasoning)
+      && others.every((o) => o.expectedOn !== pn.expectedOn
+        && JSON.stringify(o.expectationReasoning) !== JSON.stringify(pn.expectationReasoning)));
+  ck('the pin declares no expectation yet, so Y-EXPECTED-VARIABLE reads NOT MEASURED, not a copy',
+     ownExpectation(pin) && pin.expectationDeclaredInAdvance === false);
+  const sui = method.pinned.sui;
+  ck('CONTROL: Sui\'s declaration copied verbatim, or "not declared" with a variable set, is refused',
+     !ownExpectation({ ...pin, expectedDominantVariable: sui.expectedDominantVariable,
+                       expectationDeclaredInAdvance: true, expectedOn: sui.expectedOn,
+                       expectationReasoning: sui.expectationReasoning })
+     && !ownExpectation({ ...pin, expectedDominantVariable: 'endpoint-retention' }));
+}
+
+test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk floor');
+{
+  // THE STUB UPSTREAM, and why there is one. These arms are about how the record proxy
+  // treats a rate-limited endpoint over time: the spacing of its requests, the waits after
+  // a 429, a server that answers 5xx, a restart. The archive cannot be made to answer a
+  // 429, a 503 or a slow answer on demand, its limit is per IP and shared with every other
+  // run on this host, and a test that spent its budget would be a test that stalls the
+  // next capture. So the upstream is a real HTTP server on loopback with a SCRIPT: per
+  // path, the statuses it answers in turn and how long it takes, and a log of the instant
+  // every request arrived, which is what the arms read. The proxy, its pacer, its retries
+  // and the fetch driver run unmodified against it.
+  const stubUpstream = async (script = {}) => {
+    const arrivals = [];
+    const seen = new Map();
+    const server = createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', async () => {
+        arrivals.push({ t: performance.now(), path: req.url, accept: req.headers.accept });
+        const n = seen.get(req.url) ?? 0;
+        seen.set(req.url, n + 1);
+        const route = Object.entries(script).find(([prefix]) => req.url.startsWith(prefix))?.[1];
+        const step = typeof route === 'function' ? route(req.url, n, Buffer.concat(chunks))
+          : Array.isArray(route) ? route[Math.min(n, route.length - 1)] : null;
+        const { status = 200, body = `{"path":${JSON.stringify(req.url)}}`, delayMs = 0,
+                headers = {} } = step ?? {};
+        if (delayMs) await sleepMs(delayMs);
+        res.writeHead(status, { 'content-type': 'application/json', 'x-aptos-chain-id': '1', ...headers });
+        res.end(body);
+      });
+    });
+    await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+    return { url: `http://127.0.0.1:${server.address().port}`, arrivals,
+             close: () => new Promise((ok) => { server.closeAllConnections(); server.close(ok); }) };
+  };
+  const gaps = (xs) => xs.slice(1).map((x, i) => x.t - xs[i].t);
+  const scratch = () => mkdtempSync(join(tmpdir(), 'aptos-fetch-selftest-'));
+  const ask = async (url, path, init = {}) => {
+    const r = await fetch(`${url}${path}`, init);
+    return { status: r.status, text: await r.text() };
+  };
+
+  // ── PACING ──────────────────────────────────────────────────────────────────────────
+  // Eight distinct reads fired at once; at 300 a minute the bucket hands out one token per
+  // 200 ms, so the upstream may see them no closer than that. The bounds allow what the
+  // event loop can shift a single arrival by on a loaded host (a quarter of a gap; measured
+  // 36 ms with 24 copies of this suite at once) and a tenth of the rate over the run; the
+  // control's unpaced figures are two orders of magnitude past them.
+  const paced = async (pacing) => {
+    const up = await stubUpstream();
+    const dir = scratch();
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing,
+                                            ratePerMinute: 300 });
+    await Promise.all([...Array(8).keys()].map((i) => ask(p.url, `/v1/blocks/by_height/${i}`)));
+    await p.close();
+    await up.close();
+    rmSync(dir, { recursive: true, force: true });
+    const g = gaps(up.arrivals);
+    return { n: up.arrivals.length, minGap: Math.min(...g),
+             perMinute: ((up.arrivals.length - 1) / (up.arrivals.at(-1).t - up.arrivals[0].t)) * 60_000 };
+  };
+  const on = await paced(true);
+  ck(`the pacer never exceeds its rate: 8 requests at 300/min, closest two ${on.minGap.toFixed(0)} ms `
+     + `apart, ${on.perMinute.toFixed(1)}/min overall`,
+     on.n === 8 && on.minGap >= 150 && on.perMinute <= 330);
+  const off = await paced(false);
+  ck(`CONTROL: with the pacer off the same requests exceed that rate (closest ${off.minGap.toFixed(0)} ms, `
+     + `${off.perMinute.toFixed(0)}/min)`, off.n === 8 && off.minGap < 150 && off.perMinute > 330);
+  {
+    // The bucket itself, on a clock it does not own: burst 3, then one per second.
+    let t = 0;
+    const slept = [];
+    const pc = createPacer({ ratePerMinute: 60, burst: 3, now: () => t,
+                             sleepFn: async (ms) => { slept.push(ms); t += ms; } });
+    const at = [];
+    for (let i = 0; i < 6; i++) { await pc.acquire(); at.push(t); }
+    ck('the token bucket allows its burst, then exactly its rate',
+       at.join() === '0,0,0,1000,2000,3000');
+  }
+
+  // ── BACKOFF ─────────────────────────────────────────────────────────────────────────
+  const retried = async (backoff, script, random) => {
+    const up = await stubUpstream(script);
+    const dir = scratch();
+    const logLines = [];
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false,
+      retry: { baseMs: 40, capMs: 2_000, maxWaitMs: 60_000, backoff }, random,
+      log: (m) => logLines.push(m) });
+    const r = await ask(p.url, '/v1/blocks/by_height/5');
+    const s = await p.close();
+    await up.close();
+    const kept = readdirSync(join(dir, 'calls'));
+    rmSync(dir, { recursive: true, force: true });
+    return { r, s, arrivals: up.arrivals, kept, logLines };
+  };
+  const four429 = { '/v1/blocks': [{ status: 429 }, { status: 429 }, { status: 429 }, { status: 429 },
+                                   { status: 200, body: '{"ok":1}' }] };
+  const draws = [0.9, 0.8, 0.9, 0.95];
+  let di = 0;
+  const b = await retried(true, four429, () => draws[di++ % draws.length]);
+  const waits = b.s.waits.map((w) => w.ms);
+  const ga = gaps(b.arrivals);
+  ck(`a 429 is retried after growing, jittered waits and then succeeds — waits [${waits}] ms, `
+     + `${b.s.rateLimited} 429s`,
+     b.r.status === 200 && b.r.text === '{"ok":1}' && b.s.rateLimited === 4
+     && waits.join() === [36, 64, 144, 304].join()
+     && ga.every((g, i) => g >= waits[i] - 2) && b.kept.length === 1);
+  {
+    // Full jitter: each wait is a uniform draw below a ceiling that doubles to the cap.
+    const ws = [...Array(12).keys()].map((k) => backoffDelay({ attempt: k, baseMs: 100, capMs: 1_000 }));
+    const hi = [...Array(12).keys()].map((k) => backoffDelay({ attempt: k, baseMs: 100, capMs: 1_000,
+                                                               random: () => 0.999999 }));
+    ck('every wait is below its doubling ceiling, the ceiling stops at the cap, and a '
+       + 'retry-after is a floor',
+       ws.every((w, k) => w >= 0 && w < Math.min(1_000, 100 * 2 ** k))
+       && hi.slice(4).every((w) => w === 999)
+       && backoffDelay({ attempt: 0, baseMs: 100, capMs: 1_000, retryAfterMs: 2_000 }) === 2_000
+       && retryAfterMs('3') === 3_000 && retryAfterMs(null) === 0);
+  }
+  const tight = await retried(false, four429, Math.random);
+  const burst = tight.arrivals.at(-1).t - tight.arrivals[0].t;
+  ck(`CONTROL: with backoff off the stub's log is a tight retry burst — 5 requests in ${burst.toFixed(0)} ms`,
+     tight.r.status === 200 && tight.arrivals.length === 5 && burst < 36);
+  const ra = await retried(true, { '/v1/blocks': [{ status: 429, headers: { 'retry-after': '1' } },
+                                                  { status: 200 }] }, () => 0);
+  ck(`a retry-after is honoured: the retry came ${gaps(ra.arrivals)[0].toFixed(0)} ms after the 429`,
+     ra.r.status === 200 && gaps(ra.arrivals)[0] >= 995);
+  const fivexx = await retried(true, { '/v1/blocks': [{ status: 503 }, { status: 502 }, { status: 200 }] },
+                               () => 0.5);
+  ck('a 5xx is retried the same way and counted apart from the 429s',
+     fivexx.r.status === 200 && fivexx.s.serverErrors === 2 && fivexx.s.rateLimited === 0
+     && fivexx.arrivals.length === 3 && fivexx.kept.length === 1);
+  const four00 = await retried(true, { '/v1/blocks': [{ status: 400, body: '{"error":"bad"}' },
+                                                      { status: 200 }] }, () => 0.5);
+  ck('CONTROL: any other 4xx is an answer — asked once, passed through and kept',
+     four00.r.status === 400 && four00.arrivals.length === 1 && four00.kept.length === 1
+     && four00.s.rateLimited === 0 && four00.s.serverErrors === 0);
+
+  // ── THE CEILING ─────────────────────────────────────────────────────────────────────
+  const ceiling = async (script) => {
+    const up = await stubUpstream(script);
+    const dir = scratch();
+    const logLines = [];
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false,
+      retry: { baseMs: 100, capMs: 100, maxWaitMs: 300 }, random: () => 0.999,
+      log: (m) => logLines.push(m) });
+    const r = await ask(p.url, '/v1/blocks/by_height/9');
+    const s = await p.close();
+    await up.close();
+    const kept = readdirSync(join(dir, 'calls')).length;
+    rmSync(dir, { recursive: true, force: true });
+    return { r, s, n: up.arrivals.length, kept, logLines };
+  };
+  const forever = await ceiling({ '/v1/blocks': [{ status: 429 }] });
+  ck(`the total-wait ceiling fails loudly: 502 naming it, a GAVE UP line, ${forever.n} upstream `
+     + 'request(s), a counted failure, nothing kept',
+     forever.r.status === 502 && /GAVE UP .*ceiling 300 ms/.test(forever.r.text)
+     && forever.logLines.some((l) => /FAILED .*GAVE UP/.test(l)) && forever.s.failures === 1
+     && forever.n === 4 && forever.kept === 0);
+  const recovers = await ceiling({ '/v1/blocks': [{ status: 429 }, { status: 429 }, { status: 200 }] });
+  ck('CONTROL: under the same ceiling, an upstream that recovers in time is answered',
+     recovers.r.status === 200 && recovers.s.failures === 0 && recovers.kept === 1);
+
+  // ── ONE ASK PER REQUEST, AND ONE PAUSE FOR ALL ──────────────────────────────────────
+  // `within` turns a hang into a failed arm rather than a stalled suite.
+  const within = (ms, pr) => Promise.race([pr, sleepMs(ms).then(() => 'HUNG')]);
+  {
+    const up = await stubUpstream({ '/v1/blocks/by_height/7': [{ delayMs: 150 }] });
+    const dir = scratch();
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false });
+    const [x, y] = await Promise.all([ask(p.url, '/v1/blocks/by_height/7'),
+                                      ask(p.url, '/v1/blocks/by_height/7')]);
+    const [u, v] = await Promise.all([ask(p.url, '/v1/blocks/by_height/1'),
+                                      ask(p.url, '/v1/blocks/by_height/2')]);
+    await p.close();
+    await up.close();
+    rmSync(dir, { recursive: true, force: true });
+    const n = (re) => up.arrivals.filter((a) => re.test(a.path)).length;
+    ck('two identical reads in flight together are asked upstream once, and both are answered',
+       x.status === 200 && x.text === y.text && n(/by_height\/7$/) === 1);
+    ck('CONTROL: two different reads in flight together are each asked',
+       u.status === 200 && v.status === 200 && n(/by_height\/[12]$/) === 2);
+  }
+  {
+    // Two clients joined to one ask that gives up: neither may hang, the failure is one
+    // failure, and nothing is kept — so a restart asks again instead of replaying a 502.
+    const up = await stubUpstream({ '/v1/blocks': [{ status: 429 }] });
+    const dir = scratch();
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false,
+      retry: { baseMs: 100, capMs: 100, maxWaitMs: 300 }, random: () => 0.999 });
+    const both = await within(5_000, Promise.all([ask(p.url, '/v1/blocks/by_height/9'),
+                                                  ask(p.url, '/v1/blocks/by_height/9')]));
+    const s = await p.close();
+    await up.close();
+    const kept = readdirSync(join(dir, 'calls')).length;
+    const up2 = await stubUpstream();
+    const p2 = await startTranscriptServer({ mode: 'record', dir, upstream: up2.url, pacing: false });
+    const again = await ask(p2.url, '/v1/blocks/by_height/9');
+    await p2.close();
+    await up2.close();
+    rmSync(dir, { recursive: true, force: true });
+    ck('when a shared ask gives up, every client joined to it is answered 502 (none hangs), '
+       + 'the failure is counted once, and nothing is kept',
+       Array.isArray(both) && both.every((r) => r.status === 502 && /GAVE UP/.test(r.text))
+       && s.failures === 1 && up.arrivals.length === 4 && kept === 0);
+    ck('CONTROL: a restart asks the given-up request again and keeps its answer',
+       again.status === 200 && up2.arrivals.length === 1);
+  }
+  {
+    // The limit is per IP: while one request waits out a 429, a different one must not
+    // reach the upstream either. With the wait at 399 ms, the second read (asked 50 ms
+    // after the first) arrives only after the first's retry.
+    const pause = async (first429) => {
+      const up = await stubUpstream({ '/v1/blocks/by_height/3': first429
+        ? [{ status: 429 }, { status: 200 }] : [{ status: 200 }] });
+      const dir = scratch();
+      const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false,
+        retry: { baseMs: 400, capMs: 400 }, random: () => 0.999 });
+      const one = ask(p.url, '/v1/blocks/by_height/3');
+      await sleepMs(50);
+      const two = ask(p.url, '/v1/blocks/by_height/4');
+      await Promise.all([one, two]);
+      await p.close();
+      await up.close();
+      rmSync(dir, { recursive: true, force: true });
+      const t4 = up.arrivals.find((a) => a.path.endsWith('/4')).t;
+      return { order: up.arrivals.map((a) => a.path.at(-1)).join(''), dt: t4 - up.arrivals[0].t };
+    };
+    const held = await pause(true);
+    ck(`a backoff pauses every request: the other read arrived ${held.dt.toFixed(0)} ms after `
+       + `the 429, after its retry (order ${held.order})`, held.order === '334' && held.dt >= 390);
+    const free = await pause(false);
+    ck(`CONTROL: with no 429 the other read is not held (${free.dt.toFixed(0)} ms)`,
+       free.order === '34' && free.dt < 300);
+  }
+
+  // ── RESTART ─────────────────────────────────────────────────────────────────────────
+  {
+    const dir = scratch();
+    const paths = ['/v1/blocks/by_height/1', '/v1/blocks/by_height/2', '/v1/accounts/0x1/module/m'];
+    const run = async () => {
+      const up = await stubUpstream();
+      const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false });
+      const answers = [];
+      for (const q of paths) answers.push(await ask(p.url, q));
+      await p.close();
+      await up.close();
+      return { answers, n: up.arrivals.length };
+    };
+    const first = await run();
+    const again = await run();
+    ck('CONTROL: a fresh cache asks the upstream for every request', first.n === paths.length);
+    ck('a restart on the same directory re-serves it with zero upstream requests, byte for byte',
+       again.n === 0 && JSON.stringify(again.answers) === JSON.stringify(first.answers));
+    ck('…and every answer was written whole: no partial file is left behind',
+       !existsSync(join(dir, '.partial'))
+       && readdirSync(join(dir, 'calls')).every((f) => f.endsWith('.json')));
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // ── WHAT THE FETCH PHASE ASKS FOR ────────────────────────────────────────────────────
+  {
+    // Every module the recorder fetched in the committed capture is a module the CLI's own
+    // state reads loaded at the same version: the superset the fetch phase relies on.
+    const T = new URL('../../fixtures/chain-inputs/aptos-mainnet/1158421321-1158421323/calls/',
+                      import.meta.url);
+    const recs = readdirSync(T).map((f) => JSON.parse(readFileSync(new URL(f, T), 'utf8')));
+    const versions = recs.filter((r) => /^\/v1\/transactions\?start=/.test(r.request.path))
+      .map((r) => /start=(\d+)/.exec(r.request.path)[1]);
+    let covered = versions.length > 0;
+    let entered = 0;
+    for (const v of versions) {
+      const loaded = new Set(loadedModules(recs, v)
+        .map((m) => `/v1/accounts/0x${m.address}/module/${m.name}?ledger_version=${stateVersionOf(v)}`));
+      const fetched = recs.filter((r) => r.request.path.includes('/module/')
+        && r.request.path.endsWith(`?ledger_version=${stateVersionOf(v)}`));
+      entered += fetched.length;
+      covered &&= fetched.every((r) => loaded.has(r.request.path) && r.request.accept === '*/*');
+    }
+    ck(`the committed capture's ${entered} recorder module reads over ${versions.length} transactions `
+       + 'are each a module its state reads loaded, at the same version', covered && entered > 100);
+    const resourceKey = recs.map((r) => r.request.body
+      && JSON.parse(Buffer.from(r.request.body, 'base64').toString('utf8')).key)
+      .filter(Boolean).map(decodeStateKey);
+    ck('CONTROL: not every state key is a module — resources and table items decode as "other"',
+       resourceKey.some((k) => k.kind === 'other') && resourceKey.some((k) => k.kind === 'code'));
+  }
+
+  // ── THE DRIVER: a window end to end, its progress file, and the disk floor ─────────────
+  {
+    // A mainnet-shaped window of one block: two user transactions between a block
+    // metadata and a state checkpoint, served by the stub, and a stand-in for the CLI that
+    // makes the one state read a replay of each would: the module `0x1::coin`.
+    const coinKey = `00${'0'.repeat(62)}01${(1 + 32 + 1 + 4).toString(16).padStart(2, '0')}00`
+      + `${'0'.repeat(62)}01${'04'}${Buffer.from('coin').toString('hex')}`;
+    const blk = (h, first, txs) => JSON.stringify({ block_height: String(h), block_hash: h_(h),
+      block_timestamp: '1000', first_version: String(first),
+      last_version: String(first + txs.length - 1), transactions: txs });
+    function h_(n) { return `0x${String(n).padStart(64, '0')}`; }
+    const script = {
+      '/v1/blocks/by_height/99?': [{ body: blk(99, 10, []) }],
+      '/v1/blocks/by_height/100?': [{ body: blk(100, 11, [sysTx('block_metadata_transaction', 11, h('1')),
+        userTx({ version: 12, hash: h('2') }), userTx({ version: 13, hash: h('3') }),
+        sysTx('state_checkpoint_transaction', 14, h('4'))]) }],
+      '/v1/accounts/0x1/resource/': [{ status: 200, body: Buffer.from([0]) }],
+      '/v1/accounts/': [{ body: '{"bytecode":"0xa11ceb0b"}' }],
+      '/v1/experimental/': [{ body: Buffer.from([1, 2, 3]) }],
+      '/v1': [{ body: JSON.stringify({ chain_id: 1, ledger_version: '20', oldest_ledger_version: '0',
+                                       block_height: '200', oldest_block_height: '0',
+                                       ledger_timestamp: '1' }) }],
+    };
+    // `exit(version, attempt)` says how the stand-in ends; by default it succeeds.
+    const fakeCli = (calls, exit = () => ({ code: 0, log: '' })) => async ({ base, version }) => {
+      calls.push(version);
+      const attempt = calls.filter((v) => v === version).length;
+      const r = await fetch(`${base}/v1/experimental/state_values/raw?ledger_version=${version - 1}`,
+        { method: 'POST', headers: { accept: 'application/x-bcs', 'content-type': 'application/json' },
+          body: JSON.stringify({ key: coinKey }) });
+      await r.arrayBuffer();
+      return exit(version, attempt);
+    };
+    const drive = async (root, freeBytes, cliCalls, exit) => {
+      const up = await stubUpstream(script);
+      const r = await fetchWindow({ window: [100, 100], root, upstream: up.url, runReplay: fakeCli(cliCalls, exit),
+        freeBytes, minFreeBytes: 80e9, proxyOptions: { pacing: false } });
+      await up.close();
+      return { r, arrivals: up.arrivals };
+    };
+    ck('a state key naming a module decodes to its address and name',
+       JSON.stringify(decodeStateKey(coinKey)) === JSON.stringify({ kind: 'code', address: '0'.repeat(63) + '1',
+                                                                    name: 'coin' }));
+
+    const root = scratch();
+    const calls1 = [];
+    const low = await drive(root, () => 79e9, calls1);
+    ck('the disk floor stops the run before any work: 79 GB free under an 80 GB floor, no '
+       + 'transaction run and no upstream request',
+       low.r.stopped === 'disk-floor' && calls1.length === 0 && low.r.completed === 0
+       && low.arrivals.length === 0);
+    const calls2 = [];
+    const ok = await drive(root, () => 81e9, calls2);
+    const modReq = ok.arrivals.filter((x) => x.path.includes('/module/coin'));
+    ck('CONTROL: above the floor every user transaction is replayed, and the recorder\'s module '
+       + 'read is asked as it will be asked — `*/*`, at V−1',
+       ok.r.stopped === null && calls2.join() === '12,13' && ok.r.completed === 2
+       && modReq.map((x) => `${x.path} ${x.accept}`).join('|')
+         === [11, 12].map((v) => `/v1/accounts/0x${'0'.repeat(63)}1/module/coin?ledger_version=${v} */*`).join('|'));
+    const progress = JSON.parse(readFileSync(join(root, '100-100.progress.json'), 'utf8'));
+    ck('the progress file names each completed transaction',
+       Object.keys(progress.done).join() === '12,13' && progress.done['12'].outcome === 'replayed');
+    const calls3 = [];
+    const resumed = await drive(root, () => 81e9, calls3);
+    ck('a restart skips the completed transactions and reaches no upstream at all',
+       calls3.length === 0 && resumed.r.skipped === 2 && resumed.arrivals.length === 0);
+    rmSync(root, { recursive: true, force: true });
+
+    // A CLI that gave up on a slow read, in words no pattern knows: its attempt still drew a
+    // new answer, so it is run again rather than marked complete with its reads unfinished.
+    const root2 = scratch();
+    const calls4 = [];
+    const flaky = await drive(root2, () => 81e9, calls4,
+      (v, attempt) => (attempt === 1 ? { code: 1, log: 'some new wording of a timeout' } : { code: 0, log: '' }));
+    ck('a failed attempt that drew new answers is run again, and only then marked complete',
+       calls4.join() === '12,12,13,13' && flaky.r.outcomes.replayed === 2);
+    rmSync(root2, { recursive: true, force: true });
+    const root3 = scratch();
+    const calls5 = [];
+    const broken = await drive(root3, () => 81e9, calls5, () => ({ code: 1, log: 'unsupported payload' }));
+    const p3 = JSON.parse(readFileSync(join(root3, '100-100.progress.json'), 'utf8'));
+    ck('CONTROL: a failure that repeats with nothing new to read is recorded as `cli-failed`, '
+       + 'once rerun, with its log — not retried forever',
+       calls5.join() === '12,12,13,13' && broken.r.outcomes['cli-failed'] === 2
+       && /unsupported payload/.test(p3.failures['12']));
+    rmSync(root3, { recursive: true, force: true });
+
+    // A recorder read the proxy gave up on: the driver stops, and the transaction is NOT
+    // named complete, so a rerun asks for it again. (The CONTROL above, against a healthy
+    // upstream, completes the same window.)
+    const root4 = scratch();
+    const up4 = await stubUpstream({ [`/v1/accounts/0x${'0'.repeat(63)}1/module/`]: [{ status: 429 }],
+                                     ...script });
+    let thrown = null;
+    try {
+      await fetchWindow({ window: [100, 100], root: root4, upstream: up4.url, runReplay: fakeCli([]),
+        minFreeBytes: 0, proxyOptions: { pacing: false, random: () => 0.999,
+                                         retry: { baseMs: 10, capMs: 10, maxWaitMs: 30 } } });
+    } catch (e) { thrown = e; }
+    await up4.close();
+    const p4 = JSON.parse(readFileSync(join(root4, '100-100.progress.json'), 'utf8'));
+    ck('a read the proxy gave up on stops the driver, and the transaction is not marked complete',
+       thrown !== null && /answered 502|gave up/.test(thrown.message)
+       && Object.keys(p4.done).length === 0 && p4.blocksFetched === true);
+    rmSync(root4, { recursive: true, force: true });
+  }
+}
+
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 56) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 56 — a case was added, removed or skipped.`);
+if (asserted !== 134) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 134 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);

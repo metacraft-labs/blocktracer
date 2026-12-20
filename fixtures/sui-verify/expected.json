@@ -1,0 +1,36 @@
+{
+ "note": "The modules `sui move build` produced from ./tiny under the named profile, with the compiler named. Written by `node tools/chain/sui-source-verify.mjs --sui <sui> --record-fixture`.",
+ "compiler": "sui 1.81.1-e04cf9aa915c",
+ "profile": "default",
+ "sources": [
+  {
+   "path": "Move.toml",
+   "size": 455,
+   "sha256": "4916d0f1897a3ee6c94ab16761a06ba1a5310d6457d0d70568952a7584cb2797"
+  },
+  {
+   "path": "sources/answer.move",
+   "size": 83,
+   "sha256": "fa2f8a2bbf9b3d190fffca27f404ea55469937aac8072cfed7ae4472ceb2a311"
+  },
+  {
+   "path": "sources/arith.move",
+   "size": 112,
+   "sha256": "a08d49e59b2230fd68938f45597f2e1657d3734c7217f60c89ba1159c3de9443"
+  }
+ ],
+ "modules": [
+  {
+   "name": "answer",
+   "size": 100,
+   "sha256": "7b923cd6f9e2cc914023feacfe02500d28bf16b2727e620bff98b016164c6d31",
+   "base64": "oRzrCwcAAAUHAQACAwIFBQcDBwoHCBEgBjEKDDsKAAAAAAABAAABAwZhbnN3ZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMIKgAAAAAAAAAAAQAAAAIHAAIAAA=="
+  },
+  {
+   "name": "arith",
+   "size": 121,
+   "sha256": "3392fd0def0ec7b8ecffdf74b1e03d757cfd6677e7f1558351bf990c5a30bf3e",
+   "base64": "oRzrCwcAAAUGAQACAwIKBQwGBxIQCCIgDEIbAAEAAAABAAACAQEAAgMDAQMAA2FkZAVhcml0aAV0d2ljZQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAIECwALARYCAAEBAAACBAoACwARAAIAAA=="
+  }
+ ]
+}

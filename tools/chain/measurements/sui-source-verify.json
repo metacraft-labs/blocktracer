@@ -1,0 +1,4505 @@
+{
+ "format": "blocktracer/sui-source-verify@2",
+ "measuredAt": "2026-12-18T23:07:15.954Z",
+ "plan": {
+  "file": "measurements/sui-source-plan.json",
+  "sha256": "c612d783b4113e6c0c035e33d5991ce3b107cc43054863d50e313562321733e3"
+ },
+ "profiles": {
+  "default": {
+   "args": [
+    "--build-env",
+    "mainnet"
+   ],
+   "env": {},
+   "description": "compiler defaults; Move.toml as published; dependencies resolved for Sui mainnet",
+   "tried": "always"
+  },
+  "v6": {
+   "args": [
+    "--build-env",
+    "mainnet"
+   ],
+   "env": {
+    "MOVE_BYTECODE_VERSION": "6"
+   },
+   "description": "default, writing Move bytecode version 6",
+   "tried": "only when the default build compiled and its comparison is a mismatch"
+  }
+ },
+ "rule": "a module is verified only when its compiled bytes equal the bytes that ran; a package with any module not verified (or missing on either side, or a failed build) has its whole bundle discarded under that profile. Profile v6 is tried only after a default mismatch, every attempt is kept, and the rate is stated both ways",
+ "classifications": {
+  "verified": "reproduced under the default profile",
+  "verified-v6": "not reproduced under default; reproduced under v6",
+  "not-reproduced-named-address-0x0": "not reproduced (named address 0x0): the build names the package at 0x0, the chain at its published address",
+  "not-reproduced-compiler-era": "not reproduced (compiler era): v6 writes the chain's bytecode version and the modules still differ",
+  "not-reproduced": "not reproduced"
+ },
+ "rates": {
+  "defaultOnly": {
+   "verified": 3,
+   "located": 8,
+   "entered": 26
+  },
+  "defaultOrV6": {
+   "verified": 3,
+   "located": 8,
+   "entered": 26
+  }
+ },
+ "notes": [
+  "Two profiles only. An older sui release would count as a further option only if a pre-built binary of it is already in the binary cache; none was fetched or built for this reading, and that option is left for the later verification-rate measurement. No third profile is added.",
+  "deepbook@2 (0xcaf6ba05…@2): its Move.toml binds its own named address `deepbook` to 0x0, so the compiler writes 0x0 as every module's self address where the chain holds the published address. No rule for substituting the published address is defined, so the package is recorded as not reproduced (named address 0x0) and left for the later verification-rate measurement."
+ ],
+ "packages": [
+  {
+   "storageId": "0x0000000000000000000000000000000000000000000000000000000000000001",
+   "originalId": "0x0000000000000000000000000000000000000000000000000000000000000001",
+   "version": 4,
+   "system": true,
+   "provider": "framework-snapshot",
+   "protocolVersion": 38,
+   "source": {
+    "repository": "https://github.com/MystenLabs/sui",
+    "commit": "95b939eb76ecb43cf746c73f8c53e15d4b0b248b",
+    "path": "crates/sui-framework/packages/move-stdlib"
+   },
+   "attempts": [
+    {
+     "profile": "default",
+     "outcome": "mismatch",
+     "bundle": "discarded",
+     "counts": {
+      "onChain": 11,
+      "built": 11,
+      "byteEqual": 0,
+      "mismatch": 11,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "address",
+       "chainSha256": "f6fa4a6db8fcde36bea2591fb0bbc43ce5da22b2208dd1caecd4e21b60b9d74a",
+       "chainBytes": 101,
+       "builtSha256": "4fb64fc8b8495a4cda67c168e53af181bdd434eb1a9b0d97f43bd6f4d10f23d6",
+       "builtBytes": 102,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "ascii",
+       "chainSha256": "83df123c96c3aa18847e838d11c26093749f11524295df5f9d73b7881ddd6a3c",
+       "chainBytes": 790,
+       "builtSha256": "b944b51e7cf156e53f39cd8427529cd2964919ef7d5293ed6930153b35302849",
+       "builtBytes": 802,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "bcs",
+       "chainSha256": "ba998d5a8d1ee6b580d787b738210a740e9a4d69ee61905bea18cfe1d729db9a",
+       "chainBytes": 92,
+       "builtSha256": "9ecc5a8acb7fd9c8e4a1a79cf94e2de6c4645cf2ff9242bc0d29b85377e7e78a",
+       "builtBytes": 92,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "bit_vector",
+       "chainSha256": "fd8201f424457a190b6310b439912aa024c26fc171ec585ddc0c2f4f5f75dd56",
+       "chainBytes": 809,
+       "builtSha256": "8476b36b2a2201ce9fa27dddf877b7f67c7b70df404017a22078cbfd8bf30842",
+       "builtBytes": 816,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "debug",
+       "chainSha256": "357cd2056935e5ca4ff0d0c4a51e4c374eced8b196171583d4a192754ca61b53",
+       "chainBytes": 116,
+       "builtSha256": "4b0abcacd7d76ed4c61ab0d58a27af272318b36222ac7c73c4b85eadcc625003",
+       "builtBytes": 116,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "fixed_point32",
+       "chainSha256": "290c62752a4b86af11098b46709d715775d95e2d41ea083488e1f604a3e769ff",
+       "chainBytes": 598,
+       "builtSha256": "fb62e8fdeb04ac55ab5f32b6e40752552aabe4331ff56219f6eb9fd10107339e",
+       "builtBytes": 604,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "hash",
+       "chainSha256": "6cd6fa4f7aaa0fd9cf8d4136c14b17b3a732a31247aeabbcdec886ca418c753c",
+       "chainBytes": 106,
+       "builtSha256": "8870240ebb077777c7286f201c96e4c7007b5ec8ff9c6483f768e144ee27308c",
+       "builtBytes": 106,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "option",
+       "chainSha256": "f7d12db8ebf1cbb2a1ec56fad2955c2d9c11b63e153b33abb10d82893c418b39",
+       "chainBytes": 1136,
+       "builtSha256": "a62c9a578cec04817dc4b577b43c0c61a402350db7e1c81128abe4930dcc93df",
+       "builtBytes": 1153,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "string",
+       "chainSha256": "dd77114b399d4e91b8c2dd649639467cb356542dcf73254a768fc084d6b30163",
+       "chainBytes": 1017,
+       "builtSha256": "0343f412826664118fc9a4ecdbcefd314a61265bc2fdb94b99f7ff31c0681777",
+       "builtBytes": 1019,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "type_name",
+       "chainSha256": "82ab5818fa53dde4570e52f9fdc63ae774139f64b3cff10bbff7571aa82bb0a0",
+       "chainBytes": 1105,
+       "builtSha256": "ee76b3fb9c3eaca416d9e38b184584efc883e3309d053e96de243159247f9995",
+       "builtBytes": 1159,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "vector",
+       "chainSha256": "c7e80e041a5735ea8641920e08fa17fe8dc99c0f8f0e172f1dd99983ab80d40e",
+       "chainBytes": 1041,
+       "builtSha256": "6c3fd2e9c0e0e00b7a856b72ff0d1975db4016acd1d614a479c34703efe7e41a",
+       "builtBytes": 1050,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "env": {},
+      "ms": 308,
+      "exitCode": 0,
+      "signal": null,
+      "packageName": "MoveStdlib",
+      "modulesBuilt": 11,
+      "binaryVersions": [
+       7
+      ]
+     },
+     "dependencies": {
+      "local": [],
+      "git": [],
+      "unresolved": []
+     }
+    },
+    {
+     "profile": "v6",
+     "outcome": "mismatch",
+     "bundle": "discarded",
+     "counts": {
+      "onChain": 11,
+      "built": 11,
+      "byteEqual": 9,
+      "mismatch": 2,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "address",
+       "chainSha256": "f6fa4a6db8fcde36bea2591fb0bbc43ce5da22b2208dd1caecd4e21b60b9d74a",
+       "chainBytes": 101,
+       "builtSha256": "f6fa4a6db8fcde36bea2591fb0bbc43ce5da22b2208dd1caecd4e21b60b9d74a",
+       "builtBytes": 101,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "ascii",
+       "chainSha256": "83df123c96c3aa18847e838d11c26093749f11524295df5f9d73b7881ddd6a3c",
+       "chainBytes": 790,
+       "builtSha256": "83df123c96c3aa18847e838d11c26093749f11524295df5f9d73b7881ddd6a3c",
+       "builtBytes": 790,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "bcs",
+       "chainSha256": "ba998d5a8d1ee6b580d787b738210a740e9a4d69ee61905bea18cfe1d729db9a",
+       "chainBytes": 92,
+       "builtSha256": "ba998d5a8d1ee6b580d787b738210a740e9a4d69ee61905bea18cfe1d729db9a",
+       "builtBytes": 92,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "bit_vector",
+       "chainSha256": "fd8201f424457a190b6310b439912aa024c26fc171ec585ddc0c2f4f5f75dd56",
+       "chainBytes": 809,
+       "builtSha256": "fd8201f424457a190b6310b439912aa024c26fc171ec585ddc0c2f4f5f75dd56",
+       "builtBytes": 809,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "debug",
+       "chainSha256": "357cd2056935e5ca4ff0d0c4a51e4c374eced8b196171583d4a192754ca61b53",
+       "chainBytes": 116,
+       "builtSha256": "357cd2056935e5ca4ff0d0c4a51e4c374eced8b196171583d4a192754ca61b53",
+       "builtBytes": 116,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "fixed_point32",
+       "chainSha256": "290c62752a4b86af11098b46709d715775d95e2d41ea083488e1f604a3e769ff",
+       "chainBytes": 598,
+       "builtSha256": "290c62752a4b86af11098b46709d715775d95e2d41ea083488e1f604a3e769ff",
+       "builtBytes": 598,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "hash",
+       "chainSha256": "6cd6fa4f7aaa0fd9cf8d4136c14b17b3a732a31247aeabbcdec886ca418c753c",
+       "chainBytes": 106,
+       "builtSha256": "6cd6fa4f7aaa0fd9cf8d4136c14b17b3a732a31247aeabbcdec886ca418c753c",
+       "builtBytes": 106,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "option",
+       "chainSha256": "f7d12db8ebf1cbb2a1ec56fad2955c2d9c11b63e153b33abb10d82893c418b39",
+       "chainBytes": 1136,
+       "builtSha256": "f7d12db8ebf1cbb2a1ec56fad2955c2d9c11b63e153b33abb10d82893c418b39",
+       "builtBytes": 1136,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "string",
+       "chainSha256": "dd77114b399d4e91b8c2dd649639467cb356542dcf73254a768fc084d6b30163",
+       "chainBytes": 1017,
+       "builtSha256": "dd8b48e0286bc41aa1b344cba700604afa52a27a60a278176643c00b21019d32",
+       "builtBytes": 1007,
+       "outcome": "mismatch",
+       "firstDifference": 25,
+       "displayable": false
+      },
+      {
+       "name": "type_name",
+       "chainSha256": "82ab5818fa53dde4570e52f9fdc63ae774139f64b3cff10bbff7571aa82bb0a0",
+       "chainBytes": 1105,
+       "builtSha256": "b3bba3fb9452f00dae76e087529555c44fa3a7e4cef14dd6dd35669c5b94ec35",
+       "builtBytes": 1154,
+       "outcome": "mismatch",
+       "firstDifference": 20,
+       "displayable": false
+      },
+      {
+       "name": "vector",
+       "chainSha256": "c7e80e041a5735ea8641920e08fa17fe8dc99c0f8f0e172f1dd99983ab80d40e",
+       "chainBytes": 1041,
+       "builtSha256": "c7e80e041a5735ea8641920e08fa17fe8dc99c0f8f0e172f1dd99983ab80d40e",
+       "builtBytes": 1041,
+       "outcome": "verified",
+       "displayable": false
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "env": {
+       "MOVE_BYTECODE_VERSION": "6"
+      },
+      "ms": 238,
+      "exitCode": 0,
+      "signal": null,
+      "packageName": "MoveStdlib",
+      "modulesBuilt": 11,
+      "binaryVersions": [
+       6
+      ]
+     },
+     "dependencies": {
+      "local": [],
+      "git": [],
+      "unresolved": []
+     }
+    }
+   ],
+   "matchedProfile": null,
+   "classification": "not-reproduced-compiler-era",
+   "outcome": "mismatch",
+   "bundle": "discarded",
+   "compiler": "sui 1.81.1-e04cf9aa915c",
+   "measuredAt": "2026-12-18T23:03:59.364Z",
+   "run": {
+    "wallSeconds": 0.7,
+    "memoryPeakBytes": 193531904
+   }
+  },
+  {
+   "storageId": "0x0000000000000000000000000000000000000000000000000000000000000002",
+   "originalId": "0x0000000000000000000000000000000000000000000000000000000000000002",
+   "version": 18,
+   "system": true,
+   "provider": "framework-snapshot",
+   "protocolVersion": 38,
+   "source": {
+    "repository": "https://github.com/MystenLabs/sui",
+    "commit": "95b939eb76ecb43cf746c73f8c53e15d4b0b248b",
+    "path": "crates/sui-framework/packages/sui-framework"
+   },
+   "attempts": [
+    {
+     "profile": "default",
+     "outcome": "mismatch",
+     "bundle": "discarded",
+     "counts": {
+      "onChain": 50,
+      "built": 50,
+      "byteEqual": 0,
+      "mismatch": 50,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "address",
+       "chainSha256": "a009045b28b0946d0f560f40c340d91b63d1b5b3ba604a828dfa11b46f15f61c",
+       "chainBytes": 765,
+       "builtSha256": "a50ee3bad2d8500e764103a43b614cca8421bf38e7ea7ad2ec09ce7ce1dc4c46",
+       "builtBytes": 772,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "authenticator_state",
+       "chainSha256": "4db11eefb8dcaa027454991f2780169de71817d3dc7b161d943e18ae8dbbc09a",
+       "chainBytes": 3011,
+       "builtSha256": "038f0c424ee46fc5fc33bbd7b63316b474221e705fbbae48f9cc7f844ada3983",
+       "builtBytes": 3024,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "bag",
+       "chainSha256": "cd4f73c2d4a9b6e61f0b98dd554792d7b4baf2c3877c17618e312b46d1a648fa",
+       "chainBytes": 748,
+       "builtSha256": "7ddae413fc7b8c2d08a26449a9c7f6aee11540abafcee10e982c95d17d815ff6",
+       "builtBytes": 758,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "balance",
+       "chainSha256": "8f4359618f6a0e1f4b788f1d0a69f6be27799a6288994ea5af6e1c08dc8a74cf",
+       "chainBytes": 968,
+       "builtSha256": "7a9bc9b01fbf9b86f0dcc3181ceb5b2ca40c6baf2b284b1c6821006c4b273267",
+       "builtBytes": 981,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "bcs",
+       "chainSha256": "b88efc0181ee9e4449edcfda07b88eab4a2cfea110ba0326c86f4a77e2593ced",
+       "chainBytes": 2080,
+       "builtSha256": "b451e010640cdc5306c472876742fb7f8ce54f32828d0add758118d45e5b4d18",
+       "builtBytes": 2101,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "bls12381",
+       "chainSha256": "3e22c65551133f333c4ed9db410e3d989c7ea3c54c57d6c8cc0eae36e8a22935",
+       "chainBytes": 3549,
+       "builtSha256": "9d0834c80de954730f07e0ca3060478b6f32b3d3b9b45aed65f030380570387c",
+       "builtBytes": 3587,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "borrow",
+       "chainSha256": "5306b4d6d15652c8df99bf135afec7a344398d24574857794f40b71782a82ffc",
+       "chainBytes": 638,
+       "builtSha256": "c6f3dfc309095e93d5c8b6864d0c1ac624b52ad31b2034bbdd51d27333b35fde",
+       "builtBytes": 643,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "clock",
+       "chainSha256": "5464b1d1c7065a872f5cfdeb5d935f2ab55a91bc1a67d654956ef34bb337e95e",
+       "chainBytes": 418,
+       "builtSha256": "869f7f013af0cea852f70bd4a729a09b25a83fd1284e40c7919844eb2f73d634",
+       "builtBytes": 421,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "coin",
+       "chainSha256": "cc12d5c74c55328b9cfe5f9d08f2569e29d1b459077fd24e4c230c12b44d258a",
+       "chainBytes": 2954,
+       "builtSha256": "c7e302fdee71e82b02355526c28cce23bf065f4216cb80202a6b2183f3a9488c",
+       "builtBytes": 2989,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "deny_list",
+       "chainSha256": "11fb2d9652b41b09028ec89ad8b4afc8059c34c6a7d3b486086ab045133cfcdd",
+       "chainBytes": 1377,
+       "builtSha256": "3f09eff8ea2a0554ed4c9a29500ff5127082278e7a707109496147d130be5f05",
+       "builtBytes": 1385,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "display",
+       "chainSha256": "4e2d9b083ad85bd70f5e2ed6f9d849d51a02ac6c28a887b350ac8ad0ebae9465",
+       "chainBytes": 1382,
+       "builtSha256": "b7e21dbfeb878b1ffa369e34b5fc911e2019ba577ec5d7b158d71d117ee2b6df",
+       "builtBytes": 1395,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "dynamic_field",
+       "chainSha256": "1d8603a21069c8b39fa2c8d5523fbcac6f8c4760f4a45d852b05c37cf8c7a4c6",
+       "chainBytes": 1312,
+       "builtSha256": "65cc631dc0cec1b664528a5511c5297c5056c62c339bccaf8f8090f64fc65e4e",
+       "builtBytes": 1321,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "dynamic_object_field",
+       "chainSha256": "8cdad4ec544d11a5df506800618e926c90f9fc0ccc558bdfc052aebfe9844eaa",
+       "chainBytes": 985,
+       "builtSha256": "b4662d3d8e876595dd36f0be42a81b6efb0e9a40cca194929b563ff57fa3fa64",
+       "builtBytes": 992,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "ecdsa_k1",
+       "chainSha256": "db638d15418e010a134e35915fe9227aa9731254d9c43751e81cb329a08cb320",
+       "chainBytes": 222,
+       "builtSha256": "ea6bdd087718375d558b0080bd0749c323cc6f37a09a2764f927f2b773c59180",
+       "builtBytes": 222,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "ecdsa_r1",
+       "chainSha256": "71e27ea942493f29038fe81b2964c86558ddc8bb2b3c6e34ca55c7a8633b3cf8",
+       "chainBytes": 180,
+       "builtSha256": "6fbd3ccf29555008ac994bae52add21a298b1a031e26799d29f3dc1c3c8893b0",
+       "builtBytes": 180,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "ecvrf",
+       "chainSha256": "69e9d33d5587d007ac6500693443ac4f681b3d3cba436494ab0c5af592ee086f",
+       "chainBytes": 138,
+       "builtSha256": "daf5db79f81fe5c1279a124caa8be6746d23932575765bd0d2798c89ad493838",
+       "builtBytes": 138,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "ed25519",
+       "chainSha256": "1752995aab90814eeda9da107e6a5ee6d3394082effec074461ce6097e61839d",
+       "chainBytes": 106,
+       "builtSha256": "cfbe29c77b1b8cbe5db5f66979d2855d1ab8800603ece8dcd54669ecf06f5b9c",
+       "builtBytes": 106,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "event",
+       "chainSha256": "5724b88b9469cf2245add11df091118dacfd6201920dea7a062af3b8d6c96d7f",
+       "chainBytes": 87,
+       "builtSha256": "1686e71511dd0a86847efd7abff5cb52a6a4d144bbe972ddc4e3efba60c3ae97",
+       "builtBytes": 87,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "groth16",
+       "chainSha256": "c49f824dd0b6a7235996206f17511818592cb40286f4c223d12f4c0c71dd689c",
+       "chainBytes": 845,
+       "builtSha256": "b5d387722aaf8b0103334731c84a3a68aa58a7a384d6e10328879c0e639bc580",
+       "builtBytes": 853,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "group_ops",
+       "chainSha256": "a1f0ac99c5f7b633fc316d8bc3e2493e07304d59e0d4c9fdcc023550e2caa683",
+       "chainBytes": 1297,
+       "builtSha256": "ed65c791ea7d0453281a68a14209dcea64796bf398919cb4e506a41363151840",
+       "builtBytes": 1308,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "hash",
+       "chainSha256": "23b0690bb4070992b0304e4c06df8f5ff7d29045da3d227f85df3987bb585c00",
+       "chainBytes": 113,
+       "builtSha256": "b2453502dc8b5924c8f78198e18b9259b80990372a19e89a44a8c4db2eaf6639",
+       "builtBytes": 113,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "hex",
+       "chainSha256": "9e2c7b10f2e0de700735cfdb2467cab81372d29c207e2988d87e7be40131674a",
+       "chainBytes": 1324,
+       "builtSha256": "f9a492573168fc4a12be3aff9ba4828a291b64bfcc62543a7be4ded92417211e",
+       "builtBytes": 1327,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "hmac",
+       "chainSha256": "15f3198c5a67df8b679f0f63ed3982744d5ba582a2686b2e536e439325b30562",
+       "chainBytes": 100,
+       "builtSha256": "5700c8553134ca045057c0c0fdbf175abe560557fa2351029851532af83f6e6c",
+       "builtBytes": 100,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "kiosk",
+       "chainSha256": "951e054bfdae50d752c3f12fee964d2a1277f18829b3e26163e890a27b1e014f",
+       "chainBytes": 4360,
+       "builtSha256": "b89e128f36357e1dd62ade8bae189831562268c1fbf5a809f4dc53f7c508eff3",
+       "builtBytes": 4401,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "kiosk_extension",
+       "chainSha256": "927424880479c7406f300a924276c8c3c15072b7b367b453dadf449125c6b310",
+       "chainBytes": 1507,
+       "builtSha256": "d04070c286855354d08846fe458dc6ea9dbe1e165c474c34a3e92d6e6d2cbd6e",
+       "builtBytes": 1521,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "linked_table",
+       "chainSha256": "79b8aa8ae456af87fd4f25053712b98ee7efc6ab01ebb55d1c745cf52d3f6423",
+       "chainBytes": 1681,
+       "builtSha256": "4befa6ef495cd25d0587ae1448b52e1bc39dc72d24d67cd509ad15731cd0e966",
+       "builtBytes": 1698,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "math",
+       "chainSha256": "1b7a2c3bdcdc803ccaf7609e47c5f60b07e61ca5e5dd850a53d758200d06c0a7",
+       "chainBytes": 679,
+       "builtSha256": "61b9a39a771322ae84da198f9bee2e3a00daafafcf478ba34fb65e41354b1c9a",
+       "builtBytes": 686,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "object",
+       "chainSha256": "b2adfa5fb6a242268409911646aa42b7058ad0ab159358b287fb524823f46b1c",
+       "chainBytes": 1328,
+       "builtSha256": "79b1120568da0b1a7eace08fddde30dc14e8814bf334cad19140e12d576af86f",
+       "builtBytes": 1348,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "object_bag",
+       "chainSha256": "1de404bb866c8f12bab3bd63bb889b3cadc546e2de3bccc959438d68748e0f38",
+       "chainBytes": 873,
+       "builtSha256": "daa4117e0346e2e634a77d0421efa7bbeca82284614e0590650c5706932ce33d",
+       "builtBytes": 884,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "object_table",
+       "chainSha256": "6363acad53f8a25e654009159f039198a7116d747571c795167f76c3033d5222",
+       "chainBytes": 863,
+       "builtSha256": "b5bb40da8df586d14041074aad05e0ed7632b5eca58d11b04ef0f361e4b173bf",
+       "builtBytes": 873,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "package",
+       "chainSha256": "6f613936dd488534faa65ba1ee0b98806a8e2ada59f5f9b72fee2477f37e520a",
+       "chainBytes": 1809,
+       "builtSha256": "7d507b67cb0c995df090674d0e2db92f451aa3402ad1ef1be20a88e2dd6f77a5",
+       "builtBytes": 1833,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "pay",
+       "chainSha256": "69434d2cca3c3cddbc4fcc999b693913d049b0bd0ee531cf715cf589b689d4b4",
+       "chainBytes": 835,
+       "builtSha256": "4009a76f6b89a00af3970006be85727b8240eeab335c44b237cac030eca25107",
+       "builtBytes": 843,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "poseidon",
+       "chainSha256": "c4a453aaba9b1924408e7655cc8ba332725428c6ba7debf04c7a4f574a796ffd",
+       "chainBytes": 406,
+       "builtSha256": "d18742a811dc423045c38e684037f0fe0fa78bfa8b7bf0c68e2856f36576b1e3",
+       "builtBytes": 407,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "priority_queue",
+       "chainSha256": "cade2706c6197dd87ef76f2903bdcd0026244641a9af8de57471b7d84b4811b6",
+       "chainBytes": 1360,
+       "builtSha256": "499086c8d7802c88ccb141883bf88417e0608376af66e900e64413ea07363bc1",
+       "builtBytes": 1350,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "prover",
+       "chainSha256": "76c735b3b08af731c8223abdac0fd7ffda36accf2819749c50a943e8980e2c52",
+       "chainBytes": 60,
+       "builtSha256": "65d181faf252a5b1f980cad694597951572a4a7daafa4902f6076a1c6a60a115",
+       "builtBytes": 60,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "random",
+       "chainSha256": "f501113483a5241189c2065defea414685c2caa627b0671a2c14cb68dba0c9cc",
+       "chainBytes": 1124,
+       "builtSha256": "bad9e73b6da1d4c46709ca15cf0f4940495f1d4af63352b3046790d93508534e",
+       "builtBytes": 1113,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "sui",
+       "chainSha256": "9d7eabd54e2cd424cede514143eb32ef9b5ef14d598f66065eaa839ca2f8f246",
+       "chainBytes": 856,
+       "builtSha256": "0afe999667c0b36a3cc3fc63688b5a53d1f2b350de7ea75c76e3fb228f4f1462",
+       "builtBytes": 858,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "table",
+       "chainSha256": "2f9ececc6f7f5badaa6d11cfc5b54872bbd59fcee3dcf9d8f81ae16f949f4e7c",
+       "chainBytes": 770,
+       "builtSha256": "5142ae5884e310d95fa306fdc8823d12913a61565a0fafaf0e6bdf4ca34fe446",
+       "builtBytes": 780,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "table_vec",
+       "chainSha256": "4fda29f216e33ae37663821adef1609fd640e1dc2230a6eab81558e0b7b8e6f4",
+       "chainBytes": 1048,
+       "builtSha256": "f7c201ad8849a0400b80c7da0920dee612e54ad2cd42a862a31773ef3782faee",
+       "builtBytes": 1060,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "token",
+       "chainSha256": "4f0c12cdd939fa522c3baf4893c10a1ffea2f4145fb62362356924235dd4e237",
+       "chainBytes": 4631,
+       "builtSha256": "bfe40eee9716ccc1e67c59b5a79956df8fdf8aa1802113334adad016c97514f8",
+       "builtBytes": 4676,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "transfer",
+       "chainSha256": "85f1decbd58f0dfdddfe08a7763ceea836aeeefcc883d719e21541c805b21e24",
+       "chainBytes": 706,
+       "builtSha256": "651d0be16787b216a3d5a8939d495947c4da97e8ec905bbaf8b96de32214958b",
+       "builtBytes": 715,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "transfer_policy",
+       "chainSha256": "d9f717f2a633dec2a77483ae15224269c916c0f061bfdc257151cfb97cea083f",
+       "chainBytes": 2531,
+       "builtSha256": "006c751f7b7487a135c6c86dd84c3190920833d6ecaee62a1d6db36de8c5f40c",
+       "builtBytes": 2549,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "tx_context",
+       "chainSha256": "20e37849e4e6300975d2bc015d78cfd2b43ea4190ecd5db0b7311eaa100e5c8b",
+       "chainBytes": 380,
+       "builtSha256": "bdcecff4542a184adfe2c544a802703f1fddd27897e5265939f2a7b0bc47e872",
+       "builtBytes": 386,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "types",
+       "chainSha256": "c45291377b41cfbd2c8019bf4f596c991e3a58cda92f02f96b9d6ada1eb42033",
+       "chainBytes": 104,
+       "builtSha256": "feff7d755b970e8ec1257c5d6175e7e04e80d5ce81f7c447a580353da37bc753",
+       "builtBytes": 104,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "url",
+       "chainSha256": "87f10d5a71887c267e72eb8978d16e9e7d4eeb6b6797292e3e86e514725eff45",
+       "chainBytes": 298,
+       "builtSha256": "584767a41099acb6215a2064bffea5f648a830cd6e8cd6d6e376af5efceb4c5e",
+       "builtBytes": 302,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "vec_map",
+       "chainSha256": "f28ae8b38c5e733acca00ab7834aa7854bee661306c050b695c1344c5ba57269",
+       "chainBytes": 1720,
+       "builtSha256": "df4d7877810d675db46854649d6d72b447f185ee14edd0bc3a39e70a72683b8f",
+       "builtBytes": 1738,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "vec_set",
+       "chainSha256": "980dda177e3e1a4b1e8a757794fa8bf4defef2c5bbd82e6e3ce61f542fdc4e9e",
+       "chainBytes": 840,
+       "builtSha256": "603a2e6f6d8f7c59361916ad8149759baf8959a04b29543a1444225a2e773a85",
+       "builtBytes": 851,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "versioned",
+       "chainSha256": "f6835b22a16abfd5d7f45d6775590677969c3d0ee5cdcb529f951dff08e6bbc2",
+       "chainBytes": 766,
+       "builtSha256": "4a68e4b5bc7b75152b6275429d802fa11ad64d3a11db3751fbbe85566e4805a1",
+       "builtBytes": 773,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "zklogin_verified_id",
+       "chainSha256": "6c435521b962e63ea7ade73ec324e8eb0d90e94eae4025e19a331adaf8369239",
+       "chainBytes": 584,
+       "builtSha256": "d7f899df6b1977a8bd73546f046e18ce0c2690fd71af1429802a9d1273b131d3",
+       "builtBytes": 592,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "zklogin_verified_issuer",
+       "chainSha256": "fd9e2e559bd83fe3a644a1315911ff45291ea3922839fe12dbfc408225d0f534",
+       "chainBytes": 599,
+       "builtSha256": "60516bcec9f57920525482c6eab462a9a1aaec0c061037f6100b757bf08257d9",
+       "builtBytes": 604,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "env": {},
+      "ms": 815,
+      "exitCode": 0,
+      "signal": null,
+      "packageName": "Sui",
+      "modulesBuilt": 50,
+      "binaryVersions": [
+       7
+      ]
+     },
+     "dependencies": {
+      "local": [
+       {
+        "name": "MoveStdlib",
+        "path": "crates/sui-framework/packages/move-stdlib",
+        "files": [
+         {
+          "path": "Move.toml",
+          "size": 94,
+          "sha256": "3ff3771b6f639b5d249a1d55ef826b1f6d5cc7c85a69ced739af49e6b3caae71"
+         },
+         {
+          "path": "sources/address.move",
+          "size": 335,
+          "sha256": "191a03d32b6b554d20213e143718fd636374bef0cd36c850d6354f28a280e286"
+         },
+         {
+          "path": "sources/ascii.move",
+          "size": 3740,
+          "sha256": "6fc11a4d1b9dd5c1b5c6dfca8beab3ca4704572db49c353bc5cda0d783d45f83"
+         },
+         {
+          "path": "sources/bcs.move",
+          "size": 568,
+          "sha256": "4b5a435f07a285acee0907c2feae73476fa6f969d9a6c4cc96ec32a313ecbb16"
+         },
+         {
+          "path": "sources/bit_vector.move",
+          "size": 3777,
+          "sha256": "e2debf884d1c76059a0726729c916a6238ab97b2f52fc5981e2a3904a4163235"
+         },
+         {
+          "path": "sources/debug.move",
+          "size": 222,
+          "sha256": "3239ddd44051c4aba0fbb1ac07d935f498d0c96b5cb2d366912e3b08a0105338"
+         },
+         {
+          "path": "sources/fixed_point32.move",
+          "size": 5298,
+          "sha256": "c4e4c8a5c6045dbf961037be44651dd1c130fbb63423dbf53c0397051de8a6e7"
+         },
+         {
+          "path": "sources/hash.move",
+          "size": 395,
+          "sha256": "06bb886c89cc543ccc3dd1fcdd7169ccd01efa3ac8c9d4f80690a4eb4a165881"
+         },
+         {
+          "path": "sources/option.move",
+          "size": 5498,
+          "sha256": "9bdff141bbca77c502d7aef7aff89254a775b01364e2441af715e2ff580919b5"
+         },
+         {
+          "path": "sources/string.move",
+          "size": 3811,
+          "sha256": "80e4fec9a2a68acb5ce9c1c81532ad028326f573aa0bd1fe839c4bb54e6809ec"
+         },
+         {
+          "path": "sources/type_name.move",
+          "size": 4872,
+          "sha256": "e555ee39c3aae742c8bf23593f2363b63005cbb02b8e645467a838af0dd735d7"
+         },
+         {
+          "path": "sources/unit_test.move",
+          "size": 528,
+          "sha256": "620c5c84243575510806e3d45edaf3e52397985954bbe0bf3d759bb4c3bcbf2e"
+         },
+         {
+          "path": "sources/vector.move",
+          "size": 5220,
+          "sha256": "fd8f0f9ba6546096038190fbef9db6bd794f0c562175eb83e88b8fc960331ce6"
+         }
+        ]
+       }
+      ],
+      "git": [],
+      "unresolved": []
+     }
+    },
+    {
+     "profile": "v6",
+     "outcome": "mismatch",
+     "bundle": "discarded",
+     "counts": {
+      "onChain": 50,
+      "built": 50,
+      "byteEqual": 47,
+      "mismatch": 3,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "address",
+       "chainSha256": "a009045b28b0946d0f560f40c340d91b63d1b5b3ba604a828dfa11b46f15f61c",
+       "chainBytes": 765,
+       "builtSha256": "a009045b28b0946d0f560f40c340d91b63d1b5b3ba604a828dfa11b46f15f61c",
+       "builtBytes": 765,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "authenticator_state",
+       "chainSha256": "4db11eefb8dcaa027454991f2780169de71817d3dc7b161d943e18ae8dbbc09a",
+       "chainBytes": 3011,
+       "builtSha256": "45e996ac0cba6640bb68a4aaefaa357099e5b19b7a882564ed5dabd8bf8106a0",
+       "builtBytes": 3011,
+       "outcome": "mismatch",
+       "firstDifference": 26,
+       "displayable": false
+      },
+      {
+       "name": "bag",
+       "chainSha256": "cd4f73c2d4a9b6e61f0b98dd554792d7b4baf2c3877c17618e312b46d1a648fa",
+       "chainBytes": 748,
+       "builtSha256": "cd4f73c2d4a9b6e61f0b98dd554792d7b4baf2c3877c17618e312b46d1a648fa",
+       "builtBytes": 748,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "balance",
+       "chainSha256": "8f4359618f6a0e1f4b788f1d0a69f6be27799a6288994ea5af6e1c08dc8a74cf",
+       "chainBytes": 968,
+       "builtSha256": "8f4359618f6a0e1f4b788f1d0a69f6be27799a6288994ea5af6e1c08dc8a74cf",
+       "builtBytes": 968,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "bcs",
+       "chainSha256": "b88efc0181ee9e4449edcfda07b88eab4a2cfea110ba0326c86f4a77e2593ced",
+       "chainBytes": 2080,
+       "builtSha256": "b88efc0181ee9e4449edcfda07b88eab4a2cfea110ba0326c86f4a77e2593ced",
+       "builtBytes": 2080,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "bls12381",
+       "chainSha256": "3e22c65551133f333c4ed9db410e3d989c7ea3c54c57d6c8cc0eae36e8a22935",
+       "chainBytes": 3549,
+       "builtSha256": "3e22c65551133f333c4ed9db410e3d989c7ea3c54c57d6c8cc0eae36e8a22935",
+       "builtBytes": 3549,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "borrow",
+       "chainSha256": "5306b4d6d15652c8df99bf135afec7a344398d24574857794f40b71782a82ffc",
+       "chainBytes": 638,
+       "builtSha256": "5306b4d6d15652c8df99bf135afec7a344398d24574857794f40b71782a82ffc",
+       "builtBytes": 638,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "clock",
+       "chainSha256": "5464b1d1c7065a872f5cfdeb5d935f2ab55a91bc1a67d654956ef34bb337e95e",
+       "chainBytes": 418,
+       "builtSha256": "5464b1d1c7065a872f5cfdeb5d935f2ab55a91bc1a67d654956ef34bb337e95e",
+       "builtBytes": 418,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "coin",
+       "chainSha256": "cc12d5c74c55328b9cfe5f9d08f2569e29d1b459077fd24e4c230c12b44d258a",
+       "chainBytes": 2954,
+       "builtSha256": "cc12d5c74c55328b9cfe5f9d08f2569e29d1b459077fd24e4c230c12b44d258a",
+       "builtBytes": 2954,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "deny_list",
+       "chainSha256": "11fb2d9652b41b09028ec89ad8b4afc8059c34c6a7d3b486086ab045133cfcdd",
+       "chainBytes": 1377,
+       "builtSha256": "11fb2d9652b41b09028ec89ad8b4afc8059c34c6a7d3b486086ab045133cfcdd",
+       "builtBytes": 1377,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "display",
+       "chainSha256": "4e2d9b083ad85bd70f5e2ed6f9d849d51a02ac6c28a887b350ac8ad0ebae9465",
+       "chainBytes": 1382,
+       "builtSha256": "4e2d9b083ad85bd70f5e2ed6f9d849d51a02ac6c28a887b350ac8ad0ebae9465",
+       "builtBytes": 1382,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "dynamic_field",
+       "chainSha256": "1d8603a21069c8b39fa2c8d5523fbcac6f8c4760f4a45d852b05c37cf8c7a4c6",
+       "chainBytes": 1312,
+       "builtSha256": "1d8603a21069c8b39fa2c8d5523fbcac6f8c4760f4a45d852b05c37cf8c7a4c6",
+       "builtBytes": 1312,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "dynamic_object_field",
+       "chainSha256": "8cdad4ec544d11a5df506800618e926c90f9fc0ccc558bdfc052aebfe9844eaa",
+       "chainBytes": 985,
+       "builtSha256": "8cdad4ec544d11a5df506800618e926c90f9fc0ccc558bdfc052aebfe9844eaa",
+       "builtBytes": 985,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "ecdsa_k1",
+       "chainSha256": "db638d15418e010a134e35915fe9227aa9731254d9c43751e81cb329a08cb320",
+       "chainBytes": 222,
+       "builtSha256": "db638d15418e010a134e35915fe9227aa9731254d9c43751e81cb329a08cb320",
+       "builtBytes": 222,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "ecdsa_r1",
+       "chainSha256": "71e27ea942493f29038fe81b2964c86558ddc8bb2b3c6e34ca55c7a8633b3cf8",
+       "chainBytes": 180,
+       "builtSha256": "71e27ea942493f29038fe81b2964c86558ddc8bb2b3c6e34ca55c7a8633b3cf8",
+       "builtBytes": 180,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "ecvrf",
+       "chainSha256": "69e9d33d5587d007ac6500693443ac4f681b3d3cba436494ab0c5af592ee086f",
+       "chainBytes": 138,
+       "builtSha256": "69e9d33d5587d007ac6500693443ac4f681b3d3cba436494ab0c5af592ee086f",
+       "builtBytes": 138,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "ed25519",
+       "chainSha256": "1752995aab90814eeda9da107e6a5ee6d3394082effec074461ce6097e61839d",
+       "chainBytes": 106,
+       "builtSha256": "1752995aab90814eeda9da107e6a5ee6d3394082effec074461ce6097e61839d",
+       "builtBytes": 106,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "event",
+       "chainSha256": "5724b88b9469cf2245add11df091118dacfd6201920dea7a062af3b8d6c96d7f",
+       "chainBytes": 87,
+       "builtSha256": "5724b88b9469cf2245add11df091118dacfd6201920dea7a062af3b8d6c96d7f",
+       "builtBytes": 87,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "groth16",
+       "chainSha256": "c49f824dd0b6a7235996206f17511818592cb40286f4c223d12f4c0c71dd689c",
+       "chainBytes": 845,
+       "builtSha256": "c49f824dd0b6a7235996206f17511818592cb40286f4c223d12f4c0c71dd689c",
+       "builtBytes": 845,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "group_ops",
+       "chainSha256": "a1f0ac99c5f7b633fc316d8bc3e2493e07304d59e0d4c9fdcc023550e2caa683",
+       "chainBytes": 1297,
+       "builtSha256": "a1f0ac99c5f7b633fc316d8bc3e2493e07304d59e0d4c9fdcc023550e2caa683",
+       "builtBytes": 1297,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "hash",
+       "chainSha256": "23b0690bb4070992b0304e4c06df8f5ff7d29045da3d227f85df3987bb585c00",
+       "chainBytes": 113,
+       "builtSha256": "23b0690bb4070992b0304e4c06df8f5ff7d29045da3d227f85df3987bb585c00",
+       "builtBytes": 113,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "hex",
+       "chainSha256": "9e2c7b10f2e0de700735cfdb2467cab81372d29c207e2988d87e7be40131674a",
+       "chainBytes": 1324,
+       "builtSha256": "9e2c7b10f2e0de700735cfdb2467cab81372d29c207e2988d87e7be40131674a",
+       "builtBytes": 1324,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "hmac",
+       "chainSha256": "15f3198c5a67df8b679f0f63ed3982744d5ba582a2686b2e536e439325b30562",
+       "chainBytes": 100,
+       "builtSha256": "15f3198c5a67df8b679f0f63ed3982744d5ba582a2686b2e536e439325b30562",
+       "builtBytes": 100,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "kiosk",
+       "chainSha256": "951e054bfdae50d752c3f12fee964d2a1277f18829b3e26163e890a27b1e014f",
+       "chainBytes": 4360,
+       "builtSha256": "951e054bfdae50d752c3f12fee964d2a1277f18829b3e26163e890a27b1e014f",
+       "builtBytes": 4360,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "kiosk_extension",
+       "chainSha256": "927424880479c7406f300a924276c8c3c15072b7b367b453dadf449125c6b310",
+       "chainBytes": 1507,
+       "builtSha256": "927424880479c7406f300a924276c8c3c15072b7b367b453dadf449125c6b310",
+       "builtBytes": 1507,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "linked_table",
+       "chainSha256": "79b8aa8ae456af87fd4f25053712b98ee7efc6ab01ebb55d1c745cf52d3f6423",
+       "chainBytes": 1681,
+       "builtSha256": "79b8aa8ae456af87fd4f25053712b98ee7efc6ab01ebb55d1c745cf52d3f6423",
+       "builtBytes": 1681,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "math",
+       "chainSha256": "1b7a2c3bdcdc803ccaf7609e47c5f60b07e61ca5e5dd850a53d758200d06c0a7",
+       "chainBytes": 679,
+       "builtSha256": "1b7a2c3bdcdc803ccaf7609e47c5f60b07e61ca5e5dd850a53d758200d06c0a7",
+       "builtBytes": 679,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "object",
+       "chainSha256": "b2adfa5fb6a242268409911646aa42b7058ad0ab159358b287fb524823f46b1c",
+       "chainBytes": 1328,
+       "builtSha256": "b2adfa5fb6a242268409911646aa42b7058ad0ab159358b287fb524823f46b1c",
+       "builtBytes": 1328,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "object_bag",
+       "chainSha256": "1de404bb866c8f12bab3bd63bb889b3cadc546e2de3bccc959438d68748e0f38",
+       "chainBytes": 873,
+       "builtSha256": "1de404bb866c8f12bab3bd63bb889b3cadc546e2de3bccc959438d68748e0f38",
+       "builtBytes": 873,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "object_table",
+       "chainSha256": "6363acad53f8a25e654009159f039198a7116d747571c795167f76c3033d5222",
+       "chainBytes": 863,
+       "builtSha256": "6363acad53f8a25e654009159f039198a7116d747571c795167f76c3033d5222",
+       "builtBytes": 863,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "package",
+       "chainSha256": "6f613936dd488534faa65ba1ee0b98806a8e2ada59f5f9b72fee2477f37e520a",
+       "chainBytes": 1809,
+       "builtSha256": "6f613936dd488534faa65ba1ee0b98806a8e2ada59f5f9b72fee2477f37e520a",
+       "builtBytes": 1809,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "pay",
+       "chainSha256": "69434d2cca3c3cddbc4fcc999b693913d049b0bd0ee531cf715cf589b689d4b4",
+       "chainBytes": 835,
+       "builtSha256": "69434d2cca3c3cddbc4fcc999b693913d049b0bd0ee531cf715cf589b689d4b4",
+       "builtBytes": 835,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "poseidon",
+       "chainSha256": "c4a453aaba9b1924408e7655cc8ba332725428c6ba7debf04c7a4f574a796ffd",
+       "chainBytes": 406,
+       "builtSha256": "c4a453aaba9b1924408e7655cc8ba332725428c6ba7debf04c7a4f574a796ffd",
+       "builtBytes": 406,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "priority_queue",
+       "chainSha256": "cade2706c6197dd87ef76f2903bdcd0026244641a9af8de57471b7d84b4811b6",
+       "chainBytes": 1360,
+       "builtSha256": "c875716862462a95c6d5930a30395f7d07b6aaaf3800fa2d70fcf04fdbdc1a28",
+       "builtBytes": 1342,
+       "outcome": "mismatch",
+       "firstDifference": 23,
+       "displayable": false
+      },
+      {
+       "name": "prover",
+       "chainSha256": "76c735b3b08af731c8223abdac0fd7ffda36accf2819749c50a943e8980e2c52",
+       "chainBytes": 60,
+       "builtSha256": "76c735b3b08af731c8223abdac0fd7ffda36accf2819749c50a943e8980e2c52",
+       "builtBytes": 60,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "random",
+       "chainSha256": "f501113483a5241189c2065defea414685c2caa627b0671a2c14cb68dba0c9cc",
+       "chainBytes": 1124,
+       "builtSha256": "8bbe4dc007ea2e7ffebd2364ee8b43896c889c14daabe455411cc1d360c3dcff",
+       "builtBytes": 1109,
+       "outcome": "mismatch",
+       "firstDifference": 23,
+       "displayable": false
+      },
+      {
+       "name": "sui",
+       "chainSha256": "9d7eabd54e2cd424cede514143eb32ef9b5ef14d598f66065eaa839ca2f8f246",
+       "chainBytes": 856,
+       "builtSha256": "9d7eabd54e2cd424cede514143eb32ef9b5ef14d598f66065eaa839ca2f8f246",
+       "builtBytes": 856,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "table",
+       "chainSha256": "2f9ececc6f7f5badaa6d11cfc5b54872bbd59fcee3dcf9d8f81ae16f949f4e7c",
+       "chainBytes": 770,
+       "builtSha256": "2f9ececc6f7f5badaa6d11cfc5b54872bbd59fcee3dcf9d8f81ae16f949f4e7c",
+       "builtBytes": 770,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "table_vec",
+       "chainSha256": "4fda29f216e33ae37663821adef1609fd640e1dc2230a6eab81558e0b7b8e6f4",
+       "chainBytes": 1048,
+       "builtSha256": "4fda29f216e33ae37663821adef1609fd640e1dc2230a6eab81558e0b7b8e6f4",
+       "builtBytes": 1048,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "token",
+       "chainSha256": "4f0c12cdd939fa522c3baf4893c10a1ffea2f4145fb62362356924235dd4e237",
+       "chainBytes": 4631,
+       "builtSha256": "4f0c12cdd939fa522c3baf4893c10a1ffea2f4145fb62362356924235dd4e237",
+       "builtBytes": 4631,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "transfer",
+       "chainSha256": "85f1decbd58f0dfdddfe08a7763ceea836aeeefcc883d719e21541c805b21e24",
+       "chainBytes": 706,
+       "builtSha256": "85f1decbd58f0dfdddfe08a7763ceea836aeeefcc883d719e21541c805b21e24",
+       "builtBytes": 706,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "transfer_policy",
+       "chainSha256": "d9f717f2a633dec2a77483ae15224269c916c0f061bfdc257151cfb97cea083f",
+       "chainBytes": 2531,
+       "builtSha256": "d9f717f2a633dec2a77483ae15224269c916c0f061bfdc257151cfb97cea083f",
+       "builtBytes": 2531,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "tx_context",
+       "chainSha256": "20e37849e4e6300975d2bc015d78cfd2b43ea4190ecd5db0b7311eaa100e5c8b",
+       "chainBytes": 380,
+       "builtSha256": "20e37849e4e6300975d2bc015d78cfd2b43ea4190ecd5db0b7311eaa100e5c8b",
+       "builtBytes": 380,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "types",
+       "chainSha256": "c45291377b41cfbd2c8019bf4f596c991e3a58cda92f02f96b9d6ada1eb42033",
+       "chainBytes": 104,
+       "builtSha256": "c45291377b41cfbd2c8019bf4f596c991e3a58cda92f02f96b9d6ada1eb42033",
+       "builtBytes": 104,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "url",
+       "chainSha256": "87f10d5a71887c267e72eb8978d16e9e7d4eeb6b6797292e3e86e514725eff45",
+       "chainBytes": 298,
+       "builtSha256": "87f10d5a71887c267e72eb8978d16e9e7d4eeb6b6797292e3e86e514725eff45",
+       "builtBytes": 298,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "vec_map",
+       "chainSha256": "f28ae8b38c5e733acca00ab7834aa7854bee661306c050b695c1344c5ba57269",
+       "chainBytes": 1720,
+       "builtSha256": "f28ae8b38c5e733acca00ab7834aa7854bee661306c050b695c1344c5ba57269",
+       "builtBytes": 1720,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "vec_set",
+       "chainSha256": "980dda177e3e1a4b1e8a757794fa8bf4defef2c5bbd82e6e3ce61f542fdc4e9e",
+       "chainBytes": 840,
+       "builtSha256": "980dda177e3e1a4b1e8a757794fa8bf4defef2c5bbd82e6e3ce61f542fdc4e9e",
+       "builtBytes": 840,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "versioned",
+       "chainSha256": "f6835b22a16abfd5d7f45d6775590677969c3d0ee5cdcb529f951dff08e6bbc2",
+       "chainBytes": 766,
+       "builtSha256": "f6835b22a16abfd5d7f45d6775590677969c3d0ee5cdcb529f951dff08e6bbc2",
+       "builtBytes": 766,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "zklogin_verified_id",
+       "chainSha256": "6c435521b962e63ea7ade73ec324e8eb0d90e94eae4025e19a331adaf8369239",
+       "chainBytes": 584,
+       "builtSha256": "6c435521b962e63ea7ade73ec324e8eb0d90e94eae4025e19a331adaf8369239",
+       "builtBytes": 584,
+       "outcome": "verified",
+       "displayable": false
+      },
+      {
+       "name": "zklogin_verified_issuer",
+       "chainSha256": "fd9e2e559bd83fe3a644a1315911ff45291ea3922839fe12dbfc408225d0f534",
+       "chainBytes": 599,
+       "builtSha256": "fd9e2e559bd83fe3a644a1315911ff45291ea3922839fe12dbfc408225d0f534",
+       "builtBytes": 599,
+       "outcome": "verified",
+       "displayable": false
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "env": {
+       "MOVE_BYTECODE_VERSION": "6"
+      },
+      "ms": 483,
+      "exitCode": 0,
+      "signal": null,
+      "packageName": "Sui",
+      "modulesBuilt": 50,
+      "binaryVersions": [
+       6
+      ]
+     },
+     "dependencies": {
+      "local": [
+       {
+        "name": "MoveStdlib",
+        "path": "crates/sui-framework/packages/move-stdlib",
+        "files": [
+         {
+          "path": "Move.toml",
+          "size": 94,
+          "sha256": "3ff3771b6f639b5d249a1d55ef826b1f6d5cc7c85a69ced739af49e6b3caae71"
+         },
+         {
+          "path": "sources/address.move",
+          "size": 335,
+          "sha256": "191a03d32b6b554d20213e143718fd636374bef0cd36c850d6354f28a280e286"
+         },
+         {
+          "path": "sources/ascii.move",
+          "size": 3740,
+          "sha256": "6fc11a4d1b9dd5c1b5c6dfca8beab3ca4704572db49c353bc5cda0d783d45f83"
+         },
+         {
+          "path": "sources/bcs.move",
+          "size": 568,
+          "sha256": "4b5a435f07a285acee0907c2feae73476fa6f969d9a6c4cc96ec32a313ecbb16"
+         },
+         {
+          "path": "sources/bit_vector.move",
+          "size": 3777,
+          "sha256": "e2debf884d1c76059a0726729c916a6238ab97b2f52fc5981e2a3904a4163235"
+         },
+         {
+          "path": "sources/debug.move",
+          "size": 222,
+          "sha256": "3239ddd44051c4aba0fbb1ac07d935f498d0c96b5cb2d366912e3b08a0105338"
+         },
+         {
+          "path": "sources/fixed_point32.move",
+          "size": 5298,
+          "sha256": "c4e4c8a5c6045dbf961037be44651dd1c130fbb63423dbf53c0397051de8a6e7"
+         },
+         {
+          "path": "sources/hash.move",
+          "size": 395,
+          "sha256": "06bb886c89cc543ccc3dd1fcdd7169ccd01efa3ac8c9d4f80690a4eb4a165881"
+         },
+         {
+          "path": "sources/option.move",
+          "size": 5498,
+          "sha256": "9bdff141bbca77c502d7aef7aff89254a775b01364e2441af715e2ff580919b5"
+         },
+         {
+          "path": "sources/string.move",
+          "size": 3811,
+          "sha256": "80e4fec9a2a68acb5ce9c1c81532ad028326f573aa0bd1fe839c4bb54e6809ec"
+         },
+         {
+          "path": "sources/type_name.move",
+          "size": 4872,
+          "sha256": "e555ee39c3aae742c8bf23593f2363b63005cbb02b8e645467a838af0dd735d7"
+         },
+         {
+          "path": "sources/unit_test.move",
+          "size": 528,
+          "sha256": "620c5c84243575510806e3d45edaf3e52397985954bbe0bf3d759bb4c3bcbf2e"
+         },
+         {
+          "path": "sources/vector.move",
+          "size": 5220,
+          "sha256": "fd8f0f9ba6546096038190fbef9db6bd794f0c562175eb83e88b8fc960331ce6"
+         }
+        ]
+       }
+      ],
+      "git": [],
+      "unresolved": []
+     }
+    }
+   ],
+   "matchedProfile": null,
+   "classification": "not-reproduced-compiler-era",
+   "outcome": "mismatch",
+   "bundle": "discarded",
+   "compiler": "sui 1.81.1-e04cf9aa915c",
+   "measuredAt": "2026-12-18T23:04:00.950Z",
+   "run": {
+    "wallSeconds": 1.5,
+    "memoryPeakBytes": 93601792
+   }
+  },
+  {
+   "storageId": "0x0000000000000000000000000000000000000000000000000000000000000001",
+   "originalId": "0x0000000000000000000000000000000000000000000000000000000000000001",
+   "version": 25,
+   "system": true,
+   "provider": "framework-snapshot",
+   "protocolVersion": 138,
+   "source": {
+    "repository": "https://github.com/MystenLabs/sui",
+    "commit": "83f11dc85d5695a57894329b005b78d75f9bb059",
+    "path": "crates/sui-framework/packages/move-stdlib"
+   },
+   "attempts": [
+    {
+     "profile": "default",
+     "outcome": "verified",
+     "bundle": "verified",
+     "counts": {
+      "onChain": 22,
+      "built": 22,
+      "byteEqual": 22,
+      "mismatch": 0,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "address",
+       "chainSha256": "4fb64fc8b8495a4cda67c168e53af181bdd434eb1a9b0d97f43bd6f4d10f23d6",
+       "chainBytes": 102,
+       "builtSha256": "4fb64fc8b8495a4cda67c168e53af181bdd434eb1a9b0d97f43bd6f4d10f23d6",
+       "builtBytes": 102,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "ascii",
+       "chainSha256": "ad6a8d4d8f72bfb5667119fb6566b035ed6783607e016292233b83ac91747133",
+       "chainBytes": 1867,
+       "builtSha256": "ad6a8d4d8f72bfb5667119fb6566b035ed6783607e016292233b83ac91747133",
+       "builtBytes": 1867,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "bcs",
+       "chainSha256": "9ecc5a8acb7fd9c8e4a1a79cf94e2de6c4645cf2ff9242bc0d29b85377e7e78a",
+       "chainBytes": 92,
+       "builtSha256": "9ecc5a8acb7fd9c8e4a1a79cf94e2de6c4645cf2ff9242bc0d29b85377e7e78a",
+       "builtBytes": 92,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "bit_vector",
+       "chainSha256": "ae97e40361d4139fafc3f22a78fca10fb4723c8b60c6f95fb1f58b2f8bf47ea0",
+       "chainBytes": 805,
+       "builtSha256": "ae97e40361d4139fafc3f22a78fca10fb4723c8b60c6f95fb1f58b2f8bf47ea0",
+       "builtBytes": 805,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "bool",
+       "chainSha256": "d162bce0817901b3299e9ee792fbd3cbb626ce65e56db7f4e6f31e7f2415758b",
+       "chainBytes": 58,
+       "builtSha256": "d162bce0817901b3299e9ee792fbd3cbb626ce65e56db7f4e6f31e7f2415758b",
+       "builtBytes": 58,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "debug",
+       "chainSha256": "4b0abcacd7d76ed4c61ab0d58a27af272318b36222ac7c73c4b85eadcc625003",
+       "chainBytes": 116,
+       "builtSha256": "4b0abcacd7d76ed4c61ab0d58a27af272318b36222ac7c73c4b85eadcc625003",
+       "builtBytes": 116,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "fixed_point32",
+       "chainSha256": "fb62e8fdeb04ac55ab5f32b6e40752552aabe4331ff56219f6eb9fd10107339e",
+       "chainBytes": 604,
+       "builtSha256": "fb62e8fdeb04ac55ab5f32b6e40752552aabe4331ff56219f6eb9fd10107339e",
+       "builtBytes": 604,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "hash",
+       "chainSha256": "8870240ebb077777c7286f201c96e4c7007b5ec8ff9c6483f768e144ee27308c",
+       "chainBytes": 106,
+       "builtSha256": "8870240ebb077777c7286f201c96e4c7007b5ec8ff9c6483f768e144ee27308c",
+       "builtBytes": 106,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "internal",
+       "chainSha256": "9de06b9f220247ae6de25e20b7081863d2eb40bd933032b8dff3128b779c0ddb",
+       "chainBytes": 146,
+       "builtSha256": "9de06b9f220247ae6de25e20b7081863d2eb40bd933032b8dff3128b779c0ddb",
+       "builtBytes": 146,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "macros",
+       "chainSha256": "9096231f12a248d5f67bcdfe0580fbe24d32400a9d54c0dd4f0c5106b4ef9b92",
+       "chainBytes": 120,
+       "builtSha256": "9096231f12a248d5f67bcdfe0580fbe24d32400a9d54c0dd4f0c5106b4ef9b92",
+       "builtBytes": 120,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "option",
+       "chainSha256": "e4f7cd660bf588b2cfea4ece60a40bf66a48f2e153ce852220ef9ce2bf03db34",
+       "chainBytes": 1142,
+       "builtSha256": "e4f7cd660bf588b2cfea4ece60a40bf66a48f2e153ce852220ef9ce2bf03db34",
+       "builtBytes": 1142,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "string",
+       "chainSha256": "188abc8147a8f37f24ebeda635f15b6d2bd008bc0d1902ca157f44c23cdffbd7",
+       "chainBytes": 1079,
+       "builtSha256": "188abc8147a8f37f24ebeda635f15b6d2bd008bc0d1902ca157f44c23cdffbd7",
+       "builtBytes": 1079,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "type_name",
+       "chainSha256": "0d6722ce0f17c6b75031f7121d3a704140284b796269edcd02c224d87e25c33a",
+       "chainBytes": 1639,
+       "builtSha256": "0d6722ce0f17c6b75031f7121d3a704140284b796269edcd02c224d87e25c33a",
+       "builtBytes": 1639,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "u128",
+       "chainSha256": "aa79aac8afd1f64ca60e500d9e5235c4250da2167db102af1f5a4cec8ae3d2a4",
+       "chainBytes": 2627,
+       "builtSha256": "aa79aac8afd1f64ca60e500d9e5235c4250da2167db102af1f5a4cec8ae3d2a4",
+       "builtBytes": 2627,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "u16",
+       "chainSha256": "b216b3e29fd4e35aa60febbc6b0552da18c0e8871e8a1b77329083b51ba9c329",
+       "chainBytes": 1904,
+       "builtSha256": "b216b3e29fd4e35aa60febbc6b0552da18c0e8871e8a1b77329083b51ba9c329",
+       "builtBytes": 1904,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "u256",
+       "chainSha256": "97881d6bc1abeecb3c5feb5c4be71319cb7508707a144e9473525b3bfbb0c73a",
+       "chainBytes": 2617,
+       "builtSha256": "97881d6bc1abeecb3c5feb5c4be71319cb7508707a144e9473525b3bfbb0c73a",
+       "builtBytes": 2617,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "u32",
+       "chainSha256": "371bbd7e5309b8eadca96183b96afaa341e4498aee0f6a76b0399f0d0dfdfb21",
+       "chainBytes": 2042,
+       "builtSha256": "371bbd7e5309b8eadca96183b96afaa341e4498aee0f6a76b0399f0d0dfdfb21",
+       "builtBytes": 2042,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "u64",
+       "chainSha256": "e97fa231ee3b83da978d378cb44dfac51ecd861941e1156f98b21eac3b7480eb",
+       "chainBytes": 2256,
+       "builtSha256": "e97fa231ee3b83da978d378cb44dfac51ecd861941e1156f98b21eac3b7480eb",
+       "builtBytes": 2256,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "u8",
+       "chainSha256": "a55cec655fbad8e01b9aa6af508ecadbc856befef6465241ded389a1576b11fb",
+       "chainBytes": 1788,
+       "builtSha256": "a55cec655fbad8e01b9aa6af508ecadbc856befef6465241ded389a1576b11fb",
+       "builtBytes": 1788,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "uq32_32",
+       "chainSha256": "e92321d33c381c6fa15e38b1a1f2b609f35594467897df19f9a82a2d47d35671",
+       "chainBytes": 1248,
+       "builtSha256": "e92321d33c381c6fa15e38b1a1f2b609f35594467897df19f9a82a2d47d35671",
+       "builtBytes": 1248,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "uq64_64",
+       "chainSha256": "b88eee6fce6d40ccc3ec84193780ab35f40f5d161767a21545f58f9d1c69b5b7",
+       "chainBytes": 1352,
+       "builtSha256": "b88eee6fce6d40ccc3ec84193780ab35f40f5d161767a21545f58f9d1c69b5b7",
+       "builtBytes": 1352,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "vector",
+       "chainSha256": "b5d1c80c0c09ec17c38086452434a213f7e8663c8acc9a1917c5997944edaa2c",
+       "chainBytes": 1541,
+       "builtSha256": "b5d1c80c0c09ec17c38086452434a213f7e8663c8acc9a1917c5997944edaa2c",
+       "builtBytes": 1541,
+       "outcome": "verified",
+       "displayable": true
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "ms": 327,
+      "exitCode": 0,
+      "signal": null,
+      "packageName": "MoveStdlib",
+      "modulesBuilt": 22,
+      "env": {}
+     },
+     "dependencies": {
+      "local": [],
+      "git": [],
+      "unresolved": []
+     }
+    }
+   ],
+   "matchedProfile": "default",
+   "classification": "verified",
+   "outcome": "verified",
+   "bundle": "verified",
+   "compiler": "sui 1.81.1-e04cf9aa915c",
+   "measuredAt": "2026-12-18T22:48:54.247Z",
+   "run": {
+    "wallSeconds": 0.4,
+    "memoryPeakBytes": 80646144
+   }
+  },
+  {
+   "storageId": "0x0000000000000000000000000000000000000000000000000000000000000002",
+   "originalId": "0x0000000000000000000000000000000000000000000000000000000000000002",
+   "version": 60,
+   "system": true,
+   "provider": "framework-snapshot",
+   "protocolVersion": 138,
+   "source": {
+    "repository": "https://github.com/MystenLabs/sui",
+    "commit": "83f11dc85d5695a57894329b005b78d75f9bb059",
+    "path": "crates/sui-framework/packages/sui-framework"
+   },
+   "attempts": [
+    {
+     "profile": "default",
+     "outcome": "verified",
+     "bundle": "verified",
+     "counts": {
+      "onChain": 68,
+      "built": 68,
+      "byteEqual": 68,
+      "mismatch": 0,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "accumulator",
+       "chainSha256": "4ded06caf12e84a0e73e803e34a8819d796350305cc6000f85a6b05b50196263",
+       "chainBytes": 1464,
+       "builtSha256": "4ded06caf12e84a0e73e803e34a8819d796350305cc6000f85a6b05b50196263",
+       "builtBytes": 1464,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "accumulator_metadata",
+       "chainSha256": "d3967229d5116b48f3689c3fa2536acaf5e047e35d2bca5a593588685dd85931",
+       "chainBytes": 727,
+       "builtSha256": "d3967229d5116b48f3689c3fa2536acaf5e047e35d2bca5a593588685dd85931",
+       "builtBytes": 727,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "accumulator_settlement",
+       "chainSha256": "cb830dfb9eb0746eb5a662dc6ba4f8f8ee19172cf569b1cca00a1e931d4fe220",
+       "chainBytes": 1615,
+       "builtSha256": "cb830dfb9eb0746eb5a662dc6ba4f8f8ee19172cf569b1cca00a1e931d4fe220",
+       "builtBytes": 1615,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "address",
+       "chainSha256": "5c98f2e0b31c272aa9425c9abb81a202689d36e661f6955b4f7bf13e0fd2b271",
+       "chainBytes": 770,
+       "builtSha256": "5c98f2e0b31c272aa9425c9abb81a202689d36e661f6955b4f7bf13e0fd2b271",
+       "builtBytes": 770,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "address_alias",
+       "chainSha256": "f49ba075669798f869b5c636ca2769a946341db4c2b470998325b327ba69c4c8",
+       "chainBytes": 1394,
+       "builtSha256": "f49ba075669798f869b5c636ca2769a946341db4c2b470998325b327ba69c4c8",
+       "builtBytes": 1394,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "allowance",
+       "chainSha256": "c6d5da6a8b01fd154b3afa2c24ea85bee1db2f0607bffa068d5c70bd6c1c1cc3",
+       "chainBytes": 6434,
+       "builtSha256": "c6d5da6a8b01fd154b3afa2c24ea85bee1db2f0607bffa068d5c70bd6c1c1cc3",
+       "builtBytes": 6434,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "authenticator_state",
+       "chainSha256": "dc13fe235317916a477e3af755b9c74f04a8b7b39e0e9401fef8dd78668f07e8",
+       "chainBytes": 3013,
+       "builtSha256": "dc13fe235317916a477e3af755b9c74f04a8b7b39e0e9401fef8dd78668f07e8",
+       "builtBytes": 3013,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "bag",
+       "chainSha256": "910bd713e504c978ce772d7f740ffc5585ccdbe9015a2f3dc92e7d4a55109e3a",
+       "chainBytes": 757,
+       "builtSha256": "910bd713e504c978ce772d7f740ffc5585ccdbe9015a2f3dc92e7d4a55109e3a",
+       "builtBytes": 757,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "balance",
+       "chainSha256": "1df1564c974d75017784511221fadf9aa41d32c719df7d962a752686efdb6674",
+       "chainBytes": 1834,
+       "builtSha256": "1df1564c974d75017784511221fadf9aa41d32c719df7d962a752686efdb6674",
+       "builtBytes": 1834,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "bcs",
+       "chainSha256": "f13721ae091740e6ddc9c5a39aaa2a1e64c73b7a64bdd4c36fb16134015f2866",
+       "chainBytes": 3267,
+       "builtSha256": "f13721ae091740e6ddc9c5a39aaa2a1e64c73b7a64bdd4c36fb16134015f2866",
+       "builtBytes": 3267,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "bls12381",
+       "chainSha256": "2b27f8161de764656a04290b8e760fc6a3661172d79bfba2eaa34cf88311e990",
+       "chainBytes": 3792,
+       "builtSha256": "2b27f8161de764656a04290b8e760fc6a3661172d79bfba2eaa34cf88311e990",
+       "builtBytes": 3792,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "borrow",
+       "chainSha256": "c6f3dfc309095e93d5c8b6864d0c1ac624b52ad31b2034bbdd51d27333b35fde",
+       "chainBytes": 643,
+       "builtSha256": "c6f3dfc309095e93d5c8b6864d0c1ac624b52ad31b2034bbdd51d27333b35fde",
+       "builtBytes": 643,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "clock",
+       "chainSha256": "869f7f013af0cea852f70bd4a729a09b25a83fd1284e40c7919844eb2f73d634",
+       "chainBytes": 421,
+       "builtSha256": "869f7f013af0cea852f70bd4a729a09b25a83fd1284e40c7919844eb2f73d634",
+       "builtBytes": 421,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "coin",
+       "chainSha256": "e4e580a50b7a14edda7346e78e0fe38bd22ffce4a1b6b330c2942fc9a11f8478",
+       "chainBytes": 4800,
+       "builtSha256": "e4e580a50b7a14edda7346e78e0fe38bd22ffce4a1b6b330c2942fc9a11f8478",
+       "builtBytes": 4800,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "coin_registry",
+       "chainSha256": "636dd724dce93749a717a833921d41aba3bbe92aa9c36b94828795b7f6d1d9e4",
+       "chainBytes": 7803,
+       "builtSha256": "636dd724dce93749a717a833921d41aba3bbe92aa9c36b94828795b7f6d1d9e4",
+       "builtBytes": 7803,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "config",
+       "chainSha256": "f9e7bb1f7a5e854c48629d5bb5830b7cb82b261a0328a7dc63db4ba3f0ba494c",
+       "chainBytes": 1978,
+       "builtSha256": "f9e7bb1f7a5e854c48629d5bb5830b7cb82b261a0328a7dc63db4ba3f0ba494c",
+       "builtBytes": 1978,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "deny_list",
+       "chainSha256": "930a026b1113fc8d5a765bd0d5b0cbe285456c757b4c46bf576d42ee9133a805",
+       "chainBytes": 4835,
+       "builtSha256": "930a026b1113fc8d5a765bd0d5b0cbe285456c757b4c46bf576d42ee9133a805",
+       "builtBytes": 4835,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "derived_object",
+       "chainSha256": "6e489b2e5e78c993516ce2abf6e545d185dab66b7879bdfee9d119c765424ecc",
+       "chainBytes": 682,
+       "builtSha256": "6e489b2e5e78c993516ce2abf6e545d185dab66b7879bdfee9d119c765424ecc",
+       "builtBytes": 682,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "display",
+       "chainSha256": "d3dad813c358716fc21fc8b58504f86993a6782ec0cc499fc72adba9f482ca0d",
+       "chainBytes": 1673,
+       "builtSha256": "d3dad813c358716fc21fc8b58504f86993a6782ec0cc499fc72adba9f482ca0d",
+       "builtBytes": 1673,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "display_registry",
+       "chainSha256": "8f332cf20c57a917fbbdfe438bf4deaee1b612b0b2ecf3fd0b46d4502c8a42d6",
+       "chainBytes": 2716,
+       "builtSha256": "8f332cf20c57a917fbbdfe438bf4deaee1b612b0b2ecf3fd0b46d4502c8a42d6",
+       "builtBytes": 2716,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "dynamic_field",
+       "chainSha256": "14a99a28d71df2fc8648a5a7b05447c98672153c58dbd4f4a0d14d60388c8bcd",
+       "chainBytes": 1479,
+       "builtSha256": "14a99a28d71df2fc8648a5a7b05447c98672153c58dbd4f4a0d14d60388c8bcd",
+       "builtBytes": 1479,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "dynamic_object_field",
+       "chainSha256": "9e62f4e2ce11319465781aac32ec33c786f18c765affc0fa05e71956535824ca",
+       "chainBytes": 1552,
+       "builtSha256": "9e62f4e2ce11319465781aac32ec33c786f18c765affc0fa05e71956535824ca",
+       "builtBytes": 1552,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "ecdsa_k1",
+       "chainSha256": "ea6bdd087718375d558b0080bd0749c323cc6f37a09a2764f927f2b773c59180",
+       "chainBytes": 222,
+       "builtSha256": "ea6bdd087718375d558b0080bd0749c323cc6f37a09a2764f927f2b773c59180",
+       "builtBytes": 222,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "ecdsa_r1",
+       "chainSha256": "6fbd3ccf29555008ac994bae52add21a298b1a031e26799d29f3dc1c3c8893b0",
+       "chainBytes": 180,
+       "builtSha256": "6fbd3ccf29555008ac994bae52add21a298b1a031e26799d29f3dc1c3c8893b0",
+       "builtBytes": 180,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "ecvrf",
+       "chainSha256": "daf5db79f81fe5c1279a124caa8be6746d23932575765bd0d2798c89ad493838",
+       "chainBytes": 138,
+       "builtSha256": "daf5db79f81fe5c1279a124caa8be6746d23932575765bd0d2798c89ad493838",
+       "builtBytes": 138,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "ed25519",
+       "chainSha256": "cfbe29c77b1b8cbe5db5f66979d2855d1ab8800603ece8dcd54669ecf06f5b9c",
+       "chainBytes": 106,
+       "builtSha256": "cfbe29c77b1b8cbe5db5f66979d2855d1ab8800603ece8dcd54669ecf06f5b9c",
+       "builtBytes": 106,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "event",
+       "chainSha256": "00810b5866d27215fd11e6ea3349d932e49cc266d663efd6aa5e084bed8a599c",
+       "chainBytes": 346,
+       "builtSha256": "00810b5866d27215fd11e6ea3349d932e49cc266d663efd6aa5e084bed8a599c",
+       "builtBytes": 346,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "forwarding_address",
+       "chainSha256": "9b92045d7e9c8b423a849933c93817bdbba2a9616a0cd20f6ab2d71457688908",
+       "chainBytes": 439,
+       "builtSha256": "9b92045d7e9c8b423a849933c93817bdbba2a9616a0cd20f6ab2d71457688908",
+       "builtBytes": 439,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "funds_accumulator",
+       "chainSha256": "735e317ba53b94f310b958699cdd21b17025b68cf5d9c194a838074a7aca1044",
+       "chainBytes": 1361,
+       "builtSha256": "735e317ba53b94f310b958699cdd21b17025b68cf5d9c194a838074a7aca1044",
+       "builtBytes": 1361,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "groth16",
+       "chainSha256": "5549bed59d3b98de3932a935b3e8dfbce06505d8a369ca54b5b358f815fc9b0c",
+       "chainBytes": 910,
+       "builtSha256": "5549bed59d3b98de3932a935b3e8dfbce06505d8a369ca54b5b358f815fc9b0c",
+       "builtBytes": 910,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "group_ops",
+       "chainSha256": "64522af09d6bb9cbed6beed3dbd1a291f5be7ab358e7e2931937527c188995b5",
+       "chainBytes": 1620,
+       "builtSha256": "64522af09d6bb9cbed6beed3dbd1a291f5be7ab358e7e2931937527c188995b5",
+       "builtBytes": 1620,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "hash",
+       "chainSha256": "b2453502dc8b5924c8f78198e18b9259b80990372a19e89a44a8c4db2eaf6639",
+       "chainBytes": 113,
+       "builtSha256": "b2453502dc8b5924c8f78198e18b9259b80990372a19e89a44a8c4db2eaf6639",
+       "builtBytes": 113,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "hex",
+       "chainSha256": "61a8f671942f2d4c96bfa797e0826eeadb2f4ed8bee13c4a9f1fafb067a28903",
+       "chainBytes": 1325,
+       "builtSha256": "61a8f671942f2d4c96bfa797e0826eeadb2f4ed8bee13c4a9f1fafb067a28903",
+       "builtBytes": 1325,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "hmac",
+       "chainSha256": "5700c8553134ca045057c0c0fdbf175abe560557fa2351029851532af83f6e6c",
+       "chainBytes": 100,
+       "builtSha256": "5700c8553134ca045057c0c0fdbf175abe560557fa2351029851532af83f6e6c",
+       "builtBytes": 100,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "kiosk",
+       "chainSha256": "976d0875a6d089cc370689da34c916fa7132a6368b634059fa3149d2b35f3705",
+       "chainBytes": 4327,
+       "builtSha256": "976d0875a6d089cc370689da34c916fa7132a6368b634059fa3149d2b35f3705",
+       "builtBytes": 4327,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "kiosk_extension",
+       "chainSha256": "276afbf51157bdafa497e186c529ab18133c93c1a4d2c36615b9d0fc2f2a933f",
+       "chainBytes": 1520,
+       "builtSha256": "276afbf51157bdafa497e186c529ab18133c93c1a4d2c36615b9d0fc2f2a933f",
+       "builtBytes": 1520,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "linked_table",
+       "chainSha256": "9ce848b6037d6d12251e4196009419723ed21a778cfbe2c4636f5774586aed34",
+       "chainBytes": 2112,
+       "builtSha256": "9ce848b6037d6d12251e4196009419723ed21a778cfbe2c4636f5774586aed34",
+       "builtBytes": 2112,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "math",
+       "chainSha256": "af30b6982e79f90e970fd65a192acfb75d42d1b213c0d7683a21d9620ed786e0",
+       "chainBytes": 350,
+       "builtSha256": "af30b6982e79f90e970fd65a192acfb75d42d1b213c0d7683a21d9620ed786e0",
+       "builtBytes": 350,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "nitro_attestation",
+       "chainSha256": "d01dc66a6d34e42ab171d507e7b6a60e3070386fabf9ed75c9d71c6c75f1c110",
+       "chainBytes": 691,
+       "builtSha256": "d01dc66a6d34e42ab171d507e7b6a60e3070386fabf9ed75c9d71c6c75f1c110",
+       "builtBytes": 691,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "object",
+       "chainSha256": "34452a7325790136cc94da6a541f0bc1ca6bfb7aa6befe394ef0d7dfaca92e0f",
+       "chainBytes": 2017,
+       "builtSha256": "34452a7325790136cc94da6a541f0bc1ca6bfb7aa6befe394ef0d7dfaca92e0f",
+       "builtBytes": 2017,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "object_bag",
+       "chainSha256": "adcd29f7d05deb3ccfdafd8bad73fd19eedba915ace40f299202843cabf379db",
+       "chainBytes": 883,
+       "builtSha256": "adcd29f7d05deb3ccfdafd8bad73fd19eedba915ace40f299202843cabf379db",
+       "builtBytes": 883,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "object_table",
+       "chainSha256": "c1e5880387b01e9b5d73eb9a4383d2bb8bacb2fdb0281b81ec51849f8767d7ce",
+       "chainBytes": 872,
+       "builtSha256": "c1e5880387b01e9b5d73eb9a4383d2bb8bacb2fdb0281b81ec51849f8767d7ce",
+       "builtBytes": 872,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "package",
+       "chainSha256": "ec52881dca71207509093d538134c441af84ced16215fc0c8110fc317eb06d10",
+       "chainBytes": 1986,
+       "builtSha256": "ec52881dca71207509093d538134c441af84ced16215fc0c8110fc317eb06d10",
+       "builtBytes": 1986,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "party",
+       "chainSha256": "6699a0dc801b8eb950a4e3a2afa4f122736e981d9848d374a8f87b9708c7249d",
+       "chainBytes": 967,
+       "builtSha256": "6699a0dc801b8eb950a4e3a2afa4f122736e981d9848d374a8f87b9708c7249d",
+       "builtBytes": 967,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "pay",
+       "chainSha256": "997389a543c773d140c5f6029a9d123ed08dc019a057acdda1b53bb4d0f87b47",
+       "chainBytes": 958,
+       "builtSha256": "997389a543c773d140c5f6029a9d123ed08dc019a057acdda1b53bb4d0f87b47",
+       "builtBytes": 958,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "poseidon",
+       "chainSha256": "b6dc80136e57afbabe13f7e8f3f8b10282236ec632dad04ff8c293e29e4cd9b3",
+       "chainBytes": 504,
+       "builtSha256": "b6dc80136e57afbabe13f7e8f3f8b10282236ec632dad04ff8c293e29e4cd9b3",
+       "builtBytes": 504,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "priority_queue",
+       "chainSha256": "45a0ceae8584fcff009f9fc2e4df626d5ced97a39231f6cff85c9be635d6f256",
+       "chainBytes": 1383,
+       "builtSha256": "45a0ceae8584fcff009f9fc2e4df626d5ced97a39231f6cff85c9be635d6f256",
+       "builtBytes": 1383,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "protocol_config",
+       "chainSha256": "e9630e49ac9e06f06ceebe549ac01183c314a4e0907d4c8e0228394aaecdbf43",
+       "chainBytes": 146,
+       "builtSha256": "e9630e49ac9e06f06ceebe549ac01183c314a4e0907d4c8e0228394aaecdbf43",
+       "builtBytes": 146,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "prover",
+       "chainSha256": "65d181faf252a5b1f980cad694597951572a4a7daafa4902f6076a1c6a60a115",
+       "chainBytes": 60,
+       "builtSha256": "65d181faf252a5b1f980cad694597951572a4a7daafa4902f6076a1c6a60a115",
+       "builtBytes": 60,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "random",
+       "chainSha256": "33ee28509bd09bd4ee8eb4881c0be492986b468784376e7b324f0aa4688c3a68",
+       "chainBytes": 4307,
+       "builtSha256": "33ee28509bd09bd4ee8eb4881c0be492986b468784376e7b324f0aa4688c3a68",
+       "builtBytes": 4307,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "rangeproofs",
+       "chainSha256": "8cfd83fc7ee98a3e994a0738683cd7f80abb51311e278a47be822992a08ee962",
+       "chainBytes": 656,
+       "builtSha256": "8cfd83fc7ee98a3e994a0738683cd7f80abb51311e278a47be822992a08ee962",
+       "builtBytes": 656,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "ristretto255",
+       "chainSha256": "0d1317c09c9afb8bb93e65800df7ec2b7109385678893da6b0142a50cb90a652",
+       "chainBytes": 1120,
+       "builtSha256": "0d1317c09c9afb8bb93e65800df7ec2b7109385678893da6b0142a50cb90a652",
+       "builtBytes": 1120,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "scratch",
+       "chainSha256": "437994a69842f5d6496cc7e2668adc684f02f4c031102c96492cfc16941aac16",
+       "chainBytes": 1328,
+       "builtSha256": "437994a69842f5d6496cc7e2668adc684f02f4c031102c96492cfc16941aac16",
+       "builtBytes": 1328,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "sui",
+       "chainSha256": "0afe999667c0b36a3cc3fc63688b5a53d1f2b350de7ea75c76e3fb228f4f1462",
+       "chainBytes": 858,
+       "builtSha256": "0afe999667c0b36a3cc3fc63688b5a53d1f2b350de7ea75c76e3fb228f4f1462",
+       "builtBytes": 858,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "table",
+       "chainSha256": "5142ae5884e310d95fa306fdc8823d12913a61565a0fafaf0e6bdf4ca34fe446",
+       "chainBytes": 780,
+       "builtSha256": "5142ae5884e310d95fa306fdc8823d12913a61565a0fafaf0e6bdf4ca34fe446",
+       "builtBytes": 780,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "table_vec",
+       "chainSha256": "f7c201ad8849a0400b80c7da0920dee612e54ad2cd42a862a31773ef3782faee",
+       "chainBytes": 1060,
+       "builtSha256": "f7c201ad8849a0400b80c7da0920dee612e54ad2cd42a862a31773ef3782faee",
+       "builtBytes": 1060,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "token",
+       "chainSha256": "f284f0685979b1d89c2f6c6f9b0ae50c7cff379e0a1cd46ffef963b0e7dd683d",
+       "chainBytes": 4578,
+       "builtSha256": "f284f0685979b1d89c2f6c6f9b0ae50c7cff379e0a1cd46ffef963b0e7dd683d",
+       "builtBytes": 4578,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "transfer",
+       "chainSha256": "5649fc676b02d08d038fe1545aa503a8fc5fcfcc61a188e43eb31068788d5680",
+       "chainBytes": 1072,
+       "builtSha256": "5649fc676b02d08d038fe1545aa503a8fc5fcfcc61a188e43eb31068788d5680",
+       "builtBytes": 1072,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "transfer_policy",
+       "chainSha256": "3349d3be4ecd88aa491fc88cd7527f4e263ab13173954c8d45f212d8c69c4d7c",
+       "chainBytes": 2562,
+       "builtSha256": "3349d3be4ecd88aa491fc88cd7527f4e263ab13173954c8d45f212d8c69c4d7c",
+       "builtBytes": 2562,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "tx_context",
+       "chainSha256": "f6bbb2284a96f45d5d9a717f92901cfa58b98faa83cecf5208fc54e39bc2c4dc",
+       "chainBytes": 803,
+       "builtSha256": "f6bbb2284a96f45d5d9a717f92901cfa58b98faa83cecf5208fc54e39bc2c4dc",
+       "builtBytes": 803,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "types",
+       "chainSha256": "feff7d755b970e8ec1257c5d6175e7e04e80d5ce81f7c447a580353da37bc753",
+       "chainBytes": 104,
+       "builtSha256": "feff7d755b970e8ec1257c5d6175e7e04e80d5ce81f7c447a580353da37bc753",
+       "builtBytes": 104,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "url",
+       "chainSha256": "584767a41099acb6215a2064bffea5f648a830cd6e8cd6d6e376af5efceb4c5e",
+       "chainBytes": 302,
+       "builtSha256": "584767a41099acb6215a2064bffea5f648a830cd6e8cd6d6e376af5efceb4c5e",
+       "builtBytes": 302,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "vdf",
+       "chainSha256": "d29d83e7f7505b621a917411801933deac49bb9cac67f827cf56d95407129d5e",
+       "chainBytes": 228,
+       "builtSha256": "d29d83e7f7505b621a917411801933deac49bb9cac67f827cf56d95407129d5e",
+       "builtBytes": 228,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "vec_map",
+       "chainSha256": "2776e38d4036a2b5bfc01e4620a8bc21e47325cb3cf5aad9803b765536085581",
+       "chainBytes": 2294,
+       "builtSha256": "2776e38d4036a2b5bfc01e4620a8bc21e47325cb3cf5aad9803b765536085581",
+       "builtBytes": 2294,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "vec_set",
+       "chainSha256": "c1518e4657e2756d84d57daadbe04cb961b7a5bcd5b9eb6646c899a5485b0366",
+       "chainBytes": 1084,
+       "builtSha256": "c1518e4657e2756d84d57daadbe04cb961b7a5bcd5b9eb6646c899a5485b0366",
+       "builtBytes": 1084,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "versioned",
+       "chainSha256": "4a68e4b5bc7b75152b6275429d802fa11ad64d3a11db3751fbbe85566e4805a1",
+       "chainBytes": 773,
+       "builtSha256": "4a68e4b5bc7b75152b6275429d802fa11ad64d3a11db3751fbbe85566e4805a1",
+       "builtBytes": 773,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "zklogin_verified_id",
+       "chainSha256": "d7f899df6b1977a8bd73546f046e18ce0c2690fd71af1429802a9d1273b131d3",
+       "chainBytes": 592,
+       "builtSha256": "d7f899df6b1977a8bd73546f046e18ce0c2690fd71af1429802a9d1273b131d3",
+       "builtBytes": 592,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "zklogin_verified_issuer",
+       "chainSha256": "f6cfa778be8e1a600a7da1155cd508817584d565b345e6cab8f855866910f23d",
+       "chainBytes": 607,
+       "builtSha256": "f6cfa778be8e1a600a7da1155cd508817584d565b345e6cab8f855866910f23d",
+       "builtBytes": 607,
+       "outcome": "verified",
+       "displayable": true
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "ms": 976,
+      "exitCode": 0,
+      "signal": null,
+      "packageName": "Sui",
+      "modulesBuilt": 68,
+      "env": {}
+     },
+     "dependencies": {
+      "local": [
+       {
+        "name": "MoveStdlib",
+        "path": "crates/sui-framework/packages/move-stdlib",
+        "files": [
+         {
+          "path": "Move.toml",
+          "size": 145,
+          "sha256": "ed8aa8b67d47eff5566d4ed827b79c4137371b089ce57c877089ea2f69cd7698"
+         },
+         {
+          "path": "sources/address.move",
+          "size": 313,
+          "sha256": "d71f1b77cf1bf4f07a53bb99a84bf1ca6a41800f1d469468ac6a09e5c382da97"
+         },
+         {
+          "path": "sources/ascii.move",
+          "size": 5441,
+          "sha256": "d6215e52c6ac68fd03a604a16d085b9c239037aa2406e55f8d5f3b02a823a980"
+         },
+         {
+          "path": "sources/bcs.move",
+          "size": 558,
+          "sha256": "22c967d0786cd0ab7fa29a7160ba33a9add8c7d958368096658c1b0725c92f18"
+         },
+         {
+          "path": "sources/bit_vector.move",
+          "size": 3284,
+          "sha256": "627d05d5c9213de5cb5a0a90687c2888ce3a2381b5d4edc5caac4ce7fe266416"
+         },
+         {
+          "path": "sources/bool.move",
+          "size": 120,
+          "sha256": "671b254e3bb07a5b3d95575ff326298f2ff0a878c231e28ef0e48b85fff30e27"
+         },
+         {
+          "path": "sources/debug.move",
+          "size": 212,
+          "sha256": "8227c24198a355ca4fae76357f8615b005983c799a1ca445950d51667cf7e6d4"
+         },
+         {
+          "path": "sources/fixed_point32.move",
+          "size": 5144,
+          "sha256": "f5efb755f10cd8e89094fc1f1ad1c61cf321a190bc9c1f2e9aaf4e6e98493279"
+         },
+         {
+          "path": "sources/hash.move",
+          "size": 385,
+          "sha256": "b45325a9a03489099b8a74d21442cbcd65123122957220a3f1c3b05258a299bd"
+         },
+         {
+          "path": "sources/internal.move",
+          "size": 1191,
+          "sha256": "1e64f67dda05c373a7cc0b31f07eeb8d52772e44b48f7648ffcfb93797bb28d5"
+         },
+         {
+          "path": "sources/macros.move",
+          "size": 10127,
+          "sha256": "366b5d72200ba8fe126a735080d43322c906c293a92dd750b68003872e43f698"
+         },
+         {
+          "path": "sources/option.move",
+          "size": 10204,
+          "sha256": "26ee90edc479f5df17d570b34d4f5fee255ce53c1dda024effc95562d34576a2"
+         },
+         {
+          "path": "sources/string.move",
+          "size": 3827,
+          "sha256": "81004398e62e604f55f9bf40ddb0a8f253f8e51f9bb0dc0f2b0f094606b1eb09"
+         },
+         {
+          "path": "sources/type_name.move",
+          "size": 6618,
+          "sha256": "2f587d2524dd3ac1341beeaec4297fe31bd0cd4ee22510e55696158a1b3b166c"
+         },
+         {
+          "path": "sources/u128.move",
+          "size": 6896,
+          "sha256": "18bc0ee5580b852db78e1188f2d594aa218ac712bd8a72256d8e38a7c3788953"
+         },
+         {
+          "path": "sources/u16.move",
+          "size": 6281,
+          "sha256": "5d0dfca4ba9db9895274ba3550919deea57294de1e353b12894d9d9d4e054488"
+         },
+         {
+          "path": "sources/u256.move",
+          "size": 5063,
+          "sha256": "2794429e56a883ff4327e3a1d09aaf910bdfb4100b8de2aad4ee596ab5462528"
+         },
+         {
+          "path": "sources/u32.move",
+          "size": 6447,
+          "sha256": "de21fa0ea826436ec8730dddf2c720015689e5f407fbd157de338ca20b323795"
+         },
+         {
+          "path": "sources/u64.move",
+          "size": 6621,
+          "sha256": "5167050da2a02fa3a99a9e512a09f52ccb841f4e5d057e4a79c45d299d6f8ffc"
+         },
+         {
+          "path": "sources/u8.move",
+          "size": 6036,
+          "sha256": "f6d0e875084846733e2dc23e8348a9d6743876838ac36e468a2694462e397962"
+         },
+         {
+          "path": "sources/unit_test.move",
+          "size": 1150,
+          "sha256": "d479d1576e81fe69f1d182445427e6fee775aa159bf594fae1f7faa864a57292"
+         },
+         {
+          "path": "sources/uq32_32.move",
+          "size": 5592,
+          "sha256": "f8b97a6b5dd4ee388321ca7f5fac2b0de8e69e0b1b11381340951bdca8206e3b"
+         },
+         {
+          "path": "sources/uq64_64.move",
+          "size": 5616,
+          "sha256": "6c2b57202de661bf34287c108af09c5200325e32e4798353b9e7e58eb0f7be9e"
+         },
+         {
+          "path": "sources/vector.move",
+          "size": 18504,
+          "sha256": "bfc84b8f37c41626059fabf9bcc49f4299ad1af065056fdf1f24249fe88e7646"
+         }
+        ]
+       }
+      ],
+      "git": [],
+      "unresolved": []
+     }
+    }
+   ],
+   "matchedProfile": "default",
+   "classification": "verified",
+   "outcome": "verified",
+   "bundle": "verified",
+   "compiler": "sui 1.81.1-e04cf9aa915c",
+   "measuredAt": "2026-12-18T22:48:55.441Z",
+   "run": {
+    "wallSeconds": 1.1,
+    "memoryPeakBytes": 143745024
+   }
+  },
+  {
+   "storageId": "0xcaf6ba059d539a97646d47f0b9ddf843e138d215e2a12ca1f4585d386f7aec3a",
+   "originalId": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+   "version": 2,
+   "system": false,
+   "provider": "move-registry",
+   "registryName": "@deepbook/core",
+   "source": {
+    "repository": "https://github.com/MystenLabs/deepbookv3",
+    "commit": "869ba42c081c880471e707d77f9ef1dceeaa8068",
+    "path": "packages/deepbook"
+   },
+   "attempts": [
+    {
+     "profile": "default",
+     "outcome": "mismatch",
+     "bundle": "discarded",
+     "counts": {
+      "onChain": 20,
+      "built": 20,
+      "byteEqual": 0,
+      "mismatch": 20,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "account",
+       "chainSha256": "7b3d5259e6cfd5fb7c347bbbb3f5e2e5c79723e9da0f9f5c8957a38b683c6907",
+       "chainBytes": 1999,
+       "builtSha256": "77486b93233edb8bfa5bb89cdd100d7922bfdfe09b2a28961d318850dd15c100",
+       "builtBytes": 2023,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "balance_manager",
+       "chainSha256": "4241216cd9200886325f81233bdd872ade022ef3b3ff0a562f86278e12b5e760",
+       "chainBytes": 3177,
+       "builtSha256": "8173591ded42c37af9ad69b9925c8011e9d5333e3ee1481fbe013e871ba13cb9",
+       "builtBytes": 3205,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "balances",
+       "chainSha256": "d42da481daab65e96ace4bb931815ed3e64225117a475b4540b1e0b9c3eb285e",
+       "chainBytes": 784,
+       "builtSha256": "e3b8402adbd198dcddec2b4514e6abb8221e9ff01f5a2a05ddd36a6b3884dad9",
+       "builtBytes": 796,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "big_vector",
+       "chainSha256": "12d9c1e90d5f325ad3eb8e2ca6b77e8db197d7df3acd00a648f9679dd600cf53",
+       "chainBytes": 6958,
+       "builtSha256": "feedf273029a76ace634b8c9130d5b57b89ac91f8983cfa1123e40004c2c0bec",
+       "builtBytes": 7002,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "book",
+       "chainSha256": "40f6258b0e8991d003dc95291f65a97ccd57e13b321b1276940455592c0f6392",
+       "chainBytes": 4695,
+       "builtSha256": "1d58dbc5d65a99d5399a59dec45bad9f7bb800e99c9b6d6f0fbe3cbfc47ee406",
+       "builtBytes": 4716,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "constants",
+       "chainSha256": "542943155ce093fe9d535f167f9730fd5e87d694b33b88b53486fdb14d2a3d64",
+       "chainBytes": 1116,
+       "builtSha256": "e5ca455ce49eacfbb325717edce3353d91960f5144268a71783a0ad1ca011d86",
+       "builtBytes": 1147,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "deep_price",
+       "chainSha256": "beb600f7986b493b45501239cab49c4acee1cf64cb74eb271e64f681fe3e0170",
+       "chainBytes": 1962,
+       "builtSha256": "1ddd825a8eea5209c1cd4e4658dc7ef78ea45eff03d39747f15077d279cabbdc",
+       "builtBytes": 1974,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "fill",
+       "chainSha256": "1f7ca588fe299da53772656e00711b44a557b2c43c0fd6658597fb09c5dfdd04",
+       "chainBytes": 1294,
+       "builtSha256": "6afecfe0405829a9c92b607237230d1cc6e571b9b8785ad9d37f06f54ce78371",
+       "builtBytes": 1314,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "governance",
+       "chainSha256": "584f352d9a612d58d37a1432680d158120e4c03c3bbc59e54f543c257f1f4f15",
+       "chainBytes": 2614,
+       "builtSha256": "63f3d637a1497fc6867a0a6750068a23e999f62ecc6646984cb4479e607877da",
+       "builtBytes": 2630,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "history",
+       "chainSha256": "096a9712753ff26d919a90817619316466543ebce7d40ba474c3f4956a1f7605",
+       "chainBytes": 2290,
+       "builtSha256": "c0f5fc786827a9518ef902b8cbf53bf2ec0d4f03826fc99ea56364f5bcb838b8",
+       "builtBytes": 2300,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "math",
+       "chainSha256": "5bd998bbea5250eff5f7803bc39a95afd02907a976b2db473c8b7625ff0fd536",
+       "chainBytes": 1605,
+       "builtSha256": "460534d25604e47ad8d5341c344d1531b21115eadca9889351a686b5af53c9b2",
+       "builtBytes": 1619,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "order",
+       "chainSha256": "8abe9cbb40e1a3a1e026de08e66a12090c543634e21b7f1d6296a5eb1252ba40",
+       "chainBytes": 2561,
+       "builtSha256": "c79c7e203b05b807a055be35d59999c24127ca0900693bbca79d78d83cbf81a4",
+       "builtBytes": 2583,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "order_info",
+       "chainSha256": "0d21ce61cf2c137d6bd1acd87b68feaa77fede033f4c6708d5d54df231c9fb0e",
+       "chainBytes": 4782,
+       "builtSha256": "14dc68e7219bcdfa9f5dd40660fc0c85f77c2ae42c3d9081166aeb97b7ee6a19",
+       "builtBytes": 4826,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "order_query",
+       "chainSha256": "8549b1a9785475b1f1db57f4e0d055ab1700e981b340795dce2c9405d9553446",
+       "chainBytes": 1233,
+       "builtSha256": "09bd91cc139064ecba895dc617212be9f560e017cac467da494baf826dce602c",
+       "builtBytes": 1236,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "pool",
+       "chainSha256": "b81e8995b5c97dc1b50eba8a9a368ea73a4fefb99611e8b7df5114bf4dfb8195",
+       "chainBytes": 10792,
+       "builtSha256": "417b12601e913c99975fd781ca989d7ebd0167bd4c8055e2480c8a7563a9ce67",
+       "builtBytes": 10852,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "registry",
+       "chainSha256": "445f989ee7ce957711afa083bacb5160c086ea02b9e67f4dc681469df6b2ea9b",
+       "chainBytes": 2162,
+       "builtSha256": "fd7db6ddcc3194467f989d8b7803b7b63657f6497442b293a59b6f9a27a910bd",
+       "builtBytes": 2176,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "state",
+       "chainSha256": "d5e9a480f674d6c9cbb6925888f8fb57539198f4469aae2ed2abd3cf1703cbd1",
+       "chainBytes": 4931,
+       "builtSha256": "b3ee75abc639767d058652ad1b61019abd8ee2f984c0344a62634d6d435c2f1f",
+       "builtBytes": 4949,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "trade_params",
+       "chainSha256": "c16f23c917185c21d02c9f627d0ac40f529e8864d49963b1d869b256d2b0840c",
+       "chainBytes": 383,
+       "builtSha256": "36071a9f96703c50abdf1d1a2f743b3a72e4ff575ced1d2e3fef3a818f0bcc7f",
+       "builtBytes": 388,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "utils",
+       "chainSha256": "70b204e09a8de986985a16eb05367e1c6564335dee4d2ff07be100373c359ea6",
+       "chainBytes": 532,
+       "builtSha256": "911d633818f004d6e3edc283f31291e75115fff8e7b05c5fab788c18c0d16695",
+       "builtBytes": 536,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "vault",
+       "chainSha256": "10bdce739b1b9314288b0ea353a3b3bba00ac4e8d704fce184e06b383ae3e1ca",
+       "chainBytes": 2059,
+       "builtSha256": "176a50c8474281c0ca805f9ce96da2e00826b17fed07b9292ddbba282b337411",
+       "builtBytes": 2067,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "env": {},
+      "ms": 6451,
+      "exitCode": 0,
+      "signal": null,
+      "packageName": "deepbook",
+      "modulesBuilt": 20,
+      "binaryVersions": [
+       7
+      ]
+     },
+     "dependencies": {
+      "local": [
+       {
+        "name": "token",
+        "path": "packages/token",
+        "files": [
+         {
+          "path": "Move.toml",
+          "size": 252,
+          "sha256": "36dbfb3a3873c770029cb7d164a669998377b7a50a610537c98391d69a7555e6"
+         },
+         {
+          "path": "sources/deep.move",
+          "size": 2738,
+          "sha256": "e8497df0df5ce254a0ca33dfea8e603dcb96fa282b8c75c0bc723788547f3bb7"
+         }
+        ]
+       }
+      ],
+      "git": [
+       {
+        "name": "Sui",
+        "from": "packages/deepbook",
+        "git": "https://github.com/MystenLabs/sui.git",
+        "rev": "a53f7f879ef3c97d676cdfde0518b6cccfb4b5f0",
+        "subdir": "crates/sui-framework/packages/sui-framework"
+       },
+       {
+        "name": "Sui",
+        "from": "packages/token",
+        "git": "https://github.com/MystenLabs/sui.git",
+        "rev": "a53f7f879ef3c97d676cdfde0518b6cccfb4b5f0",
+        "subdir": "crates/sui-framework/packages/sui-framework"
+       }
+      ],
+      "unresolved": []
+     }
+    },
+    {
+     "profile": "v6",
+     "outcome": "mismatch",
+     "bundle": "discarded",
+     "counts": {
+      "onChain": 20,
+      "built": 20,
+      "byteEqual": 0,
+      "mismatch": 20,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "account",
+       "chainSha256": "7b3d5259e6cfd5fb7c347bbbb3f5e2e5c79723e9da0f9f5c8957a38b683c6907",
+       "chainBytes": 1999,
+       "builtSha256": "7810a0a9f0519b136ac08a3b13adc16a41faa6f59435129b5c0dff1d10c382da",
+       "builtBytes": 1999,
+       "outcome": "mismatch",
+       "firstDifference": 1067,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "balance_manager",
+       "chainSha256": "4241216cd9200886325f81233bdd872ade022ef3b3ff0a562f86278e12b5e760",
+       "chainBytes": 3177,
+       "builtSha256": "9ff5db532b53080b86a5d7ba6884bb71ed98df28c49bc3b61ebb4ab0f8313156",
+       "builtBytes": 3177,
+       "outcome": "mismatch",
+       "firstDifference": 1835,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "balances",
+       "chainSha256": "d42da481daab65e96ace4bb931815ed3e64225117a475b4540b1e0b9c3eb285e",
+       "chainBytes": 784,
+       "builtSha256": "adae1007a1277ce73ffc8bec11565dd8de0d9a4f1f0e69f56696651c178f92b1",
+       "builtBytes": 784,
+       "outcome": "mismatch",
+       "firstDifference": 337,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "big_vector",
+       "chainSha256": "12d9c1e90d5f325ad3eb8e2ca6b77e8db197d7df3acd00a648f9679dd600cf53",
+       "chainBytes": 6958,
+       "builtSha256": "4110d01d65f4cf6a2dd1fa14efd3ba92dc86299369291dd910baeefbe1b25e20",
+       "builtBytes": 6958,
+       "outcome": "mismatch",
+       "firstDifference": 1988,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "book",
+       "chainSha256": "40f6258b0e8991d003dc95291f65a97ccd57e13b321b1276940455592c0f6392",
+       "chainBytes": 4695,
+       "builtSha256": "4b9637bff67d67baec463640e4bda0714d19a88d95b89246b7e7033bb8b42d85",
+       "builtBytes": 4695,
+       "outcome": "mismatch",
+       "firstDifference": 2086,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "constants",
+       "chainSha256": "542943155ce093fe9d535f167f9730fd5e87d694b33b88b53486fdb14d2a3d64",
+       "chainBytes": 1116,
+       "builtSha256": "369565275b1abb19b136b8b5ae7cb458de1fadd9a6e7bc8acff5d547cca6d4ce",
+       "builtBytes": 1116,
+       "outcome": "mismatch",
+       "firstDifference": 630,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "deep_price",
+       "chainSha256": "beb600f7986b493b45501239cab49c4acee1cf64cb74eb271e64f681fe3e0170",
+       "chainBytes": 1962,
+       "builtSha256": "eedc19be59336b3baa03f2da7d6b8c90503513ad65de2831ec6805b5ee1ce64f",
+       "builtBytes": 1962,
+       "outcome": "mismatch",
+       "firstDifference": 854,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "fill",
+       "chainSha256": "1f7ca588fe299da53772656e00711b44a557b2c43c0fd6658597fb09c5dfdd04",
+       "chainBytes": 1294,
+       "builtSha256": "72199a99cd90cb7edb8df0bf4b333dbe8adfd6fba6bdc08761b0cf680d365e06",
+       "builtBytes": 1294,
+       "outcome": "mismatch",
+       "firstDifference": 676,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "governance",
+       "chainSha256": "584f352d9a612d58d37a1432680d158120e4c03c3bbc59e54f543c257f1f4f15",
+       "chainBytes": 2614,
+       "builtSha256": "01a48c09333821f731cf6477c8c7ff7d01736c0d627de37cad7665b0b773f35b",
+       "builtBytes": 2614,
+       "outcome": "mismatch",
+       "firstDifference": 1206,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "history",
+       "chainSha256": "096a9712753ff26d919a90817619316466543ebce7d40ba474c3f4956a1f7605",
+       "chainBytes": 2290,
+       "builtSha256": "f848486d92ad0246c528d9583882a6b2e0cc1dc16140e902f47b34f8d6d5c1b8",
+       "builtBytes": 2290,
+       "outcome": "mismatch",
+       "firstDifference": 1189,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "math",
+       "chainSha256": "5bd998bbea5250eff5f7803bc39a95afd02907a976b2db473c8b7625ff0fd536",
+       "chainBytes": 1605,
+       "builtSha256": "7ce5decb49a89ac3043ef72279b1d51df6c9b8d57f656c2702562c3e299f2d27",
+       "builtBytes": 1605,
+       "outcome": "mismatch",
+       "firstDifference": 458,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "order",
+       "chainSha256": "8abe9cbb40e1a3a1e026de08e66a12090c543634e21b7f1d6296a5eb1252ba40",
+       "chainBytes": 2561,
+       "builtSha256": "f6f70e69ebb918dd6d6220363d4603750653105b50fc4043df46be3506bb57c1",
+       "builtBytes": 2561,
+       "outcome": "mismatch",
+       "firstDifference": 1236,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "order_info",
+       "chainSha256": "0d21ce61cf2c137d6bd1acd87b68feaa77fede033f4c6708d5d54df231c9fb0e",
+       "chainBytes": 4782,
+       "builtSha256": "db94f9fa82d100c00ca7cf87212078e0de5ab6512dcb3511b1c686988b43596c",
+       "builtBytes": 4782,
+       "outcome": "mismatch",
+       "firstDifference": 2272,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "order_query",
+       "chainSha256": "8549b1a9785475b1f1db57f4e0d055ab1700e981b340795dce2c9405d9553446",
+       "chainBytes": 1233,
+       "builtSha256": "278cc95022552fb664f93d182485fc4304635908640e5c95b6eef1446822d247",
+       "builtBytes": 1233,
+       "outcome": "mismatch",
+       "firstDifference": 756,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "pool",
+       "chainSha256": "b81e8995b5c97dc1b50eba8a9a368ea73a4fefb99611e8b7df5114bf4dfb8195",
+       "chainBytes": 10792,
+       "builtSha256": "5e9cf03dc87308c29ddd907d70579742feb79c293f500d22d53284eae06a56a0",
+       "builtBytes": 10792,
+       "outcome": "mismatch",
+       "firstDifference": 6312,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "registry",
+       "chainSha256": "445f989ee7ce957711afa083bacb5160c086ea02b9e67f4dc681469df6b2ea9b",
+       "chainBytes": 2162,
+       "builtSha256": "f8b8231b6b584759b2878873e6b088cb485f8bdb4fd7c0f7c84aba5252e8469d",
+       "builtBytes": 2162,
+       "outcome": "mismatch",
+       "firstDifference": 1280,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "state",
+       "chainSha256": "d5e9a480f674d6c9cbb6925888f8fb57539198f4469aae2ed2abd3cf1703cbd1",
+       "chainBytes": 4931,
+       "builtSha256": "7f6969d59dcd869a5aebdc04771eaeb4d19f2a70f660d4022a6250fc056cb530",
+       "builtBytes": 4931,
+       "outcome": "mismatch",
+       "firstDifference": 3046,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "trade_params",
+       "chainSha256": "c16f23c917185c21d02c9f627d0ac40f529e8864d49963b1d869b256d2b0840c",
+       "chainBytes": 383,
+       "builtSha256": "7580f96805a693c694d7009d80c044c63e3c821ec09e676bb94ac7f68ab8033a",
+       "builtBytes": 383,
+       "outcome": "mismatch",
+       "firstDifference": 211,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "utils",
+       "chainSha256": "70b204e09a8de986985a16eb05367e1c6564335dee4d2ff07be100373c359ea6",
+       "chainBytes": 532,
+       "builtSha256": "0b5c590ace9fdccbc98caed827e5b0105c30a544ee029ca6f2d5633ebba908ba",
+       "builtBytes": 532,
+       "outcome": "mismatch",
+       "firstDifference": 194,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      },
+      {
+       "name": "vault",
+       "chainSha256": "10bdce739b1b9314288b0ea353a3b3bba00ac4e8d704fce184e06b383ae3e1ca",
+       "chainBytes": 2059,
+       "builtSha256": "6585aecfa1992a6827abf699f13bde403254e9512e9c979201a74968e81e542f",
+       "builtBytes": 2059,
+       "outcome": "mismatch",
+       "firstDifference": 1147,
+       "selfAddress": {
+        "chain": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+        "built": "0x0000000000000000000000000000000000000000000000000000000000000000"
+       },
+       "displayable": false
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "env": {
+       "MOVE_BYTECODE_VERSION": "6"
+      },
+      "ms": 1595,
+      "exitCode": 0,
+      "signal": null,
+      "packageName": "deepbook",
+      "modulesBuilt": 20,
+      "binaryVersions": [
+       6
+      ]
+     },
+     "dependencies": {
+      "local": [
+       {
+        "name": "token",
+        "path": "packages/token",
+        "files": [
+         {
+          "path": "Move.toml",
+          "size": 252,
+          "sha256": "36dbfb3a3873c770029cb7d164a669998377b7a50a610537c98391d69a7555e6"
+         },
+         {
+          "path": "sources/deep.move",
+          "size": 2738,
+          "sha256": "e8497df0df5ce254a0ca33dfea8e603dcb96fa282b8c75c0bc723788547f3bb7"
+         }
+        ]
+       }
+      ],
+      "git": [
+       {
+        "name": "Sui",
+        "from": "packages/deepbook",
+        "git": "https://github.com/MystenLabs/sui.git",
+        "rev": "a53f7f879ef3c97d676cdfde0518b6cccfb4b5f0",
+        "subdir": "crates/sui-framework/packages/sui-framework"
+       },
+       {
+        "name": "Sui",
+        "from": "packages/token",
+        "git": "https://github.com/MystenLabs/sui.git",
+        "rev": "a53f7f879ef3c97d676cdfde0518b6cccfb4b5f0",
+        "subdir": "crates/sui-framework/packages/sui-framework"
+       }
+      ],
+      "unresolved": []
+     }
+    }
+   ],
+   "matchedProfile": null,
+   "classification": "not-reproduced-named-address-0x0",
+   "outcome": "mismatch",
+   "bundle": "discarded",
+   "compiler": "sui 1.81.1-e04cf9aa915c",
+   "measuredAt": "2026-12-18T23:05:04.596Z",
+   "run": {
+    "wallSeconds": 8.7,
+    "memoryPeakBytes": 210149376
+   }
+  },
+  {
+   "storageId": "0x260693ec785a6e6c9d81d58c7d2ff72f1288ae0fa6a9725abe05a6478b11f084",
+   "originalId": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb",
+   "version": 15,
+   "system": false,
+   "provider": "move-registry",
+   "registryName": "@cetuspackages/clmm",
+   "source": {
+    "repository": "https://github.com/CetusProtocol/cetus-contracts",
+    "commit": "f7f62b49b74cf4da948c325f210638d73cdefac7",
+    "path": "packages/cetus_clmm"
+   },
+   "attempts": [
+    {
+     "profile": "default",
+     "outcome": "verified",
+     "bundle": "verified",
+     "counts": {
+      "onChain": 13,
+      "built": 13,
+      "byteEqual": 13,
+      "mismatch": 0,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "acl",
+       "chainSha256": "a72e7ed2607f205cd8681675fe68cfe22d5275bd252e3316204a089ee3af20a4",
+       "chainBytes": 1362,
+       "builtSha256": "a72e7ed2607f205cd8681675fe68cfe22d5275bd252e3316204a089ee3af20a4",
+       "builtBytes": 1362,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "clmm_math",
+       "chainSha256": "851de164740b305acc2422452e30b34fff80f366113a286719c4ee8f25d41e6f",
+       "chainBytes": 3397,
+       "builtSha256": "851de164740b305acc2422452e30b34fff80f366113a286719c4ee8f25d41e6f",
+       "builtBytes": 3397,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "config",
+       "chainSha256": "d0575fcd8fa5e6d63a779a19fbc1ee276459d151d8045bc7e7a9f5f380adfad5",
+       "chainBytes": 3652,
+       "builtSha256": "d0575fcd8fa5e6d63a779a19fbc1ee276459d151d8045bc7e7a9f5f380adfad5",
+       "builtBytes": 3652,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "factory",
+       "chainSha256": "4cd33aca821e17cccb0004e3c78ec6033b7fec0360fdf17c03393e976efa5e9b",
+       "chainBytes": 8406,
+       "builtSha256": "4cd33aca821e17cccb0004e3c78ec6033b7fec0360fdf17c03393e976efa5e9b",
+       "builtBytes": 8406,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "partner",
+       "chainSha256": "76ce686a994c1f6c824dfc16445040453f480f1c7dd4565993c425734cda0580",
+       "chainBytes": 2690,
+       "builtSha256": "76ce686a994c1f6c824dfc16445040453f480f1c7dd4565993c425734cda0580",
+       "builtBytes": 2690,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "pool",
+       "chainSha256": "059cbeeb4502c7e54b1a9ada73709505f9572f4c80c441c1c31fbee64c32c7a1",
+       "chainBytes": 19381,
+       "builtSha256": "059cbeeb4502c7e54b1a9ada73709505f9572f4c80c441c1c31fbee64c32c7a1",
+       "builtBytes": 19381,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "pool_creator",
+       "chainSha256": "23c78096ed45feda5349e098d9827f37cee0fce662544e98ea28de5f6e8c57b6",
+       "chainBytes": 1543,
+       "builtSha256": "23c78096ed45feda5349e098d9827f37cee0fce662544e98ea28de5f6e8c57b6",
+       "builtBytes": 1543,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "position",
+       "chainSha256": "78f71fd13a5ab6528509d1a2ceb279e4d6616cd8e6877baf4a5ee25627789cc3",
+       "chainBytes": 6443,
+       "builtSha256": "78f71fd13a5ab6528509d1a2ceb279e4d6616cd8e6877baf4a5ee25627789cc3",
+       "builtBytes": 6443,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "position_snapshot",
+       "chainSha256": "62ab4823d174ec56eaef6d6757343bdbd2fb64e957158d53187a8e80dfa03b26",
+       "chainBytes": 1645,
+       "builtSha256": "62ab4823d174ec56eaef6d6757343bdbd2fb64e957158d53187a8e80dfa03b26",
+       "builtBytes": 1645,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "rewarder",
+       "chainSha256": "bb17e90c90e35d03a0706e546fbeb9ce0d641749189a5b2b64b7694b9dcf39ca",
+       "chainBytes": 3066,
+       "builtSha256": "bb17e90c90e35d03a0706e546fbeb9ce0d641749189a5b2b64b7694b9dcf39ca",
+       "builtBytes": 3066,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "tick",
+       "chainSha256": "4c92c12c2d429195894674ea3b58782546155511ddef57ea92f226ae342739de",
+       "chainBytes": 4699,
+       "builtSha256": "4c92c12c2d429195894674ea3b58782546155511ddef57ea92f226ae342739de",
+       "builtBytes": 4699,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "tick_math",
+       "chainSha256": "81091ef574eb4a1880721aec957e7b9e96a25063d019d84aee4b9e9de88f34a1",
+       "chainBytes": 3147,
+       "builtSha256": "81091ef574eb4a1880721aec957e7b9e96a25063d019d84aee4b9e9de88f34a1",
+       "builtBytes": 3147,
+       "outcome": "verified",
+       "displayable": true
+      },
+      {
+       "name": "utils",
+       "chainSha256": "b28705b75aeaa1709d1d0ff1aaf28aaf698e6f8897d2f0887284f3b53f7ec1b2",
+       "chainBytes": 301,
+       "builtSha256": "b28705b75aeaa1709d1d0ff1aaf28aaf698e6f8897d2f0887284f3b53f7ec1b2",
+       "builtBytes": 301,
+       "outcome": "verified",
+       "displayable": true
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "ms": 5829,
+      "exitCode": 0,
+      "signal": null,
+      "packageName": "CetusClmm",
+      "modulesBuilt": 13,
+      "env": {}
+     },
+     "dependencies": {
+      "local": [],
+      "git": [
+       {
+        "name": "MoveSTL",
+        "from": "packages/cetus_clmm",
+        "git": "https://github.com/CetusProtocol/move-stl.git",
+        "rev": "mainnet-v1.3.0",
+        "subdir": null
+       },
+       {
+        "name": "IntegerMate",
+        "from": "packages/cetus_clmm",
+        "git": "https://github.com/CetusProtocol/integer-mate.git",
+        "rev": "mainnet-v1.3.0",
+        "subdir": null
+       }
+      ],
+      "unresolved": []
+     }
+    }
+   ],
+   "matchedProfile": "default",
+   "classification": "verified",
+   "outcome": "verified",
+   "bundle": "verified",
+   "compiler": "sui 1.81.1-e04cf9aa915c",
+   "measuredAt": "2026-12-18T22:49:12.834Z",
+   "run": {
+    "wallSeconds": 6.1,
+    "memoryPeakBytes": 214593536
+   }
+  },
+  {
+   "storageId": "0x8569b7efebec65c73b9dc15c5ac2a9542870d286fa79a3feedffbaa94ed53002",
+   "originalId": "0xbe21a06129308e0495431d12286127897aff07a8ade3970495a4404d97f9eaaa",
+   "version": 5,
+   "system": false,
+   "provider": "move-registry",
+   "registryName": "@cetuspackages/move-stl",
+   "source": {
+    "repository": "https://github.com/CetusProtocol/move-stl",
+    "commit": "0681fec63a310ae753d03a06f7c05d3e2925bb09",
+    "path": ""
+   },
+   "attempts": [
+    {
+     "profile": "default",
+     "outcome": "mismatch",
+     "bundle": "discarded",
+     "counts": {
+      "onChain": 6,
+      "built": 6,
+      "byteEqual": 0,
+      "mismatch": 6,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "linked_table",
+       "chainSha256": "5ed2d0135c23310f9be3b9476e49795417f7e1dc8cb5b7424d2ab6fed0ace839",
+       "chainBytes": 1925,
+       "builtSha256": "56842abf31256969e20ecf1aa5f7853a6e4f840108b3f0c95e79d9cdaa6dd79d",
+       "builtBytes": 1946,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "option_u128",
+       "chainSha256": "e9119da0887669752754fd00d8491bdf45d70cbddb565c3fc4f7b062735383f8",
+       "chainBytes": 542,
+       "builtSha256": "897f2ec696da8dd64af93673d358903855d4d3f5ff0f5297f2c1530bdc05654f",
+       "builtBytes": 552,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "option_u64",
+       "chainSha256": "3fb3374135fceca913fff56c789009b269ffc7f55b671b27fdf7c4189e39c645",
+       "chainBytes": 485,
+       "builtSha256": "fc735726a53367c1cd25144ed80ee7a8e2ea9b170d9ab841a8669f67d20880f2",
+       "builtBytes": 494,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "random",
+       "chainSha256": "495d9f5639b07fcb35795bc732fa4edd1fb99dbc111c740bcd2b55ebce4d53b9",
+       "chainBytes": 334,
+       "builtSha256": "d79ab32fc3142555926f490f36139b70c049fe503cf45c413d6637f0cf092b3c",
+       "builtBytes": 339,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "skip_list",
+       "chainSha256": "e2b9d1428798b32dcb5cf1509595266e42598e86d9dfda18421a4dec7cfa2111",
+       "chainBytes": 3034,
+       "builtSha256": "1a56fb59b62ac039eb255404a9ada0ddbe6944355cd296f7430a4cd06f56410a",
+       "builtBytes": 3058,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "skip_list_u128",
+       "chainSha256": "e826303d20282e07cd2fc3a44b1445befb8ae02b54fc03d43b47847f58c45a79",
+       "chainBytes": 3053,
+       "builtSha256": "0e17798f16efc796269a5c85ce606ca7f961afb8b0f3d542dde1b7e1229f5093",
+       "builtBytes": 3077,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "env": {},
+      "ms": 1273,
+      "exitCode": 0,
+      "signal": null,
+      "packageName": "MoveSTL",
+      "modulesBuilt": 6,
+      "binaryVersions": [
+       7
+      ]
+     },
+     "dependencies": {
+      "local": [],
+      "git": [],
+      "unresolved": []
+     }
+    },
+    {
+     "profile": "v6",
+     "outcome": "build-failed",
+     "bundle": "discarded",
+     "counts": {
+      "onChain": 6,
+      "built": 0,
+      "byteEqual": 0,
+      "mismatch": 0,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "linked_table",
+       "chainSha256": "5ed2d0135c23310f9be3b9476e49795417f7e1dc8cb5b7424d2ab6fed0ace839",
+       "chainBytes": 1925,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "option_u128",
+       "chainSha256": "e9119da0887669752754fd00d8491bdf45d70cbddb565c3fc4f7b062735383f8",
+       "chainBytes": 542,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "option_u64",
+       "chainSha256": "3fb3374135fceca913fff56c789009b269ffc7f55b671b27fdf7c4189e39c645",
+       "chainBytes": 485,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "random",
+       "chainSha256": "495d9f5639b07fcb35795bc732fa4edd1fb99dbc111c740bcd2b55ebce4d53b9",
+       "chainBytes": 334,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "skip_list",
+       "chainSha256": "e2b9d1428798b32dcb5cf1509595266e42598e86d9dfda18421a4dec7cfa2111",
+       "chainBytes": 3034,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "skip_list_u128",
+       "chainSha256": "e826303d20282e07cd2fc3a44b1445befb8ae02b54fc03d43b47847f58c45a79",
+       "chainBytes": 3053,
+       "outcome": "build-failed",
+       "displayable": false
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "env": {
+       "MOVE_BYTECODE_VERSION": "6"
+      },
+      "ms": 11805,
+      "exitCode": null,
+      "signal": "SIGABRT",
+      "packageName": "MoveSTL",
+      "modulesBuilt": 6,
+      "binaryVersions": [
+       6
+      ],
+      "reason": "the compiler failed or produced no module",
+      "log": "BUILDING MoveSTL\nwarning[WC04037]: deprecated usage\n   ┌─ ./sources/skip_list.move:54:27\n   │\n54 │             head: vector::empty(),\n   │                           ^^^^^ The function 'std::vector::empty' is deprecated: Use `vector[]` literal instead\n   │\n   = This warning can be suppressed with '#[allow(deprecated_usage)]' applied to the 'module' or module member ('const', 'fun', or 'struct')\n\nwarning[WC04037]: deprecated usage\n    ┌─ ./sources/skip_list.move:328:32\n    │\n328 │                 nexts: vector::empty(),\n    │                                ^^^^^ The function 'std::vector::empty' is deprecated: Use `vector[]` literal instead\n    │\n    = This warning can be suppressed with '#[allow(deprecated_usage)]' applied to the 'module' or module member ('const', 'fun', or 'struct')\n\nwarning[WC04037]: deprecated usage\n   ┌─ ./sources/skip_list_u128.move:51:27\n   │\n51 │             head: vector::empty(),\n   │                           ^^^^^ The function 'std::vector::empty' is deprecated: Use `vector[]` literal instead\n   │\n   = This warning can be suppressed with '#[allow(deprecated_usage)]' applied to the 'module' or module member ('const', 'fun', or 'struct')\n\nwarning[WC04037]: deprecated usage\n    ┌─ ./sources/skip_list_u128.move:324:32\n    │\n324 │                 nexts: vector::empty(),\n    │                                ^^^^^ The function 'std::vector::empty' is deprecated: Use `vector[]` literal instead\n    │\n    = This warning can be suppressed with '#[allow(deprecated_usage)]' applied to the 'module' or module member ('const', 'fun', or 'struct')\n\n\nthread 'main' (4030031) panicked at external-crates/move/crates/move-compiler/src/compiled_unit.rs:135:14:\ncalled `Result::unwrap()` on an `Err` value: Enum instructions not supported in bytecode version 6\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n2026-12-18T23:06:03.794749Z ERROR telemetry_subscribers: panicked at external-crates/move/crates/move-compiler/src/compiled_unit.rs:135:14:\ncalled `Result::unwrap()` on an `Err` value: Enum instructions not supported in bytecode version 6 panic.file=\"external-crates/move/crates/move-compiler/src/compiled_unit.rs\" panic.line=135 panic.column=14\n"
+     },
+     "dependencies": {
+      "local": [],
+      "git": [],
+      "unresolved": []
+     }
+    }
+   ],
+   "matchedProfile": null,
+   "classification": "not-reproduced",
+   "outcome": "build-failed",
+   "bundle": "discarded",
+   "compiler": "sui 1.81.1-e04cf9aa915c",
+   "measuredAt": "2026-12-18T23:06:14.521Z",
+   "run": {
+    "wallSeconds": 13.3,
+    "memoryPeakBytes": 290340864
+   }
+  },
+  {
+   "storageId": "0xdfaadf86be9af246900d1e3f3b996cf549e7948e662a9977bdd7646d8fa3a778",
+   "originalId": "0x714a63a0dba6da4f017b42d5d0fb78867f18bcde904868e51d951a5a6f5b7f57",
+   "version": 7,
+   "system": false,
+   "provider": "move-registry",
+   "registryName": "@cetuspackages/inter-mate",
+   "source": {
+    "repository": "https://github.com/CetusProtocol/integer-mate",
+    "commit": "09a12d9b171122883d9350039d4ed6e8400033b9",
+    "path": ""
+   },
+   "attempts": [
+    {
+     "profile": "default",
+     "outcome": "mismatch",
+     "bundle": "discarded",
+     "counts": {
+      "onChain": 8,
+      "built": 8,
+      "byteEqual": 0,
+      "mismatch": 8,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "full_math_u128",
+       "chainSha256": "0a05e7495f4421ba3a7c1c7a40cb7d365a56ba4218696d64662bb6d1baad2d16",
+       "chainBytes": 339,
+       "builtSha256": "62f9e84b1a0de9ff873c872c45c58f6d9694c72bfa1007e3e3f908949dc01933",
+       "builtBytes": 345,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "full_math_u64",
+       "chainSha256": "b5a118d744ab9d851b6382b81c2d052bb178623ee51239acdedee61248ce75bf",
+       "chainBytes": 322,
+       "builtSha256": "445b63990a387df686b4a2d30e5cddba19137b1eae492d01f98035032debb71f",
+       "builtBytes": 328,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "i128",
+       "chainSha256": "a6336c37bd815beb92c0dfc8aa0035e7f1d1b5941ff3d9880d5f7584785cc72d",
+       "chainBytes": 1745,
+       "builtSha256": "358c5619823d1286b379961c87eced39f8c6bf94c4957f225f26f945f54feac5",
+       "builtBytes": 1776,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "i32",
+       "chainSha256": "75b15e2e9fd3f7749713ba08d5e637b4101f82ab3fad4bf3acbf61f0ddd401e7",
+       "chainBytes": 1358,
+       "builtSha256": "5cfde8c60634e70838e2619ca2f4779811cc25fe0ee73edd24ffbbc4d72e030f",
+       "builtBytes": 1386,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "i64",
+       "chainSha256": "4d28f64048fdedab79ce1fa6d88a3ba186631508ba48eb47aeeaa2b57e0edcfa",
+       "chainBytes": 1406,
+       "builtSha256": "96c07d224dc810e9fcdbdb0b59217d8503670620c299968f149fa7a3d044f74a",
+       "builtBytes": 1434,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "math_u128",
+       "chainSha256": "60b0c3fe16d2979a58e6627e944df1a97e9ab5df6baab12e5c92d38bd869d477",
+       "chainBytes": 1011,
+       "builtSha256": "1901b4a6e6a943968129d10669ef9e0b16e34d8ff7511e5171e0bdef4ae64202",
+       "builtBytes": 1027,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "math_u256",
+       "chainSha256": "6a55999249aeab81e82ac14d73546adba6a74c9e3ec73d908204ea63b34860e3",
+       "chainBytes": 461,
+       "builtSha256": "8e7ce93d0dd84076fa643473b1b36a7f5af6b3413d5649a9264d194e1d276415",
+       "builtBytes": 467,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      },
+      {
+       "name": "math_u64",
+       "chainSha256": "f7d115c77f66844d28b838eb97b90f29489aa488cb8a76390042432031fca225",
+       "chainBytes": 594,
+       "builtSha256": "d30b11b376359a119e15abbc5633d1796bc4c5d568a98c81192e8797e7747431",
+       "builtBytes": 602,
+       "outcome": "mismatch",
+       "firstDifference": 4,
+       "binaryVersion": {
+        "chain": 6,
+        "built": 7
+       },
+       "displayable": false
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "env": {},
+      "ms": 1102,
+      "exitCode": 0,
+      "signal": null,
+      "packageName": "IntegerMate",
+      "modulesBuilt": 8,
+      "binaryVersions": [
+       7
+      ]
+     },
+     "dependencies": {
+      "local": [],
+      "git": [],
+      "unresolved": []
+     }
+    },
+    {
+     "profile": "v6",
+     "outcome": "build-failed",
+     "bundle": "discarded",
+     "counts": {
+      "onChain": 8,
+      "built": 0,
+      "byteEqual": 0,
+      "mismatch": 0,
+      "missingInBuild": 0,
+      "missingOnChain": 0
+     },
+     "modules": [
+      {
+       "name": "full_math_u128",
+       "chainSha256": "0a05e7495f4421ba3a7c1c7a40cb7d365a56ba4218696d64662bb6d1baad2d16",
+       "chainBytes": 339,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "full_math_u64",
+       "chainSha256": "b5a118d744ab9d851b6382b81c2d052bb178623ee51239acdedee61248ce75bf",
+       "chainBytes": 322,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "i128",
+       "chainSha256": "a6336c37bd815beb92c0dfc8aa0035e7f1d1b5941ff3d9880d5f7584785cc72d",
+       "chainBytes": 1745,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "i32",
+       "chainSha256": "75b15e2e9fd3f7749713ba08d5e637b4101f82ab3fad4bf3acbf61f0ddd401e7",
+       "chainBytes": 1358,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "i64",
+       "chainSha256": "4d28f64048fdedab79ce1fa6d88a3ba186631508ba48eb47aeeaa2b57e0edcfa",
+       "chainBytes": 1406,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "math_u128",
+       "chainSha256": "60b0c3fe16d2979a58e6627e944df1a97e9ab5df6baab12e5c92d38bd869d477",
+       "chainBytes": 1011,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "math_u256",
+       "chainSha256": "6a55999249aeab81e82ac14d73546adba6a74c9e3ec73d908204ea63b34860e3",
+       "chainBytes": 461,
+       "outcome": "build-failed",
+       "displayable": false
+      },
+      {
+       "name": "math_u64",
+       "chainSha256": "f7d115c77f66844d28b838eb97b90f29489aa488cb8a76390042432031fca225",
+       "chainBytes": 594,
+       "outcome": "build-failed",
+       "displayable": false
+      }
+     ],
+     "build": {
+      "ran": true,
+      "argv": [
+       "sui",
+       "move",
+       "build",
+       "--path",
+       "<package>",
+       "--build-env",
+       "mainnet"
+      ],
+      "env": {
+       "MOVE_BYTECODE_VERSION": "6"
+      },
+      "ms": 9826,
+      "exitCode": null,
+      "signal": "SIGABRT",
+      "packageName": "IntegerMate",
+      "modulesBuilt": 8,
+      "binaryVersions": [
+       6
+      ],
+      "reason": "the compiler failed or produced no module",
+      "log": "No sui config found in `<build>/home/.sui/sui_config/client.yaml`, create one [Y/n]?\nCreated \"<build>/home/.sui/sui_config/client.yaml\"\nSet active environment to testnet\nINCLUDING DEPENDENCY MoveStdlib\nINCLUDING DEPENDENCY Sui\nBUILDING IntegerMate\n\nthread 'main' (4051329) panicked at external-crates/move/crates/move-compiler/src/compiled_unit.rs:135:14:\ncalled `Result::unwrap()` on an `Err` value: Enum instructions not supported in bytecode version 6\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n2026-12-18T23:07:07.174310Z ERROR telemetry_subscribers: panicked at external-crates/move/crates/move-compiler/src/compiled_unit.rs:135:14:\ncalled `Result::unwrap()` on an `Err` value: Enum instructions not supported in bytecode version 6 panic.file=\"external-crates/move/crates/move-compiler/src/compiled_unit.rs\" panic.line=135 panic.column=14\n\nCommand failed: sui move build --path <build>/tree --build-env mainnet\nINCLUDING DEPENDENCY MoveStdlib\nINCLUDING DEPENDENCY Sui\nBUILDING IntegerMate\n\nthread 'main' (4051329) panicked at external-crates/move/crates/move-compiler/src/compiled_unit.rs:135:14:\ncalled `Result::unwrap()` on an `Err` value: Enum instructions not supported in bytecode version 6\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n2026-12-18T23:07:07.174310Z ERROR telemetry_subscribers: panicked at external-crates/move/crates/move-compiler/src/compiled_unit.rs:135:14:\ncalled `Result::unwrap()` on an `Err` value: Enum instructions not supported in bytecode version 6 panic.file=\"external-crates/move/crates/move-compiler/src/compiled_unit.rs\" panic.line=135 panic.column=14\n"
+     },
+     "dependencies": {
+      "local": [],
+      "git": [],
+      "unresolved": []
+     }
+    }
+   ],
+   "matchedProfile": null,
+   "classification": "not-reproduced",
+   "outcome": "build-failed",
+   "bundle": "discarded",
+   "compiler": "sui 1.81.1-e04cf9aa915c",
+   "measuredAt": "2026-12-18T23:07:15.952Z",
+   "run": {
+    "wallSeconds": 11.1,
+    "memoryPeakBytes": 286769152
+   }
+  }
+ ],
+ "notLocated": [
+  {
+   "storageId": "0x04e20ddf36af412a4096f9014f4a565af9e812db9a05cc40254846cf6ed0ad91",
+   "version": 2,
+   "planOutcome": "not-registered"
+  },
+  {
+   "storageId": "0x5306f64e312b581766351c07af79c72fcb1cd25147157fdc2f8ad76de9a3fb6a",
+   "version": 1,
+   "planOutcome": "not-registered"
+  },
+  {
+   "storageId": "0xa6c8f32015b5b41d34ee09995a2e9d7a21cdecf0e1910a50b264fd252cd33831",
+   "version": 1,
+   "planOutcome": "not-registered"
+  },
+  {
+   "storageId": "0xefbfd064480777699fd9c557a5804d72ace7bc82661fdc8d1f1a44ea6d92ee10",
+   "version": 2,
+   "planOutcome": "not-registered"
+  },
+  {
+   "storageId": "0xf6a6d2492e7b575f3551602652bcd4ff72cc522a42ad5bbfd8c248ed545c4b1b",
+   "version": 13,
+   "planOutcome": "not-registered"
+  },
+  {
+   "storageId": "0x9f6de0f9c1333cecfafed4fd51ecf445d237a6295bd6ae88754821c8f8189789",
+   "version": 1,
+   "planOutcome": "not-registered"
+  },
+  {
+   "storageId": "0x9041eddbe15edba576c8c0bd4237e07b19e2c17fb59b240658f96522261f10c4",
+   "version": 1,
+   "planOutcome": "not-registered"
+  },
+  {
+   "storageId": "0xa5b1b7a4cc8a765b422f41b8cfbc43553574f5731abdfa038df8d3cce09efec9",
+   "version": 9,
+   "planOutcome": "not-registered"
+  },
+  {
+   "storageId": "0x3ec740df8428aa9c93aaef7f8cc1542ac3194fd014826b51bfe245346d64efc7",
+   "version": 1,
+   "planOutcome": "no-git-info"
+  },
+  {
+   "storageId": "0x49201c1b119f77d579dbb53a9a7357239fb5135b02294730e5098820a9205354",
+   "version": 1,
+   "planOutcome": "not-registered"
+  },
+  {
+   "storageId": "0x4b4703a7581781d74a4c7b0fb0836b2a67f34f1a377fb81aab6f5cad29d78760",
+   "version": 1,
+   "planOutcome": "no-git-info"
+  },
+  {
+   "storageId": "0x4e2df80a5e2fd0392878298c51ce15164222111ccea05504b9291b158f552677",
+   "version": 1,
+   "planOutcome": "no-git-info"
+  },
+  {
+   "storageId": "0x7dba21c12a68741f8e5764d325ce007abd5258d4cae108ff97fca9727d12993a",
+   "version": 1,
+   "planOutcome": "not-registered"
+  },
+  {
+   "storageId": "0x9196fffe0341b2f0ca7424926b22d9e9e35b4807a1f625fc20eeea1382d08dec",
+   "version": 1,
+   "planOutcome": "no-git-info"
+  },
+  {
+   "storageId": "0x9237337d846fc90b0a7acbdee4ab91809298691873d28e1d64d91e6303ff6ba4",
+   "version": 1,
+   "planOutcome": "no-git-info"
+  },
+  {
+   "storageId": "0xc72126457c84430ad439c8daf19679cfe87c84fc70912ba9b1df3060b64a5c50",
+   "version": 1,
+   "planOutcome": "not-registered"
+  },
+  {
+   "storageId": "0xf453864f39b7c6122551f665d4fe961b8625853cf89bcae55be4b3b99e848126",
+   "version": 1,
+   "planOutcome": "no-git-info"
+  },
+  {
+   "storageId": "0x9ee0534b703b14457aee7698ea3a07a5080f954ed2b7e9910fbb7a55506824fa",
+   "version": 17,
+   "planOutcome": "no-git-info"
+  }
+ ]
+}

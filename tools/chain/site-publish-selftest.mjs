@@ -26,12 +26,13 @@ import { fileURLToPath } from 'node:url';
 
 import { computeDelta, auditTree, readSealedHistory, InputRefused } from './site-publish.mjs';
 import { sealRedecidedSet, readSealedRedecidedSet, RedecidedSetRefused, REDECIDED_FORMAT,
-  admitWhenLoadBelow }
+  admitWhenLoadBelow, admissionOpen, parseMaxLoad5 }
   from './lib/redecided-set.mjs';
 import { backfillHistory, HistoryRefused } from './backfill-history.mjs';
 import { deletionList, walkTxCursors, v5BlockCursors, DeletionListRefused }
   from './v5-deletion-list.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
+import { CLEARED_BODY_SOURCES } from './lib/refusal.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 let asserted = 0, failed = 0;
@@ -112,6 +113,38 @@ test('L2 — the delta publishes every trace, node, store and unlabelled, with i
      computeDelta({ follower, mirrorDir: mirror, instance: 'aztec-testnet', slug: 'aztec' })
        .snapshot.provenance.chain === 'aztec' && d.snapshot.provenance.chain === 'aztec-testnet');
   ck('the follower\'s snapshot is not modified by the delta', JSON.stringify(follower) === followerBytes);
+}
+
+test('L2 — the terms gate is an allow-list: a body source that is not cleared is withheld');
+{
+  // The same traced row, container in the mirror, from an UNLISTED source and (the control)
+  // from the cleared store. Only the listed one may publish its trace.
+  const UNCLEARED = h(20);
+  writeFileSync(join(cap, `${UNCLEARED}.ct`), `CT-${UNCLEARED}`);
+  writeFileSync(join(cap, `${UNCLEARED}.json`), '{}');
+  const withSource = (src) => ({ ...follower, transactions: [...follower.transactions,
+    traced(12, UNCLEARED, { bodySource: src, detail: 'derived from the body' })] });
+  const d = computeDelta({ follower: withSource('some-mirror'), mirrorDir: mirror,
+    instance: 'aztec-testnet' });
+  const r = d.snapshot.transactions.find((t) => t.txHash === UNCLEARED) ?? {};
+  ck('a row from an unlisted source is published as withheld-no-terms',
+     r.refusalReason === 'withheld-no-terms' && r.outcome === 'pruned'
+     && r.bodySource === 'some-mirror');
+  ck('…keeping only what the block supplies (no container, recorder or detail)',
+     r.container === undefined && r.recordedBy === undefined && r.detail === undefined
+     && r.effects === undefined && r.transactionFee === '0x10');
+  ck('…its container is not copied', !d.copies.some(([s]) => s.endsWith(`${UNCLEARED}.ct`)));
+  ck('…and the manifest lists it as withheld', d.manifest.withheld.join() === UNCLEARED);
+  ck('…the cleared rows beside it still publish their traces',
+     d.snapshot.transactions.find((t) => t.txHash === STORE)?.outcome === 'replayed');
+  const c = computeDelta({ follower: withSource('store'), mirrorDir: mirror,
+    instance: 'aztec-testnet' });
+  const cr = c.snapshot.transactions.find((t) => t.txHash === UNCLEARED) ?? {};
+  ck('CONTROL: the same row from the cleared store publishes its trace',
+     cr.outcome === 'replayed' && cr.container === `ct/${UNCLEARED}.ct`
+     && c.manifest.withheld.length === 0);
+  ck('the allow-list names exactly the node and the Aztec TxFileStore',
+     Object.keys(CLEARED_BODY_SOURCES).sort().join() === 'node,store');
 }
 
 test('L2 — a trace that has not reached the archive holds back its block and above');
@@ -287,6 +320,14 @@ const redecidedRow = (n, tx, extra = {}) => traced(n, tx, { bodySource: 'store',
     redecided: [set, readSealedRedecidedSet(makeSet([redecidedRow(13, RR)]))],
     mirrorDir: mirror, instance: 'aztec-testnet' }), RedecidedSetRefused));
 
+  const sx = computeDelta({ follower, redecided: [readSealedRedecidedSet(makeSet([
+    redecidedRow(13, RR, { bodySource: 'some-mirror' })]))], mirrorDir: mirror,
+    instance: 'aztec-testnet' });
+  const sr = sx.snapshot.transactions.find((t) => t.txHash === RR) ?? {};
+  ck('a re-decided row from an unlisted source is withheld, not traced',
+     sr.refusalReason === 'withheld-no-terms' && sr.container === undefined
+     && !sx.copies.some(([s]) => s.endsWith(`${RR}.ct`)) && sx.manifest.withheld.join() === RR);
+
   // HISTORY: a row sealed withheld-no-terms before the store was cleared.
   const hist = histFor([histWithheld]);
   const dh = computeDelta({ follower, history: hist, mirrorDir: mirror,
@@ -384,6 +425,39 @@ test('--max-load5: a re-decide worker starts a row only while load5 is below the
     { loadavg: seq(99), sleep, stop: () => slept.length >= 5 }) === 2);
   ck('vacuity: the real os.loadavg is read (an unreachable bound admits at once)',
      await admitWhenLoadBelow(Number.MAX_VALUE) === 0);
+}
+
+test('--admit-for: a re-decide run starts rows only inside its admission window');
+{
+  ck('inside the window a row may start', admissionOpen(1000, 999));
+  ck('at the deadline the window is closed (no row starts at or after it)',
+     !admissionOpen(1000, 1000) && !admissionOpen(1000, 5000));
+  ck('no --admit-for (Infinity): the window never closes', admissionOpen(Infinity, Number.MAX_VALUE));
+  // The run wires the window into BOTH places a worker can start a row from: the load wait
+  // gives up when the window closes, and the admission check refuses the next row.
+  const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'ingest-range.mjs'), 'utf8');
+  ck('ingest-range stops the load wait when the window closes, and refuses the next row',
+     src.includes("stop: () => stoppedBy !== null || !admissionOpen(admitUntil)")
+     && src.includes("if (!admissionOpen(admitUntil)) { stoppedBy ??= 'admission-window-closed'; break; }"));
+  ck('ingest-range saves every decided row as it is decided',
+     /decided\+\+;\n(?:\s*\/\/[^\n]*\n)*\s*save\(\);/.test(src));
+}
+
+test('--max-load5: a value that is not a non-negative number is refused, not read as NaN');
+{
+  const refused = (v) => { try { parseMaxLoad5(v); return false; } catch (e) { return e instanceof RangeError; } };
+  ck('abc, -1, NaN, Infinity, 1e3, "" and "20x" are refused',
+     ['abc', '-1', 'NaN', 'Infinity', '1e3', '', '20x'].every(refused));
+  ck('CONTROL: 0, 20 and 2.5 are read as numbers', parseMaxLoad5('0') === 0
+     && parseMaxLoad5('20') === 20 && parseMaxLoad5('2.5') === 2.5);
+  const cli = (v) => spawnSync(process.execPath, [join(here, 'ingest-range.mjs'), '--redecide',
+    '--max-load5', v], { encoding: 'utf8', timeout: 60_000 });
+  const bad = cli('abc');
+  ck('ingest-range --redecide --max-load5 abc exits 2 naming the flag',
+     bad.status === 2 && /--max-load5 must be a non-negative number/.test(bad.stderr));
+  const good = cli('20');
+  ck('CONTROL: --max-load5 20 passes the parse (it stops later, on the missing --input)',
+     !/--max-load5 must/.test(good.stderr) && /usage: --redecide/.test(good.stderr));
 }
 
 test('L3 — the audit reads the TREE against the snapshots as they lie on disk');
@@ -610,6 +684,20 @@ const MUTANTS = [
   ['the gate on UNLABELLED rows only (an absent bodySource read as the store)',
    'site-publish.mjs', `    const r = redecide(t0, 'follower');`,
    `    if (t0.bodySource === undefined && TRACED_OUTCOMES.includes(t0.outcome)) { rows.push({ txHash: t0.txHash, blockNumber: t0.blockNumber, txIndexInBlock: t0.txIndexInBlock, revertCode: t0.revertCode, outcome: 'pruned', refusalReason: 'withheld-no-terms', reason: 'no terms' }); continue; }\n    const r = redecide(t0, 'follower');`],
+  ['the admission window never closes',
+   'lib/redecided-set.mjs', 'export const admissionOpen = (admitUntilMs, nowMs = Date.now()) => nowMs < admitUntilMs;',
+   'export const admissionOpen = (admitUntilMs, nowMs = Date.now()) => true;'],
+  ['ingest-range ignores the admission window when admitting a row',
+   'ingest-range.mjs', "      if (!admissionOpen(admitUntil)) { stoppedBy ??= 'admission-window-closed'; break; }\n", ''],
+  ['ingest-range saves only once a minute again',
+   'ingest-range.mjs', '      save();\n      if (Date.now() - lastProgress > 60_000)', '      if (Date.now() - lastProgress > 60_000)'],
+  ['the terms gate lets every source through (no allow-list)',
+   'lib/refusal.mjs', `export const isClearedBodySource = (source) => source === undefined || source === null`,
+   `export const isClearedBodySource = (source) => true || source === undefined || source === null`],
+  ['the delta skips the terms gate on follower rows',
+   'site-publish.mjs', `    const w = termsGate(t0);\n    if (w) { rows.push(w); continue; }`, ''],
+  ['the delta skips the terms gate on re-decided rows',
+   'site-publish.mjs', `    const w = termsGate(row);\n    if (w) { rows.push(w); return; }`, ''],
   ['the delta drops bodySource from a published trace (provenance lost)',
    'site-publish.mjs', 'const t = { ...t0, container:', 'const t = { ...t0, bodySource: undefined, container:'],
   ['a re-decided set may replace ANY row',
@@ -676,8 +764,8 @@ if (!IN_MUTANT) {
 
 server.close();
 rmSync(tmp, { recursive: true, force: true });
-// 85 behaviour arms plus one per source mutation (12). A mutant run counts the 85 only.
-const BASE_ARMS = 115;
+// Behaviour arms plus one per source mutation (MUTANTS). A mutant run counts the behaviour arms only.
+const BASE_ARMS = 138;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

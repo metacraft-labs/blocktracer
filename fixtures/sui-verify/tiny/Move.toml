@@ -1,0 +1,11 @@
+# A two-module Move package with no dependencies at all (`implicit-dependencies = false`
+# keeps the Sui CLI from adding the framework), so compiling it needs no network and takes
+# well under a second. `tools/chain/sui-producer-selftest.mjs` §11 compiles it with a real
+# `sui` binary when SUI_BIN names one, and compares the modules with `expected.json`.
+[package]
+name = "tiny"
+edition = "2024"
+implicit-dependencies = false
+
+[addresses]
+tiny = "0x0"

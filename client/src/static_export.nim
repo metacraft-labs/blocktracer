@@ -843,7 +843,13 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   OutputDir = outDir
   ensureDir(OutputDir)
   let root = newDataRoot(dataDir)
+  # The same three caches the whole-site export turns on, for the same reason
+  # (one export is one moment): `routesAffectedBy` with `prevHead -1` IS the
+  # whole-site enumeration for one chain, and every list page it then renders
+  # asks for the block list again. Without the memo each of those rebuilt it.
   enableSingletonJsonCache()
+  enableBlockRefMemo()
+  enableHeightIndexMemo()
   let cssBytes = siteCss()
   let cssName = ($secureHash(cssBytes)).toLowerAscii[0 ..< 16] & ".css"
   ensureDir(OutputDir / "_a")
@@ -936,6 +942,8 @@ proc exportHashIndexRebuild(chain, dataDir, storeDir, outDir: string) =
   ensureDir(outDir)
   let root = newDataRoot(dataDir)
   enableSingletonJsonCache()
+  enableBlockRefMemo()      # the enumeration below walks every page; see `exportPack`
+  enableHeightIndexMemo()
   let routes = routesAffectedBy(root, RenderDelta(chain: chain, prevHead: -1, prevFinalized: -1))
   let r = rebuildHashIndexFor(outDir, chain, root, routes, storeDir)
   var keys: seq[string]
