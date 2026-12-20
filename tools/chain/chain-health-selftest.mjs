@@ -606,6 +606,30 @@ console.error('\n§5 — H-RECORDER-UNATTRIBUTED: a defect has to be pinnable to
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════════════
+console.error('\n§5a — H-EXECUTED-CLASS-UNPINNED: a traced Aztec row records the class it ran, pinned');
+{
+  const ARTS = [{ address: '0x03', contractClassId: '0x1f85', resolved: true }];
+  const row = (over = {}) => ({ txHash: '0xe1', blockNumber: 7, txIndexInBlock: 0, outcome: 'replayed',
+    container: 'ct/0xe1.ct', containerBytes: 8, recording: { steps: 1 },
+    contractReferenceBlock: 7, artifacts: ARTS, ...over });
+  const aztec = { chain: 'aztec-testnet' };
+  const pinnedTree = one(tree({ rows: [row()], provenance: aztec, containers: ['0xe1.ct'] }));
+  ck('twin: a traced Aztec row pinned to its block with a class per contract raises nothing, and the check RAN',
+     !has(pinnedTree, 'H-EXECUTED-CLASS-UNPINNED') && pinnedTree.checkStatus['H-EXECUTED-CLASS-UNPINNED'].ran === true);
+  const flagged = one(tree({ rows: [row({ executedClassUnpinned: true })], provenance: aztec, containers: ['0xe1.ct'] }));
+  const silent = one(tree({ rows: [row({ contractReferenceBlock: 'latest' })], provenance: aztec, containers: ['0xe1.ct'] }));
+  bite('mutation: a row the producer flagged raises H-EXECUTED-CLASS-UNPINNED, naming it',
+       has(flagged, 'H-EXECUTED-CLASS-UNPINNED')
+       && flagged.findings.find((x) => x.check === 'H-EXECUTED-CLASS-UNPINNED').txHash === '0xe1');
+  bite('mutation: …and so does an unflagged row resolved as of \'latest\', said to be unflagged',
+       has(silent, 'H-EXECUTED-CLASS-UNPINNED')
+       && silent.findings.find((x) => x.check === 'H-EXECUTED-CLASS-UNPINNED').flaggedByProducer === false
+       && silent.summary.executedClassUnpinnedRows === 1);
+  const other = one(tree({ rows: [row({ contractReferenceBlock: 'latest' })], containers: ['0xe1.ct'] }));
+  ck('scope: a snapshot of another chain is out of scope, and the check reports NOT RUN',
+     !has(other, 'H-EXECUTED-CLASS-UNPINNED') && other.checkStatus['H-EXECUTED-CLASS-UNPINNED'].ran === false);
+}
+
 console.error('\n§6 — the accounting, the artifact and the CLI');
 // ═══════════════════════════════════════════════════════════════════════════════════════
 {
@@ -1971,7 +1995,7 @@ console.error('');
 // So the figure is declared in three parts, and the total checked is the one for the
 // configuration that actually ran:
 //
-//   BASE_ARMS                              runs on every host      221
+//   BASE_ARMS                              runs on every host      225
 //   + READER_ARMS         where `ct-print` IS present               31   → 252
 //   + NO_READER_ARMS      where it is NOT                            3   → 224
 //
@@ -1986,7 +2010,7 @@ console.error('');
 // figure is a floor and neither is skipped when the reader is missing. The counter belonging to
 // the configuration that did NOT run must be zero — an arm that drifted from one block into the
 // other would otherwise be subtracted from one exact figure and added to an unchecked one.
-const BASE_ARMS = 221;
+const BASE_ARMS = 225;
 const READER_ARMS = 31;
 const NO_READER_ARMS = 3;
 const CONFIG_ARMS = HAVE_REAL_READER ? READER_ARMS : NO_READER_ARMS;

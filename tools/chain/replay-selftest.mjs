@@ -1325,7 +1325,35 @@ async function main() {
        src.split(needle).length === 2 && mres.classId === NEW && mres.from === 'capture');
     await rm(md, { recursive: true, force: true });
   }
-  expectCount(173);
+  {
+    // THE EXECUTED CLASSES, RECORDED AND PINNED (Chain-Data-Ingestion §2): a traced row whose
+    // report does not pin them to its block, or names no class for a contract, is flagged
+    // `executedClassUnpinned` and keeps its trace.
+    const { executedClassesPinned } = await import('./lib/replay.mjs');
+    const ARTS = [{ address: '0x' + '0'.repeat(63) + '3', contractClassId: '0x1f85', resolved: true }];
+    const report = (over) => ({ ...reproducedReport, l2BlockNumber: 63670, contractReferenceBlock: 63670, artifacts: ARTS, ...over });
+    const run = (over) => decide({ code: 0, out: JSON.stringify(report(over)), err: '' });
+    const good = run({});
+    ck('a report pinned to its block with a class per contract is traced and NOT flagged',
+       good.outcome === 'replayed' && good.executedClassUnpinned === undefined);
+    const latest = run({ contractReferenceBlock: 'latest' });
+    const none = run({ artifacts: undefined });
+    const noClass = run({ artifacts: [{ address: ARTS[0].address, resolved: false }] });
+    ck('a \'latest\' reference, no artifacts, or an entry with no class: each traced AND flagged',
+       [latest, none, noClass].every((d) => d.outcome === 'replayed' && d.container === REL && d.executedClassUnpinned === true));
+    const src = _rfs(new URL('./lib/replay.mjs', import.meta.url), 'utf8');
+    const needle = ' && row.contractReferenceBlock === block';
+    const md = await mkdtemp(join(tmpdir(), 'pinned-'));
+    const mp = join(md, 'pinned.mjs');
+    const fn = src.slice(src.indexOf('export function executedClassesPinned'), src.indexOf('\n}\n', src.indexOf('export function executedClassesPinned')) + 3);
+    await writeFile(mp, fn.replace(needle, ''));
+    const mutant = (await import(new URL(`file://${mp}`).href)).executedClassesPinned;
+    bite('mutation: without the block comparison a \'latest\' row reads as pinned',
+       fn.split(needle).length === 2 && mutant({ l2BlockNumber: 63670, contractReferenceBlock: 'latest', artifacts: ARTS }) === true
+       && executedClassesPinned({ l2BlockNumber: 63670, contractReferenceBlock: 'latest', artifacts: ARTS }) === false);
+    await rm(md, { recursive: true, force: true });
+  }
+  expectCount(176);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;
