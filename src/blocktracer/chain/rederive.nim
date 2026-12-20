@@ -17,6 +17,8 @@ type
     language*: string                            ## `noir` for a Noir artifact
     files*: seq[tuple[path, content: string]]    ## the artifact's file map
     fileDigests*: Table[string, string]          ## path -> sha256 of its source
+    debugSymbols*: JsonNode                      ## `{public_dispatch}` as the artifact stores it
+    fileMap*: JsonNode                           ## the artifact's `file_map` as stored
 
   Rederiver* = proc (release: AllowedRelease, contract: string): Rederived {.closure.}
     ## Fetches `release`, checks it against its integrity and re-derives
@@ -60,4 +62,54 @@ proc nodeRederiver*(tool: string,
       for path, src in j["files"]: result.files.add (path: path, content: src.getStr)
     if j{"fileDigests"} != nil and j["fileDigests"].kind == JObject:
       for path, d in j["fileDigests"]: result.fileDigests[path] = d.getStr
+    result.debugSymbols = j{"debugSymbols"}
+    result.fileMap = j{"fileMap"}
+
+type
+  DebugDigest* = object
+    ## A source bundle's debug digest, recomputed from the debug information it carries
+    ## (`tools/chain/lib/release-rederive.mjs` `bundleDebugDigestOf`).
+    ok*: bool
+    why*: string         ## when not `ok`
+    debugDigest*: string ## by the shared rule
+
+  DebugDigester* = proc (bundle: JsonNode): DebugDigest {.closure.}
+    ## Recomputes a source bundle's debug digest by the shared digest rule over its
+    ## `debugSymbols.public_dispatch` and `fileMap`, and checks its `files` are exactly
+    ## the file map's. Injectable like `Rederiver`; `nodeDebugDigester` is the
+    ## implementation (the rule is the runtime's, held to its vector in JavaScript).
+
+proc nodeDebugDigester*(tool: string): DebugDigester =
+  ## A `DebugDigester` that runs `tools/chain/debug-digest.mjs` (`tool`) under `node`
+  ## over the bundle, written to a temporary file. A run that fails, or answers
+  ## anything but the tool's JSON, is `ok: false`. Answers are kept per bundle text,
+  ## so a class offered by many transactions is digested once.
+  var memo = initTable[string, DebugDigest]()
+  result = proc (bundle: JsonNode): DebugDigest =
+    let text = $bundle
+    if text in memo: return memo[text]
+    let path = getTempDir() / ("bt-debug-digest-" & $getCurrentProcessId() & ".json")
+    var outp = ""
+    var code = -1
+    try:
+      writeFile(path, text)
+      let p = startProcess(findExe("node"), args = @[tool, path],
+                           options = {poStdErrToStdOut})
+      outp = p.outputStream.readAll()
+      code = p.waitForExit()
+      p.close()
+    except CatchableError as e:
+      result = DebugDigest(why: "the debug digest tool could not be run: " & e.msg)
+    finally:
+      try: removeFile(path) except CatchableError: discard
+    if result.why.len > 0: return
+    if code != 0:
+      return DebugDigest(why: "the debug digest tool exited " & $code)
+    var j: JsonNode
+    try: j = parseJson(outp.strip.splitLines[^1])
+    except CatchableError:
+      return DebugDigest(why: "the debug digest tool answered no JSON")
+    result = (if j{"ok"}.getBool: DebugDigest(ok: true, debugDigest: j{"debugDigest"}.getStr)
+              else: DebugDigest(why: j{"why"}.getStr("the debug digest could not be recomputed")))
+    memo[text] = result
 

@@ -10,6 +10,7 @@
 //
 //   node tools/chain/check-served-trees.mjs --site DIR --origin URL|DIR \
 //        --pointer-targets DIR [--cache DIR] [--drops FILE] [--helper BIN]
+//        [--private-path-patterns FILE]
 //   node tools/chain/check-served-trees.mjs --origin URL|DIR --chain C \
 //        --generation G --upload-tree DIR --pointer-targets DIR …
 //
@@ -47,10 +48,13 @@
 //     a full decode and scan of every container of a judged chain in the site and in
 //     `--pointer-targets` (a copy of what the origin serves now), and byte equality
 //     of `positions.json`, `calltrace.json` and `instructions.json` for a trace
-//     address both trees hold.
+//     address both trees hold. A value text is private-path-shaped when a pattern of
+//     `tools/chain/private-path-patterns.json` (or `--private-path-patterns FILE`)
+//     matches it; the helper reads that file at run time and refuses the run, with
+//     exit 2, when it is missing or malformed.
 //
-// Exit 0 when every check passes, 1 on a finding, 2 on a usage error or a refused
-// `--pointer-targets`.
+// Exit 0 when every check passes, 1 on a finding, 2 on a usage error, a refused
+// `--pointer-targets` or a refused pattern file.
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -258,6 +262,7 @@ function parseArgs(argv) {
       case '--cache': o.cache = take(i); i++; break;
       case '--drops': o.drops = take(i); i++; break;
       case '--helper': o.helper = take(i); i++; break;
+      case '--private-path-patterns': o.patterns = take(i); i++; break;
       case '--timeout-ms': o.timeoutMs = Number(take(i)); i++; break;
       default: throw new Error(`unknown argument ${a}`);
     }
@@ -308,10 +313,17 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
   }
   let stats = null;
   if (helper && chains.length) {
-    const args = ['--site', o.site, '--cache', join(cacheDir, 'verdicts'), '--drops', drops];
+    const args = ['--site', o.site, '--cache', join(cacheDir, 'verdicts'), '--drops', drops,
+      '--private-path-patterns', o.patterns ?? join(HERE, 'private-path-patterns.json')];
     args.push('--pointer-targets', o.live);
     for (const c of chains) args.push('--chain', c);
     const r = spawnSync(helper, args, { encoding: 'utf8', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'inherit'] });
+    // Exit 2 is the helper refusing to run (its reason is on stderr, inherited): a
+    // refused pattern file refuses the whole check, as a refused live copy does.
+    if (r.status === 2) {
+      console.error('check-served-trees: REFUSED: the tree check refused to run (see above)');
+      return 2;
+    }
     let out = null;
     try { out = JSON.parse(r.stdout); } catch { /* reported below */ }
     if (!out || (r.status !== 0 && r.status !== 1)) {

@@ -67,11 +67,17 @@ proc usage() =
                            [--scope full|curated|curatedIfWhole|delta] [--base DIR]
                            [--container-encoding br|identity]
                            [--rederive-tool tools/chain/rederive-class.mjs]
+                           [--debug-digest-tool tools/chain/debug-digest.mjs]
 
   --rederive-tool lets a delta name a served bundle in its own pointer for a shown
   class whose capture offers no bundle, after re-deriving that bundle from the
   release tools/chain/source-display.json pins (fetched from the npm registry).
-  Without it every such class is withdrawn (Static-Site-Architecture.md §2.1a)."""
+  Without it every such class is withdrawn (Static-Site-Architecture.md §2.1a).
+
+  --debug-digest-tool recomputes, by the shared digest rule, the debug digest of every
+  source bundle the capture or its sidecar offers for a class the source-display rule
+  judges, from the debug information the bundle carries; a bundle whose digest is not
+  every recorded one is withheld. Without it every such bundle is withheld."""
 
 proc main() =
   var
@@ -84,6 +90,7 @@ proc main() =
     encoding = ceBrotli
     pending = ""
     rederiveTool = ""
+    debugDigestTool = ""
 
   proc assign(k, v: string) =
     case k
@@ -108,10 +115,12 @@ proc main() =
         quit 2
     of "base": baseDir = v
     of "rederive-tool": rederiveTool = v
+    of "debug-digest-tool": debugDigestTool = v
     else: discard
 
   const valueFlags = ["snapshot", "s", "out", "o", "generation", "g", "scope",
-                      "container-encoding", "base", "rederive-tool"]
+                      "container-encoding", "base", "rederive-tool",
+                      "debug-digest-tool"]
   var p = initOptParser()
   for kind, key, val in p.getopt():
     case kind
@@ -147,7 +156,9 @@ proc main() =
                                       containerEncoding: encoding,
                                       baseDir: baseDir,
                                       rederive: (if rederiveTool.len == 0: nil
-                                                 else: nodeRederiver(rederiveTool))))
+                                                 else: nodeRederiver(rederiveTool)),
+                                      debugDigest: (if debugDigestTool.len == 0: nil
+                                                    else: nodeDebugDigester(debugDigestTool))))
   except CatchableError as e:
     # THE REFUSAL IS THE PRODUCT, not an error to swallow: `ingest.nim` raises
     # rather than publishing a half-ingested chain, and a range operation has to

@@ -23,6 +23,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..', '..');
 const WORK = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'served-trees-selftest-'));
 const CACHE = join(WORK, 'cache');
+// The private-path patterns' one data file, which the helper reads at run time.
+const PATTERNS = join(HERE, 'private-path-patterns.json');
 let n = 0;
 const ok = (cond, what) => { assert.ok(cond, what); n += 1; console.log(`  ok      ${what}`); };
 
@@ -317,9 +319,9 @@ console.log('variable values: decoded in full; names unscanned, values judged (S
     ['a withheld class\'s source line', { string: SECRET_LINE }, 'holds the source line'],
     ['a withheld class\'s source line, nested', { variant: 'Some', of: { tuple: [{ int: 0 }, { string: `    ${SECRET_LINE}` }] } },
       'holds the source line'],
-    ['a private-path-shaped value', { string: PRIVATE }, 'private-path-shaped text (/home/<user>)'],
+    ['a private-path-shaped value', { string: PRIVATE }, 'private-path-shaped text (pattern home-linux)'],
     ['a private-path-shaped value, nested', { struct: [{ error: 'open C:\\Users\\example-user\\x failed' }] },
-      'private-path-shaped text (<drive>:\\Users\\<user>)'],
+      'private-path-shaped text (pattern home-windows)'],
   ]) {
     const r = await run(valueCase(v(value)));
     ok(failsWith(r, needle) && !r.text.includes(PRIVATE) && !r.text.includes('example-user'),
@@ -330,9 +332,9 @@ console.log('variable values: decoded in full; names unscanned, values judged (S
     ok(failsWith(await run(valueCase(v(value), { functions: ['Foo::secret_fee'] })), "values: 1 value(s) naming a withheld function"),
        `${what} in a variable value fails (values)`);
   }
-  for (const [shape, value] of [['/Users/<user>', '/Users/example-user/x'], ['/root/<name>', 'cd /root/build'],
-    ['/nix/store/<hash>-<name>', `/nix/store/${'a'.repeat(32)}-example`], ['<drive>:\\Users\\<user>', 'd:/users/example-user']]) {
-    ok(failsWith(await run(valueCase(v({ string: value }), { withBundle: false })), `(${shape})`),
+  for (const [shape, value] of [['home-macos', '/Users/example-user/x'], ['home-root', 'cd /root/build'],
+    ['nix-store', `/nix/store/${'a'.repeat(32)}-example`], ['home-windows', 'd:/users/example-user']]) {
+    ok(failsWith(await run(valueCase(v({ string: value }), { withBundle: false })), `(pattern ${shape})`),
        `the private-path matcher recognises ${shape}`);
   }
   // A byte array or a string type spells text: it is decoded and judged like a string,
@@ -366,7 +368,8 @@ console.log('variable values: decoded in full; names unscanned, values judged (S
   const t = valueCase(v({ string: `at ${SECRET_PATH}:5` }), { withBundle: false });
   const helperRun = () => {
     const r = spawnSync(HELPER, ['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
-      '--cache', cache, '--drops', join(HERE, 'source-display-drops.json')], { encoding: 'utf8' });
+      '--cache', cache, '--drops', join(HERE, 'source-display-drops.json'),
+      '--private-path-patterns', PATTERNS], { encoding: 'utf8' });
     return { code: r.status, out: JSON.parse(r.stdout) };
   };
   const first = helperRun();
@@ -453,7 +456,8 @@ console.log('the verdict cache: reused only for the same container, decision and
   const t = scenario((x) => { servedMarked(x, withDebug()); admit(x.live); });
   const helperRun = () => {
     const r = spawnSync(HELPER, ['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
-      '--cache', cache, '--drops', join(HERE, 'source-display-drops.json')], { encoding: 'utf8' });
+      '--cache', cache, '--drops', join(HERE, 'source-display-drops.json'),
+      '--private-path-patterns', PATTERNS], { encoding: 'utf8' });
     return { code: r.status, out: JSON.parse(r.stdout) };
   };
   const first = helperRun();
@@ -537,6 +541,165 @@ console.log('--pointer-targets is required, and must be a staged live copy (SEC-
      'the tree helper refuses to run without --pointer-targets');
 }
 
+console.log('a container is judged whatever chain its manifest names (SEC-962)');
+{
+  // A second chain the rule judges, with its own generation, transaction, withdrawn
+  // class and trace, in the live copy. Its trace carries debug data of the withheld
+  // class unless `clean`.
+  const OTHER = 'aztec-devnet';
+  const TRACE2 = `t/ef/01/ef01${hex('trace-two', 22)}`;
+  const registryWith = (dir, chains) => {
+    const reg = JSON.parse(readFileSync(join(dir, 'registry/chains.v1.json'), 'utf8'));
+    for (const c of chains) reg.chains[c] = reg.chains[CHAIN];
+    put(dir, 'registry/chains.v1.json', reg);
+  };
+  const otherTrace = (dir, chain, spec) => {
+    put(dir, `d/${chain}/current.json`, { chain, generation: '1' });
+    put(dir, `d/${chain}/g/1/summary.json`, { chain, generation: '1', sourceDecision: SOURCE_DECISION_RULE });
+    put(dir, `d/${chain}/g/1/root.json`, { chain, generation: '1', maps: {} });
+    put(dir, `d/${chain}/tx/${TX.slice(2, 6)}/${TX}.json`, { chain, codeEdges: [{ address: A, codeHash: CLS }] });
+    put(dir, `src/${chain}/${CLS}/current.json`, { chain, codeHash: CLS, withheld: true });
+    writeContainer(join(dir, TRACE2, 'trace.ct'), spec);
+    put(dir, `${TRACE2}/manifest.json`, { schema: 1, chain, tx: TX, sourceBundles: {}, container: { file: 'trace.ct' } });
+  };
+  const single = ['--chain', CHAIN];
+
+  // THE SINGLE-CHAIN FORM: a registered chain it was not given is still judged.
+  ok((await run(scenario((t) => { servedMarked(t); registryWith(t.site, [OTHER]); otherTrace(t.live, OTHER, bytecodeOnly); }),
+    single)).code === 0,
+     'CONTROL: --chain C over a clean container of another registered chain passes');
+  const leaked = await run(scenario((t) => { servedMarked(t); registryWith(t.site, [OTHER]); otherTrace(t.live, OTHER, withDebug()); }),
+    single);
+  ok(failsWith(leaked, `${OTHER}: [withheld-debug-data] ${TRACE2}/trace.ct: funcs:`),
+     '--chain C still scans a container of another registered chain, and its withheld debug data fails, naming that chain');
+  const undecided = await run(scenario((t) => {
+    servedMarked(t); registryWith(t.site, [OTHER]); otherTrace(t.live, OTHER, bytecodeOnly);
+    put(t.live, `src/${OTHER}/${CLS}/current.json`, 'not a pointer');
+  }), single);
+  ok(failsWith(undecided, `the current decision of chain '${OTHER}' for its classes cannot be formed`),
+     '--chain C fails a container of another chain whose decision cannot be formed, naming the chain');
+
+  // THE REGISTRY FORM: a container naming a chain the registry lacks fails, naming it,
+  // and is still decoded so the finding says what it carries.
+  const UNLISTED = 'aztec-unlisted';
+  const unlisted = await run(scenario((t) => { servedMarked(t); otherTrace(t.live, UNLISTED, withDebug()); }));
+  ok(failsWith(unlisted, `its manifest names chain '${UNLISTED}', which is not in the client registry`)
+     && unlisted.text.includes(`${UNLISTED}: [withheld-debug-data] ${TRACE2}/trace.ct`),
+     'the registry form fails a container whose manifest names an unregistered chain, naming it, and judges what it carries');
+  ok(failsWith(await run(scenario((t) => { servedMarked(t); otherTrace(t.live, UNLISTED, bytecodeOnly); })),
+    `its manifest names chain '${UNLISTED}'`),
+     'a clean container of an unregistered chain fails too: it cannot be judged');
+
+  // THE ADDRESS MAP IS PART OF THE VERDICT'S KEY: a transaction whose address-to-class
+  // map changed, with the same classes, is never answered from the cache.
+  const cache = join(WORK, 'cache-address-map');
+  const t = scenario((x) => servedMarked(x));
+  const helperRun = () => {
+    const r = spawnSync(HELPER, ['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
+      '--cache', cache, '--drops', join(HERE, 'source-display-drops.json'),
+      '--private-path-patterns', PATTERNS], { encoding: 'utf8' });
+    return { code: r.status, out: JSON.parse(r.stdout) };
+  };
+  ok(helperRun().out.stats.scanned === 1 && helperRun().out.stats.cacheHits === 1,
+     'CONTROL: the same container, decision, references and address map is answered from the cache');
+  txObject(t.live, [{ address: A, codeHash: CLS }, { address: `0x${hex('address-b')}`, codeHash: CLS }]);
+  const moved = helperRun();
+  ok(moved.out.stats.cacheHits === 0 && moved.out.stats.scanned === 1,
+     'a changed address map with the same classes is judged afresh, not answered from the cache');
+}
+
+console.log('the private-path patterns are data, read from their one file (SEC-962)');
+{
+  // A bytecode-level container whose step inside the withheld class's call carries
+  // one register value (`opcode`), so an arm judges the value alone.
+  const valueCase = (values) => scenario((t) => servedMarked(t, { ...bytecodeOnly,
+    body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values } : b)) }));
+  const v = (value) => [{ name: 'opcode', value }];
+  // THE COMMITTED FILE'S FORMAT. Its bytes are shared with the pre-deploy tool that
+  // introduced it and are taken as they are; this asserts what a reader relies on.
+  const doc = JSON.parse(readFileSync(PATTERNS, 'utf8'));
+  const names = (doc.patterns ?? []).map((p) => p.name);
+  ok(doc.format === 'blocktracer/private-path-patterns@1' && Array.isArray(doc.patterns) && doc.patterns.length > 0
+     && doc.patterns.every((p) => ['name', 'regex', 'description'].every((k) => typeof p[k] === 'string' && p[k].trim() !== ''))
+     && new Set(names).size === names.length,
+     'the committed pattern file states its format and names each pattern once, with a regex and a description');
+  ok(doc.patterns.every((p) => { const re = new RegExp(p.regex, 'u'); return !re.test(''); }),
+     'every committed regex compiles in JavaScript and matches no empty text');
+  // One planted value per pattern: every pattern of the committed file is found by the
+  // helper, by name, and by JavaScript reading the same regex. Synthetic values: no
+  // account is named `example-user`, and the store hashes repeat one character.
+  const planted = {
+    'home-linux': 'open /home/example-user/x.nr',
+    'home-macos': '/Users/example-user/x',
+    'home-windows': 'C:\\Users\\example-user\\x',
+    'home-root': 'cd /root/build',
+    'nix-store': `/nix/store/${'a'.repeat(32)}-example`,
+    'guix-store': `/gnu/store/${'b'.repeat(32)}-example`,
+    'build-dir': 'cd /build/source',
+    'nix-var': '/nix/var/nix/profiles/per-user/example-user',
+  };
+  ok(names.every((name) => name in planted) && Object.keys(planted).every((name) => names.includes(name)),
+     'every committed pattern has a planted value here, and every planted value a pattern');
+  for (const p of doc.patterns) {
+    const value = planted[p.name];
+    ok(new RegExp(p.regex, 'u').test(value)
+       && failsWith(await run(valueCase(v({ string: value }))), `(pattern ${p.name})`),
+       `the planted value of ${p.name} is found by the helper reading the committed file, by name`);
+  }
+  // A PATTERN REMOVED FROM THE FILE IS NO LONGER FOUND: the helper reads the file it is
+  // given, and nothing in code adds the pattern back.
+  const without = join(WORK, 'patterns-without-home-linux.json');
+  writeFileSync(without, JSON.stringify({ ...doc, patterns: doc.patterns.filter((p) => p.name !== 'home-linux') }));
+  ok((await run(valueCase(v({ string: planted['home-linux'] })),
+    ['--private-path-patterns', without])).code === 0,
+     'with home-linux removed from the file, its planted value is no longer found');
+  ok(failsWith(await run(valueCase(v({ string: planted['home-macos'] })),
+    ['--private-path-patterns', without]), '(pattern home-macos)'),
+     'CONTROL: the patterns left in that file are still found');
+  // A missing or malformed file refuses the run, by name, with exit 2.
+  const t = valueCase(v({ string: 'transfer ok' }));
+  const helperWith = (file) => spawnSync(HELPER, ['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
+    '--drops', join(HERE, 'source-display-drops.json'), ...(file ? ['--private-path-patterns', file] : [])],
+  { encoding: 'utf8' });
+  const variant = (name, text) => { const f = join(WORK, name); writeFileSync(f, text); return f; };
+  const one = (p) => JSON.stringify({ ...doc, patterns: [{ ...doc.patterns[0], ...p }] });
+  for (const [what, file, needle] of [
+    ['without --private-path-patterns', null, '--private-path-patterns FILE is required'],
+    ['a missing file', join(WORK, 'no-such-patterns.json'), 'cannot be read'],
+    ['a file that is not JSON', variant('p-notjson.json', '{"format": '), 'does not parse as JSON'],
+    ['another format', variant('p-format.json', JSON.stringify({ ...doc, format: 'blocktracer/private-path-patterns@2' })),
+      'states format'],
+    ['no patterns', variant('p-none.json', JSON.stringify({ ...doc, patterns: [] })), 'lists no patterns'],
+    ['a pattern without a description', variant('p-nodesc.json', one({ description: '' })), 'has no description'],
+    ['a repeated name', variant('p-repeat.json', JSON.stringify({ ...doc, patterns: [doc.patterns[0], doc.patterns[0]] })),
+      'repeats the name'],
+    ['a regex outside the portable subset (\\s)', variant('p-ws.json', one({ regex: '/home/\\s' })), 'leaves the portable subset'],
+    ['a regex outside the portable subset (lookbehind)', variant('p-lb.json', one({ regex: '(?<=x)/home/' })),
+      'leaves the portable subset'],
+    ['a regex that matches the empty text', variant('p-empty.json', one({ regex: '(?:/home/)?' })), 'matches the empty text'],
+  ]) {
+    const r = helperWith(file);
+    ok(r.status === 2 && r.stderr.includes(needle), `the helper refuses ${what}, by name, with exit 2`);
+  }
+  ok(helperWith(PATTERNS).status === 0, 'CONTROL: the helper runs over the committed file');
+  ok((await run(t, ['--private-path-patterns', join(WORK, 'no-such-patterns.json')])).code === 2,
+     'the check refuses to run, with exit 2, when the pattern file is missing');
+}
+
+console.log('a bundle is the bytes its id names (SEC-962)');
+{
+  ok((await run(scenario((t) => { servedMarked(t, withDebug()); admit(t.live); }))).code === 0,
+     'CONTROL: a bundle whose bytes hash to its id admits its class');
+  const tampered = await run(scenario((t) => {
+    servedMarked(t, withDebug());
+    const id = admit(t.live).slice('sha1:'.length);
+    const p = join(t.live, `src/${CHAIN}/${CLS}/${id}.json`);
+    writeFileSync(p, readFileSync(p, 'utf8').replace('"codeHash"', '"codeHash" '));
+  }));
+  ok(failsWith(tampered, 'not to its sourceBundleId'),
+     'a bundle whose bytes do not hash to its id is not admitted: the served-pointer check names it');
+}
+
 console.log('the live data plane is staged read-only, by one script');
 {
   // A stand-in `aws` on PATH records every call and serves a fixed bucket listing: the
@@ -571,7 +734,7 @@ mkdir -p "$dest" && echo x > "$dest/one-\${prefix}.json"
 
 console.log(`\nassertion count: ${n}`);
 assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 6 + 2 + 4 + 2 + 4) + 11 + 5 + 3
-  + 5 + 4
+  + 5 + 7 + (3 + 8 + 2 + 11 + 1) + 2 + 4
   + 6);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

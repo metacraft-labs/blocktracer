@@ -145,6 +145,7 @@ import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { join, resolve, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
          refuseBodyUnavailable, refuseBodySourceUnreachable,
@@ -1912,8 +1913,12 @@ if (registrySeed) {
 
 say(`ingesting ${source.blocks} blocks / ${source.transactions} transactions -> ${treeDir}`);
 const tIngest = Date.now();
+// The debug digest of every source bundle a judged class's capture offers is recomputed by
+// the shared rule (SEC-962); without the tool the ingest withholds every such bundle.
 const ing = runCapture(ingestBin, ['--snapshot', source.dir, '--out', treeDir,
-                                   '--generation', gen, '--scope', 'full']);
+                                   '--generation', gen, '--scope', 'full',
+                                   '--debug-digest-tool',
+                                   fileURLToPath(new URL('./debug-digest.mjs', import.meta.url))]);
 report.ingest = { ms: Date.now() - tIngest, status: ing.status };
 try { report.ingest.result = JSON.parse(ing.stdout); } catch { report.ingest.raw = ing.stdout.slice(0, 2000); }
 if (ing.status !== 0) {

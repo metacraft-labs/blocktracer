@@ -163,6 +163,19 @@ export function sourceFilesOf(res, sourceLevel) {
 }
 
 /**
+ * The debug information a source-level resolution's bundle carries, and `null` for every other
+ * one: the artifact's `public_dispatch` debug symbols and its `file_map`, exactly as stored
+ * (aztec-avm-runtime `VerifiedArtifact.rawDebugSymbols` / `rawFileMap`, which its own
+ * `SourceBundle` carries as `debugSymbols` / `fileMap`). The ingest recomputes the bundle's debug
+ * digest from them by the shared rule and withholds a bundle that carries none.
+ */
+export function debugInfoOf(res, sourceLevel) {
+  const a = res?.artifact;
+  if (!sourceLevel || !a?.rawDebugSymbols || !a?.rawFileMap) return { debugSymbols: null, fileMap: null };
+  return { debugSymbols: a.rawDebugSymbols, fileMap: a.rawFileMap };
+}
+
+/**
  * The bundles a transaction's rows publish: one per SOURCE-LEVEL row with files, carrying its
  * binding and pin. `language` is the producer fact §5.3 asks a bundle to state.
  */
@@ -184,6 +197,8 @@ export function bundlesOf(rows, language) {
       debugDigest: r.debugDigest,
       language,
       files: Object.fromEntries(r.files.map((f) => [f.path, f.source])),
+      // What the digest is recomputed from (`debugInfoOf`); absent, the ingest withholds it.
+      ...(r.debugSymbols && r.fileMap ? { debugSymbols: r.debugSymbols, fileMap: r.fileMap } : {}),
     }));
 }
 

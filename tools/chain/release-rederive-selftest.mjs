@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
-import { debugDigestOf, filesOfTgz, integrityMatches, rederiveFromRelease }
+import { bundleDebugDigestOf, debugDigestOf, filesOfTgz, integrityMatches, rederiveFromRelease }
   from './lib/release-rederive.mjs';
 
 let n = 0;
@@ -109,6 +109,30 @@ console.log('re-deriving a class from a release');
   ok(!bad.ok, 'a contract name that is not a name is refused');
 }
 
+console.log('a bundle\'s debug digest, recomputed from the debug information it carries');
+{
+  const c = vector.cases[0];
+  const files = Object.fromEntries(Object.values(c.fileMap).map((f) => [f.path, f.source]));
+  const bundle = (over = {}) => ({ debugSymbols: c.debugSymbols, fileMap: c.fileMap, files, ...over });
+  const good = bundleDebugDigestOf(bundle());
+  ok(good.ok && good.debugDigest === c.expected.debugDigest,
+     'a bundle carrying the vector\'s debug information recomputes to the vector\'s digest');
+  const [p0] = Object.keys(files);
+  ok(!bundleDebugDigestOf(bundle({ files: { ...files, [p0]: `${files[p0]}x` } })).ok,
+     'a published file that differs from the file map is refused');
+  ok(!bundleDebugDigestOf(bundle({ files: { ...files, '/extra.nr': 'x' } })).ok,
+     'a published file the file map does not name is refused');
+  const fm = structuredClone(c.fileMap);
+  const id0 = Object.keys(fm)[0];
+  fm[id0].source += 'x';
+  const both = bundleDebugDigestOf(bundle({ fileMap: fm,
+    files: { ...files, [fm[id0].path]: fm[id0].source } }));
+  ok(both.ok && both.debugDigest !== c.expected.debugDigest,
+     'a file tampered in both the files and the file map recomputes to another digest');
+  ok(!bundleDebugDigestOf(bundle({ debugSymbols: undefined })).ok,
+     'a bundle that carries no debug symbols is refused');
+}
+
 console.log('the real release, by the vector\'s numbers');
 {
   const argi = process.argv.indexOf('--release-tarball');
@@ -125,6 +149,6 @@ console.log('the real release, by the vector\'s numbers');
 }
 
 console.log(`\nassertion count: ${n}`);
-const base = vector.cases.length * 2 + 3 + 3 + 8;
+const base = vector.cases.length * 2 + 3 + 3 + 8 + 5;
 assert.ok(n === base || n === base + 1, `assertion count ${n}`);
 console.log('PASS');

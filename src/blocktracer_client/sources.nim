@@ -113,9 +113,13 @@ proc resolveFromManifest*(chain: string, manifest: TraceManifest,
 
 proc storeReader(store: ObjectStore): PublishedRead =
   ## `source_display.admissionOf`'s reader over the object store.
-  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string] =
-    let r = store.getJson(rel)
-    (r.found, r.node, r.error)
+  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string,
+                                     data: string] =
+    # The bytes too, so a bundle is checked against its id (`bundleBytesWhyNot`).
+    let raw = store.get(rel)
+    if not raw.found: return (false, nil, "", "")
+    try: (true, parseJson(raw.body), "", raw.body)
+    except CatchableError as e: (true, nil, rel & ": " & e.msg, raw.body)
 
 proc pointerReference(store: ObjectStore, chain, codeHash: string,
                       judged, syntheticGeneration: bool): SourceBundleRef =
