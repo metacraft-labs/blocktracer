@@ -9,7 +9,10 @@
 //
 //   1. the capture's own record: a traced row's `artifacts[].contractClassId` for the address,
 //      accepted only when the row's `contractReferenceBlock` is the row's own block (the replay
-//      driver resolves each contract as of the settling block and says so there);
+//      driver resolves each contract as of the settling block and says so there). It is preferred
+//      to rule 3 for a reason beyond availability: it names the class the replay EXECUTED and whose
+//      effects were compared with the chain's, so an upgrade landing later in the same block cannot
+//      change it, while a block-pinned query answers the instance as of the block and would;
 //   2. a capture-time node transcript (committed fixtures only; not read here);
 //   3. a node query PINNED TO THE ROW'S BLOCK, `getContract(address, block)`, which a node answers
 //      only while it still holds that block's state;
@@ -54,7 +57,15 @@ export async function executedClassIdFor(row, address, getContractAtBlock) {
   return { classId, from: 'node-at-block' };
 }
 
-/** Whether a `getContractClass(classId)` answer is that class; any other answer is refused. */
-export function classAnswerIsTheClass(answer, classId) {
-  return answer != null && sameHex(String(answer.id ?? ''), classId);
+/**
+ * Whether a `getContractClass(classId)` answer can be the class executed at `block`: it names that
+ * class, and, when it carries its registration block (`l2BlockNumber`), the class was registered at
+ * or before `block` (a class registered later cannot have run then). The instance answer
+ * (`getContract`) carries no block of its own, so there is nothing to compare there.
+ */
+export function classAnswerIsTheClass(answer, classId, block) {
+  if (answer == null || !sameHex(String(answer.id ?? ''), classId)) return false;
+  const registered = answer.l2BlockNumber;
+  if (Number.isInteger(block) && Number.isInteger(registered) && registered > block) return false;
+  return true;
 }

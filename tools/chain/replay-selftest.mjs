@@ -1308,6 +1308,10 @@ async function main() {
     ck('a getContractClass answer naming another class is refused; the asked one is accepted',
        !classAnswerIsTheClass({ id: NEW }, OLD) && classAnswerIsTheClass({ id: OLD.toUpperCase().replace('0X', '0x') }, OLD)
        && !classAnswerIsTheClass(null, OLD));
+    ck('a class answer registered AFTER the row\'s block is refused; at or before it, accepted',
+       !classAnswerIsTheClass({ id: OLD, l2BlockNumber: 63671 }, OLD, 63670)
+       && classAnswerIsTheClass({ id: OLD, l2BlockNumber: 63670 }, OLD, 63670)
+       && classAnswerIsTheClass({ id: OLD, l2BlockNumber: 0 }, OLD, 63670));
     // MUTATION: drop the block-pin condition, and the 'latest' record would be taken as executed.
     const src = _rfs(new URL('./lib/executed-class.mjs', import.meta.url), 'utf8');
     const needle = '\n    && row.contractReferenceBlock === block;';
@@ -1321,7 +1325,7 @@ async function main() {
        src.split(needle).length === 2 && mres.classId === NEW && mres.from === 'capture');
     await rm(md, { recursive: true, force: true });
   }
-  expectCount(172);
+  expectCount(173);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

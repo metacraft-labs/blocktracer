@@ -248,10 +248,11 @@ for (const dir of snapshotDirs) {
                     note: 'the node serves no class for this instance' });
         continue;
       }
-      if (!classAnswerIsTheClass(cc, classId)) {
+      if (!classAnswerIsTheClass(cc, classId, t.blockNumber)) {
         rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
                     executedClassFrom: executed.from,
-                    note: `the node answered getContractClass(${classId}) with class ${cc.id}: refused` });
+                    note: `the node answered getContractClass(${classId}) with class ${cc.id}, `
+                      + `registered at block ${cc.l2BlockNumber}: not the class executed at block ${t.blockNumber}, refused` });
         continue;
       }
       const packedBytecode = Buffer.isBuffer(cc.packedBytecode)
