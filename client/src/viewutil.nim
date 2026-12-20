@@ -622,18 +622,12 @@ proc availabilityNote*(a: TraceAvailability; refusalReason: string;
 # hide every partially-debuggable transaction behind the same word as a
 # completely opaque one.
 #
-# **Two, and it survives even for a single-contract transaction:
-# `artifactHash` does not commit to source text.** What the three acceptance
-# checks prove is that the BYTECODE which ran is the bytecode in the artifact —
-# `computeArtifactHash` equals the class's `artifactHash`, `public_dispatch` is
-# byte-equal to `packedBytecode`, the class id recomputes. `debug_symbols` and
-# `file_map` are inside the artifact but outside the commitment, so an artifact
-# with every source location rewritten passes all three; that was demonstrated
-# rather than reasoned about. A published decoy makes the same point from the
-# other side: an npm release ships bytecode byte-identical to a deployed class
-# under a DIFFERENT artifact hash with DIFFERENT debug symbols, which a
-# bytecode-only check accepts and which then produces real-looking line numbers
-# out of a different compilation.
+# **Two, and it holds even for a single-contract transaction: the three
+# acceptance checks are about the bytecode.** They establish that the BYTECODE
+# which ran is the bytecode in the artifact — `computeArtifactHash` equals the
+# class's `artifactHash`, `public_dispatch` is byte-equal to `packedBytecode`,
+# the class id recomputes. Whether a class's source text and debug information
+# are shown is decided separately, once per class (SEC-962).
 #
 # So the honest sentence is "source was distributed for this code and it proves
 # out against the chain's commitment to the artifact", which is `available`. The
@@ -782,9 +776,9 @@ proc sourcesNote*(v: SourceCoverageView): string =
               (if v.contracts == 1: "contract" else: "code") &
               " has been published"
       if v.origins.len > 0: s.add " (from " & v.origins.join(", ") & ")"
-      # WHAT THE CHAIN BACKS, AND WHAT IT DOES NOT: the acceptance checks bind the
-      # bytecode to the class's artifactHash and class id; the source text and
-      # debug info ride outside that commitment (the comment above sourcesState).
+      # WHAT THE CHAIN BACKS: the acceptance checks bind the bytecode to the
+      # class's artifactHash and class id; whether source text and debug info are
+      # shown is decided per class (the comment above sourcesState).
       s.add ". Its bytecode, artifact hash and class ID match the chain; its " &
             "source text and debug information are not checked against it. " &
             "This transaction was recorded before its source was resolved, " &
