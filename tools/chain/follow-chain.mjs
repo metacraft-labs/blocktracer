@@ -81,12 +81,18 @@
 //   node tools/chain/follow-chain.mjs --runtime <aztec-avm-runtime> --node <node>=24 \
 //     [--url <rpc>] [--chain <slug>] [--snapshot <dir>] [--interval 60] \
 //     [--deadline-min 480] [--until 1] [--log <file>] [--dry-run] \
-//     --trusted-node <rpc> --node-trust operator-run|trusted
+//     --trusted-node <rpc> --node-trust operator-run|trusted \
+//     [--cross-check-url <rpc>]
 //
 //   --trusted-node / --node-trust   REQUIRED to replay (Chain-Data-Ingestion §4.9): the node a
 //                    replay reads state from, declared by configuration, and why it is
 //                    acceptable. `--url` must BE that node, or the follower refuses (exit 65)
 //                    before polling. `--dry-run` replays nothing and needs neither.
+//
+//   --cross-check-url  the INTERIM cross-check (Chain-Data-Ingestion §4.9), off by default: a
+//                    second, independent node every historic state read is also asked of.
+//                    On any difference, or if it cannot be asked, replaying stops for this
+//                    run (no row is written for the transaction in flight).
 //
 //   --until N        stop after N NEW replays land (default 1; 0 = never stop early)
 //   --until-complete-blocks N
@@ -103,6 +109,7 @@
 //                    about it vacuously true, so the LOG is the evidence, not the snapshot.
 
 import { mkdir, writeFile, readFile, rename } from 'node:fs/promises';
+import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { existsSync } from 'node:fs';
 import { appendFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -140,6 +147,12 @@ const label = arg('label', chain === 'aztec-testnet' ? 'Real Aztec testnet data'
   : 'Real Aztec mainnet data');
 const snapDir = resolve(arg('snapshot', `client/fixtures/chain/${chain}`));
 const runtime = arg('runtime');
+// The interim cross-check (Chain-Data-Ingestion §4.9): a second, independent node every
+// historic state read is also asked of. Off when empty.
+// Parsed strictly (lib/cross-check-url.mjs): any doubt refuses, exit 2, before anything runs.
+let crossCheckUrl = '';
+try { crossCheckUrl = crossCheckUrlFromArgv(argv, url); }
+catch (e) { console.error(`follow-chain: ${e.message}`); process.exit(e.exitCode ?? 2); }
 
 // ── WHERE A BODY COMES FROM WHEN THE NODE NO LONGER HAS ONE ────────────────────────
 //
@@ -194,6 +207,13 @@ const configRef = arg('config', PINNED_NETWORK_CONFIG);
 const allowStoreHosts = allowStoreHostsFromArgv(argv);
 const bodyStore = arg('body-store', '');
 const noBodyStore = flag('no-body-store');
+// A cross-check with no body store has no proxy to run in: refuse at once, before any request.
+if (crossCheckUrl && noBodyStore && !flag('dry-run')) {
+  console.error('follow-chain: refusing to replay: --cross-check-url was given with --no-body-store, so the body '
+    + 'proxy that performs the cross-check is not running and replays would be unchecked '
+    + '(Chain-Data-Ingestion §4.9)');
+  process.exit(2);
+}
 const replayRps = Math.max(1, Number(arg('replay-rps', 6)));
 const avm = arg('avm', process.env.AVM_WASM_PATH);
 const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH);
@@ -470,7 +490,7 @@ async function main() {
       try {
         proxy = await startBodyProxy({
           upstreamUrl: url, runtime, storeBase: base, storeBasePath: basePath,
-          bodyDir: join(snapDir, 'bodies'), rps: replayRps,
+          bodyDir: join(snapDir, 'bodies'), rps: replayRps, crossCheckUrl,
           log: (m) => log({ event: 'body-proxy', message: m }),
         });
         replayUrl = proxy.url;
@@ -491,6 +511,15 @@ async function main() {
   } else if (!noBodyStore && !dryRun && !runtime) {
     log({ event: 'body-store', state: 'not-applicable',
           reason: 'no --runtime, so nothing is replayed and no body is needed' });
+  }
+
+  // THE CROSS-CHECK FAILS CLOSED. It lives in the body proxy; a run that asked for it and has
+  // no proxy (it would not start, or --no-body-store) would replay unchecked, so it refuses.
+  if (crossCheckUrl && !dryRun && !proxy) {
+    console.error('follow-chain: refusing to replay: --cross-check-url was given but the body proxy that '
+      + 'performs the cross-check is not running (it did not start, or --no-body-store), so replays would be '
+      + 'unchecked (Chain-Data-Ingestion §4.9)');
+    process.exit(2);
   }
 
   const startedAt = Date.now();
@@ -615,6 +644,16 @@ async function main() {
 
     // ── 2. take one, and ASK whether its body is still there ────────────────────────
     for (const c of replayable) {
+      // THE CROSS-CHECK STOPPED REPLAYING FOR THIS RUN. Two nodes disagreed (or the second
+      // could not be asked), so no answer either gives is trusted until a person looks.
+      // Observation continues; a later run replays what this one did not.
+      if (proxy && (proxy.crossCheckMismatched || proxy.crossCheckUnreachable)) {
+        log({ event: 'cross-check-stop', tx: c.txHash,
+              state: proxy.crossCheckMismatched ? 'mismatch' : 'unreachable',
+              first: proxy.stats.crossCheck.firstMismatch,
+              consequence: 'not replayed this run; no row written for it' });
+        continue;
+      }
       const byHash = await rpc('node_getTxByHash', [c.txHash]);
       const bodyRetained = !!byHash && !byHash.__err;
       let bodySource = 'node';
@@ -715,6 +754,16 @@ async function main() {
             sourcesPath: join(snapDir, srcRel), sourcesRelative: srcRel,
             avm, ctWriter, compactThreshold,
           });
+      // A disagreement that arrived DURING this replay is not this transaction's outcome:
+      // the proxy refused a call, and the driver's death on it says nothing about the
+      // transaction. Write no row; the loop head above stops further replays this run.
+      if (proxy && (proxy.crossCheckMismatched || proxy.crossCheckUnreachable)) {
+        log({ event: 'cross-check-stop', tx: c.txHash,
+              state: proxy.crossCheckMismatched ? 'mismatch' : 'unreachable',
+              first: proxy.stats.crossCheck.firstMismatch,
+              consequence: 'the replay in flight is discarded; no row written for it' });
+        continue;
+      }
 
       const row = {
         txHash: c.txHash,

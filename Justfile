@@ -585,6 +585,11 @@ check-chain-compat-selftest:
 node-trust-selftest:
     node tools/chain/node-trust-selftest.mjs
 
+# The body proxy's interim cross-check (Chain-Data-Ingestion §4.9): offline, two local nodes.
+# Its own recipe until the suite's count is also carried in CI.
+body-proxy-crosscheck-selftest:
+    node tools/chain/body-proxy-crosscheck-selftest.mjs
+
 chain-selftest:
     node tools/chain/replay-selftest.mjs
     node tools/chain/check-chain-compat-selftest.mjs
