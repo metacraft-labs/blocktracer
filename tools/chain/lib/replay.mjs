@@ -700,6 +700,19 @@ export function containerLabelProblem(file, label) {
     + '(lib/producer-facts.mjs RECORDER).';
 }
 
+/**
+ * Whether a replay's facts record the executed class of every contract, pinned to the block the
+ * transaction settled in: `contractReferenceBlock` equals `l2BlockNumber`, and `artifacts` is a list
+ * whose every entry names a `contractClassId` (Chain-Data-Ingestion §2). Also the test
+ * `chain-health.mjs` applies to a published row (`blockNumber` there), so a row the producer
+ * forgot to flag is still found.
+ */
+export function executedClassesPinned(row) {
+  const block = row?.l2BlockNumber ?? row?.blockNumber;
+  return Array.isArray(row?.artifacts) && Number.isInteger(block) && row.contractReferenceBlock === block
+    && row.artifacts.every((a) => typeof a?.contractClassId === 'string' && a.contractClassId !== '');
+}
+
 /** `ev.storeOutcome`: the keyless file store's answer for this transaction's key when the run
  *  asked it (follow-chain, ingest-range); absent when it did not. It decides whether a runtime
  *  `SettledTransactionNotFound` is `body-unavailable` (asked, no body) or `not-attempted`. */
@@ -1072,6 +1085,12 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes, ev = {
   // driver's own verdict and is never inferred from the absence of mismatches — a run
   // that compared nothing would otherwise present as a clean reproduction.
   const kind = facts.verdict.reproduced === true ? 'replayed' : 'divergent';
+  // THE EXECUTED CLASSES MUST BE RECORDED, PINNED TO THIS BLOCK (Chain-Data-Ingestion §2). The
+  // driver resolves each contract as of the settling block and says so in
+  // `contractReferenceBlock`; `artifacts[].contractClassId` is then the class each address ran.
+  // A row whose record fails either is flagged, keeps its trace, and is bound at bytecode level
+  // only downstream (Source-Resolution §4.4).
+  const pinned = executedClassesPinned(facts);
   return {
     replayed: true,
     outcome: kind,
@@ -1138,6 +1157,7 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes, ev = {
     // `Array.isArray` and not `!== undefined`: a report carrying `artifacts: null` is making
     // the same statement as one carrying no key, and both mean "no resolution was performed".
     artifacts: Array.isArray(facts.artifacts) ? facts.artifacts : null,
+    ...(pinned ? {} : { executedClassUnpinned: true }),
     // The roots deliberately do not agree, and the divergence travels with the recording:
     // replay hydrates only the leaves the execution touched, so the trees it rebuilds are
     // sparse and their roots cannot equal the block's. Dropping this in transit would turn

@@ -113,6 +113,8 @@ import { spawnSync, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve, join, dirname, relative } from 'node:path';
+// The one test of a recorded executed class, shared with the producer that flags it.
+import { executedClassesPinned } from './lib/replay.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(HERE, '..', '..');
@@ -397,6 +399,7 @@ export function examineSnapshot(dir, { registry, requested, readerArgv } = {}) {
     sourceLevelRows: 0, stepsPositionedRows: 0, sourceBundleRows: 0,
     artifacts: 0, artifactsResolved: 0,
     attributedRows: 0, unattributedRows: 0,
+    executedClassScopeRows: 0, executedClassUnpinnedRows: 0,
     declaredRungs: {},
     jointScopeRows: 0,
     // THE SCHEMA CENSUS IS PUBLISHED WHETHER OR NOT THE SKEW FINDING FIRES, for the same
@@ -464,6 +467,29 @@ export function examineSnapshot(dir, { registry, requested, readerArgv } = {}) {
             says: 'this row names a container and reaches neither its own `recordedBy` nor '
                 + 'the snapshot\'s `provenance.runtimeCommit`, so a defect found in this '
                 + 'recording cannot be pinned to the build that wrote it',
+          });
+        }
+      }
+    }
+
+    // ── H-EXECUTED-CLASS-UNPINNED — scope: traced rows of an Aztec snapshot ──────────
+    // The producer flags a row whose executed classes are not recorded pinned to its block
+    // (Chain-Data-Ingestion §2); this re-applies the same test, so a row the producer forgot to
+    // flag is found too. Such a row keeps its trace and binds nothing at source level.
+    if (traced && String(prov.chain ?? '').startsWith('aztec')) {
+      sum.executedClassScopeRows++;
+      const flagged = t?.executedClassUnpinned === true;
+      if (flagged || !executedClassesPinned(t)) {
+        sum.executedClassUnpinnedRows++;
+        row.executedClassUnpinned = true;
+        if (want.includes('H-EXECUTED-CLASS-UNPINNED')) {
+          add('H-EXECUTED-CLASS-UNPINNED', {
+            txHash: row.txHash,
+            flaggedByProducer: flagged,
+            says: 'this traced row does not record its executed classes pinned to its block '
+                + '(`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no '
+                + '`contractClassId`), so no artifact can be bound to the code it ran'
+                + (flagged ? '' : '; the producer did not flag it'),
           });
         }
       }
@@ -860,6 +886,7 @@ export function examineSnapshot(dir, { registry, requested, readerArgv } = {}) {
     'H-SOURCE-ABSENT': sum.tracedRows,
     'H-OUTCOME-REASON-JOINT': sum.jointScopeRows,
     'H-RECORDER-UNATTRIBUTED': sum.containersNamed,
+    'H-EXECUTED-CLASS-UNPINNED': sum.executedClassScopeRows,
     // The containers this sweep actually PROBED — not the ones the rows name. With no reader
     // the two differ by everything, and the difference is the whole point of the accounting.
     'H-CONTAINER-UNREADABLE': sum.containersOpened + sum.containersRefused,
