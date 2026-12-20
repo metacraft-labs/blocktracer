@@ -321,7 +321,7 @@ proc classDecision*(inScope: bool, artifactEntries: openArray[ClassBinding],
 
 const sidecarRuntimesJson = staticRead("../../../tools/chain/sidecar-runtimes.json")
 
-const SidecarRuntimesFormat* = "blocktracer/sidecar-runtimes@2"
+const SidecarRuntimesFormat* = "blocktracer/sidecar-runtimes@3"
 
 type
   SidecarRuntime* = object
@@ -331,11 +331,27 @@ type
     rev*: string         ## the runtime revision, one full lowercase commit
     pinned*: bool        ## from `pinned` (else `allowListed`)
 
+proc isIsoDate*(s: string): bool =
+  ## Whether `s` is an ISO calendar date, `YYYY-MM-DD`, naming a day that exists
+  ## (`2026-02-30` is not one). `tools/chain/lib/sidecar-runtimes.mjs`'s `isIsoDate`
+  ## applies the same rule.
+  if s.len != 10 or s[4] != '-' or s[7] != '-': return false
+  for i in [0, 1, 2, 3, 5, 6, 8, 9]:
+    if s[i] notin Digits: return false
+  let y = parseInt(s[0 .. 3])
+  let m = parseInt(s[5 .. 6])
+  let d = parseInt(s[8 .. 9])
+  if m < 1 or m > 12 or d < 1: return false
+  let leap = (y mod 4 == 0 and y mod 100 != 0) or y mod 400 == 0
+  const days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  d <= (if m == 2 and leap: 29 else: days[m - 1])
+
 proc parseSidecarRuntimes*(text: string): seq[SidecarRuntime] =
   ## Read the trust table, refusing it with the reason when an entry breaks its shape:
   ## every entry of `pinned` and `allowListed` names a `flakeInput` and one full
-  ## lowercase `rev`, and carries a `review` with non-empty `by` and `date` and a
-  ## `record` list of one or more non-empty record ids;
+  ## lowercase `rev`, and carries a `review` with a non-empty `by` and a `record`
+  ## list of one or more records, each an object with a non-empty `id` and its own
+  ## ISO date (`isIsoDate`), so every review record is dated by itself;
   ## every `allowListed` entry states a `reason`; no revision is in both lists; and the
   ## table lists at least one revision. Whether `pinned` matches `flake.lock` is checked
   ## by `tools/chain/frozen-bundles-selftest.mjs`, which can read the lock.
@@ -366,21 +382,25 @@ proc parseSidecarRuntimes*(text: string): seq[SidecarRuntime] =
         raise newException(ValueError,
           file & ": every `allowListed` entry states its `reason`; '" & $e & "' does not")
       let review = e{"review"}
-      for k in ["by", "date"]:
-        if review == nil or review.kind != JObject or review{k}.getStr.strip.len == 0:
-          raise newException(ValueError,
-            file & ": every `" & member & "` entry carries a `review` stating `" & k &
-            "`; '" & $e & "' does not")
-      # `record`: the review records the entry was bound under, one or more ids.
+      if review == nil or review.kind != JObject or review{"by"}.getStr.strip.len == 0:
+        raise newException(ValueError,
+          file & ": every `" & member & "` entry carries a `review` stating `by`; '" &
+          $e & "' does not")
+      # `record`: the review records the entry was bound under, one or more, each with
+      # its own id and the ISO date of that record.
       let records = review{"record"}
       var recordsOk = records != nil and records.kind == JArray and records.len > 0
       if recordsOk:
         for r in records:
-          if r.kind != JString or r.getStr.strip.len == 0: recordsOk = false
+          if r.kind != JObject or r{"id"}.getStr.strip.len == 0 or
+             r{"date"} == nil or r{"date"}.kind != JString or
+             not isIsoDate(r{"date"}.getStr):
+            recordsOk = false
       if not recordsOk:
         raise newException(ValueError,
           file & ": every `" & member & "` entry carries a `review` whose `record` " &
-          "lists one or more non-empty record ids; '" & $e & "' does not")
+          "lists one or more `{id, date}` records, each with a non-empty id and an " &
+          "ISO date; '" & $e & "' does not")
       for prior in result:
         if prior.rev == rev and prior.pinned != isPinned:
           raise newException(ValueError,

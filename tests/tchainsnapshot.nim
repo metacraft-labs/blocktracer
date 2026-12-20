@@ -3402,7 +3402,8 @@ suite "a sidecar may fill a missing binding, never replace one":
     ck not sidecarRuntimeAccepted(PinnedRuntime, "aztec-avm-runtime-historical")
 
   test "the trust table is refused when an entry breaks its shape, case by case":
-    let review = %*{"by": "security review", "date": "2026-12-20", "record": ["r"]}
+    let review = %*{"by": "security review",
+                    "record": [{"id": "r", "date": "2026-12-20"}]}
     proc table(pinned, allowListed: JsonNode): string =
       $(%*{"format": SidecarRuntimesFormat, "pinned": pinned, "allowListed": allowListed})
     proc entry(rev: string, extra: JsonNode = nil): JsonNode =
@@ -3421,23 +3422,42 @@ suite "a sidecar may fill a missing binding, never replace one":
     let good = parseSidecarRuntimes(table(%[entry(A)], %[entry(B, %*{"reason": "why"})]))
     ck good.len == 2 and good[0].pinned and not good[1].pinned and
        sidecarRuntimeAccepted(B, "", good) and not sidecarRuntimeAccepted(A, "x", good)
-    ck "format" in refusal($(%*{"format": "blocktracer/sidecar-runtimes@1",
+    ck "format" in refusal($(%*{"format": "blocktracer/sidecar-runtimes@2",
                                 "pinned": [entry(A)], "allowListed": []}))
     ck "reason" in refusal(table(%[entry(A)], %[entry(B)]))
     ck "reason" in refusal(table(%[entry(A)], %[entry(B, %*{"reason": ""})]))
     var noReview = entry(A)
     noReview.delete("review")
     ck "review" in refusal(table(%[noReview], %[]))
-    for k in ["by", "date"]:
+    block:
       var partial = entry(A)
       partial["review"] = review.copy
-      partial["review"][k] = %""
-      ck ("`" & k & "`") in refusal(table(%[partial], %[]))
-    for bad in [newJArray(), %["r", ""], %"r"]:
+      partial["review"]["by"] = %""
+      ck "`by`" in refusal(table(%[partial], %[]))
+    # Every review record carries its own id and its own ISO date.
+    let dated = %*{"id": "r", "date": "2026-12-19"}
+    for bad in [newJArray(), %["r"], %"r",
+                %*[{"id": "r", "date": "2026-12-19"}, {"id": "s"}],
+                %*[{"id": "", "date": "2026-12-19"}],
+                %*[{"date": "2026-12-19"}],
+                %*[{"id": "r", "date": ""}],
+                %*[{"id": "r", "date": 20261219}],
+                %*[{"id": "r", "date": "19.12.2026"}],
+                %*[{"id": "r", "date": "2026-02-30"}],
+                %*[{"id": "r", "date": "2026-12-19T00:00:00Z"}]]:
       var partial = entry(A)
       partial["review"] = review.copy
       partial["review"]["record"] = bad
       ck "`record`" in refusal(table(%[partial], %[]))
+    block:
+      # CONTROL: two records, each dated by itself, are read.
+      var two = entry(A)
+      two["review"] = review.copy
+      two["review"]["record"] = %[dated, %*{"id": "s", "date": "2024-02-29"}]
+      ck refusal(table(%[two], %[])) == ""
+    ck isIsoDate("2026-12-19") and isIsoDate("2024-02-29") and
+       not isIsoDate("2026-02-29") and not isIsoDate("2026-1-09") and
+       not isIsoDate("2026-13-01")
     ck "both pinned and allow-listed" in
        refusal(table(%[entry(A)], %[entry(A, %*{"reason": "why"})]))
     ck "flakeInput" in refusal(table(%[entry(A, %*{"flakeInput": ""})], %[]))
@@ -3549,9 +3569,10 @@ suite "a sidecar may fill a missing binding, never replace one":
     # anywhere 10; no admission 10; not admitted 10; not listed 10; unlisted runtime
     # 9 + 2; capture wins up 9 + 2; capture wins down 10; no entries 4.
     # The fixtures' runtime: 9 + 2. A named input: 9, then 3 x (9 + 1), then 2. The
-    # table's shape: 1 + 1 + 2 + 1 + 2 + 3 + 1 + 1 + 1 + 1.
+    # table's shape: 1 + 1 + 2 + 1 + 1 (`by`) + 11 (records, each with its own id
+    # and ISO date) + 1 (two dated records) + 1 (`isIsoDate`) + 1 + 1 + 1 + 1.
     expectCount(13 + 9 + 3 * 10 + 10 + 10 + 10 + 10 + 11 + 11 + 10 + 4 + 13 + 2 + 2 +
-                11 + (9 + 3 * 10 + 2) + 14)
+                11 + (9 + 3 * 10 + 2) + 23)
 
 suite "the class decision is one decision: scope, agreement, positions, frames, manifest":
   asserted = 0

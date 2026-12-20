@@ -25,7 +25,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { artifactEntryOf, bindingFieldsOf, bundlesOf, resolvedFieldsOf,
          sidecarRuntimeCommitOf, sourceFilesOf, sourceLevelOf, verifierFor }
   from './lib/frozen-bundles.mjs';
-import { RUNTIME_INPUTS_WRITING_NO_SIDECAR, SIDECAR_WRITING_INPUTS, runtimeInputsOf,
+import { RUNTIME_INPUTS_WRITING_NO_SIDECAR, SIDECAR_WRITING_INPUTS, isIsoDate, runtimeInputsOf,
          trustTableFindings } from './lib/sidecar-runtimes.mjs';
 
 let n = 0;
@@ -164,7 +164,7 @@ console.log('the sidecar runtime trust table is reviewed, and pins exactly the s
   // must be found by that check and by no other, so a check that stops looking turns this red.
   const C = table.pinned[0].rev;
   const W = SIDECAR_WRITING_INPUTS[0];
-  const review = { by: 'security review', date: '2026-12-20', record: ['test record'] };
+  const review = { by: 'security review', record: [{ id: 'test record', date: '2026-12-20' }] };
   const allow = (over = {}) => ({ flakeInput: W, rev: 'a'.repeat(40), reason: 'a test reason',
                                   review, ...over });
   const broken = (edit) => { const t = structuredClone(table); edit(t); return trustTableFindings(t, lock); };
@@ -177,17 +177,40 @@ console.log('the sidecar runtime trust table is reviewed, and pins exactly the s
      'a pinned entry with no review is refused');
   ok(onlyBy(broken((t) => { t.allowListed = [allow({ review: undefined })]; }), 'review'),
      'an allow-listed entry with no review is refused');
-  for (const k of ['by', 'date']) {
-    ok(onlyBy(broken((t) => { t.pinned[0].review = { ...review, [k]: '' }; }), 'review'),
-       `a review with an empty \`${k}\` is refused`);
-  }
-  for (const [what, record] of [['an empty record list', []], ['a record list with an empty id', ['x', '']],
-                                ['a record that is a bare string', 'x'], ['no record', undefined]]) {
+  ok(onlyBy(broken((t) => { t.pinned[0].review = { ...review, by: '' }; }), 'review'),
+     'a review with an empty `by` is refused');
+  // Every review record carries its own id and its own ISO date; none is dated by another.
+  const rec = (over = {}) => ({ id: 'x', date: '2026-12-19', ...over });
+  for (const [what, record] of [
+    ['an empty record list', []],
+    ['a record list with an empty id', [rec(), rec({ id: '' })]],
+    ['a record with no id', [rec({ id: undefined })]],
+    ['a record without a date', [rec(), rec({ date: undefined })]],
+    ['a record with an empty date', [rec({ date: '' })]],
+    ['a record with a date that is not ISO', [rec({ date: '19.12.2026' })]],
+    ['a record with a date that names no day', [rec({ date: '2026-02-30' })]],
+    ['a record with a date and a time', [rec({ date: '2026-12-19T00:00:00Z' })]],
+    ['a record that is a bare id string', ['x']],
+    ['a record list that is a bare string', 'x'],
+    ['no record', undefined]]) {
     ok(onlyBy(broken((t) => { t.pinned[0].review = { ...review, record }; }), 'review'),
        `a review with ${what} is refused`);
   }
+  ok(isIsoDate('2026-12-19') && isIsoDate('2024-02-29') && !isIsoDate('2026-02-29')
+     && !isIsoDate('2026-1-09') && !isIsoDate(20261219),
+     'CONTROL: the ISO date rule accepts real days and refuses the rest');
+  ok(broken((t) => { t.pinned[0].review = { ...review, record: [rec(), rec({ id: 'y', date: '2026-12-20' })] }; })
+       .length === 0,
+     'CONTROL: two records, each with its own id and date, are accepted');
+  const records = table.pinned[0].review.record;
   ok(table.pinned.every((e) => e.review.record.length >= 2),
      'the pinned entry cites both the pin review and the range audit');
+  ok(JSON.stringify(records) === JSON.stringify([
+    { id: 'review-blocktracer-runtime-pin-f12b2495-8d59e9c6', date: '2026-12-19' },
+    { id: 'review-aztec-runtime-range-abd5aade-f12b2495.md', date: '2026-12-20' }]),
+     'the pin review is dated 2026-12-19 and the range audit 2026-12-20, each by itself');
+  ok(table.pinned.every((e) => !('date' in e.review)),
+     'no review carries a date shared across its records');
   ok(JSON.stringify(table.pinned[0].conditions) === JSON.stringify(['live conditions: (a) a per-request '
        + 'replay budget before any on-demand replay; (b) the trusted-node rule (spec §4.9) met before '
        + 'live takes f12b2495+']),
@@ -214,7 +237,7 @@ console.log('the sidecar runtime trust table is reviewed, and pins exactly the s
   lockPlus.nodes.root.inputs['runtime-x'] = 'runtime-x';
   ok(onlyBy(trustTableFindings(table, lockPlus), 'input-classified'),
      'a runtime input nobody classified is refused');
-  ok(onlyBy(broken((t) => { t.format = 'blocktracer/sidecar-runtimes@1'; }), 'format'),
+  ok(onlyBy(broken((t) => { t.format = 'blocktracer/sidecar-runtimes@2'; }), 'format'),
      'the previous format is refused');
   ok(onlyBy(broken((t) => { t.allowListed = [allow({ flakeInput: '' })]; }), 'entry'),
      'an entry that names no flake input is refused');
@@ -246,5 +269,5 @@ console.log('a release the runtime cannot verify is named, never resolved silent
 }
 
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 19 + 8 + 3 + 5 + 27 + 4);
+assert.equal(n, 19 + 8 + 3 + 5 + 37 + 4);
 console.log('PASS');

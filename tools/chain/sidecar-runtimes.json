@@ -20,8 +20,9 @@
     "accepted. It stays empty until the repository's CODEOWNERS names the security reviewers",
     "who own this file.",
     "",
-    "Every entry in both lists carries `review`: who reviewed it (`by`), when (`date`) and the",
-    "review records it was bound under (`record`, a list of one or more record ids). tools/chain/frozen-bundles-selftest.mjs fails",
+    "Every entry in both lists carries `review`: who reviewed it (`by`) and the review records",
+    "it was bound under (`record`, a list of one or more `{id, date}` objects, each record with",
+    "its own non-empty `id` and the ISO date `YYYY-MM-DD` of that record). tools/chain/frozen-bundles-selftest.mjs fails",
     "on an empty `reason`, a missing or incomplete `review`, a revision listed in both lists, a",
     "`pinned` entry for an input that writes no sidecar, and a `pinned` set that differs from",
     "flake.lock, so a pin move updates this list in the same change.",
@@ -32,17 +33,16 @@
     "A revision listed here only lets its sidecar be read: whether a class's source is shown is",
     "still decided by tools/chain/source-display.json and the rules in source_display.nim."
   ],
-  "format": "blocktracer/sidecar-runtimes@2",
+  "format": "blocktracer/sidecar-runtimes@3",
   "pinned": [
     {
       "flakeInput": "aztec-avm-runtime",
       "rev": "f12b2495d71d1305bde505ac6f6ee76b3bf35f71",
       "review": {
         "by": "security review",
-        "date": "2026-12-19",
         "record": [
-          "review-blocktracer-runtime-pin-f12b2495-8d59e9c6",
-          "review-aztec-runtime-range-abd5aade-f12b2495.md"
+          { "id": "review-blocktracer-runtime-pin-f12b2495-8d59e9c6", "date": "2026-12-19" },
+          { "id": "review-aztec-runtime-range-abd5aade-f12b2495.md", "date": "2026-12-20" }
         ]
       },
       "conditions": [
