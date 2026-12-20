@@ -1447,6 +1447,23 @@ jobs:
         # rollup is caught.
         run: node tools/chain/eth-producer-facts-selftest.mjs
 
+      - name: Does a replay refuse a node that is not declared operator-run or trusted?
+        # 187 assertions, offline: local loopback nodes and a stub runtime. Every producer
+        # that replays refuses an undeclared node before it sends that node a single
+        # request, each refusal beside the control that is admitted.
+        run: node tools/chain/node-trust-selftest.mjs
+
+      - name: Does the body proxy's cross-check refuse a second node that disagrees?
+        # 44 assertions, offline: two local nodes and a stub runtime. Every historic answer
+        # is compared with a second node, a difference refuses that call by name, and an
+        # unreachable second node fails closed.
+        run: node tools/chain/body-proxy-crosscheck-selftest.mjs
+
+      - name: Does the re-record tool refuse what it cannot re-record?
+        # 26 assertions, offline, with a stub driver in place of the replay. The suite is a
+        # module the tool imports, so it runs through the tool's own `--selftest`.
+        run: node tools/chain/rerecord-snapshot.mjs --selftest
+
       - name: Does the committed `.ct` corpus reading still describe this corpus?
         # The companion of the step above: that one proves the gate decides, this
         # one runs it. `tools/chain/ct-corpus.json` declares the populations, their
