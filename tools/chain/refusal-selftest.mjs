@@ -2122,7 +2122,8 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   // ── 3. the re-decide set: what each side may replace, over the WHOLE closed set ────────
   // `runtime-budget-exceeded` joined the follower side on 2026-12-20: it is a fact about the
   // run's time budget, not the transaction, so `ingest-range --redecide` must be able to retry it.
-  const want = { follower: ['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block'],
+  const want = { follower: ['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block',
+                            'not-attempted'],
                  history: ['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',
                            'not-first-in-block'] };
   for (const side of ['follower', 'history']) {
@@ -2161,6 +2162,30 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
      JSON.stringify(pickers('follower')) === '["budget-exceeded"]'
      && JSON.stringify(pickers('history')) === '["history-budget-exceeded"]'
      && !S['budget-exceeded'].pick(nfibRow) && !S['budget-exceeded'].pick(openK1));
+
+  // THE FOLLOWER ROWS NOBODY ASKED THE STORE FOR: `store-unasked` picks exactly them — the
+  // node-pruned rows (refuseBodyNotSoughtFromStore) and the runtime SettledTransactionNotFound
+  // rows (refuseSettledNotFoundStoreNotAsked) — and no other follower selection does.
+  {
+    const { pendingRedecision } = await import('./lib/redecided-set.mjs');
+    const unsought = { txHash: '0x43', blockNumber: 9, txIndexInBlock: 0,
+      ...refuseBodyNotSoughtFromStore({ blockNumber: 9, observedAs: 'x', where: 'selftest' }) };
+    const stnf = { txHash: '0x44', blockNumber: 9, txIndexInBlock: 1,
+      ...refuseSettledNotFoundStoreNotAsked({ where: 'selftest' }) };
+    const fpick = (t) => Object.entries(S).filter(([, v]) => v.side === 'follower' && v.pick(t)).map(([k]) => k);
+    ck('`store-unasked` picks a node-pruned row the store was never asked for, and no other follower selection does',
+       JSON.stringify(fpick(unsought)) === '["store-unasked"]');
+    ck('…and a runtime SettledTransactionNotFound row the store was never asked for, likewise',
+       JSON.stringify(fpick(stnf)) === '["store-unasked"]');
+    ck('…but NOT a row that carries the store\'s answer (it was asked), nor a budget or a generic-error row',
+       !S['store-unasked'].pick({ ...unsought, storeOutcome: 'absent' })
+       && !S['store-unasked'].pick({ ...unsought, storeOutcome: 'verified' })
+       && !S['store-unasked'].pick(overBudget) && !S['store-unasked'].pick({ ...overBudget, refusalReason: 'runtime-refused', refusal: 'Error' }));
+    const pend = pendingRedecision(unsought, 'store-unasked', 'selftest');
+    ck('…and its row waits with a sentence that says the store was not asked and a re-run is deciding it',
+       pend.outcome === 'not-attempted' && /store was not asked/.test(pend.reason) && /re-run that asks the store/.test(pend.reason)
+       && pend.redecided.select === 'store-unasked');
+  }
 
   // ── 4. `@4`, the producer half ────────────────────────────────────────────────────────
   const r4 = retiredValuesFor(SNAPSHOT_FORMAT);
@@ -2574,6 +2599,10 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //       decideOutcome without evidence is pruned / not-attempted, keeps the class, says the
 //       store was not asked (3), with evidence names the answer (1); the migration corrects a
 //       published row and keeps the store-evidenced control (2).
+//   +4  the follower rows nobody asked the store for: `store-unasked` picks the node-pruned and
+//       the SettledTransactionNotFound rows by itself (2), not an asked, budget or generic row
+//       (1), and its waiting sentence is truthful (1). The follower side also replaces
+//       `not-attempted` now (the existing arm's list).
 // ── SettledTransactionNotFound is the NODE's answer, not a permanence ────────────────────────
 // The runtime class alone used to publish `body-unavailable` (PERMANENT) with the store never
 // asked; the served generations carried 48 such rows and the store served all 48.
@@ -2621,7 +2650,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   await rm(dir, { recursive: true, force: true });
 }
 
-expectCount(322);
+expectCount(326);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

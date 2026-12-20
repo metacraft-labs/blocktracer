@@ -58,7 +58,10 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
  * is refused whole.
  */
 export const REDECIDABLE = Object.freeze({
-  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block']),
+  // `not-attempted` on the follower side: a row whose body the node had pruned and whose store
+  // was never asked (selection `store-unasked`). The run did not look; a re-run that asks does.
+  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block',
+    'not-attempted']),
   history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',
     'not-first-in-block']),
 });
@@ -207,6 +210,17 @@ export const REDECIDE_SELECTIONS = Object.freeze({
     side: 'history',
     pick: (t) => isNotFirstInBlock(t) && isRedecidable(t, 'history'),
   },
+  // THE FOLLOWER ROWS NOBODY ASKED THE STORE FOR. The node had pruned the body when the
+  // follower first saw the transaction (or the runtime was told it does not exist), and the
+  // keyless file store, which serves bodies for the chain's history, was never asked: outcome
+  // `pruned`, member `not-attempted`, no `storeOutcome`. Their sentence says "re-running this
+  // range with the body proxy asks"; this is that re-run. A row carrying the store's answer is
+  // not picked: that row was asked.
+  'store-unasked': {
+    side: 'follower',
+    pick: (t) => isRedecidable(t, 'follower') && t.outcome === 'pruned'
+      && t.refusalReason === 'not-attempted' && !t.storeOutcome,
+  },
 });
 
 /** Fields that are a previous run's JUDGEMENT about a row, beyond the ones `decideRow`
@@ -227,7 +241,11 @@ export function pendingRedecision(t, select, where) {
     outcome: 'not-attempted',
     ...classifyRefusal({
       condition: 'historic-range-not-replayed', where,
-      narrative: `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)}. `
+      narrative: select === 'store-unasked'
+        ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)}. The node `
+          + `had pruned its body and the keyless transaction file store was not asked when it `
+          + `was first seen; a re-run that asks the store is deciding it and has not reached it yet.`
+        : `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)}. `
         + `Its earlier verdict `
         + `(${t.refusalReason ?? t.outcome}${t.refusal ? `, ${t.refusal}` : ''}) is being `
         + `re-decided on the current runtime and the run has not reached it yet.` }),
