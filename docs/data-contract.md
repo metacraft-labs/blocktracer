@@ -136,8 +136,10 @@ validator, the Client SDK's source pane and the display decision above.
   A published object is never deleted, so a pointer an earlier run wrote (in a
   delta's base, or in an older full generation) stays in the store until a later
   one replaces it. Where the rule judges a transaction, the ingest therefore writes
-  a withdrawal for every class the transaction ran that it does not show, unless the
-  same run published an admitting pointer for that class.
+  a withdrawal for every class the transaction ran that it does not show, whether or
+  not the transaction has a trace, unless the same run published an admitting
+  pointer for that class. A class withheld by several transactions gets one
+  withdrawal.
 
 An absent pointer and a withdrawal admit nothing. Any other pointer admits nothing
 either, and is refused by name by the ingest and the validator: one that states only

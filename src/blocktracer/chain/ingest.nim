@@ -1996,6 +1996,18 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # the check after the loop refuses a trace addressed under a decision the final
   # pointers no longer give.
   var admittedThisRun = initTable[string, bool]()
+  # THE CLASSES THIS RUN HAS ALREADY WITHDRAWN, so a class withheld by several
+  # transactions gets its withdrawal once.
+  var withdrawnThisRun = initTable[string, bool]()
+  # Withdraw `cls` unless this run admitted it or already withdrew it. Every class
+  # the run withholds goes through here, whichever transaction withholds it and
+  # whether or not that transaction has a trace (Static-Site-Architecture.md §2.1a:
+  # a pointer for every class the pipeline judges).
+  proc withdrawClass(cls: string) =
+    if cls.len == 0 or admittedThisRun.hasKey(cls) or withdrawnThisRun.hasKey(cls):
+      return
+    cfg.writeSourceWithdrawal(chain, cls)
+    withdrawnThisRun[cls] = true
   # Delta mode's view of what the base generation lists, and the per-epoch
   # transaction states the loop below collects (M1/M2; see `IngestConfig.baseDir`).
   let baseShards = cfg.baseListing(chain)
@@ -2772,6 +2784,23 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         let cls = a{"contractClassId"}.getStr
         if addr0.len == 0 and cls.len == 0: continue
         codeEdges.add CodeEdge(address: addr0, codeHash: cls, boundAt: blockHash)
+    # ── EVERY CLASS THIS TRANSACTION WITHHOLDS IS WITHDRAWN HERE, TRACE OR NOT ──
+    #
+    # The class decision above is made for every transaction the rule judges,
+    # including one with no trace (not replayed, replay failed, or no container), and
+    # a class may appear only in such transactions. Its contract page and class view
+    # read the class's `/src` pointer all the same, so a class this transaction
+    # shows at the bytecode level is withdrawn here, before any trace's display
+    # decision below reads the pointers: the classes its artifact entries name and
+    # the classes of the source bundles its capture offers. A class this run has
+    # admitted keeps its admitting pointer (`withdrawClass`). A class whose bundle is
+    # withheld for its files is known only where the bundle is read, and is
+    # withdrawn there.
+    if txInScope:
+      for e in codeEdges:
+        if not shownClass(e.codeHash): withdrawClass(e.codeHash)
+      for cls in bundleBindings.keys:
+        if not shownClass(cls): withdrawClass(cls)
     # A PER-CONTRACT SUMMARY OF THE RESOLUTION, for republication under
     # `native.replay`. Five fields out of the capture's much larger entries: the
     # rejected candidates and the file lists belong in the capture and in the
@@ -3467,18 +3496,16 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # decision whose trace objects are not yet there.
       #
       # A CLASS THIS TRANSACTION WITHHOLDS IS WITHDRAWN FIRST, so the decision read
-      # below, and every reader's, does not take an older run's pointer for it. Where
-      # the rule judges the transaction, that is every class it ran that is not shown
-      # (`shownClass`), or whose bundle was withheld above, and for which this run
-      # published no admitting pointer. A class that is shown and whose bundle the
-      # capture does not carry keeps whatever pointer the tree already holds.
+      # below, and every reader's, does not take an older run's pointer for it. A
+      # class that is not shown (`shownClass`) was already withdrawn where the
+      # transaction's classes were listed, trace or not; what is left here is a class
+      # whose bundle was withheld above for its files, and for which this run
+      # published no admitting pointer.
+      # A class that is shown and whose bundle the capture does not carry keeps
+      # whatever pointer the tree already holds.
       if txInScope:
-        for e in codeEdges:
-          let cls = e.codeHash
-          if cls.len == 0 or bundles.hasKey(cls) or admittedThisRun.hasKey(cls):
-            continue
-          if not shownClass(cls) or cls in withheldBundleClasses:
-            cfg.writeSourceWithdrawal(chain, cls)
+        for cls in withheldBundleClasses:
+          if not bundles.hasKey(cls): withdrawClass(cls)
       let displayDecisionId = cfg.publishedDecisionId(chain, codeEdges,
                                                       captureInScope)
       decisionOfTrace.add (tx: txHash, edges: codeEdges, id: displayDecisionId)

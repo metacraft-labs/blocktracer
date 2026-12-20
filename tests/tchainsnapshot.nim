@@ -4536,6 +4536,193 @@ suite "a class a later run withholds is withdrawn from the served tree":
     expectCount(3 + (1 + 6) + (2 + 6 + 1) + 1)
 
 # ───────────────────────────────────────────────────────────────────────────
+# A CLASS IS WITHDRAWN WHEREVER THE RUN WITHHOLDS IT, NOT ONLY IN A TRACED
+# TRANSACTION (SEC-962).
+#
+# The ingest judges every class of every transaction the rule covers, and a
+# transaction with no trace still lists its classes, which the contract page and the
+# class view look up through their `/src` pointers. So a class that this run shows
+# at the bytecode level, and that appears only in a transaction without a trace,
+# must still replace an older admitting pointer with a withdrawal. The capture below
+# moves the class's artifact entry from the traced transaction to a transaction the
+# runtime did not replay, and drops the traced transaction's bundle and position
+# stream, so the class appears in no trace at all.
+#
+# NO MOCKS: the real ingest over an edited copy of the committed capture, the real
+# validator, and the Client SDK's `localTree` store over the served tree.
+
+proc untracedRow(snap: JsonNode): JsonNode =
+  ## The first transaction of the capture that has no trace.
+  for t in snap["transactions"]:
+    if t{"outcome"}.getStr notin ["replayed", "divergent"]: return t
+  doAssert false, "the committed capture has no transaction without a trace"
+
+proc shownEntryOf(snap: JsonNode): JsonNode =
+  for t in snap["transactions"]:
+    if t{"txHash"}.getStr != PositionedTx: continue
+    for a in t["artifacts"]:
+      if a{"contractClassId"}.getStr == ShownClass: return a.copy
+  doAssert false, "the committed capture's traced row names no FeeJuice entry"
+
+proc addToUntraced(dir: string, entry: JsonNode) =
+  ## Give the capture's first untraced transaction `entry` as an artifact entry.
+  let snapPath = dir / "snapshot.json"
+  var snap = parseJson(readFile(snapPath))
+  let row = untracedRow(snap)
+  if not row.hasKey("artifacts") or row["artifacts"].kind != JArray:
+    row["artifacts"] = newJArray()
+  row["artifacts"].add entry
+  writeFile(snapPath, pretty(snap, 1))
+
+proc untracedOnlyCapture(tag: string): string =
+  ## The committed capture, in which the class appears only in a transaction with no
+  ## trace. It states no binding, so the class is withheld.
+  result = tempOut(tag)
+  copyCapture(result)
+  let snapPath = result / "snapshot.json"
+  var snap = parseJson(readFile(snapPath))
+  let entry = shownEntryOf(snap)
+  for t in snap["transactions"]:
+    if t{"txHash"}.getStr != PositionedTx: continue
+    var kept = newJArray()
+    for a in t["artifacts"]:
+      if a{"contractClassId"}.getStr != ShownClass: kept.add a
+    t["artifacts"] = kept
+  writeFile(snapPath, pretty(snap, 1))
+  removeFile result / "sources" / (PositionedTx & ".json")
+  removeFile result / "positions" / (PositionedTx & ".json")
+  addToUntraced(result, entry)
+
+proc untracedTxHash(): string =
+  untracedRow(parseJson(readFile(framesCapture / "snapshot.json")))["txHash"].getStr
+
+proc listsClass(root, txHash, cls: string): bool =
+  ## Whether the published transaction object for `txHash` in `root` lists `cls`
+  ## among its code edges, which is what the contract page and class view follow.
+  var found = 0
+  for p in walkDirRec(root / "d" / ShownChain):
+    if not p.endsWith(".json"): continue
+    let n = parseJson(readFile(p))
+    if n.kind != JObject or n{"codeEdges"} == nil or
+       txHash.toLowerAscii notin ($n{"id"}).toLowerAscii: continue
+    inc found
+    for e in n["codeEdges"]:
+      if e{"codeHash"}.getStr == cls: return true
+  doAssert found > 0, "no published transaction object for " & txHash
+  false
+
+proc tracesName(root, cls: string): bool =
+  ## Whether any published trace manifest in `root` lists `cls` among its code edges
+  ## or its bundles.
+  for p in walkDirRec(root / "t"):
+    if p.extractFilename == "manifest.json" and cls in readFile(p): return true
+  false
+
+proc pointerFiles(root, cls: string): seq[string] =
+  ## Every object under the class's `/src` directory.
+  let d = root / "src" / ShownChain / cls
+  if dirExists(d):
+    for p in walkDirRec(d): result.add relativePath(p, d)
+
+template expectWithdrawnUntraced(served: string) =
+  # THE POINTER withdraws the class and names no bundle.
+  ck servedPointer(served) == %*{"chain": ShownChain, "codeHash": ShownClass,
+                                 "withheld": true}
+  # THE CLASS VIEW and THE SOURCE PANE reach no bundle for it.
+  ck classSourceWhyNot(localTree(served), ShownChain, ShownClass, false).len > 0
+  ck not servedShowsSource(served)
+  # THE DECISION over the class admits nothing.
+  let d = decisionFromPointers(ShownChain, [ShownClass], true, false,
+                               fileReader([served]))
+  ck d.error.len == 0 and d.pairs.len == 0
+  # The tree validates as served.
+  let found = validateTree(served)
+  if found.len > 0: checkpoint(found.join("\n"))
+  ck found.len == 0
+
+suite "a class withheld only in transactions without a trace is withdrawn too":
+  asserted = 0
+
+  test "CONTROL: the edited capture lists the class only in a transaction without a trace":
+    let capture = untracedOnlyCapture("wu-ctl-in")
+    let outDir = tempOut("wu-ctl-out")
+    defer:
+      removeDir capture
+      removeDir outDir
+    discard ingestInto(capture, outDir, "", "1")
+    ck listsClass(outDir, untracedTxHash(), ShownClass)
+    ck not tracesName(outDir, ShownClass)
+
+  test "FULL: a later full generation withholding the class in an untraced transaction withdraws it":
+    let bound = boundCaptureAt("wu-full-bound")
+    let capture = untracedOnlyCapture("wu-full-in")
+    let outDir = tempOut("wu-full-out")
+    defer:
+      removeDir bound
+      removeDir capture
+      removeDir outDir
+    discard ingestInto(bound, outDir, "", "1")
+    ck servedShowsSource(outDir)
+    discard ingestInto(capture, outDir, "", "2")
+    expectWithdrawnUntraced(outDir)
+
+  test "DELTA: a delta withholding the class in an untraced transaction withdraws its base's pointer":
+    let bound = boundCaptureAt("wu-delta-bound")
+    let capture = untracedOnlyCapture("wu-delta-in")
+    let base = tempOut("wu-delta-base")
+    let delta = tempOut("wu-delta-out")
+    defer:
+      removeDir bound
+      removeDir capture
+      removeDir base
+      removeDir delta
+    discard ingestInto(bound, base, "", "1")
+    let admitted = servedPointer(base)["sourceBundleId"].getStr
+    discard ingestInto(capture, delta, base, "2")
+    # The delta carries the withdrawal; the base is not edited in place.
+    ck servedPointer(base)["sourceBundleId"].getStr == admitted
+    ck servedPointer(delta) == %*{"chain": ShownChain, "codeHash": ShownClass,
+                                  "withheld": true}
+    let served = servedOver(base, delta, "wu-delta-served")
+    defer: removeDir served
+    expectWithdrawnUntraced(served)
+
+  test "a class withheld in a traced and an untraced transaction gets one withdrawal":
+    let capture = tempOut("wu-both-in")
+    let outDir = tempOut("wu-both-out")
+    defer:
+      removeDir capture
+      removeDir outDir
+    copyCapture(capture)
+    addToUntraced(capture, shownEntryOf(parseJson(readFile(capture / "snapshot.json"))))
+    discard ingestInto(capture, outDir, "", "1")
+    ck pointerFiles(outDir, ShownClass) == @["current.json"]
+    expectWithdrawnUntraced(outDir)
+
+  test "a class a traced transaction admits keeps its pointer where an untraced one withholds it":
+    # The traced transaction admits the class; a later transaction without a trace
+    # lists it with no binding. The class's one pointer is the admitting one, and the
+    # trace's address agrees with it (the run is not refused).
+    let capture = boundCaptureAt("wu-mixed-in")
+    let outDir = tempOut("wu-mixed-out")
+    defer:
+      removeDir capture
+      removeDir outDir
+    let unbound = shownEntryOf(parseJson(readFile(framesCapture / "snapshot.json")))
+    addToUntraced(capture, unbound)
+    discard ingestInto(capture, outDir, "", "1")
+    let cur = servedPointer(outDir)
+    ck cur{"withheld"} == nil and cur{"sourceBundleId"}.getStr.len > 0
+    ck pointerFiles(outDir, ShownClass).len == 2
+    ck servedShowsSource(outDir)
+    let found = validateTree(outDir)
+    if found.len > 0: checkpoint(found.join("\n"))
+    ck found.len == 0
+
+  test "assertion count":
+    expectCount(2 + (1 + 5) + (2 + 5) + (1 + 5) + 4)
+
+# ───────────────────────────────────────────────────────────────────────────
 # A POINTER ADMITS ONLY WHEN IT NAMES ONE BUNDLE BY BOTH ITS ID AND ITS PATH
 # (SEC-962).
 #
