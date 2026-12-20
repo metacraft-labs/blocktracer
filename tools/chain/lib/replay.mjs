@@ -428,7 +428,7 @@ export function refusalDetail(stderr, name) {
     /^\(Use `node/.test(l) ||           // its continuation line
     /^file:\/\//.test(l) ||             // the source-location echo above a message
     /^\s*throw new /.test(l) ||         // the echoed throwing line
-    /^replay: (0x|round |tip )/.test(l); // the driver's own progress chatter
+    /^replay: (0x|round |tip |refusal-facts )/.test(l); // the driver's own progress chatter and its refusal facts
   // The MESSAGE line, not the first line that happens to contain the name. Node echoes the
   // throwing source line above the message — `    throw new AvmToolchainRegression(` — so a
   // plain `includes` anchors on the code that raised rather than on what it said. The
@@ -719,7 +719,51 @@ export function executedClassesPinned(row) {
 /** `ev.storeOutcome`: the keyless file store's answer for this transaction's key when the run
  *  asked it (follow-chain, ingest-range); absent when it did not. It decides whether a runtime
  *  `SettledTransactionNotFound` is `body-unavailable` (asked, no body) or `not-attempted`. */
+/** The stderr line in which the driver states a refusal's facts (aztec-avm-runtime
+ *  `replay/tools/capture_outputs.mjs` `REFUSAL_FACTS_PREFIX`). */
+export const REFUSAL_FACTS_PREFIX = 'replay: refusal-facts ';
+
+/**
+ * A REFUSED ROW'S RESOLVED CONTRACTS (Chain-Data-Ingestion §2): from the driver's refusal-facts
+ * line, `[{ address, contractClassId, originalContractClassId, resolvedAsOf }]`, or `null`. Kept only
+ * when every contract was resolved as of the facts' own settling block: anything else is not the
+ * executed class and is not recorded. A runtime that predates the line, or a refusal before the
+ * contracts were resolved, prints none, and the row then has no `contracts`.
+ */
+export function contractsFromRefusalFacts(stderr, expected = {}) {
+  // THE FACTS MUST BE THIS ROW'S: the transaction it replayed, at the block it settled in. A line
+  // naming another transaction, or a stale one from an earlier block, is recorded as nothing, as is
+  // any line when the caller cannot say which row it is deciding.
+  if (typeof expected.txHash !== 'string' || !Number.isInteger(expected.blockNumber)) return null;
+  const line = String(stderr ?? '').split('\n').filter((l) => l.startsWith(REFUSAL_FACTS_PREFIX)).at(-1);
+  if (line === undefined) return null;
+  let facts;
+  try { facts = JSON.parse(line.slice(REFUSAL_FACTS_PREFIX.length)); } catch { return null; }
+  const block = facts?.l2BlockNumber;
+  if (facts?.format !== 'aztec-avm-runtime/refusal-facts@1' || !Number.isInteger(block)
+    || !Array.isArray(facts.contracts) || facts.contracts.length === 0) return null;
+  if (String(facts.txHash ?? '').toLowerCase() !== expected.txHash.toLowerCase()
+    || block !== expected.blockNumber) return null;
+  const ok = facts.contracts.every((c) => typeof c?.address === 'string' && typeof c?.contractClassId === 'string'
+    && c.contractClassId !== '' && c.resolvedAsOf === block);
+  if (!ok) return null;
+  return facts.contracts.map((c) => ({ address: c.address, contractClassId: c.contractClassId,
+    originalContractClassId: c.originalContractClassId ?? null, resolvedAsOf: c.resolvedAsOf }));
+}
+
+/**
+ * {@link decideOutcomeUnrecorded}, and on a REFUSED row the contracts the replay resolved before it
+ * refused, when the driver stated them pinned to the settling block and for THIS row
+ * (`ev.txHash`, `ev.blockNumber`; {@link contractsFromRefusalFacts}).
+ */
 export function decideOutcome(r, ctPath, containerOnDisk, containerBytes, ev = {}) {
+  const row = decideOutcomeUnrecorded(r, ctPath, containerOnDisk, containerBytes, ev);
+  if (row?.outcome !== 'refused') return row;
+  const contracts = contractsFromRefusalFacts(r?.err, { txHash: ev.txHash, blockNumber: ev.blockNumber });
+  return contracts === null ? row : { ...row, contracts };
+}
+
+function decideOutcomeUnrecorded(r, ctPath, containerOnDisk, containerBytes, ev = {}) {
   // ── RULE 0: A RUN THAT WAS STOPPED HAS NO VERDICT ─────────────────────────────────────
   //
   // Before rule 1, because whatever a stopped run printed is not its report: a driver killed
@@ -1199,6 +1243,8 @@ async function sourceBundleCount(path) {
 export async function replayTransaction({
   nodeBin, runtime, url, txHash, ctPath, ctRelative, sourcesPath, sourcesRelative,
   avm, ctWriter, compactThreshold = 0, bodyStore = '', storeOutcome,
+  // The block the transaction settled in, so refusal facts are recorded only for this row.
+  blockNumber,
   budgetS = DEFAULT_REPLAY_BUDGET_S, killGraceS = REPLAY_KILL_GRACE_S,
 }) {
   if (!Number.isSafeInteger(budgetS) || budgetS <= 0 || !Number.isSafeInteger(killGraceS) || killGraceS < 0) {
@@ -1266,7 +1312,7 @@ export async function replayTransaction({
 
   const onDisk = existsSync(ctPath);
   const bytes = onDisk ? (await readFile(ctPath)).length : 0;
-  const decided = decideOutcome(r, ctRelative ?? ctPath, onDisk, bytes, { storeOutcome });
+  const decided = decideOutcome(r, ctRelative ?? ctPath, onDisk, bytes, { storeOutcome, txHash, blockNumber });
   // THE LABEL IS THE BYTES: a container this recorder wrote must be the CTFS version the
   // producer publishes it under (`RECORDER.traceSchema`), because that string is a term of the
   // trace's address. A mismatch is a stale label, and every trace under it would be published
