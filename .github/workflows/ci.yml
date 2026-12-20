@@ -1471,7 +1471,7 @@ jobs:
         run: node tools/chain/body-proxy-crosscheck-selftest.mjs
 
       - name: Does the re-record tool refuse what it cannot re-record?
-        # 31 assertions, offline, with a stub driver in place of the replay. The suite is a
+        # 32 assertions, offline, with a stub driver in place of the replay. The suite is a
         # module the tool imports, so it runs through the tool's own `--selftest`.
         run: node tools/chain/rerecord-snapshot.mjs --selftest
 
