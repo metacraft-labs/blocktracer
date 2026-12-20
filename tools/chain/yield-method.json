@@ -516,7 +516,7 @@
         "windows and the expectation below exist in git before any of these windows is replayed.",
         "",
         "WHAT WAS ALREADY READ FOR THIS INSTANCE, so `in advance` is stated rather than implied:",
-        "Recorder-EVM CXP-EVM-5's between-instance comparison (codetracer-pm 522d7b2d declared it,",
+        "Recorder-EVM CXP-EVM-5's between-instance comparison (declared in the project plan,",
         "blocktracer 815538f read it) recorded Sepolia 6,000,000-6,000,001 and 9,000,000-9,000,001:",
         "367 of 367 recorded transactions matched their receipts, and the per-window median source",
         "share differed by 22.7 points. Neither window is pinned here, and none of the six below",
