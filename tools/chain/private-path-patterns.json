@@ -1,0 +1,52 @@
+{
+  "format": "blocktracer/private-path-patterns@1",
+  "_comment": [
+    "SEC-962. The one definition of a private-path-shaped text: a text no published trace container may carry, because it names a host's account or build layout. tools/chain/check-served-trees.mjs reads this file at run time and matches every text of every served container against every pattern; no pattern is written in code.",
+    "A finding names the pattern and where the text sits, never the text itself.",
+    "Each pattern requires the path to start the text or to follow a character that cannot continue a relative path segment name (anything but a letter, a digit or one of _ ~ -), so a relative path such as a/home/x does not match, and requires a non-empty segment after the prefix (a run of characters other than / \\ quotes, backtick, whitespace and NUL), so a bare /home/ does not match. A '.' is NOT among the characters that keep a match from starting: a path that reaches a home directory or a store through a dot segment (x/../home/<user>, ./root/…, a/./home/<user>) names it as surely as one that starts with it, so no dot may hide one.",
+    "PORTABLE SUBSET: every regex must be accepted, with the same meaning, by JavaScript RegExp with the 'u' flag and by PCRE (Nim std/re and std/nre). So: no lookbehind, no named groups or backreferences, no inline or JS-only flags, no \\s, \\w, \\d or \\v (\\v is one character in JavaScript and a class of vertical spaces in PCRE), no \\p classes; use explicit character classes and \\xHH escapes for control characters. Matching is case-sensitive; a case-insensitive part is spelled as [Xx] classes. The check refuses a file that breaks this subset in a way it can detect.",
+    "A pattern is unanchored at its end and is searched for anywhere in a text."
+  ],
+  "patterns": [
+    {
+      "name": "home-linux",
+      "regex": "(?:^|[^A-Za-z0-9_~-])/home/[^/\\\\\"\\x27\\x60\\x09\\x0a\\x0b\\x0c\\x0d \\x00]",
+      "description": "a Linux home directory, /home/<user>/…"
+    },
+    {
+      "name": "home-macos",
+      "regex": "(?:^|[^A-Za-z0-9_~-])/Users/[^/\\\\\"\\x27\\x60\\x09\\x0a\\x0b\\x0c\\x0d \\x00]",
+      "description": "a macOS home directory, /Users/<user>/…"
+    },
+    {
+      "name": "home-windows",
+      "regex": "(?:^|[^A-Za-z0-9_~-])[A-Za-z]:[\\\\/][Uu][Ss][Ee][Rr][Ss][\\\\/][^/\\\\\"\\x27\\x60\\x09\\x0a\\x0b\\x0c\\x0d \\x00]",
+      "description": "a Windows profile directory, <drive>:\\Users\\<user>\\… or <drive>:/Users/<user>/…, any letter case"
+    },
+    {
+      "name": "home-root",
+      "regex": "(?:^|[^A-Za-z0-9_~-])/root/[^/\\\\\"\\x27\\x60\\x09\\x0a\\x0b\\x0c\\x0d \\x00]",
+      "description": "the superuser's home directory, /root/…"
+    },
+    {
+      "name": "nix-store",
+      "regex": "(?:^|[^A-Za-z0-9_~-])/nix/store/[0-9a-df-np-sv-z]{32}-[^/\\\\\"\\x27\\x60\\x09\\x0a\\x0b\\x0c\\x0d \\x00]",
+      "description": "a Nix store path, /nix/store/<32 base-32 characters>-<name>, which names the host's build inputs"
+    },
+    {
+      "name": "guix-store",
+      "regex": "(?:^|[^A-Za-z0-9_~-])/gnu/store/[0-9a-df-np-sv-z]{32}-[^/\\\\\"\\x27\\x60\\x09\\x0a\\x0b\\x0c\\x0d \\x00]",
+      "description": "a Guix store path, /gnu/store/<32 base-32 characters>-<name>, which names the host's build inputs"
+    },
+    {
+      "name": "build-dir",
+      "regex": "(?:^|[^A-Za-z0-9_~-])/build/[^/\\\\\"\\x27\\x60\\x09\\x0a\\x0b\\x0c\\x0d \\x00]",
+      "description": "a build directory under /build/…, the Nix build sandbox's working directory and a build host's scratch volume"
+    },
+    {
+      "name": "nix-var",
+      "regex": "(?:^|[^A-Za-z0-9_~-])/nix/var/[^/\\\\\"\\x27\\x60\\x09\\x0a\\x0b\\x0c\\x0d \\x00]",
+      "description": "Nix's state directory, /nix/var/… (per-user profiles, garbage-collector roots, the daemon socket), which names the host's accounts and layout"
+    }
+  ]
+}
