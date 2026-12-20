@@ -797,7 +797,7 @@ proc violate(id, dir: string): string =
     fee["admitted"] = %true
     writeFile(dir / result, pretty(%*{
       "format": "blocktracer/artifact-resolution@1", "chain": ShownChain,
-      "measuredBy": {"runtimeCommit": "53aa86d8f11c512c54c46af49f156b7be39c79fa"},
+      "measuredBy": {"runtimeCommit": "fee706d780b464c863e584c02a7787ba4c466ac3"},
       "transactions": [{"txHash": SidecarOnlyTx, "artifacts": [fee]}]}, 1))
     doc = parseJson(readFile(dir / "snapshot.json"))
     wrote = false
@@ -3231,7 +3231,7 @@ suite "source is shown only for a class whose records state a listed pinned rele
 # NO MOCKS: the real `ingestSnapshot` and the real validator over the real capture.
 
 const
-  PinnedRuntime = "53aa86d8f11c512c54c46af49f156b7be39c79fa"
+  PinnedRuntime = "fee706d780b464c863e584c02a7787ba4c466ac3"
     ## flake.lock's `aztec-avm-runtime` revision, listed in tools/chain/sidecar-runtimes.json
   UnlistedRuntime = "1111111111111111111111111111111111111111"
   FixtureSidecarRuntime = "29bd9cfd5b01ea45d9d35ab82c24d1da683dd061"

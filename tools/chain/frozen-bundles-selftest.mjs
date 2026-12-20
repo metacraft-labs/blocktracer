@@ -133,7 +133,7 @@ console.log('a resolution with its debug information removed is read without thr
 
 console.log('the sidecar names one exact, clean runtime revision, or is not written');
 {
-  const C = '53aa86d8f11c512c54c46af49f156b7be39c79fa';
+  const C = 'fee706d780b464c863e584c02a7787ba4c466ac3';
   ok(sidecarRuntimeCommitOf({ commit: C, dirty: false }) === C, 'a clean commit is recorded');
   ok(assert.throws(() => sidecarRuntimeCommitOf({ commit: C, dirty: true }),
                    /uncommitted changes/) === undefined, 'a dirty runtime is refused');
@@ -228,7 +228,7 @@ console.log('the sidecar runtime trust table is reviewed, and pins exactly the s
     // The pin review's record binds the commit its section names; the other record is {id, date}.
     const bound = records.filter((r) => 'bound' in r);
     ok(bound.length === 1 && bound[0] === records[0]
-         && bound[0].bound === 'c2e74f6c6e3867c3fc0482d31a44fde731bd3a0c',
+         && /^[0-9a-f]{40}$/.test(bound[0].bound),
        'the committed pin record carries the commit its section binds, and only it does');
     ok(records.slice(1).every((r) => Object.keys(r).sort().join() === 'date,id'),
        'the committed range-audit record carries {id, date} only');

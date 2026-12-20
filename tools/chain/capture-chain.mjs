@@ -62,6 +62,7 @@ import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, rep
   from './lib/node-trust.mjs';
 import { mkdir, rm, writeFile, readFile, copyFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { runtimeCommitAt } from './lib/runtime-commit.mjs';
 import { join, resolve } from 'node:path';
 
 import { REPLAY_KILL_GRACE_S, parseReplayBudgetS, resolverPresence, refusalName, refusalDetail,
@@ -561,7 +562,9 @@ const snapshot = {
     rollupVersion: nodeInfo.rollupVersion ?? '',
     rollupAddress: nodeInfo.l1ContractAddresses?.rollupAddress ?? '',
     tool: 'tools/chain/capture-chain.mjs',
-    runtimeCommit: (await run('git', ['rev-parse', 'HEAD'], runtime)).out.trim(),
+    // The runtime's OWN HEAD or its `.runtime-commit` stamp, never the HEAD of a repository
+    // it merely sits inside (`lib/runtime-commit.mjs`); '' when neither holds.
+    runtimeCommit: runtimeCommitAt(runtime),
   },
   window: {
     // The replayable window, as it was at capture. Both ends are node answers, not choices.

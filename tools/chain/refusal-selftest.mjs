@@ -24,7 +24,7 @@
 // that is checked to REDDEN (§4a: a negative assertion with no positive twin running through
 // the same code path has nothing to fail).
 
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -2262,9 +2262,43 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
        + 'history-l1-to-l2-pending (history): no generic-error, history-undecided or other overlap',
        JSON.stringify(sidePick('follower')) === '["l1-to-l2-pending"]'
        && JSON.stringify(sidePick('history')) === '["history-l1-to-l2-pending"]');
-    const committed = JSON.parse(readFileSync(new URL('./runtime-capabilities.json', import.meta.url), 'utf8'));
-    ck('the committed runtime-capabilities.json lists NO runtime: no released runtime seeds L1-to-L2 messages',
-       committed.format === 'blocktracer/runtime-capabilities@1' && committed.runtimes.length === 0);
+    const capsUrl = new URL('./runtime-capabilities.json', import.meta.url);
+    const committed = JSON.parse(readFileSync(capsUrl, 'utf8'));
+    // THE ONE REVIEWED SEEDING RUNTIME: aztec-avm-runtime fee706d7, the first commit that seeds
+    // L1-to-L2 messages, with the module it needs recorded beside it.
+    const SEEDING = 'fee706d780b464c863e584c02a7787ba4c466ac3';
+    const PREVIOUS_PIN = '53aa86d8';
+    ck('the committed runtime-capabilities.json lists exactly fee706d7, with l1-to-l2-seeding, a review '
+       + 'and the module it needs (avm-wasm-ce867cfb)',
+       committed.format === 'blocktracer/runtime-capabilities@1' && committed.runtimes.length === 1
+       && committed.runtimes[0].commit === SEEDING
+       && JSON.stringify(committed.runtimes[0].capabilities) === '["l1-to-l2-seeding"]'
+       && typeof committed.runtimes[0].reviewedIn === 'string' && committed.runtimes[0].reviewedIn.length > 20
+       && committed.runtimes[0].module?.sha256 === 'ce867cfb8d6439dae8805dfaf027bdf841a4a3b4921418f255e9013fc307f123');
+    ck('the committed file opens both l1-to-l2 selections for fee706d7, and for the runtime flake.lock pins',
+       selectionGateProblem('l1-to-l2-pending', SEEDING) === ''
+       && selectionGateProblem('history-l1-to-l2-pending', SEEDING) === ''
+       && selectionGateProblem('l1-to-l2-pending',
+         JSON.parse(readFileSync(new URL('../../flake.lock', import.meta.url), 'utf8')).nodes['aztec-avm-runtime'].locked.rev) === '');
+    ck('…and keeps them closed for the previous pin (53aa86d8, no seeding) and for an abbreviated commit',
+       /stay pending/.test(selectionGateProblem('l1-to-l2-pending', PREVIOUS_PIN))
+       && /stay pending/.test(selectionGateProblem('history-l1-to-l2-pending', PREVIOUS_PIN))
+       && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING.slice(0, 8))));
+    {
+      // MUTATIONS of the committed entry, each in a scratch copy: the gate must close for fee706d7.
+      const mdir = await mkdtemp(join(tmpdir(), 'l1caps-'));
+      const doctored = async (edit) => {
+        const d = JSON.parse(JSON.stringify(committed)); edit(d.runtimes[0]);
+        const p = join(mdir, `caps-${Math.random()}.json`); await writeFile(p, JSON.stringify(d)); return p;
+      };
+      const commitMoved = await doctored((e) => { e.commit = `${SEEDING.slice(0, -1)}0`; });
+      const capDropped = await doctored((e) => { e.capabilities = []; });
+      bite('mutation: the entry with its commit changed by one digit, or with the capability dropped, '
+         + 'closes the gate for fee706d7',
+         /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING, commitMoved))
+         && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING, capDropped)));
+      await rm(mdir, { recursive: true, force: true });
+    }
     ck('the gate keeps the rows pending on an unlisted runtime, for both l1-to-l2 selections, and '
        + 'leaves ungated selections alone',
        /stay pending/.test(selectionGateProblem('l1-to-l2-pending', 'cafe1234'))
@@ -2278,13 +2312,71 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
        selectionGateProblem('l1-to-l2-pending', 'cafe1234', caps) === ''
        && selectionGateProblem('l1-to-l2-pending', 'beef5678', caps) !== '');
     // END TO END: ingest-range with the gated selection replays nothing, writes nothing, asks no node.
-    await writeFile(join(dir, '.runtime-commit'), 'cafe1234\n');
+    // A full commit id: a truncated stamp is refused as a revision (`lib/runtime-commit.mjs`).
+    await writeFile(join(dir, '.runtime-commit'), `${'cafe1234'.repeat(5)}\n`);
     const r = spawnSync(process.execPath, [join(dirname(new URL(import.meta.url).pathname), 'ingest-range.mjs'),
       '--redecide', '--select', 'l1-to-l2-pending', '--input', join(dir, 'in'), '--out', join(dir, 'out'),
       '--runtime', dir], { encoding: 'utf8', timeout: 60000 });
     ck(`ingest-range --redecide --select l1-to-l2-pending on an unlisted runtime exits 0, LEFT PENDING, writes no set (rc ${r.status})`,
        r.status === 0 && /LEFT PENDING/.test(r.stderr) && !existsSync(join(dir, 'out')));
     await rm(dir, { recursive: true, force: true });
+  }
+
+  // A RUNTIME'S REVISION IS READ FROM THE RUNTIME ITSELF. It keys the capability gate above,
+  // `recordedBy` and every `/t/**` address. `git rev-parse HEAD` in a directory that is not a
+  // repository walks up and answers, exit 0, with the HEAD of whatever repository encloses
+  // it; `runtimeCommitAt` trusts git only for a directory that is its own top level, and
+  // otherwise reads the `.runtime-commit` stamp or refuses.
+  {
+    const { readRuntimeCommit } = await import('./lib/runtime-commit.mjs');
+    const { runtimeCommitAt } = await import('./lib/redecided-set.mjs');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+    Object.assign(env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' });
+    const git = (d, ...a) => spawnSync('git', ['-C', d, ...a], { encoding: 'utf8', env });
+    const repo = (d, msg) => {
+      git(d, 'init', '-q');
+      git(d, '-c', 'user.name=selftest', '-c', 'user.email=selftest@invalid',
+          'commit', '-q', '--allow-empty', '--no-verify', '-m', msg);
+      return git(d, 'rev-parse', 'HEAD').stdout.trim();
+    };
+    const STAMP = '5eed0000c0ffee00000000000000000000000002';
+    const scratch = await mkdtemp(join(tmpdir(), 'rtcommit-'));
+    const outer = join(scratch, 'outer');
+    await mkdir(outer);
+    const outerHead = repo(outer, 'outer');
+    const nested = join(outer, 'runtime');
+    await mkdir(nested);
+    ck('…CONTROL: plain `git rev-parse HEAD` in a runtime nested inside a repository DOES '
+       + 'answer, exit 0, with the enclosing HEAD (the hazard is real here)',
+       /^[0-9a-f]{40}$/.test(outerHead) && git(nested, 'rev-parse', 'HEAD').stdout.trim() === outerHead);
+    const noStamp = readRuntimeCommit(nested);
+    ck('a nested runtime with NO stamp is refused, naming the enclosing repository, and does '
+       + 'not report its HEAD',
+       noStamp.commit === '' && runtimeCommitAt(nested) === ''
+       && /sits inside the repository/.test(noStamp.problem) && !noStamp.problem.includes(outerHead));
+    await writeFile(join(nested, '.runtime-commit'), `${STAMP}\n`);
+    const stamped = readRuntimeCommit(nested);
+    ck('a nested runtime WITH a stamp reports its stamp, not the enclosing HEAD',
+       stamped.commit === STAMP && stamped.source === 'stamp' && runtimeCommitAt(nested) === STAMP);
+    await writeFile(join(nested, '.runtime-commit'), '\n');
+    const empty = readRuntimeCommit(nested).problem;
+    await writeFile(join(nested, '.runtime-commit'), 'cafe1234\n');
+    const short = readRuntimeCommit(nested).problem;
+    ck('an empty or truncated stamp is refused, not reported',
+       runtimeCommitAt(nested) === '' && /is empty/.test(empty) && /not a full commit id/.test(short));
+    const own = join(outer, 'own');
+    await mkdir(own);
+    const ownHead = repo(own, 'own');
+    ck('a runtime that IS its own repository (even inside another) reports its own HEAD',
+       ownHead !== outerHead && runtimeCommitAt(own) === ownHead
+       && readRuntimeCommit(own).source === 'git');
+    await writeFile(join(own, '.runtime-commit'), `${STAMP}\n`);
+    ck('…and its HEAD wins over a stamp that could be stale', runtimeCommitAt(own) === ownHead);
+    const link = join(scratch, 'own-link');
+    await symlink(own, link);
+    ck('…and a symlinked path to it is the same repository (compared after realpath)',
+       runtimeCommitAt(link) === ownHead);
+    await rm(scratch, { recursive: true, force: true });
   }
 
   // THE ROWS AN OLDER HYDRATION BOUND STOPPED: picked by `hydration-unconverged` alone.
@@ -2786,7 +2878,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
  *  count), so the expected total is this base plus the registry's length, and registering
  *  a suite moves neither this figure nor its CI step's comment. Bump this only when an
  *  arm is added or removed here; the registry reads it as this suite's declared count. */
-const BASE_ARMS = 302;
+const BASE_ARMS = 312;
 expectCount(BASE_ARMS + registeredSuites);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'

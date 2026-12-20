@@ -97,7 +97,7 @@ type
       ## silently — a directory has no per-file metadata, which is exactly why the
       ## Cloudflare Pages half of the delivery path needs a `_headers` rule and why
       ## that is `Chain-Delivery` DEL-1b's deliverable and not this one's.
-    cacheControl*: string  ## "" = none. Set by the publisher per object class (sitemap: short, mutable).
+    cacheControl*: string  ## "" = none. Set by the publisher per object class: sitemaps short and mutable; never immutable for a superseded key (a block object).
 
   ObjectStore* = ref object of RootObj
 

@@ -334,12 +334,15 @@ suite "M8 — refresh: a corrected content object supersedes the published one":
   let store = newLocalObjectStore(dest)
   discard publishTree(store, tree1, defaultOptions())
 
-  proc aBlockKey(): string =
-    for p in walkDirRec(tree1 / "d" / DemoChain / "block"):
+  # A TX object: block objects are now superseded on every publish when their bytes change
+  # (`supersedableKey`, suite "a BLOCK object is superseded…"), so the skip-if-present default
+  # and what `--refresh` adds are shown on another content class, which still has them.
+  proc aContentKey(): string =
+    for p in walkDirRec(tree1 / "d" / DemoChain / "tx"):
       if p.endsWith(".json"): return p.relativePath(tree1).replace('\\', '/')
     ""
 
-  let key = aBlockKey()
+  let key = aContentKey()
   let corrected = "{\"corrected\": true}"
 
   test "the default cycle SKIPS a changed content object — the defect, stated":
@@ -1592,6 +1595,71 @@ suite "§2.5 R6 — a tree addressing its traces under another traceSchema is re
     let res = publishTree(store, tree, mergedOpts(tree))[0]
     check res.pointerFlipped
 
+suite "a BLOCK object is superseded when its content changes; other content keeps skip-if-present":
+  let tree = tmp("blockgrow-tree")
+  genGen1(tree, seed)
+  let dest = tmp("blockgrow-store")
+  let store = newLocalObjectStore(dest)
+  discard publishTree(store, tree, defaultOptions())
+  var blockKey, txKey = ""
+  for f in walkDirRec(tree / "d" / DemoChain / "block"):
+    blockKey = f.relativePath(tree).replace('\\', '/'); break
+  for f in walkDirRec(tree / "d" / DemoChain / "tx"):
+    txKey = f.relativePath(tree).replace('\\', '/'); break
+
+  test "vacuity: the tree has a block object and a tx object, both published":
+    check blockKey.len > 0 and txKey.len > 0
+    check store.exists(blockKey) and store.exists(txKey)
+
+  test "a block object whose transaction list GREW is rewritten by a plain publish (no --refresh)":
+    var b = parseJson(readFile(tree / blockKey))
+    b["transactions"] = %(b{"transactions"}.getElems & @[%"0x00000000000000000000000000000000000000000000000000000000000000ab"])
+    writeFile(tree / blockKey, $b)
+    let res = publishTree(store, tree, defaultOptions())[0]
+    check blockKey in res.contentRefreshed
+    check store.get(blockKey).data == readFile(tree / blockKey)
+
+  test "an UNCHANGED block object is not rewritten":
+    let res = publishTree(store, tree, defaultOptions())[0]
+    check blockKey notin res.contentRefreshed and blockKey notin res.contentUploaded
+
+  test "CONTROL: another content class (a tx object) that changed keeps skip-if-present without --refresh":
+    let before = store.get(txKey).data
+    writeFile(tree / txKey, readFile(tree / txKey) & " ")
+    let res = publishTree(store, tree, defaultOptions())[0]
+    check txKey notin res.contentRefreshed
+    check store.get(txKey).data == before
+
+suite "a block object is recognised by its EXACT key shape, and is never uploaded as immutable":
+  test "the exact shape d/{chain}/block/{hash}.json, and look-alikes that are not":
+    check supersedableKey("d/aztec/block/0xab.json")
+    check not supersedableKey("d/aztec/blocks/0xab.json")
+    check not supersedableKey("d/aztec/x/block/0xab.json")
+    check not supersedableKey("t/ab/cd/block/0xab.json")
+    check not supersedableKey("d/aztec/block/0xab.ct")
+    check not supersedableKey("d//block/0xab.json")
+    check not supersedableKey("xd/aztec/block/0xab.json")
+
+  test "the guard refuses an immutable or long-lived header on a block object, and only there":
+    check immutableCacheProblem("d/aztec/block/0xab.json", "public, max-age=31536000, immutable").len > 0
+    check immutableCacheProblem("d/aztec/block/0xab.json", "public, s-maxage=86400").len > 0
+    check immutableCacheProblem("d/aztec/block/0xab.json", "public, max-age=60").len == 0
+    check immutableCacheProblem("d/aztec/block/0xab.json", "").len == 0
+    check immutableCacheProblem("d/aztec/tx/ab/0xab.json", "public, max-age=31536000, immutable").len == 0
+
+  test "the publisher's own header for a block object passes the guard (none is set)":
+    check immutableCacheProblem("d/aztec/block/0xab.json", cacheControlFor("d/aztec/block/0xab.json")).len == 0
+    check cacheControlFor("d/aztec/block/0xab.json") == ""
+
+  test "a full publish writes no Cache-Control rule for any block object":
+    let tree = tmp("nocache-tree")
+    genGen1(tree, seed)
+    let dest = tmp("nocache-store")
+    discard publishTree(newLocalObjectStore(dest), tree, defaultOptions())
+    let hp = dest / "_headers"
+    let rules = if fileExists(hp): readFile(hp) else: ""
+    check "Cache-Control" notin rules
+
 # ---------------------------------------------------------------------------
 # S1-S6: the sitemap index is a merged pointer (Publishing-And-Caching §2.5)
 # ---------------------------------------------------------------------------
@@ -1770,3 +1838,15 @@ suite "S1/S7/S8/S9 — limits, a deferred merge, the operator's forget step, sho
       check rules[i .. min(rules.high, i + 160)].contains("Cache-Control: " & sitemapCacheControl)
     check "immutable" notin sitemapCacheControl
     check cacheControlFor("d/demo/current.json") == ""
+
+suite "after the merge, cacheControlFor keeps BOTH rules":
+  test "block objects: no Cache-Control, and the guard still refuses immutable or over 1 h":
+    check cacheControlFor("d/aztec/block/0xab.json") == ""
+    check immutableCacheProblem("d/aztec/block/0xab.json", cacheControlFor("d/aztec/block/0xab.json")) == ""
+    check immutableCacheProblem("d/aztec/block/0xab.json", "public, max-age=31536000, immutable").len > 0
+    check immutableCacheProblem("d/aztec/block/0xab.json", "public, s-maxage=86400").len > 0
+  test "sitemaps: the short, mutable Cache-Control, which the block guard does not touch":
+    check cacheControlFor("sitemap.xml") == sitemapCacheControl
+    check cacheControlFor("sitemap/aztec/e0.xml") == sitemapCacheControl
+    check "immutable" notin sitemapCacheControl
+    check immutableCacheProblem("sitemap/aztec/e0.xml", cacheControlFor("sitemap/aztec/e0.xml")) == ""

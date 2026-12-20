@@ -116,6 +116,7 @@ import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { existsSync } from 'node:fs';
+import { runtimeCommitAt } from './lib/runtime-commit.mjs';
 import { appendFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -479,18 +480,12 @@ async function main() {
   // process will use for every replay it makes, and re-reading it mid-watch would let a
   // snapshot claim two recorder versions for one session.
   //
-  // AND IT FALLS BACK TO A FILE, because a PACKAGED runtime has no `.git`. `run` does not
-  // throw on a non-zero exit, so before this the nix-built follower would have recorded an
-  // EMPTY runtimeCommit and every capture it made would have claimed no recorder version —
-  // silently, and indistinguishably from a capture made by a runtime that has one. The
-  // packaged runtime writes its pinned revision to `.runtime-commit`; a git checkout has no
-  // such file and is unaffected. Read only when git has nothing to say, so a real checkout
-  // always wins over a stamp that could be stale.
-  const runtimeCommit = dryRun ? ''
-    : (await run('git', ['rev-parse', 'HEAD'], runtime)).out.trim()
-      || (existsSync(join(runtime, '.runtime-commit'))
-          ? (await readFile(join(runtime, '.runtime-commit'), 'utf8')).trim()
-          : '');
+  // AND IT FALLS BACK TO A FILE, because a PACKAGED runtime has no `.git`: it writes its
+  // pinned revision to `.runtime-commit`. A real checkout always wins over a stamp that could
+  // be stale. And git is trusted only for a runtime that IS its own repository: a runtime
+  // directory that merely sits inside another repository would otherwise report THAT
+  // repository's HEAD, with exit 0 (`lib/runtime-commit.mjs`). '' when neither source holds.
+  const runtimeCommit = dryRun ? '' : runtimeCommitAt(runtime);
 
   const stopReached = () =>
     (until > 0 && caught >= until)

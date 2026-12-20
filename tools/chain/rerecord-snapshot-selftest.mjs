@@ -9,7 +9,7 @@
 
 import { mkdtemp, mkdir, writeFile, chmod, readFile, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -20,8 +20,27 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // `ci.yml`'s step for `rerecord-snapshot.mjs --selftest` states the same figure
 // (`refusal-selftest.mjs` compares the two). A run that executes a different number of
 // assertions fails.
-const BASE_ARMS = 26;
+const BASE_ARMS = 32;
 const TOOL = join(HERE, 'rerecord-snapshot.mjs');
+
+// THE STAND-IN RUNTIME IS SELF-DESCRIBING. Its revision is read from the runtime directory
+// itself — its own git HEAD, or a packaged runtime's `.runtime-commit` stamp — so each arena
+// carries a stamp. Before it did, the base case passed only when the OS temp directory
+// happened to sit inside some git repository, and then it recorded THAT repository's HEAD;
+// with TMPDIR=/tmp it failed.
+const STAMP = '5eed0000c0ffee00000000000000000000000001';
+
+/** A scratch git repository with one commit, built with no user or system configuration
+ *  (no signing, no hooks) and no inherited GIT_* variables. Returns its HEAD. */
+function scratchRepo(dir) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+  Object.assign(env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' });
+  const git = (...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', env });
+  git('init', '-q');
+  git('-c', 'user.name=selftest', '-c', 'user.email=selftest@invalid',
+      'commit', '-q', '--allow-empty', '--no-verify', '-m', 'outer');
+  return git('rev-parse', 'HEAD').stdout.trim();
+}
 
 const CTFS = Buffer.from([0xc0, 0xde, 0x72, 0xac, 0xe2]);
 /** A container whose header says what we want it to say. */
@@ -41,8 +60,11 @@ function run(args, env = {}) {
 }
 
 /** A snapshot dir with one traced transaction and one untraced one. */
-async function arena(dir, { version = 3, recording = { bytes: 4096, steps: 7, logEvents: 5 } } = {}) {
+async function arena(dir, { version = 3, recording = { bytes: 4096, steps: 7, logEvents: 5 },
+                            stamp = STAMP } = {}) {
   await mkdir(join(dir, 'snap', 'ct'), { recursive: true });
+  // `dir` is also the runtime (`--runtime`), so this is the runtime's own revision.
+  if (stamp !== null) await writeFile(join(dir, '.runtime-commit'), `${stamp}\n`);
   await writeFile(join(dir, 'snap', 'ct', '0xaa.ct'), container(version));
   // ONE SPACE, as the real snapshots are written. `JSON.stringify(_, null, 2)`
   // on the aztec snapshot reformatted all 41,191 lines around three changed
@@ -104,122 +126,165 @@ async function stubDriver(dir, behaviour, { version = 6, profile = 1, size = 204
 }
 
 export async function selftest() {
-  const dir = await mkdtemp(join(tmpdir(), 'rerecord-arena-'));
+  // EVERY SCRATCH DIRECTORY THIS SUITE MAKES IS REMOVED, by the exact path it was given, in the
+  // `finally` below — so an arm that throws leaves nothing in the OS temp directory either. The
+  // tool's own staging directory is not one of these: the one path that keeps it (`--dry-run`)
+  // is pointed at an arena through TMPDIR, so removing the arena removes it.
+  const made = [];
+  const scratch = async (prefix) => {
+    const d = await mkdtemp(join(tmpdir(), prefix));
+    made.push(d);
+    return d;
+  };
   let pass = 0, fail = 0;
   const ck = (claim, ok) => {
     if (ok) { pass++; console.log(`  [OK]     ${claim}`); }
     else { fail++; console.log(`  [FAILED] ${claim}`); }
   };
 
-  const common = async (d, stub, extra = []) => run([
+  const common = async (d, stub, extra = [], env = {}) => run([
     '--dir', join(d, 'snap'), '--runtime', d, '--avm', stub, '--ct-writer', stub,
     '--node', stub, '--url', 'http://127.0.0.1:1', ...extra,
     // The stub driver never asks the node, but every re-record must declare it (§4.9).
     '--trusted-node', 'http://127.0.0.1:1', '--node-trust', 'operator-run',
-  ]);
+  ], env);
 
-  // ── base case: it re-records, installs, and says what moved ──────────────
-  {
-    const d = await mkdtemp(join(tmpdir(), 'rr-base-'));
-    await arena(d);
-    const stub = await stubDriver(d, 'write');
-    const r = await common(d, stub, ['--compact-threshold', '100000']);
-    ck('a clean re-record exits 0', r.code === 0);
-    ck('…and installs the new container', existsSync(join(d, 'snap', 'ct', '0xaa.ct')));
-    const snap = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
-    ck('…and the row\'s recording block is the producer\'s new one',
-       snap.transactions[0].recording.bytes === 2048);
-    ck('…and a provenance entry records that these bytes are not the capture\'s',
-       Array.isArray(snap.provenance.rerecordings) && snap.provenance.rerecordings.length === 1);
-    ck('…naming the container versions it produced',
-       JSON.stringify(snap.provenance.rerecordings[0].containerVersions) === '{"v6":1}');
-    ck('…and the threshold it was asked for',
-       snap.provenance.rerecordings[0].compactThreshold === 100000);
-    const text = await readFile(join(d, 'snap', 'snapshot.json'), 'utf8');
-    ck('the file keeps ITS OWN indentation, so the diff is the change and not a reformat',
-       /^\{\n "format"/.test(text));
-    ck('the CHANGED recording field is printed by name, not absorbed',
-       /recording\.logEvents: 5 -> 6/.test(r.stdout));
-    ck('the version move is printed on both sides',
-       /was 4096 B, container 3/.test(r.stdout) && /now 2048 B, container 6 profile 1/.test(r.stdout));
-    ck('containerBytes — a ROW field, not a recording one — is refreshed',
-       snap.transactions[0].containerBytes === 2048);
-    ck('…and the row-level move is printed by name',
-       /containerBytes: 4096 -> 2048/.test(r.stdout));
-    ck('…and so is another row field the driver re-measured',
-       snap.transactions[0].instructionsExecuted === 7
-         && /instructionsExecuted: 1 -> 7/.test(r.stdout));
-    // THE CAPTURE FACTS ARE NOT OVERWRITTEN. `blockNumber` is a fact about the
-    // chain; a re-record that rewrote it with this run's circumstances would
-    // make the refusal above unreachable.
-    ck('a CAPTURE fact is left alone', snap.transactions[0].blockNumber === 10);
-    ck('a field the row does NOT have is not invented',
-       !Object.prototype.hasOwnProperty.call(snap.transactions[0], 'seedSize'));
-    ck('a field NO list anticipated is reported too, by its shape when it is long',
-       /recording\.contractRungs: undefined -> \[1 entry, \d+ B\]/.test(r.stdout));
-    ck('THE CONTROL: the untraced transaction is not a subject',
-       /1 traced transaction\(s\)/.test(r.stdout));
-    await rm(d, { recursive: true, force: true });
+  try {
+    // ── base case: it re-records, installs, and says what moved ──────────────
+    {
+      const d = await scratch('rr-base-');
+      await arena(d);
+      const stub = await stubDriver(d, 'write');
+      const r = await common(d, stub, ['--compact-threshold', '100000']);
+      ck('a clean re-record exits 0', r.code === 0);
+      ck('…and installs the new container', existsSync(join(d, 'snap', 'ct', '0xaa.ct')));
+      const snap = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
+      ck('…and the row\'s recording block is the producer\'s new one',
+         snap.transactions[0].recording.bytes === 2048);
+      ck('…and a provenance entry records that these bytes are not the capture\'s',
+         Array.isArray(snap.provenance.rerecordings) && snap.provenance.rerecordings.length === 1);
+      ck('…naming the container versions it produced',
+         JSON.stringify(snap.provenance.rerecordings[0].containerVersions) === '{"v6":1}');
+      ck('…and the threshold it was asked for',
+         snap.provenance.rerecordings[0].compactThreshold === 100000);
+      const text = await readFile(join(d, 'snap', 'snapshot.json'), 'utf8');
+      ck('the file keeps ITS OWN indentation, so the diff is the change and not a reformat',
+         /^\{\n "format"/.test(text));
+      ck('the CHANGED recording field is printed by name, not absorbed',
+         /recording\.logEvents: 5 -> 6/.test(r.stdout));
+      ck('the version move is printed on both sides',
+         /was 4096 B, container 3/.test(r.stdout) && /now 2048 B, container 6 profile 1/.test(r.stdout));
+      ck('containerBytes — a ROW field, not a recording one — is refreshed',
+         snap.transactions[0].containerBytes === 2048);
+      ck('…and the row-level move is printed by name',
+         /containerBytes: 4096 -> 2048/.test(r.stdout));
+      ck('…and so is another row field the driver re-measured',
+         snap.transactions[0].instructionsExecuted === 7
+           && /instructionsExecuted: 1 -> 7/.test(r.stdout));
+      // THE CAPTURE FACTS ARE NOT OVERWRITTEN. `blockNumber` is a fact about the
+      // chain; a re-record that rewrote it with this run's circumstances would
+      // make the refusal above unreachable.
+      ck('a CAPTURE fact is left alone', snap.transactions[0].blockNumber === 10);
+      ck('a field the row does NOT have is not invented',
+         !Object.prototype.hasOwnProperty.call(snap.transactions[0], 'seedSize'));
+      ck('a field NO list anticipated is reported too, by its shape when it is long',
+         /recording\.contractRungs: undefined -> \[1 entry, \d+ B\]/.test(r.stdout));
+      ck('THE CONTROL: the untraced transaction is not a subject',
+         /1 traced transaction\(s\)/.test(r.stdout));
+      ck('the re-recorded row names the runtime\'s OWN revision, read from its stamp',
+         snap.transactions[0].recordedBy === STAMP
+           && snap.provenance.rerecordings[0].runtimeCommit === STAMP);
+    }
+
+    // ── a runtime INSIDE another repository is not that repository ──────────
+    //
+    // `git rev-parse HEAD` in a directory that is not a repository walks up and answers, exit 0,
+    // with the HEAD of whatever repository encloses it. Here the enclosing one is a scratch
+    // repository with a commit of its own, so the wrong answer is a real commit id.
+    {
+      const outer = await scratch('rr-outer-');
+      const outerHead = scratchRepo(outer);
+      const d = join(outer, 'runtime');
+      await arena(d, { stamp: null });
+      const stub = await stubDriver(d, 'write');
+      const r = await common(d, stub);
+      ck('a runtime with no stamp NESTED inside another repository is REFUSED, naming it',
+         r.code === 2 && /sits inside the repository/.test(r.stderr));
+      const snap = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
+      ck('…and the enclosing HEAD is reported nowhere, and nothing was installed',
+         /^[0-9a-f]{40}$/.test(outerHead) && !(r.stdout + r.stderr).includes(outerHead)
+           && snap.provenance.rerecordings === undefined);
+      await writeFile(join(d, '.runtime-commit'), `${STAMP}\n`);
+      const r2 = await common(d, stub);
+      const snap2 = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
+      ck('…and with its stamp the same nested runtime re-records',
+         r2.code === 0);
+      ck('…under its STAMP, not the enclosing repository\'s HEAD',
+         snap2.transactions[0].recordedBy === STAMP && STAMP !== outerHead
+           && !r2.stdout.includes(outerHead));
+    }
+
+    // ── a driver that writes nothing installs nothing ────────────────────────
+    {
+      const d = await scratch('rr-none-');
+      await arena(d);
+      const stub = await stubDriver(d, 'nothing');
+      const r = await common(d, stub);
+      ck('a subject that did not re-record exits 1', r.code === 1);
+      const snap = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
+      ck('…and NOTHING was written: the snapshot is untouched',
+         snap.provenance.rerecordings === undefined && snap.transactions[0].recording.logEvents === 5);
+      ck('…and the refusal says why a partial corpus is not an option',
+         /half at one container version/.test(r.stderr));
+    }
+
+    // ── a chain fact that moved is a moved SUBJECT, not a format change ──────
+    {
+      const d = await scratch('rr-moved-');
+      await arena(d);
+      const stub = await stubDriver(d, 'write', { revertCode: 1 });
+      const r = await common(d, stub);
+      ck('a replay that disagrees about a chain fact is REFUSED', r.code === 1);
+      ck('…and the conflicting field is named with both values',
+         /CHAIN FACT MOVED: revertCode snapshot=0 replay=1/.test(r.stdout));
+      const snap = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
+      ck('…and nothing was installed', snap.provenance.rerecordings === undefined);
+    }
+
+    // ── --dry-run writes nothing, and says so ────────────────────────────────
+    {
+      const d = await scratch('rr-dry-');
+      await arena(d);
+      const stub = await stubDriver(d, 'write');
+      // THE DRY RUN KEEPS ITS STAGING DIRECTORY, and says where: that is its contract, since the
+      // re-recorded containers are what a reader inspects. So the tool's TMPDIR is this arena.
+      const r = await common(d, stub, ['--dry-run'], { TMPDIR: d });
+      ck('--dry-run exits 0', r.code === 0);
+      ck('…and installs nothing', /NOT installed/.test(r.stdout));
+      const staged = /re-recorded into (\S+) and NOT installed/.exec(r.stdout)?.[1];
+      ck('…and the staging directory it names holds the re-recorded container, inside its TMPDIR',
+         staged !== undefined && dirname(staged) === d && existsSync(join(staged, '0xaa.ct')));
+      const snap = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
+      ck('…and the snapshot is untouched', snap.provenance.rerecordings === undefined);
+    }
+
+    // ── a snapshot with no traced transaction is a refusal, not a no-op ──────
+    {
+      const d = await scratch('rr-empty-');
+      await mkdir(join(d, 'snap'), { recursive: true });
+      await writeFile(join(d, 'snap', 'snapshot.json'), `${JSON.stringify({
+        provenance: { endpoint: 'http://node.invalid' },
+        transactions: [{ txHash: '0xcc', blockNumber: 1 }],
+      })}\n`);
+      const stub = await stubDriver(d, 'write');
+      const r = await common(d, stub);
+      ck('a snapshot naming no container is REFUSED rather than reported clean',
+         r.code === 2 && /names no transaction carrying a container/.test(r.stderr));
+    }
+
+  } finally {
+    for (const d of made) await rm(d, { recursive: true, force: true });
   }
-
-  // ── a driver that writes nothing installs nothing ────────────────────────
-  {
-    const d = await mkdtemp(join(tmpdir(), 'rr-none-'));
-    await arena(d);
-    const stub = await stubDriver(d, 'nothing');
-    const r = await common(d, stub);
-    ck('a subject that did not re-record exits 1', r.code === 1);
-    const snap = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
-    ck('…and NOTHING was written: the snapshot is untouched',
-       snap.provenance.rerecordings === undefined && snap.transactions[0].recording.logEvents === 5);
-    ck('…and the refusal says why a partial corpus is not an option',
-       /half at one container version/.test(r.stderr));
-    await rm(d, { recursive: true, force: true });
-  }
-
-  // ── a chain fact that moved is a moved SUBJECT, not a format change ──────
-  {
-    const d = await mkdtemp(join(tmpdir(), 'rr-moved-'));
-    await arena(d);
-    const stub = await stubDriver(d, 'write', { revertCode: 1 });
-    const r = await common(d, stub);
-    ck('a replay that disagrees about a chain fact is REFUSED', r.code === 1);
-    ck('…and the conflicting field is named with both values',
-       /CHAIN FACT MOVED: revertCode snapshot=0 replay=1/.test(r.stdout));
-    const snap = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
-    ck('…and nothing was installed', snap.provenance.rerecordings === undefined);
-    await rm(d, { recursive: true, force: true });
-  }
-
-  // ── --dry-run writes nothing, and says so ────────────────────────────────
-  {
-    const d = await mkdtemp(join(tmpdir(), 'rr-dry-'));
-    await arena(d);
-    const stub = await stubDriver(d, 'write');
-    const r = await common(d, stub, ['--dry-run']);
-    ck('--dry-run exits 0', r.code === 0);
-    ck('…and installs nothing', /NOT installed/.test(r.stdout));
-    const snap = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
-    ck('…and the snapshot is untouched', snap.provenance.rerecordings === undefined);
-    await rm(d, { recursive: true, force: true });
-  }
-
-  // ── a snapshot with no traced transaction is a refusal, not a no-op ──────
-  {
-    const d = await mkdtemp(join(tmpdir(), 'rr-empty-'));
-    await mkdir(join(d, 'snap'), { recursive: true });
-    await writeFile(join(d, 'snap', 'snapshot.json'), `${JSON.stringify({
-      provenance: { endpoint: 'http://node.invalid' },
-      transactions: [{ txHash: '0xcc', blockNumber: 1 }],
-    })}\n`);
-    const stub = await stubDriver(d, 'write');
-    const r = await common(d, stub);
-    ck('a snapshot naming no container is REFUSED rather than reported clean',
-       r.code === 2 && /names no transaction carrying a container/.test(r.stderr));
-    await rm(d, { recursive: true, force: true });
-  }
-
-  await rm(dir, { recursive: true, force: true });
   console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} of ${pass + fail} assertion(s)`);
   if (pass + fail !== BASE_ARMS) {
     console.error(`rerecord-snapshot-selftest: ${pass + fail} assertion(s) ran and ${BASE_ARMS} are declared`);

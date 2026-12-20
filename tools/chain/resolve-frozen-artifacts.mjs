@@ -71,7 +71,6 @@
 // two readings are the entire subject of this file.
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 import { join, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 // §5.3's facts this producer states: a bundle's language, a stream's schema token.
@@ -81,6 +80,7 @@ import { POSITION_LANGUAGE, POSITION_STREAM_SCHEMA } from './lib/producer-facts.
 import { artifactEntryOf, bindingFieldsOf, bundlesOf, resolvedFieldsOf,
          sidecarRuntimeCommitOf, sourceFilesOf, sourceLevelOf, verifierFor }
   from './lib/frozen-bundles.mjs';
+import { runtimeCommitAt } from './lib/runtime-commit.mjs';
 
 const argv = process.argv.slice(2);
 // --endpoint <chain>=<url>, repeatable: the node to re-ask for each chain (§4.9: a snapshot no
@@ -208,10 +208,9 @@ if (snapshotDirs.length === 0) die('no snapshot directories to read');
  * written as `null` rather than omitted: a missing key reads as "not recorded", and this
  * file's whole subject is that absence and measurement must stay apart. */
 function runtimeCommitOf(dir) {
-  try {
-    return execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'],
-                        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
-  } catch { return null; }
+  // Its OWN HEAD or its `.runtime-commit` stamp, never the HEAD of a repository the
+  // resolver merely sits inside (`lib/runtime-commit.mjs`).
+  return runtimeCommitAt(dir) || null;
 }
 // WITH `--write`, THE SIDECAR MUST NAME ONE EXACT RUNTIME REVISION. `ingest.nim` reads it only
 // from a revision `tools/chain/sidecar-runtimes.json` lists, so a dirty runtime, or one that

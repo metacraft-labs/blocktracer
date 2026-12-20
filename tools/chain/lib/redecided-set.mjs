@@ -18,12 +18,12 @@
 
 import { readFileSync, writeFileSync, existsSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { loadavg as osLoadavg } from 'node:os';
 
 import { TRACED_OUTCOMES, classifyRefusal, positionInBlock } from './refusal.mjs';
 import { GENERIC_ERROR_CLASSES } from './replay.mjs';
+import { runtimeCommitAt } from './runtime-commit.mjs';
 
 export const REDECIDED_FORMAT = 'blocktracer/redecided-set@1';
 export const REDECIDED_SEAL_FORMAT = 'blocktracer/redecided-seal@1';
@@ -256,13 +256,9 @@ export const SELECTION_NEEDS = Object.freeze({
 
 export const RUNTIME_CAPABILITIES_PATH = new URL('../runtime-capabilities.json', import.meta.url).pathname;
 
-/** The commit a runtime checkout is at (its git HEAD, or a `.runtime-commit` stamp), or ''. */
-export function runtimeCommitAt(dir) {
-  const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' });
-  if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
-  const stamp = join(dir, '.runtime-commit');
-  return existsSync(stamp) ? readFileSync(stamp, 'utf8').trim() : '';
-}
+/** The commit a runtime checkout is at (its OWN git HEAD, or a `.runtime-commit` stamp), or
+ *  ''. Re-exported from `runtime-commit.mjs`, the one reader every tool shares. */
+export { runtimeCommitAt };
 
 /** '' when `select` may replay on `runtimeCommit`; otherwise why the rows stay pending. */
 export function selectionGateProblem(select, runtimeCommit, path = RUNTIME_CAPABILITIES_PATH) {
