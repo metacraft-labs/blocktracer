@@ -18,6 +18,7 @@
 
 import { readFileSync, writeFileSync, existsSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { loadavg as osLoadavg } from 'node:os';
 
@@ -61,9 +62,12 @@ export const REDECIDABLE = Object.freeze({
   // `not-attempted` on the follower side: a row whose body the node had pruned and whose store
   // was never asked (selection `store-unasked`). The run did not look; a re-run that asks does.
   follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block',
-    'not-attempted']),
+    'not-attempted', 'l1-to-l2-message-unseedable']),
+  // `l1-to-l2-message-unseedable` on both sides: repairable by a runtime that can seed the
+  // message. Only the two GATED selections below pick it (SELECTION_NEEDS), so no ordinary run
+  // re-runs these rows before a reviewed runtime can answer them.
   history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',
-    'not-first-in-block']),
+    'not-first-in-block', 'l1-to-l2-message-unseedable']),
 });
 
 export function isRedecidable(row, side) {
@@ -180,6 +184,7 @@ export function readSealedRedecidedSet(dir) {
 // row picked by two selections would be re-decided twice into two sets.
 const isNotFirstInBlock = (t) => t?.refusalReason === 'not-first-in-block';
 const isOverBudget = (t) => t?.refusalReason === 'runtime-budget-exceeded';
+const isL1ToL2 = (t) => t?.refusalReason === 'l1-to-l2-message-unseedable';
 export const REDECIDE_SELECTIONS = Object.freeze({
   'generic-error': {
     side: 'follower',
@@ -188,7 +193,7 @@ export const REDECIDE_SELECTIONS = Object.freeze({
   },
   'history-undecided': {
     side: 'history',
-    pick: (t) => isRedecidable(t, 'history') && !isNotFirstInBlock(t) && !isOverBudget(t),
+    pick: (t) => isRedecidable(t, 'history') && !isNotFirstInBlock(t) && !isOverBudget(t) && !isL1ToL2(t),
   },
   // THE ROWS A REPLAY RAN OUT OF TIME ON, one selection per side. A budget is a fact about the
   // run, so these are retried, usually with a larger `--replay-budget-s`. `history-undecided`
@@ -221,7 +226,58 @@ export const REDECIDE_SELECTIONS = Object.freeze({
     pick: (t) => isRedecidable(t, 'follower') && t.outcome === 'pruned'
       && t.refusalReason === 'not-attempted' && !t.storeOutcome,
   },
+  // THE ROWS THAT READ AN L1-TO-L2 MESSAGE THE REPLAY COULD NOT HOLD, one selection per side.
+  // GATED (SELECTION_NEEDS): a run replays them only on a runtime the reviewed
+  // runtime-capabilities.json says can seed L1-to-L2 messages. On any other runtime the run
+  // replays nothing and writes nothing, and the rows stay as published, pending.
+  'l1-to-l2-pending': {
+    side: 'follower',
+    pick: (t) => isL1ToL2(t) && isRedecidable(t, 'follower'),
+  },
+  'history-l1-to-l2-pending': {
+    side: 'history',
+    pick: (t) => isL1ToL2(t) && isRedecidable(t, 'history'),
+  },
+  // THE ROWS AN OLDER RUNTIME'S HYDRATION BOUND STOPPED. `HydrationDidNotConverge` was raised
+  // under a 12-round bound; a transaction that discovers one nested call per round needs more
+  // (the mainnet burst at blocks 89,250-89,327 needs 22), and the bound is now 64. Re-run on the
+  // current runtime. `generic-error` does not pick these: their class is named, not generic.
+  'hydration-unconverged': {
+    side: 'follower',
+    pick: (t) => isRedecidable(t, 'follower') && t.refusal === 'HydrationDidNotConverge',
+  },
 });
+
+/** What a selection needs the runtime to be able to do before it may replay anything. */
+export const SELECTION_NEEDS = Object.freeze({
+  'l1-to-l2-pending': 'l1-to-l2-seeding',
+  'history-l1-to-l2-pending': 'l1-to-l2-seeding',
+});
+
+export const RUNTIME_CAPABILITIES_PATH = new URL('../runtime-capabilities.json', import.meta.url).pathname;
+
+/** The commit a runtime checkout is at (its git HEAD, or a `.runtime-commit` stamp), or ''. */
+export function runtimeCommitAt(dir) {
+  const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' });
+  if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
+  const stamp = join(dir, '.runtime-commit');
+  return existsSync(stamp) ? readFileSync(stamp, 'utf8').trim() : '';
+}
+
+/** '' when `select` may replay on `runtimeCommit`; otherwise why the rows stay pending. */
+export function selectionGateProblem(select, runtimeCommit, path = RUNTIME_CAPABILITIES_PATH) {
+  const need = SELECTION_NEEDS[select];
+  if (!need) return '';
+  const doc = JSON.parse(readFileSync(path, 'utf8'));
+  if (doc.format !== 'blocktracer/runtime-capabilities@1' || !Array.isArray(doc.runtimes)) {
+    throw new RedecidedSetRefused(`${path} is not a blocktracer/runtime-capabilities@1 file`);
+  }
+  const entry = doc.runtimes.find((r) => r && r.commit === runtimeCommit);
+  if (entry && Array.isArray(entry.capabilities) && entry.capabilities.includes(need)) return '';
+  return `--select ${select} needs a runtime that can do '${need}', and runtime `
+    + `${runtimeCommit || '(unknown commit)'} is not listed with it in ${path}: the rows stay `
+    + 'pending as published, and nothing is replayed or written';
+}
 
 /** Fields that are a previous run's JUDGEMENT about a row, beyond the ones `decideRow`
  *  clears: who recorded it and what it concluded. A re-decided row carries none of them;

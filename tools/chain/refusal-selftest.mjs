@@ -2123,9 +2123,9 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   // `runtime-budget-exceeded` joined the follower side on 2026-12-20: it is a fact about the
   // run's time budget, not the transaction, so `ingest-range --redecide` must be able to retry it.
   const want = { follower: ['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block',
-                            'not-attempted'],
+                            'not-attempted', 'l1-to-l2-message-unseedable'],
                  history: ['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',
-                           'not-first-in-block'] };
+                           'not-first-in-block', 'l1-to-l2-message-unseedable'] };
   for (const side of ['follower', 'history']) {
     const accepted = REFUSAL_REASON_IDS.filter((id) =>
       isRedecidable({ outcome: id === 'not-first-in-block' ? id : 'refused', refusalReason: id }, side));
@@ -2185,6 +2185,54 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
     ck('…and its row waits with a sentence that says the store was not asked and a re-run is deciding it',
        pend.outcome === 'not-attempted' && /store was not asked/.test(pend.reason) && /re-run that asks the store/.test(pend.reason)
        && pend.redecided.select === 'store-unasked');
+  }
+
+  // L1-TO-L2 ROWS: a re-decide PATH, gated until a reviewed runtime can seed the message.
+  {
+    const { selectionGateProblem } = await import('./lib/redecided-set.mjs');
+    const l1 = { txHash: '0x45', blockNumber: 9, txIndexInBlock: 0, outcome: 'refused',
+      refusalReason: 'l1-to-l2-message-unseedable', refusal: 'L1ToL2MessageReadUnanswerable' };
+    const sidePick = (side) => Object.entries(S).filter(([, v]) => v.side === side && v.pick(l1)).map(([k]) => k);
+    ck('an l1-to-l2-message-unseedable row is picked ONLY by l1-to-l2-pending (follower) and '
+       + 'history-l1-to-l2-pending (history): no generic-error, history-undecided or other overlap',
+       JSON.stringify(sidePick('follower')) === '["l1-to-l2-pending"]'
+       && JSON.stringify(sidePick('history')) === '["history-l1-to-l2-pending"]');
+    const committed = JSON.parse(readFileSync(new URL('./runtime-capabilities.json', import.meta.url), 'utf8'));
+    ck('the committed runtime-capabilities.json lists NO runtime: no released runtime seeds L1-to-L2 messages',
+       committed.format === 'blocktracer/runtime-capabilities@1' && committed.runtimes.length === 0);
+    ck('the gate keeps the rows pending on an unlisted runtime, for both l1-to-l2 selections, and '
+       + 'leaves ungated selections alone',
+       /stay pending/.test(selectionGateProblem('l1-to-l2-pending', 'cafe1234'))
+       && /stay pending/.test(selectionGateProblem('history-l1-to-l2-pending', 'cafe1234'))
+       && selectionGateProblem('generic-error', 'cafe1234') === '');
+    const dir = await mkdtemp(join(tmpdir(), 'l1gate-'));
+    const caps = join(dir, 'caps.json');
+    await writeFile(caps, JSON.stringify({ format: 'blocktracer/runtime-capabilities@1',
+      runtimes: [{ commit: 'cafe1234', capabilities: ['l1-to-l2-seeding'], reviewedIn: 'selftest' }] }));
+    ck('…CONTROL: a runtime listed with l1-to-l2-seeding opens the gate, and only that commit',
+       selectionGateProblem('l1-to-l2-pending', 'cafe1234', caps) === ''
+       && selectionGateProblem('l1-to-l2-pending', 'beef5678', caps) !== '');
+    // END TO END: ingest-range with the gated selection replays nothing, writes nothing, asks no node.
+    await writeFile(join(dir, '.runtime-commit'), 'cafe1234\n');
+    const r = spawnSync(process.execPath, [join(dirname(new URL(import.meta.url).pathname), 'ingest-range.mjs'),
+      '--redecide', '--select', 'l1-to-l2-pending', '--input', join(dir, 'in'), '--out', join(dir, 'out'),
+      '--runtime', dir], { encoding: 'utf8', timeout: 60000 });
+    ck(`ingest-range --redecide --select l1-to-l2-pending on an unlisted runtime exits 0, LEFT PENDING, writes no set (rc ${r.status})`,
+       r.status === 0 && /LEFT PENDING/.test(r.stderr) && !existsSync(join(dir, 'out')));
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // THE ROWS AN OLDER HYDRATION BOUND STOPPED: picked by `hydration-unconverged` alone.
+  {
+    const hdnc = { txHash: '0x46', blockNumber: 89250, txIndexInBlock: 0, outcome: 'refused',
+      refusalReason: 'runtime-refused', refusal: 'HydrationDidNotConverge' };
+    const fp = Object.entries(S).filter(([, v]) => v.side === 'follower' && v.pick(hdnc)).map(([k]) => k);
+    ck('a runtime-refused HydrationDidNotConverge row is picked by hydration-unconverged and no other follower selection',
+       JSON.stringify(fp) === '["hydration-unconverged"]');
+    ck('…and hydration-unconverged picks no other runtime class, nor a traced row',
+       !S['hydration-unconverged'].pick({ ...hdnc, refusal: 'Error' })
+       && !S['hydration-unconverged'].pick({ ...hdnc, refusal: 'ModuleRefusedReplay' })
+       && !S['hydration-unconverged'].pick({ ...hdnc, outcome: 'replayed' }));
   }
 
   // ── 4. `@4`, the producer half ────────────────────────────────────────────────────────
@@ -2603,6 +2651,12 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //       the SettledTransactionNotFound rows by itself (2), not an asked, budget or generic row
 //       (1), and its waiting sentence is truthful (1). The follower side also replaces
 //       `not-attempted` now (the existing arm's list).
+//   +5  L1-to-L2 rows: picked only by the two gated selections (1), the committed capabilities
+//       file lists no runtime (1), the gate keeps rows pending and leaves ungated selections
+//       alone (1), a listed runtime opens it for that commit only (1), and ingest-range leaves
+//       them pending end to end (1). Both sides' lists include the member (existing arm).
+//   +2  `hydration-unconverged` picks a HydrationDidNotConverge row alone (1) and no other class or
+//       a traced row (1).
 // ── SettledTransactionNotFound is the NODE's answer, not a permanence ────────────────────────
 // The runtime class alone used to publish `body-unavailable` (PERMANENT) with the store never
 // asked; the served generations carried 48 such rows and the store served all 48.
@@ -2650,7 +2704,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   await rm(dir, { recursive: true, force: true });
 }
 
-expectCount(326);
+expectCount(333);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);
