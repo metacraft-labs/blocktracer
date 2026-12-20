@@ -579,9 +579,12 @@ jobs:
       # with the number adjacent to the noun; the phrasing this sentence used put
       # a word between the two, so it could not have matched even inside a block.
       #
-      # The copies that ARE checked are the Justfile header's arithmetic and each
-      # step's own count, both compared against the counts the suites themselves
-      # print. A number here could only ever go stale unobserved.
+      # The copy that IS checked is each step's own count, compared against the
+      # count the suite itself declares. There is no total anywhere — the Justfile
+      # header's hand-summed one is gone too, because every branch that grew any
+      # suite had to edit that one line — and `refusal-selftest.mjs` fails if a
+      # stored total reappears in the Justfile or here. It prints the sum instead.
+      # A number here could only ever go stale unobserved.
       #
       # They are all offline and toolchain-free, which is why they belong in
       # THIS job rather than behind the Nix runner.
@@ -667,13 +670,15 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 333 assertions, and the reason it is offline is the reason it
-        # exists. A 400-block mainnet backfill exited 0 reporting "0 divergent,
-        # 0 refused" and a sample of 61 mainnet transactions were all at index
-        # 0 — so the refusal path has NEVER FIRED in a real run and every
-        # universal claim about it is vacuously true. A job that exercised the
-        # pipeline against a live chain would be green having executed none of
-        # this.
+        # ING-3, 302 assertions plus one per suite in `refusal-selftest.mjs`'s
+        # chain-selftest registry (that registry arm reads one count per suite),
+        # so registering a suite does not edit this line. The reason it is
+        # offline is the reason it exists. A 400-block mainnet backfill exited 0
+        # reporting "0 divergent, 0 refused" and a sample of 61 mainnet
+        # transactions were all at index 0 — so the refusal path has NEVER FIRED
+        # in a real run and every universal claim about it is vacuously true. A
+        # job that exercised the pipeline against a live chain would be green
+        # having executed none of this.
         #
         # All NINE members of the closed set are reached here, through the real
         # producers, on every run. The arm that matters most injects a condition
@@ -1356,8 +1361,10 @@ jobs:
         #
         # THE SUITE EXISTED AND NOTHING RAN IT. `snapshot-from-ingest-selftest.mjs`
         # shipped with no entry in `refusal-selftest.mjs`'s suite registry, no step
-        # here and no line in `just chain-selftest`'s body — and that registry is a
+        # here and no line in `just chain-selftest`'s body — and that registry was a
         # hard-coded list rather than a directory sweep, so no gate could notice.
+        # `refusal-selftest.mjs` now also sweeps `tools/chain/` and fails on a
+        # selftest file that is neither registered nor listed as run elsewhere.
         #
         # WHAT IS WORTH TESTING IS THE REFUSALS, not the happy path: the happy path is
         # assembly, and `blocktracer-chain-ingest` validates every assembled member

@@ -133,8 +133,8 @@ const BASE_ARMS = 20 + 10 * INPUT_SETS.length;
 if (BASE_ARMS !== DECLARED_ARMS) {
   console.log(`FAIL  the derived arm count is ${BASE_ARMS} (20 + 10 x ${INPUT_SETS.length} input `
     + `set(s)) but DECLARED_ARMS says ${DECLARED_ARMS}. Reconcile DECLARED_ARMS to the code, and `
-    + `with it the Justfile's \`chain-selftest\` header term and this suite's ci.yml step `
-    + `comment — refusal-selftest compares all three against DECLARED_ARMS.`);
+    + `with it this suite's ci.yml step comment — refusal-selftest compares that `
+    + `against DECLARED_ARMS.`);
   process.exit(1);
 }
 

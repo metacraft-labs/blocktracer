@@ -22,13 +22,13 @@ Read that too; it is not optional background.
 | | |
 |---|---|
 | defined in | `infra`, `services/blocktracer-ingest/default.nix` |
-| instantiated by | `infra`, `machines/server/high-mem-server/configuration.nix` — `mcl.blocktracer-ingest.{aztec-mainnet,aztec-testnet}` |
-| host | **high-mem-server** |
+| instantiated by | the `infra` repo's host configuration — `mcl.blocktracer-ingest.{aztec-mainnet,aztec-testnet}` |
+| host | the ingest host |
 | follow unit | `blocktracer-ingest-<chain>.service` — `wantedBy=multi-user.target`, `Restart=always`, internal poll `--interval 60`, recycles on `--deadline-min 360` |
 | publish unit | `blocktracer-ingest-<chain>-publish.service`, oneshot on a **120 s** `OnUnitInactiveSec` timer |
 | metrics | `…-metrics.service` + timer, Prometheus textfile; alert rules in `services/monitoring/rules/mcl-blocktracer-ingest.yml` |
 | concurrency | a **per-chain lease** with staleness takeover — two writers must never own a chain |
-| bucket | R2 `blocktracer-ingest-prod`, credentials via agenix on the host |
+| bucket | R2 `blocktracer-ingest-prod`, credentials provisioned on the host as secrets |
 | state | `<build-dir>/blocktracer-ingest/<chain>/{snapshots,uploaded}/<chain>` |
 
 **The tool it runs is `tools/chain/follow-chain.mjs`**, with `--interval` and
@@ -52,43 +52,28 @@ The service consumes these flake outputs: `chain-tools`,
 `chain-follower-nodejs`, `chain-runtime`, `aztec-ct-writer-wasm`,
 `fixture-container-tools`.
 
-## State on 2026-11-26
+## The state directory and the publish timer
 
-**The service had been dead for two days and is now running.** Both follow units
-crash-looped from 2026-11-24 02:23 on
-`mkdir: cannot create directory '<stateDir>/snapshots': Permission denied`.
-Cause, in systemd's own words:
+**The state directory needs a root-owned parent.** `systemd-tmpfiles` declines a
+subtree whose ownership passes from a human user to a service user (it reports an
+"unsafe path transition"). A per-chain state directory under a human-owned parent
+therefore never gets its declared `0750 blocktracer blocktracer`, and the follow
+units cannot create `<stateDir>/snapshots`. **The control that proves it:** `logDir`
+is declared in the same rule list with the same owner and mode and comes out
+correct, because `/var/log/mcl` has a root-owned parent. The durable fix is
+`ExecStartPre=+ install -d` on all three units (open work, item 2).
 
-> Detected unsafe path transition <build-dir> (owned by <user>) →
-> <build-dir>/blocktracer-ingest (owned by blocktracer) during canonicalization of
-> <build-dir>/blocktracer-ingest/aztec-testnet.
-
-`systemd-tmpfiles` declines a subtree whose ownership transitions from a human to
-a service user, so the per-chain dirs never got their declared
-`0750 blocktracer blocktracer`. **The control that proves it:** `logDir` is
-declared in the same rule list with the same owner and mode and came out correct
-— because `/var/log/mcl` has a root-owned parent. I applied the declared
-ownership by hand; the durable fix is a PR to infra `live` adding
-`ExecStartPre=+ install -d` to all three units.
-
-**Production still serves the retired v5 corpora** — `aztec` head 102,690,
-`aztec-testnet` head 99,092 — while live v6 tips were 60,712 / 69,632. It has not
-advanced because there is nothing to publish:
-
-```
-first live window after the fix:  transactions 16, replayed 0, refused 16,
-                                  tracesPublished 0, uploaded/ 0 files
-```
-
-**Publish timers are deliberately STOPPED** (operator's instruction: no point
-uploading refusal-only data). 0 files were ever uploaded, so production was never
-polluted. Re-enable with
-`systemctl start blocktracer-ingest-<chain>-publish.timer` once traces exist.
+**The publish timer stays disabled until traces exist.** Uploading refusal-only
+data has no value, so the operator decided to keep the publish timers off until
+then. They are stopped and re-enabled through the service config (`enable`), not
+by stopping or starting a unit: a deployment re-applies the config, so a unit
+start or stop does not last (site-publish.md §0 records a stop that a deployment
+undid).
 
 ## Why the deployed service still traces NOTHING — `live` pins the PRE-V6 runtime
 
 **Measured 2026-11-27, and this is the whole explanation for production.** After
-24 hours of the follower running on high-mem-server, `aztec-testnet`:
+24 hours of the follower running on the ingest host, `aztec-testnet`:
 
 ```
 blocks 4,503   transactions 4,043   refused 3,327   replayed 0   tracesPublished 0
@@ -108,8 +93,8 @@ So the deployed follower runs a v5 decoder against a v6 chain and refuses every
 transaction **by name, before reaching the AVM at all** — the `field modulus`
 family, the same wall
 [`../../AZTEC-NETWORK-GENERATIONS.md`](../../AZTEC-NETWORK-GENERATIONS.md) records
-for every pre-rename `@aztec/stdlib`. Measured by the crash session;
-`~/avm-crash-arch/REPORT.md` §6 on arch.
+for every pre-rename `@aztec/stdlib`. Measured by the crash session, on a
+development host.
 
 **Good news for the campaign: the deploy chain is the fix, not more code.** The
 three hops above carry a rehearsal measured at **80.4% replay-and-match, 0
@@ -146,7 +131,7 @@ reproducer, block 69,236's `0x0a0f4e7c…`, still holds: `9e9ba381` exits 139.
   Node reports directly.
 
 **Measured: a rehearsal, nothing published.** Two followers ran side by side on
-arch over the same live testnet window on 2026-11-26, 17:05–19:07Z. Each was the
+a development host over the same live testnet window on 2026-11-26, 17:05–19:07Z. Each was the
 production follower exactly as `services/blocktracer-ingest` runs it: node 22.23.2,
 `avm-wasm-0f2fb11e`, `--compact-threshold 1073741824`, with a scratch snapshot.
 635 transactions were common to both arms, over blocks 70,127–70,819.
@@ -178,7 +163,7 @@ member, `l1-to-l2-message-unseedable` (repairable), and `decideOutcome` rule 2b
 words the row: the transaction consumes an L1→L2 message, the leaf it read, and
 that this is not a statement about the transaction.
 
-Re-measured on arch on 2026-11-26. Every attempted row of the rehearsal's
+Re-measured on a development host on 2026-11-26. Every attempted row of the rehearsal's
 `6c28eb93` arm was re-run through this repository's `replayTransaction` with
 `abd5aade`, node 22.23.2 and `avm-wasm-0f2fb11e`, with nothing published:
 
@@ -194,7 +179,7 @@ work, drafted and not filed.
 
 ## What the deploy will deliver — measured twice, denominators stated
 
-**Independent re-measurement 2026-11-27**, arch, blocktracer `agents` `1ce0f2dd`
+**Independent re-measurement 2026-11-27**, on a development host, blocktracer `agents` `1ce0f2dd`
 (runtime pin `abd5aade`, which *is* PR #26's merge commit, with #25's merge commit
 `6c28eb93` an ancestor), 300 blocks of `aztec-testnet` (73,563–73,862), fetch +
 replay, `--no-publish`. This is the second independent measurement; the first was
@@ -391,8 +376,8 @@ wearing a reason's clothes.
 ## The PUBLISH half is verified too, and the v5->v6 transition is clean
 
 Every earlier rehearsal used `--no-publish`, so the write half had never run at
-the new pin — the gap my own notes flagged as "the one place a first production
-cycle could still refuse". Tested 2026-11-27 on arch at `agents` `1ce0f2dd`,
+the new pin — the gap earlier notes flagged as "the one place a first production
+cycle could still refuse". Tested 2026-11-27 on a development host at `agents` `1ce0f2dd`,
 publishing the rehearsed range to a **local** backend, with the store **seeded to
 production's shape** (`d/aztec-testnet/current.json` fetched from blocktracer.org:
 `gen rtestnet0001, head 99092` — the retired v5 pointer, whose head is ABOVE the
