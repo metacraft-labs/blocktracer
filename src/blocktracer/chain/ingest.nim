@@ -101,6 +101,10 @@ import ./contract_rules
 import ./source_display
 import ./rebuild_records
 import ./display_decision
+# Re-deriving a class from its pinned release, kept in its own module so the reader
+# here spells no anonymous procedure (snapshot-contract-selftest.mjs §8).
+import ./rederive
+export rederive
 
 const MonthNames = ["January", "February", "March", "April", "May", "June",
                     "July", "August", "September", "October", "November",
@@ -221,6 +225,10 @@ type
 
   IngestConfig* = object
     outDir*: string       ## the tree being written (shared with the demo generator)
+    rederive*: Rederiver
+      ## How a judged class whose capture offers no bundle is re-derived from its
+      ## pinned release (`ownPointerFromServed`). nil means re-derivation is not
+      ## available, and every such class is withdrawn: the generation fails closed.
     baseDir*: string
       ## ── DELTA MODE (I1; Publishing-And-Caching §2.5) ──────────────────────────
       ##
@@ -293,6 +301,10 @@ type
       ## two different things that a caller can tell apart by reading `scope` —
       ## what this field adds is "a decision happened here", which is the part a
       ## build log must not be silent about.
+    unbundledWithdrawn*: seq[tuple[codeHash, why: string]]
+      ## The classes this generation shows from their records, whose capture offers
+      ## no source bundle, and whose served bundle it could not name in its own
+      ## pointer, each with why: each got a withdrawal (`ownPointerFromServed`).
     sidecarNotices*: seq[string]
       ## What the ingest did NOT take from the capture's `artifact-resolution.json`
       ## sidecar, one line each: a sidecar from a runtime revision
@@ -364,6 +376,9 @@ type
     postHoc: bool
       ## whether the deciding transaction's binding was itself supplied by the
       ## sidecar, so its bundle says `measuredPostHoc`
+    entry: JsonNode
+      ## the deciding transaction's artifact entry for the class, which a bundle
+      ## re-derived from its release takes its attestation from
 
   ClassVerdict = object
     ## What one transaction with entries of its own decided for a class: whether it
@@ -468,11 +483,12 @@ proc shortHash(s: string): string =
   ## A short, stable label for a hash-like string — used in prose, never as an id.
   if s.len <= 12: s else: s[0 .. 9] & "…"
 
-proc writeSourceBundle(cfg: IngestConfig, chain, codeHash, provider, language: string,
-                       files: seq[tuple[path, content: string]],
-                       attestation: JsonNode): string =
-  ## Publish one content-addressed source bundle plus its `current.json` pointer
-  ## (Source-Resolution.md §5) and return its `sourceBundleId`.
+proc sourceBundleObject(chain, codeHash, provider, language: string,
+                        files: seq[tuple[path, content: string]],
+                        attestation: JsonNode): JsonNode =
+  ## The source bundle object `writeSourceBundle` publishes, built by itself so a
+  ## bundle re-derived from a release (`ownPointerFromServed`) is built by the same
+  ## code and can be compared with a served one byte for byte.
   ##
   ## THE SAME OBJECT SHAPE AS `demo/generator.nim`'s `writeSourceBundle`, and it
   ## is DUPLICATED rather than imported, deliberately. The demo generator is the
@@ -534,6 +550,16 @@ proc writeSourceBundle(cfg: IngestConfig, chain, codeHash, provider, language: s
     "language": language,
     "sources": srcs,
     "debug": attestation}
+  bundle
+
+proc writeSourceBundle(cfg: IngestConfig, chain, codeHash, provider, language: string,
+                       files: seq[tuple[path, content: string]],
+                       attestation: JsonNode): string =
+  ## Publish one content-addressed source bundle plus its `current.json` pointer
+  ## (Source-Resolution.md §5) and return its `sourceBundleId`. The object is
+  ## `sourceBundleObject`'s.
+  let bundle = sourceBundleObject(chain, codeHash, provider, language, files,
+                                  attestation)
   # `writeJson` emits exactly `pretty & "\n"`, so hashing that string content-
   # addresses the bytes actually published.
   let bundleId = contentHashSha1(bundle.pretty & "\n")
@@ -563,6 +589,128 @@ proc writeSourceWithdrawal(cfg: IngestConfig, chain, codeHash: string) =
   ## every class the run withholds, not only for one an older pointer is known to
   ## admit, because a full generation cannot see what the store already holds.
   cfg.writeJson(sourcePointerPath(chain, codeHash), withdrawalPointer(chain, codeHash))
+
+type
+  ServedReuse = object
+    ## What a generation writes for a class it judges and shows whose capture offers
+    ## no bundle (`ownPointerFromServed`).
+    reuse: bool               ## write an admitted pointer naming the served bundle
+    sourceBundleId, bundle: string
+    why: string               ## otherwise, why a withdrawal is written
+
+proc ownPointerFromServed(cfg: IngestConfig, chain, codeHash: string,
+                          decision: OwnDecision): ServedReuse =
+  ## THE POINTER A GENERATION WRITES FOR A JUDGED CLASS ITS CAPTURE OFFERS NO BUNDLE
+  ## FOR (Static-Site-Architecture.md §2.1a). It never reuses the served pointer and
+  ## trusts no digest stored anywhere, in the served store or beside it. It writes its
+  ## own pointer naming the bundle the served pointer (a delta's base) names only
+  ## when it can re-derive that bundle from first principles, and otherwise a
+  ## withdrawal:
+  ##
+  ## * the decision's binding is `pinned-package`, its pin is EXACTLY a release
+  ##   `tools/chain/source-display.json` lists, and its origin names that release and
+  ##   the contract artifact;
+  ## * the release is fetched and checked against the list's `integrity`, and the
+  ##   class's debug digest and every per-file source digest are recomputed from its
+  ##   bytes with the shared digest rule (`cfg.rederive`);
+  ## * the recomputed debug digest is this generation's decision's (its capture's own
+  ##   records);
+  ## * the current list admits the served bundle through the one admission function;
+  ## * every source file of the served bundle hashes to the recomputed digest for its
+  ##   path, and no path is missing or extra (`bundleSourceDigestFindings`);
+  ## * the served bundle equals, byte for byte, the bundle this generation builds from
+  ##   the re-derived files and its own records (`sourceBundleObject`), binding, pin
+  ##   and admission included.
+  ##
+  ## A full generation has no served pointer to read, and withdraws. A served pointer
+  ## that is malformed, or present and unreadable, refuses the capture by name: what
+  ## it means cannot be known, so neither pointer may be written.
+  if cfg.baseDir.len == 0:
+    return ServedReuse(why: "a full generation has no served pointer to read")
+  let rel = sourcePointerPath(chain, codeHash)
+  let read = fileReader([cfg.baseDir])
+  let pr = read(rel)
+  if pr.found and pr.error.len > 0:
+    raise newException(ValueError, "the served source pointer " & rel &
+      " cannot be read: " & pr.error & " (Static-Site-Architecture.md §2.1a)")
+  let p = readSourcePointer((if pr.found: pr.node else: nil), chain, codeHash)
+  case p.kind
+  of pkAbsent: return ServedReuse(why: "no pointer is served for the class")
+  of pkWithheld: return ServedReuse(why: "the served pointer withdraws the class")
+  of pkRefused:
+    raise newException(ValueError, "the served source pointer " & rel &
+      " cannot be acted on: " & p.why & " (Static-Site-Architecture.md §2.1a)")
+  of pkNames: discard
+  # ONLY A `pinned-package` BUNDLE CAN BE RE-DERIVED, from a release the list pins.
+  let d = decision.binding
+  if d.binding != PinnedPackageBinding or not d.hasPin:
+    return ServedReuse(why: "only a pinned-package class can be re-derived, and this " &
+                       "generation decided " & describe(d))
+  var release: AllowedRelease
+  var listed = false
+  for r in allowedReleases():
+    if r.name == d.pin.name and r.version == d.pin.version and
+       r.integrity == d.pin.integrity:
+      release = r
+      listed = true
+  if not listed:
+    return ServedReuse(why: "the decision's pin is not a release the list pins")
+  let origin = d.origin
+  let prefix = "npm:" & release.name & "@" & release.version & " "
+  let contract = (if origin.startsWith(prefix): origin[prefix.len .. ^1] else: "")
+  if contract.len == 0 or not contract.allCharsInSet(IdentChars):
+    return ServedReuse(why: "the decision's origin '" & origin & "' does not name " &
+                       "the pinned release and one contract artifact")
+  if cfg.rederive == nil:
+    return ServedReuse(why: "re-derivation from the pinned release is not available")
+  # The release, fetched and checked against the list's integrity.
+  let r = cfg.rederive(release, contract)
+  if not r.ok:
+    return ServedReuse(why: "the class cannot be re-derived: " & r.why)
+  # The recomputed debug digest is this generation's own decision's.
+  if r.debugDigest.len == 0 or r.debugDigest != decision.debugDigest:
+    return ServedReuse(why: "the debug digest recomputed from the release (" &
+                       r.debugDigest & ") is not this generation's decision's (" &
+                       decision.debugDigest & ")")
+  # The current list admits the served bundle, through the one admission function.
+  let a = admissionOf(chain, codeHash, true, false, read)
+  if a.error.len > 0:
+    raise newException(ValueError, "the served source pointer " & rel &
+      " cannot be acted on: " & a.error & " (Static-Site-Architecture.md §2.1a)")
+  if not a.admitted or a.sourceBundleId != p.sourceBundleId:
+    return ServedReuse(why: "the current source-display list does not admit the " &
+                       "served bundle: " & a.why)
+  let bundlePath = cfg.baseDir / p.bundle
+  let served = readFile(bundlePath)
+  var servedNode: JsonNode
+  try: servedNode = parseJson(served)
+  except CatchableError:
+    return ServedReuse(why: "the served bundle " & p.bundle & " is not JSON")
+  # Every served source file against the digest recomputed for its path.
+  let fileFindings = bundleSourceDigestFindings(servedNode, r.fileDigests)
+  if fileFindings.len > 0:
+    return ServedReuse(why: "the served bundle's source files differ from the " &
+                       "release's: " & fileFindings.join("; "))
+  # The served bundle, byte for byte, against the one re-derived here.
+  let e = (if decision.entry == nil: newJObject() else: decision.entry)
+  let distributors = e{"agreeingDistributors"}
+  var attestation = %*{
+    "artifactHash": orNull(e{"artifactHash"}),
+    "debugDigest": r.debugDigest,
+    "shape": orNull(e{"shape"}),
+    "corroboration": orNull(e{"corroboration"}),
+    "agreeingDistributors": (if distributors != nil and distributors.kind == JArray:
+                               distributors else: newJArray())}
+  attestation["binding"] = %d.binding
+  attestation["pin"] = %*{"name": d.pin.name, "version": d.pin.version,
+                          "integrity": d.pin.integrity}
+  if decision.postHoc: attestation["measuredPostHoc"] = %true
+  let rederived = sourceBundleObject(chain, codeHash, origin, r.language, r.files,
+                                     attestation).pretty & "\n"
+  if rederived != served:
+    return ServedReuse(why: "the served bundle is not byte for byte the bundle " &
+                       "re-derived from the release")
+  ServedReuse(reuse: true, sourceBundleId: p.sourceBundleId, bundle: p.bundle)
 
 proc publishedDecisionId(cfg: IngestConfig, chain: string,
                          edges: openArray[CodeEdge], judged: bool): string =
@@ -1744,12 +1892,22 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         chain & "'; refusing to attach one chain's resolution to another's transactions")
     postHocMeasuredAt = side{"measuredAt"}.getStr
     postHocResolver = side{"measuredBy"}{"runtimeCommit"}.getStr
-    sidecarAccepted = sidecarRuntimeAccepted(postHocResolver)
+    # A sidecar MAY name the flake input whose runtime wrote it; one that does is read
+    # only when the table lists the revision under that input. A member that is
+    # present and is not a name is a statement nobody can check, and is not accepted.
+    let inputNode = side{"measuredBy"}{"flakeInput"}
+    let inputStated = inputNode != nil and inputNode.kind != JNull
+    let resolverInput = (if inputStated: inputNode.getStr else: "")
+    sidecarAccepted = sidecarRuntimeAccepted(postHocResolver, resolverInput) and
+                      (not inputStated or resolverInput.len > 0)
     if not sidecarAccepted:
+      let input = (if not inputStated: ""
+                   elif inputNode.kind == JString: " of flake input '" & resolverInput & "'"
+                   else: " of flake input " & $inputNode)
       sidecarNotices.add sidecarPath & ": written by runtime '" &
-        (if postHocResolver.len == 0: "(none named)" else: postHocResolver) &
-        "', which tools/chain/sidecar-runtimes.json does not list; ignored for " &
-        "every transaction the source-display rule judges"
+        (if postHocResolver.len == 0: "(none named)" else: postHocResolver) & "'" &
+        input & ", which tools/chain/sidecar-runtimes.json does not list; ignored " &
+        "for every transaction the source-display rule judges"
     # ── THE ROWS IT ANSWERS ABOUT, WHICH §5.2b MARKS OPTIONAL ────────────────
     #
     # GUARDED, BECAUSE ITERATING A NIL `JsonNode` SEGFAULTS. This was
@@ -2560,7 +2718,13 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
                                                         entryArtifactHash.getOrDefault(cls)),
           debugDigest: bundleDebugDigest.getOrDefault(cls,
                                                       entryDebugDigest.getOrDefault(cls)),
-          postHoc: cls in postHocBinding)
+          postHoc: cls in postHocBinding,
+          entry: (block:
+            var found: JsonNode = nil
+            for a in capturedArtifacts:
+              if found == nil and a.kind == JObject and
+                 a{"contractClassId"}.getStr == cls: found = a
+            found))
     txRecords[txHash] = TxClassRecords(
       inScope: txInScope, sidecarUsable: sidecarUsable,
       artifactBindings: artifactBindings, bundleBindings: bundleBindings,
@@ -2629,6 +2793,36 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
                          parentHash: b.parent, transactions: b.txs,
                          systemTransactions: b.sys)
     cfg.writeJson(blockPath(chain, b.hash, identifierEncoding), bd.toJson)
+
+  # ── A SHOWN CLASS ITS CAPTURE OFFERS NO BUNDLE FOR GETS THIS GENERATION'S OWN
+  # POINTER, BEFORE ANY TRACE IS ADDRESSED (Static-Site-Architecture.md §2.1a) ──
+  #
+  # Every class the generation judges gets a pointer it wrote itself. A class the
+  # capture shows from its records but offers no source bundle for would otherwise
+  # be served whatever pointer an earlier generation left, so it is decided here,
+  # once, from the served pointer and the three conditions `ownPointerFromServed`
+  # states: an admitted pointer naming the same served bundle, or a withdrawal. It
+  # is decided before the render loop, because every trace that ran the class is
+  # addressed under the pointer this writes.
+  var offeredBundle = initTable[string, bool]()
+  for _, rec in txRecords:
+    if rec.inScope:
+      for cls in rec.bundleBindings.keys: offeredBundle[cls] = true
+  var unbundledShown: seq[string]
+  var unbundledWithdrawn: seq[tuple[codeHash, why: string]]
+  for cls in ownDecision.keys:
+    if cls notin offeredBundle: unbundledShown.add cls
+  unbundledShown.sort()
+  for cls in unbundledShown:
+    let r = cfg.ownPointerFromServed(chain, cls, ownDecision[cls])
+    if r.reuse:
+      cfg.writeJson(sourcePointerPath(chain, cls),
+        %*{"chain": chain, "codeHash": cls, "sourceBundleId": r.sourceBundleId,
+           "bundle": r.bundle})
+      admittedThisRun[cls] = true
+    else:
+      unbundledWithdrawn.add (cls, r.why)
+      withdrawClass(cls)
 
   for t in snap["transactions"]:
     let txHash = t["txHash"].getStr
@@ -3553,8 +3747,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # transaction's classes were listed, trace or not; what is left here is a class
       # whose bundle was withheld above for its files, and for which this run
       # published no admitting pointer.
-      # A class that is shown and whose bundle the capture does not carry keeps
-      # whatever pointer the tree already holds.
+      # A class that is shown and whose bundle the capture does not carry got this
+      # generation's own pointer before the render loop (`ownPointerFromServed`).
       if txInScope:
         for cls in withheldBundleClasses:
           if not bundles.hasKey(cls): withdrawClass(cls)
@@ -4816,4 +5010,5 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
                observedTransactions: observedTransactions,
                windowFrom: window.lo, windowTo: window.hi,
                rebuildRecords: rebuildChecks,
-               sidecarNotices: sidecarNotices)
+               sidecarNotices: sidecarNotices,
+               unbundledWithdrawn: unbundledWithdrawn)

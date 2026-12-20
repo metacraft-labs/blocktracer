@@ -233,6 +233,14 @@ proc main() =
         incidents += r.determinismIncidents.len
         echo "  DETERMINISM INCIDENTS   : ", r.determinismIncidents.len
         for k in r.determinismIncidents: echo "    ! ", k
+  except PublishRaceError as e:
+    # EXIT 4 MEANS "RE-RUN": the chain was switched, and a concurrent publish then
+    # changed a source pointer this one wrote (Static-Site-Architecture.md §2.1a).
+    # `tools/chain/ingest-range.mjs` marks the range `publishRaced` on this status,
+    # and the next `follow-to-tip.mjs` tick runs that range again before any new
+    # one, which re-publishes this generation's pointers.
+    stderr.writeLine "publish raced, re-run required: " & e.msg
+    quit ExitPublishRaced
   except PublishError as e:
     stderr.writeLine "publish failed: " & e.msg
     quit 1

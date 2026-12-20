@@ -3228,6 +3228,10 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
     let md = getTempDir() / ("bt-pos-mut-" & $getCurrentProcessId())
     removeDir(md); createDir(md)
     copyDir(snapshotDir, md / "cap")
+    # The committed sidecar's runtime revision is not one the trust table lists, so
+    # the copy names the pinned one (`bound_capture.restampSidecar`); otherwise the
+    # ingest would ignore the sidecar and never read the column under test.
+    ck restampSidecar(md / "cap")
     let side = md / "cap" / "artifact-resolution.json"
     var doc = parseJson(readFile(side))
     var mutated = 0
@@ -3254,7 +3258,7 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
   test "assertion count":
     # Written from a run, and deliberately independent of how many transactions
     # the frozen captures happen to hold.
-    expectCount(79)   # 6+4+6+6+10+11+2+6+3+4+3+5 + 11 + 2
+    expectCount(80)   # 6+4+6+6+10+11+2+6+3+4+3+5 + 11 + 3
 
 # ───────────────────────────────────────────────────────────────────────────
 # SUITE 13 — WHAT A TRANSACTION LIST LETS A VISITOR TELL ABOUT SOURCE

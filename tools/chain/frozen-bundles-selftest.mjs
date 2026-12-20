@@ -17,13 +17,16 @@
 // for by an object of that documented shape; what is tested is which releases this repository
 // reports as unverifiable, not how the runtime loads a stdlib.
 //
-// `runtimeCommit` and the flake pins are REAL: the list `tools/chain/sidecar-runtimes.json`
-// is compared with the revisions `flake.lock` records.
+// `runtimeCommit` and the flake pins are REAL: the trust table `tools/chain/sidecar-runtimes.json`
+// is checked against the revisions `flake.lock` records (`lib/sidecar-runtimes.mjs`), and each
+// of its checks is shown to find a copy of the table broken in the way it names.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { artifactEntryOf, bindingFieldsOf, bundlesOf, resolvedFieldsOf,
          sidecarRuntimeCommitOf, sourceFilesOf, sourceLevelOf, verifierFor }
   from './lib/frozen-bundles.mjs';
+import { RUNTIME_INPUTS_WRITING_NO_SIDECAR, SIDECAR_WRITING_INPUTS, runtimeInputsOf,
+         trustTableFindings } from './lib/sidecar-runtimes.mjs';
 
 let n = 0;
 const ok = (cond, what) => { assert.ok(cond, what); n += 1; console.log(`  ok      ${what}`); };
@@ -130,7 +133,7 @@ console.log('a resolution with its debug information removed is read without thr
 
 console.log('the sidecar names one exact, clean runtime revision, or is not written');
 {
-  const C = 'c53f4ee4417c9eca3534b754cd821435a52a179f';
+  const C = 'f12b2495d71d1305bde505ac6f6ee76b3bf35f71';
   ok(sidecarRuntimeCommitOf({ commit: C, dirty: false }) === C, 'a clean commit is recorded');
   ok(assert.throws(() => sidecarRuntimeCommitOf({ commit: C, dirty: true }),
                    /uncommitted changes/) === undefined, 'a dirty runtime is refused');
@@ -142,19 +145,81 @@ console.log('the sidecar names one exact, clean runtime revision, or is not writ
      'an identity that does not say whether it is dirty is refused');
 }
 
-console.log('the runtime revisions a sidecar is accepted from include exactly the flake pins');
+console.log('the sidecar runtime trust table is reviewed, and pins exactly the sidecar-writing inputs');
 {
-  const list = JSON.parse(readFileSync(new URL('./sidecar-runtimes.json', import.meta.url), 'utf8'));
+  const table = JSON.parse(readFileSync(new URL('./sidecar-runtimes.json', import.meta.url), 'utf8'));
   const lock = JSON.parse(readFileSync(new URL('../../flake.lock', import.meta.url), 'utf8'));
-  const inputs = Object.keys(lock.nodes.root.inputs)
-    .filter((k) => lock.nodes[lock.nodes.root.inputs[k]]?.locked?.repo === 'aztec-avm-runtime');
+  const inputs = Object.keys(runtimeInputsOf(lock));
   ok(inputs.length >= 2, `flake.lock pins the runtime through ${inputs.length} inputs`);
-  const fromLock = inputs.map((k) => `${k}=${lock.nodes[lock.nodes.root.inputs[k]].locked.rev}`).sort();
-  const listed = list.pinned.map((p) => `${p.flakeInput}=${p.commit}`).sort();
-  ok(JSON.stringify(fromLock) === JSON.stringify(listed),
-     `sidecar-runtimes.json \`pinned\` equals flake.lock (${fromLock.join(', ')})`);
-  ok(list.allowListed.every((a) => /^[0-9a-f]{40}$/.test(a.commit) && a.reason?.length > 0),
-     'every allow-listed revision is one full commit with a reason');
+  const real = trustTableFindings(table, lock);
+  ok(real.length === 0, `the committed table keeps every rule${real.length
+    ? `: ${real.map((f) => `${f.check}: ${f.what}`).join('; ')}` : ''}`);
+  // Until the repository has a CODEOWNERS (in any of the three places GitHub reads one), no
+  // review is enforced on this file, so it may allow-list nothing beyond the flake pins.
+  const codeowners = ['.github/CODEOWNERS', 'CODEOWNERS', 'docs/CODEOWNERS']
+    .some((p) => existsSync(new URL(`../../${p}`, import.meta.url)));
+  ok(codeowners || table.allowListed.length === 0,
+     'nothing is allow-listed while the repository has no CODEOWNERS');
+  // Each check, against a copy broken in exactly the way it names. A copy that breaks one rule
+  // must be found by that check and by no other, so a check that stops looking turns this red.
+  const C = table.pinned[0].rev;
+  const W = SIDECAR_WRITING_INPUTS[0];
+  const review = { by: 'security review', date: '2026-12-20', record: ['test record'] };
+  const allow = (over = {}) => ({ flakeInput: W, rev: 'a'.repeat(40), reason: 'a test reason',
+                                  review, ...over });
+  const broken = (edit) => { const t = structuredClone(table); edit(t); return trustTableFindings(t, lock); };
+  const onlyBy = (fs, check) => fs.length > 0 && fs.every((f) => f.check === check);
+  ok(onlyBy(broken((t) => { t.allowListed = [allow({ reason: '' })]; }), 'reason'),
+     'an allow-listed entry with an empty reason is refused');
+  ok(onlyBy(broken((t) => { t.allowListed = [allow({ reason: undefined })]; }), 'reason'),
+     'an allow-listed entry with no reason is refused');
+  ok(onlyBy(broken((t) => { delete t.pinned[0].review; }), 'review'),
+     'a pinned entry with no review is refused');
+  ok(onlyBy(broken((t) => { t.allowListed = [allow({ review: undefined })]; }), 'review'),
+     'an allow-listed entry with no review is refused');
+  for (const k of ['by', 'date']) {
+    ok(onlyBy(broken((t) => { t.pinned[0].review = { ...review, [k]: '' }; }), 'review'),
+       `a review with an empty \`${k}\` is refused`);
+  }
+  for (const [what, record] of [['an empty record list', []], ['a record list with an empty id', ['x', '']],
+                                ['a record that is a bare string', 'x'], ['no record', undefined]]) {
+    ok(onlyBy(broken((t) => { t.pinned[0].review = { ...review, record }; }), 'review'),
+       `a review with ${what} is refused`);
+  }
+  ok(table.pinned.every((e) => e.review.record.length >= 2),
+     'the pinned entry cites both the pin review and the range audit');
+  ok(JSON.stringify(table.pinned[0].conditions) === JSON.stringify(['live conditions: (a) a per-request '
+       + 'replay budget before any on-demand replay; (b) the trusted-node rule (spec §4.9) met before '
+       + 'live takes f12b2495+']),
+     'the pinned entry carries the range audit\'s conditions verbatim');
+  for (const [what, conditions] of [['an empty list', []], ['an empty string', ['']], ['a bare string', 'x']]) {
+    ok(onlyBy(broken((t) => { t.pinned[0].conditions = conditions; }), 'conditions'),
+       `conditions given as ${what} are refused`);
+  }
+  ok(broken((t) => { delete t.pinned[0].conditions; }).length === 0,
+     'CONTROL: an entry without conditions is accepted');
+  ok(onlyBy(broken((t) => { t.allowListed = [allow({ rev: C })]; }), 'both-lists'),
+     'a revision both pinned and allow-listed is refused');
+  const historical = RUNTIME_INPUTS_WRITING_NO_SIDECAR[0];
+  const histRev = runtimeInputsOf(lock)[historical];
+  ok(onlyBy(broken((t) => { t.pinned.push({ flakeInput: historical, rev: histRev, review }); }),
+            'pinned-writes-no-sidecar'),
+     `a pinned entry for ${historical}, which writes no sidecar, is refused`);
+  ok(onlyBy(broken((t) => { t.pinned[0].rev = 'b'.repeat(40); }), 'pinned-equals-lock'),
+     'a pinned revision that is not the one flake.lock records is refused');
+  ok(onlyBy(broken((t) => { t.pinned = []; }), 'pinned-equals-lock'),
+     'a sidecar-writing input missing from pinned is refused');
+  const lockPlus = structuredClone(lock);
+  lockPlus.nodes['runtime-x'] = structuredClone(lock.nodes[lock.nodes.root.inputs[W]]);
+  lockPlus.nodes.root.inputs['runtime-x'] = 'runtime-x';
+  ok(onlyBy(trustTableFindings(table, lockPlus), 'input-classified'),
+     'a runtime input nobody classified is refused');
+  ok(onlyBy(broken((t) => { t.format = 'blocktracer/sidecar-runtimes@1'; }), 'format'),
+     'the previous format is refused');
+  ok(onlyBy(broken((t) => { t.allowListed = [allow({ flakeInput: '' })]; }), 'entry'),
+     'an entry that names no flake input is refused');
+  ok(broken((t) => { t.allowListed = [allow()]; }).length === 0,
+     'CONTROL: a complete allow-listed entry is accepted');
 }
 
 console.log('a release the runtime cannot verify is named, never resolved silently');
@@ -181,5 +246,5 @@ console.log('a release the runtime cannot verify is named, never resolved silent
 }
 
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 19 + 8 + 3 + 5 + 3 + 4);
+assert.equal(n, 19 + 8 + 3 + 5 + 27 + 4);
 console.log('PASS');

@@ -22,8 +22,19 @@
 ##
 ## Every suite that uses it also keeps an arm over the capture AS COMMITTED, which is
 ## shown at the bytecode level, so the copy cannot hide what the committed tree does.
+##
+## THE SIDECAR IS RESTAMPED TOO (SEC-962), AND THAT IS THE SECOND STAND-IN. The
+## committed `artifact-resolution.json` sidecars were written by a runtime revision
+## that `tools/chain/sidecar-runtimes.json` no longer lists, so the ingest ignores
+## them for every transaction the source-display rule judges. A runtime that writes
+## the binding is a pinned one, so the copy's sidecar names the pinned sidecar-writing
+## revision (`restampSidecar`); its answers are otherwise the committed ones, until
+## the sidecars are re-resolved with that runtime. `pinnedSidecarCopy` makes a copy
+## with only this edit, for suites that grade what the sidecar fills while the
+## capture's records stay as committed.
 
 import std/[json, os, strutils]
+import blocktracer/chain/source_display
 
 const
   BoundOrigin* = "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819"
@@ -43,10 +54,44 @@ proc bindRecord*(n: JsonNode) =
     n["binding"] = %"pinned-package"
     n["pin"] = boundPin()
 
+proc pinnedSidecarRuntime*(): string =
+  ## The revision `tools/chain/sidecar-runtimes.json` pins for the sidecar-writing
+  ## runtime input.
+  for e in SidecarRuntimes:
+    if e.pinned and e.flakeInput == "aztec-avm-runtime": return e.rev
+  raise newException(ValueError, "tools/chain/sidecar-runtimes.json pins no " &
+                     "aztec-avm-runtime revision")
+
+proc restampSidecar*(dir: string): bool =
+  ## Name the pinned sidecar-writing revision as the writer of the capture's sidecar
+  ## at `dir`, in place, when the revision it names is not one the trust table
+  ## lists. Whether it changed anything.
+  let side = dir / "artifact-resolution.json"
+  if not fileExists(side): return false
+  var sd = parseJson(readFile(side))
+  let by = sd{"measuredBy"}
+  if by == nil or by.kind != JObject or
+     sidecarRuntimeAccepted(by{"runtimeCommit"}.getStr): return false
+  by["runtimeCommit"] = %pinnedSidecarRuntime()
+  writeFile(side, $sd)
+  true
+
+proc pinnedSidecarCopy*(src, tag: string): string =
+  ## A copy of the capture at `src` whose sidecar names the pinned runtime
+  ## (`restampSidecar`) and which is otherwise as committed, in a fresh temporary
+  ## directory the caller removes.
+  result = getTempDir() / ("bt-pinside-" & tag & "-" & src.extractFilename & "-" &
+                           $getCurrentProcessId())
+  removeDir result
+  copyDir(src, result)
+  discard restampSidecar(result)
+
 proc bindCapture*(dir: string) =
   ## Bind, in place, every record of the capture at `dir` whose origin names the
   ## bound release: the snapshot's artifact entries, the post-hoc sidecar's, and the
-  ## source bundles.
+  ## source bundles; and name the pinned runtime as the sidecar's writer
+  ## (`restampSidecar`).
+  discard restampSidecar(dir)
   # The debug digest each class's source bundles state, for the sidecar entries.
   var digestOf: seq[(string, string)]
   if dirExists(dir / "sources"):

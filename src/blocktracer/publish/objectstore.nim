@@ -158,6 +158,19 @@ method putIfMatch*(s: ObjectStore, key, data, etag: string): bool {.base.} =
 method put*(s: ObjectStore, key, data: string) {.base.} =
   raise newException(CatchableError, "ObjectStore.put not implemented")
 
+method supportsConditionalSwitch*(s: ObjectStore): bool {.base.} =
+  ## Whether this origin can switch `d/{chain}/current.json` by compare-and-swap:
+  ## `fetchTagged` returns the ETag of the bytes it read, and `putIfMatch` /
+  ## `putIfAbsent` write only while the stored object still carries that tag (or is
+  ## still absent), evaluated atomically by the origin. The publisher refuses an
+  ## origin that answers false (Static-Site-Architecture.md §2.1a). An origin
+  ## answers true only where its API documents that semantics.
+  false
+
+method originKind*(s: ObjectStore): string {.base.} =
+  ## A name for this kind of origin, for messages.
+  "an object store with no conditional write"
+
 method putIfAbsent*(s: ObjectStore, key, data: string): bool {.base.} =
   ## Create `key` with `data` only if it does not exist. Returns true iff this
   ## caller created it. MUST be atomic — the single-writer lease relies on it.
@@ -213,6 +226,14 @@ proc newLocalObjectStore*(root: string): LocalObjectStore =
 
 proc pathOf(s: LocalObjectStore, key: string): string = s.root / key
 proc localPath*(s: LocalObjectStore, key: string): string = s.root / key
+
+method supportsConditionalSwitch*(s: LocalObjectStore): bool =
+  ## A directory: `putIfMatch` compares the MD5 of the stored bytes under an
+  ## `O_EXCL` side file and `putIfAbsent` is an `O_CREAT | O_EXCL` create, so
+  ## two processes on this host cannot both pass the compare.
+  true
+
+method originKind*(s: LocalObjectStore): string = "a local directory"
   ## The file a key lives in, for a signal handler that may only `unlink`.
 
 method exists*(s: LocalObjectStore, key: string): bool =
@@ -381,6 +402,19 @@ proc newS3ObjectStore*(bucket: string, prefix = "", endpoint = "",
   S3ObjectStore(bucket: bucket, prefix: prefix, endpoint: endpoint, awsBin: awsBin,
                 parallelism: max(1, parallelism),
                 transferConcurrency: max(1, transferConcurrency))
+
+method supportsConditionalSwitch*(s: S3ObjectStore): bool =
+  ## S3 and R2 both evaluate `If-Match` / `If-None-Match` on PutObject atomically:
+  ## a stale ETag or an existing key answers 412 PreconditionFailed, and S3 answers
+  ## a concurrent conditional write with 409 (`putIfMatch` takes both as a lost
+  ## race). Amazon S3: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+  ## ("If the ETag doesn't match, the write operation fails with a 412 Precondition
+  ## Failed response"). Cloudflare R2: https://developers.cloudflare.com/r2/api/s3/api/
+  ## (PutObject supports If-Match and If-None-Match; "The conditional headers on
+  ## PutObject ... are evaluated atomically").
+  true
+
+method originKind*(s: S3ObjectStore): string = "an S3-compatible object store"
 
 proc fullKey(s: S3ObjectStore, key: string): string =
   if s.prefix.len > 0: s.prefix.strip(chars = {'/'}) & "/" & key else: key

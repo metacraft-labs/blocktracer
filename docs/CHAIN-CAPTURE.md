@@ -523,9 +523,19 @@ between reporting a measurement and inventing one:
   the tree records when and by which resolver.
 * **only from a named runtime.** Where `tools/chain/source-display.json` judges
   the capture, the sidecar is read only when `measuredBy.runtimeCommit` is a
-  revision `tools/chain/sidecar-runtimes.json` lists: the runtime revisions the
-  flake pins, plus any allow-listed with a reason. Any other sidecar is ignored
-  and reported. `--write` refuses a dirty runtime checkout, or one that cannot
+  revision `tools/chain/sidecar-runtimes.json` lists, and, when the sidecar also
+  names its flake input in `measuredBy.flakeInput`, lists under that input. The
+  file is a security-reviewed trust table: `pinned` holds the flake pin of each
+  input whose runtime writes sidecars (only `aztec-avm-runtime`; the historical
+  runtime only replays the v5-era transcripts), `allowListed` holds further
+  revisions, each with a reason, and every entry names the review it was bound
+  under. `allowListed` stays empty until the repository's CODEOWNERS names the
+  security reviewers who own the file. `tools/chain/frozen-bundles-selftest.mjs`
+  checks the table against `flake.lock`. Any other sidecar is ignored and
+  reported. That includes the committed sidecars of `client/fixtures/chain/aztec`
+  and `aztec-testnet`, which were written by a revision the table does not list:
+  they are published as if they had none until they are re-resolved with the
+  pinned runtime. `--write` refuses a dirty runtime checkout, or one that cannot
   name its commit.
 
 **A binding, too, is filled and never replaced.** A sidecar entry may supply the

@@ -147,6 +147,36 @@ one of `sourceBundleId` and `bundle`, one whose two name different bundles, a
 withdrawal that also names a bundle, a `withheld` that is not `true`, and a `chain`
 or `codeHash` other than the pointer's own path.
 
+**A class the generation judges always gets a pointer the generation wrote.** A
+class its records show and whose capture offers no source bundle is the one case
+that needs a rule of its own. A full generation withdraws it. A delta writes its
+own pointer naming the bundle its base serves only when it re-derives that bundle
+from first principles: the class's binding is `pinned-package`, its pin is exactly
+a release `tools/chain/source-display.json` lists, that release's tarball matches
+the list's `integrity`, the class's debug digest recomputed from it
+(`tools/chain/lib/release-rederive.mjs`) is the one the capture's records state,
+the admission function admits the served bundle, every served source file hashes
+to the release's, and the served bundle equals the one re-derived, byte for byte.
+Anything else is a withdrawal. No digest stored in the served store is trusted.
+The ingest re-derives only when given `--rederive-tool`; without it every such
+class is withdrawn.
+
+**The publish withdraws what the current list no longer admits, then checks, then
+switches conditionally.** A class the generation does not judge keeps the pointer
+already served, unless the admission function no longer admits that pointer's
+bundle: the publish then writes a withdrawal for it. The publish then reads every
+`/src/{chain}/*/current.json` the origin serves and fails on a malformed pointer,
+on an admitted pointer the admission function does not admit, and on a judged
+class served a pointer other than the one the generation wrote. The switch of
+`/d/{chain}/current.json` is a compare-and-swap against the value that check read
+(S3 and R2 `If-Match` / `If-None-Match`; a local directory's `O_EXCL` compare),
+and an origin that cannot do one is refused before anything is written. After the
+switch the publish reads back every source pointer it wrote. If one differs, a
+concurrent publish raced it: a withdrawal it wrote is written again, and the
+publish fails naming the class and both pointers, with `blocktracer-publish` exit
+status 4. `tools/chain/ingest-range.mjs` marks the range `publishRaced`, and the
+next `follow-to-tip.mjs` tick runs that range again before any new one.
+
 ### The recorder term is per container, not per chain
 
 **The address commits to `recorderBuild` on purpose** — "changing the recorder

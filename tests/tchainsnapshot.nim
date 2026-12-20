@@ -795,7 +795,7 @@ proc violate(id, dir: string): string =
     fee["admitted"] = %true
     writeFile(dir / result, pretty(%*{
       "format": "blocktracer/artifact-resolution@1", "chain": ShownChain,
-      "measuredBy": {"runtimeCommit": "c53f4ee4417c9eca3534b754cd821435a52a179f"},
+      "measuredBy": {"runtimeCommit": "f12b2495d71d1305bde505ac6f6ee76b3bf35f71"},
       "transactions": [{"txHash": SidecarOnlyTx, "artifacts": [fee]}]}, 1))
     doc = parseJson(readFile(dir / "snapshot.json"))
     wrote = false
@@ -3229,9 +3229,11 @@ suite "source is shown only for a class whose records state a listed pinned rele
 # NO MOCKS: the real `ingestSnapshot` and the real validator over the real capture.
 
 const
-  PinnedRuntime = "c53f4ee4417c9eca3534b754cd821435a52a179f"
+  PinnedRuntime = "f12b2495d71d1305bde505ac6f6ee76b3bf35f71"
     ## flake.lock's `aztec-avm-runtime` revision, listed in tools/chain/sidecar-runtimes.json
   UnlistedRuntime = "1111111111111111111111111111111111111111"
+  FixtureSidecarRuntime = "29bd9cfd5b01ea45d9d35ab82c24d1da683dd061"
+    ## The revision that wrote the committed client/fixtures/chain/aztec* sidecars.
 
 proc capturedEntry(dir: string): JsonNode =
   let snap = parseJson(readFile(dir / "snapshot.json"))
@@ -3366,6 +3368,82 @@ suite "a sidecar may fill a missing binding, never replace one":
     ck sidecarRuntimeAccepted(PinnedRuntime) and not sidecarRuntimeAccepted("") and
        not sidecarRuntimeAccepted(UnlistedRuntime)
 
+  test "a sidecar from the runtime revision that wrote the committed fixtures' sidecars is ignored":
+    # 29bd9cfd wrote client/fixtures/chain/aztec*/artifact-resolution.json. It is not a
+    # flake pin and the trust table allow-lists nothing, so its sidecars are not read.
+    let r = ingestWith("ph-rt-fixture", withSidecar(proc (e: JsonNode) = discard,
+                                                    FixtureSidecarRuntime))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck r.notices.anyIt(FixtureSidecarRuntime in it and "does not list" in it)
+    ck not sidecarRuntimeAccepted(FixtureSidecarRuntime)
+
+  test "a sidecar that names its flake input is read only under that input":
+    proc naming(input: JsonNode): proc (d: string) =
+      result = proc (d: string) =
+        writeSidecar(d, sidecarEntry(d))
+        var side = parseJson(readFile(d / "artifact-resolution.json"))
+        side["measuredBy"]["flakeInput"] = input
+        writeFile(d / "artifact-resolution.json", pretty(side, 1))
+    block:
+      let r = ingestWith("ph-in-ok", naming(%"aztec-avm-runtime"))
+      defer: removeDir r.outDir
+      expectShown(r, true)
+    for (tag, input) in [("ph-in-hist", %"aztec-avm-runtime-historical"),
+                         ("ph-in-empty", %""), ("ph-in-num", %5)]:
+      let r = ingestWith(tag, naming(input))
+      try:
+        expectShown(r, false)
+        ck r.notices.anyIt(PinnedRuntime in it and "flake input" in it and
+                           "does not list" in it)
+      finally:
+        removeDir r.outDir
+    ck sidecarRuntimeAccepted(PinnedRuntime, "aztec-avm-runtime")
+    ck not sidecarRuntimeAccepted(PinnedRuntime, "aztec-avm-runtime-historical")
+
+  test "the trust table is refused when an entry breaks its shape, case by case":
+    let review = %*{"by": "security review", "date": "2026-12-20", "record": ["r"]}
+    proc table(pinned, allowListed: JsonNode): string =
+      $(%*{"format": SidecarRuntimesFormat, "pinned": pinned, "allowListed": allowListed})
+    proc entry(rev: string, extra: JsonNode = nil): JsonNode =
+      result = %*{"flakeInput": "aztec-avm-runtime", "rev": rev, "review": review}
+      if extra != nil:
+        for k, v in extra: result[k] = v
+    proc refusal(text: string): string =
+      try:
+        discard parseSidecarRuntimes(text)
+      except ValueError as e:
+        return e.msg
+      ""
+    let A = "a".repeat(40)
+    let B = "b".repeat(40)
+    # CONTROL: a pinned entry and an allow-listed one with its reason.
+    let good = parseSidecarRuntimes(table(%[entry(A)], %[entry(B, %*{"reason": "why"})]))
+    ck good.len == 2 and good[0].pinned and not good[1].pinned and
+       sidecarRuntimeAccepted(B, "", good) and not sidecarRuntimeAccepted(A, "x", good)
+    ck "format" in refusal($(%*{"format": "blocktracer/sidecar-runtimes@1",
+                                "pinned": [entry(A)], "allowListed": []}))
+    ck "reason" in refusal(table(%[entry(A)], %[entry(B)]))
+    ck "reason" in refusal(table(%[entry(A)], %[entry(B, %*{"reason": ""})]))
+    var noReview = entry(A)
+    noReview.delete("review")
+    ck "review" in refusal(table(%[noReview], %[]))
+    for k in ["by", "date"]:
+      var partial = entry(A)
+      partial["review"] = review.copy
+      partial["review"][k] = %""
+      ck ("`" & k & "`") in refusal(table(%[partial], %[]))
+    for bad in [newJArray(), %["r", ""], %"r"]:
+      var partial = entry(A)
+      partial["review"] = review.copy
+      partial["review"]["record"] = bad
+      ck "`record`" in refusal(table(%[partial], %[]))
+    ck "both pinned and allow-listed" in
+       refusal(table(%[entry(A)], %[entry(A, %*{"reason": "why"})]))
+    ck "flakeInput" in refusal(table(%[entry(A, %*{"flakeInput": ""})], %[]))
+    ck "`rev`" in refusal(table(%[entry("ABC")], %[]))
+    ck "lists no runtime revision" in refusal(table(%[], %[]))
+
   test "the capture's binding wins over a sidecar that would withhold it":
     # The capture states the listed pin; the sidecar says unbound. The page stays up.
     let r = ingestWith("ph-wins-up", proc (d: string) =
@@ -3470,7 +3548,10 @@ suite "a sidecar may fill a missing binding, never replace one":
     # expectShown is 9. Two controls: (9 + 4) and 9; three mismatches x 10; no hash
     # anywhere 10; no admission 10; not admitted 10; not listed 10; unlisted runtime
     # 9 + 2; capture wins up 9 + 2; capture wins down 10; no entries 4.
-    expectCount(13 + 9 + 3 * 10 + 10 + 10 + 10 + 10 + 11 + 11 + 10 + 4 + 13 + 2 + 2)
+    # The fixtures' runtime: 9 + 2. A named input: 9, then 3 x (9 + 1), then 2. The
+    # table's shape: 1 + 1 + 2 + 1 + 2 + 3 + 1 + 1 + 1 + 1.
+    expectCount(13 + 9 + 3 * 10 + 10 + 10 + 10 + 10 + 11 + 11 + 10 + 4 + 13 + 2 + 2 +
+                11 + (9 + 3 * 10 + 2) + 14)
 
 suite "the class decision is one decision: scope, agreement, positions, frames, manifest":
   asserted = 0
@@ -4203,9 +4284,11 @@ suite "rebuild records license each artifact, never the whole unit":
 let txIdentity = parseJson(readFile(currentSourcePath().parentDir / "fixtures" /
                                     "tx-byte-identity.json"))
 
-proc txObjectsDigest(outDir: string): tuple[files: int, digest: string] =
+proc txObjectsDigest(outDir: string, restamped = ""): tuple[files: int, digest: string] =
   ## The recorded form: sha256 over `<sha256>  <path>\n` lines for every
-  ## `d/<chain>/tx/**/*.json`, sorted by path.
+  ## `d/<chain>/tx/**/*.json`, sorted by path. With `restamped`, each object is
+  ## hashed with that runtime revision put back to the one the recorded sidecar named
+  ## (a transaction object republishes its resolver's revision).
   var lines: seq[tuple[path, line: string]]
   if dirExists(outDir / "d"):
     for path in walkDirRec(outDir / "d"):
@@ -4213,7 +4296,9 @@ proc txObjectsDigest(outDir: string): tuple[files: int, digest: string] =
       let parts = rel.split('/')
       if parts.len < 4 or parts[0] != "d" or parts[2] != "tx" or
          not rel.endsWith(".json"): continue
-      lines.add (rel, sha256Hex(readFile(path)) & "  " & rel & "\n")
+      var text = readFile(path)
+      if restamped.len > 0: text = text.replace(restamped, FixtureSidecarRuntime)
+      lines.add (rel, sha256Hex(text) & "  " & rel & "\n")
   lines.sort(proc (a, b: auto): int = cmp(a.path, b.path))
   var all = ""
   for l in lines: all.add l.line
@@ -4231,14 +4316,46 @@ suite "transaction objects carry no display decision: re-ingest is byte-identica
   test "the recorded captures are the four this suite ingests":
     ck txIdentity["captures"].len == 4
 
+  # THE RECORDED BYTES INCLUDE THE SIDECARS' ANSWERS. Two of the captures carry an
+  # `artifact-resolution.json` written by a runtime revision the trust table
+  # (`tools/chain/sidecar-runtimes.json`) no longer lists, so as committed the ingest
+  # ignores it and reports that; the recorded bytes are then compared over a copy
+  # whose sidecar names the pinned runtime and is otherwise as committed, until the
+  # sidecars are re-resolved with that runtime. The pinned revision appears nowhere in
+  # those captures (checked below), so putting the old one back is exact.
+  var restamped = 0
   for rel, want in txIdentity["captures"]:
     let rel0 = rel
     let want0 = want
-    test "as committed: " & rel0:
+    test "as recorded: " & rel0:
       let outDir = tempOut("txid-" & rel0.replace('/', '_'))
       defer: removeDir outDir
-      ingestCaptureAt(repoRoot / rel0, outDir)
-      let got = txObjectsDigest(outDir)
+      var capture = repoRoot / rel0
+      let side = capture / "artifact-resolution.json"
+      if fileExists(side) and not sidecarRuntimeAccepted(
+           parseJson(readFile(side)){"measuredBy"}{"runtimeCommit"}.getStr):
+        inc restamped
+        let asIs = ingestSnapshot(IngestConfig(outDir: outDir & "-asis",
+                                               snapshotDir: capture, generation: "1",
+                                               scope: isFull))
+        removeDir outDir & "-asis"
+        ck asIs.sidecarNotices.anyIt("does not list" in it)
+        ck PinnedRuntime notin readFile(capture / "snapshot.json") and
+           PinnedRuntime notin readFile(side)
+        let copy = tempOut("txid-pinned-" & rel0.replace('/', '_'))
+        copyDir(capture, copy)
+        var sd = parseJson(readFile(copy / "artifact-resolution.json"))
+        sd["measuredBy"]["runtimeCommit"] = %PinnedRuntime
+        writeFile(copy / "artifact-resolution.json", $sd)
+        capture = copy
+      defer:
+        if capture != repoRoot / rel0: removeDir capture
+      ingestCaptureAt(capture, outDir)
+      # A transaction object republishes the resolver's revision, so the copy's objects
+      # are compared with that one string put back to the revision the recorded
+      # sidecar named; every other byte is compared as written.
+      let got = txObjectsDigest(outDir,
+                                (if capture != repoRoot / rel0: PinnedRuntime else: ""))
       ck got.files == want0["files"].getInt
       ck got.digest == want0["digest"].getStr
 
@@ -4259,7 +4376,8 @@ suite "transaction objects carry no display decision: re-ingest is byte-identica
     ck got.digest == want["digest"].getStr
 
   test "assertion count":
-    expectCount(1 + 4 * 2 + 3)
+    ck restamped == 2
+    expectCount(1 + 4 * 2 + 2 * 2 + 3 + 1)
 
 # ───────────────────────────────────────────────────────────────────────────
 # THE GENERATION STATES WHICH RULE WROTE ITS POINTERS (Static-Site-Architecture.md
@@ -4893,6 +5011,51 @@ suite "two transactions that decide a class differently refuse the capture":
 # drops the capture's position stream and source bundle, and the base holds the
 # pointer under test.
 
+# THE PINNED RELEASE THE DELTA CASES RE-DERIVE FeeJuice FROM; see the suite "a judged
+# class its capture offers no bundle for" below for why it is the real release and how
+# it is found.
+const Release53 = AllowedRelease(name: "@aztec/protocol-contracts",
+  version: "5.3.0-nightly.20260819",
+  integrity: "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg==")
+let rederiveTool = currentSourcePath().parentDir.parentDir / "tools" / "chain" /
+                   "rederive-class.mjs"
+
+proc localRelease53(): string =
+  ## The release tarball on this host, or "" (then the registry is asked).
+  result = getEnv("BT_PROTOCOL_CONTRACTS_53_TGZ")
+  if result.len > 0 and fileExists(result): return
+  result = ""
+  for kind, p in walkDir("/nix/store"):
+    if kind == pcFile and p.endsWith("-protocol-contracts-5.3.0-nightly.20260819.tgz"):
+      return p
+
+let tarball53 = localRelease53()
+proc realRederiver(): Rederiver =
+  nodeRederiver(rederiveTool, proc (r: AllowedRelease): string =
+    (if r.name == Release53.name and r.version == Release53.version: tarball53 else: ""))
+
+let feeJuice53 = realRederiver()(Release53, "FeeJuice")
+doAssert feeJuice53.ok, "the 5.3.0-nightly protocol contracts release could not be " &
+  "re-derived (" & feeJuice53.why & "): set BT_PROTOCOL_CONTRACTS_53_TGZ to its tarball " &
+  "or allow the registry fetch. This suite REFUSES rather than skips."
+
+proc restateInSharedRule(d: string) =
+  ## FeeJuice's records state the release's re-derived digest and files.
+  let sp = d / "sources" / (PositionedTx & ".json")
+  if fileExists(sp):
+    editBundle(d, proc (b: JsonNode) =
+      b["debugDigest"] = %feeJuice53.debugDigest
+      var fs = newJObject()
+      for f in feeJuice53.files: fs[f.path] = %f.content
+      b["files"] = fs)
+  var snap = parseJson(readFile(d / "snapshot.json"))
+  for t in snap["transactions"]:
+    if t{"artifacts"} == nil or t["artifacts"].kind != JArray: continue
+    for a in t["artifacts"]:
+      if a{"contractClassId"}.getStr == ShownClass:
+        a["debugDigest"] = %feeJuice53.debugDigest
+  writeFile(d / "snapshot.json", pretty(snap, 1))
+
 proc unbundledBoundCapture(tag: string): string =
   ## The capture with the class bound and no source bundle or position stream for
   ## its transaction: the class is shown, and the ingest takes its pointer as found.
@@ -4905,6 +5068,10 @@ proc deltaOverPointer(tag: string, edit: proc (cur: JsonNode)): ShownRun =
   let bound = boundCaptureAt(tag & "-bound")
   let base = tempOut(tag & "-base")
   let capture = unbundledBoundCapture(tag & "-in")
+  # The served bundle is re-derivable from its release, so the delta reads the base's
+  # pointer on the path that may name it (`ownPointerFromServed`).
+  restateInSharedRule(bound)
+  restateInSharedRule(capture)
   result.outDir = tempOut(tag & "-out")
   defer:
     removeDir bound
@@ -4916,7 +5083,8 @@ proc deltaOverPointer(tag: string, edit: proc (cur: JsonNode)): ShownRun =
   edit(cur)
   writeFile(p, cur.pretty & "\n")
   try:
-    discard ingestInto(capture, result.outDir, base, "2")
+    discard ingestSnapshot(IngestConfig(outDir: result.outDir, baseDir: base,
+      snapshotDir: capture, generation: "2", scope: isFull, rederive: realRederiver()))
     result.ok = true
   except CatchableError as e:
     result.said = e.msg
@@ -4985,6 +5153,39 @@ suite "a pointer admits only when it names one bundle by both its id and its pat
       if not found.anyIt(PointerRel in it and words in it): checkpoint(found.join("\n"))
       ck found.anyIt(PointerRel in it and words in it)
 
+  # `withheld` IS EXACTLY JSON `true`. A withdrawal whose member is a string, a
+  # number, an object, `false` or `null` states nothing a reader can act on, and the
+  # ingest and the validator refuse it by name.
+  let notTrue = [("str", %"true"), ("one", %1), ("obj", newJObject()),
+                 ("false", %false), ("null", newJNull())]
+  proc asWithdrawal(w: JsonNode): proc (cur: JsonNode) =
+    result = proc (cur: JsonNode) =
+      cur.delete("sourceBundleId")
+      cur.delete("bundle")
+      cur["withheld"] = w
+
+  test "the ingest refuses a withdrawal whose `withheld` is not exactly true":
+    for (tag, w) in notTrue:
+      let r = deltaOverPointer("pw-" & tag, asWithdrawal(w))
+      try:
+        if r.ok: checkpoint(tag & " ingested")
+        ck not r.ok and PointerRel in r.said and "`withheld` is not `true`" in r.said
+      finally:
+        removeDir r.outDir
+
+  test "CONTROL: the ingest takes a withdrawal whose `withheld` is true":
+    let r = deltaOverPointer("pw-true", asWithdrawal(%true))
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint("refused: " & r.said)
+    ck r.ok
+
+  test "the validator refuses a withdrawal whose `withheld` is not exactly true":
+    for (tag, w) in notTrue:
+      let found = validatorOver("pvw-" & tag, asWithdrawal(w))
+      if not found.anyIt(PointerRel in it and "`withheld` is not `true`" in it):
+        checkpoint(tag & ": " & found.join("\n"))
+      ck found.anyIt(PointerRel in it and "`withheld` is not `true`" in it)
+
   test "CONTROL: the validator accepts the pointer as written":
     let found = validatorOver("pv-ctl", proc (cur: JsonNode) = discard)
     if found.len > 0: checkpoint(found.join("\n"))
@@ -5008,6 +5209,304 @@ suite "a pointer admits only when it names one bundle by both its id and its pat
                 %*{"codeHash": "0x" & repeat("2e", 32), "sourceBundleId": id, "bundle": path},
                 %*{"sourceBundleId": "sha1:../" & repeat("ab", 20), "bundle": path}]:
       ck readSourcePointer(bad, C, K).kind == pkRefused
+    for (_, w) in notTrue:
+      ck readSourcePointer(%*{"chain": C, "codeHash": K, "withheld": w}, C, K).kind ==
+         pkRefused
 
   test "assertion count":
-    expectCount(2 + 2 + 2 + 2 + 2 + 4 + 1 + 10)
+    expectCount(2 + 2 + 2 + 2 + 2 + 5 + 1 + 5 + 4 + 1 + 10 + 5)
+
+# ───────────────────────────────────────────────────────────────────────────
+# THE CLASSES A GENERATION JUDGES ARE EXACTLY THE SPEC'S LIST (Static-Site-Architecture.md
+# §2.1a, "The classes a generation judges"; SEC-962).
+#
+# A generation judges every class whose code ran in an in-scope transaction it
+# publishes, whether or not the transaction has a trace: the classes its artifact
+# entries name (the capture's own, or the sidecar's where the capture recorded none and
+# the sidecar is read) and the classes of the source bundles its capture offers. It
+# writes its own pointer for each, admitted or withdrawn, and none for any other
+# class. Each case lists that set from the capture's own files and compares it with
+# the pointers the real ingest wrote: no class missing, none extra.
+#
+# The captures: the frames capture as committed and bound; the two frozen captures
+# with their sidecar read (a copy whose sidecar names the pinned runtime, see the
+# byte-identity suite) and as committed (the sidecar ignored); and the live mainnet
+# capture.
+
+proc publishedTxHashes(outDir, chain: string): seq[string] =
+  if dirExists(outDir / "d" / chain / "tx"):
+    for p in walkDirRec(outDir / "d" / chain / "tx"):
+      if p.endsWith(".json"): result.add p.extractFilename.changeFileExt("")
+
+proc specJudgedClasses(capture, outDir: string): seq[string] =
+  ## The spec's list, read from the capture's files: for each transaction the
+  ## generation published, its artifact entries' classes and its source bundles'.
+  let snap = parseJson(readFile(capture / "snapshot.json"))
+  let chain = snap["provenance"]["chain"].getStr
+  let published = publishedTxHashes(outDir, chain)
+  var side = initTable[string, JsonNode]()
+  let sidePath = capture / "artifact-resolution.json"
+  if fileExists(sidePath):
+    let sd = parseJson(readFile(sidePath))
+    if sidecarRuntimeAccepted(sd{"measuredBy"}{"runtimeCommit"}.getStr) and
+       sd{"transactions"} != nil and sd["transactions"].kind == JArray:
+      for e in sd["transactions"]:
+        if e{"artifacts"} != nil and e["artifacts"].kind == JArray:
+          side[e{"txHash"}.getStr] = e["artifacts"]
+  for t in snap["transactions"]:
+    let h = t{"txHash"}.getStr
+    if h notin published: continue
+    var arts = t{"artifacts"}
+    if (arts == nil or arts.kind != JArray) and h in side: arts = side[h]
+    if arts != nil and arts.kind == JArray:
+      for a in arts:
+        let cls = a{"contractClassId"}.getStr
+        if cls.len > 0 and cls notin result: result.add cls
+    var rel = t{"sourceBundles"}.getStr
+    if rel.len == 0: rel = "sources" / (h & ".json")
+    if fileExists(capture / rel):
+      let doc = parseJson(readFile(capture / rel))
+      if doc{"bundles"} != nil and doc["bundles"].kind == JArray:
+        for b in doc["bundles"]:
+          let cls = b{"codeHash"}.getStr
+          if cls.len > 0 and cls notin result: result.add cls
+  result.sort()
+
+proc pointedClasses(outDir, chain: string): seq[string] =
+  ## The classes this generation wrote a pointer for.
+  if dirExists(outDir / "src" / chain):
+    for kind, d in walkDir(outDir / "src" / chain):
+      if kind == pcDir and fileExists(d / "current.json"):
+        result.add d.extractFilename
+  result.sort()
+
+suite "a generation judges exactly the classes whose code ran in its transactions":
+  asserted = 0
+  let repoRoot = currentSourcePath().parentDir.parentDir
+
+  proc judgedSets(name, capture: string): tuple[want, got: seq[string]] =
+    let outDir = tempOut("judged-" & name)
+    defer: removeDir outDir
+    discard ingestInto(capture, outDir, "", "1")
+    let chain = parseJson(readFile(capture / "snapshot.json"))["provenance"]["chain"].getStr
+    result.want = specJudgedClasses(capture, outDir)
+    result.got = pointedClasses(outDir, chain)
+    if result.got != result.want:
+      checkpoint(name & ": missing " & $result.want.filterIt(it notin result.got) &
+                 ", extra " & $result.got.filterIt(it notin result.want))
+
+  template judgedCase(name, capture: string, nonEmpty = true) =
+    let (want, got) = judgedSets(name, capture)
+    ck (want.len > 0) == nonEmpty
+    ck got == want
+
+  test "the frames capture, as committed":
+    judgedCase("frames", framesCapture)
+
+  test "the frames capture, bound":
+    let c = boundCaptureAt("judged-bound-in")
+    defer: removeDir c
+    judgedCase("frames-bound", c)
+
+  test "the frames capture, bound, offering no source bundle for the shown class":
+    let c = unbundledBoundCapture("judged-unbundled-in")
+    defer: removeDir c
+    judgedCase("frames-unbundled", c)
+
+  # With its sidecar ignored, the testnet capture still judges the classes its own
+  # rows and bundles name; the mainnet capture's rows name none.
+  for (rel, ownClasses) in [("client/fixtures/chain/aztec-testnet", true),
+                            ("client/fixtures/chain/aztec", false)]:
+    let rel0 = rel
+    let own0 = ownClasses
+    test "the frozen capture " & rel0 & ", as committed (its sidecar ignored)":
+      judgedCase(rel0.extractFilename, repoRoot / rel0, nonEmpty = own0)
+
+    test "the frozen capture " & rel0 & ", its sidecar read":
+      let c = tempOut("judged-side-" & rel0.extractFilename)
+      removeDir c
+      copyDir(repoRoot / rel0, c)
+      defer: removeDir c
+      var sd = parseJson(readFile(c / "artifact-resolution.json"))
+      sd["measuredBy"]["runtimeCommit"] = %PinnedRuntime
+      writeFile(c / "artifact-resolution.json", $sd)
+      judgedCase(rel0.extractFilename & "-side", c)
+
+  test "the live mainnet capture (no artifact entries, no bundles: no class)":
+    judgedCase("live", liveMainnet, nonEmpty = false)
+
+  test "assertion count":
+    expectCount(8 * 2)
+
+# ───────────────────────────────────────────────────────────────────────────
+# A JUDGED CLASS ITS CAPTURE OFFERS NO BUNDLE FOR GETS THE GENERATION'S OWN POINTER,
+# NAMING THE SERVED BUNDLE ONLY WHEN IT RE-DERIVES IT FROM THE PINNED RELEASE
+# (Static-Site-Architecture.md §2.1a; SEC-962).
+#
+# The bound capture shows FeeJuice; `unbundledBoundCapture` drops its source bundle
+# and positions, so the delta shows the class and offers no bundle. The base serves
+# an admitted pointer for it. The delta names that bundle in its own pointer only when
+# it re-derives it from `@aztec/protocol-contracts@5.3.0-nightly.20260819`, the release
+# the class's pin names: tarball integrity, debug digest, per-file digests, admission
+# and byte equality. Each guard is broken alone, and each case asserts the guard's own
+# reason, so a guard that stops looking is caught even where a later one withdraws.
+#
+# THE RELEASE IS THE REAL ONE. Its integrity is the one tools/chain/source-display.json
+# lists, so no stand-in tarball could pass the integrity check; the cases read it from
+# BT_PROTOCOL_CONTRACTS_53_TGZ, else from the Nix store (where the runtime's fixed-output
+# fetch of it lands), else fetch it from the npm registry through the production path.
+# Without any of the three the suite fails rather than skips.
+#
+# THE BASE IS RE-STATED IN THE SHARED DIGEST RULE. The committed capture's records carry
+# the debug digest an older runtime computed, so for the case where every guard holds the
+# capture's FeeJuice records are edited to state the digest and files re-derived from the
+# release (the base bundle, the delta's artifact entries); nothing else changes.
+
+type UnbundledRun = object
+  outDir, base: string
+  ok: bool
+  said: string
+  ing: IngestResult
+
+proc rewriteBaseBundle(base: string, edit: proc (b: JsonNode)) =
+  ## Edit the base's FeeJuice bundle, write it under the id its new bytes hash to,
+  ## and point the base's pointer at it.
+  let pp = base / "src" / ShownChain / ShownClass / "current.json"
+  var cur = parseJson(readFile(pp))
+  var b = parseJson(readFile(base / cur["bundle"].getStr))
+  edit(b)
+  let text = b.pretty & "\n"
+  let id = contentHashSha1(text)
+  let rel = sourceBundleObjectPath(ShownChain, ShownClass, id)
+  writeFile(base / rel, text)
+  cur["sourceBundleId"] = %id
+  cur["bundle"] = %rel
+  writeFile(pp, cur.pretty & "\n")
+
+proc unbundledOver(tag: string, editBase: proc (base: string), full = false,
+                   rederive: Rederiver = realRederiver(),
+                   editDelta: proc (d: string) = nil): UnbundledRun =
+  let bound = boundCaptureAt(tag & "-bound")
+  let capture = unbundledBoundCapture(tag & "-in")
+  restateInSharedRule(bound)
+  restateInSharedRule(capture)
+  if editDelta != nil: editDelta(capture)
+  result.base = (if full: "" else: tempOut(tag & "-base"))
+  result.outDir = tempOut(tag & "-out")
+  defer:
+    removeDir bound
+    removeDir capture
+  if not full:
+    discard ingestInto(bound, result.base, "", "1")
+    if editBase != nil: editBase(result.base)
+  try:
+    result.ing = ingestSnapshot(IngestConfig(outDir: result.outDir, baseDir: result.base,
+      snapshotDir: capture, generation: (if full: "1" else: "2"), scope: isFull,
+      rederive: rederive))
+    result.ok = true
+  except CatchableError as e:
+    result.said = e.msg
+
+proc cleanup(r: UnbundledRun) =
+  removeDir r.outDir
+  if r.base.len > 0: removeDir r.base
+
+proc withdrawnFor(r: UnbundledRun, words: string): bool =
+  if not r.ing.unbundledWithdrawn.anyIt(it.codeHash == ShownClass and words in it.why):
+    checkpoint("withdrawn for: " & $r.ing.unbundledWithdrawn)
+  r.ing.unbundledWithdrawn.anyIt(it.codeHash == ShownClass and words in it.why)
+
+template expectWithdrawn(r: UnbundledRun, words: string) =
+  if not r.ok: checkpoint("refused: " & r.said)
+  ck r.ok
+  ck withdrawn(shownBundleDir(r.outDir))
+  ck r.withdrawnFor(words)
+
+suite "a judged class its capture offers no bundle for: re-derived from its release, or withdrawn":
+  asserted = 0
+
+  test "every guard holds: the delta writes its own pointer naming the base's bundle":
+    let r = unbundledOver("ub-ok", nil)
+    defer: cleanup(r)
+    if not r.ok: checkpoint("refused: " & r.said)
+    ck r.ok
+    let own = shownBundleDir(r.outDir) / "current.json"
+    ck fileExists(own)
+    let basePtr = servedPointer(r.base)
+    ck fileExists(own) and parseJson(readFile(own)) == basePtr and
+       basePtr{"withheld"} == nil
+    ck r.ing.unbundledWithdrawn.len == 0
+
+  test "a full generation, which has no served pointer, withdraws":
+    let r = unbundledOver("ub-full", nil, full = true)
+    defer: cleanup(r)
+    expectWithdrawn(r, "full generation")
+
+  test "re-derivation unavailable: withdrawal, never reuse":
+    let r = unbundledOver("ub-none", nil, rederive = nil)
+    defer: cleanup(r)
+    expectWithdrawn(r, "not available")
+
+  test "the release fetch fails: withdrawal, never reuse":
+    let offline = proc (r: AllowedRelease, c: string): Rederived =
+      Rederived(why: "the release could not be fetched: offline")
+    let r = unbundledOver("ub-offline", nil, rederive = offline)
+    defer: cleanup(r)
+    expectWithdrawn(r, "could not be fetched")
+
+  test "(integrity) a tarball whose bytes are not the release's: withdrawal":
+    let dir = tempOut("ub-tgz")
+    defer: removeDir dir
+    let tampered = dir / "tampered.tgz"
+    var bytes = (if tarball53.len > 0: readFile(tarball53) else: "not the release")
+    bytes[bytes.len div 2] = char(ord(bytes[bytes.len div 2]) xor 1)
+    writeFile(tampered, bytes)
+    let wrong = nodeRederiver(rederiveTool, proc (r: AllowedRelease): string = tampered)
+    let r = unbundledOver("ub-integrity", nil, rederive = wrong)
+    defer: cleanup(r)
+    expectWithdrawn(r, "integrity")
+
+  test "(debug digest) the release's digest is not this generation's decision's: withdrawal":
+    let r = unbundledOver("ub-digest", nil, editDelta = proc (d: string) =
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      for t in snap["transactions"]:
+        if t{"artifacts"} == nil or t["artifacts"].kind != JArray: continue
+        for a in t["artifacts"]:
+          if a{"contractClassId"}.getStr == ShownClass: a["debugDigest"] = %repeat("0", 64)
+      writeFile(d / "snapshot.json", pretty(snap, 1)))
+    defer: cleanup(r)
+    expectWithdrawn(r, "debug digest recomputed from the release")
+
+  test "(admission) a served bundle the admission function does not admit: withdrawal":
+    let r = unbundledOver("ub-adm", proc (base: string) =
+      rewriteBaseBundle(base, proc (b: JsonNode) =
+        b["codeHash"] = %("0x" & repeat("2e", 32))))
+    defer: cleanup(r)
+    expectWithdrawn(r, "does not admit")
+
+  test "(per-file digests) a served source file that is not the release's: withdrawal":
+    let r = unbundledOver("ub-file", proc (base: string) =
+      rewriteBaseBundle(base, proc (b: JsonNode) =
+        for path, f in b["sources"]:
+          f["content"] = %(f["content"].getStr & "\n// altered")
+          break))
+    defer: cleanup(r)
+    expectWithdrawn(r, "source files differ from the release's")
+
+  test "(byte equality) a served bundle that differs outside its files: withdrawal":
+    let r = unbundledOver("ub-bytes", proc (base: string) =
+      rewriteBaseBundle(base, proc (b: JsonNode) =
+        b["debug"]["corroboration"] = %"corroborated"))
+    defer: cleanup(r)
+    expectWithdrawn(r, "byte for byte")
+
+  test "(byte equality) a served bundle stating another listed pin: withdrawal":
+    let r = unbundledOver("ub-pin", proc (base: string) =
+      rewriteBaseBundle(base, proc (b: JsonNode) =
+        b["provider"] = %Origin60
+        b["debug"]["pin"] = Pin60.copy))
+    defer: cleanup(r)
+    expectWithdrawn(r, "byte for byte")
+
+  test "assertion count":
+    expectCount(4 + 9 * 3)

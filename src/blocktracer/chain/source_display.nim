@@ -21,6 +21,7 @@
 ## call frames, the manifest's `sourceLevel`) reads that one answer.
 
 import std/[json, strutils, tables]
+import ../contract/sha256
 
 const sourceDisplayJson = staticRead("../../../tools/chain/source-display.json")
 
@@ -320,40 +321,89 @@ proc classDecision*(inScope: bool, artifactEntries: openArray[ClassBinding],
 
 const sidecarRuntimesJson = staticRead("../../../tools/chain/sidecar-runtimes.json")
 
-const SidecarRuntimesFormat* = "blocktracer/sidecar-runtimes@1"
+const SidecarRuntimesFormat* = "blocktracer/sidecar-runtimes@2"
 
-proc readSidecarRuntimes(): seq[string] =
-  let doc = parseJson(sidecarRuntimesJson)
-  if doc{"format"}.getStr != SidecarRuntimesFormat:
+type
+  SidecarRuntime* = object
+    ## One entry of `tools/chain/sidecar-runtimes.json`, a security-reviewed trust table
+    ## (Source-Resolution.md §4.4, "The runtime allow-list").
+    flakeInput*: string  ## the flake input whose runtime wrote the sidecar
+    rev*: string         ## the runtime revision, one full lowercase commit
+    pinned*: bool        ## from `pinned` (else `allowListed`)
+
+proc parseSidecarRuntimes*(text: string): seq[SidecarRuntime] =
+  ## Read the trust table, refusing it with the reason when an entry breaks its shape:
+  ## every entry of `pinned` and `allowListed` names a `flakeInput` and one full
+  ## lowercase `rev`, and carries a `review` with non-empty `by` and `date` and a
+  ## `record` list of one or more non-empty record ids;
+  ## every `allowListed` entry states a `reason`; no revision is in both lists; and the
+  ## table lists at least one revision. Whether `pinned` matches `flake.lock` is checked
+  ## by `tools/chain/frozen-bundles-selftest.mjs`, which can read the lock.
+  const file = "tools/chain/sidecar-runtimes.json"
+  let doc = parseJson(text)
+  if doc.kind != JObject or doc{"format"}.getStr != SidecarRuntimesFormat:
     raise newException(ValueError,
-      "tools/chain/sidecar-runtimes.json states no `" & SidecarRuntimesFormat & "` format")
-  for (member, needsReason) in [("pinned", false), ("allowListed", true)]:
+      file & " states no `" & SidecarRuntimesFormat & "` format")
+  for (member, isPinned) in [("pinned", true), ("allowListed", false)]:
     let list = doc{member}
     if list == nil or list.kind != JArray:
-      raise newException(ValueError,
-        "tools/chain/sidecar-runtimes.json: `" & member & "` must be a list")
+      raise newException(ValueError, file & ": `" & member & "` must be a list")
     for e in list:
-      let commit = e{"commit"}.getStr
-      if commit.len != 40 or not commit.allCharsInSet(HexDigits - {'A' .. 'F'}):
+      if e.kind != JObject:
         raise newException(ValueError,
-          "tools/chain/sidecar-runtimes.json: every `" & member & "` entry names one " &
-          "full lowercase commit; '" & $e & "' does not")
-      if needsReason and e{"reason"}.getStr.len == 0:
+          file & ": every `" & member & "` entry is an object; '" & $e & "' is not")
+      let input = e{"flakeInput"}.getStr
+      if input.strip.len == 0:
         raise newException(ValueError,
-          "tools/chain/sidecar-runtimes.json: every `allowListed` entry states its " &
-          "`reason`; '" & $e & "' does not")
-      result.add commit
+          file & ": every `" & member & "` entry names its `flakeInput`; '" & $e &
+          "' does not")
+      let rev = e{"rev"}.getStr
+      if rev.len != 40 or not rev.allCharsInSet(HexDigits - {'A' .. 'F'}):
+        raise newException(ValueError,
+          file & ": every `" & member & "` entry names one full lowercase `rev`; '" &
+          $e & "' does not")
+      if not isPinned and e{"reason"}.getStr.strip.len == 0:
+        raise newException(ValueError,
+          file & ": every `allowListed` entry states its `reason`; '" & $e & "' does not")
+      let review = e{"review"}
+      for k in ["by", "date"]:
+        if review == nil or review.kind != JObject or review{k}.getStr.strip.len == 0:
+          raise newException(ValueError,
+            file & ": every `" & member & "` entry carries a `review` stating `" & k &
+            "`; '" & $e & "' does not")
+      # `record`: the review records the entry was bound under, one or more ids.
+      let records = review{"record"}
+      var recordsOk = records != nil and records.kind == JArray and records.len > 0
+      if recordsOk:
+        for r in records:
+          if r.kind != JString or r.getStr.strip.len == 0: recordsOk = false
+      if not recordsOk:
+        raise newException(ValueError,
+          file & ": every `" & member & "` entry carries a `review` whose `record` " &
+          "lists one or more non-empty record ids; '" & $e & "' does not")
+      for prior in result:
+        if prior.rev == rev and prior.pinned != isPinned:
+          raise newException(ValueError,
+            file & ": revision " & rev & " is both pinned and allow-listed")
+      result.add SidecarRuntime(flakeInput: input, rev: rev, pinned: isPinned)
   if result.len == 0:
-    raise newException(ValueError,
-      "tools/chain/sidecar-runtimes.json lists no runtime revision")
+    raise newException(ValueError, file & " lists no runtime revision")
 
-const SidecarRuntimes = readSidecarRuntimes()
+const SidecarRuntimes* = parseSidecarRuntimes(sidecarRuntimesJson)
+  ## The trust table as this build reads it.
 
-proc sidecarRuntimeAccepted*(runtimeCommit: string): bool =
+proc sidecarRuntimeAccepted*(runtimeCommit: string, flakeInput = "",
+                             table: openArray[SidecarRuntime] = SidecarRuntimes): bool =
   ## Whether a sidecar whose `measuredBy.runtimeCommit` is `runtimeCommit` may be
-  ## read: a pinned or an allow-listed runtime revision, compared byte for byte. A
-  ## sidecar that names no revision is never accepted.
-  runtimeCommit.len > 0 and runtimeCommit in SidecarRuntimes
+  ## read: a revision the trust table lists, pinned or allow-listed, compared byte for
+  ## byte. A sidecar that also names its flake input (`measuredBy.flakeInput`) is
+  ## accepted only under that input. A sidecar that names no revision is never
+  ## accepted.
+  if runtimeCommit.len == 0: return false
+  for e in table:
+    if e.rev == runtimeCommit and (flakeInput.len == 0 or e.flakeInput == flakeInput):
+      return true
+  false
 
 proc statesNoBinding*(b: ClassBinding): bool =
   ## Whether a record states nothing about its class's binding: no `binding`, no
@@ -819,6 +869,45 @@ proc admissionOf*(chain, codeHash: string, judged, syntheticGeneration: bool,
                            syntheticGeneration)
     if why.len > 0: return Admission(why: why)
   Admission(admitted: true, sourceBundleId: p.sourceBundleId, bundle: p.bundle)
+
+proc bundleSourceDigestFindings*(bundle: JsonNode,
+                                 expected: Table[string, string]): seq[string] =
+  ## THE PER-FILE SOURCE-DIGEST CHECKS over a published bundle (`sources`, path ->
+  ## `{content}`) against the sha256 each path's source must have (`expected`,
+  ## lowercase hex): one finding per file whose content hashes to something else,
+  ## per path the bundle carries and `expected` does not, and per expected path the
+  ## bundle lacks. Empty when every file is accounted for. The ingest runs it over a
+  ## served bundle it would name in its own pointer, with the digests re-derived from
+  ## the pinned release (Static-Site-Architecture.md §2.1a).
+  let srcs = (if bundle == nil or bundle.kind != JObject: nil else: bundle{"sources"})
+  if srcs == nil or srcs.kind != JObject:
+    return @["the bundle carries no sources"]
+  for path, f in srcs:
+    let content = (if f.kind == JObject: f{"content"} else: nil)
+    if content == nil or content.kind != JString:
+      result.add path & ": no text content"
+    elif path notin expected:
+      result.add path & ": not a file of the release's artifact"
+    elif sha256Hex(content.getStr) != expected[path]:
+      result.add path & ": its sha256 is not the release's"
+  for path in expected.keys:
+    if not srcs.hasKey(path): result.add path & ": missing from the bundle"
+
+proc servedBundleNoLongerAdmitted*(chain, codeHash: string, read: PublishedRead,
+                                   syntheticGeneration: bool): bool =
+  ## Whether the pointer served for a class names a bundle (it is not absent, not a
+  ## withdrawal and not malformed) and the WHOLE admission function (`admissionOf`,
+  ## under the current source-display list) does not admit it: the bundle is
+  ## missing, unreadable, another class's, or states a binding or pin the list does
+  ## not admit. This is the case the publish withdraws for a class the generation
+  ## does not judge (Static-Site-Architecture.md §2.1a). A pointer that still admits
+  ## is never touched; an absent pointer, a withdrawal and a malformed pointer are
+  ## left to the deploy-time check.
+  let pr = read(sourcePointerPath(chain, codeHash))
+  if not pr.found or pr.error.len > 0: return false
+  let p = readSourcePointer(pr.node, chain, codeHash)
+  if p.kind != pkNames: return false
+  not admissionOf(chain, codeHash, true, syntheticGeneration, read).admitted
 
 proc keepClassPositions*(pathIdCol, lineCol, columnCol, paths: JsonNode,
                          filesOf: Table[string, Table[string, string]],

@@ -1162,6 +1162,19 @@ suite "SEC-962 — the SDK shows a class's source only from its pointer and bund
       ck displayDecisionFor(store, JudgedChain, [cls], true, false).error.len > 0
       ck displayDecisionFor(store, JudgedChain, [cls], false, false).error.len > 0
 
+  test "a withdrawal whose `withheld` is not exactly true admits nothing and is refused":
+    # `"true"`, `1`, `{}`, `false` and `null` are not JSON `true`: the class is shown at
+    # the bytecode level and the decision is refused rather than guessed.
+    for w in [%"true", %1, newJObject(), %false, newJNull()]:
+      discard publish(%*{"binding": "pinned-package", "pin": pin})
+      writeJsonNl(dir / sourceBundlePointerPath(JudgedChain, cls),
+        %*{"chain": JudgedChain, "codeHash": cls, "withheld": w})
+      ck classSourceWhyNot(store, JudgedChain, cls, false).len > 0
+      ck resolveDisplayedSourceBundle(store, JudgedChain, noManifest, false, cls,
+           judged = true, syntheticGeneration = false).origin == bsNone
+      ck resolveFromPointer(store, JudgedChain, cls).origin == bsNone
+      ck displayDecisionFor(store, JudgedChain, [cls], true, false).error.len > 0
+
   test "CONTROL: outside the rule's scope a pointer naming one bundle by both is followed":
     let id = publish(newJObject())
     let r = resolveFromPointer(store, JudgedChain, cls)
@@ -1170,4 +1183,4 @@ suite "SEC-962 — the SDK shows a class's source only from its pointer and bund
        @[(codeHash: cls, sourceBundleId: id)]
 
   test "assertion count":
-    check asserted == 3 + 3 + 1 + 2 + 1 + 3 + 1 + 4 + 3 * 5 + 2
+    check asserted == 3 + 3 + 1 + 2 + 1 + 3 + 1 + 4 + 3 * 5 + 5 * 4 + 2

@@ -37,6 +37,7 @@
 ##   store and resumes with no gap and no double-upload.
 
 import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, times]
+import ../chain/source_display
 
 import ./objectstore
 
@@ -195,6 +196,11 @@ proc readSyncState*(store: ObjectStore, chain: string): SyncState =
 # ---------------------------------------------------------------------------
 
 type
+  PublishRaceError* = object of PublishError
+    ## The publish switched the chain, and then found that a concurrent publish had
+    ## changed a source pointer it wrote. The served tree mixes two publishes'
+    ## pointers until a re-run rewrites them; the CLI exits `ExitPublishRaced`.
+
   PublishResult* = object
     chain*: string
     resumedFrom*: SyncState        ## what the store said on entry
@@ -211,6 +217,9 @@ type
     pagesRewritten*: seq[string]   ## existing pages a pack overwrote, after the pointer
     pagesGuarded*: seq[string]     ## …and those skipped because the stored one is newer
     listedPrefixes*: seq[string]   ## the prefixes the store was listed under (§2.5)
+    pointersWithdrawn*: seq[string] ## served source pointers of classes this generation
+                                    ## does not judge, withdrawn because the current
+                                    ## source-display list no longer admits their bundle
 
   PublishOptions* = object
     chain*: string             ## "" ⇒ discover chains under d/
@@ -259,6 +268,11 @@ type
   ## It deliberately does NOT extend to `stContentHash`. A `/t/**` container
   ## whose bytes moved under a fixed input is a non-deterministic recorder, and
   ## quietly overwriting it is the one thing §2.8a exists to prevent.
+
+const ExitPublishRaced* = 4
+  ## The `blocktracer-publish` exit status for a `PublishRaceError`: the publish
+  ## must be run again. Not 75 (the follower's caught-up status, which the unit
+  ## treats as success), so a raced tick colours the unit red as well.
 
 proc defaultOptions*(): PublishOptions =
   PublishOptions(chain: "", writer: "publisher-" & $getCurrentProcessId(),
@@ -672,11 +686,129 @@ proc storedIsAhead*(stored, ours: string): bool =
     if chain in o and h > o[chain]: return true
   false
 
+proc chainJudgedBySourceDisplay*(treeDir, chain: string): bool =
+  ## Whether the source-display rule judges `chain`, from its slug and the recorder
+  ## its row in the tree's registry pins (`source_display.sourceDisplayInScope`).
+  var recorder = ""
+  let rel = treeRegistryRel(treeDir)
+  if rel.len > 0:
+    try:
+      let row = parseJson(readFile(treeDir / rel)){"chains"}{chain}
+      if row != nil: recorder = row{"recorder"}{"id"}.getStr
+    except CatchableError: discard
+  sourceDisplayInScope(chain, recorder, [])
+
+proc treeGenerationIsSynthetic(treeDir, chain: string): bool =
+  ## Whether the tree's generation for `chain` declares itself synthetic, half of
+  ## the demo fixture exemption (`source_display.isSyntheticFixtureBundle`).
+  try:
+    let gen = parseJson(readFile(treeDir / "d" / chain / "current.json")){"generation"}.getStr
+    let summary = parseJson(readFile(treeDir / "d" / chain / "g" / gen / "summary.json"))
+    summary{"provenance"}{"kind"}.getStr == "synthetic"
+  except CatchableError: false
+
+proc storeReader(store: ObjectStore): PublishedRead =
+  ## `source_display.PublishedRead` over an object store.
+  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string] =
+    let (data, outcome) = store.fetch(rel)
+    case outcome
+    of foAbsent: (false, nil, "")
+    of foUnreadable: (true, nil, rel & " could not be read from the origin")
+    of foFound:
+      try: (true, parseJson(data), "")
+      except CatchableError: (true, nil, rel & " is not JSON")
+
+type ServedCheck* = object
+  present*: bool   ## whether the origin serves `d/{chain}/current.json`
+  etag*: string    ## its ETag as the check read it, the switch's compare value
+
+proc checkServedPointers*(store: ObjectStore, treeDir, chain: string): ServedCheck =
+  ## THE DEPLOY-TIME CHECK (Static-Site-Architecture.md §2.1a). Reads the chain's
+  ## `current.json` with its ETag, which is what the switch compares against, and
+  ## then every `/src/{chain}/{codeHash}/current.json` the origin serves. Where the
+  ## source-display rule judges the chain, the publish fails, naming each, on a
+  ## pointer that is malformed or unreadable, an admitted pointer the one admission
+  ## function does not admit (its bundle missing, another class's, or without an
+  ## admissible binding), and a pointer for a class this generation judges (one its
+  ## tree writes) that differs from the one it wrote.
+  let ck = "d" / chain / "current.json"
+  let (_, outcome, etag) = store.fetchTagged(ck)
+  case outcome
+  of foUnreadable:
+    raise newException(PublishError, "cannot read " & ck & " with its ETag; the " &
+      "switch must be conditional, so nothing is switched")
+  of foAbsent: result = ServedCheck(present: false)
+  of foFound: result = ServedCheck(present: true, etag: etag)
+  if not chainJudgedBySourceDisplay(treeDir, chain): return
+  let synthetic = treeGenerationIsSynthetic(treeDir, chain)
+  let read = storeReader(store)
+  var findings: seq[string]
+  var served = store.list("src/" & chain & "/")
+  served.sort()
+  for key in served:
+    let parts = key.split('/')
+    if parts.len != 4 or parts[3] != "current.json": continue
+    let codeHash = parts[2]
+    let pr = read(key)
+    if pr.found and pr.error.len > 0:
+      findings.add key & ": " & pr.error
+      continue
+    let p = readSourcePointer((if pr.found: pr.node else: nil), chain, codeHash)
+    case p.kind
+    of pkRefused:
+      findings.add key & ": " & p.why
+      continue
+    of pkNames:
+      let a = admissionOf(chain, codeHash, true, synthetic, read)
+      if not a.admitted:
+        findings.add key & ": the admitted pointer's bundle is not admitted: " &
+          (if a.error.len > 0: a.error else: a.why)
+    of pkAbsent, pkWithheld: discard
+    if fileExists(treeDir / key):
+      var wrote: JsonNode
+      try: wrote = parseJson(readFile(treeDir / key))
+      except CatchableError: wrote = nil
+      if wrote == nil or pr.node != wrote:
+        findings.add key & ": the generation judges this class and the origin " &
+          "serves a pointer that differs from the one it wrote"
+  if findings.len > 0:
+    raise newException(PublishError, "the served source pointers of chain '" & chain &
+      "' fail the deploy-time check, so the chain is not switched: " &
+      findings.join("; "))
+
+proc withdrawDroppedClasses*(store: ObjectStore, treeDir, chain: string): seq[string] =
+  ## Write a withdrawal for every class whose pointer the store serves, that this
+  ## tree does not write a pointer for (the generation does not judge it), and whose
+  ## served bundle the current source-display list no longer admits
+  ## (`source_display.servedBundleNoLongerAdmitted`). Returns the pointer keys it
+  ## wrote. Nothing is written where the rule does not judge the chain.
+  if not chainJudgedBySourceDisplay(treeDir, chain): return
+  let synthetic = treeGenerationIsSynthetic(treeDir, chain)
+  let read = storeReader(store)
+  var served = store.list("src/" & chain & "/")
+  served.sort()
+  for key in served:
+    if not key.endsWith("/current.json"): continue
+    let parts = key.split('/')
+    if parts.len != 4: continue
+    if fileExists(treeDir / key): continue          # judged: the generation wrote its own
+    let codeHash = parts[2]
+    if servedBundleNoLongerAdmitted(chain, codeHash, read, synthetic):
+      store.put(key, pretty(withdrawalPointer(chain, codeHash)) & "\n")
+      result.add key
+
 proc publishChain*(store: ObjectStore, treeDir, chain: string,
                    opts: PublishOptions, done: var HashSet[string]): PublishResult =
   ## `done`: site-level keys an earlier chain's cycle IN THIS RUN already
   ## uploaded, skipped, refreshed or compared. See `publishTree`.
   result.chain = chain
+  # AN ORIGIN THAT CANNOT SWITCH CONDITIONALLY IS REFUSED BEFORE ANYTHING IS WRITTEN
+  # (Static-Site-Architecture.md §2.1a). The switch below is a compare-and-swap and
+  # never falls back to an unconditional write.
+  if not store.supportsConditionalSwitch:
+    raise newException(PublishError, "this origin (" & store.originKind &
+      ") cannot switch d/" & chain & "/current.json conditionally; refusing to " &
+      "publish rather than switch it unconditionally")
   result.resumedFrom = readSyncState(store, chain)
 
   # ── THE POINTER IS A COMPARE-AND-SET (Publishing-And-Caching §2.5) ────────
@@ -1023,19 +1155,88 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     result.publishedGeneration = result.resumedFrom.generation
     return
 
+  # ── A CLASS THIS GENERATION DOES NOT JUDGE, WHOSE SERVED BUNDLE THE CURRENT LIST
+  # NO LONGER ADMITS, IS WITHDRAWN (Static-Site-Architecture.md §2.1a) ──────────
+  #
+  # The generation wrote its own pointer for every class it judges; every other
+  # class keeps the pointer already served. When that pointer admits a bundle the
+  # source-display list has since dropped, it would go on showing source no rule
+  # allows, so the publish writes a withdrawal for it here: after this cycle's
+  # objects, before the flip and before any deploy-time check reads the served
+  # pointers. A pointer that still admits is not rewritten.
+  result.pointersWithdrawn = withdrawDroppedClasses(store, treeDir, chain)
+
   # Step 12: the visibility flip. Everything it can reference is already present.
+  #
+  # ── THE SERVED POINTERS ARE CHECKED LAST, AND THE SWITCH IS CONDITIONAL ON WHAT
+  # THE CHECK READ (Static-Site-Architecture.md §2.1a, "The served pointers are
+  # checked at deploy time") ────────────────────────────────────────────────
+  #
+  # `checkServedPointers` is the last thing before the switch: it reads the chain's
+  # `current.json` with its ETag, then every `/src/{chain}/*/current.json` the origin
+  # serves, and fails the publish on any it may not serve. The switch is then a
+  # compare-and-swap against the ETag the check read (`putIfMatch`, or
+  # `putIfAbsent` when the check read nothing), so a publish that ran concurrently
+  # on this origin makes this one fail instead of being overwritten or overwriting
+  # it. There is no unconditional write here, on any origin: one that cannot
+  # switch conditionally was refused before anything was written
+  # (`supportsConditionalSwitch`).
   if currentKey.len > 0:
     let bytes = readFile(treeDir / currentKey)
-    if opts.pointerCas:
-      let won =
-        if casEtag.len == 0: store.putIfAbsent(currentKey, bytes)
-        else: store.putIfMatch(currentKey, bytes, casEtag)
-      if not won:
-        raise newException(PublishError, "pointer-cas: " & currentKey & " changed " &
-          "after this run read it; another writer flipped the chain. Its content " &
-          "is in place and unreferenced; nothing was overwritten.")
-    else:
-      store.put(currentKey, bytes)
+    let checked = checkServedPointers(store, treeDir, chain)
+    if opts.pointerCas and checked.etag != casEtag:
+      raise newException(PublishError, "pointer-cas: " & currentKey & " changed " &
+        "after this run read it; another writer flipped the chain. Its content " &
+        "is in place and unreferenced; nothing was overwritten.")
+    let won =
+      if not checked.present: store.putIfAbsent(currentKey, bytes)
+      else: store.putIfMatch(currentKey, bytes, checked.etag)
+    if not won:
+      raise newException(PublishError, "conditional switch lost: " & currentKey &
+        " changed after the served-pointer check read it; another publish switched " &
+        "the chain. Its content is in place and unreferenced; nothing was overwritten.")
+    # ── AND THE SOURCE POINTERS ARE RE-READ AFTER THE SWITCH ──────────────────
+    #
+    # A class's `/src/{chain}/{codeHash}/current.json` is one mutable object per
+    # class (the served path the spec fixes), so a concurrent publish can overwrite
+    # a pointer or withdrawal this one wrote, after this one's check and before or
+    # after its switch, and the conditional switch of `current.json` cannot see that.
+    # So every source pointer this publish wrote, and every withdrawal it wrote for
+    # an unjudged class, is read back once the switch has succeeded, and the publish
+    # fails, naming each, when the origin now serves something else.
+    var raced: seq[string]
+    var mine: seq[(string, JsonNode)]
+    for k in result.pointersWritten:
+      if k.startsWith("src/" & chain & "/") and k.endsWith("/current.json"):
+        mine.add (k, parseJson(readFile(treeDir / k)))
+    for k in result.pointersWithdrawn:
+      mine.add (k, withdrawalPointer(chain, k.split('/')[2]))
+    proc servedNow(k: string): JsonNode =
+      let (data, outcome) = store.fetch(k)
+      if outcome == foFound:
+        try: return parseJson(data)
+        except CatchableError: discard
+      nil
+    for (k, wrote) in mine:
+      let found = servedNow(k)
+      if found != nil and found == wrote: continue
+      let cls = k.split('/')[2]
+      var line = "class " & cls & " (" & k & "): this publish wrote " & $wrote &
+                 ", the origin serves " & (if found == nil: "nothing readable" else: $found)
+      # A CLASS THIS PUBLISH WITHDREW IS NEVER LEFT ADMITTED. Its withdrawal is
+      # written again and read back before the publish fails; an admitting pointer
+      # someone else wrote over it would otherwise stay served until the re-run.
+      if wrote{WithheldMember} != nil:
+        store.put(k, pretty(wrote) & "\n")
+        let again = servedNow(k)
+        line.add (if again != nil and again == wrote: "; the withdrawal was written again"
+                  else: "; the withdrawal could NOT be written again")
+      raced.add line
+    if raced.len > 0:
+      raise newException(PublishRaceError, "a concurrent publish changed source " &
+        "pointer(s) this publish wrote for chain '" & chain & "' after it switched " &
+        currentKey & "; re-run the publish, which rewrites this generation's " &
+        "pointers: " & raced.join("; "))
     result.pointersWritten.add currentKey
     result.pointerFlipped = true
 

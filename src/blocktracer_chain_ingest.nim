@@ -65,7 +65,13 @@ proc usage() =
   stderr.writeLine """usage:
   blocktracer-chain-ingest --snapshot DIR --out DIR [--generation G]
                            [--scope full|curated|curatedIfWhole|delta] [--base DIR]
-                           [--container-encoding br|identity]"""
+                           [--container-encoding br|identity]
+                           [--rederive-tool tools/chain/rederive-class.mjs]
+
+  --rederive-tool lets a delta name a served bundle in its own pointer for a shown
+  class whose capture offers no bundle, after re-deriving that bundle from the
+  release tools/chain/source-display.json pins (fetched from the npm registry).
+  Without it every such class is withdrawn (Static-Site-Architecture.md §2.1a)."""
 
 proc main() =
   var
@@ -77,6 +83,7 @@ proc main() =
     wantDelta = false
     encoding = ceBrotli
     pending = ""
+    rederiveTool = ""
 
   proc assign(k, v: string) =
     case k
@@ -100,10 +107,11 @@ proc main() =
           "'curatedIfWhole', got '" & v & "'"
         quit 2
     of "base": baseDir = v
+    of "rederive-tool": rederiveTool = v
     else: discard
 
   const valueFlags = ["snapshot", "s", "out", "o", "generation", "g", "scope",
-                      "container-encoding", "base"]
+                      "container-encoding", "base", "rederive-tool"]
   var p = initOptParser()
   for kind, key, val in p.getopt():
     case kind
@@ -137,7 +145,9 @@ proc main() =
     ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: snapshotDir,
                                       generation: generation, scope: scope,
                                       containerEncoding: encoding,
-                                      baseDir: baseDir))
+                                      baseDir: baseDir,
+                                      rederive: (if rederiveTool.len == 0: nil
+                                                 else: nodeRederiver(rederiveTool))))
   except CatchableError as e:
     # THE REFUSAL IS THE PRODUCT, not an error to swallow: `ingest.nim` raises
     # rather than publishing a half-ingested chain, and a range operation has to
