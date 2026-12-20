@@ -9,7 +9,7 @@
 
 import { mkdtemp, mkdir, writeFile, chmod, readFile, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -20,8 +20,27 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // `ci.yml`'s step for `rerecord-snapshot.mjs --selftest` states the same figure
 // (`refusal-selftest.mjs` compares the two). A run that executes a different number of
 // assertions fails.
-const BASE_ARMS = 26;
+const BASE_ARMS = 31;
 const TOOL = join(HERE, 'rerecord-snapshot.mjs');
+
+// THE STAND-IN RUNTIME IS SELF-DESCRIBING. Its revision is read from the runtime directory
+// itself — its own git HEAD, or a packaged runtime's `.runtime-commit` stamp — so each arena
+// carries a stamp. Before it did, the base case passed only when the OS temp directory
+// happened to sit inside some git repository, and then it recorded THAT repository's HEAD;
+// with TMPDIR=/tmp it failed.
+const STAMP = '5eed0000c0ffee00000000000000000000000001';
+
+/** A scratch git repository with one commit, built with no user or system configuration
+ *  (no signing, no hooks) and no inherited GIT_* variables. Returns its HEAD. */
+function scratchRepo(dir) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+  Object.assign(env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' });
+  const git = (...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', env });
+  git('init', '-q');
+  git('-c', 'user.name=selftest', '-c', 'user.email=selftest@invalid',
+      'commit', '-q', '--allow-empty', '--no-verify', '-m', 'outer');
+  return git('rev-parse', 'HEAD').stdout.trim();
+}
 
 const CTFS = Buffer.from([0xc0, 0xde, 0x72, 0xac, 0xe2]);
 /** A container whose header says what we want it to say. */
@@ -41,8 +60,11 @@ function run(args, env = {}) {
 }
 
 /** A snapshot dir with one traced transaction and one untraced one. */
-async function arena(dir, { version = 3, recording = { bytes: 4096, steps: 7, logEvents: 5 } } = {}) {
+async function arena(dir, { version = 3, recording = { bytes: 4096, steps: 7, logEvents: 5 },
+                            stamp = STAMP } = {}) {
   await mkdir(join(dir, 'snap', 'ct'), { recursive: true });
+  // `dir` is also the runtime (`--runtime`), so this is the runtime's own revision.
+  if (stamp !== null) await writeFile(join(dir, '.runtime-commit'), `${stamp}\n`);
   await writeFile(join(dir, 'snap', 'ct', '0xaa.ct'), container(version));
   // ONE SPACE, as the real snapshots are written. `JSON.stringify(_, null, 2)`
   // on the aztec snapshot reformatted all 41,191 lines around three changed
@@ -159,7 +181,39 @@ export async function selftest() {
        /recording\.contractRungs: undefined -> \[1 entry, \d+ B\]/.test(r.stdout));
     ck('THE CONTROL: the untraced transaction is not a subject',
        /1 traced transaction\(s\)/.test(r.stdout));
+    ck('the re-recorded row names the runtime\'s OWN revision, read from its stamp',
+       snap.transactions[0].recordedBy === STAMP
+         && snap.provenance.rerecordings[0].runtimeCommit === STAMP);
     await rm(d, { recursive: true, force: true });
+  }
+
+  // ── a runtime INSIDE another repository is not that repository ──────────
+  //
+  // `git rev-parse HEAD` in a directory that is not a repository walks up and answers, exit 0,
+  // with the HEAD of whatever repository encloses it. Here the enclosing one is a scratch
+  // repository with a commit of its own, so the wrong answer is a real commit id.
+  {
+    const outer = await mkdtemp(join(tmpdir(), 'rr-outer-'));
+    const outerHead = scratchRepo(outer);
+    const d = join(outer, 'runtime');
+    await arena(d, { stamp: null });
+    const stub = await stubDriver(d, 'write');
+    const r = await common(d, stub);
+    ck('a runtime with no stamp NESTED inside another repository is REFUSED, naming it',
+       r.code === 2 && /sits inside the repository/.test(r.stderr));
+    const snap = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
+    ck('…and the enclosing HEAD is reported nowhere, and nothing was installed',
+       /^[0-9a-f]{40}$/.test(outerHead) && !(r.stdout + r.stderr).includes(outerHead)
+         && snap.provenance.rerecordings === undefined);
+    await writeFile(join(d, '.runtime-commit'), `${STAMP}\n`);
+    const r2 = await common(d, stub);
+    const snap2 = JSON.parse(await readFile(join(d, 'snap', 'snapshot.json'), 'utf8'));
+    ck('…and with its stamp the same nested runtime re-records',
+       r2.code === 0);
+    ck('…under its STAMP, not the enclosing repository\'s HEAD',
+       snap2.transactions[0].recordedBy === STAMP && STAMP !== outerHead
+         && !r2.stdout.includes(outerHead));
+    await rm(outer, { recursive: true, force: true });
   }
 
   // ── a driver that writes nothing installs nothing ────────────────────────

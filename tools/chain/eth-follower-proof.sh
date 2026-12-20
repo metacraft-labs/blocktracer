@@ -184,8 +184,15 @@ if [ -z "$RECORDER_COMMIT" ]; then
   # DERIVED ONLY FROM THE CHECKOUT THAT HOLDS THE BINARY, and refused if that cannot be
   # established. `eth-capture.sh`'s header is the reason: the commit reaches every published
   # row's `runtimeCommit`, and a wrong one is worse than an absent one.
-  rec_dir="$(cd "$(dirname "$RECORDER")/../.." && pwd)"
-  RECORDER_COMMIT="$(git -C "$rec_dir" rev-parse HEAD 2>/dev/null)"
+  # ONLY WHEN THAT DIRECTORY IS ITS OWN REPOSITORY'S TOP LEVEL: in a directory that is not
+  # a repository, `git rev-parse HEAD` walks up and answers with the HEAD of whatever
+  # repository encloses it, exit 0 (the same rule as `lib/runtime-commit.mjs`).
+  rec_dir="$(cd "$(dirname "$RECORDER")/../.." && pwd -P)"
+  rec_top="$(GIT_TERMINAL_PROMPT=0 git -C "$rec_dir" rev-parse --show-toplevel 2>/dev/null)" || rec_top=""
+  if [ -n "$rec_top" ] && [ "$(cd "$rec_top" && pwd -P)" = "$rec_dir" ]; then
+    RECORDER_COMMIT="$(GIT_TERMINAL_PROMPT=0 git -C "$rec_dir" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" \
+      || RECORDER_COMMIT=""
+  fi
 fi
 if [ -z "$RECORDER_COMMIT" ]; then
   echo "REFUSING: --recorder-commit could not be derived from the recorder's checkout and" \

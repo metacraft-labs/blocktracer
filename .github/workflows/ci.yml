@@ -681,7 +681,7 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 302 assertions plus one per suite in `refusal-selftest.mjs`'s
+        # ING-3, 309 assertions plus one per suite in `refusal-selftest.mjs`'s
         # chain-selftest registry (that registry arm reads one count per suite),
         # so registering a suite does not edit this line. The reason it is
         # offline is the reason it exists. A 400-block mainnet backfill exited 0
@@ -1471,7 +1471,7 @@ jobs:
         run: node tools/chain/body-proxy-crosscheck-selftest.mjs
 
       - name: Does the re-record tool refuse what it cannot re-record?
-        # 26 assertions, offline, with a stub driver in place of the replay. The suite is a
+        # 31 assertions, offline, with a stub driver in place of the replay. The suite is a
         # module the tool imports, so it runs through the tool's own `--selftest`.
         run: node tools/chain/rerecord-snapshot.mjs --selftest
 
