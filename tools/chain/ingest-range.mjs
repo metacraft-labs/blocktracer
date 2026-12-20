@@ -117,6 +117,9 @@
 //                 history-l1-to-l2-pending: rows `l1-to-l2-message-unseedable`, GATED on a runtime
 //                 that tools/chain/runtime-capabilities.json lists as seeding L1-to-L2 messages;
 //                 on any other runtime they stay pending and nothing is replayed or written.
+//                 hydration-unconverged: follower rows
+//                 `runtime-refused` with class HydrationDidNotConverge, which an older runtime's
+//                 12-round hydration bound stopped; the current runtime's bound is 64.
 //   --limit       select only the first N rows (oldest first): the measured trial
 //   --max-load5   start a row only while the host's 5-minute load average is below L
 //                 (a shared host's co-tenant bound); a row in flight is never interrupted
@@ -1947,7 +1950,12 @@ if (!noPublish) {
     || lastVersion.ingestBinDigest !== nowVersion.ingestBinDigest
     || lastVersion.dirty || nowVersion.dirty;
   const doRefresh = flag('refresh') || (versionMoved && lastVersion !== null);
-  const pargs = ['--tree', treeDir, '--backend', backend, '--chain', chain];
+  // --merge-registry: the stored registry row is MERGED from this tree's (R1-R4), rather than
+  // the registry riding along as a skip-if-present object that never changes after its first
+  // write — which is how the served Aztec rows kept a trace schema no published trace was under.
+  const pargs = ['--tree', treeDir, '--backend', backend, '--chain', chain, '--merge-registry'];
+  // R2: the first publish of a chain into a store is a promotion, stated by its own flag.
+  if (flag('allow-new-chain')) pargs.push('--allow-new-chain');
   if (doRefresh) pargs.push('--refresh');
   report.refresh = { requested: doRefresh, reason: flag('refresh') ? 'explicit'
     : (lastVersion === null ? 'first publish into this store — nothing to supersede'

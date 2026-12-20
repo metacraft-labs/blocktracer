@@ -2222,6 +2222,19 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
     await rm(dir, { recursive: true, force: true });
   }
 
+  // THE ROWS AN OLDER HYDRATION BOUND STOPPED: picked by `hydration-unconverged` alone.
+  {
+    const hdnc = { txHash: '0x46', blockNumber: 89250, txIndexInBlock: 0, outcome: 'refused',
+      refusalReason: 'runtime-refused', refusal: 'HydrationDidNotConverge' };
+    const fp = Object.entries(S).filter(([, v]) => v.side === 'follower' && v.pick(hdnc)).map(([k]) => k);
+    ck('a runtime-refused HydrationDidNotConverge row is picked by hydration-unconverged and no other follower selection',
+       JSON.stringify(fp) === '["hydration-unconverged"]');
+    ck('…and hydration-unconverged picks no other runtime class, nor a traced row',
+       !S['hydration-unconverged'].pick({ ...hdnc, refusal: 'Error' })
+       && !S['hydration-unconverged'].pick({ ...hdnc, refusal: 'ModuleRefusedReplay' })
+       && !S['hydration-unconverged'].pick({ ...hdnc, outcome: 'replayed' }));
+  }
+
   // ── 4. `@4`, the producer half ────────────────────────────────────────────────────────
   const r4 = retiredValuesFor(SNAPSHOT_FORMAT);
   ck('L6: `@4` retires `not-first-in-block` in `outcome` and in `refusalReason`, citing '
@@ -2642,6 +2655,8 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //       file lists no runtime (1), the gate keeps rows pending and leaves ungated selections
 //       alone (1), a listed runtime opens it for that commit only (1), and ingest-range leaves
 //       them pending end to end (1). Both sides' lists include the member (existing arm).
+//   +2  `hydration-unconverged` picks a HydrationDidNotConverge row alone (1) and no other class or
+//       a traced row (1).
 // ── SettledTransactionNotFound is the NODE's answer, not a permanence ────────────────────────
 // The runtime class alone used to publish `body-unavailable` (PERMANENT) with the store never
 // asked; the served generations carried 48 such rows and the store served all 48.
@@ -2689,7 +2704,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   await rm(dir, { recursive: true, force: true });
 }
 
-expectCount(331);
+expectCount(333);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);
