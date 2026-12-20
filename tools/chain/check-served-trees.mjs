@@ -48,13 +48,20 @@
 //     in either tree, and the origin's `d/<chain>/current.json` for every chain
 //     checked, is readable and is a JSON object. Which bundle a pointer may name is
 //     not judged here.
+//  6. A WITHHELD EXECUTION SHOWS NO SOURCE (`executedClassDisplayCheck`). Every
+//     served transaction-facts object `d/<chain>/tx/<shard>/<tx>.json` parses. When
+//     its facts withhold source — `native.replay.sourceWithheld` set, or any
+//     `native.replay.artifacts[].bindingRefusal` set — then in the same tree no
+//     trace of that tx (its manifest's `chain` and `tx`) names a source bundle,
+//     serves positions or claims source level, the facts claim no source level,
+//     no refused class's `src/<chain>/<class>/current.json` names a bundle, and none
+//     of those objects carries `debug_symbols` or `file_map`. A `bindingRefusal`
+//     without `sourceWithheld` fails on its own: the two must agree.
 //
-// THE EXTENSION POINT. The full form of this check also judges every container
-// against the current per-class source-display decision. That judgement needs data
-// this tree does not publish yet. It belongs in `CONTAINER_CHECKS` below (one entry
-// per judgement over a decoded container) and `PER_CLASS_CHECKS` (one entry per
-// judgement over the walked trees); the command line does not change when they are
-// added.
+// THE EXTENSION POINT. Further per-class judgements belong in `CONTAINER_CHECKS`
+// below (one entry per judgement over a decoded container) and `PER_CLASS_CHECKS`
+// (one entry per judgement over the walked trees); the command line does not change
+// when they are added.
 //
 // THE CACHE. A container's verdict is cached under the sha256 of its stored bytes
 // and the checker version (the helper's sources, the pinned library's path and the
@@ -322,12 +329,131 @@ export function upstreamExcuse({ root, label, rel, names, allow, facts }) {
  */
 export const CONTAINER_CHECKS = [privatePathCheck];
 
+/** Whether a withholding field is set: present, and neither `false` nor `null`. */
+const isSet = (v) => v !== undefined && v !== null && v !== false;
+
+/** The first key path at which `json` carries one of `keys`, at any depth, or ''. */
+function deepKey(json, keys, at = '') {
+  if (!json || typeof json !== 'object') return '';
+  for (const [k, v] of Object.entries(json)) {
+    const here = Array.isArray(json) ? `${at}[${k}]` : (at ? `${at}.${k}` : k);
+    if (!Array.isArray(json) && keys.includes(k)) return here;
+    const below = deepKey(v, keys, here);
+    if (below) return below;
+  }
+  return '';
+}
+const DEBUG_KEYS = ['debug_symbols', 'file_map'];
+
 /**
- * Judgements over the walked trees that depend on the per-class source-display
- * decision. Empty in this form of the check; each entry is
- * `({ site, live, chains, walk, fail }) => void` and is run after the checks above.
+ * Check 6: a served transaction whose facts withhold source shows none. The facts
+ * object is `d/<chain>/tx/<shard>/<tx>.json`; the withholding fields are
+ * `native.replay.sourceWithheld` and `native.replay.artifacts[].bindingRefusal`
+ * (any value but absent, `false` or `null` sets them). For such a transaction, in
+ * the tree that serves the facts:
+ *
+ *  - a `bindingRefusal` without `sourceWithheld` fails (the two must agree);
+ *  - `native.replay.sourceLevel` set fails (a source-level claim);
+ *  - every trace whose `manifest.json` states that `chain` and `tx`: a non-empty
+ *    `sourceBundles` fails; `execution.sourceLevel` set fails; a `positions.json`
+ *    that does not state `positioned: 0` with no `paths` fails;
+ *  - each refused class's pointer `src/<chain>/<contractClassId>/current.json`
+ *    naming a bundle (`bundle` or `sourceBundleId`) fails;
+ *  - the facts, those manifests and positions, and every bundle file named above
+ *    that the tree holds: a `debug_symbols` or `file_map` key at any depth fails.
+ *
+ * An unparsable facts object fails, since whether it withholds cannot be read.
  */
-export const PER_CLASS_CHECKS = [];
+export function executedClassDisplayCheck({ roots, walk, fail }) {
+  // Every trace, by the (tree, chain, tx) its manifest states.
+  const traces = new Map();
+  for (const [dir, labels] of walk.traceDirs) {
+    for (const label of labels) {
+      const m = readJsonObject(join(roots.get(label), dir, 'manifest.json'));
+      if (!m.ok || typeof m.json.chain !== 'string' || typeof m.json.tx !== 'string') continue;
+      const k = factsKey(label, m.json.chain, m.json.tx);
+      if (!traces.has(k)) traces.set(k, []);
+      traces.get(k).push({ dir, manifest: m.json });
+    }
+  }
+  for (const [key, rels] of walk.txFacts) {
+    const [label, chain, tx] = key.split('\0');
+    const root = roots.get(label);
+    for (const rel of rels) {
+      const object = `${label}:${rel}`;
+      const f = readJsonObject(join(root, rel));
+      if (!f.ok) {
+        fail('executed-class', object, `${f.why}, so whether it withholds the transaction's source cannot be read`);
+        continue;
+      }
+      const replay = f.json.native?.replay;
+      if (!replay || typeof replay !== 'object') continue;
+      const arts = Array.isArray(replay.artifacts) ? replay.artifacts : [];
+      const refusedAt = arts.flatMap((a, i) => (a && typeof a === 'object' && isSet(a.bindingRefusal) ? [i] : []));
+      const withheld = isSet(replay.sourceWithheld);
+      if (!withheld && refusedAt.length === 0) continue;
+      const why = withheld ? 'native.replay.sourceWithheld is set'
+        : `native.replay.artifacts[${refusedAt[0]}].bindingRefusal is set`;
+      if (!withheld) {
+        fail('executed-class', object, `native.replay.artifacts[${refusedAt.join(', ')}].bindingRefusal is set `
+          + 'and native.replay.sourceWithheld is not');
+      }
+      if (isSet(replay.sourceLevel)) fail('executed-class', object, `claims native.replay.sourceLevel while ${why}`);
+      const debugIn = (label2, rel2, json) => {
+        const k = deepKey(json, DEBUG_KEYS);
+        if (k) fail('executed-class', `${label2}:${rel2}`, `carries ${k} for a transaction whose facts withhold source (${object}: ${why})`);
+      };
+      debugIn(label, rel, f.json);
+      const bundleFile = (bundleRel) => {
+        // Only a path inside the tree: no absolute path, no `..` segment.
+        if (typeof bundleRel !== 'string' || bundleRel.startsWith('/') || bundleRel.split('/').includes('..')) return;
+        if (!existsSync(join(root, bundleRel))) return;
+        const b = readJsonObject(join(root, bundleRel));
+        if (b.ok) debugIn(label, bundleRel, b.json);
+      };
+      const mine = traces.get(key) ?? traces.get(factsKey(label, chain, tx.toLowerCase())) ?? [];
+      for (const { dir, manifest } of mine) {
+        const at = `${label}:${dir}/manifest.json`;
+        const sb = manifest.sourceBundles;
+        if (sb && typeof sb === 'object' && Object.keys(sb).length > 0) {
+          fail('executed-class', at, `names ${Object.keys(sb).length} source bundle(s) for a transaction whose facts withhold source (${why})`);
+          for (const [codeHash, id] of Object.entries(sb)) {
+            if (typeof id === 'string') bundleFile(`src/${chain}/${codeHash}/${id.slice(id.indexOf(':') + 1)}.json`);
+          }
+        }
+        if (isSet(manifest.execution?.sourceLevel)) {
+          fail('executed-class', at, `claims execution.sourceLevel for a transaction whose facts withhold source (${why})`);
+        }
+        debugIn(label, `${dir}/manifest.json`, manifest);
+        const pos = join(root, dir, 'positions.json');
+        if (existsSync(pos)) {
+          const p = readJsonObject(pos);
+          const none = p.ok && p.json.positioned === 0 && (!Array.isArray(p.json.paths) || p.json.paths.length === 0);
+          if (!none) fail('executed-class', `${label}:${dir}/positions.json`, `serves source positions for a transaction whose facts withhold source (${why})`);
+          if (p.ok) debugIn(label, `${dir}/positions.json`, p.json);
+        }
+      }
+      for (const i of refusedAt) {
+        const cls = arts[i].contractClassId;
+        if (typeof cls !== 'string' || !cls || cls.includes('/')) continue;
+        const ptrRel = `src/${chain}/${cls}/current.json`;
+        if (!existsSync(join(root, ptrRel))) continue;
+        const ptr = readJsonObject(join(root, ptrRel));
+        if (!ptr.ok) continue;   // check 5 reports an unparsable pointer
+        if (isSet(ptr.json.bundle) || isSet(ptr.json.sourceBundleId)) {
+          fail('executed-class', `${label}:${ptrRel}`, `names a source bundle for a class whose binding the transaction refuses (${object})`);
+        }
+        bundleFile(ptr.json.bundle);
+      }
+    }
+  }
+}
+
+/**
+ * Judgements over the walked trees, run after the checks above; each entry is
+ * `({ roots, site, live, chains, walk, fail }) => void`.
+ */
+export const PER_CLASS_CHECKS = [executedClassDisplayCheck];
 
 /**
  * A reader over an origin: an `https://…` base or a local directory. Each answer is
@@ -720,8 +846,8 @@ export async function main(argv = process.argv.slice(2),
     stats = scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx: { patterns: pats.patterns, allow }, fail, log });
   }
 
-  // The per-class judgements (none in this form; see PER_CLASS_CHECKS).
-  for (const check of PER_CLASS_CHECKS) check({ site: o.site, live: o.live, chains, walk, fail });
+  // 6. The per-class judgements (PER_CLASS_CHECKS).
+  for (const check of PER_CLASS_CHECKS) check({ roots, site: o.site, live: o.live, chains, walk, fail });
 
   const peakKiB = process.resourceUsage().maxRSS;
   log(`check-served-trees: ${pats.patterns.length} private-path patterns (sha256 ${pats.digest.slice(0, 16)}), `

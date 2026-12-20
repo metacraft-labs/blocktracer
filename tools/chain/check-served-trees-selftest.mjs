@@ -30,7 +30,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { brotliCompressSync, gunzipSync } from 'node:zlib';
 import {
   main, resolveHelper, loadPatterns, nonPortable, privatePathCheck, PATTERNS_FILE, PATTERNS_FORMAT,
-  loadAllowlist, ALLOWLIST_FILE, ALLOWLIST_FORMAT,
+  loadAllowlist, ALLOWLIST_FILE, ALLOWLIST_FORMAT, PER_CLASS_CHECKS, executedClassDisplayCheck,
 } from './check-served-trees.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -210,6 +210,32 @@ const upFacts = (replayOver = {}) => ({ chain: 'chain-a', id: { kind: 'hash', ha
 put(site, `${UP_DIR}/trace.ct`, C.upstream);
 put(site, `${UP_DIR}/manifest.json`, { schema: 1, chain: 'chain-a', tx: UP_TX, container: { file: 'trace.ct' } });
 put(site, UP_FACTS, upFacts());
+// A transaction whose facts withhold its source (check 6), served with nothing that
+// shows source: its trace directory holds a manifest that names no bundle and
+// claims no source level and a positions.json that positions nothing, and the
+// refused class's pointer names no bundle. The control PASSES on it.
+const W_DIR = 't/wh/ld/withheldtrace';
+const W_TX = `0x${'ef'.repeat(32)}`;
+const W_FACTS = `d/chain-a/tx/efef/${W_TX}.json`;
+const W_CLASS = `0x${'56'.repeat(32)}`;
+const W_PTR = `src/chain-a/${W_CLASS}/current.json`;
+const W_BUNDLE_ID = 'sha1:0123456789abcdef0123456789abcdef01234567';
+const W_BUNDLE = `src/chain-a/${W_CLASS}/0123456789abcdef0123456789abcdef01234567.json`;
+const wFacts = (replayOver = {}, artOver = {}) => ({ chain: 'chain-a', id: { kind: 'hash', hash: W_TX },
+  native: { replay: {
+    sourceWithheld: true,
+    sourceLevel: false,
+    contractRungs: [{ address: '0x05', rung: 3, positioned: 0 }],
+    artifacts: [{ address: '0x05', contractClassId: W_CLASS, resolved: true, origin: 'npm:example-package@1.0.0 Example',
+      bindingRefusal: 'debug-conflict', ...artOver }],
+    ...replayOver,
+  } } });
+const wManifest = (over = {}) => ({ schema: 1, chain: 'chain-a', tx: W_TX, container: { file: 'trace.ct' },
+  sourceBundles: {}, execution: { steps: 3, sourceLevel: false }, ...over });
+put(site, W_FACTS, wFacts());
+put(site, `${W_DIR}/manifest.json`, wManifest());
+put(site, `${W_DIR}/positions.json`, { schema: 'avm-source-positions/1', tx: W_TX, steps: 3, positioned: 0, paths: [] });
+put(site, W_PTR, { chain: 'chain-a', codeHash: W_CLASS, withheld: true });
 // A container no manifest names, in both trees: it is scanned like any other.
 put(site, 'extra/orphan.ct', C.two);
 put(live, 't/99/99/9999orphan/trace.ct', C.two);
@@ -632,6 +658,98 @@ const MUTANTS = [
     } finally {
       rmSync(file, { force: true });
     }
+  }
+}
+
+// ── 6. A withheld execution shows no source ──────────────────────────────────
+const wPut = (tree, rel, body) => (t) => put(tree, t(join(tree, rel)) && rel, body);
+const W_ARMS = [
+  { name: 'the trace manifest names a source bundle', mutate: wPut(site, `${W_DIR}/manifest.json`,
+    wManifest({ sourceBundles: { [W_CLASS]: W_BUNDLE_ID } })),
+  needle: `[executed-class] upload:${W_DIR}/manifest.json: names 1 source bundle(s)` },
+  { name: 'positions served', mutate: wPut(site, `${W_DIR}/positions.json`,
+    { schema: 'avm-source-positions/1', tx: W_TX, steps: 3, positioned: 2, paths: ['contracts/example/src/main.nr'] }),
+  needle: `[executed-class] upload:${W_DIR}/positions.json: serves source positions` },
+  { name: 'a positions.json that does not parse', mutate: wPut(site, `${W_DIR}/positions.json`, '{"positioned": '),
+    needle: `[executed-class] upload:${W_DIR}/positions.json: serves source positions` },
+  { name: 'the manifest claims source level', mutate: wPut(site, `${W_DIR}/manifest.json`,
+    wManifest({ execution: { steps: 3, sourceLevel: true } })), needle: 'claims execution.sourceLevel' },
+  { name: 'the facts claim source level', mutate: wPut(site, W_FACTS, wFacts({ sourceLevel: true })),
+    needle: `[executed-class] upload:${W_FACTS}: claims native.replay.sourceLevel` },
+  { name: 'a named bundle carries debug_symbols', mutate: (t) => {
+    wPut(site, `${W_DIR}/manifest.json`, wManifest({ sourceBundles: { [W_CLASS]: W_BUNDLE_ID } }))(t);
+    wPut(site, W_BUNDLE, { schema: 1, codeHash: W_CLASS, sources: [], debug: { debug_symbols: 'x' } })(t);
+  }, needle: `[executed-class] upload:${W_BUNDLE}: carries debug.debug_symbols` },
+  { name: 'the manifest carries file_map', mutate: wPut(site, `${W_DIR}/manifest.json`,
+    wManifest({ debug: { file_map: { 0: { path: 'src/main.nr' } } } })),
+  needle: `[executed-class] upload:${W_DIR}/manifest.json: carries debug.file_map` },
+  { name: 'the refused class\'s pointer names a bundle', mutate: wPut(site, W_PTR,
+    { chain: 'chain-a', codeHash: W_CLASS, sourceBundleId: W_BUNDLE_ID, bundle: W_BUNDLE }),
+  needle: `[executed-class] upload:${W_PTR}: names a source bundle for a class whose binding the transaction refuses` },
+  { name: 'a bindingRefusal without sourceWithheld', mutate: wPut(site, W_FACTS, wFacts({ sourceWithheld: undefined })),
+    needle: 'bindingRefusal is set and native.replay.sourceWithheld is not' },
+  { name: 'sourceWithheld alone, with a bundle named', mutate: (t) => {
+    wPut(site, W_FACTS, wFacts({}, { bindingRefusal: null }))(t);
+    wPut(site, `${W_DIR}/manifest.json`, wManifest({ sourceBundles: { [W_CLASS]: W_BUNDLE_ID } }))(t);
+  }, needle: 'names 1 source bundle(s) for a transaction whose facts withhold source (native.replay.sourceWithheld is set)' },
+  { name: 'facts that do not parse', mutate: wPut(site, W_FACTS, '{"native": {"replay": '),
+    needle: `[executed-class] upload:${W_FACTS}: does not parse as JSON` },
+  { name: 'the same in the LIVE copy', mutate: (t) => {
+    wPut(live, W_FACTS, wFacts())(t);
+    // Its own trace address, so the unchanged-trace check has nothing to compare.
+    wPut(live, 't/wl/ld/withheldlive/manifest.json', wManifest({ sourceBundles: { [W_CLASS]: W_BUNDLE_ID } }))(t);
+  }, needle: '[executed-class] live:t/wl/ld/withheldlive/manifest.json: names 1 source bundle(s)' },
+];
+for (const a of W_ARMS) await arm(`withheld: ${a.name}`, a.mutate, fails(a.needle));
+// Controls: the same objects served for a transaction whose facts do NOT withhold
+// (the fields absent, false or null) PASS, so the arms above fail on the fields.
+const showsSource = (t) => {
+  wPut(site, `${W_DIR}/manifest.json`, wManifest({ sourceBundles: { [W_CLASS]: W_BUNDLE_ID }, execution: { steps: 3, sourceLevel: true } }))(t);
+  wPut(site, `${W_DIR}/positions.json`, { schema: 'avm-source-positions/1', tx: W_TX, steps: 3, positioned: 2, paths: ['src/main.nr'] })(t);
+  wPut(site, W_PTR, { chain: 'chain-a', codeHash: W_CLASS, sourceBundleId: W_BUNDLE_ID, bundle: W_BUNDLE })(t);
+};
+const passes = (r, name) => {
+  if (r.code !== 0) console.log(r.out);
+  ok(r.code === 0 && !r.out.includes('[executed-class]'), `${name}: PASSES`);
+};
+await arm('withheld control: the withheld transaction serving no source', () => {}, passes);
+for (const [what, replay, art] of [
+  ['absent', { sourceWithheld: undefined, sourceLevel: true }, { bindingRefusal: undefined }],
+  ['false / null', { sourceWithheld: false, sourceLevel: true }, { bindingRefusal: null }],
+]) {
+  await arm(`withheld control: the fields ${what}, with source shown`, (t) => {
+    wPut(site, W_FACTS, wFacts(replay, art))(t);
+    showsSource(t);
+  }, passes);
+}
+// THE MUTATIONS: without the check, every arm above passes; with the agreement rule
+// removed from the source, the refusal-without-withheld arm passes.
+{
+  const at = PER_CLASS_CHECKS.indexOf(executedClassDisplayCheck);
+  ok(at >= 0, 'check 6 is registered in PER_CLASS_CHECKS');
+  PER_CLASS_CHECKS.splice(at, 1);
+  try {
+    for (const a of W_ARMS) {
+      await arm(`mutation "check 6 removed": ${a.name}`, a.mutate, (r, name) => {
+        ok(r.code === 0, `${name}: the planted defect PASSES without the check (its arm goes red)`);
+      });
+    }
+  } finally {
+    PER_CLASS_CHECKS.splice(at, 0, executedClassDisplayCheck);
+  }
+  const src = readFileSync(join(HERE, 'check-served-trees.mjs'), 'utf8');
+  const from = '      if (!withheld) {\n        fail(\'executed-class\', object, `native.replay.artifacts[';
+  ok(src.split(from).length === 2, 'mutation "agreement rule removed": its target occurs once in the check');
+  const file = join(HERE, `.check-served-trees-mutant-${process.pid}.mjs`);
+  writeFileSync(file, src.replace(from, from.replace('if (!withheld)', 'if (false)')));
+  try {
+    const mutant = await import(`${pathToFileURL(file).href}?${Date.now()}`);
+    const a = W_ARMS.find((x) => x.name === 'a bindingRefusal without sourceWithheld');
+    await arm('mutation "agreement rule removed": a bindingRefusal without sourceWithheld', a.mutate, (r, name) => {
+      ok(r.code === 0, `${name}: the planted defect PASSES under the mutant (its arm goes red)`);
+    }, std, { run: mutant.main, cache: join(WORK, 'cache-mutant') });
+  } finally {
+    rmSync(file, { force: true });
   }
 }
 
