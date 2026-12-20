@@ -241,21 +241,17 @@ proc readIfPresent(v: Validator, rel: string): JsonNode =
 proc classWhyNot(v: var Validator, chain, codeHash: string): string =
   ## THE PUBLISHED CLASS DECISION (Static-Site-Architecture.md §2.1a): `""` when the
   ## class's `/src` pointer exists and names a bundle that states an admissible
-  ## binding and pin (`source_display.pointerWhyNot`), otherwise why its source is
-  ## shown at the bytecode level. Decided from the pointer and the bundle alone,
-  ## never from a transaction object. Outside the rule's scope every class is shown.
+  ## binding and pin, otherwise why its source is shown at the bytecode level.
+  ## Decided by `source_display.admissionOf`, the function every reader of a pointer
+  ## uses, from the pointer and the bundle alone, never from a transaction object.
+  ## Outside the rule's scope every class is shown. A pointer `admissionOf` refuses
+  ## is reported by `checkEveryPublishedBundle`, and withholds the class here.
   if not v.chainInScope(chain): return ""
   let key = chain & "/" & codeHash
   if key in v.classWhyNotCache: return v.classWhyNotCache[key]
-  let pointer = v.readIfPresent("src" / chain / codeHash / "current.json")
-  var bundle: JsonNode = nil
-  if pointer != nil and pointer.kind == JObject:
-    var rel = pointer{"bundle"}.getStr
-    let id = pointer{"sourceBundleId"}.getStr
-    if rel.len == 0 and id.len > 0:
-      rel = "src" / chain / codeHash / id[id.find(':') + 1 .. ^1] & ".json"
-    if rel.len > 0: bundle = v.readIfPresent(rel)
-  result = pointerWhyNot(pointer, bundle, codeHash, chain in v.syntheticChains)
+  let a = admissionOf(chain, codeHash, true, chain in v.syntheticChains,
+                      fileReader([v.root]))
+  result = (if a.admitted: "" elif a.error.len > 0: a.error else: a.why)
   v.classWhyNotCache[key] = result
 
 proc publishedDecisionId(v: var Validator, chain: string,
@@ -398,15 +394,20 @@ proc checkEveryPublishedBundle(v: var Validator) =
           # display decision of every transaction that ran the class
           # (Trace-Artifacts.md §2.1a), not only through a manifest, so a dangling
           # one is a finding wherever it is.
+          #
+          # AND EVERY POINTER IS ONE A READER CAN ACT ON (`readSourcePointer`): a
+          # withdrawal, or one bundle named by both its id and its path. Any other
+          # pointer is refused by name, wherever it is, because every reader takes
+          # it as admitting nothing and the ingest refuses to address a trace by it.
           let cur = v.loadJson(rel)
-          if cur == nil or cur.kind != JObject: continue
-          var bundleRel = cur{"bundle"}.getStr
-          let id = cur{"sourceBundleId"}.getStr
-          if bundleRel.len == 0 and id.len > 0:
-            bundleRel = "src" / chain / extractFilename(classDir.path) /
-                        id[id.find(':') + 1 .. ^1] & ".json"
-          if bundleRel.len > 0 and not fileExists(v.root / bundleRel):
-            v.err(rel, "pointer references a missing bundle: " & bundleRel)
+          if cur == nil: continue
+          let p = readSourcePointer(cur, chain, extractFilename(classDir.path))
+          case p.kind
+          of pkRefused: v.err(rel, p.why)
+          of pkNames:
+            if not fileExists(v.root / p.bundle):
+              v.err(rel, "pointer references a missing bundle: " & p.bundle)
+          of pkWithheld, pkAbsent: discard
           continue
         let bundle = v.loadJson(rel)
         if bundle == nil: continue
@@ -437,10 +438,17 @@ proc checkSourceBundles(v: var Validator, mrel, chain: string, m: JsonNode,
       v.err(mrel, "sourceBundles names code hash '" & codeHash &
             "' with no published " & curRel)
       continue
-    let bundleRel = cur{"bundle"}.getStr
-    if bundleRel.len == 0:
-      v.err(curRel, "missing required field 'bundle'")
+    let p = readSourcePointer(cur, chain, codeHash)
+    case p.kind
+    of pkNames: discard
+    of pkWithheld:
+      v.err(mrel, "sourceBundles names code hash '" & codeHash & "', and its " &
+            curRel & " withdraws that class")
       continue
+    of pkRefused, pkAbsent:
+      # Reported by name by `checkEveryPublishedBundle`.
+      continue
+    let bundleRel = p.bundle
     let bundle = v.loadJson(bundleRel)
     if bundle == nil:
       v.err(curRel, "pointer references a missing bundle: " & bundleRel)

@@ -534,15 +534,28 @@ proc writeSourceBundle(cfg: IngestConfig, chain, codeHash, provider, language: s
   # reaching the bundle through a manifest's `sourceBundles` has no pointer to
   # read, so it reconstructs this path from the id alone and may not assume any
   # further shortening (blocktracer_client/paths.nim `shortBundleHash`).
-  let short = bundleId[bundleId.find(':') + 1 .. ^1]
-  let dir = "src" / chain / codeHash
-  let rel = dir / short & ".json"
+  # The pointer names the bundle by its id AND by this path, and a reader admits it
+  # only when the two are one bundle (`source_display.readSourcePointer`), so both
+  # are built by the function that reader checks them with.
+  let rel = sourceBundleObjectPath(chain, codeHash, bundleId)
   cfg.writeJson(rel, bundle)
   # Only `current.json` ever moves; bundle objects are immutable (§5).
-  cfg.writeJson(dir / "current.json",
+  cfg.writeJson(sourcePointerPath(chain, codeHash),
     %*{"chain": chain, "codeHash": codeHash, "sourceBundleId": bundleId,
        "bundle": rel})
   bundleId
+
+proc writeSourceWithdrawal(cfg: IngestConfig, chain, codeHash: string) =
+  ## Publish the pointer that withdraws a class this run shows at the bytecode level
+  ## (`source_display.withdrawalPointer`; docs/data-contract.md, "A source pointer").
+  ##
+  ## A published object is never deleted, so a pointer an earlier run wrote for the
+  ## class, in a delta's base or in an older full generation, stays in the store and
+  ## would go on admitting it. Writing this pointer is what replaces it: every reader
+  ## takes it as "not admitted" (`source_display.admissionOf`). It is written for
+  ## every class the run withholds, not only for one an older pointer is known to
+  ## admit, because a full generation cannot see what the store already holds.
+  cfg.writeJson(sourcePointerPath(chain, codeHash), withdrawalPointer(chain, codeHash))
 
 proc publishedDecisionId(cfg: IngestConfig, chain: string,
                          edges: openArray[CodeEdge], judged: bool): string =
@@ -1978,6 +1991,11 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # edges it was computed from, so the decision can be checked again once every
   # transaction's pointers are written (after the loop below).
   var decisionOfTrace: seq[tuple[tx: string, edges: seq[CodeEdge], id: string]]
+  # THE CLASSES THIS RUN HAS PUBLISHED AN ADMITTING POINTER FOR. A later transaction
+  # that withholds one of them does not withdraw it: the class has one pointer, and
+  # the check after the loop refuses a trace addressed under a decision the final
+  # pointers no longer give.
+  var admittedThisRun = initTable[string, bool]()
   # Delta mode's view of what the base generation lists, and the per-epoch
   # transaction states the loop below collects (M1/M2; see `IngestConfig.baseDir`).
   let baseShards = cfg.baseListing(chain)
@@ -3148,7 +3166,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       #
       #   * `recording.sourceLevel` FALSE — every step in this container is a
       #     bare program counter, or at least one contract's was. `sourceBundles`
-      #     stays empty, nothing is written under `/src`, and the debugger's
+      #     stays empty, no bundle is written under `/src` (where the rule judges
+      #     the transaction, each class it withholds gets a withdrawal), and the debugger's
       #     source pane stays on `srcUnverified`, "Stepping continues at
       #     instruction level". That is still the answer for every contract with
       #     no published or provable artifact, which is most of them.
@@ -3173,6 +3192,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # bundle offered was withheld, the positions are not published either, and the
       # recording is shown at the bytecode level.
       var withheldBundles = 0
+      # …and the classes whose bundle that was, for the withdrawal below.
+      var withheldBundleClasses: seq[string]
       # THE TEXT OF EVERY FILE OF EVERY BUNDLE ACTUALLY PUBLISHED, by path. A step of
       # the position stream keeps its position only when it names one of these files
       # and lies inside it; every other step is published unpositioned, so no
@@ -3377,12 +3398,14 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
             "agreeingDistributors": agreeing}
           # THE CLASS DECISION (`shownClass`, made once above from the class's
           # records). A class that may not be shown publishes no bundle: it keeps its
-          # bytecode-level view and nothing under `/src` names it. Checked after the
+          # bytecode-level view, and its `/src` pointer is a withdrawal that names no
+          # bundle (written before the display decision below). Checked after the
           # refusals above, so a malformed bundle is still refused by name, and
           # before its language is collected, so the manifest names only the
           # languages of the bundles it points at.
           if not shownClass(codeHash):
             inc withheldBundles
+            withheldBundleClasses.add codeHash
             continue
           # PER FILE, WHERE THE CAPTURE CARRIES REBUILD RECORDS: a text file is published
           # only when a record states its digest; a bundle left with none is withheld.
@@ -3393,6 +3416,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
             files = admitted
             if files.len == 0:
               inc withheldBundles
+              withheldBundleClasses.add codeHash
               continue
           # THE BINDING AND PIN THIS BUNDLE WAS ADMITTED ON, published with it so the
           # validator judges the published object on its own terms (§4.4 "The
@@ -3424,6 +3448,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
             bundleLanguages.add bundleLang
           bundles[codeHash] = %cfg.writeSourceBundle(
             chain, codeHash, b{"origin"}.getStr, bundleLang, files, attestation)
+          admittedThisRun[codeHash] = true
 
       # ---- THE DISPLAY DECISION, AND FROM IT THE ARTIFACT'S ADDRESS ----------
       #
@@ -3440,6 +3465,20 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # and pointers are written. The publisher uploads every `/t/` object before
       # any `/src` pointer (`publisher.rankOf`), so a pointer never names a
       # decision whose trace objects are not yet there.
+      #
+      # A CLASS THIS TRANSACTION WITHHOLDS IS WITHDRAWN FIRST, so the decision read
+      # below, and every reader's, does not take an older run's pointer for it. Where
+      # the rule judges the transaction, that is every class it ran that is not shown
+      # (`shownClass`), or whose bundle was withheld above, and for which this run
+      # published no admitting pointer. A class that is shown and whose bundle the
+      # capture does not carry keeps whatever pointer the tree already holds.
+      if txInScope:
+        for e in codeEdges:
+          let cls = e.codeHash
+          if cls.len == 0 or bundles.hasKey(cls) or admittedThisRun.hasKey(cls):
+            continue
+          if not shownClass(cls) or cls in withheldBundleClasses:
+            cfg.writeSourceWithdrawal(chain, cls)
       let displayDecisionId = cfg.publishedDecisionId(chain, codeEdges,
                                                       captureInScope)
       decisionOfTrace.add (tx: txHash, edges: codeEdges, id: displayDecisionId)

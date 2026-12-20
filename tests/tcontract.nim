@@ -871,8 +871,12 @@ suite "M5b — malformed trees fail conformance":
     for p in walkDirRec(d / "src"):
       if p.endsWith("current.json"): cp = p; break
     check cp.len > 0
+    # The pointer still names one bundle by both its id and its path (a pointer whose
+    # two names disagree is refused for that instead), and that bundle is absent.
     var n = parseFile(cp)
-    n["bundle"] = %("src/" & DemoChain & "/nope/deadbeef.json")
+    let codeHash = cp.parentDir.extractFilename
+    n["sourceBundleId"] = %("sha1:" & "deadbeef".repeat(5))
+    n["bundle"] = %("src/" & DemoChain & "/" & codeHash & "/" & "deadbeef".repeat(5) & ".json")
     writeFile(cp, n.pretty & "\n")
     let errs = validateTree(d)
     check errs.len > 0

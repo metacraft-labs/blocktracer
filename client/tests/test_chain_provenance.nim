@@ -5811,5 +5811,52 @@ suite "21 — the source pane reads the class decision":
     ck "FeeJuice::public_dispatch" notin frames
     ck BytecodeFrameName in frames
 
+  test "a later full generation that withholds the class withdraws it from the pane":
+    # A published object is never deleted, so the first generation's pointer is still
+    # in the tree; the second generation, from the capture as committed (no binding),
+    # replaces it with a withdrawal.
+    let outDir = gateTree("full-withdraw", bound = true)
+    defer: removeDir outDir
+    ck noirDocuments(outDir) > 0
+    discard ingestSnapshot(IngestConfig(outDir: outDir, generation: "2",
+                                        snapshotDir: chainFixtures / GateChain))
+    ck noirDocuments(outDir) == 0
+    ck "FeeJuice::public_dispatch" notin gateFrameNames(outDir)
+    ck gateBadge(outDir) == "Bytecode only"
+
+  test "a delta that withholds the class its base admits withdraws it from the pane":
+    let served = gateTree("delta-withdraw", bound = true)
+    let delta = getTempDir() / "bt-gate-out-delta-withdraw-delta"
+    removeDir delta
+    defer:
+      removeDir served
+      removeDir delta
+    discard ingestSnapshot(IngestConfig(outDir: delta, baseDir: served, generation: "2",
+                                        snapshotDir: chainFixtures / GateChain))
+    # The delta published over its base, as the caller merges them.
+    for p in walkDirRec(delta):
+      let rel = relativePath(p, delta)
+      createDir parentDir(served / rel)
+      copyFile(p, served / rel)
+    ck noirDocuments(served) == 0
+    ck "FeeJuice::public_dispatch" notin gateFrameNames(served)
+    ck gateBadge(served) == "Bytecode only"
+
+  test "a pointer that does not name one bundle by both its id and its path shows no source":
+    for (tag, edit) in [
+        ("noid", proc (cur: JsonNode) = cur.delete("sourceBundleId")),
+        ("nopath", proc (cur: JsonNode) = cur.delete("bundle")),
+        ("two", proc (cur: JsonNode) =
+           cur["bundle"] = %("src/" & GateChain & "/" & GateClass & "/" &
+                             repeat("0", 40) & ".json"))]:
+      let outDir = gateTree("pointer-" & tag, bound = true)
+      defer: removeDir outDir
+      let p = outDir / "src" / GateChain / GateClass / "current.json"
+      var cur = parseJson(readFile(p))
+      edit(cur)
+      writeFile(p, cur.pretty & "\n")
+      ck noirDocuments(outDir) == 0
+      ck gateBadge(outDir) == "Bytecode only"
+
   test "assertion count":
-    expectCount(3 + 3 + 2 + 3 + 5 + 2)
+    expectCount(3 + 3 + 2 + 3 + 5 + 2 + 4 + 3 + 3 * 2)

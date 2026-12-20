@@ -401,12 +401,12 @@ proc writeSourceBundle(cfg: DemoConfig, codeHash: string,
   # read, so it reconstructs this path from the id alone and may not assume any
   # further shortening (blocktracer_client/paths.nim `shortBundleHash`).
   # Truncating here would publish a bundle only the pointer route could find.
-  let short = bundleId[bundleId.find(':') + 1 .. ^1]
-  let dir = "src" / chain / codeHash
-  let rel = dir / short & ".json"
+  # The pointer names it by that id and by this path, and a reader admits it only
+  # when the two are one bundle (`source_display.readSourcePointer`).
+  let rel = sourceBundleObjectPath(chain, codeHash, bundleId)
   cfg.writeJson(rel, bundle)
   # Only `current.json` ever moves; bundle objects are immutable (§5).
-  cfg.writeJson(dir / "current.json",
+  cfg.writeJson(sourcePointerPath(chain, codeHash),
     %*{"chain": chain, "codeHash": codeHash, "sourceBundleId": bundleId,
        "bundle": rel})
   bundleId

@@ -590,11 +590,14 @@ proc publishedBundleBinding*(bundle: JsonNode): ClassBinding =
 #
 # Static-Site-Architecture.md §2.1a and Source-Resolution.md §4.4: whether a class's
 # source may be shown is interpretation, and lives where interpretation lives. The
-# ingest publishes `/src/<chain>/<class>/current.json` only for a class it admits,
-# and the bundle that pointer names carries the `binding` and `pin` the decision was
-# made from. Every reader of a published tree — the validator, the client and the
-# SDK — decides from those two objects alone, with `pointerWhyNot`. A transaction
-# object carries no display decision.
+# ingest publishes `/src/<chain>/<class>/current.json` for every class it judges:
+# for a class it admits, a pointer naming the bundle whose `binding` and `pin` the
+# decision was made from; for a class it shows at the bytecode level, a withdrawal
+# (`withdrawalPointer`), because a published object is never deleted and an older
+# pointer would otherwise keep admitting the class. Every reader of a published tree
+# — the ingest itself, the validator, the client and the SDK — decides from those two
+# objects alone, through `admissionOf`. A transaction object carries no display
+# decision.
 
 const SourceDecisionRule* = "class-decision@1"
   ## The value a generation's `summary.json` states as `sourceDecision` when its
@@ -668,13 +671,113 @@ proc isSyntheticFixtureBundle*(bundle: JsonNode): bool =
     c != nil and c.kind == JObject and
     c{"name"}.getStr == SourceDisplayTableData.fixtureCompiler
 
-proc pointerWhyNot*(pointer, bundle: JsonNode, codeHash: string,
-                    syntheticGeneration: bool): string =
-  ## `""` when a class may be shown at source level in a published tree, otherwise
-  ## the reason it may not. `pointer` is `/src/<chain>/<codeHash>/current.json` (nil
-  ## when absent) and `bundle` the object it names (nil when absent).
-  if pointer == nil or pointer.kind != JObject:
-    return "no source pointer is published for this class"
+type
+  PublishedRead* = proc (rel: string): tuple[found: bool, node: JsonNode,
+                                              error: string] {.closure.}
+    ## Reads one published object by its tree-relative path. `found` false means
+    ## the tree does not hold it; `error` names an object that is there and
+    ## cannot be read.
+
+  PointerKind* = enum
+    pkAbsent     ## no pointer is published for the class
+    pkWithheld   ## a withdrawal: the class is shown at the bytecode level
+    pkNames      ## names one bundle, by its id and by its path
+    pkRefused    ## a pointer no reader may act on; `why` says what is wrong
+
+  SourcePointer* = object
+    ## One `/src/<chain>/<codeHash>/current.json`, as `readSourcePointer` reads it.
+    kind*: PointerKind
+    sourceBundleId*: string  ## for `pkNames`
+    bundle*: string          ## for `pkNames`: the bundle object's tree-relative path
+    why*: string             ## for `pkRefused`
+
+  Admission* = object
+    ## Whether one class may be shown at source level, as `admissionOf` decides it.
+    admitted*: bool
+    sourceBundleId*: string  ## the admitted bundle's id, when `admitted`
+    bundle*: string          ## the admitted bundle's path, when `admitted`
+    why*: string             ## when not admitted, the reason
+    error*: string
+      ## Non-empty when the class's objects cannot be acted on at all: a pointer or
+      ## bundle that is present and unreadable, or a pointer `readSourcePointer`
+      ## refuses. The ingest and the validator refuse the tree on it; a reader shows
+      ## the class at the bytecode level.
+
+const WithheldMember* = "withheld"
+  ## The member a withdrawal states, always `true` (`withdrawalPointer`).
+
+proc sourcePointerPath*(chain, codeHash: string): string =
+  ## `src/<chain>/<codeHash>/current.json`, tree-relative.
+  "src/" & chain & "/" & codeHash & "/current.json"
+
+proc sourceBundleObjectPath*(chain, codeHash, sourceBundleId: string): string =
+  ## The tree-relative path of the bundle `sourceBundleId` names: the id with only its
+  ## algorithm tag stripped (Source-Resolution.md §5; `blocktracer_client/paths.nim`
+  ## `shortBundleHash`).
+  "src/" & chain & "/" & codeHash & "/" &
+    sourceBundleId[sourceBundleId.find(':') + 1 .. ^1] & ".json"
+
+proc withdrawalPointer*(chain, codeHash: string): JsonNode =
+  ## The pointer the ingest publishes for a class it shows at the bytecode level. It
+  ## names no bundle, so no reader can reach one through it, and it replaces any
+  ## pointer an earlier run published for the class.
+  %*{"chain": chain, "codeHash": codeHash, WithheldMember: true}
+
+proc isBundleId(id: string): bool =
+  ## `<algorithm>:<lowercase hex>`, the shape every producer writes (`sha1:…`,
+  ## `blake3:…`). Anything else could not name a file under the class's directory.
+  let i = id.find(':')
+  i > 0 and i < id.len - 1 and
+    id[0 ..< i].allCharsInSet({'a' .. 'z', '0' .. '9'}) and
+    id[i + 1 .. ^1].allCharsInSet({'0' .. '9', 'a' .. 'f'})
+
+proc readSourcePointer*(pointer: JsonNode, chain, codeHash: string): SourcePointer =
+  ## THE ONE READING of a class's published pointer (`nil` when it is absent).
+  ##
+  ## * A withdrawal states `withheld: true` and names no bundle: `pkWithheld`.
+  ## * A pointer that names a bundle names it twice, by `sourceBundleId` (which enters
+  ##   the trace's address, Trace-Artifacts.md §2.1a) and by `bundle` (the object a
+  ##   reader opens), and the two must be one bundle: the path must be exactly the
+  ##   one the id gives (`sourceBundleObjectPath`). Then `pkNames`.
+  ## * Anything else is `pkRefused`, with the reason: a pointer that states only one
+  ##   of the two, two that name different bundles, a withdrawal that also names a
+  ##   bundle, or a pointer that states another chain or class than its own path.
+  if pointer == nil: return SourcePointer(kind: pkAbsent)
+  template refuse(reason: string): untyped =
+    return SourcePointer(kind: pkRefused, why: reason)
+  if pointer.kind != JObject: refuse("the source pointer is not an object")
+  for (member, want) in [("chain", chain), ("codeHash", codeHash)]:
+    let n = pointer{member}
+    if n != nil and (n.kind != JString or n.getStr != want):
+      refuse("the source pointer's `" & member & "` is not '" & want & "'")
+  let idNode = pointer{"sourceBundleId"}
+  let pathNode = pointer{"bundle"}
+  let statesId = idNode != nil and idNode.kind != JNull
+  let statesPath = pathNode != nil and pathNode.kind != JNull
+  let w = pointer{WithheldMember}
+  if w != nil:
+    if w.kind != JBool or not w.getBool:
+      refuse("the source pointer's `" & WithheldMember & "` is not `true`")
+    if statesId or statesPath:
+      refuse("the source pointer is `" & WithheldMember & "` and also names a bundle")
+    return SourcePointer(kind: pkWithheld)
+  if not statesId or idNode.kind != JString or idNode.getStr.len == 0:
+    refuse("the source pointer names no `sourceBundleId`")
+  if not statesPath or pathNode.kind != JString or pathNode.getStr.len == 0:
+    refuse("the source pointer names no `bundle` path")
+  let id = idNode.getStr
+  if not isBundleId(id):
+    refuse("the source pointer's `sourceBundleId` '" & id & "' is not " &
+           "`<algorithm>:<lowercase hex>`")
+  let expected = sourceBundleObjectPath(chain, codeHash, id)
+  if pathNode.getStr != expected:
+    refuse("the source pointer names two different bundles: `sourceBundleId` " & id &
+           " is " & expected & ", and `bundle` is " & pathNode.getStr)
+  SourcePointer(kind: pkNames, sourceBundleId: id, bundle: expected)
+
+proc bundleWhyNot(bundle: JsonNode, codeHash: string, syntheticGeneration: bool): string =
+  ## Where the rule judges the chain, why the bundle a valid pointer names may not be
+  ## shown, or `""`. Only `admissionOf` asks.
   if bundle == nil or bundle.kind != JObject:
     return "the source pointer names no published bundle"
   if bundle{"codeHash"}.getStr != codeHash:
@@ -682,24 +785,40 @@ proc pointerWhyNot*(pointer, bundle: JsonNode, codeHash: string,
   if syntheticGeneration and isSyntheticFixtureBundle(bundle): return ""
   sourceLevelWhyNot(publishedBundleBinding(bundle))
 
-proc admittedBundleId*(pointer, bundle: JsonNode, codeHash: string,
-                       judged, syntheticGeneration: bool): string =
-  ## The `sourceBundleId` a class contributes to its transaction's display decision
-  ## (Trace-Artifacts.md §2.1a), or `""` when the class is not admitted.
+proc admissionOf*(chain, codeHash: string, judged, syntheticGeneration: bool,
+                  read: PublishedRead): Admission =
+  ## THE ONE ADMISSION FUNCTION. Whether `codeHash`'s source may be shown in a
+  ## published tree, read through `read` from its pointer and, where the rule judges
+  ## the chain (`judged`), the bundle the pointer names. The ingest, the validator,
+  ## the client's source pane and the SDK all decide through this, each with its own
+  ## `read`, and so does the display decision a trace is addressed under
+  ## (`display_decision.decisionFromPointers`).
   ##
-  ## Read from the published pointer, the same object a reader follows to show the
-  ## class's source, so the producer, the validator and the client agree on one
-  ## answer. Where the rule judges the chain (`judged`), the pointer and its bundle
-  ## must allow source-level display (`pointerWhyNot`). Outside the rule's scope a
-  ## class with a published pointer is admitted, and `bundle` is not consulted.
-  ## A pointer that names no `sourceBundleId` admits nothing: the id is the value
-  ## the decision is made of.
-  if pointer == nil or pointer.kind != JObject: return ""
-  let id = pointer{"sourceBundleId"}.getStr
-  if id.len == 0: return ""
-  if judged and pointerWhyNot(pointer, bundle, codeHash, syntheticGeneration).len > 0:
-    return ""
-  id
+  ## An absent pointer and a withdrawal admit nothing. A pointer that names a bundle
+  ## admits it only when `readSourcePointer` takes it, and, where the rule judges
+  ## the chain, when the bundle allows source-level display; outside the rule's
+  ## scope the bundle is not consulted. A refused pointer, and an object that is
+  ## present and unreadable, are an `error`: a guess would show, or address a trace
+  ## under, a decision nobody published.
+  let rel = sourcePointerPath(chain, codeHash)
+  let pr = read(rel)
+  if pr.found and pr.error.len > 0: return Admission(error: pr.error)
+  let p = readSourcePointer((if pr.found: pr.node else: nil), chain, codeHash)
+  case p.kind
+  of pkAbsent:
+    return Admission(why: "no source pointer is published for this class")
+  of pkWithheld:
+    return Admission(why: "the class's source pointer withholds it")
+  of pkRefused:
+    return Admission(error: rel & ": " & p.why)
+  of pkNames: discard
+  if judged:
+    let br = read(p.bundle)
+    if br.found and br.error.len > 0: return Admission(error: br.error)
+    let why = bundleWhyNot((if br.found: br.node else: nil), codeHash,
+                           syntheticGeneration)
+    if why.len > 0: return Admission(why: why)
+  Admission(admitted: true, sourceBundleId: p.sourceBundleId, bundle: p.bundle)
 
 proc keepClassPositions*(pathIdCol, lineCol, columnCol, paths: JsonNode,
                          filesOf: Table[string, Table[string, string]],

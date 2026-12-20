@@ -337,7 +337,8 @@ proc buildTree(dir: string; shape: TreeShape): tuple[dir, chain, tx: string] =
          "compiler": {"name": "solc", "version": "0.8.24"},
          "sources": {}, "debug": {}})
     writeJsonNl(dir / "src" / Chain / codeHash / "current.json",
-      %*{"sourceBundleId": bundleId})
+      %*{"sourceBundleId": bundleId,
+         "bundle": sourceBundlePath(Chain, codeHash, shortBundleHash(bundleId))})
 
   let summaryRel = "d" / Chain / "g" / "1" / "summary.json"
   let heightRel = "d" / Chain / "g" / "1" / "height" / "0.json"

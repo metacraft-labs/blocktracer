@@ -106,6 +106,45 @@ publisher uploads every `/t/` object before any `/src` pointer, so a pointer nev
 names a decision whose trace is not there yet. The shared test vectors are in
 `tests/fixtures/display-decision-vectors.json`.
 
+### A source pointer
+
+`/src/{chain}/{codeHash}/current.json` is the one object that moves for a contract
+class, and it has exactly two shapes. Every reader decides through one function,
+`admissionOf` in `src/blocktracer/chain/source_display.nim`: the ingest, the
+validator, the Client SDK's source pane and the display decision above.
+
+- **A pointer that names a bundle** names it twice, and both names must be one
+  bundle:
+
+  ```json
+  {"chain": "<chain>", "codeHash": "<codeHash>",
+   "sourceBundleId": "<algorithm>:<lowercase hex>",
+   "bundle": "src/<chain>/<codeHash>/<hex after the algorithm tag>.json"}
+  ```
+
+  `sourceBundleId` enters the trace's address; `bundle` is the object a reader
+  opens. `bundle` must be exactly the path `sourceBundleId` gives. Where the
+  source-display rule judges the chain, the class is shown only when that bundle
+  also states an admissible binding and pin.
+- **A withdrawal** says the class is shown at the bytecode level and names no
+  bundle:
+
+  ```json
+  {"chain": "<chain>", "codeHash": "<codeHash>", "withheld": true}
+  ```
+
+  A published object is never deleted, so a pointer an earlier run wrote (in a
+  delta's base, or in an older full generation) stays in the store until a later
+  one replaces it. Where the rule judges a transaction, the ingest therefore writes
+  a withdrawal for every class the transaction ran that it does not show, unless the
+  same run published an admitting pointer for that class.
+
+An absent pointer and a withdrawal admit nothing. Any other pointer admits nothing
+either, and is refused by name by the ingest and the validator: one that states only
+one of `sourceBundleId` and `bundle`, one whose two name different bundles, a
+withdrawal that also names a bundle, a `withheld` that is not `true`, and a `chain`
+or `codeHash` other than the pointer's own path.
+
 ### The recorder term is per container, not per chain
 
 **The address commits to `recorderBuild` on purpose** — "changing the recorder

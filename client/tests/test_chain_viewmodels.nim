@@ -251,7 +251,8 @@ proc buildTree(dir: string; o: TreeOpts): Tree =
          "compiler": {"name": "solc", "version": "0.8.24"},
          "sources": {}, "debug": {}})
     writeJsonNl(dir / "src" / chain / codeHash / "current.json",
-      %*{"sourceBundleId": bundleId})
+      %*{"sourceBundleId": bundleId,
+         "bundle": sourceBundlePath(chain, codeHash, shortBundleHash(bundleId))})
 
   # One address, one segment, referencing the transaction.
   let address = "0x1111" & repeat("0", 36)
@@ -2594,7 +2595,8 @@ suite "SEC-962 — the client derives the trace address from the display decisio
       for p in v["pairs"]:
         hashes.add p[0].getStr
         writeJsonNl(dir / sourceBundlePointerPath(chain, p[0].getStr),
-          %*{"chain": chain, "codeHash": p[0].getStr, "sourceBundleId": p[1].getStr})
+          %*{"chain": chain, "codeHash": p[0].getStr, "sourceBundleId": p[1].getStr,
+             "bundle": sourceBundlePath(chain, p[0].getStr, shortBundleHash(p[1].getStr))})
       let d = displayDecisionFor(localTree(dir), chain, hashes, false, false)
       checkpoint v["name"].getStr & ": " & d.id
       check d.error.len == 0

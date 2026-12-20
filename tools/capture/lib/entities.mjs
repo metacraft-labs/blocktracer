@@ -17,6 +17,23 @@ function readJson(path) {
   return JSON.parse(readFileSync(path, "utf8"));
 }
 
+/** Whether a class's `/src/{chain}/{codeHash}/current.json` names a bundle a reader
+ *  may open. A pointer exists for a withheld class too — `{"withheld": true}`, which
+ *  names no bundle — so its presence alone says nothing. A pointer names a bundle
+ *  only when it states both `sourceBundleId` and `bundle`, and `bundle` is the path
+ *  the id gives (docs/data-contract.md, "A source pointer"; the Nim readers decide
+ *  with `source_display.readSourcePointer`). */
+function pointerNamesBundle(distDir, chain, codeHash) {
+  const path = join(distDir, "src", chain, codeHash, "current.json");
+  if (!existsSync(path)) return false;
+  let p;
+  try { p = readJson(path); } catch { return false; }
+  if (p === null || typeof p !== "object" || "withheld" in p) return false;
+  const id = p.sourceBundleId;
+  if (typeof id !== "string" || !/^[a-z0-9]+:[0-9a-f]+$/.test(id)) return false;
+  return p.bundle === `src/${chain}/${codeHash}/${id.slice(id.indexOf(":") + 1)}.json`;
+}
+
 /** Index a SHARDED object directory by the identifier its files are named by.
  *
  *  ── WHY THIS ENUMERATES INSTEAD OF DERIVING ──────────────────────────────
@@ -268,8 +285,7 @@ export function buildEntityIndex(distDir) {
           }
         }
       }
-      entry.verified = entry.codeHashes.some((h) =>
-        existsSync(join(distDir, "src", chain, h, "current.json")));
+      entry.verified = entry.codeHashes.some((h) => pointerNamesBundle(distDir, chain, h));
       details[address] = entry;
     }
 

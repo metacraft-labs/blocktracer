@@ -943,7 +943,8 @@ suite "M12a — source-bundle resolution per code hash":
     "provider": "guess", "language": "solidity",
     "sources": {"src/Vault.sol": {"content": "// partial"}}})
   writeJsonNl(dir / sourceBundlePointerPath(ev.chain, ev.codeHash),
-    %*{"sourceBundleId": "sha1:" & olderHash})
+    %*{"sourceBundleId": "sha1:" & olderHash,
+       "bundle": sourceBundlePath(ev.chain, ev.codeHash, olderHash)})
 
   test "the transaction's executed code hashes come from its code edges":
     check codeHashes(tr.view.facts) == @[ev.codeHash]
@@ -983,7 +984,7 @@ suite "M12a — source-bundle resolution per code hash":
       "schema": 1, "codeHash": ev.codeHash, "chain": ev.chain, "match": "full",
       "sources": {}})
     writeJsonNl(dir / sourceBundlePointerPath(ev.chain, wrong),
-      %*{"sourceBundleId": "sha1:" & h})
+      %*{"sourceBundleId": "sha1:" & h, "bundle": sourceBundlePath(ev.chain, wrong, h)})
     let r = resolveFromPointer(store, ev.chain, wrong)
     check r.origin == bsPointer
     let b = fetchSourceBundle(store, r)
@@ -1128,5 +1129,45 @@ suite "SEC-962 — the SDK shows a class's source only from its pointer and bund
   test "the demo chain is judged, through the recorder it pins":
     ck sourceDisplayJudges(openDemo())
 
+  proc rewritePointer(edit: proc (cur: JsonNode)) =
+    let p = dir / sourceBundlePointerPath(JudgedChain, cls)
+    var cur = parseFile(p)
+    edit(cur)
+    writeJsonNl(p, cur)
+
+  test "a pointer that withdraws the class reaches no bundle, and the decision admits nothing":
+    discard publish(%*{"binding": "pinned-package", "pin": pin})
+    writeJsonNl(dir / sourceBundlePointerPath(JudgedChain, cls),
+      %*{"chain": JudgedChain, "codeHash": cls, "withheld": true})
+    ck classSourceWhyNot(store, JudgedChain, cls, false).len > 0
+    ck resolveDisplayedSourceBundle(store, JudgedChain, noManifest, false, cls,
+         judged = true, syntheticGeneration = false).origin == bsNone
+    ck resolveFromPointer(store, JudgedChain, cls).origin == bsNone
+    let d = displayDecisionFor(store, JudgedChain, [cls], true, false)
+    ck d.error.len == 0 and d.pairs.len == 0
+
+  test "a pointer that does not name one bundle by both its id and its path reaches none":
+    for edit in [proc (cur: JsonNode) = cur.delete("sourceBundleId"),
+                 proc (cur: JsonNode) = cur.delete("bundle"),
+                 proc (cur: JsonNode) =
+                   cur["bundle"] = %sourceBundlePath(JudgedChain, cls, repeat("0", 40))]:
+      discard publish(%*{"binding": "pinned-package", "pin": pin})
+      rewritePointer(edit)
+      ck classSourceWhyNot(store, JudgedChain, cls, false).len > 0
+      ck resolveDisplayedSourceBundle(store, JudgedChain, noManifest, false, cls,
+           judged = true, syntheticGeneration = false).origin == bsNone
+      # …outside the rule's scope as well: no reader follows such a pointer.
+      ck resolveFromPointer(store, JudgedChain, cls).origin == bsNone
+      # The decision is refused rather than guessed.
+      ck displayDecisionFor(store, JudgedChain, [cls], true, false).error.len > 0
+      ck displayDecisionFor(store, JudgedChain, [cls], false, false).error.len > 0
+
+  test "CONTROL: outside the rule's scope a pointer naming one bundle by both is followed":
+    let id = publish(newJObject())
+    let r = resolveFromPointer(store, JudgedChain, cls)
+    ck r.origin == bsPointer and r.sourceBundleId == id
+    ck displayDecisionFor(store, JudgedChain, [cls], false, false).pairs ==
+       @[(codeHash: cls, sourceBundleId: id)]
+
   test "assertion count":
-    check asserted == 3 + 3 + 1 + 2 + 1 + 3 + 1
+    check asserted == 3 + 3 + 1 + 2 + 1 + 3 + 1 + 4 + 3 * 5 + 2

@@ -78,6 +78,11 @@ import ../src/blocktracer/contract/ids
 # checks rather than about the reader alone.
 import ../src/blocktracer_client/store
 import ../src/blocktracer_client/conformance
+# The served tree, as the Client SDK reads it: the source pane's own resolution
+# (`resolveDisplayedSourceBundle`) and the producers' shared decision function.
+import ../src/blocktracer_client/sources
+import ../src/blocktracer/contract/model
+import ../src/blocktracer/chain/display_decision
 
 let
   fixtureRoot = currentSourcePath().parentDir / "fixtures" / "chain-snapshots"
@@ -1180,7 +1185,9 @@ suite "an unknown version is refused by name in both halves, and nothing is read
     for _ in walkDirRec(outDir): inc written
     # 73 since SEC-962: the committed capture states no binding, so its FeeJuice
     # bundle (the object and its `current.json`) and its positions are withheld.
-    ck written == 73
+    # 77 since every class the capture withholds is withdrawn by a pointer of its
+    # own (FeeJuice and the three unresolved classes its traces ran).
+    ck written == 77
     # The whole generation, not a fragment of one.
     let g = outDir / "d" / "aztec-testnet-frames" / "g" / "1"
     ck fileExists(g / "root.json")
@@ -1356,9 +1363,10 @@ suite "no reader path touches the producer's own bookkeeping":
     # THE MEASUREMENT. Stated as an equality over the object set bound to its
     # content, not as a count: two objects swapping contents have the same count.
     # 76 since the txstate objects became per-epoch shards (see the arm above), and
-    # 73 since SEC-962 withholds the committed capture's unbound FeeJuice source.
-    ck da.len == 73
-    ck db.len == 73
+    # 73 since SEC-962 withholds the committed capture's unbound FeeJuice source, and
+    # 77 since each of the four classes it withholds is withdrawn by a pointer.
+    ck da.len == 77
+    ck db.len == 77
     var differing = 0
     for line in da:
       if line notin db: inc differing
@@ -3048,6 +3056,23 @@ proc ingestWith(tag: string, edit: proc (dir: string)): ShownRun =
 
 proc shownBundleDir(outDir: string): string = outDir / "src" / ShownChain / ShownClass
 
+proc bundlePublished(classDir: string): bool =
+  ## Whether a class's `/src` directory holds a bundle object, not only its pointer.
+  if not dirExists(classDir): return false
+  for f in walkDir(classDir):
+    if f.kind == pcFile and f.path.extractFilename != "current.json": return true
+  false
+
+proc withdrawn(classDir: string): bool =
+  ## Whether a class's pointer withdraws it: `{"chain", "codeHash", "withheld": true}`
+  ## and nothing else (docs/data-contract.md, "A source pointer").
+  let p = classDir / "current.json"
+  if not fileExists(p): return false
+  let cur = parseJson(readFile(p))
+  cur.kind == JObject and cur.len == 3 and cur{"withheld"} == %true and
+    cur{"codeHash"}.getStr == classDir.extractFilename and
+    cur{"chain"}.getStr == classDir.parentDir.extractFilename
+
 proc shownManifest(outDir: string): tuple[m: JsonNode, dir: string] =
   for path in walkDirRec(outDir / "t"):
     if path.extractFilename != "manifest.json": continue
@@ -3084,7 +3109,9 @@ proc frameText(mdir: string): string =
 template expectShown(r: ShownRun, shown: bool) =
   if not r.ok: checkpoint("refused: " & r.said)
   ck r.ok
-  ck dirExists(shownBundleDir(r.outDir)) == shown
+  # A withheld class publishes no bundle, and its pointer withdraws it.
+  ck bundlePublished(shownBundleDir(r.outDir)) == shown and
+     withdrawn(shownBundleDir(r.outDir)) == not shown
   let (m, mdir) = shownManifest(r.outDir)
   ck m != nil and m["sourceBundles"].hasKey(ShownClass) == shown
   ck m != nil and fileExists(mdir / "positions.json") == shown
@@ -3358,7 +3385,7 @@ suite "a sidecar may fill a missing binding, never replace one":
     defer: removeDir r.outDir
     if not r.ok: checkpoint("refused: " & r.said)
     ck r.ok
-    ck not dirExists(shownBundleDir(r.outDir))
+    ck not bundlePublished(shownBundleDir(r.outDir)) and withdrawn(shownBundleDir(r.outDir))
     ck noticeSays(r, "decided no source display for this class")
     let a = shownArtifact(r.outDir)
     ck a != nil and a{"measuredPostHoc"}.getBool
@@ -3595,7 +3622,8 @@ suite "the class decision is one decision: scope, agreement, positions, frames, 
     if not r.ok: checkpoint(r.said)
     ck r.ok
     ck dirExists(shownBundleDir(r.outDir))
-    ck not dirExists(r.outDir / "src" / ShownChain / Other)
+    ck not bundlePublished(r.outDir / "src" / ShownChain / Other) and
+       withdrawn(r.outDir / "src" / ShownChain / Other)
     let (m, mdir) = shownManifest(r.outDir)
     ck m != nil and m["sourceBundles"].hasKey(ShownClass)
     ck m != nil and not m["sourceBundles"].hasKey(Other)
@@ -4130,7 +4158,7 @@ suite "rebuild records license each artifact, never the whole unit":
       writeFile(d / "snapshot.json", pretty(snap, 1)))
     defer: removeDir r.outDir
     ck r.ok
-    ck not dirExists(shownBundleDir(r.outDir))
+    ck not bundlePublished(shownBundleDir(r.outDir)) and withdrawn(shownBundleDir(r.outDir))
 
   test "assertion count":
     expectCount(3 + 3 * 4 + 5 + 2 + 2)
@@ -4357,3 +4385,287 @@ suite "the display decision addresses the trace: same decision, same bytes; new 
 
   test "assertion count":
     expectCount(3 + 3 + 7)
+
+# ───────────────────────────────────────────────────────────────────────────
+# A CLASS A RUN WITHHOLDS IS WITHDRAWN FROM THE SERVED TREE (SEC-962).
+#
+# A published object is never deleted, so a `/src` pointer an earlier run wrote stays
+# in the store until something replaces it. A class this run shows at the bytecode
+# level therefore gets a pointer that says so, `{"chain", "codeHash", "withheld":
+# true}` (docs/data-contract.md, "A source pointer"), and every reader takes it as
+# "not admitted". Both ways a tree is written are covered: a delta over a base that
+# admits the class, and a full generation written over the tree in which an earlier
+# full generation admitted it. The served tree is the base with the delta laid over
+# it, the way the caller merges them after a publish.
+#
+# NO MOCKS: the real ingest over the committed capture, the real validator, and the
+# Client SDK's own `localTree` store over the served tree.
+
+const SecondClass = "0x18e71511d56a60456b0e17c109e4227faa28ab4d2fd1799361fe47fa2ea6d32b"
+  ## The other class the positioned transaction ran. It is unresolved, so it is never
+  ## admitted.
+
+proc ingestInto(capture, outDir, baseDir, generation: string): IngestResult =
+  ingestSnapshot(IngestConfig(outDir: outDir, baseDir: baseDir, snapshotDir: capture,
+                              generation: generation, scope: isFull))
+
+proc boundCaptureAt(tag: string): string =
+  result = tempOut(tag)
+  copyCapture(result)
+  bindPinned(result)
+
+proc servedOver(base, delta, tag: string): string =
+  ## The tree a reader is served after `delta` is published over `base`.
+  result = tempOut(tag)
+  removeDir result
+  copyDir(base, result)
+  for p in walkDirRec(delta):
+    let rel = relativePath(p, delta)
+    createDir parentDir(result / rel)
+    copyFile(p, result / rel)
+
+proc servedPointer(root: string): JsonNode =
+  parseJson(readFile(root / "src" / ShownChain / ShownClass / "current.json"))
+
+proc servedShowsSource(root: string): bool =
+  ## Whether the Client SDK, over the served tree, reaches a bundle for the class.
+  let r = resolveDisplayedSourceBundle(localTree(root), ShownChain, TraceManifest(),
+                                       false, ShownClass, judged = true,
+                                       syntheticGeneration = false)
+  r.origin == bsPointer
+
+proc servedDecision(root: string): DisplayDecision =
+  decisionFromPointers(ShownChain, [ShownClass, SecondClass], true, false,
+                       fileReader([root]))
+
+proc traceIdUnder(root, decisionId: string): string =
+  ## The address of the positioned transaction's trace under `decisionId`, from any
+  ## manifest of it in `root` (every input but the decision is the same in each).
+  let reg = parseJson(readFile(root / "registry" / "chains.v1.json"))["chains"][ShownChain]
+  for path in walkDirRec(root / "t"):
+    if path.extractFilename != "manifest.json": continue
+    let m = parseJson(readFile(path))
+    if m{"tx"}.getStr != PositionedTx: continue
+    return deriveTraceArtifactId(m["executionInputId"].getStr, m["recorder"]["id"].getStr,
+      m["recorder"]["build"].getStr, reg["profile"]["hash"].getStr,
+      reg["traceSchema"].getStr, decisionId)
+  ""
+
+proc manifestAt(root, tid: string): JsonNode =
+  let sh = traceShards(tid)
+  let p = root / "t" / sh.a / sh.b / tid / "manifest.json"
+  if fileExists(p): parseJson(readFile(p)) else: nil
+
+template expectWithdrawn(served: string, admittedId: string) =
+  # THE POINTER says the class is not shown, and names no bundle.
+  let cur = servedPointer(served)
+  ck cur == %*{"chain": ShownChain, "codeHash": ShownClass, "withheld": true}
+  # THE SOURCE PANE reaches no bundle for it.
+  ck not servedShowsSource(served)
+  # THE DECISION admits nothing, and the trace is at the address that decision
+  # gives, never at the one the stale admission would give.
+  let d = servedDecision(served)
+  ck d.error.len == 0 and d.pairs.len == 0
+  let now = manifestAt(served, traceIdUnder(served, d.id))
+  ck now != nil and not now["sourceBundles"].hasKey(ShownClass)
+  let stale = deriveDisplayDecisionId([(codeHash: ShownClass, sourceBundleId: admittedId)])
+  ck d.id != stale
+  # The tree validates as served.
+  let found = validateTree(served)
+  if found.len > 0: checkpoint(found.join("\n"))
+  ck found.len == 0
+
+suite "a class a later run withholds is withdrawn from the served tree":
+  asserted = 0
+
+  test "CONTROL: a later full run that still admits the class keeps its pointer":
+    let bound = boundCaptureAt("wd-ctl-in")
+    let outDir = tempOut("wd-ctl-out")
+    defer:
+      removeDir bound
+      removeDir outDir
+    discard ingestInto(bound, outDir, "", "1")
+    let admitted = servedPointer(outDir)["sourceBundleId"].getStr
+    discard ingestInto(bound, outDir, "", "2")
+    ck servedPointer(outDir)["sourceBundleId"].getStr == admitted
+    ck servedShowsSource(outDir)
+    ck servedDecision(outDir).pairs == @[(codeHash: ShownClass, sourceBundleId: admitted)]
+
+  test "FULL: a later full generation that withholds the class withdraws it":
+    let bound = boundCaptureAt("wd-full-in")
+    let outDir = tempOut("wd-full-out")
+    defer:
+      removeDir bound
+      removeDir outDir
+    discard ingestInto(bound, outDir, "", "1")
+    ck servedShowsSource(outDir)
+    let admitted = servedPointer(outDir)["sourceBundleId"].getStr
+    # The same capture as committed, which states no binding: the class is withheld.
+    discard ingestInto(framesCapture, outDir, "", "2")
+    expectWithdrawn(outDir, admitted)
+
+  test "DELTA: a delta that withholds a class its base admits withdraws it":
+    let bound = boundCaptureAt("wd-delta-in")
+    let base = tempOut("wd-delta-base")
+    let delta = tempOut("wd-delta-out")
+    defer:
+      removeDir bound
+      removeDir base
+      removeDir delta
+    discard ingestInto(bound, base, "", "1")
+    let admitted = servedPointer(base)["sourceBundleId"].getStr
+    discard ingestInto(framesCapture, delta, base, "2")
+    # The delta itself carries the withdrawal: the base is not edited in place.
+    ck servedPointer(base)["sourceBundleId"].getStr == admitted
+    ck servedPointer(delta) == %*{"chain": ShownChain, "codeHash": ShownClass,
+                                  "withheld": true}
+    let served = servedOver(base, delta, "wd-delta-served")
+    defer: removeDir served
+    expectWithdrawn(served, admitted)
+    # The delta's own trace was addressed under the withdrawal while it was written.
+    ck manifestAt(delta, traceIdUnder(served, deriveDisplayDecisionId([]))) != nil
+
+  test "a class the run never admitted is withdrawn too, so no older pointer can stand":
+    let outDir = tempOut("wd-never")
+    defer: removeDir outDir
+    discard ingestInto(framesCapture, outDir, "", "1")
+    ck parseJson(readFile(outDir / "src" / ShownChain / SecondClass / "current.json")) ==
+       %*{"chain": ShownChain, "codeHash": SecondClass, "withheld": true}
+
+  test "assertion count":
+    expectCount(3 + (1 + 6) + (2 + 6 + 1) + 1)
+
+# ───────────────────────────────────────────────────────────────────────────
+# A POINTER ADMITS ONLY WHEN IT NAMES ONE BUNDLE BY BOTH ITS ID AND ITS PATH
+# (SEC-962).
+#
+# A source pointer names its bundle twice: `sourceBundleId`, which enters the trace's
+# address, and `bundle`, the object a reader opens. Every reader decides through one
+# function (`source_display.admissionOf`), which admits only a pointer that states
+# both and whose path is the one the id gives. A pointer that states one of them, or
+# two that name different bundles, admits nothing; the ingest and the validator
+# refuse it by name.
+#
+# The ingest reads a pointer it did not write itself for a class it shows and whose
+# bundle the capture does not carry, so the delta case below binds the class and
+# drops the capture's position stream and source bundle, and the base holds the
+# pointer under test.
+
+proc unbundledBoundCapture(tag: string): string =
+  ## The capture with the class bound and no source bundle or position stream for
+  ## its transaction: the class is shown, and the ingest takes its pointer as found.
+  result = boundCaptureAt(tag)
+  removeFile result / "sources" / (PositionedTx & ".json")
+  removeFile result / "positions" / (PositionedTx & ".json")
+
+proc deltaOverPointer(tag: string, edit: proc (cur: JsonNode)): ShownRun =
+  ## A delta over a base whose pointer for the class `edit` has changed.
+  let bound = boundCaptureAt(tag & "-bound")
+  let base = tempOut(tag & "-base")
+  let capture = unbundledBoundCapture(tag & "-in")
+  result.outDir = tempOut(tag & "-out")
+  defer:
+    removeDir bound
+    removeDir base
+    removeDir capture
+  discard ingestInto(bound, base, "", "1")
+  let p = base / "src" / ShownChain / ShownClass / "current.json"
+  var cur = parseJson(readFile(p))
+  edit(cur)
+  writeFile(p, cur.pretty & "\n")
+  try:
+    discard ingestInto(capture, result.outDir, base, "2")
+    result.ok = true
+  except CatchableError as e:
+    result.said = e.msg
+
+const PointerRel = "src/" & ShownChain & "/" & ShownClass & "/current.json"
+
+suite "a pointer admits only when it names one bundle by both its id and its path":
+  asserted = 0
+
+  test "CONTROL: the base's pointer, as written, is taken and enters the address":
+    var admitted = ""
+    let r = deltaOverPointer("pa-ctl", proc (cur: JsonNode) =
+      admitted = cur["sourceBundleId"].getStr)
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    ck r.ok
+    let (m, _) = shownManifest(r.outDir)
+    ck m != nil and m["traceArtifactId"].getStr == traceIdUnder(r.outDir,
+      deriveDisplayDecisionId([(codeHash: ShownClass, sourceBundleId: admitted)]))
+
+  test "the ingest refuses a pointer that names no sourceBundleId":
+    let r = deltaOverPointer("pa-noid", proc (cur: JsonNode) = cur.delete("sourceBundleId"))
+    defer: removeDir r.outDir
+    ck not r.ok
+    ck PointerRel in r.said and "sourceBundleId" in r.said
+
+  test "the ingest refuses a pointer that names no bundle path":
+    let r = deltaOverPointer("pa-nopath", proc (cur: JsonNode) = cur.delete("bundle"))
+    defer: removeDir r.outDir
+    ck not r.ok
+    ck PointerRel in r.said and "bundle" in r.said
+
+  test "the ingest refuses a pointer whose id and path name two different bundles":
+    let r = deltaOverPointer("pa-two", proc (cur: JsonNode) =
+      cur["bundle"] = %("src/" & ShownChain & "/" & ShownClass & "/" &
+                        repeat("0", 40) & ".json"))
+    defer: removeDir r.outDir
+    ck not r.ok
+    ck PointerRel in r.said and "different" in r.said
+
+  test "the ingest refuses a withdrawal that also names a bundle":
+    let r = deltaOverPointer("pa-both", proc (cur: JsonNode) = cur["withheld"] = %true)
+    defer: removeDir r.outDir
+    ck not r.ok
+    ck PointerRel in r.said and "withheld" in r.said
+
+  proc validatorOver(tag: string, edit: proc (cur: JsonNode)): seq[string] =
+    let r = ingestWith(tag, proc (d: string) = bindPinned(d))
+    doAssert r.ok, r.said
+    defer: removeDir r.outDir
+    let p = shownBundleDir(r.outDir) / "current.json"
+    var cur = parseJson(readFile(p))
+    edit(cur)
+    writeFile(p, cur.pretty & "\n")
+    sourceFindings(r.outDir)
+
+  test "the validator refuses each of them by name":
+    for (tag, edit, words) in [
+        ("pv-noid", proc (cur: JsonNode) = cur.delete("sourceBundleId"), "sourceBundleId"),
+        ("pv-nopath", proc (cur: JsonNode) = cur.delete("bundle"), "bundle"),
+        ("pv-two", proc (cur: JsonNode) =
+           cur["bundle"] = %("src/" & ShownChain & "/" & ShownClass & "/" &
+                             repeat("0", 40) & ".json"), "different"),
+        ("pv-both", proc (cur: JsonNode) = cur["withheld"] = %true, "withheld")]:
+      let found = validatorOver(tag, edit)
+      if not found.anyIt(PointerRel in it and words in it): checkpoint(found.join("\n"))
+      ck found.anyIt(PointerRel in it and words in it)
+
+  test "CONTROL: the validator accepts the pointer as written":
+    let found = validatorOver("pv-ctl", proc (cur: JsonNode) = discard)
+    if found.len > 0: checkpoint(found.join("\n"))
+    ck found.len == 0
+
+  test "the one reading of a pointer, case by case":
+    const C = "chain-x"
+    const K = "0x" & repeat("1f", 32)
+    let id = "sha1:" & repeat("ab", 20)
+    let path = sourceBundleObjectPath(C, K, id)
+    let other = sourceBundleObjectPath(C, K, "sha1:" & repeat("cd", 20))
+    ck readSourcePointer(nil, C, K).kind == pkAbsent
+    ck readSourcePointer(withdrawalPointer(C, K), C, K).kind == pkWithheld
+    let named = readSourcePointer(%*{"chain": C, "codeHash": K, "sourceBundleId": id,
+                                     "bundle": path}, C, K)
+    ck named.kind == pkNames and named.sourceBundleId == id and named.bundle == path
+    for bad in [%*{"sourceBundleId": id}, %*{"bundle": path},
+                %*{"sourceBundleId": id, "bundle": other},
+                %*{"sourceBundleId": id, "bundle": path, "withheld": true},
+                %*{"withheld": false},
+                %*{"codeHash": "0x" & repeat("2e", 32), "sourceBundleId": id, "bundle": path},
+                %*{"sourceBundleId": "sha1:../" & repeat("ab", 20), "bundle": path}]:
+      ck readSourcePointer(bad, C, K).kind == pkRefused
+
+  test "assertion count":
+    expectCount(2 + 2 + 2 + 2 + 2 + 4 + 1 + 10)
