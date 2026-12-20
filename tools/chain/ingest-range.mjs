@@ -1080,7 +1080,7 @@ async function decideRow(t, ctx) {
   const ctRel = `ct/${t.txHash}.ct`;
   const srcRel = `sources/${t.txHash}.json`;
   const decided = await replayTransaction({
-    nodeBin, runtime, url: proxy.url, txHash: t.txHash,
+    nodeBin, runtime, url: proxy.url, txHash: t.txHash, blockNumber: t.blockNumber,
     ctPath: join(ctx.dir, ctRel), ctRelative: ctRel,
     sourcesPath: join(ctx.dir, srcRel), sourcesRelative: srcRel,
     avm, ctWriter, compactThreshold, budgetS: txBudgetS,
