@@ -112,6 +112,17 @@ func strategyOf*(cls: ObjClass): Strategy =
   of ocPointer, ocCurrent: stUnconditional
   else: stKeyExistence
 
+func supersedableKey*(k: string): bool =
+  ## A BLOCK OBJECT (`d/{chain}/block/{hash}.json`) is keyed by the block, and its content is
+  ## the producer's rendering of it, including the block's transaction list. That list can
+  ## GROW after the object is first written: a later pass finds a transaction the first one
+  ## had not seen. So a block object is superseded whenever its bytes change, on every
+  ## publish (the same ETag/byte compare `--refresh` makes), instead of skip-if-present,
+  ## which left 27 served mainnet transactions missing from their blocks' pages. Every other
+  ## content object keeps skip-if-present unless `--refresh`. An unchanged block object is
+  ## still not rewritten.
+  k.startsWith("d/") and "/block/" in k
+
 func rankOf*(cls: ObjClass): int =
   ## Upload order (§2.2). Lower first; `ocCurrent` is always last.
   case cls
@@ -923,7 +934,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     case strategyOf(cls)
     of stContentHash: needBytes.add key
     of stKeyExistence:
-      if opts.refreshContent and not (etagsAreMd5 and stored[key].md5Known):
+      if (opts.refreshContent or supersedableKey(key)) and not (etagsAreMd5 and stored[key].md5Known):
         needBytes.add key
     of stUnconditional: discard
   let storedBytes = store.getMany(needBytes)
@@ -961,7 +972,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     case strategyOf(cls)
     of stKeyExistence:
       if stored.hasKey(key):
-        if opts.refreshContent:
+        if opts.refreshContent or supersedableKey(key):
           let data = readFile(srcPath)
           let m = stored[key]
           let same =

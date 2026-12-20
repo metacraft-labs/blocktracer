@@ -334,12 +334,15 @@ suite "M8 — refresh: a corrected content object supersedes the published one":
   let store = newLocalObjectStore(dest)
   discard publishTree(store, tree1, defaultOptions())
 
-  proc aBlockKey(): string =
-    for p in walkDirRec(tree1 / "d" / DemoChain / "block"):
+  # A TX object: block objects are now superseded on every publish when their bytes change
+  # (`supersedableKey`, suite "a BLOCK object is superseded…"), so the skip-if-present default
+  # and what `--refresh` adds are shown on another content class, which still has them.
+  proc aContentKey(): string =
+    for p in walkDirRec(tree1 / "d" / DemoChain / "tx"):
       if p.endsWith(".json"): return p.relativePath(tree1).replace('\\', '/')
     ""
 
-  let key = aBlockKey()
+  let key = aContentKey()
   let corrected = "{\"corrected\": true}"
 
   test "the default cycle SKIPS a changed content object — the defect, stated":
@@ -1233,3 +1236,38 @@ suite "§2.5 R6 — a tree addressing its traces under another traceSchema is re
     let store = storeWithSchema("r6-store-same", schema)
     let res = publishTree(store, tree, mergedOpts(tree))[0]
     check res.pointerFlipped
+
+suite "a BLOCK object is superseded when its content changes; other content keeps skip-if-present":
+  let tree = tmp("blockgrow-tree")
+  genGen1(tree, seed)
+  let dest = tmp("blockgrow-store")
+  let store = newLocalObjectStore(dest)
+  discard publishTree(store, tree, defaultOptions())
+  var blockKey, txKey = ""
+  for f in walkDirRec(tree / "d" / DemoChain / "block"):
+    blockKey = f.relativePath(tree).replace('\\', '/'); break
+  for f in walkDirRec(tree / "d" / DemoChain / "tx"):
+    txKey = f.relativePath(tree).replace('\\', '/'); break
+
+  test "vacuity: the tree has a block object and a tx object, both published":
+    check blockKey.len > 0 and txKey.len > 0
+    check store.exists(blockKey) and store.exists(txKey)
+
+  test "a block object whose transaction list GREW is rewritten by a plain publish (no --refresh)":
+    var b = parseJson(readFile(tree / blockKey))
+    b["transactions"] = %(b{"transactions"}.getElems & @[%"0x00000000000000000000000000000000000000000000000000000000000000ab"])
+    writeFile(tree / blockKey, $b)
+    let res = publishTree(store, tree, defaultOptions())[0]
+    check blockKey in res.contentRefreshed
+    check store.get(blockKey).data == readFile(tree / blockKey)
+
+  test "an UNCHANGED block object is not rewritten":
+    let res = publishTree(store, tree, defaultOptions())[0]
+    check blockKey notin res.contentRefreshed and blockKey notin res.contentUploaded
+
+  test "CONTROL: another content class (a tx object) that changed keeps skip-if-present without --refresh":
+    let before = store.get(txKey).data
+    writeFile(tree / txKey, readFile(tree / txKey) & " ")
+    let res = publishTree(store, tree, defaultOptions())[0]
+    check txKey notin res.contentRefreshed
+    check store.get(txKey).data == before
