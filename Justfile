@@ -573,6 +573,21 @@ check-chain-compat *ARGS:
 check-chain-compat-selftest:
     node tools/chain/check-chain-compat-selftest.mjs
 
+# SEC-962: the check of the trees a deploy will serve (`check-served-trees.mjs`).
+# The Nim suite pins the private-path definition; the selftest plants one defect per
+# arm in real trees whose containers the pinned library's writer produced. Both build
+# against `$CT_TRACE_FORMAT_NIM_SRC`, so this needs the dev shell, and it is kept out
+# of `chain-selftest` because that recipe's membership is mirrored in CI.
+check-served-trees-selftest:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${CT_TRACE_FORMAT_NIM_SRC:?run this inside the dev shell: nix develop .#ci --command just …}"
+    paths=(-p:"$CT_TRACE_FORMAT_NIM_SRC/src")
+    IFS=: read -ra extra <<< "${CT_NIM_EXTRA_PATHS:-}"
+    for p in "${extra[@]}"; do [ -n "$p" ] && paths+=(-p:"$p"); done
+    nim c -r --hints:off "${paths[@]}" -o:"${TMPDIR:-/tmp}/tservedtrees" tests/tservedtrees.nim
+    node tools/chain/check-served-trees-selftest.mjs
+
 chain-selftest:
     node tools/chain/replay-selftest.mjs
     node tools/chain/check-chain-compat-selftest.mjs

@@ -1,0 +1,568 @@
+#!/usr/bin/env node
+// Check the trees a deploy will serve, BEFORE the upload (SEC-962).
+//
+//   node tools/chain/check-served-trees.mjs --site DIR --origin URL|DIR \
+//        --pointer-targets DIR [--cache DIR] [--helper BIN] [--timeout-ms N]
+//   node tools/chain/check-served-trees.mjs --origin URL|DIR --chain C \
+//        --generation G --upload-tree DIR --pointer-targets DIR …
+//
+// `--site` is the tree this deploy uploads (`--upload-tree` is the same flag by
+// another name). `--pointer-targets` is a staged copy of what the origin serves
+// now (`$LIVE_ORIGIN` in the publish workflow). `--origin` is the origin itself,
+// an `https://` base or a local directory. The check READS these and writes only
+// to its cache (`--cache`, default `$XDG_CACHE_HOME/blocktracer/served-trees`); it
+// never writes to any origin.
+//
+// The checks, each failing closed with a finding that names the object:
+//
+//  1. THE LIVE COPY. `--pointer-targets` is required, must be a directory, and
+//     must hold `d/<chain>/current.json` for every chain in the client registry
+//     the upload carries (`registry/chains.v*.json`). Without a staged live copy
+//     nothing below could see what the origin serves, so nothing is skipped
+//     quietly: the check refuses instead.
+//  2. EVERY CONTAINER DECODES. Every `*.ct` file in the upload AND in the live
+//     copy (all of them, whether or not a manifest names one) is decoded in full
+//     with the pinned trace-format library (`served_trees_scan.nim`): every
+//     member, every value. An undecodable container, or one carrying a member the
+//     decoder does not know, fails. A container whose bytes are not a container
+//     is decoded through the encoding its trace's `manifest.json` declares
+//     (`container.encoding: "br"`); with no such declaration it fails.
+//  3. NO PRIVATE PATH. No text in any container — every string of every member,
+//     value, call argument and nested value, and every printable run of every
+//     member's stored bytes — matches a private-path pattern. The patterns are
+//     data, read at run time from `tools/chain/private-path-patterns.json` (home
+//     directories under /home, /Users, C:\Users and /root, and Nix or Guix store
+//     paths); a missing or malformed file refuses the run. A finding names the
+//     pattern and where the text is, never the text.
+//  4. UNCHANGED TRACES (N7). A trace directory both trees hold carries
+//     byte-identical `positions.json`, `calltrace.json` and `instructions.json`:
+//     an unchanged trace address means unchanged objects.
+//  5. THE POINTERS PARSE. Every `src/**/current.json` and `d/<chain>/current.json`
+//     in either tree, and the origin's `d/<chain>/current.json` for every chain
+//     checked, is readable and is a JSON object. Which bundle a pointer may name is
+//     not judged here.
+//
+// THE EXTENSION POINT. The full form of this check also judges every container
+// against the current per-class source-display decision. That judgement needs data
+// this tree does not publish yet. It belongs in `CONTAINER_CHECKS` below (one entry
+// per judgement over a decoded container) and `PER_CLASS_CHECKS` (one entry per
+// judgement over the walked trees); the command line does not change when they are
+// added.
+//
+// THE CACHE. A container's verdict is cached under the sha256 of its stored bytes
+// and the checker version (the helper's sources, the pinned library's path and the
+// sha256 of the pattern file), and reused only when both are equal.
+//
+// Exit 0 when every check passes, 1 on a finding, 2 on a usage error.
+
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { brotliDecompressSync } from 'node:zlib';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+export const PROGRESS_EVERY = 50000;
+export const UNCHANGED_TRACE_FILES = ['positions.json', 'calltrace.json', 'instructions.json'];
+const CTFS_MAGIC = Buffer.from([0xc0, 0xde, 0x72, 0xac, 0xe2]);
+const HELPER_SOURCES = ['served_trees_scan.nim', 'served_trees_decode.nim'];
+const JOBS_PER_BATCH = 2000;
+export const PATTERNS_FILE = join(HERE, 'private-path-patterns.json');
+export const PATTERNS_FORMAT = 'blocktracer/private-path-patterns@1';
+
+/**
+ * Whether `regex` keeps to the portable subset the pattern file's `_comment` states
+ * (JavaScript `u` RegExp and PCRE read it alike): every group is `(` or `(?:`, and
+ * every escape is a literal punctuation character or `\xHH`. Returns why not, or ''.
+ */
+export function nonPortable(regex) {
+  for (let i = 0; i < regex.length; i++) {
+    const c = regex[i];
+    if (c === '(' && regex[i + 1] === '?' && regex[i + 2] !== ':') {
+      return `a group modifier at offset ${i} (only "(?:" is portable)`;
+    }
+    if (c === '\\') {
+      const e = regex[i + 1];
+      if (e === 'x' && /^[0-9A-Fa-f]{2}$/.test(regex.slice(i + 2, i + 4))) { i += 3; continue; }
+      if (e !== undefined && '\\/[](){}|^$*+?.-'.includes(e)) { i += 1; continue; }
+      return `the escape \\${e ?? ''} at offset ${i} (only escaped punctuation and \\xHH are portable)`;
+    }
+  }
+  return '';
+}
+
+/**
+ * The private-path patterns, read and checked: `{patterns: [{name, regex, re,
+ * description}], digest}` or `{why}`. The file is the ONE definition; nothing here
+ * adds to it.
+ */
+export function loadPatterns(file = PATTERNS_FILE) {
+  let bytes;
+  try { bytes = readFileSync(file); } catch (e) { return { why: `${file} cannot be read (${e.code ?? e.message})` }; }
+  let doc;
+  try { doc = JSON.parse(bytes.toString('utf8')); } catch (e) { return { why: `${file} does not parse as JSON (${e.message})` }; }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { why: `${file} is not a JSON object` };
+  if (doc.format !== PATTERNS_FORMAT) return { why: `${file} states format ${JSON.stringify(doc.format)}, not ${PATTERNS_FORMAT}` };
+  if (!Array.isArray(doc.patterns) || doc.patterns.length === 0) return { why: `${file} lists no patterns` };
+  const names = new Set();
+  const patterns = [];
+  for (const [i, p] of doc.patterns.entries()) {
+    const at = `${file} patterns[${i}]`;
+    if (!p || typeof p !== 'object') return { why: `${at} is not an object` };
+    for (const k of ['name', 'regex', 'description']) {
+      if (typeof p[k] !== 'string' || p[k].trim() === '') return { why: `${at} has no ${k}` };
+    }
+    if (names.has(p.name)) return { why: `${at} repeats the name ${p.name}` };
+    names.add(p.name);
+    const np = nonPortable(p.regex);
+    if (np) return { why: `${at} (${p.name}) leaves the portable subset: ${np}` };
+    let re;
+    try { re = new RegExp(p.regex, 'u'); } catch (e) { return { why: `${at} (${p.name}) does not compile: ${e.message}` }; }
+    if (re.test('')) return { why: `${at} (${p.name}) matches the empty text` };
+    patterns.push({ name: p.name, regex: p.regex, re, description: p.description });
+  }
+  return { patterns, digest: createHash('sha256').update(bytes).digest('hex') };
+}
+
+/**
+ * The private-path judgement over one decoded container: every decoded text, then
+ * the printable runs of each member's stored bytes (a member already found to carry
+ * one through its decoded texts is not reported again through its bytes). A finding
+ * names the pattern and the place, never the text.
+ */
+export function privatePathCheck(decoded, { patterns }) {
+  const out = [];
+  const membersHit = new Set();
+  const first = (text) => patterns.find((p) => p.re.test(text));
+  for (const t of decoded.texts ?? []) {
+    const p = first(t.text);
+    if (!p) continue;
+    out.push({ check: 'private-path', what: `${t.at} holds a private-path-shaped text (pattern ${p.name})` });
+    membersHit.add(t.at.split(':')[0]);
+  }
+  const rawHit = new Map();
+  for (const r of decoded.raw ?? []) {
+    if (rawHit.has(r.member)) continue;
+    const stem = r.member.split('.')[0];
+    if (membersHit.has(r.member) || membersHit.has(stem)) continue;
+    const p = first(r.text);
+    if (p) rawHit.set(r.member, p.name);
+  }
+  for (const [member, name] of rawHit) {
+    out.push({ check: 'private-path', what: `${member}: stored bytes hold a private-path-shaped text (pattern ${name})` });
+  }
+  return out;
+}
+
+/**
+ * The judgements every decoded container receives, in order. Each is
+ * `(decoded, ctx) => [{check, what}]`; `ctx` carries the loaded patterns. A per-class
+ * judgement is added here.
+ */
+export const CONTAINER_CHECKS = [privatePathCheck];
+
+/**
+ * Judgements over the walked trees that depend on the per-class source-display
+ * decision. Empty in this form of the check; each entry is
+ * `({ site, live, chains, walk, fail }) => void` and is run after the checks above.
+ */
+export const PER_CLASS_CHECKS = [];
+
+/**
+ * A reader over an origin: an `https://…` base or a local directory. Each answer is
+ * `{state: 'found', json}`, `{state: 'absent'}` or `{state: 'unreachable', why}`.
+ */
+export function originReader(origin, { timeoutMs = 30000, fetchImpl = globalThis.fetch } = {}) {
+  if (/^https?:\/\//.test(origin)) {
+    const base = origin.replace(/\/+$/, '');
+    return async (rel) => {
+      let res;
+      try {
+        res = await fetchImpl(`${base}/${rel}`, { redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
+      } catch (e) {
+        return { state: 'unreachable', why: `${rel}: ${e.message}` };
+      }
+      if (res.status === 404) return { state: 'absent' };
+      if (!res.ok) return { state: 'unreachable', why: `${rel}: HTTP ${res.status}` };
+      try { return { state: 'found', json: JSON.parse(await res.text()) }; } catch (e) {
+        return { state: 'unreachable', why: `${rel}: not JSON (${e.message})` };
+      }
+    };
+  }
+  return async (rel) => {
+    const p = join(origin, rel);
+    if (!existsSync(p)) return { state: 'absent' };
+    try { return { state: 'found', json: JSON.parse(readFileSync(p, 'utf8')) }; } catch (e) {
+      return { state: 'unreachable', why: `${rel}: ${e.message}` };
+    }
+  };
+}
+
+/** `{ok: true, json}` when `file` reads and parses as a JSON object, else `{ok: false, why}`. */
+export function readJsonObject(file) {
+  let text;
+  try { text = readFileSync(file, 'utf8'); } catch (e) { return { ok: false, why: `cannot be read (${e.code ?? e.message})` }; }
+  let json;
+  try { json = JSON.parse(text); } catch (e) { return { ok: false, why: `does not parse as JSON (${e.message})` }; }
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return { ok: false, why: 'is not a JSON object' };
+  return { ok: true, json };
+}
+
+/** The chains of the upload's client registry (`registry/chains.v*.json`), or `{why}`. */
+export function registryChains(site) {
+  const dir = join(site, 'registry');
+  let names = [];
+  try { names = readdirSync(dir).filter((n) => /^chains\.v\d+\.json$/.test(n)).sort(); } catch { /* below */ }
+  if (names.length === 0) return { why: 'the upload carries no registry/chains.v*.json, so the client\'s chains are unknown' };
+  const rel = `registry/${names[names.length - 1]}`;
+  const r = readJsonObject(join(site, rel));
+  if (!r.ok) return { why: `${rel} ${r.why}` };
+  const chains = r.json.chains;
+  if (!chains || typeof chains !== 'object' || Array.isArray(chains) || Object.keys(chains).length === 0) {
+    return { why: `${rel} lists no chains` };
+  }
+  return { rel, chains: Object.keys(chains).sort() };
+}
+
+/**
+ * Every file under each root, once: the containers, the trace directories, the
+ * pointers. Prints a progress line every PROGRESS_EVERY objects.
+ */
+export function walkTrees(roots, { log = (s) => console.error(s) } = {}) {
+  const w = { objects: 0, containers: new Map(), traceDirs: new Map(), pointers: [] };
+  const started = Date.now();
+  const visit = (root, label) => {
+    const stack = [''];
+    while (stack.length) {
+      const rel = stack.pop();
+      let entries;
+      try { entries = readdirSync(join(root, rel), { withFileTypes: true }); } catch (e) {
+        w.pointers.push({ label, rel: rel || '.', unreadableDir: e.code ?? e.message });
+        continue;
+      }
+      for (const e of entries) {
+        const r = rel ? `${rel}/${e.name}` : e.name;
+        if (e.isDirectory()) { stack.push(r); continue; }
+        w.objects += 1;
+        if (w.objects % PROGRESS_EVERY === 0) {
+          log(`check-served-trees: ${w.objects} objects walked, ${w.containers.size} containers, `
+            + `${w.traceDirs.size} trace directories, ${Date.now() - started} ms`);
+        }
+        if (r.endsWith('.ct')) {
+          if (!w.containers.has(r)) w.containers.set(r, []);
+          w.containers.get(r).push(label);
+        }
+        const parts = r.split('/');
+        if (parts[0] === 't' && (e.name === 'manifest.json' || e.name === 'trace.ct')) {
+          const d = parts.slice(0, -1).join('/');
+          if (!w.traceDirs.has(d)) w.traceDirs.set(d, new Set());
+          w.traceDirs.get(d).add(label);
+        }
+        if ((parts[0] === 'src' && e.name === 'current.json')
+          || (parts[0] === 'd' && parts.length === 3 && e.name === 'current.json')) {
+          w.pointers.push({ label, rel: r });
+        }
+      }
+    }
+  };
+  for (const [label, root] of roots) visit(root, label);
+  return w;
+}
+
+/** The checker version: the helper's own, which names its sources and the library. */
+function helperSourceDigest() {
+  const h = createHash('sha256');
+  for (const f of HELPER_SOURCES) { h.update(f); h.update(readFileSync(join(HERE, f))); }
+  return h;
+}
+
+/**
+ * The helper binary: `--helper`, else `$BT_SERVED_TREES_HELPER`, else built from
+ * this directory against `$CT_TRACE_FORMAT_NIM_SRC` into the cache, keyed by its
+ * sources and the library path.
+ */
+export function resolveHelper({ helper, cacheDir }) {
+  if (helper) return helper;
+  if (process.env.BT_SERVED_TREES_HELPER) return process.env.BT_SERVED_TREES_HELPER;
+  const lib = process.env.CT_TRACE_FORMAT_NIM_SRC;
+  if (!lib) {
+    throw new Error('CT_TRACE_FORMAT_NIM_SRC is not set: run this inside the dev shell '
+      + '(nix develop .#ci --command …) or pass --helper');
+  }
+  const h = helperSourceDigest();
+  h.update(lib);
+  h.update(process.env.CT_NIM_EXTRA_PATHS ?? '');
+  const key = h.digest('hex').slice(0, 24);
+  const bin = join(cacheDir, 'helper', key, 'served-trees-scan');
+  if (existsSync(bin)) return bin;
+  mkdirSync(dirname(bin), { recursive: true });
+  const paths = [`-p:${lib}/src`,
+    ...(process.env.CT_NIM_EXTRA_PATHS ?? '').split(':').filter(Boolean).map((p) => `-p:${p}`)];
+  const r = spawnSync('nim', ['c', '--hints:off', '-d:release', ...paths, `-d:TraceFormatSrc=${lib}`,
+    `--nimcache:${join(cacheDir, 'helper', key, 'nimcache')}`, `-o:${bin}`,
+    join(HERE, 'served_trees_scan.nim')], { stdio: ['ignore', 'inherit', 'inherit'] });
+  if (r.status !== 0 || !existsSync(bin)) throw new Error(`building the served-trees helper failed (exit ${r.status})`);
+  return bin;
+}
+
+function parseArgs(argv) {
+  const o = { chains: [] };
+  const take = (i) => { if (i + 1 >= argv.length) throw new Error(`${argv[i]} needs a value`); return argv[i + 1]; };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    switch (a) {
+      case '--site': case '--upload-tree': o.site = take(i); i++; break;
+      case '--origin': o.origin = take(i); i++; break;
+      case '--pointer-targets': o.live = take(i); i++; break;
+      case '--chain': o.chains.push(take(i)); i++; break;
+      case '--generation': o.generation = take(i); i++; break;
+      case '--cache': o.cache = take(i); i++; break;
+      case '--helper': o.helper = take(i); i++; break;
+      case '--timeout-ms': {
+        o.timeoutMs = Number(take(i)); i++;
+        if (!Number.isInteger(o.timeoutMs) || o.timeoutMs <= 0) throw new Error('--timeout-ms needs a positive integer');
+        break;
+      }
+      default: throw new Error(`unknown argument ${a}`);
+    }
+  }
+  if (!o.site) throw new Error('--site DIR (or --upload-tree DIR) is required');
+  if (!o.origin) throw new Error('--origin URL|DIR is required');
+  if (!o.live) {
+    throw new Error('--pointer-targets DIR is required: a staged copy of what the origin serves now '
+      + '(the trees it holds are checked too, so the check does not run without it)');
+  }
+  if (o.generation && o.chains.length !== 1) throw new Error('--generation needs exactly one --chain');
+  for (const [flag, dir] of [['--site', o.site], ['--pointer-targets', o.live]]) {
+    let st = null;
+    try { st = statSync(dir); } catch { /* below */ }
+    if (!st || !st.isDirectory()) throw new Error(`${flag} ${dir} is not a directory`);
+  }
+  return o;
+}
+
+/** The raw container bytes of `rel` in `root`, or `{why}`. */
+function rawContainer(root, rel) {
+  const stored = readFileSync(join(root, rel));
+  if (stored.subarray(0, CTFS_MAGIC.length).equals(CTFS_MAGIC)) return { stored, raw: null };
+  const manifest = join(root, dirname(rel), 'manifest.json');
+  const m = existsSync(manifest) ? readJsonObject(manifest) : { ok: false };
+  const declared = m.ok ? m.json.container : null;
+  const named = declared && typeof declared === 'object' && (declared.file ?? 'trace.ct') === rel.split('/').pop();
+  if (named && declared.encoding === 'br') {
+    try { return { stored, raw: brotliDecompressSync(stored) }; } catch (e) {
+      return { stored, why: `the manifest declares encoding "br" and the bytes do not decompress (${e.message})` };
+    }
+  }
+  if (named && declared.encoding !== undefined && declared.encoding !== '' && declared.encoding !== 'identity') {
+    return { stored, why: `the manifest declares encoding "${declared.encoding}", which this check does not decode` };
+  }
+  return { stored, why: 'the bytes are not a CTFS container and no manifest declares an encoding for them' };
+}
+
+/** Decode and judge every container; `fail(check, object, what)` per finding. */
+function scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx, fail, log }) {
+  const stats = { containers: 0, scanned: 0, cacheHits: 0, containerBytes: 0, values: 0, helperPeakRssKiB: 0 };
+  const verdictDir = join(cacheDir, 'verdicts');
+  const tmpDir = join(cacheDir, 'tmp', `${process.pid}`);
+  const pending = [];   // {id, path, object, cachePath, containerHash}
+  const report = (object, v) => {
+    if (!v.ok) { fail('container', object, `undecodable: ${v.why}`); return; }
+    stats.values += v.values ?? 0;
+    for (const f of v.findings) fail(f.check, object, f.what);
+  };
+  // The verdict on one decoded container: what the helper reported, judged.
+  const judge = (d) => {
+    if (!d.ok) return { ok: false, why: d.why };
+    const findings = [];
+    for (const check of CONTAINER_CHECKS) findings.push(...check(d, ctx));
+    return { ok: true, values: d.values, findings };
+  };
+  const flush = () => {
+    if (pending.length === 0) return;
+    const jobs = join(tmpDir, 'jobs.jsonl');
+    writeFileSync(jobs, pending.map((p) => JSON.stringify({ id: p.id, path: p.path })).join('\n') + '\n');
+    const r = spawnSync(helper, ['--jobs', jobs], { encoding: 'utf8', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'inherit'] });
+    const byId = new Map();
+    let done = null;
+    for (const line of (r.stdout ?? '').split('\n')) {
+      if (!line.trim()) continue;
+      let j;
+      try { j = JSON.parse(line); } catch { continue; }
+      if (j.done !== undefined) done = j; else byId.set(j.id, j);
+    }
+    if (r.status !== 0 || !done) {
+      fail('container', '(helper)', `the container scan did not complete (exit ${r.status}${r.signal ? `, ${r.signal}` : ''})`);
+    }
+    if (done) stats.helperPeakRssKiB = Math.max(stats.helperPeakRssKiB, done.peakRssKiB ?? 0);
+    for (const p of pending) {
+      const d = byId.get(p.id);
+      if (!d) { fail('container', p.object, 'the scan returned no verdict for it'); continue; }
+      const v = judge(d);
+      stats.scanned += 1;
+      report(p.object, v);
+      mkdirSync(dirname(p.cachePath), { recursive: true });
+      const tmp = `${p.cachePath}.tmp.${process.pid}`;
+      writeFileSync(tmp, JSON.stringify({ containerHash: p.containerHash, checkerVersion, verdict: v }));
+      renameSync(tmp, p.cachePath);
+    }
+    rmSync(tmpDir, { recursive: true, force: true });
+    mkdirSync(tmpDir, { recursive: true });
+    pending.length = 0;
+  };
+  mkdirSync(tmpDir, { recursive: true });
+  let seen = 0;
+  for (const [rel, labels] of walk.containers) {
+    for (const label of labels) {
+      const root = roots.get(label);
+      const object = `${label}:${rel}`;
+      stats.containers += 1;
+      seen += 1;
+      if (seen % PROGRESS_EVERY === 0) log(`check-served-trees: ${seen} containers read`);
+      let c;
+      try { c = rawContainer(root, rel); } catch (e) {
+        fail('container', object, `cannot be read (${e.code ?? e.message})`);
+        continue;
+      }
+      stats.containerBytes += c.stored.length;
+      if (c.why) { fail('container', object, `undecodable: ${c.why}`); continue; }
+      const containerHash = `sha256:${createHash('sha256').update(c.stored).digest('hex')}`;
+      const key = createHash('sha256').update(`${containerHash}\n${checkerVersion}`).digest('hex');
+      const cachePath = join(verdictDir, key.slice(0, 2), `${key}.json`);
+      if (existsSync(cachePath)) {
+        const cached = readJsonObject(cachePath);
+        if (cached.ok && cached.json.containerHash === containerHash
+          && cached.json.checkerVersion === checkerVersion && cached.json.verdict) {
+          stats.cacheHits += 1;
+          report(object, cached.json.verdict);
+          continue;
+        }
+      }
+      let path = join(root, rel);
+      if (c.raw) {
+        path = join(tmpDir, `${pending.length}.ct`);
+        writeFileSync(path, c.raw);
+      }
+      pending.push({ id: String(pending.length), path, object, cachePath, containerHash });
+      if (pending.length >= JOBS_PER_BATCH) flush();
+    }
+  }
+  flush();
+  rmSync(join(cacheDir, 'tmp', `${process.pid}`), { recursive: true, force: true });
+  return stats;
+}
+
+export async function main(argv = process.argv.slice(2),
+  { fetchImpl, log = (s) => console.error(s), patternsFile = PATTERNS_FILE } = {}) {
+  const t0 = Date.now();
+  let o;
+  try { o = parseArgs(argv); } catch (e) {
+    log(`check-served-trees: ${e.message}`);
+    return 2;
+  }
+  const pats = loadPatterns(patternsFile);
+  if (pats.why) {
+    log(`check-served-trees: the private-path patterns cannot be used, so the run is refused: ${pats.why}`);
+    return 2;
+  }
+  const findings = [];
+  const fail = (check, object, what) => findings.push(`[${check}] ${object}: ${what}`);
+  const roots = new Map([['upload', resolve(o.site)], ['live', resolve(o.live)]]);
+
+  // 1. The client registry, and the live copy's pointer for every chain in it.
+  const reg = registryChains(o.site);
+  if (reg.why) fail('registry', 'upload:registry', reg.why);
+  const registered = reg.chains ?? [];
+  for (const c of o.chains) if (reg.chains && !registered.includes(c)) fail('registry', `upload:${reg.rel}`, `has no chain ${c}`);
+  for (const c of registered) {
+    if (!existsSync(join(o.live, 'd', c, 'current.json'))) {
+      fail('pointer-targets', `live:d/${c}/current.json`, 'is missing: --pointer-targets is not a staged copy '
+        + 'of the live origin for every chain the client registry lists');
+    }
+  }
+  const chains = o.chains.length ? o.chains : registered;
+  if (o.generation) log(`check-served-trees: ${chains[0]}: this upload makes generation ${o.generation} current`);
+
+  // 5 (origin half). The origin's pointer for every chain checked.
+  const read = originReader(o.origin, { timeoutMs: o.timeoutMs ?? 30000, fetchImpl });
+  for (const c of chains) {
+    const cur = await read(`d/${c}/current.json`);
+    if (cur.state === 'unreachable') fail('pointer', `origin:d/${c}/current.json`, `unreadable: ${cur.why}`);
+    else if (cur.state === 'found' && (!cur.json || typeof cur.json !== 'object' || Array.isArray(cur.json))) {
+      fail('pointer', `origin:d/${c}/current.json`, 'is not a JSON object');
+    } else if (cur.state === 'absent' && !existsSync(join(o.site, 'd', c, 'current.json'))) {
+      fail('pointer', `origin:d/${c}/current.json`, 'is not served and this upload does not carry one');
+    }
+  }
+
+  // Walk both trees once.
+  const walk = walkTrees(roots, { log });
+
+  // 5 (tree half). Every served pointer parses.
+  for (const p of walk.pointers) {
+    if (p.unreadableDir) { fail('pointer', `${p.label}:${p.rel}`, `directory cannot be read (${p.unreadableDir})`); continue; }
+    const r = readJsonObject(join(roots.get(p.label), p.rel));
+    if (!r.ok) fail('pointer', `${p.label}:${p.rel}`, r.why);
+  }
+
+  // 4. Unchanged traces (N7).
+  let sharedTraces = 0;
+  for (const [d, labels] of walk.traceDirs) {
+    if (!(labels.has('upload') && labels.has('live'))) continue;
+    sharedTraces += 1;
+    for (const f of UNCHANGED_TRACE_FILES) {
+      const a = join(roots.get('upload'), d, f);
+      const b = join(roots.get('live'), d, f);
+      const ina = existsSync(a);
+      const inb = existsSync(b);
+      if (ina !== inb) {
+        fail('unchanged-trace', `${d}/${f}`, `present in ${ina ? 'the upload' : 'the live copy'} only`);
+      } else if (ina && !readFileSync(a).equals(readFileSync(b))) {
+        fail('unchanged-trace', `${d}/${f}`, 'differs between the upload and the live copy at the same trace address');
+      }
+    }
+  }
+
+  // 2 and 3. Every container, decoded and judged.
+  const cacheDir = resolve(o.cache ?? join(process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? '.', '.cache'),
+    'blocktracer', 'served-trees'));
+  let helper = null;
+  let checkerVersion = null;
+  try {
+    helper = resolveHelper({ helper: o.helper, cacheDir });
+    const v = spawnSync(helper, ['--checker-version'], { encoding: 'utf8' });
+    if (v.status !== 0 || !v.stdout.trim()) throw new Error(`${helper} --checker-version exited ${v.status}`);
+    checkerVersion = `${v.stdout.trim()}+patterns:${pats.digest.slice(0, 16)}`;
+  } catch (e) {
+    fail('container', '(helper)', `the container check cannot run: ${e.message}`);
+  }
+  let stats = null;
+  if (helper && checkerVersion) {
+    stats = scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx: { patterns: pats.patterns }, fail, log });
+  }
+
+  // The per-class judgements (none in this form; see PER_CLASS_CHECKS).
+  for (const check of PER_CLASS_CHECKS) check({ site: o.site, live: o.live, chains, walk, fail });
+
+  const peakKiB = process.resourceUsage().maxRSS;
+  log(`check-served-trees: ${pats.patterns.length} private-path patterns (sha256 ${pats.digest.slice(0, 16)}), `
+    + `${chains.length} chain(s) [${chains.join(', ')}], ${walk.objects} objects, `
+    + `${walk.pointers.length} pointers, ${sharedTraces} trace(s) in both trees`
+    + (stats ? `, ${stats.containers} containers (${stats.scanned} decoded, ${stats.cacheHits} from cache, `
+      + `${stats.containerBytes} bytes stored, ${stats.values} values decoded), checker ${checkerVersion}` : '')
+    + `, ${Date.now() - t0} ms, peak RSS ${peakKiB} KiB (helper ${stats?.helperPeakRssKiB ?? 0} KiB)`);
+  if (findings.length) {
+    log(`check-served-trees: FAIL, ${findings.length} finding(s):`);
+    for (const f of findings) log(`  ${f}`);
+    return 1;
+  }
+  log('check-served-trees: PASS');
+  return 0;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main();
+}
