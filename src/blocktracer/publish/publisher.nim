@@ -100,6 +100,8 @@ func classOf*(key: string): ObjClass =
     return ocAsset
   if k == "index.html" or k == "sitemap.xml" or k == "robots.txt":
     return ocPointer                               # site home / release pointers
+  if k.startsWith("sitemap/") and k.endsWith(".xml"):
+    return ocPointer                               # a sitemap part: rewritten, it grows (S1)
   if k.endsWith(".html"):
     return ocEntryPage
   # Anything unrecognised is treated as immutable content: safe (skip-if-present),
@@ -208,6 +210,9 @@ type
     haltedBeforePointer*: bool     ## crash simulated before the visibility flip
     registryMerged*: bool          ## the registry row was merged into the stored one (§2.5)
     registryWritten*: bool         ## …and the merge changed it, so it was written
+    sitemapIndexParts*: int        ## parts the merged sitemap index names (0 = not merged)
+    sitemapIndexWritten*: bool     ## …and the merge changed it, so it was written
+    sitemapLegacyReplaced*: bool   ## the stored sitemap.xml was a single urlset, now an index
     pagesRewritten*: seq[string]   ## existing pages a pack overwrote, after the pointer
     pagesGuarded*: seq[string]     ## …and those skipped because the stored one is newer
     listedPrefixes*: seq[string]   ## the prefixes the store was listed under (§2.5)
@@ -611,6 +616,124 @@ proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
     releaseLease(store, registryLeaseName, opts.writer)
 
 # ---------------------------------------------------------------------------
+# The sitemap index (Publishing-And-Caching §2.5, S1): a merged pointer, like the registry.
+# ---------------------------------------------------------------------------
+#
+# `sitemap.xml` is ONE global object over every chain's parts (`sitemap/site.xml`,
+# `sitemap/{chain}/lists.xml`, `…/e{epoch}.xml`, `…/a{c}.xml`). A tree holds one chain's
+# parts, so an index built from a tree names one chain, and uploading it would drop the
+# others' parts from search. So the tree's own `sitemap.xml` is NEVER uploaded; the index
+# is built here, from the STORE's parts plus this tree's, under the registry lease:
+#
+#   S1  every part this tree carries is at most 50,000 URLs and 50 MB (the protocol's cap);
+#       refused before anything is uploaded
+#   S2  read-merge-write under `_leases/registry.lock`, the registry's lease (R4)
+#   S3  the index names every part the stored index named; one it named that the store no
+#       longer holds is refused, never silently dropped
+#   S4  every part the index names is in the store (listed after this publish's uploads)
+#   S5  a stored single-urlset sitemap.xml (the pre-S1 format) is replaced by the index
+#   S6  a merge that changes nothing is not written
+
+const sitemapPartMaxUrls* = 50_000
+const sitemapPartMaxBytes* = 50 * 1024 * 1024
+
+func isSitemapPart*(k: string): bool =
+  k.startsWith("sitemap/") and k.endsWith(".xml")
+
+func sitemapLocs*(xml: string): seq[string] =
+  ## Every `<loc>` value, in order.
+  var i = 0
+  while true:
+    let a = xml.find("<loc>", i)
+    if a < 0: break
+    let b = xml.find("</loc>", a)
+    if b < 0: break
+    result.add xml[a + 5 ..< b].strip
+    i = b + 6
+
+func sitemapPartProblem*(key, xml: string): string =
+  ## S1. "" when the part is within the protocol's limits.
+  if xml.len > sitemapPartMaxBytes:
+    return "S1: sitemap part " & key & " is " & $xml.len & " bytes, over the protocol's " &
+      $sitemapPartMaxBytes
+  let n = xml.count("<url>")
+  if n > sitemapPartMaxUrls:
+    return "S1: sitemap part " & key & " names " & $n & " URLs, over the protocol's " &
+      $sitemapPartMaxUrls & "; split it"
+  ""
+
+func siteOriginOf*(xml: string): string =
+  ## `scheme://host` of the first `<loc>` (a part's pages are on the site's own origin).
+  let locs = sitemapLocs(xml)
+  if locs.len == 0: return ""
+  let u = locs[0]
+  let s = u.find("://")
+  if s < 0: return ""
+  let e = u.find('/', s + 3)
+  if e < 0: u else: u[0 ..< e]
+
+func sitemapIndexXml*(origin: string, parts: seq[string]): string =
+  result = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  result.add "<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+  for p in parts:
+    result.add "  <sitemap><loc>" & origin & "/" & p & "</loc></sitemap>\n"
+  result.add "</sitemapindex>\n"
+
+proc mergeSitemapIndexUnderLease*(store: ObjectStore, treeDir: string, treeParts: seq[string],
+                                  writer: string, res: var PublishResult) =
+  ## S2–S6. `treeParts` are already uploaded and confirmed.
+  var origin = ""
+  for p in treeParts:
+    origin = siteOriginOf(readFile(treeDir / p))
+    if origin.len > 0: break
+  if origin.len == 0:
+    raise newException(PublishError, "sitemap: no part this tree carries names a page, so " &
+      "the site origin for the index is unknown; refusing to write sitemap.xml")
+  if not store.putIfAbsent(leaseKey(registryLeaseName), writer & "\n"):
+    raise newException(PublishError,
+      "registry lease " & leaseKey(registryLeaseName) & " is held by another writer; " &
+      "refusing to write sitemap.xml outside it (S2). Retry next tick.")
+  if leaseHeld != nil: leaseHeld(leaseKey(registryLeaseName))
+  try:
+    var inStore = initHashSet[string]()
+    for k in store.list("sitemap/"):
+      if isSitemapPart(k): inStore.incl k
+    for p in treeParts:
+      if p notin inStore:
+        raise newException(PublishError, "S4: sitemap part " & p & " was uploaded and the " &
+          "store does not list it; refusing to name it in sitemap.xml")
+    let (data, outcome) = store.fetch("sitemap.xml")
+    var named: seq[string]
+    case outcome
+    of foUnreadable:
+      raise newException(PublishError, "cannot read sitemap.xml; refusing to merge (S2)")
+    of foAbsent: discard
+    of foFound:
+      if "<sitemapindex" in data:
+        for loc in sitemapLocs(data):
+          let i = loc.find("/sitemap/")
+          if i < 0:
+            raise newException(PublishError, "S3: the stored sitemap.xml names " & loc &
+              ", which is not a sitemap part; refusing to rewrite it")
+          named.add loc[i + 1 .. ^1]
+      else:
+        res.sitemapLegacyReplaced = true             # S5
+    for p in named:
+      if p notin inStore:
+        raise newException(PublishError, "S3: the stored sitemap.xml names " & p & ", and " &
+          "the store does not hold it; refusing to drop it silently or to name a missing part")
+    var parts = toSeq(inStore)
+    parts.sort()
+    let merged = sitemapIndexXml(origin, parts)
+    res.sitemapIndexParts = parts.len
+    if outcome != foFound or merged != data:          # S6
+      store.put("sitemap.xml", merged)
+      res.sitemapIndexWritten = true
+      res.pointersWritten.add "sitemap.xml"
+  finally:
+    releaseLease(store, registryLeaseName, writer)
+
+# ---------------------------------------------------------------------------
 # Scoped listing: the store is listed under the prefixes this publish touches,
 # never as a whole (`listMeta("")` listed 386,502 objects on 2026-11-02).
 # ---------------------------------------------------------------------------
@@ -796,6 +919,14 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   proc siteLevel(k: string): bool =
     not (k.startsWith("d/") or k.startsWith("src/") or k.split('/')[0] in treeChains)
   keys = keys.filterIt(not (siteLevel(it) and it in done))
+  # S1: the tree's own sitemap.xml names only this tree's parts, so it is never uploaded;
+  # the index is merged from the store below. Every part is within the protocol's cap
+  # before anything is written.
+  keys = keys.filterIt(it != "sitemap.xml")
+  let sitemapParts = keys.filterIt(isSitemapPart(it))
+  for k in sitemapParts:
+    let bad = sitemapPartProblem(k, readFile(treeDir / k))
+    if bad.len > 0: raise newException(PublishError, bad)
 
   keys.sort(proc(a, b: string): int =
     let ra = rankOf(classOf(a))
@@ -1065,6 +1196,10 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
         " object(s) were uploaded in bulk and the store does not confirm all of " &
         "them — " & bad.join("; "))
 
+  # S2-S6: the sitemap index, merged from the store's parts once this publish's are confirmed.
+  if sitemapParts.len > 0:
+    mergeSitemapIndexUnderLease(store, treeDir, sitemapParts, opts.writer, result)
+
   if opts.haltBeforePointer:
     # Crash simulated after all content is in place but before the visibility flip.
     # The store now holds unreferenced content (safe, §2.3) and `current.json`
@@ -1174,6 +1309,7 @@ const knownGlobalPointers = [
   "idx/",           # global hash index, built over every chain by buildGlobalHashIndex
   "assets/", "_a/", # fonts and immutable client assets
   "index.html", "sitemap.xml", "robots.txt", "404.html",
+  "sitemap/",       # sitemap parts; the index over them is merged under the lease (S1)
 ]
 
 func isChainScoped(key: string): bool =
