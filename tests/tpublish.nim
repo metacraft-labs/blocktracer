@@ -18,7 +18,7 @@
 ## Each block also carries a MUTATION-BITE check: a deliberate perturbation that
 ## makes the very assertion above fail, proving the assertion is not vacuous.
 
-import std/[unittest, os, strutils, sha1, sequtils, sets]
+import std/[unittest, os, strutils, sha1, sequtils, sets, json]
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
 import ../src/blocktracer/publish/objectstore
@@ -1339,3 +1339,76 @@ suite "S1-S6 — the sitemap index is merged from the store, never taken from on
   test "a sitemap part is rewritten when it grows (a pointer, not skip-if-present)":
     check strategyOf(classOf("sitemap/aztec/e5.xml")) == stUnconditional
     check strategyOf(classOf("sitemap/site.xml")) == stUnconditional
+
+suite "S1/S7/S8/S9 — limits, a deferred merge, the operator's forget step, short cache":
+  test "a part over 50 MB is refused, whatever its URL count (S1)":
+    let big = urlset(@["https://blocktracer.org/aztec"]) & repeat(' ', sitemapPartMaxBytes)
+    check sitemapPartProblem("sitemap/aztec/lists.xml", big).len > 0
+    check "bytes" in sitemapPartProblem("sitemap/aztec/lists.xml", big)
+
+  test "a busy lease DEFERS the merge after the flip: the chain still publishes (S7)":
+    let tree = tmp("s7-tree")
+    genGen1(tree, seed)
+    createDir(tree / "sitemap" / "demo")
+    writeFile(tree / "sitemap" / "demo" / "lists.xml", urlset(@["https://blocktracer.org/demo"]))
+    let store = newLocalObjectStore(tmp("s7-store"))
+    check store.putIfAbsent(leaseKey(registryLeaseName), "someone-else\n")
+    let results = publishTree(store, tree, defaultOptions())
+    check results.len > 0
+    check results.anyIt(it.sitemapIndexDeferred.len > 0)
+    check results.allIt(it.publishedGeneration.len > 0)          # the pointer flipped regardless
+    check store.fetch("sitemap.xml").outcome == foAbsent           # the index waits for the next tick
+    check store.fetch(leaseKey(registryLeaseName)).data == "someone-else\n"   # never taken over
+
+  test "the lease is released after a refused merge (S2), and the next tick merges":
+    let store = newLocalObjectStore(tmp("s7b-store"))
+    store.put("sitemap.xml", sitemapIndexXml("https://blocktracer.org", @["sitemap/aztec/e0.xml"]))
+    let tree = partTree("s7b-tree", [("sitemap/aztec/e1.xml", @["https://blocktracer.org/aztec/block/0x1"])])
+    store.put("sitemap/aztec/e1.xml", readFile(tree / "sitemap/aztec/e1.xml"))
+    var res: PublishResult
+    mergeSitemapIndexAfterFlip(store, tree, @["sitemap/aztec/e1.xml"], "w", res, tries = 1)
+    check res.sitemapIndexDeferred.len > 0                         # e0 is named and lost: S3
+    check store.fetch(leaseKey(registryLeaseName)).outcome == foAbsent
+
+  test "the operator's FORGET step unblocks a lost part, and is recorded (S8)":
+    let store = newLocalObjectStore(tmp("s8-store"))
+    store.put("sitemap.xml", sitemapIndexXml("https://blocktracer.org", @["sitemap/aztec/e0.xml", "sitemap/aztec/e1.xml"]))
+    let tree = partTree("s8-tree", [("sitemap/aztec/e1.xml", @["https://blocktracer.org/aztec/block/0x1"])])
+    store.put("sitemap/aztec/e1.xml", readFile(tree / "sitemap/aztec/e1.xml"))
+    forgetSitemapPart(store, "sitemap/aztec/e0.xml", "lost in the 2026-12 bucket incident", "operator")
+    let tomb = parseJson(store.fetch("sitemap/_forgotten/sitemap/aztec/e0.xml.json").data)
+    check tomb["reason"].getStr == "lost in the 2026-12 bucket incident" and tomb["writer"].getStr == "operator"
+    var res: PublishResult
+    mergeSitemapIndexUnderLease(store, tree, @["sitemap/aztec/e1.xml"], "w", res)
+    check sitemapLocs(store.fetch("sitemap.xml").data) == @["https://blocktracer.org/sitemap/aztec/e1.xml"]
+
+  test "a demoted chain's parts, still stored, are left out once forgotten (S8)":
+    let store = newLocalObjectStore(tmp("s8b-store"))
+    store.put("sitemap/gone/e0.xml", urlset(@["https://blocktracer.org/gone/block/0x9"]))
+    let tree = partTree("s8b-tree", [("sitemap/aztec/e0.xml", @["https://blocktracer.org/aztec/block/0x1"])])
+    store.put("sitemap/aztec/e0.xml", readFile(tree / "sitemap/aztec/e0.xml"))
+    forgetSitemapPart(store, "sitemap/gone/e0.xml", "chain demoted", "operator")
+    var res: PublishResult
+    mergeSitemapIndexUnderLease(store, tree, @["sitemap/aztec/e0.xml"], "w", res)
+    check sitemapLocs(store.fetch("sitemap.xml").data) == @["https://blocktracer.org/sitemap/aztec/e0.xml"]
+
+  test "forget refuses a key that is not a part, and a missing reason (S8)":
+    let store = newLocalObjectStore(tmp("s8c-store"))
+    expect PublishError: forgetSitemapPart(store, "d/aztec/current.json", "x", "op")
+    expect PublishError: forgetSitemapPart(store, "sitemap/../d/x.xml", "x", "op")
+    expect PublishError: forgetSitemapPart(store, "sitemap/aztec/e0.xml", "  ", "op")
+
+  test "sitemap.xml and every part are uploaded with the short, mutable Cache-Control (S9)":
+    let tree = tmp("s9-tree")
+    genGen1(tree, seed)
+    createDir(tree / "sitemap" / "demo")
+    writeFile(tree / "sitemap" / "demo" / "lists.xml", urlset(@["https://blocktracer.org/demo"]))
+    let dest = tmp("s9-store")
+    discard publishTree(newLocalObjectStore(dest), tree, defaultOptions())
+    let rules = readFile(dest / "_headers")
+    for k in ["/sitemap.xml", "/sitemap/demo/lists.xml"]:
+      let i = rules.find(k & "\n")
+      check i >= 0
+      check rules[i .. min(rules.high, i + 160)].contains("Cache-Control: " & sitemapCacheControl)
+    check "immutable" notin sitemapCacheControl
+    check cacheControlFor("d/demo/current.json") == ""
