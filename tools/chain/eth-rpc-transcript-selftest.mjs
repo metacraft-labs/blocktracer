@@ -63,7 +63,7 @@
 
 import { createServer } from 'node:http';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, cpSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -408,17 +408,49 @@ export async function selftest() {
     // the inputs rather than merely files that happen to be there.
     // ───────────────────────────────────────────────────────────────────────────────
 
-    // arm 16
+    // arm 16 — the manifest is a committed file, so what it records about the run must be
+    // the same on every machine. Its `command` is the argv the recorder was launched with,
+    // and an argv names local binaries by absolute path: written verbatim, a committed
+    // manifest would carry one machine's directory layout. The writer, not the caller, owns
+    // that rule, so it is asserted through `writeTranscript` with an argv that holds every
+    // shape: a binary under the home directory, a `--flag=/abs` value outside the checkout,
+    // a path inside the checkout, and arguments that are not paths at all.
     {
       const recomputed = small.manifest.calls.reduce((n, c) => n + c.bytes, 0);
-      arm('arm 16: writeTranscript -> loadTranscript round-trips, and the manifest\'s totals '
-          + 'are the recomputed ones',
+      const localDir = join(tmp, 'local-paths');
+      const home = homedir();
+      const written = writeTranscript(localDir, new Map(), {
+        upstream: 'https://example.invalid',
+        recordedAt: '2026-01-01T00:00:00.000Z',
+        command: [
+          'bash', 'tools/chain/eth-capture.sh', '--rpc', '{{RPC}}',
+          '--recorder', join(home, 'src', 'codetracer-evm-recorder', 'target', 'debug',
+            'codetracer-evm-recorder'),
+          '--out=/srv/elsewhere/tree',
+          '--input', join(REPO_ROOT, 'fixtures', 'chain-inputs'),
+          '--tx', '0xf6998cac', '--out', '.eth-capture/tree', 'https://eth.drpc.org',
+        ],
+      });
+      const onDisk = readFileSync(join(localDir, 'manifest.json'), 'utf8');
+      const want = [
+        'bash', 'tools/chain/eth-capture.sh', '--rpc', '{{RPC}}',
+        '--recorder', '<local>/codetracer-evm-recorder',
+        '--out=<local>/tree',
+        '--input', 'fixtures/chain-inputs',
+        '--tx', '0xf6998cac', '--out', '.eth-capture/tree', 'https://eth.drpc.org',
+      ];
+      arm('arm 16: writeTranscript -> loadTranscript round-trips, the manifest\'s totals '
+          + 'are the recomputed ones, and its recorded command names no machine-local path',
           small.byKey.size === 3
           && small.manifest.totals.calls === 3
           && small.manifest.totals.bytes === recomputed
           && small.manifest.totals.endpointIdentity === 1
-          && small.manifest.totals.immutable === 2,
-          () => JSON.stringify(small.manifest.totals));
+          && small.manifest.totals.immutable === 2
+          && JSON.stringify(written.command) === JSON.stringify(want)
+          && !onDisk.includes(home) && !onDisk.includes(REPO_ROOT)
+          && !onDisk.includes('/srv/'),
+          () => `totals=${JSON.stringify(small.manifest.totals)} `
+            + `command=${JSON.stringify(written.command)}`);
     }
 
     // arm 17
