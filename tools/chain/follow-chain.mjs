@@ -791,7 +791,7 @@ async function main() {
             // and forwards everything else, so a body the node has pruned is transparent to
             // the driver — and the proxy is also the one choke point pacing the endpoint,
             // which `aztec-testnet.drpc.org` makes necessary at 12 req/s sustained.
-            nodeBin, runtime, url: replayUrl, txHash: c.txHash,
+            nodeBin, runtime, url: replayUrl, txHash: c.txHash, blockNumber: c.blockNumber,
             // the store's answer for this key, when this run asked it: what decides whether a
             // runtime SettledTransactionNotFound is body-unavailable or not-attempted
             storeOutcome: storeOutcome ?? undefined,

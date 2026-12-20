@@ -730,7 +730,11 @@ export const REFUSAL_FACTS_PREFIX = 'replay: refusal-facts ';
  * executed class and is not recorded. A runtime that predates the line, or a refusal before the
  * contracts were resolved, prints none, and the row then has no `contracts`.
  */
-export function contractsFromRefusalFacts(stderr) {
+export function contractsFromRefusalFacts(stderr, expected = {}) {
+  // THE FACTS MUST BE THIS ROW'S: the transaction it replayed, at the block it settled in. A line
+  // naming another transaction, or a stale one from an earlier block, is recorded as nothing, as is
+  // any line when the caller cannot say which row it is deciding.
+  if (typeof expected.txHash !== 'string' || !Number.isInteger(expected.blockNumber)) return null;
   const line = String(stderr ?? '').split('\n').filter((l) => l.startsWith(REFUSAL_FACTS_PREFIX)).at(-1);
   if (line === undefined) return null;
   let facts;
@@ -738,6 +742,8 @@ export function contractsFromRefusalFacts(stderr) {
   const block = facts?.l2BlockNumber;
   if (facts?.format !== 'aztec-avm-runtime/refusal-facts@1' || !Number.isInteger(block)
     || !Array.isArray(facts.contracts) || facts.contracts.length === 0) return null;
+  if (String(facts.txHash ?? '').toLowerCase() !== expected.txHash.toLowerCase()
+    || block !== expected.blockNumber) return null;
   const ok = facts.contracts.every((c) => typeof c?.address === 'string' && typeof c?.contractClassId === 'string'
     && c.contractClassId !== '' && c.resolvedAsOf === block);
   if (!ok) return null;
@@ -747,12 +753,13 @@ export function contractsFromRefusalFacts(stderr) {
 
 /**
  * {@link decideOutcomeUnrecorded}, and on a REFUSED row the contracts the replay resolved before it
- * refused, when the driver stated them pinned to the settling block ({@link contractsFromRefusalFacts}).
+ * refused, when the driver stated them pinned to the settling block and for THIS row
+ * (`ev.txHash`, `ev.blockNumber`; {@link contractsFromRefusalFacts}).
  */
 export function decideOutcome(r, ctPath, containerOnDisk, containerBytes, ev = {}) {
   const row = decideOutcomeUnrecorded(r, ctPath, containerOnDisk, containerBytes, ev);
   if (row?.outcome !== 'refused') return row;
-  const contracts = contractsFromRefusalFacts(r?.err);
+  const contracts = contractsFromRefusalFacts(r?.err, { txHash: ev.txHash, blockNumber: ev.blockNumber });
   return contracts === null ? row : { ...row, contracts };
 }
 
@@ -1236,6 +1243,8 @@ async function sourceBundleCount(path) {
 export async function replayTransaction({
   nodeBin, runtime, url, txHash, ctPath, ctRelative, sourcesPath, sourcesRelative,
   avm, ctWriter, compactThreshold = 0, bodyStore = '', storeOutcome,
+  // The block the transaction settled in, so refusal facts are recorded only for this row.
+  blockNumber,
   budgetS = DEFAULT_REPLAY_BUDGET_S, killGraceS = REPLAY_KILL_GRACE_S,
 }) {
   if (!Number.isSafeInteger(budgetS) || budgetS <= 0 || !Number.isSafeInteger(killGraceS) || killGraceS < 0) {
@@ -1303,7 +1312,7 @@ export async function replayTransaction({
 
   const onDisk = existsSync(ctPath);
   const bytes = onDisk ? (await readFile(ctPath)).length : 0;
-  const decided = decideOutcome(r, ctRelative ?? ctPath, onDisk, bytes, { storeOutcome });
+  const decided = decideOutcome(r, ctRelative ?? ctPath, onDisk, bytes, { storeOutcome, txHash, blockNumber });
   // THE LABEL IS THE BYTES: a container this recorder wrote must be the CTFS version the
   // producer publishes it under (`RECORDER.traceSchema`), because that string is a term of the
   // trace's address. A mismatch is a stale label, and every trace under it would be published
