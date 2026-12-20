@@ -600,7 +600,7 @@ jobs:
       # They are all offline and toolchain-free, which is why they belong in
       # THIS job rather than behind the Nix runner.
       - name: Does the replay verdict rule bite? (which outcome a driver run is)
-        # 167 assertions over nineteen cases of recorded driver output. The three
+        # 183 assertions over nineteen cases of recorded driver output. The three
         # that have already
         # cost something are pinned as fixtures: a non-zero exit that is a
         # divergence and not a refusal, a refusal whose name was `unknown`
@@ -883,7 +883,7 @@ jobs:
         run: node tools/chain/snapshot-contract-selftest.mjs
 
       - name: Are the recordings a prepared tree publishes in a state worth publishing?
-        # 221 assertions. `chain-health.mjs` reports figures about trees that are
+        # 232 assertions. `chain-health.mjs` reports figures about trees that are
         # ALREADY conformant, so nothing else here can contradict it: there is no
         # second opinion on "1 of 45 traced rows declares source level" and no gate
         # that goes red when the number is wrong. That is the gap it fills and it is
