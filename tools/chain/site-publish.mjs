@@ -171,6 +171,46 @@ export function assertContiguous(blocks) {
  *
  * @returns {{snapshot: object, copies: Array<[string,string]>, manifest: object}}
  */
+/** How DECIDED a row is: a trace (4), any decided refusal or chain-absent row (3), the retired
+ *  `not-first-in-block` (2), `not-attempted`, the run did not look (1). */
+const decidedness = (t) => (TRACED_OUTCOMES.includes(t.outcome) ? 4
+  : t.refusalReason === 'not-attempted' ? 1 : t.refusalReason === 'not-first-in-block' ? 2 : 3);
+const SIDE_RANK = { redecided: 3, follower: 2, history: 1 };
+
+/** ONE ROW PER TRANSACTION, by rule: the most decided row wins; on a tie a re-decided set's
+ *  row beats the follower's, which beats a history's (the follower is nearer the chain at the
+ *  seam); identical rows collapse. Two DIFFERENT rows that tie on both are refused, naming
+ *  both, because no rule says which is the chain's answer.
+ *  @returns {{rows: object[], resolved: {txHash, kept, dropped}[]}} */
+export function oneRowPerTransaction(rows, sideOf) {
+  const by = new Map();
+  for (const r of rows) {
+    if (!by.has(r.txHash)) by.set(r.txHash, []);
+    by.get(r.txHash).push(r);
+  }
+  const out = [], resolved = [];
+  const label = (r) => ({ side: sideOf(r), outcome: r.outcome ?? null, refusalReason: r.refusalReason ?? null, blockNumber: r.blockNumber });
+  for (const r of rows) {
+    const all = by.get(r.txHash);
+    if (!all) continue;               // already emitted
+    by.delete(r.txHash);
+    if (all.length === 1) { out.push(r); continue; }
+    const ranked = [...all].sort((a, b) => decidedness(b) - decidedness(a)
+      || SIDE_RANK[sideOf(b)] - SIDE_RANK[sideOf(a)]);
+    const [win, next] = ranked;
+    if (decidedness(next) === decidedness(win) && sideOf(next) === sideOf(win)
+        && JSON.stringify(next) !== JSON.stringify(win)) {
+      throw new InputRefused(`${r.txHash} has two different ${sideOf(win)} rows of equal standing `
+        + `(${win.outcome}/${win.refusalReason ?? '-'} at ${win.blockNumber} and `
+        + `${next.outcome}/${next.refusalReason ?? '-'} at ${next.blockNumber}); no rule says which `
+        + 'is the chain\'s answer, so the delta is refused');
+    }
+    out.push(win);
+    resolved.push({ txHash: r.txHash, kept: label(win), dropped: ranked.slice(1).map(label) });
+  }
+  return { rows: out, resolved };
+}
+
 export function computeDelta({ follower, history = null, redecided = [], mirrorDir, instance,
                                fromBlock = 0, base = null, slug = '' }) {
   const histories = (Array.isArray(history) ? history : history ? [history] : []);
@@ -286,20 +326,24 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       rows.push(row);
     }
   };
+  // Every row is tagged with where it came from, for ONE ROW PER TRANSACTION below.
+  const sideOf = new WeakMap();
+  const tagLast = (side) => { if (rows.length) sideOf.set(rows[rows.length - 1], side); };
   for (const hs of histories) {
     for (const t of hs.transactions ?? []) {
       if (!fromHistory.has(t.blockNumber)) continue;
       const r = redecide(t, 'history');
-      if (r) takeRedecided(r);
-      else rows.push(termsGate(t) ?? republishWithheldHistoryRow(t));
+      if (r) { takeRedecided(r); tagLast('redecided'); }
+      else { rows.push(termsGate(t) ?? republishWithheldHistoryRow(t)); tagLast('history'); }
     }
   }
+  const followerFrom = rows.length;
   for (const t0 of follower.transactions ?? []) {
     if (t0.blockNumber < fromBlock) continue;
     // A height the follower does not hold a block for is the history's, rows included.
     if (fromHistory.has(t0.blockNumber)) continue;
     const r = redecide(t0, 'follower');
-    if (r) { takeRedecided(r); continue; }
+    if (r) { takeRedecided(r); tagLast('redecided'); continue; }
     // A ROW WAITING FOR RE-DECISION (§6.2 ⑥) publishes as `not-attempted`, the placeholder
     // the re-decide run itself writes, and not as the generic `runtime-refused (Error)` an
     // old runtime revision recorded: that verdict is the thing under re-decision. A later
@@ -325,6 +369,14 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     }
     rows.push(t0);
   }
+
+  for (let i = followerFrom; i < rows.length; i++) if (!sideOf.has(rows[i])) sideOf.set(rows[i], 'follower');
+  // ONE ROW PER TRANSACTION. Two sealed histories that both hold a block each contribute its
+  // rows, and a follower can repeat one; published, the transaction is counted twice and
+  // indexed once (the served mainnet generation counted 79 such rows). Resolved by rule.
+  const unique = oneRowPerTransaction(rows, (r) => sideOf.get(r) ?? 'follower');
+  rows.length = 0; rows.push(...unique.rows);
+  const duplicateRows = unique.resolved;
 
   // A set row that matched no published row replaces nothing, and a set that says more than
   // it can apply is a set built against some other input.
@@ -397,6 +449,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     // since 2026-12-16: both of its sources are cleared.
     withheld: withheld.filter((h) => keptHashes.has(h)),
     redecided: replaced.filter((h) => keptHashes.has(h)),
+    // two rows for one transaction, resolved by rule (`oneRowPerTransaction`): which was kept
+    duplicateRowsResolved: duplicateRows.filter((d) => keptHashes.has(d.txHash)),
     // Rows published as waiting for re-decision: answered by a later `--redecided` set.
     awaitingRedecision: awaiting.filter((h) => keptHashes.has(h)).length,
     pending: firstPending === Infinity ? null

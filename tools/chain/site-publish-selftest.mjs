@@ -164,6 +164,47 @@ test('L2 — a trace that has not reached the archive holds back its block and a
      d.snapshot.transactions.every((t) => t.blockNumber <= 11));
 }
 
+test('ONE ROW PER TRANSACTION: duplicates from overlapping histories are resolved by rule');
+{
+  const D74 = h(30), D5 = h(31), DEC = h(32), SEAM = h(33);
+  const na = (tx, n) => ({ txHash: tx, blockNumber: n, txIndexInBlock: 0, revertCode: 0, outcome: 'not-attempted',
+    refusalReason: 'not-attempted', reason: 'the history pass has not reached it' });
+  const nfib = (tx, n) => ({ txHash: tx, blockNumber: n, txIndexInBlock: 1, revertCode: 0, outcome: 'not-first-in-block',
+    refusalReason: 'not-first-in-block', reason: 'index 1' });
+  const refused = (tx, n) => ({ txHash: tx, blockNumber: n, txIndexInBlock: 0, revertCode: 0, outcome: 'refused',
+    refusalReason: 'runtime-refused', refusal: 'ModuleRefusedReplay', reason: 'r' });
+  const hist = (txs) => ({ format: SNAPSHOT_FORMAT, provenance: { ...prov, kind: 'history-backfill' },
+    blocks: [7, 8, 9, 10].map(block), transactions: txs });
+  // the 74-shape: one transaction in TWO overlapping histories, `not-attempted` in both
+  const a = hist([na(D74, 8), na(D5, 9), na(DEC, 9)]);
+  const b = hist([na(D74, 8), nfib(D5, 9), refused(DEC, 9)]);
+  const d = computeDelta({ follower, history: [a, b], mirrorDir: mirror, instance: 'aztec-testnet',
+                          fromBlock: 10, base: { head: 11 } });
+  const rowsOf = (tx) => d.snapshot.transactions.filter((t) => t.txHash === tx);
+  ck('a transaction in two overlapping histories (the 74-shape, `not-attempted` twice) publishes ONE row',
+     rowsOf(D74).length === 1 && rowsOf(D74)[0].refusalReason === 'not-attempted');
+  ck('…a `not-first-in-block` row beats a `not-attempted` one for the same transaction (the 5-shape)',
+     rowsOf(D5).length === 1 && rowsOf(D5)[0].refusalReason === 'not-first-in-block');
+  ck('…a DECIDED refusal beats `not-attempted`, whichever history holds it',
+     rowsOf(DEC).length === 1 && rowsOf(DEC)[0].refusalReason === 'runtime-refused');
+  ck('…and the manifest names each resolution, with what was kept and what was dropped',
+     d.manifest.duplicateRowsResolved.map((x) => x.txHash).sort().join() === [D74, D5, DEC].sort().join()
+     && d.manifest.duplicateRowsResolved.find((x) => x.txHash === DEC).kept.refusalReason === 'runtime-refused');
+  // AT THE SEAM: the follower's row beats a history's of the same standing
+  const { oneRowPerTransaction } = await import('./site-publish.mjs');
+  const fRow = { ...na(SEAM, 11), reason: 'follower' }, hRow = { ...na(SEAM, 11), reason: 'history' };
+  const side = new Map([[fRow, 'follower'], [hRow, 'history']]);
+  const seam = oneRowPerTransaction([hRow, fRow], (r) => side.get(r));
+  ck('at the seam the follower\'s row beats a history\'s row of the same standing',
+     seam.rows.length === 1 && seam.rows[0].reason === 'follower');
+  // NO RULE: two different rows of equal standing from one side are refused, naming both
+  const two = [refused(SEAM, 11), { ...refused(SEAM, 11), refusal: 'NodeUnreachable' }];
+  let msg = '';
+  try { oneRowPerTransaction(two, () => 'history'); } catch (e) { msg = e.message; }
+  ck('two DIFFERENT rows of equal standing from one side are refused, naming the transaction',
+     msg.includes(SEAM) && /no rule says which/.test(msg));
+}
+
 test('the history join: one rollup, one hash per height, base-relative newness');
 {
   const history = { format: SNAPSHOT_FORMAT, provenance: { ...prov, kind: 'history-backfill' },
@@ -884,6 +925,8 @@ test('⑤ an interrupted backfill resumes without re-fetching what it saved');
 // red. The needle is checked to be present exactly once BEFORE the rewrite, so an arm that a
 // later edit moved fails loudly instead of being silently unkillable.
 const MUTANTS = [
+  ['ONE ROW PER TRANSACTION removed: overlapping histories publish a transaction twice',
+   'site-publish.mjs', '  rows.length = 0; rows.push(...unique.rows);', '  void unique;'],
   ['the store-only gate, re-added: a store or unlabelled trace is withheld again',
    'site-publish.mjs', `    const r = redecide(t0, 'follower');`,
    `    if (t0.bodySource !== 'node' && TRACED_OUTCOMES.includes(t0.outcome)) { rows.push({ txHash: t0.txHash, blockNumber: t0.blockNumber, txIndexInBlock: t0.txIndexInBlock, revertCode: t0.revertCode, outcome: 'pruned', bodySource: t0.bodySource ?? 'store', refusalReason: 'withheld-no-terms', reason: 'no terms' }); continue; }\n    const r = redecide(t0, 'follower');`],
@@ -1015,7 +1058,9 @@ rmSync(tmp, { recursive: true, force: true });
 // and, for the L6 `@3` hold, the join's `@3` -> `@4` exit with its control (+1), and two mutants
 // (+2): the settle removed (the writer gate must refuse) and settle and gate removed (the exit
 // arm must redden).
-const BASE_ARMS = 170;
+// +7 for ONE ROW PER TRANSACTION: 6 behaviour arms (the 74- and 5-shaped duplicates, decided over
+// not-attempted, the manifest, the seam, the no-rule refusal) and 1 source mutant.
+const BASE_ARMS = 177;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

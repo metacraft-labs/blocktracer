@@ -114,6 +114,38 @@ func strategyOf*(cls: ObjClass): Strategy =
   of ocPointer, ocCurrent: stUnconditional
   else: stKeyExistence
 
+func supersedableKey*(k: string): bool =
+  ## A BLOCK OBJECT (`d/{chain}/block/{hash}.json`) is keyed by the block, and its content is
+  ## the producer's rendering of it, including the block's transaction list. That list can
+  ## GROW after the object is first written: a later pass finds a transaction the first one
+  ## had not seen. So a block object is superseded whenever its bytes change, on every
+  ## publish (the same ETag/byte compare `--refresh` makes), instead of skip-if-present,
+  ## which left 27 served mainnet transactions missing from their blocks' pages. Every other
+  ## content object keeps skip-if-present unless `--refresh`. An unchanged block object is
+  ## still not rewritten.
+  ## EXACTLY that shape: four segments, `d`, a chain, `block`, a `.json` name. A look-alike
+  ## (`d/x/blocks/…`, `d/x/y/block/…`, `t/…/block/…`) is not a block object.
+  let p = k.split('/')
+  p.len == 4 and p[0] == "d" and p[1].len > 0 and p[2] == "block" and p[3].endsWith(".json")
+
+
+func immutableCacheProblem*(key, cacheControl: string): string =
+  ## A SUPERSEDED key (a block object) must never be uploaded with a header that lets an edge
+  ## keep it unchanged: `immutable`, or a max-age / s-maxage above one hour. A cached old block
+  ## object would outlive the supersede. "" when acceptable.
+  if not supersedableKey(key) or cacheControl.len == 0: return ""
+  let c = cacheControl.toLowerAscii
+  if "immutable" in c:
+    return key & " would be uploaded as immutable (" & cacheControl & ") and it is superseded when its content changes"
+  for d in c.split(','):
+    let kv = d.strip.split('=')
+    if kv.len == 2 and kv[0].strip in ["max-age", "s-maxage"]:
+      try:
+        if parseInt(kv[1].strip) > 3600:
+          return key & " would be cached for " & kv[1].strip & "s (" & cacheControl & ") and it is superseded when its content changes"
+      except ValueError: discard
+  ""
+
 func rankOf*(cls: ObjClass): int =
   ## Upload order (§2.2). Lower first; `ocCurrent` is always last.
   case cls
@@ -1092,8 +1124,10 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     m{"container"}{"encoding"}.getStr("")
 
   proc item(key, srcPath: string): BulkItem =
-    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key),
-             cacheControl: cacheControlFor(key))
+    let cc = cacheControlFor(key)
+    let bad = immutableCacheProblem(key, cc)
+    if bad.len > 0: raise newException(PublishError, bad)
+    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key), cacheControl: cc)
 
   let overwrite = toHashSet(opts.overwritePages)
 
@@ -1113,7 +1147,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     case strategyOf(cls)
     of stContentHash: needBytes.add key
     of stKeyExistence:
-      if opts.refreshContent and not (etagsAreMd5 and stored[key].md5Known):
+      if (opts.refreshContent or supersedableKey(key)) and not (etagsAreMd5 and stored[key].md5Known):
         needBytes.add key
     of stUnconditional: discard
   let storedBytes = store.getMany(needBytes)
@@ -1151,7 +1185,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     case strategyOf(cls)
     of stKeyExistence:
       if stored.hasKey(key):
-        if opts.refreshContent:
+        if opts.refreshContent or supersedableKey(key):
           let data = readFile(srcPath)
           let m = stored[key]
           let same =
