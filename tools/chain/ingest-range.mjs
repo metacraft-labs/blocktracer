@@ -80,7 +80,13 @@
 //
 //   node tools/chain/ingest-range.mjs --redecide --input SNAPDIR --out SETDIR \
 //     --runtime R [--select generic-error|history-undecided] [--concurrency N] \
-//     [--replay-rps R] [--limit N] [--from N --to M] [--body-dir DIR]
+//     [--replay-rps R] [--limit N] [--from N --to M] [--body-dir DIR] \
+//     --trusted-node <rpc> --node-trust operator-run|trusted
+//
+//   --trusted-node / --node-trust   REQUIRED whenever a row is replayed (Chain-Data-Ingestion
+//                 §4.9): the node a replay reads state from, declared by configuration, and
+//                 why it is acceptable. `--url` must BE that node, or the replay session
+//                 refuses before attempting anything.
 //
 //   --redecide    RE-DECIDE named rows instead of ingesting a range (Chain-Data-Ingestion
 //                 §6.2 ⑥): replay exactly the selected rows of SNAPDIR/snapshot.json (a
@@ -113,6 +119,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, statSync,
          linkSync, copyFileSync } from 'node:fs';
+import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared } from './lib/node-trust.mjs';
 import { join, resolve, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -791,6 +798,11 @@ async function openReplaySession() {
   if (!runtime) {
     return { ok: false, problems: ['--replay needs --runtime <path-to-aztec-avm-runtime>; '
       + 'this repository carries no AVM'] };
+  }
+  // The node a replay reads state from must be declared (Chain-Data-Ingestion §4.9).
+  const nodeProblems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
+  if (nodeProblems.length) {
+    return { ok: false, problems: [new ReplayNodeNotDeclared(nodeProblems).message] };
   }
   const pre = await preflightToolchain({ nodeBin, runtime, avm, ctWriter });
   if (!pre.ok) return { ok: false, problems: pre.problems };

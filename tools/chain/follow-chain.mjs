@@ -80,7 +80,13 @@
 //
 //   node tools/chain/follow-chain.mjs --runtime <aztec-avm-runtime> --node <node>=24 \
 //     [--url <rpc>] [--chain <slug>] [--snapshot <dir>] [--interval 60] \
-//     [--deadline-min 480] [--until 1] [--log <file>] [--dry-run]
+//     [--deadline-min 480] [--until 1] [--log <file>] [--dry-run] \
+//     --trusted-node <rpc> --node-trust operator-run|trusted
+//
+//   --trusted-node / --node-trust   REQUIRED to replay (Chain-Data-Ingestion §4.9): the node a
+//                    replay reads state from, declared by configuration, and why it is
+//                    acceptable. `--url` must BE that node, or the follower refuses (exit 65)
+//                    before polling. `--dry-run` replays nothing and needs neither.
 //
 //   --until N        stop after N NEW replays land (default 1; 0 = never stop early)
 //   --until-complete-blocks N
@@ -116,6 +122,7 @@ import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat, assertStatedFacts,
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { reconcileFinalized, windowCandidates } from './lib/finality.mjs';
+import { assertReplayNodeDeclared, nodeDeclarationFromArgv } from './lib/node-trust.mjs';
 import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
   from './lib/aztec-network-config.mjs';
 
@@ -231,6 +238,10 @@ if (!dryRun) {
   for (const [what, p] of [['runtime', runtime], ['avm', avm], ['ct-writer', ctWriter]]) {
     if (!existsSync(p)) die(`${what} path does not exist: ${p}`);
   }
+  // Every replay reads state from `url` and checks it against nothing else (§4.9): refuse,
+  // before any request, unless that node is the declared one.
+  try { assertReplayNodeDeclared({ url, ...nodeDeclarationFromArgv(argv) }); }
+  catch (e) { console.error(`follow-chain: ${e.message}`); process.exit(e.exitCode ?? 65); }
 }
 
 let rpcId = 0;

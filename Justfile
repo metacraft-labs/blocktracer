@@ -580,6 +580,11 @@ check-chain-compat *ARGS:
 check-chain-compat-selftest:
     node tools/chain/check-chain-compat-selftest.mjs
 
+# The replay-node declaration (Chain-Data-Ingestion §4.9): offline, and its own recipe rather
+# than a row of `chain-selftest` until the suite's count is also carried in CI.
+node-trust-selftest:
+    node tools/chain/node-trust-selftest.mjs
+
 chain-selftest:
     node tools/chain/replay-selftest.mjs
     node tools/chain/check-chain-compat-selftest.mjs
@@ -1224,8 +1229,13 @@ chain-range from to *ARGS:
 # FIRST. The measured cost of a `retry-after` on this endpoint is 41 minutes and
 # polling it makes that longer.
 #
+# THE NODE MUST BE DECLARED (Chain-Data-Ingestion §4.9): a replay reads state from
+# `--url` and checks it against nothing else, so pass `--trusted-node <that url>
+# --node-trust operator-run|trusted` in ARGS, or the replay session refuses.
+#
 #     just chain-replay-range 45000 45199 \
-#       ../aztec-avm-runtime /path/to/node /path/to/avm.wasm /path/to/aztec_ct_writer.wasm
+#       ../aztec-avm-runtime /path/to/node /path/to/avm.wasm /path/to/aztec_ct_writer.wasm \
+#       --url https://our-node.example --trusted-node https://our-node.example --node-trust operator-run
 chain-replay-range from to runtime node avm ctwriter *ARGS:
     nim c --hints:off -d:release -o:blocktracer-chain-ingest src/blocktracer_chain_ingest.nim
     nim c --hints:off -d:release -o:blocktracer-publish src/blocktracer_publish.nim
