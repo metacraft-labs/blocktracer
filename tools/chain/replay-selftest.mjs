@@ -40,6 +40,8 @@ import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericT
          DEFAULT_BLOCK_BUDGET_S }
   from './lib/replay.mjs';
 import { REDECIDABLE } from './lib/redecided-set.mjs';
+import { requestBatches, readAnswers, unitRecomputer, RecomputeFailed, RECOMPUTED_CLASS_FORMAT,
+         MAX_REQUESTS, REQUESTS_FILE, ANSWERS_FILE } from './lib/recompute-client.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -1407,7 +1409,122 @@ async function main() {
        && contractsFromRefusalFacts(factsLine({}, [{ ...C, resolvedAsOf: 'latest' }]), ROW) === null);
     await rm(md, { recursive: true, force: true });
   }
-  expectCount(183);
+  {
+    // ── THE CLASS RECOMPUTATION CLIENT (lib/recompute-client.mjs) ─────────────────────────────
+    // Source-Resolution §4.4: a class the node no longer serves is recomputed by the runtime's
+    // release recomputer, in its own unit, and the resolver reads the answers back. The answers
+    // are checked WHOLE: one per request, in order, each the class asked for, a recomputed one
+    // naming its read-only install. The real recomputation is `just recompute-client-real`.
+    const f = (n) => `0x${n.toString(16).padStart(64, '0')}`;
+    const A = f(0xa), B = f(0xb);
+    const good = (id) => ({ format: RECOMPUTED_CLASS_FORMAT, executedClassId: id, ok: true,
+      contractClass: { id, artifactHash: f(1), privateFunctionsRoot: f(2), packedBytecode: 'AAEC' },
+      classSource: { kind: 'recomputed', artifact: 'X',
+        install: { storePath: '/nix/store/aaaa-node-modules', narHash: 'sha256-AAAA=' } } });
+    const refused = (id) => ({ format: RECOMPUTED_CLASS_FORMAT, executedClassId: id, ok: false,
+      reason: 'no pinned artifact recomputes it', attempts: [] });
+    const out = (...as) => as.map((a) => `${typeof a === 'string' ? a : JSON.stringify(a)}\n`).join('');
+    const failsWith = (fn, re) => {
+      try { fn(); return false; } catch (e) { return e instanceof RecomputeFailed && re.test(e.message); }
+    };
+    const batches = requestBatches([A.toUpperCase().replace('0X', '0x'), A, ...Array.from({ length: MAX_REQUESTS }, (_, i) => f(0x100 + i))]);
+    ck('recomputation requests: ids are lower-cased and asked once, at most 256 per batch, one '
+       + '{executedClassId} object per line, and a malformed id is refused before anything is asked',
+       batches.length === 2 && batches[0].ids.length === MAX_REQUESTS && batches[1].ids.length === 1
+       && batches[0].ids[0] === A && batches[0].text.split('\n')[0] === JSON.stringify({ executedClassId: A })
+       && failsWith(() => requestBatches(['0x12']), /not an executed class id/));
+    const got = readAnswers([A, B], { status: 0, stdout: out(good(A), refused(B)) });
+    ck('recomputation answers: a recomputed class and a refusal are read in order, by id',
+       got.get(A).classSource.kind === 'recomputed' && got.get(A).contractClass.id === A
+       && got.get(B).refused === 'no pinned artifact recomputes it');
+    ck('…and the WHOLE batch is refused for: exit 3 (no recomputer, with its reason), any other '
+       + 'non-zero exit, fewer or more lines than requests, a line out of order, non-JSON, another format',
+       failsWith(() => readAnswers([A], { status: 3, stdout: out({ format: RECOMPUTED_CLASS_FORMAT, ok: false, unavailable: 'no pin' }) }), /no recomputer: no pin/)
+       && failsWith(() => readAnswers([A], { status: 2, stdout: '', stderr: 'refused' }), /exited 2: refused/)
+       && failsWith(() => readAnswers([A, B], { status: 0, stdout: out(good(A)) }), /1 line\(s\) for 2/)
+       && failsWith(() => readAnswers([A], { status: 0, stdout: out(good(A), good(A)) }), /2 line\(s\) for 1/)
+       && failsWith(() => readAnswers([A, B], { status: 0, stdout: out(good(B), good(A)) }), /answer 1 answers/)
+       && failsWith(() => readAnswers([A], { status: 0, stdout: out('{') }), /not JSON/)
+       && failsWith(() => readAnswers([A], { status: 0, stdout: out({ ...good(A), format: 'x@1' }) }), /has format/));
+    const wrongClass = good(A); wrongClass.contractClass = { ...wrongClass.contractClass, id: B };
+    const noInstall = good(A); noInstall.classSource = { kind: 'recomputed' };
+    const homeInstall = good(A); homeInstall.classSource = { kind: 'recomputed', install: { storePath: '/home/x/node_modules', narHash: 'sha256-AAAA=' } };
+    const bare = refused(A); delete bare.reason;
+    ck('…and for a recomputed class that is not the executed one, one naming no read-only store '
+       + 'install with its NAR hash, or a refusal without a reason',
+       failsWith(() => readAnswers([A], { status: 0, stdout: out(wrongClass) }), /not the executed/)
+       && failsWith(() => readAnswers([A], { status: 0, stdout: out(noInstall) }), /no read-only store install/)
+       && failsWith(() => readAnswers([A], { status: 0, stdout: out(homeInstall) }), /no read-only store install/)
+       && failsWith(() => readAnswers([A], { status: 0, stdout: out(bare) }), /without a reason/));
+    // THE UNIT RUNNER, with `systemctl` stood in for by a function: what it writes, what it
+    // starts, and that a unit that wrote nothing cannot be read as the previous run's answers.
+    const udir = await mkdtemp(join(tmpdir(), 'recompute-unit-'));
+    const calls = [];
+    const fakeSystemctl = (writes, status) => (cmd, argv) => {
+      calls.push(argv.join(' '));
+      if (argv[0] === 'start' && writes !== null) writeFileSync_(join(udir, ANSWERS_FILE), writes);
+      return argv[0] === 'show' ? { status: 0, stdout: `${status}\n` } : { status: status === 0 ? 0 : 1, stderr: '' };
+    };
+    const { writeFileSync: writeFileSync_ } = await import('node:fs');
+    const run1 = await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(out(good(A)), 0) })(out({ executedClassId: A }));
+    const requestsWritten = _rfs(join(udir, REQUESTS_FILE), 'utf8');
+    const read1 = readAnswers([A], run1);
+    ck('the unit runner writes the batch as the unit\'s requests file, starts the unit, reads its '
+       + 'exit status from the unit and its answers from the answers file',
+       requestsWritten === out({ executedClassId: A }) && read1.get(A).contractClass.id === A
+       && calls.join(';') === 'start bt-recompute.service;show --property=ExecMainStatus --value bt-recompute.service');
+    const run2 = await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
+    ck('…a unit that wrote no answers is read as answering nothing, never as the previous run\'s '
+       + 'answers, and a name that is not a service unit is refused',
+       run2.stdout === '' && failsWith(() => readAnswers([A], run2), /0 line\(s\) for 1/)
+       && failsWith(() => unitRecomputer({ unit: 'x; rm -rf /', dir: udir }), /not a service unit/));
+    // ONLY THE DEFINITION AND THE REAL CHECK NAME THE DIRECT RUNNER: production asks the unit.
+    const codeLines = (p) => _rfs(new URL(p, import.meta.url), 'utf8').split('\n')
+      .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l));
+    const named = spawnSync('git', ['grep', '-l', 'commandRecomputerForTests', '--', 'tools', 'src'],
+      { encoding: 'utf8', cwd: fileURLToPath(new URL('../..', import.meta.url)) }).stdout.trim().split('\n')
+      .filter((p) => p && p !== 'tools/chain/replay-selftest.mjs'
+        && codeLines(`../../${p}`).some((l) => l.includes('commandRecomputerForTests')));
+    ck('the direct command is named in code by its definition and the real check alone',
+       JSON.stringify(named.sort()) === JSON.stringify(['tools/chain/lib/recompute-client.mjs', 'tools/chain/recompute-client-real.mjs']));
+    // MUTATIONS of the client, each a copy with one check removed: each must accept what the
+    // real one refuses.
+    const clientSrc = _rfs(new URL('./lib/recompute-client.mjs', import.meta.url), 'utf8');
+    const mutantOf = async (needle, replacement) => {
+      if (clientSrc.split(needle).length !== 2) return null;
+      const md = await mkdtemp(join(tmpdir(), 'recompute-mutant-'));
+      const mp = join(md, 'client.mjs');
+      await writeFile(mp, clientSrc.replace(needle, replacement));
+      const m = await import(new URL(`file://${mp}`).href);
+      return { m, done: () => rm(md, { recursive: true, force: true }) };
+    };
+    const accepts = (m, ids, r) => { try { m.readAnswers(ids, r); return true; } catch { return false; } };
+    const m1 = await mutantOf('  if (lines.length !== ids.length) {', '  if (false) {');
+    bite('mutation: without the line count a batch answering 1 of 2 requests is read',
+       m1 !== null && accepts(m1.m, [A, B], { status: 0, stdout: out(good(A)) }));
+    await m1?.done();
+    const m2 = await mutantOf("  if (String(c.id).toLowerCase() !== id) return", '  if (false) return');
+    bite('mutation: without the class check another class is read as the executed one',
+       m2 !== null && accepts(m2.m, [A], { status: 0, stdout: out(wrongClass) }));
+    await m2?.done();
+    const m3 = await mutantOf("    return 'names no read-only store install with its NAR hash';", '    ;');
+    bite('mutation: without the install check a recomputation on no read-only install is read',
+       m3 !== null && accepts(m3.m, [A], { status: 0, stdout: out(homeInstall) }));
+    await m3?.done();
+    const m4 = await mutantOf('    rmSync(answers, { force: true });\n', '');
+    let staleRead = false;
+    if (m4 !== null) {
+      const r = await m4.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
+      writeFileSync_(join(udir, ANSWERS_FILE), out(good(A)));
+      const r2 = await m4.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
+      staleRead = r.stdout === '' && accepts(m4.m, [A], r2);
+      await m4.done();
+    }
+    bite('mutation: without removing the previous answers a unit that wrote nothing is read as answering',
+       staleRead);
+    await rm(udir, { recursive: true, force: true });
+  }
+  expectCount(194);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;
