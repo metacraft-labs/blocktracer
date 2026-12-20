@@ -1357,7 +1357,37 @@ async function main() {
        && executedClassesPinned({ l2BlockNumber: 63670, contractReferenceBlock: 'latest', artifacts: ARTS }) === false);
     await rm(md, { recursive: true, force: true });
   }
-  expectCount(177);
+  {
+    // A REFUSED ROW'S RESOLVED CONTRACTS (Chain-Data-Ingestion §2): from the driver's refusal-facts
+    // line, kept only when every contract was resolved as of the settling block.
+    const { contractsFromRefusalFacts } = await import('./lib/replay.mjs');
+    const C = { address: '0x' + '0'.repeat(63) + '3', contractClassId: '0x1f85', originalContractClassId: '0x1f85', resolvedAsOf: 63675 };
+    const factsLine = (over = {}, contracts = [C]) => 'replay: refusal-facts ' + JSON.stringify({
+      format: 'aztec-avm-runtime/refusal-facts@1', txHash: '0x45', l2BlockNumber: 63675, contracts, ...over });
+    const refused = (extra) => decide({ code: 1, out: '', err: factsLine(...extra) + '\n' + REFUSAL_STDERR });
+    const with_ = refused([]);
+    ck('a refusal with the facts line keeps its name and detail, and gains contracts[] pinned to the block',
+       with_.outcome === 'refused' && with_.refusal === 'IntraBlockPredecessorsUnavailable'
+       && JSON.stringify(with_.contracts) === JSON.stringify([C]) && !/refusal-facts/.test(with_.detail ?? ''));
+    const without = decide({ code: 1, out: '', err: REFUSAL_STDERR });
+    ck('a refusal without the line (an older runtime, or before resolution) has NO contracts member',
+       without.outcome === 'refused' && !('contracts' in without));
+    const latest = refused([{}, [{ ...C, resolvedAsOf: 'latest' }]]);
+    ck('facts resolved as of anything but the settling block are not recorded',
+       latest.outcome === 'refused' && !('contracts' in latest));
+    const src = _rfs(new URL('./lib/replay.mjs', import.meta.url), 'utf8');
+    const needle = '\n    && c.contractClassId !== \'\' && c.resolvedAsOf === block);';
+    const fn = src.slice(src.indexOf('export function contractsFromRefusalFacts'), src.indexOf('\n}\n', src.indexOf('export function contractsFromRefusalFacts')) + 3);
+    const md = await mkdtemp(join(tmpdir(), 'facts-'));
+    const mp = join(md, 'facts.mjs');
+    await writeFile(mp, "const REFUSAL_FACTS_PREFIX = 'replay: refusal-facts ';\n" + fn.replace(needle, ');'));
+    const mutant = (await import(new URL(`file://${mp}`).href)).contractsFromRefusalFacts;
+    bite('mutation: without the settling-block check a \'latest\' resolution is recorded as executed',
+       fn.split(needle).length === 2 && Array.isArray(mutant(factsLine({}, [{ ...C, resolvedAsOf: 'latest' }])))
+       && contractsFromRefusalFacts(factsLine({}, [{ ...C, resolvedAsOf: 'latest' }])) === null);
+    await rm(md, { recursive: true, force: true });
+  }
+  expectCount(181);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

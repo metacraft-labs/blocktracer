@@ -428,7 +428,7 @@ export function refusalDetail(stderr, name) {
     /^\(Use `node/.test(l) ||           // its continuation line
     /^file:\/\//.test(l) ||             // the source-location echo above a message
     /^\s*throw new /.test(l) ||         // the echoed throwing line
-    /^replay: (0x|round |tip )/.test(l); // the driver's own progress chatter
+    /^replay: (0x|round |tip |refusal-facts )/.test(l); // the driver's own progress chatter and its refusal facts
   // The MESSAGE line, not the first line that happens to contain the name. Node echoes the
   // throwing source line above the message — `    throw new AvmToolchainRegression(` — so a
   // plain `includes` anchors on the code that raised rather than on what it said. The
@@ -719,7 +719,44 @@ export function executedClassesPinned(row) {
 /** `ev.storeOutcome`: the keyless file store's answer for this transaction's key when the run
  *  asked it (follow-chain, ingest-range); absent when it did not. It decides whether a runtime
  *  `SettledTransactionNotFound` is `body-unavailable` (asked, no body) or `not-attempted`. */
+/** The stderr line in which the driver states a refusal's facts (aztec-avm-runtime
+ *  `replay/tools/capture_outputs.mjs` `REFUSAL_FACTS_PREFIX`). */
+export const REFUSAL_FACTS_PREFIX = 'replay: refusal-facts ';
+
+/**
+ * A REFUSED ROW'S RESOLVED CONTRACTS (Chain-Data-Ingestion §2): from the driver's refusal-facts
+ * line, `[{ address, contractClassId, originalContractClassId, resolvedAsOf }]`, or `null`. Kept only
+ * when every contract was resolved as of the facts' own settling block: anything else is not the
+ * executed class and is not recorded. A runtime that predates the line, or a refusal before the
+ * contracts were resolved, prints none, and the row then has no `contracts`.
+ */
+export function contractsFromRefusalFacts(stderr) {
+  const line = String(stderr ?? '').split('\n').filter((l) => l.startsWith(REFUSAL_FACTS_PREFIX)).at(-1);
+  if (line === undefined) return null;
+  let facts;
+  try { facts = JSON.parse(line.slice(REFUSAL_FACTS_PREFIX.length)); } catch { return null; }
+  const block = facts?.l2BlockNumber;
+  if (facts?.format !== 'aztec-avm-runtime/refusal-facts@1' || !Number.isInteger(block)
+    || !Array.isArray(facts.contracts) || facts.contracts.length === 0) return null;
+  const ok = facts.contracts.every((c) => typeof c?.address === 'string' && typeof c?.contractClassId === 'string'
+    && c.contractClassId !== '' && c.resolvedAsOf === block);
+  if (!ok) return null;
+  return facts.contracts.map((c) => ({ address: c.address, contractClassId: c.contractClassId,
+    originalContractClassId: c.originalContractClassId ?? null, resolvedAsOf: c.resolvedAsOf }));
+}
+
+/**
+ * {@link decideOutcomeUnrecorded}, and on a REFUSED row the contracts the replay resolved before it
+ * refused, when the driver stated them pinned to the settling block ({@link contractsFromRefusalFacts}).
+ */
 export function decideOutcome(r, ctPath, containerOnDisk, containerBytes, ev = {}) {
+  const row = decideOutcomeUnrecorded(r, ctPath, containerOnDisk, containerBytes, ev);
+  if (row?.outcome !== 'refused') return row;
+  const contracts = contractsFromRefusalFacts(r?.err);
+  return contracts === null ? row : { ...row, contracts };
+}
+
+function decideOutcomeUnrecorded(r, ctPath, containerOnDisk, containerBytes, ev = {}) {
   // ── RULE 0: A RUN THAT WAS STOPPED HAS NO VERDICT ─────────────────────────────────────
   //
   // Before rule 1, because whatever a stopped run printed is not its report: a driver killed
