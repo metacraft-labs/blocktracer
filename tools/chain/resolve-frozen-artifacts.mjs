@@ -52,6 +52,15 @@
 // capture recorded no answer of its own and marks every entry `measuredPostHoc`. The
 // read-only guarantee above is unchanged, because the freeze is a different file.
 //
+// A BINDING IS FILLED, NEVER REPLACED. Where a capture's artifact entry states no binding,
+// `ingest.nim` may take this sidecar's binding and pin for the class, and only when the
+// entry's class id, artifact hash and debug digest equal the capture's, the entry carries
+// the runtime's own `admitted: true`, and the current `source-display.json` admits the pin.
+// So each entry carries `debugDigest`, `admitted` and `verifiedWith` as the runtime recorded
+// them, and `measuredBy.runtimeCommit` names the exact, clean runtime revision: the ingest
+// reads a sidecar only from a revision `tools/chain/sidecar-runtimes.json` lists, and
+// `--write` refuses a dirty runtime.
+//
 // ── USAGE ─────────────────────────────────────────────────────────────────────────────
 //
 //   node --experimental-strip-types tools/chain/resolve-frozen-artifacts.mjs \
@@ -69,7 +78,8 @@ import { pathToFileURL } from 'node:url';
 import { POSITION_LANGUAGE, POSITION_STREAM_SCHEMA } from './lib/producer-facts.mjs';
 // The binding rule for what this tool writes: bundles and positions only for a class the
 // runtime calls source level, every record carrying the runtime's binding and pin.
-import { artifactEntryOf, bindingFieldsOf, bundlesOf, sourceFilesOf, sourceLevelOf }
+import { artifactEntryOf, bindingFieldsOf, bundlesOf, resolvedFieldsOf,
+         sidecarRuntimeCommitOf, sourceFilesOf, sourceLevelOf, verifierFor }
   from './lib/frozen-bundles.mjs';
 
 const argv = process.argv.slice(2);
@@ -111,8 +121,20 @@ for (const f of ['replay/src/artifact_resolution.ts', 'replay/tools/artifact_sou
 // (`lib/frozen-bundles.mjs` `sourceLevelOf`).
 const { resolveContractArtifact, isSourceLevel } =
   await import(pathToFileURL(join(runtime, 'replay/src/artifact_resolution.ts')).href);
-const { artifactCrypto, liveChainProviders } =
+const runtimeSources =
   await import(pathToFileURL(join(runtime, 'replay/tools/artifact_sources.mjs')).href);
+const { liveChainProviders } = runtimeSources;
+// WHAT VERIFIES A CANDIDATE: the runtime's per-major loaders where it exports them, and its one
+// `artifactCrypto` otherwise. A release on blocktracer's source-display list that it cannot verify
+// is reported by name, here and in `--json`, because its classes then come back unresolved and
+// that must not read as "nothing resolved" (`lib/frozen-bundles.mjs` `verifierFor`).
+const sourceDisplay = JSON.parse(readFileSync(
+  new URL('./source-display.json', import.meta.url), 'utf8'));
+const { verifier, unverifiable } = await verifierFor(runtimeSources, sourceDisplay.releases);
+for (const u of unverifiable) {
+  console.error(`resolve-frozen-artifacts: this runtime cannot verify release ${u.release}: `
+    + `${u.why}. Its classes are reported unresolved.`);
+}
 // THE POSITIONING HALF, AND IT IS THE SAME CLASS THE RECORDER USES.
 //
 // `recording.ts:429` positions a step with `source.map.positionFor(step.pc)` and nothing else.
@@ -166,7 +188,7 @@ if (snapshotDirs.length === 0) {
 }
 if (snapshotDirs.length === 0) die('no snapshot directories to read');
 
-/** The resolver checkout's own commit, recorded into the sidecar.
+/** The resolver checkout's own commit, recorded into the sidecar (without `--write`).
  *
  * `provenance.runtimeCommit` already says which runtime CAPTURED a snapshot; a post-hoc
  * answer needs the same fact about the runtime that ANSWERED, because the two differ by
@@ -180,7 +202,30 @@ function runtimeCommitOf(dir) {
                         { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
   } catch { return null; }
 }
-const resolverCommit = runtimeCommitOf(runtime);
+// WITH `--write`, THE SIDECAR MUST NAME ONE EXACT RUNTIME REVISION. `ingest.nim` reads it only
+// from a revision `tools/chain/sidecar-runtimes.json` lists, so a dirty runtime, or one that
+// cannot name its commit, is refused here before anything is resolved. The runtime's own
+// `runtime_identity.mjs` answers where it has one (a packaged runtime states its commit in
+// `AZTEC_AVM_RUNTIME_COMMIT`); otherwise git is asked the same two questions.
+async function runtimeIdentityOf(dir) {
+  const own = join(dir, 'replay/tools/runtime_identity.mjs');
+  if (existsSync(own)) {
+    const { runtimeIdentity } = await import(pathToFileURL(own).href);
+    if (typeof runtimeIdentity === 'function') return runtimeIdentity();
+  }
+  const commit = runtimeCommitOf(dir);
+  if (commit === null) return { commit: null, dirty: null };
+  try {
+    const status = execFileSync('git', ['-C', dir, 'status', '--porcelain'],
+                                { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    return { commit, dirty: status.trim() !== '' };
+  } catch { return { commit, dirty: null }; }
+}
+let resolverCommit = runtimeCommitOf(runtime);
+if (asWrite) {
+  try { resolverCommit = sidecarRuntimeCommitOf(await runtimeIdentityOf(runtime)); }
+  catch (e) { die(`refusing to write a sidecar: ${e.message}`); }
+}
 
 const rows = [];
 let transactions = 0, contracts = 0, resolved = 0;
@@ -247,7 +292,7 @@ for (const dir of snapshotDirs) {
         privateFunctionsRoot: String(cc.privateFunctionsRoot),
         packedBytecode,
       };
-      const res = await resolveContractArtifact(address, like, providers, artifactCrypto);
+      const res = await resolveContractArtifact(address, like, providers, verifier);
       contracts++;
       if (res.resolved) resolved++;
       // WHETHER THIS CLASS'S DEBUG INFORMATION MAY BE USED AT ALL, as the runtime says. A
@@ -318,10 +363,12 @@ for (const dir of snapshotDirs) {
         resolved: res.resolved === true,
         candidatesConsidered: res.candidatesConsidered ?? null,
         rejected: res.rejected.map((r) => ({ origin: r.origin, fault: r.fault })),
-        origin: res.resolved ? res.artifact.origin : null,
+        // Read optionally: a resolution that is not source level carries no file set
+        // (`lib/frozen-bundles.mjs` `resolvedFieldsOf`).
+        origin: resolvedFieldsOf(res).origin,
         corroboration: res.resolved ? res.corroboration : null,
         agreeingDistributors: res.resolved ? res.agreeingDistributors : null,
-        sourceFiles: res.resolved ? res.artifact.files.size : 0,
+        sourceFiles: resolvedFieldsOf(res).sourceFiles,
         reason: res.reason,
         positions,
         // The TEXT, carried on the row so `--write` can emit a bundle without resolving twice.
@@ -329,8 +376,8 @@ for (const dir of snapshotDirs) {
         files: sourceFilesOf(res, sourceLevel),
         sourceLevel,
         ...bindingFieldsOf(res),
-        shape: res.resolved ? res.artifact.shape : null,
-        debugDigest: res.resolved ? (res.artifact.debugDigest ?? null) : null,
+        shape: resolvedFieldsOf(res).shape,
+        debugDigest: resolvedFieldsOf(res).debugDigest,
       });
     }
   }
@@ -464,7 +511,7 @@ for (const dir of snapshotDirs) {
 
 if (asJson) {
   console.log(JSON.stringify({ transactions, contracts, resolved,
-                               unresolved: contracts - resolved, rows }, null, 1));
+                               unresolved: contracts - resolved, unverifiable, rows }, null, 1));
 } else {
   for (const r of rows) {
     if (r.note) { console.log(`  ${r.chain} ${r.txHash} ${r.address} — ${r.note}`); continue; }

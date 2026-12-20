@@ -293,6 +293,14 @@ type
       ## two different things that a caller can tell apart by reading `scope` —
       ## what this field adds is "a decision happened here", which is the part a
       ## build log must not be silent about.
+    sidecarNotices*: seq[string]
+      ## What the ingest did NOT take from the capture's `artifact-resolution.json`
+      ## sidecar, one line each: a sidecar from a runtime revision
+      ## `tools/chain/sidecar-runtimes.json` does not list, a sidecar entry whose
+      ## binding disagrees with the one the capture states (the capture's is kept),
+      ## and a missing binding the sidecar could not supply (the class keeps the
+      ## bytecode-level view). Empty when there is nothing to say. Source-Resolution.md
+      ## §4.4.
 
 const
   # THE SLUG IS DATA, NOT A CONSTANT. It comes out of the snapshot's provenance,
@@ -333,6 +341,34 @@ const
   # different for a second chain ingested by this same build.
   profileName = "default"
   tsv = "1"
+
+type
+  TxClassRecords = object
+    ## One transaction's records of each class it executed, as the source-display
+    ## decision reads them, gathered before any transaction is rendered.
+    inScope, sidecarUsable: bool
+    artifactBindings: Table[string, seq[ClassBinding]]
+    bundleBindings: Table[string, ClassBinding]
+    postHocBinding: Table[string, ClassBinding]
+      ## the classes whose binding came from the sidecar; their bundle says
+      ## `measuredPostHoc`
+    inheritedBinding: Table[string, ClassBinding]
+      ## the classes a sidecar-only transaction took from the capture's own
+      ## decision, which its bundle states as the deciding bundle does
+
+  OwnDecision = object
+    ## The capture's decision for a class, from a transaction with entries of its own.
+    txHash: string
+    binding: ClassBinding
+    artifactHash, debugDigest: string
+    postHoc: bool
+      ## whether the deciding transaction's binding was itself supplied by the
+      ## sidecar, so its bundle says `measuredPostHoc`
+
+  SideValues = object
+    ## What one sidecar entry of a sidecar-only transaction states.
+    cls, artifactHash, debugDigest: string
+    admitted: bool
 
 proc sameInBase(cfg: IngestConfig, rel, bytes: string): bool =
   ## Delta mode: does the base tree already hold exactly these bytes at `rel`?
@@ -1626,6 +1662,15 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   var postHocPositions = initTable[string, JsonNode]()
   var postHocMeasuredAt = ""
   var postHocResolver = ""
+  # ── AND ONLY FROM A RUNTIME THIS REPOSITORY NAMES (Source-Resolution §4.4) ──
+  #
+  # The sidecar names the runtime revision whose resolver answered. Where the
+  # source-display rule judges a transaction, the sidecar is read only when that
+  # revision is one `tools/chain/sidecar-runtimes.json` lists; otherwise it is
+  # ignored for that transaction, and reported. Outside the rule's scope it is read
+  # as before.
+  var sidecarAccepted = true
+  var sidecarNotices: seq[string]
   # ── NAMED BY THE SNAPSHOT, WITH THE OLD PATH AS THE CONTRACT'S OWN DEFAULT ──
   #
   # This was `cfg.snapshotDir / "artifact-resolution.json"`, i.e. a SECOND path read by
@@ -1679,6 +1724,12 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         chain & "'; refusing to attach one chain's resolution to another's transactions")
     postHocMeasuredAt = side{"measuredAt"}.getStr
     postHocResolver = side{"measuredBy"}{"runtimeCommit"}.getStr
+    sidecarAccepted = sidecarRuntimeAccepted(postHocResolver)
+    if not sidecarAccepted:
+      sidecarNotices.add sidecarPath & ": written by runtime '" &
+        (if postHocResolver.len == 0: "(none named)" else: postHocResolver) &
+        "', which tools/chain/sidecar-runtimes.json does not list; ignored for " &
+        "every transaction the source-display rule judges"
     # ── THE ROWS IT ANSWERS ABOUT, WHICH §5.2b MARKS OPTIONAL ────────────────
     #
     # GUARDED, BECAUSE ITERATING A NIL `JsonNode` SEGFAULTS. This was
@@ -2179,6 +2230,324 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     if txHash notin bh[height]: bh[height].add txHash
     addrTxsByHeight[address] = bh
 
+  # ── PASS 1: EVERY TRANSACTION'S CLASS RECORDS, BEFORE ANY IS RENDERED ──────
+  #
+  # A class's source-display decision is published once, as its `/src` pointer,
+  # and that pointer enters the trace address of every transaction that executed
+  # the class (Trace-Artifacts.md §2.1a). So the records of every transaction are
+  # gathered, checked and supplemented here first, and the capture's own decision
+  # for each class is known before any transaction is rendered. A transaction known
+  # only through the sidecar then inherits that decision (pass 2), and the render
+  # loop below reads the result.
+  var txRecords = initTable[string, TxClassRecords]()
+  var ownDecision = initTable[string, OwnDecision]()
+  var sideOnlyValues = initTable[string, seq[SideValues]]()
+  for t in snap["transactions"]:
+    let txHash = t["txHash"].getStr
+    let height = t["blockNumber"].getInt
+    if height < window.lo or height > window.hi: continue
+    # THE CAPTURE'S OWN RECORD FIRST, the sidecar only where there is none. `artifactsOf` is
+    # the one place that choice is made, so the code edges and the published summary below
+    # cannot come to disagree about which array they were built from.
+    # ONE SUBSCRIPT, for the reason `capturedLabel` gives below: `t{"artifacts"} != nil`
+    # and `t["artifacts"]` in one expression is a safe bracket that reads as a required
+    # member, and the member is genuinely optional — a capture taken before the runtime
+    # could resolve artifacts carries no such key at all, and telling that from "looked,
+    # found nothing" is the whole point of the three-state rule below.
+    let artifactsNode = t{"artifacts"}
+    let capturedArtifacts =
+      if artifactsNode != nil and artifactsNode.kind == JArray: artifactsNode
+      else: nil
+
+    # ── ONE SOURCE-DISPLAY DECISION PER CLASS, MADE HERE AND READ EVERYWHERE ──
+    #
+    # Whether a class's source and debug information may be shown is decided ONCE,
+    # from the class's own records, by `source_display.classDecision`, and every
+    # surface below reads that answer: the bundle and its `/src` pointer (which ARE
+    # the published decision, Static-Site-Architecture.md §2.1a), the position
+    # stream, the call frames and the manifest's `sourceLevel`. The transaction
+    # object carries none of it. Two surfaces asking two different fields is how a
+    # badge came to say one thing while the bundle gate did another.
+    #
+    # THE RECORDS ARE THE ARTIFACT ENTRIES (`artifactsOf`) AND THE CAPTURE'S SOURCE
+    # BUNDLES, and inside the rule's scope they must agree: each states the same
+    # binding, pin and origin for its class, or the capture is refused rather than
+    # published under either record (`S5-SOURCE-BINDING-AGREE`).
+    #
+    # IN SCOPE BY THE CAPTURE, OR BY THIS ROW'S OWN LISTING: an instruction listing
+    # that states a judged instruction set brings its transaction into scope even
+    # when the snapshot declared none.
+    var rowListingIsa: seq[string]
+    block:
+      var insRel0 = t{"instructions"}.getStr
+      if insRel0.len == 0: insRel0 = DefaultInstructionsDir / (txHash & ".json")
+      let insFile0 = cfg.snapshotDir / insRel0
+      if fileExists(insFile0):
+        let ins0 = parseJson(readFile(insFile0))
+        if ins0 != nil and ins0.kind == JObject and ins0{"isa"}.getStr.len > 0:
+          rowListingIsa.add ins0{"isa"}.getStr
+    let txInScope = captureInScope or
+                    sourceDisplayInScope(chain, recorderId, rowListingIsa)
+    # The sidecar is read for this transaction only from a listed runtime revision,
+    # where the rule judges it (`sidecarAccepted` above).
+    let sidecarUsable = sidecarAccepted or not txInScope
+    let postHocAnswer =
+      if capturedArtifacts == nil and txHash in postHoc: postHoc[txHash]
+      else: nil
+    # A statement rather than an expression, so that the member census does not
+    # read the scope test as a view onto the sidecar.
+    var postHocArtifacts: JsonNode = nil
+    if sidecarUsable: postHocArtifacts = postHocAnswer
+    let artifactsOf =
+      if capturedArtifacts != nil: capturedArtifacts else: postHocArtifacts
+    if txInScope and not sourceDisplayRecorderKnown(recorderId):
+      raise newException(ValueError,
+        RuleSourceRecorderKnown &
+        "transaction " & txHash & " of the snapshot for chain '" & chain & "' at " &
+        snapPath & " states an instruction set tools/chain/source-display.json " &
+        "judges, and was recorded by '" & recorderId & "', which that table does " &
+        "not list. " & ruleStatement("S5-SOURCE-RECORDER-KNOWN"))
+    var srcRel = t{"sourceBundles"}.getStr
+    if srcRel.len == 0: srcRel = DefaultSourcesDir / (txHash & ".json")
+    let srcPath = cfg.snapshotDir / srcRel
+    var artifactBindings = initTable[string, seq[ClassBinding]]()
+    var bundleBindings = initTable[string, ClassBinding]()
+    # The artifact hash and debug digest each captured bundle states, for the
+    # sidecar comparison below.
+    var bundleArtifactHash = initTable[string, string]()
+    var bundleDebugDigest = initTable[string, string]()
+    # The classes whose missing binding the sidecar supplied, with the record they
+    # are judged by; their published bundle says `measuredPostHoc`.
+    var postHocBinding = initTable[string, ClassBinding]()
+    if txInScope:
+      if artifactsOf != nil:
+        for a in artifactsOf:
+          let cls = a{"contractClassId"}.getStr
+          if cls.len == 0: continue
+          # EVERY MEMBER SPELLED HERE, so the member census sees each subscript.
+          let aPin = a{"pin"}
+          let aPinIsObject = aPin != nil and aPin.kind == JObject
+          artifactBindings.mgetOrPut(cls, @[]).add bindingFromMembers(
+            a{"binding"}, a{"bindingRefusal"}, a{"origin"}, a{"resolved"}, aPin,
+            (if aPinIsObject: aPin{"name"} else: nil),
+            (if aPinIsObject: aPin{"version"} else: nil),
+            (if aPinIsObject: aPin{"integrity"} else: nil))
+      if fileExists(srcPath):
+        let capturedDoc = parseJson(readFile(srcPath))
+        let capturedBundles = capturedDoc{"bundles"}
+        if capturedBundles != nil and capturedBundles.kind == JArray:
+          for b in capturedBundles:
+            let cls = b{"codeHash"}.getStr
+            if cls.len == 0: continue
+            let bPin = b{"pin"}
+            let bPinIsObject = bPin != nil and bPin.kind == JObject
+            let bb = bindingFromMembers(
+              b{"binding"}, b{"bindingRefusal"}, b{"origin"}, nil, bPin,
+              (if bPinIsObject: bPin{"name"} else: nil),
+              (if bPinIsObject: bPin{"version"} else: nil),
+              (if bPinIsObject: bPin{"integrity"} else: nil))
+            if cls in bundleBindings and not sameBinding(bundleBindings[cls], bb):
+              raise newException(ValueError,
+                RuleSourceBindingAgree &
+                "two source bundles for class " & cls & " of " & txHash & " in " &
+                srcPath & " disagree: " & describe(bundleBindings[cls]) & " against " &
+                describe(bb) & ". " & ruleStatement("S5-SOURCE-BINDING-AGREE"))
+            bundleBindings[cls] = bb
+            if b{"artifactHash"}.getStr.len > 0:
+              bundleArtifactHash[cls] = b{"artifactHash"}.getStr
+            if b{"debugDigest"}.getStr.len > 0:
+              bundleDebugDigest[cls] = b{"debugDigest"}.getStr
+      for cls, entries in artifactBindings:
+        for e in entries:
+          if e.malformed.len > 0 or not sameBinding(e, entries[0]):
+            raise newException(ValueError,
+              RuleSourceBindingAgree &
+              "the artifact entries for class " & cls & " of " & txHash & " in " &
+              snapPath & (if e.malformed.len > 0: " are malformed: " & e.malformed
+                          else: " disagree: " & describe(entries[0]) & " against " &
+                                describe(e)) &
+              ". " & ruleStatement("S5-SOURCE-BINDING-AGREE"))
+        if cls in bundleBindings and not sameBinding(bundleBindings[cls], entries[0]):
+          raise newException(ValueError,
+            RuleSourceBindingAgree &
+            "the artifact entry and the source bundle for class " & cls & " of " &
+            txHash & " disagree: the entry in " & snapPath & " states " &
+            describe(entries[0]) & " and the bundle in " & srcPath & " states " &
+            describe(bundleBindings[cls]) & ". " &
+            ruleStatement("S5-SOURCE-BINDING-AGREE"))
+      for cls, bb in bundleBindings:
+        if bb.malformed.len > 0:
+          raise newException(ValueError,
+            RuleSourceBindingAgree &
+            "the source bundle for class " & cls & " of " & txHash & " in " &
+            srcPath & " is malformed: " & bb.malformed & ". " &
+            ruleStatement("S5-SOURCE-BINDING-AGREE"))
+      # ── A MISSING BINDING, SUPPLIED BY THE SIDECAR (Source-Resolution §4.4) ──
+      #
+      # A resolution measured after the capture may fill a binding the capture did
+      # not state, and never replace one it did (`sidecarSupplement` states every
+      # condition). The capture is the answer recorded as the transaction executed.
+      #
+      # WHERE THE TRANSACTION'S ENTRIES ARE THE SIDECAR'S OWN (the capture recorded
+      # no `artifacts`), there is no capture entry to compare a sidecar entry with:
+      # the class can only inherit the decision the capture made from its own entries
+      # elsewhere (pass 2).
+      if postHocArtifacts != nil:
+        # Decided in the inheritance pass below, once every transaction's own
+        # records are known: the values each sidecar entry states, in the order of
+        # `artifactBindings`' entries.
+        var vals: seq[SideValues]
+        # The sidecar's own record of this transaction, named directly so the member
+        # census reads these subscripts as the sidecar's alone.
+        for se in postHoc[txHash]:
+          if se == nil or se.kind != JObject: continue
+          let cls = se{"contractClassId"}.getStr
+          if cls.len == 0: continue
+          let sAdm = se{"admitted"}
+          vals.add SideValues(cls: cls, artifactHash: se{"artifactHash"}.getStr,
+                              debugDigest: se{"debugDigest"}.getStr,
+                              admitted: sAdm != nil and sAdm.kind == JBool and sAdm.getBool)
+        sideOnlyValues[txHash] = vals
+      elif capturedArtifacts != nil and sidecarUsable and txHash in postHoc:
+        # Each capture entry meets the sidecar entry for the SAME ADDRESS, so the
+        # class id is compared rather than used to find the entry. The sidecar's
+        # entries are walked directly (not through a lookup table) so that the
+        # member census attributes every subscript below to the sidecar.
+        var nth = initTable[string, int]()
+        for a in capturedArtifacts:
+          let cls = a{"contractClassId"}.getStr
+          if cls.len == 0: continue
+          let i = nth.getOrDefault(cls)
+          nth[cls] = i + 1
+          let addr0 = a{"address"}.getStr.toLowerAscii
+          for se in postHoc[txHash]:
+            if se == nil or se.kind != JObject or
+               se{"address"}.getStr.toLowerAscii != addr0: continue
+            # EVERY MEMBER SPELLED HERE, so the member census sees each subscript.
+            let sPin = se{"pin"}
+            let sPinIsObject = sPin != nil and sPin.kind == JObject
+            let side = bindingFromMembers(
+              se{"binding"}, se{"bindingRefusal"}, se{"origin"}, se{"resolved"}, sPin,
+              (if sPinIsObject: sPin{"name"} else: nil),
+              (if sPinIsObject: sPin{"version"} else: nil),
+              (if sPinIsObject: sPin{"integrity"} else: nil))
+            # The values the capture states for the class: its entry's, and its
+            # bundle's. An absent one is left out; none at all fills nothing.
+            var hashes, digests: seq[string]
+            if a{"artifactHash"}.getStr.len > 0: hashes.add a{"artifactHash"}.getStr
+            if cls in bundleArtifactHash: hashes.add bundleArtifactHash[cls]
+            if a{"debugDigest"}.getStr.len > 0: digests.add a{"debugDigest"}.getStr
+            if cls in bundleDebugDigest: digests.add bundleDebugDigest[cls]
+            # `admitted` is the runtime's own record; an entry without it is a
+            # runtime that recorded no admission, and reads as not admitted.
+            let sAdmitted = se{"admitted"}
+            let sup = sidecarSupplement(
+              artifactBindings[cls][i], cls, hashes, digests, side,
+              se{"contractClassId"}.getStr, se{"artifactHash"}.getStr,
+              se{"debugDigest"}.getStr,
+              sAdmitted != nil and sAdmitted.kind == JBool and sAdmitted.getBool)
+            case sup.outcome
+            of soFilled:
+              artifactBindings[cls][i] = sup.binding
+              if cls notin postHocBinding: postHocBinding[cls] = sup.binding
+            of soWithheld:
+              sidecarNotices.add txHash & " class " & cls & ": binding not supplied: " &
+                sup.why
+            of soIgnored:
+              sidecarNotices.add txHash & " class " & cls & ": sidecar entry ignored: " &
+                sup.why
+            of soNone: discard
+            break
+        # THE BUNDLE IS JUDGED BY THE SAME SUPPLIED RECORD, with its own origin.
+        for cls, filled in postHocBinding:
+          if cls in bundleBindings and statesNoBinding(bundleBindings[cls]):
+            var bb = filled
+            bb.origin = bundleBindings[cls].origin
+            bb.resolved = bundleBindings[cls].resolved
+            bundleBindings[cls] = bb
+    # THE CAPTURE'S OWN DECISION FOR EACH CLASS, from transactions with entries of
+    # their own: the first that shows a class decides it, with the artifact hash and
+    # debug digest of its bundle (or of its entry, where it carries no bundle).
+    if txInScope and capturedArtifacts != nil:
+      var entryArtifactHash = initTable[string, string]()
+      var entryDebugDigest = initTable[string, string]()
+      for a in capturedArtifacts:
+        let cls = a{"contractClassId"}.getStr
+        if cls.len == 0: continue
+        if a{"artifactHash"}.getStr.len > 0: entryArtifactHash[cls] = a{"artifactHash"}.getStr
+        if a{"debugDigest"}.getStr.len > 0: entryDebugDigest[cls] = a{"debugDigest"}.getStr
+      for cls, entries in artifactBindings:
+        if cls in ownDecision: continue
+        if not classDecision(true, entries, bundleBindings.getOrDefault(cls),
+                             cls in bundleBindings):
+          continue
+        ownDecision[cls] = OwnDecision(
+          txHash: txHash, binding: entries[0],
+          artifactHash: bundleArtifactHash.getOrDefault(cls,
+                                                        entryArtifactHash.getOrDefault(cls)),
+          debugDigest: bundleDebugDigest.getOrDefault(cls,
+                                                      entryDebugDigest.getOrDefault(cls)),
+          postHoc: cls in postHocBinding)
+    txRecords[txHash] = TxClassRecords(
+      inScope: txInScope, sidecarUsable: sidecarUsable,
+      artifactBindings: artifactBindings, bundleBindings: bundleBindings,
+      postHocBinding: postHocBinding)
+
+  # ── PASS 2: A TRANSACTION KNOWN ONLY THROUGH THE SIDECAR INHERITS THE DECISION ──
+  #
+  # Source-Resolution.md §4.4, "One decision per class per capture". Its entries are
+  # the sidecar's own, so there is no capture entry to compare them with. A class the
+  # capture decided from its own entries elsewhere is taken with THAT decision's
+  # binding and pin, when the sidecar entry's artifact hash and debug digest equal
+  # the decision's bundle, the entry carries the runtime's `admitted: true` and its
+  # binding agrees; otherwise the capture is refused, because one transaction cannot
+  # withhold a class whose pointer the capture publishes. A class the capture has not
+  # decided takes nothing from the sidecar and stays at the bytecode level.
+  for txHash, vals in sideOnlyValues:
+    var rec = txRecords[txHash]
+    var nth = initTable[string, int]()
+    var inherited = initTable[string, ClassBinding]()
+    for v in vals:
+      let i = nth.getOrDefault(v.cls)
+      nth[v.cls] = i + 1
+      if v.cls notin rec.artifactBindings or i >= rec.artifactBindings[v.cls].len:
+        continue
+      let e = rec.artifactBindings[v.cls][i]
+      if v.cls notin ownDecision:
+        if not statesNoBinding(e):
+          sidecarNotices.add txHash & " class " & v.cls & ": binding not supplied: " &
+            "the capture decided no source display for this class from its own " &
+            "entries, and a transaction known only through the sidecar cannot decide it"
+        rec.artifactBindings[v.cls][i] = unboundCopy(e)
+        continue
+      let d = ownDecision[v.cls]
+      let whyNot = inheritWhyNot(d.binding, d.artifactHash, d.debugDigest, e,
+                                 v.artifactHash, v.debugDigest, v.admitted)
+      if whyNot.len > 0:
+        raise newException(ValueError,
+          RuleSidecarDecidedClass &
+          "transaction " & txHash & " is known only through the sidecar " &
+          sidecarPath & ", and its entry for class " & v.cls & " cannot take the " &
+          "decision the capture made for that class at transaction " & d.txHash &
+          ": " & whyNot & ". " & ruleStatement("S5-SIDECAR-DECIDED-CLASS"))
+      var b = d.binding
+      b.origin = e.origin
+      b.resolved = e.resolved
+      rec.artifactBindings[v.cls][i] = b
+      if v.cls notin inherited: inherited[v.cls] = b
+    for cls, b in inherited:
+      # THE BUNDLE IS THE DECIDING ONE, BYTE FOR BYTE: a bundle is content-addressed
+      # and the class has one pointer, so this transaction's copy states exactly what
+      # the deciding transaction's states, `measuredPostHoc` included.
+      if ownDecision[cls].postHoc: rec.postHocBinding[cls] = b
+      else: rec.inheritedBinding[cls] = b
+      if cls in rec.bundleBindings and statesNoBinding(rec.bundleBindings[cls]):
+        var bb = b
+        bb.origin = rec.bundleBindings[cls].origin
+        bb.resolved = rec.bundleBindings[cls].resolved
+        rec.bundleBindings[cls] = bb
+    txRecords[txHash] = rec
+
   for t in snap["transactions"]:
     let txHash = t["txHash"].getStr
     let height = t["blockNumber"].getInt
@@ -2334,122 +2703,30 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # before — the seq was declared and left empty.
     # THE CAPTURE'S OWN RECORD FIRST, the sidecar only where there is none. `artifactsOf` is
     # the one place that choice is made, so the code edges and the published summary below
-    # cannot come to disagree about which array they were built from.
-    # ONE SUBSCRIPT, for the reason `capturedLabel` gives below: `t{"artifacts"} != nil`
-    # and `t["artifacts"]` in one expression is a safe bracket that reads as a required
-    # member, and the member is genuinely optional — a capture taken before the runtime
-    # could resolve artifacts carries no such key at all, and telling that from "looked,
-    # found nothing" is the whole point of the three-state rule below.
+    # cannot come to disagree about which array they were built from. The class records
+    # themselves were gathered and decided for every transaction before this loop (passes
+    # 1 and 2 above).
     let artifactsNode = t{"artifacts"}
     let capturedArtifacts =
       if artifactsNode != nil and artifactsNode.kind == JArray: artifactsNode
       else: nil
-    let postHocArtifacts =
+    let rec = txRecords[txHash]
+    let txInScope = rec.inScope
+    let sidecarUsable = rec.sidecarUsable
+    let postHocAnswer =
       if capturedArtifacts == nil and txHash in postHoc: postHoc[txHash]
       else: nil
+    var postHocArtifacts: JsonNode = nil
+    if sidecarUsable: postHocArtifacts = postHocAnswer
     let artifactsOf =
       if capturedArtifacts != nil: capturedArtifacts else: postHocArtifacts
-
-    # ── ONE SOURCE-DISPLAY DECISION PER CLASS, MADE HERE AND READ EVERYWHERE ──
-    #
-    # Whether a class's source and debug information may be shown is decided ONCE,
-    # from the class's own records, by `source_display.classDecision`, and every
-    # surface below reads that answer: the bundle and its `/src` pointer (which ARE
-    # the published decision, Static-Site-Architecture.md §2.1a), the position
-    # stream, the call frames and the manifest's `sourceLevel`. The transaction
-    # object carries none of it. Two surfaces asking two different fields is how a
-    # badge came to say one thing while the bundle gate did another.
-    #
-    # THE RECORDS ARE THE ARTIFACT ENTRIES (`artifactsOf`) AND THE CAPTURE'S SOURCE
-    # BUNDLES, and inside the rule's scope they must agree: each states the same
-    # binding, pin and origin for its class, or the capture is refused rather than
-    # published under either record (`S5-SOURCE-BINDING-AGREE`).
-    #
-    # IN SCOPE BY THE CAPTURE, OR BY THIS ROW'S OWN LISTING: an instruction listing
-    # that states a judged instruction set brings its transaction into scope even
-    # when the snapshot declared none.
-    var rowListingIsa: seq[string]
-    block:
-      var insRel0 = t{"instructions"}.getStr
-      if insRel0.len == 0: insRel0 = DefaultInstructionsDir / (txHash & ".json")
-      let insFile0 = cfg.snapshotDir / insRel0
-      if fileExists(insFile0):
-        let ins0 = parseJson(readFile(insFile0))
-        if ins0 != nil and ins0.kind == JObject and ins0{"isa"}.getStr.len > 0:
-          rowListingIsa.add ins0{"isa"}.getStr
-    let txInScope = captureInScope or
-                    sourceDisplayInScope(chain, recorderId, rowListingIsa)
-    if txInScope and not sourceDisplayRecorderKnown(recorderId):
-      raise newException(ValueError,
-        RuleSourceRecorderKnown &
-        "transaction " & txHash & " of the snapshot for chain '" & chain & "' at " &
-        snapPath & " states an instruction set tools/chain/source-display.json " &
-        "judges, and was recorded by '" & recorderId & "', which that table does " &
-        "not list. " & ruleStatement("S5-SOURCE-RECORDER-KNOWN"))
     var srcRel = t{"sourceBundles"}.getStr
     if srcRel.len == 0: srcRel = DefaultSourcesDir / (txHash & ".json")
     let srcPath = cfg.snapshotDir / srcRel
-    var artifactBindings = initTable[string, seq[ClassBinding]]()
-    var bundleBindings = initTable[string, ClassBinding]()
-    if txInScope:
-      if artifactsOf != nil:
-        for a in artifactsOf:
-          let cls = a{"contractClassId"}.getStr
-          if cls.len == 0: continue
-          # EVERY MEMBER SPELLED HERE, so the member census sees each subscript.
-          let aPin = a{"pin"}
-          let aPinIsObject = aPin != nil and aPin.kind == JObject
-          artifactBindings.mgetOrPut(cls, @[]).add bindingFromMembers(
-            a{"binding"}, a{"bindingRefusal"}, a{"origin"}, a{"resolved"}, aPin,
-            (if aPinIsObject: aPin{"name"} else: nil),
-            (if aPinIsObject: aPin{"version"} else: nil),
-            (if aPinIsObject: aPin{"integrity"} else: nil))
-      if fileExists(srcPath):
-        let capturedDoc = parseJson(readFile(srcPath))
-        let capturedBundles = capturedDoc{"bundles"}
-        if capturedBundles != nil and capturedBundles.kind == JArray:
-          for b in capturedBundles:
-            let cls = b{"codeHash"}.getStr
-            if cls.len == 0: continue
-            let bPin = b{"pin"}
-            let bPinIsObject = bPin != nil and bPin.kind == JObject
-            let bb = bindingFromMembers(
-              b{"binding"}, b{"bindingRefusal"}, b{"origin"}, nil, bPin,
-              (if bPinIsObject: bPin{"name"} else: nil),
-              (if bPinIsObject: bPin{"version"} else: nil),
-              (if bPinIsObject: bPin{"integrity"} else: nil))
-            if cls in bundleBindings and not sameBinding(bundleBindings[cls], bb):
-              raise newException(ValueError,
-                RuleSourceBindingAgree &
-                "two source bundles for class " & cls & " of " & txHash & " in " &
-                srcPath & " disagree: " & describe(bundleBindings[cls]) & " against " &
-                describe(bb) & ". " & ruleStatement("S5-SOURCE-BINDING-AGREE"))
-            bundleBindings[cls] = bb
-      for cls, entries in artifactBindings:
-        for e in entries:
-          if e.malformed.len > 0 or not sameBinding(e, entries[0]):
-            raise newException(ValueError,
-              RuleSourceBindingAgree &
-              "the artifact entries for class " & cls & " of " & txHash & " in " &
-              snapPath & (if e.malformed.len > 0: " are malformed: " & e.malformed
-                          else: " disagree: " & describe(entries[0]) & " against " &
-                                describe(e)) &
-              ". " & ruleStatement("S5-SOURCE-BINDING-AGREE"))
-        if cls in bundleBindings and not sameBinding(bundleBindings[cls], entries[0]):
-          raise newException(ValueError,
-            RuleSourceBindingAgree &
-            "the artifact entry and the source bundle for class " & cls & " of " &
-            txHash & " disagree: the entry in " & snapPath & " states " &
-            describe(entries[0]) & " and the bundle in " & srcPath & " states " &
-            describe(bundleBindings[cls]) & ". " &
-            ruleStatement("S5-SOURCE-BINDING-AGREE"))
-      for cls, bb in bundleBindings:
-        if bb.malformed.len > 0:
-          raise newException(ValueError,
-            RuleSourceBindingAgree &
-            "the source bundle for class " & cls & " of " & txHash & " in " &
-            srcPath & " is malformed: " & bb.malformed & ". " &
-            ruleStatement("S5-SOURCE-BINDING-AGREE"))
+    let artifactBindings = rec.artifactBindings
+    let bundleBindings = rec.bundleBindings
+    let postHocBinding = rec.postHocBinding
+    let inheritedBinding = rec.inheritedBinding
     # THE DECISION ITSELF, as one closure over the records above. Outside the
     # rule's scope every class is shown, as it was before the rule existed.
     let shownClass = proc (cls: string): bool =
@@ -2928,7 +3205,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # and is still read from the capture and nowhere else. This decides whether there is
       # TEXT to put behind the positions, and the answer is yes exactly when some step has
       # a position to put in it.
-      let hasPostHocPositions = txHash in postHocPositions
+      let hasPostHocPositions = sidecarUsable and txHash in postHocPositions
       # …AND A THIRD WAY IN, which is the one a LIVE capture takes. The two arms
       # above are "the capture measured every step positioned" and "a post-hoc
       # tool computed positions for a container that recorded none". Neither
@@ -3011,7 +3288,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         posSource = parseJson(readFile(capturedPosPath))
         posIsPostHoc = posSource{"measuredPostHoc"}.getBool
         posPath = capturedPosPath
-      elif txHash in postHocPositions:
+      elif hasPostHocPositions:
         posSource = postHocPositions[txHash]
         posPath = sidecarPath
 
@@ -3121,7 +3398,22 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           # validator judges the published object on its own terms (§4.4 "The
           # validator enforces the generic rule"). `null` where the capture states
           # none, which is every bundle outside the rule's scope.
-          if txInScope:
+          if txInScope and codeHash in postHocBinding:
+            # SUPPLIED BY THE SIDECAR, and the bundle says so.
+            let filled = postHocBinding[codeHash]
+            attestation["binding"] = %filled.binding
+            attestation["pin"] = %*{"name": filled.pin.name,
+                                    "version": filled.pin.version,
+                                    "integrity": filled.pin.integrity}
+            attestation["measuredPostHoc"] = %true
+          elif txInScope and codeHash in inheritedBinding:
+            # INHERITED FROM THE CAPTURE'S OWN DECISION for the class (pass 2), and
+            # stated as the deciding bundle states it.
+            let inh = inheritedBinding[codeHash]
+            attestation["binding"] = %inh.binding
+            attestation["pin"] = %*{"name": inh.pin.name, "version": inh.pin.version,
+                                    "integrity": inh.pin.integrity}
+          elif txInScope:
             attestation["binding"] = orNull(b{"binding"})
             attestation["pin"] = orNull(b{"pin"})
           for f in files:
@@ -4405,4 +4697,5 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
                observedBlocks: observedBlocks,
                observedTransactions: observedTransactions,
                windowFrom: window.lo, windowTo: window.hi,
-               rebuildRecords: rebuildChecks)
+               rebuildRecords: rebuildChecks,
+               sidecarNotices: sidecarNotices)

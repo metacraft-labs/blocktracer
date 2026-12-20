@@ -198,6 +198,10 @@
       "section": "§5.4",
       "statement": "A sidecar that names a chain must name this snapshot's; attaching one chain's answers to another's transactions is refused."
     },
+    "S5-SIDECAR-DECIDED-CLASS": {
+      "section": "§5.4",
+      "statement": "A transaction known only through the artifact-resolution sidecar takes, for a class the capture decided from its own entries elsewhere, that decision: its sidecar entry must state the decided bundle's artifact hash and debug digest, the runtime's `admitted: true` and the decided binding, or the capture is refused, because a class's source pointer enters every transaction's trace address and one transaction cannot withhold a class the capture shows elsewhere."
+    },
     "S5-RECORDER-STATED": {
       "section": "§5.3",
       "statement": "`provenance.recorder` states the recorder's id and the trace schema it writes; a snapshot that states neither is refused, because a recorder identity supplied by the reader is the reader deciding which chain produced the capture."
@@ -742,6 +746,8 @@
         "corroboration": {"required": false, "access": "optional", "holds": "how many independent distributors served the same debug symbols"},
         "binding": {"required": false, "access": "optional", "holds": "what this class's debug information is bound to (Source-Resolution §4.4: rebuilt, pinned-package or unbound). Where tools/chain/source-display.json judges the capture, only `pinned-package` with a listed `pin` is shown at source level, and every record of the class must state the same one (S5-SOURCE-BINDING-AGREE); an absent member states nothing, which is the bytecode-level view"},
         "bindingRefusal": {"required": false, "access": "optional", "holds": "why a binding was refused, e.g. `debug-conflict`; any value withholds the class's source"},
+        "artifactHash": {"required": false, "access": "optional", "holds": "the chain's commitment to the artifact; a sidecar entry supplies a missing binding only when it states the same one (Source-Resolution §4.4)"},
+        "debugDigest": {"required": false, "access": "optional", "holds": "a digest over the debug symbols and file map; a sidecar entry supplies a missing binding only when it states the same one"},
         "pin": {"required": false, "access": "optional", "holds": "the lockfile pin a `pinned-package` binding rests on: `{name, version, integrity}`, with integrity one full sha512"}
       }
     },
@@ -903,7 +909,7 @@
     "sidecar:artifact-resolution.measuredBy": {
       "section": "§5.4",
       "members": {
-        "runtimeCommit": {"required": false, "access": "optional", "holds": "the resolver build, republished per transaction"}
+        "runtimeCommit": {"required": false, "access": "optional", "holds": "the resolver build, republished per transaction. Where tools/chain/source-display.json judges a transaction, the sidecar is read for it only when this names a revision tools/chain/sidecar-runtimes.json lists; otherwise it is ignored and reported"}
       }
     },
     "sidecar:artifact-resolution.transactions[]": {
@@ -927,6 +933,9 @@
         "corroboration": {"required": false, "access": "optional", "holds": "how many independent distributors agreed"},
         "binding": {"required": false, "access": "optional", "holds": "what this class's debug information is bound to (Source-Resolution §4.4: rebuilt, pinned-package or unbound). Where tools/chain/source-display.json judges the capture, only `pinned-package` with a listed `pin` is shown at source level, and every record of the class must state the same one (S5-SOURCE-BINDING-AGREE); an absent member states nothing, which is the bytecode-level view"},
         "bindingRefusal": {"required": false, "access": "optional", "holds": "why a binding was refused, e.g. `debug-conflict`; any value withholds the class's source"},
+        "artifactHash": {"required": false, "access": "optional", "holds": "the chain's commitment to the artifact; the entry supplies a binding the capture does not state only when this equals the capture's, on its artifact entry and its source bundle"},
+        "debugDigest": {"required": false, "access": "optional", "holds": "the digest over the debug symbols and file map, compared with the capture's the same way"},
+        "admitted": {"required": false, "access": "optional", "holds": "whether the runtime that resolved the class admitted its debug information; an entry without it, or with any value but `true`, supplies no binding. The current tools/chain/source-display.json must admit the pin as well"},
         "pin": {"required": false, "access": "optional", "holds": "the lockfile pin a `pinned-package` binding rests on: `{name, version, integrity}`, with integrity one full sha512"}
       }
     },

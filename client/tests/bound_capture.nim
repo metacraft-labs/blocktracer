@@ -11,8 +11,12 @@
 ## `sourceBundlesFor`, and the `--json` report of `replay_settled_transaction.mjs`):
 ## `binding: "pinned-package"` and that release's lockfile pin, which the table
 ## records. The artifact entries, the post-hoc sidecar and the source bundles are
-## edited alike, so the records agree, as the ingest requires. Nothing else in the
-## capture changes. This edit is the stand-in, and it is the only one: no committed
+## edited alike, so the records agree, as the ingest requires. A bound sidecar entry
+## also carries what such a runtime's resolution records beside the binding: its
+## `admitted: true` and the class's debug digest, taken from a source bundle of the
+## same class in the capture (Source-Resolution.md §4.4: a transaction known only
+## through the sidecar inherits the capture's decision for the class only when its
+## entry states them). Nothing else in the capture changes. This edit is the stand-in, and it is the only one: no committed
 ## capture has been re-recorded by such a runtime yet, and re-recording needs
 ## transaction bodies the network has pruned.
 ##
@@ -43,6 +47,16 @@ proc bindCapture*(dir: string) =
   ## Bind, in place, every record of the capture at `dir` whose origin names the
   ## bound release: the snapshot's artifact entries, the post-hoc sidecar's, and the
   ## source bundles.
+  # The debug digest each class's source bundles state, for the sidecar entries.
+  var digestOf: seq[(string, string)]
+  if dirExists(dir / "sources"):
+    for f in walkDir(dir / "sources"):
+      if not f.path.endsWith(".json"): continue
+      let doc = parseJson(readFile(f.path))
+      if doc{"bundles"} != nil and doc["bundles"].kind == JArray:
+        for b in doc["bundles"]:
+          if b{"debugDigest"}.getStr.len > 0:
+            digestOf.add (b{"codeHash"}.getStr, b{"debugDigest"}.getStr)
   var snap = parseJson(readFile(dir / "snapshot.json"))
   for t in snap["transactions"]:
     if t{"artifacts"} != nil and t["artifacts"].kind == JArray:
@@ -54,7 +68,12 @@ proc bindCapture*(dir: string) =
     if sd{"transactions"} != nil and sd["transactions"].kind == JArray:
       for e in sd["transactions"]:
         if e{"artifacts"} != nil and e["artifacts"].kind == JArray:
-          for a in e["artifacts"]: bindRecord(a)
+          for a in e["artifacts"]:
+            bindRecord(a)
+            if a.kind == JObject and a{"binding"}.getStr == "pinned-package":
+              a["admitted"] = %true
+              for (cls, digest) in digestOf:
+                if cls == a{"contractClassId"}.getStr: a["debugDigest"] = %digest
     writeFile(side, $sd)
   if dirExists(dir / "sources"):
     for f in walkDir(dir / "sources"):

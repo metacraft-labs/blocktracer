@@ -1,0 +1,37 @@
+{
+  "_comment": [
+    "WHICH RUNTIME REVISIONS AN ARTIFACT-RESOLUTION SIDECAR IS ACCEPTED FROM.",
+    "",
+    "Read at compile time by src/blocktracer/chain/source_display.nim. An",
+    "`artifact-resolution.json` sidecar is written after the capture by",
+    "tools/chain/resolve-frozen-artifacts.mjs --write, and it names the runtime revision",
+    "whose resolver answered in `measuredBy.runtimeCommit`. The ingest reads a sidecar only",
+    "when that revision is listed here; any other sidecar is ignored and reported, and the",
+    "capture is published as if it had none.",
+    "",
+    "`pinned` is the set of runtime revisions this repository's flake pins, one per flake",
+    "input. tools/chain/frozen-bundles-selftest.mjs fails when it differs from the revisions",
+    "flake.lock records for those inputs, so a pin move updates this list in the same change.",
+    "",
+    "`allowListed` names further revisions, each with the reason it is accepted. A revision",
+    "listed here only lets its sidecar be read: whether a class's source is shown is still",
+    "decided by tools/chain/source-display.json and the rules in source_display.nim."
+  ],
+  "format": "blocktracer/sidecar-runtimes@1",
+  "pinned": [
+    {
+      "commit": "c53f4ee4417c9eca3534b754cd821435a52a179f",
+      "flakeInput": "aztec-avm-runtime"
+    },
+    {
+      "commit": "238a3a5b9fe9346868cc7fab84a8aa54513287dd",
+      "flakeInput": "aztec-avm-runtime-historical"
+    }
+  ],
+  "allowListed": [
+    {
+      "commit": "29bd9cfd5b01ea45d9d35ab82c24d1da683dd061",
+      "reason": "Wrote the committed sidecars of client/fixtures/chain/aztec and client/fixtures/chain/aztec-testnet. It predates the binding and states no admission, so its entries can supply the resolution summary and never a binding."
+    }
+  ]
+}

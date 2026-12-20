@@ -167,6 +167,8 @@ proc main() =
     "observedTransactions": ing.observedTransactions,
     "windowFrom": ing.windowFrom,
     "windowTo": ing.windowTo,
+    # What the capture's artifact-resolution sidecar did not supply, and why.
+    "sidecarNotices": ing.sidecarNotices,
   }).pretty
 
 main()

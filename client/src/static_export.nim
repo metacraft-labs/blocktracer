@@ -610,6 +610,9 @@ proc exportSite() =
       "), " & $ing.transactions & " transactions, " & traceNote &
       "; watched " & $ing.observedBlocks & " blocks / " &
       $ing.observedTransactions & " transactions" & scopeNote
+    # What the capture's artifact-resolution sidecar did not supply, one line each.
+    for n in ing.sidecarNotices:
+      echo "    sidecar: " & n
 
   # Step 1b: the SYNTHETIC demo tree — published again, and the reason is the front page.
   #

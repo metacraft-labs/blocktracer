@@ -491,6 +491,10 @@ const PositionedTx =
   "0x0a807e4e9909fc66ceeb52e4192406077a06ce378ab9e00717555fbd41b50592"
   ## The one row in this capture with a position stream and a source bundle, so
   ## the §5.4 source and position rules have a subject that reaches them.
+const SidecarOnlyTx =
+  "0x0843f42e2d1624f2b0566c73e16a88265e645a7957282ce228b91bd20b07f9cf"
+  ## A second replayed row, whose own artifact entries a case removes so that it is
+  ## known only through the artifact-resolution sidecar.
 
 # THE BINDING RECORDS THE SOURCE-DISPLAY RULE READS (tools/chain/source-display.json),
 # for the cases below that need the committed capture's FeeJuice class SHOWN: the
@@ -767,6 +771,29 @@ proc violate(id, dir: string): string =
       "format": "blocktracer/artifact-resolution@9",
       "chain": "aztec-testnet-frames", "transactions": []}))
     wrote = false
+  of "S5-SIDECAR-DECIDED-CLASS":
+    # The positioned transaction shows FeeJuice from its own entries; a second
+    # transaction, known only through the sidecar, states another debug digest for it.
+    result = "artifact-resolution.json"
+    writeFile(dir / "snapshot.json", pretty(doc, 1))
+    bindPinned(dir)
+    var snap2 = parseJson(readFile(dir / "snapshot.json"))
+    var fee = newJNull()
+    for t in snap2["transactions"]:
+      if t{"txHash"}.getStr == PositionedTx:
+        for a in t["artifacts"]:
+          if a{"contractClassId"}.getStr == ShownClass: fee = a.copy
+    for t in snap2["transactions"]:
+      if t{"txHash"}.getStr == SidecarOnlyTx: t.delete("artifacts")
+    writeFile(dir / "snapshot.json", pretty(snap2, 1))
+    fee["debugDigest"] = %("9".repeat(64))
+    fee["admitted"] = %true
+    writeFile(dir / result, pretty(%*{
+      "format": "blocktracer/artifact-resolution@1", "chain": ShownChain,
+      "measuredBy": {"runtimeCommit": "c53f4ee4417c9eca3534b754cd821435a52a179f"},
+      "transactions": [{"txHash": SidecarOnlyTx, "artifacts": [fee]}]}, 1))
+    doc = parseJson(readFile(dir / "snapshot.json"))
+    wrote = false
   of "S5-SIDECAR-CHAIN":
     result = "artifact-resolution.json"
     writeFile(dir / result, $(%*{
@@ -913,7 +940,7 @@ const RuleCases = [
   "S5-INSTRUCTIONS-AGREE", "S5-POSITIONS-AGREE", "S5-POSITIONS-COLUMNS",
   "S5-CALLTRACE-AGREE", "S5-CALLTRACE-FRAMES", "S5-CALLTRACE-FOLD-NONEMPTY",
   "S5-CALLTRACE-FOLD-TALLY", "S5-CALLTRACE-FOLD-BOUND",
-  "S5-SIDECAR-FORMAT-UNKNOWN", "S5-SIDECAR-CHAIN",
+  "S5-SIDECAR-FORMAT-UNKNOWN", "S5-SIDECAR-CHAIN", "S5-SIDECAR-DECIDED-CLASS",
   "S5-RECORDER-STATED", "S5-PRESTATE-STATED", "S5-PRESTATE-CLOSED",
   "S5-ORDERING-CLOSED", "S5-VERSION-STATED", "S5-IDENTITY-DECLARED",
   "S5-COST-VECTOR", "S5-EXECUTIONS-NAMED", "S5-EXECUTIONS-ONE-TRACED",
@@ -1067,7 +1094,8 @@ suite "a refusal names the §5 rule it enforces, and the repaired snapshot inges
   # Aztec-Live-Chain-Replay L6), 1 × 4 = 4.
   # 199 → 211: THREE rules added (S5-SOURCE-RECORDER-KNOWN, S5-SOURCE-BINDING-AGREE,
   # S5-REBUILD-ARTIFACTS-AGREE, 2026-12-19, SEC-962), 3 × 4 = 12.
-  expectCount(211)
+  # 211 → 215: ONE rule added (S5-SIDECAR-DECIDED-CLASS, 2026-12-20, SEC-962), 1 × 4 = 4.
+  expectCount(215)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  THE VERSION REFUSAL IS THE SAME STATEMENT IN BOTH HALVES OF THE CONTRACT
@@ -3002,6 +3030,7 @@ type ShownRun = object
   ok: bool
   said: string
   outDir: string
+  notices: seq[string]   ## `IngestResult.sidecarNotices`
 
 proc ingestWith(tag: string, edit: proc (dir: string)): ShownRun =
   let inDir = tempOut("shown-in-" & tag)
@@ -3009,8 +3038,9 @@ proc ingestWith(tag: string, edit: proc (dir: string)): ShownRun =
   copyCapture(inDir)
   edit(inDir)
   try:
-    discard ingestSnapshot(IngestConfig(outDir: result.outDir, snapshotDir: inDir,
-                                        generation: "1", scope: isFull))
+    let ing = ingestSnapshot(IngestConfig(outDir: result.outDir, snapshotDir: inDir,
+                                          generation: "1", scope: isFull))
+    result.notices = ing.sidecarNotices
     result.ok = true
   except CatchableError as e:
     result.said = e.msg
@@ -3135,6 +3165,267 @@ suite "source is shown only for a class whose records state a listed pinned rele
     # `expectShown` is 9 assertions. 2 controls x (9 + the validator's 1), the
     # committed capture's 9 + 1, and 12 withheld cases x 9.
     expectCount(2 * 10 + 10 + 12 * 9)
+
+# ───────────────────────────────────────────────────────────────────────────
+# A RESOLUTION MEASURED AFTERWARDS MAY FILL A MISSING BINDING, NEVER REPLACE ONE
+# (Source-Resolution.md §4.4).
+#
+# The committed `aztec-testnet-frames` capture states no binding for FeeJuice, so as
+# committed the class is shown at the bytecode level. Each case writes the capture an
+# `artifact-resolution.json` sidecar, the file `resolve-frozen-artifacts.mjs --write`
+# emits, with one entry for FeeJuice's address in the shape that tool writes, and
+# changes one thing about it.
+#
+# THE CAPTURE WINS WHERE IT STATES A BINDING. The capture is the answer recorded as
+# the transaction executed; a later answer that could override it could also take a
+# correct page down. So a sidecar entry that disagrees with a binding the capture
+# states is ignored and reported, in both directions.
+#
+# NO MOCKS: the real `ingestSnapshot` and the real validator over the real capture.
+
+const
+  PinnedRuntime = "c53f4ee4417c9eca3534b754cd821435a52a179f"
+    ## flake.lock's `aztec-avm-runtime` revision, listed in tools/chain/sidecar-runtimes.json
+  UnlistedRuntime = "1111111111111111111111111111111111111111"
+
+proc capturedEntry(dir: string): JsonNode =
+  let snap = parseJson(readFile(dir / "snapshot.json"))
+  for t in snap["transactions"]:
+    if t{"txHash"}.getStr != PositionedTx: continue
+    for a in t["artifacts"]:
+      if a{"contractClassId"}.getStr == ShownClass: return a
+  nil
+
+proc sidecarEntry(dir: string): JsonNode =
+  ## FeeJuice as a runtime that states its binding and admission resolves it now: the
+  ## capture's own class id, artifact hash and debug digest, the 5.3.0-nightly pin.
+  let a = capturedEntry(dir)
+  %*{"address": ShownAddress, "contractClassId": ShownClass,
+     "artifactHash": a["artifactHash"], "debugDigest": a["debugDigest"],
+     "resolved": true, "origin": Origin53, "corroboration": "single-distributor",
+     "binding": "pinned-package", "bindingRefusal": nil, "pin": Pin53,
+     "admitted": true,
+     "verifiedWith": {"name": "@aztec/stdlib", "version": "5.3.0-nightly.20260819",
+                      "integrity": "sha512-" & "B".repeat(86) & "=="}}
+
+proc writeSidecar(dir: string, entry: JsonNode, runtime = PinnedRuntime) =
+  writeFile(dir / "artifact-resolution.json", pretty(%*{
+    "format": "blocktracer/artifact-resolution@1",
+    "chain": ShownChain,
+    "measuredAt": "2026-12-19T00:00:00.000Z",
+    "measuredBy": {"tool": "tools/chain/resolve-frozen-artifacts.mjs",
+                   "runtimeCommit": runtime},
+    "transactions": [{"txHash": PositionedTx, "artifacts": [entry]}]}, 1))
+
+proc withSidecar(edit: proc (e: JsonNode), runtime = PinnedRuntime): proc (d: string) =
+  result = proc (d: string) =
+    let e = sidecarEntry(d)
+    edit(e)
+    writeSidecar(d, e, runtime)
+
+proc postHocBundle(outDir: string): JsonNode =
+  let p = shownBundleDir(outDir) / "current.json"
+  if not fileExists(p): return nil
+  parseJson(readFile(outDir / parseJson(readFile(p))["bundle"].getStr))
+
+proc noticeSays(r: ShownRun, words: string): bool =
+  for n in r.notices:
+    if ShownClass in n and words in n: return true
+  false
+
+suite "a sidecar may fill a missing binding, never replace one":
+  asserted = 0
+
+  test "CONTROL: a sidecar whose class, artifact hash and debug digest match fills it":
+    let r = ingestWith("ph-ok", withSidecar(proc (e: JsonNode) = discard))
+    defer: removeDir r.outDir
+    expectShown(r, true)
+    let b = postHocBundle(r.outDir)
+    # The bundle states the supplied binding and pin, and says it was measured afterwards.
+    ck b != nil and b["debug"]{"measuredPostHoc"}.getBool
+    ck b != nil and b["debug"]{"binding"}.getStr == "pinned-package" and
+       b["debug"]{"pin"} == Pin53
+    ck r.notices.len == 0
+    let found = sourceFindings(r.outDir)
+    if found.len > 0: checkpoint(found.join("\n"))
+    ck found.len == 0
+
+  test "CONTROL: the artifact hash and digest are taken from the bundle where the entry has none":
+    let r = ingestWith("ph-bundle", proc (d: string) =
+      let e = sidecarEntry(d)
+      editArtifact(d, proc (a: JsonNode) =
+        a.delete("artifactHash")
+        a.delete("debugDigest"))
+      writeSidecar(d, e))
+    defer: removeDir r.outDir
+    expectShown(r, true)
+
+  # EACH EQUALITY, BROKEN ALONE. Dropping any one comparison from `sidecarSupplement`
+  # turns its case shown.
+  let mismatches: seq[tuple[name, member, words: string]] = @[
+    ("another class id at the same address", "contractClassId", "is for class"),
+    ("another artifact hash", "artifactHash", "artifact hash"),
+    ("another debug digest", "debugDigest", "debug digest"),
+  ]
+  for m in mismatches:
+    let mm = m
+    test "a sidecar entry with " & mm.name & " is withheld and reported":
+      let r = ingestWith("ph-mm", withSidecar(proc (e: JsonNode) =
+        e[mm.member] = %("0x" & "9".repeat(64))))
+      defer: removeDir r.outDir
+      expectShown(r, false)
+      ck noticeSays(r, "binding not supplied") and noticeSays(r, mm.words)
+
+  test "a capture that states no artifact hash or digest anywhere takes no binding":
+    let r = ingestWith("ph-none", proc (d: string) =
+      let e = sidecarEntry(d)
+      editArtifact(d, proc (a: JsonNode) =
+        a.delete("artifactHash")
+        a.delete("debugDigest"))
+      editBundle(d, proc (b: JsonNode) =
+        b.delete("artifactHash")
+        b.delete("debugDigest"))
+      writeSidecar(d, e))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck noticeSays(r, "states no artifact hash")
+
+  test "a sidecar entry that records no admission reads as not admitted":
+    let r = ingestWith("ph-noadm", withSidecar(proc (e: JsonNode) = e.delete("admitted")))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck noticeSays(r, "did not record the class as admitted")
+
+  test "a sidecar entry whose runtime did not admit the class is withheld":
+    let r = ingestWith("ph-adm-no", withSidecar(proc (e: JsonNode) = e["admitted"] = %false))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck noticeSays(r, "did not record the class as admitted")
+
+  test "a sidecar admitted by its runtime but not by the current list is withheld":
+    let r = ingestWith("ph-list", withSidecar(proc (e: JsonNode) =
+      e["pin"] = pinJson("@aztec/protocol-contracts", "5.3.0-nightly.20260819",
+                         "sha512-" & "A".repeat(86) & "==")))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck noticeSays(r, "current source-display list does not admit it")
+
+  test "a sidecar from a runtime revision that is not listed is ignored and reported":
+    let r = ingestWith("ph-rt", withSidecar(proc (e: JsonNode) = discard, UnlistedRuntime))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    var said = false
+    for n in r.notices:
+      if UnlistedRuntime in n and "does not list" in n: said = true
+    ck said
+    ck sidecarRuntimeAccepted(PinnedRuntime) and not sidecarRuntimeAccepted("") and
+       not sidecarRuntimeAccepted(UnlistedRuntime)
+
+  test "the capture's binding wins over a sidecar that would withhold it":
+    # The capture states the listed pin; the sidecar says unbound. The page stays up.
+    let r = ingestWith("ph-wins-up", proc (d: string) =
+      bindPinned(d)
+      let e = sidecarEntry(d)
+      setRecord(e, "unbound", nil, Origin53)
+      writeSidecar(d, e))
+    defer: removeDir r.outDir
+    expectShown(r, true)
+    ck noticeSays(r, "sidecar entry ignored")
+    let b = postHocBundle(r.outDir)
+    ck b != nil and not b["debug"].hasKey("measuredPostHoc") and b["debug"]{"pin"} == Pin53
+
+  test "the capture's binding wins over a sidecar that would show it":
+    # The capture states `unbound`; the sidecar states the listed pin, admitted.
+    let r = ingestWith("ph-wins-down", proc (d: string) =
+      bindBoth(d, "unbound", nil, Origin53)
+      writeSidecar(d, sidecarEntry(d)))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck noticeSays(r, "sidecar entry ignored")
+
+  test "(ii) a sidecar-only transaction takes no binding for a class the capture did not decide":
+    # The transaction's entries are then the sidecar's own, and no transaction with
+    # entries of its own shows FeeJuice: nothing is filled, the class stays at the
+    # bytecode level, and no pointer is published for it.
+    let r = ingestWith("ph-noentry", proc (d: string) =
+      let e = sidecarEntry(d)
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      for t in snap["transactions"]:
+        if t{"txHash"}.getStr == PositionedTx: t.delete("artifacts")
+      writeFile(d / "snapshot.json", pretty(snap, 1))
+      editBundle(d, proc (b: JsonNode) = setRecord(b, "pinned-package", Pin53, Origin53))
+      writeSidecar(d, e))
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint("refused: " & r.said)
+    ck r.ok
+    ck not dirExists(shownBundleDir(r.outDir))
+    ck noticeSays(r, "decided no source display for this class")
+    let a = shownArtifact(r.outDir)
+    ck a != nil and a{"measuredPostHoc"}.getBool
+
+  # ── ONE DECISION PER CLASS PER CAPTURE (Source-Resolution.md §4.4) ──
+  #
+  # The positioned transaction shows FeeJuice from its own entries. A second
+  # transaction, known only through the sidecar, executed FeeJuice too: its trace
+  # address carries the class's pointer, so it takes the capture's decision or the
+  # capture is refused.
+  proc sideOnlyCase(edit: proc (e: JsonNode)): proc (d: string) =
+    result = proc (d: string) =
+      bindPinned(d)
+      let e = sidecarEntry(d)
+      edit(e)
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      for t in snap["transactions"]:
+        if t{"txHash"}.getStr == SidecarOnlyTx: t.delete("artifacts")
+      writeFile(d / "snapshot.json", pretty(snap, 1))
+      writeFile(d / "artifact-resolution.json", pretty(%*{
+        "format": "blocktracer/artifact-resolution@1", "chain": ShownChain,
+        "measuredAt": "2026-12-19T00:00:00.000Z",
+        "measuredBy": {"runtimeCommit": PinnedRuntime},
+        "transactions": [{"txHash": SidecarOnlyTx, "artifacts": [e]}]}, 1))
+
+  proc sideOnlyTxPath(outDir: string): string =
+    for path in walkDirRec(outDir / "d" / ShownChain / "tx"):
+      if path.extractFilename == SidecarOnlyTx & ".json": return path
+    ""
+
+  test "(i) a sidecar-only transaction inherits the capture's decision, and the addresses agree":
+    let r = ingestWith("ph-inherit", sideOnlyCase(proc (e: JsonNode) = discard))
+    defer: removeDir r.outDir
+    # The ingest refuses a trace addressed under a decision the published pointers
+    # do not give, so a completed ingest is the agreement of the decision ids.
+    expectShown(r, true)
+    ck r.notices.len == 0
+    let p = sideOnlyTxPath(r.outDir)
+    ck p.len > 0
+    var cls = ""
+    if p.len > 0:
+      for a in parseJson(readFile(p)){"native"}{"replay"}{"artifacts"}:
+        cls = a{"contractClassId"}.getStr
+    ck cls == ShownClass
+    ck sourceFindings(r.outDir).len == 0
+
+  test "(iii) a sidecar-only entry with another debug digest for a decided class refuses the capture":
+    let r = ingestWith("ph-decided-digest", sideOnlyCase(proc (e: JsonNode) =
+      e["debugDigest"] = %("9".repeat(64))))
+    defer: removeDir r.outDir
+    ck not r.ok
+    ck cite("S5-SIDECAR-DECIDED-CLASS") in r.said and "debug digest" in r.said and
+       SidecarOnlyTx in r.said
+
+  test "(iii) …and so does one that records no admission":
+    let r = ingestWith("ph-decided-adm", sideOnlyCase(proc (e: JsonNode) =
+      e.delete("admitted")))
+    defer: removeDir r.outDir
+    ck not r.ok
+    ck cite("S5-SIDECAR-DECIDED-CLASS") in r.said and "admitted" in r.said
+
+  test "assertion count":
+    # The inheritance arms: (i) 9 + 4; (iii) 2 + 2.
+    # expectShown is 9. Two controls: (9 + 4) and 9; three mismatches x 10; no hash
+    # anywhere 10; no admission 10; not admitted 10; not listed 10; unlisted runtime
+    # 9 + 2; capture wins up 9 + 2; capture wins down 10; no entries 4.
+    expectCount(13 + 9 + 3 * 10 + 10 + 10 + 10 + 10 + 11 + 11 + 10 + 4 + 13 + 2 + 2)
 
 suite "the class decision is one decision: scope, agreement, positions, frames, manifest":
   asserted = 0

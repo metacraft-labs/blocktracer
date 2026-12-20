@@ -521,6 +521,43 @@ between reporting a measurement and inventing one:
   written.
 * **never anonymously.** Every published entry carries `measuredPostHoc`, and
   the tree records when and by which resolver.
+* **only from a named runtime.** Where `tools/chain/source-display.json` judges
+  the capture, the sidecar is read only when `measuredBy.runtimeCommit` is a
+  revision `tools/chain/sidecar-runtimes.json` lists: the runtime revisions the
+  flake pins, plus any allow-listed with a reason. Any other sidecar is ignored
+  and reported. `--write` refuses a dirty runtime checkout, or one that cannot
+  name its commit.
+
+**A binding, too, is filled and never replaced.** A sidecar entry may supply the
+`binding` and `pin` of a class whose capture entry states none. It does so only
+when its class id, `artifactHash` and `debugDigest` equal the capture's, on the
+artifact entry and on the source bundle (where the entry carries neither, the
+bundle's are used, and where neither does, nothing is filled); when it carries
+`admitted: true`, the admission the resolving runtime recorded (an entry without
+it reads as not admitted); and when the current `source-display.json` admits the
+pin. The published bundle then carries `measuredPostHoc: true`. Any mismatch
+withholds the class's source and is reported. Where the capture states a
+binding, it is kept, and a sidecar entry that disagrees is ignored and reported:
+the capture is the answer recorded at execution, and a later answer that could
+override it could also take a correct page down.
+
+**A transaction known only through the sidecar inherits the capture's decision.**
+A class's source pointer is published once and enters every trace address that
+executed the class, so there is one decision per class per capture. A
+transaction that recorded no artifact entries of its own takes a class's binding
+only when the capture decided that class from its own entries elsewhere, and
+only when its sidecar entry states the decided bundle's `artifactHash` and
+`debugDigest`, `admitted: true` and the decided binding; it then publishes the
+same bundle, byte for byte. If the capture decided the class and the entry
+differs, the capture is refused (`S5-SIDECAR-DECIDED-CLASS`). If the capture has
+no decision of its own for the class, nothing is filled and the class stays at
+the bytecode level.
+
+`--write` copies the runtime's `admitted` and `verifiedWith` (the stdlib release
+that verified the artifact) into each entry, verifies candidates with the
+runtime's per-major `artifactLoaders` where it exports them, and names every
+listed release it cannot verify rather than reporting its classes as merely
+unresolved.
 
 A transaction whose run did not answer for *every* address its container
 interned is written `artifacts: null` — the same `null` that means "nobody

@@ -309,6 +309,169 @@ proc classDecision*(inScope: bool, artifactEntries: openArray[ClassBinding],
   if hasBundle and not sourceLevelAdmits(bundle): return false
   true
 
+# ── A RESOLUTION MEASURED AFTERWARDS: IT MAY FILL A MISSING BINDING, NEVER REPLACE ONE ──
+#
+# Source-Resolution.md §4.4. A capture taken by a runtime that states no binding can
+# have its binding and pin supplied by the capture's `artifact-resolution.json`
+# sidecar, written later by `tools/chain/resolve-frozen-artifacts.mjs --write`. The
+# sidecar is read only when the runtime revision that wrote it is one
+# `tools/chain/sidecar-runtimes.json` lists, and each entry supplies a binding only
+# under the conditions `sidecarSupplement` states.
+
+const sidecarRuntimesJson = staticRead("../../../tools/chain/sidecar-runtimes.json")
+
+const SidecarRuntimesFormat* = "blocktracer/sidecar-runtimes@1"
+
+proc readSidecarRuntimes(): seq[string] =
+  let doc = parseJson(sidecarRuntimesJson)
+  if doc{"format"}.getStr != SidecarRuntimesFormat:
+    raise newException(ValueError,
+      "tools/chain/sidecar-runtimes.json states no `" & SidecarRuntimesFormat & "` format")
+  for (member, needsReason) in [("pinned", false), ("allowListed", true)]:
+    let list = doc{member}
+    if list == nil or list.kind != JArray:
+      raise newException(ValueError,
+        "tools/chain/sidecar-runtimes.json: `" & member & "` must be a list")
+    for e in list:
+      let commit = e{"commit"}.getStr
+      if commit.len != 40 or not commit.allCharsInSet(HexDigits - {'A' .. 'F'}):
+        raise newException(ValueError,
+          "tools/chain/sidecar-runtimes.json: every `" & member & "` entry names one " &
+          "full lowercase commit; '" & $e & "' does not")
+      if needsReason and e{"reason"}.getStr.len == 0:
+        raise newException(ValueError,
+          "tools/chain/sidecar-runtimes.json: every `allowListed` entry states its " &
+          "`reason`; '" & $e & "' does not")
+      result.add commit
+  if result.len == 0:
+    raise newException(ValueError,
+      "tools/chain/sidecar-runtimes.json lists no runtime revision")
+
+const SidecarRuntimes = readSidecarRuntimes()
+
+proc sidecarRuntimeAccepted*(runtimeCommit: string): bool =
+  ## Whether a sidecar whose `measuredBy.runtimeCommit` is `runtimeCommit` may be
+  ## read: a pinned or an allow-listed runtime revision, compared byte for byte. A
+  ## sidecar that names no revision is never accepted.
+  runtimeCommit.len > 0 and runtimeCommit in SidecarRuntimes
+
+proc statesNoBinding*(b: ClassBinding): bool =
+  ## Whether a record states nothing about its class's binding: no `binding`, no
+  ## `bindingRefusal` and no `pin`. A refusal or a pin on its own is a statement.
+  b.malformed.len == 0 and b.binding.len == 0 and b.refusal.len == 0 and not b.hasPin
+
+proc sameBindingWords(a, b: ClassBinding): bool =
+  ## The binding a record states, without its descriptive `origin`.
+  a.binding == b.binding and a.refusal == b.refusal and a.hasPin == b.hasPin and
+    a.pin == b.pin
+
+type
+  SupplementOutcome* = enum
+    soNone      ## nothing to supplement: the sidecar states no binding, or agrees
+    soFilled    ## the capture stated none and the sidecar's binding is taken
+    soWithheld  ## the capture stated none and the sidecar's binding is not taken
+    soIgnored   ## the capture states a binding and the sidecar disagrees with it
+
+  Supplement* = object
+    outcome*: SupplementOutcome
+    binding*: ClassBinding
+      ## For `soFilled`, the record the class is then judged by: the sidecar's
+      ## `binding`, `bindingRefusal` and `pin`, with the capture entry's own
+      ## `origin` and `resolved`. Otherwise the capture's record, unchanged.
+    why*: string  ## for `soWithheld` and `soIgnored`, the reason, for the report
+
+proc sidecarSupplement*(captured: ClassBinding, capturedClass: string,
+                        capturedArtifactHashes, capturedDebugDigests: openArray[string],
+                        side: ClassBinding, sideClass, sideArtifactHash,
+                        sideDebugDigest: string, sideAdmitted: bool): Supplement =
+  ## What one sidecar entry supplies for one capture artifact entry of the same
+  ## address (Source-Resolution.md §4.4).
+  ##
+  ## `capturedArtifactHashes` and `capturedDebugDigests` are the values the capture
+  ## states for the class, on its artifact entry and on its source bundle, with
+  ## absent ones left out. `sideAdmitted` is the sidecar entry's `admitted`, which
+  ## the runtime that resolved the class recorded; an entry that carries none is
+  ## passed as `false`.
+  ##
+  ## * The capture states a binding: it is kept. A sidecar entry that states a
+  ##   different one is `soIgnored`, and the caller reports it.
+  ## * The capture states none: the sidecar's binding is taken (`soFilled`) only
+  ##   when its class id equals the capture's, its artifact hash and debug digest
+  ##   equal every value the capture states (and the capture states at least one
+  ##   of each), its runtime recorded the class as admitted, and the class is then
+  ##   admitted by the current `tools/chain/source-display.json`. Anything else is
+  ##   `soWithheld`, and the class keeps the bytecode-level view.
+  result = Supplement(outcome: soNone, binding: captured)
+  if not statesNoBinding(captured):
+    if not statesNoBinding(side) and not sameBindingWords(captured, side):
+      result.outcome = soIgnored
+      result.why = "the capture states " & describe(captured) & " and the sidecar " &
+                   describe(side) & "; the capture's binding is kept"
+    return
+  if statesNoBinding(side): return
+  result.outcome = soWithheld
+  if side.malformed.len > 0:
+    result.why = "the sidecar entry is malformed: " & side.malformed
+    return
+  if sideClass != capturedClass:
+    result.why = "the sidecar entry is for class " & sideClass & ", not " & capturedClass
+    return
+  for (what, stated, sideValue) in [("artifact hash", @capturedArtifactHashes, sideArtifactHash),
+                                    ("debug digest", @capturedDebugDigests, sideDebugDigest)]:
+    if stated.len == 0:
+      result.why = "the capture states no " & what & " to compare the sidecar entry with"
+      return
+    for v in stated:
+      if v != sideValue:
+        result.why = "the sidecar entry's " & what & " '" & sideValue &
+                     "' differs from the capture's '" & v & "'"
+        return
+  if not sideAdmitted:
+    result.why = "the runtime that wrote the sidecar did not record the class as admitted"
+    return
+  var filled = side
+  filled.origin = captured.origin
+  filled.resolved = captured.resolved
+  let whyNot = sourceLevelWhyNot(filled)
+  if whyNot.len > 0:
+    result.why = "the current source-display list does not admit it: " & whyNot
+    return
+  result.outcome = soFilled
+  result.binding = filled
+
+proc unboundCopy*(b: ClassBinding): ClassBinding =
+  ## `b` with its binding statement removed (no `binding`, refusal or pin), keeping
+  ## what it says about the resolution: its `origin` and `resolved`.
+  result = b
+  result.binding = ""
+  result.refusal = ""
+  result.hasPin = false
+  result.pin = SourcePin()
+
+proc inheritWhyNot*(decided: ClassBinding, decidedArtifactHash, decidedDebugDigest: string,
+                    side: ClassBinding, sideArtifactHash, sideDebugDigest: string,
+                    sideAdmitted: bool): string =
+  ## Why a sidecar entry of a transaction known only through the sidecar cannot take
+  ## the decision the capture made for its class from its own entries
+  ## (Source-Resolution.md §4.4, "One decision per class per capture"), or `""` when
+  ## it can. The entry is matched to the decision by its class id; its artifact hash
+  ## and debug digest must equal the decision's bundle, the runtime must have
+  ## recorded the class as admitted, and the binding it states must be the decided one.
+  if side.malformed.len > 0: return "the sidecar entry is malformed: " & side.malformed
+  for (what, decidedValue, sideValue) in [("artifact hash", decidedArtifactHash, sideArtifactHash),
+                                          ("debug digest", decidedDebugDigest, sideDebugDigest)]:
+    if decidedValue.len == 0:
+      return "the capture's decision states no " & what & " to compare the sidecar entry with"
+    if sideValue != decidedValue:
+      return "the sidecar entry's " & what & " '" & sideValue &
+             "' differs from the decided bundle's '" & decidedValue & "'"
+  if not sideAdmitted:
+    return "the runtime that wrote the sidecar did not record the class as admitted"
+  if not sameBindingWords(decided, side):
+    return "the sidecar entry states " & describe(side) & " and the capture decided " &
+           describe(decided)
+  ""
+
 proc utf16Length*(s: string): int =
   ## The length of `s` in UTF-16 code units, which is what a position stream's
   ## `column` counts: the recorder computes it as a JavaScript string length over the
