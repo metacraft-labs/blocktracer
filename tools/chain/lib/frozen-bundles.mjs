@@ -192,6 +192,9 @@ export function artifactEntryOf(r) {
   return {
     address: r.address,
     contractClassId: r.contractClassId,
+    // Where the executed class id came from (lib/executed-class.mjs): `ingest.nim` derives from it
+    // and from the row whether the row's classes may bind at all (Source-Resolution §4.4).
+    executedClassFrom: r.executedClassFrom,
     artifactHash: r.artifactHash,
     resolved: r.resolved,
     origin: r.origin,

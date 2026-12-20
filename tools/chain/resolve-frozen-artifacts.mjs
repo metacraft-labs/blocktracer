@@ -81,7 +81,7 @@ import { artifactEntryOf, bindingFieldsOf, bundlesOf, resolvedFieldsOf,
          sidecarRuntimeCommitOf, sourceFilesOf, sourceLevelOf, verifierFor }
   from './lib/frozen-bundles.mjs';
 // The executed class of each address, never the current one (Source-Resolution §4.4).
-import { executedClassIdFor, classAnswerIsTheClass } from './lib/executed-class.mjs';
+import { executedClassIdFor, classAnswerIsTheClass, executedClassDoubt } from './lib/executed-class.mjs';
 import { runtimeCommitAt } from './lib/runtime-commit.mjs';
 
 const argv = process.argv.slice(2);
@@ -273,7 +273,7 @@ for (const dir of snapshotDirs) {
     }
     transactions++;
     const addresses = addressesIn(ct, t.txHash);
-    considered.push({ txHash: t.txHash, blockNumber: t.blockNumber, addresses });
+    considered.push({ txHash: t.txHash, blockNumber: t.blockNumber, addresses, row: t });
     // The published step stream for this transaction, if the capture derived one. It carries the
     // AVM byte offset per step — the exact key `brillig_locations` uses — which is what makes the
     // positioning below a join over published data rather than a re-execution.
@@ -433,7 +433,7 @@ for (const dir of snapshotDirs) {
     byTx.get(r.txHash).push(r);
   }
   const txOut = [];
-  let wrote = 0, withheld = 0, sourcesWritten = 0;
+  let wrote = 0, withheld = 0, sourcesWritten = 0, sourceWithheld = 0;
   for (const c of considered) {
     const got = byTx.get(c.txHash) ?? [];
     const answered = got.filter((r) => !r.note);
@@ -450,6 +450,10 @@ for (const dir of snapshotDirs) {
       continue;
     }
     wrote++;
+    // A ROW WHOSE EXECUTED CLASSES ARE NOT RECORDED BINDS NOTHING AT SOURCE LEVEL (§4.4): every
+    // entry says so, and no source bundle and no positions are written for it (withheld: a doubt gates display).
+    const doubt = executedClassDoubt(c.row, answered);
+    if (doubt !== null) sourceWithheld++;
     // ── THE SOURCE BUNDLE, WRITTEN ONLY WHERE A STEP ACTUALLY LANDS IN IT ──────────────────
     //
     // `sources/<txHash>.json` is the shape `ingest.nim` already reads. It is emitted only when
@@ -462,7 +466,10 @@ for (const dir of snapshotDirs) {
     // that. The field stays honest and `ingest.nim` keeps its own refusal keyed to it; what
     // this file adds is a bundle for a recording that is PARTLY positioned, which is a state
     // the corpus had no way to express before.
-    const positioning = answered.map((r) => r.positions).filter((p) => p && p.positioned > 0);
+    // A ROW WHOSE EXECUTED CLASSES ARE NOT RECORDED binds nothing at source level (§4.4), so no
+    // positions are written for it, whatever its classes' sources would otherwise allow.
+    const positioning = doubt !== null ? []
+      : answered.map((r) => r.positions).filter((p) => p && p.positioned > 0);
     // Positions exist only for a source-level class (`sourceLevel` above), so a
     // transaction with positions has a bundle to put behind them.
     if (asWrite && positioning.length > 0) {
@@ -520,6 +527,7 @@ for (const dir of snapshotDirs) {
     counts: {
       transactionsConsidered: considered.length,
       transactionsWithSourceBundle: sourcesWritten,
+      transactionsSourceWithheld: sourceWithheld,
       stepsPositioned: txOut.reduce((n, t) => n + (t.positions?.positioned ?? 0), 0),
       stepsTotal: txOut.reduce((n, t) => n + (t.positions?.steps ?? 0), 0),
       transactionsAnswered: wrote,

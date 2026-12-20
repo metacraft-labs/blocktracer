@@ -22,6 +22,7 @@
 
 import std/[json, strutils, tables]
 import ../contract/sha256
+import ../contract/[shards, identifier_encoding]
 
 const sourceDisplayJson = staticRead("../../../tools/chain/source-display.json")
 
@@ -311,6 +312,83 @@ proc classDecision*(inScope: bool, artifactEntries: openArray[ClassBinding],
     if not a.resolved or not sourceLevelAdmits(a): return false
   if hasBundle and not sourceLevelAdmits(bundle): return false
   true
+
+# ── A TRANSACTION WHOSE EXECUTED CLASSES ARE NOT PINNED BINDS NOTHING ──────────────
+#
+# Source-Resolution.md §4.4, "The executed class". `classDecision` above decides a
+# CLASS. This decides a TRANSACTION: whether the class ids its records name are the
+# classes it ran at its own block. When they are not, the transaction binds no class
+# at source level, whatever each class's own decision is, because the class its
+# records name may not be the one it ran. The gate is per transaction and per class:
+# the class keeps its decision (and its `/src` pointer) for every other transaction.
+
+const
+  ExecutedClassUnpinned* = "executed-class-unpinned"
+    ## The reason a transaction binds no class at source level: its executed classes
+    ## are not recorded pinned to its block.
+  PinnedExecutedClassSources* = ["capture", "node-at-block"]
+    ## The executed-class sources §4.4 accepts on an entry the sidecar supplies, as
+    ## `tools/chain/lib/executed-class.mjs` names them.
+
+type
+  RecordedClass* = tuple[address, classId: string]
+    ## One entry of a row's own `artifacts` record: the contract and the class it ran.
+  PostHocClass* = tuple[address, classId, source: string]
+    ## One entry of the artifact-resolution sidecar for a transaction, with the
+    ## `executedClassFrom` it states ("" when it states none).
+
+proc executedClassDoubt*(inScope, flagged: bool, referenceBlock, blockNumber: JsonNode,
+                         hasOwnRecord: bool, own: openArray[RecordedClass],
+                         postHoc: openArray[PostHocClass],
+                         postHocPositions = false): string =
+  ## Why a transaction may bind no class at source level, or "" when it may.
+  ##
+  ## Inside the rule's scope a transaction binds only on a record that pins each class
+  ## it ran to its own block, and anything missing is a doubt:
+  ##
+  ## * `flagged`: its producer flagged it `executedClassUnpinned`;
+  ## * it carries its own `artifacts` record (`hasOwnRecord`), and that record is empty,
+  ##   names an entry without a class, or does not state `contractReferenceBlock` equal
+  ##   to its `blockNumber` (an absent one included);
+  ## * it carries its own pinned record, and a sidecar entry names a class that record
+  ##   does not name for the entry's address: the two disagree about what ran, whatever
+  ##   the entry says its class came from. An entry that repeats the record needs no
+  ##   source of its own, because the record is the source;
+  ## * it carries no record of its own, and the sidecar supplies none either: there is
+  ##   no class it may bind;
+  ## * it carries no record of its own, and a sidecar entry does not say its class came
+  ##   from the capture or from a node query pinned to the transaction's block
+  ##   (`executedClassFrom`; a missing one is a doubt), or names no class;
+  ## * the sidecar offers positions (`postHocPositions`) and no entry at all: positions
+  ##   place steps in classes, and nothing states which classes those were, even where
+  ##   the transaction's own record is pinned.
+  ##
+  ## A sidecar is never taken at its word that a transaction binds: the verdict is
+  ## derived here from what the reader read. Outside the scope nothing is decided.
+  if not inScope: return ""
+  if flagged: return ExecutedClassUnpinned
+  if postHocPositions and postHoc.len == 0: return ExecutedClassUnpinned
+  if hasOwnRecord:
+    if own.len == 0: return ExecutedClassUnpinned
+    for r in own:
+      if r.classId.len == 0: return ExecutedClassUnpinned
+    if referenceBlock == nil or referenceBlock.kind != JInt or
+       blockNumber == nil or blockNumber.kind != JInt or
+       referenceBlock.getInt != blockNumber.getInt:
+      return ExecutedClassUnpinned
+    for e in postHoc:
+      var agrees = false
+      for r in own:
+        if r.address.len > 0 and r.address.toLowerAscii == e.address.toLowerAscii and
+           r.classId.toLowerAscii == e.classId.toLowerAscii:
+          agrees = true
+      if not agrees: return ExecutedClassUnpinned
+    return ""
+  if postHoc.len == 0: return ExecutedClassUnpinned
+  for e in postHoc:
+    if e.classId.len == 0 or e.source notin PinnedExecutedClassSources:
+      return ExecutedClassUnpinned
+  ""
 
 # ── A RESOLUTION MEASURED AFTERWARDS: IT MAY FILL A MISSING BINDING, NEVER REPLACE ONE ──
 #
@@ -880,6 +958,51 @@ proc bundleWhyNot(bundle: JsonNode, codeHash: string, syntheticGeneration: bool)
     return "the bundle the source pointer names is for another class"
   if syntheticGeneration and isSyntheticFixtureBundle(bundle): return ""
   sourceLevelWhyNot(publishedBundleBinding(bundle))
+
+# ── A TRANSACTION'S `sourceWithheld`, AS A GENERATION STATES IT ──────────────────
+#
+# Source-Resolution §4.4. Whether a transaction binds its classes is display state,
+# so it is published per generation in the transaction's txstate, never in the
+# immutable facts. Every reader takes it through these two functions.
+
+const SourceWithheldUnstated* = "unstated"
+  ## The reason a reader uses where the rule judges the chain and the txstate does
+  ## not state `sourceWithheld` as a reason or null: a missing statement is a doubt.
+
+proc sourceWithheldMember*(state: JsonNode): string =
+  ## A txstate's `sourceWithheld`, for a chain the rule judges: "" for null (the
+  ## transaction may bind its classes), the reason for a non-empty string, and
+  ## `SourceWithheldUnstated` for an absent state or member, or any other value.
+  let w = (if state != nil and state.kind == JObject: state{"sourceWithheld"} else: nil)
+  if w != nil and w.kind == JNull: ""
+  elif w != nil and w.kind == JString and w.getStr.len > 0: w.getStr
+  else: SourceWithheldUnstated
+
+proc servedSourceWithheld*(read: PublishedRead, chain, txHash: string, height: int,
+                           enc: ChainIdentifierEncoding): string =
+  ## `sourceWithheldMember` of the transaction's txstate in the generation the chain's
+  ## `d/<chain>/current.json` serves: from its epoch shard where the generation root
+  ## lists txstate shards (found by `height`), otherwise from the per-transaction
+  ## object. Anything that cannot be read is `SourceWithheldUnstated`.
+  proc node(rel: string): JsonNode =
+    let r = read(rel)
+    if r.found and r.error.len == 0: r.node else: nil
+  let cur = node("d/" & chain & "/current.json")
+  let gen = (if cur != nil and cur.kind == JObject: cur{"generation"}.getStr else: "")
+  if gen.len == 0: return SourceWithheldUnstated
+  let root = node("d/" & chain & "/g/" & gen & "/root.json")
+  let listed = (if root != nil and root.kind == JObject: root{"maps"}{"txstate"} else: nil)
+  var shardOfEpoch = initTable[int, string]()
+  if listed != nil and listed.kind == JArray:
+    for p in listed:
+      let e = txStateShardEpoch(p.getStr)
+      if e >= 0: shardOfEpoch[e] = p.getStr
+  if shardOfEpoch.len > 0:
+    if height < 0 or epochOf(height) notin shardOfEpoch: return SourceWithheldUnstated
+    let shard = node(shardOfEpoch[epochOf(height)])
+    if shard == nil or shard.kind != JObject: return SourceWithheldUnstated
+    return sourceWithheldMember(shard{"states"}{txStateKey(enc, txHash)})
+  sourceWithheldMember(node(txStatePath(chain, gen, txHash, enc)))
 
 proc admissionOf*(chain, codeHash: string, judged, syntheticGeneration: bool,
                   read: PublishedRead): Admission =

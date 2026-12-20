@@ -147,7 +147,8 @@ proc createTransactionVM*(store: ObjectStore; registry: ChainRegistryVM;
 
     vm.codeHashes = createMemo(proc(): seq[string] =
       if vm.outcome.val != roFound: @[]
-      else: codeHashes(vm.view.val.facts))
+      # This generation's classes: none for a transaction its txstate withholds.
+      else: displayedCodeHashes(vm.view.val))
 
     vm.snapshot = createMemo(proc(): ChainStateSnapshot =
       # The one place the five axes are assembled for this surface. Each comes

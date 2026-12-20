@@ -126,6 +126,8 @@
       "revertCode": 0,
       "container": "ct/0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.ct",
       "containerBytes": 229,
+      "contractReferenceBlock": 1002,
+      "executedClassUnpinned": false,
       "effects": {
         "matched": 3,
         "mismatched": 0,
@@ -190,6 +192,7 @@
       "artifacts": [
         {
           "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "contractClassId": "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
           "resolved": true,
           "origin": "example-registry",
           "artifactHash": "0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",

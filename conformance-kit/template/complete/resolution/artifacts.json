@@ -14,6 +14,7 @@
           "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "resolved": true,
           "origin": "example-registry",
+          "executedClassFrom": "node-at-block",
           "artifactHash": "0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
           "debugDigest": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d",
           "admitted": true,
@@ -28,6 +29,7 @@
         {
           "contractClassId": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
           "corroboration": "single-distributor",
+          "executedClassFrom": "node-at-block",
           "pin": {}
         },
         {}

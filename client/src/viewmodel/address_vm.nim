@@ -145,15 +145,17 @@ proc loadAllSegments*(vm: AddressVM) =
   batch proc() =
     while vm.loadNextSegment(): discard
 
-proc codeHashesFor*(vm: AddressVM; facts: TransactionFacts): seq[string] =
-  ## The code hashes bound to *this* address in one transaction's code edges.
+proc codeHashesFor*(vm: AddressVM; v: TransactionView): seq[string] =
+  ## The code hashes bound to *this* address in one transaction's code edges, as
+  ## this generation binds them (`boundCodeEdges`: none for a transaction whose
+  ## txstate withholds its source).
   ##
   ## Filtered by address rather than taking every hash the transaction touched:
   ## an address page's verified-source status is about the code at that
   ## address, and a transaction that also called three other contracts would
   ## otherwise make this address look verified because someone else's is.
   let want = vm.address.val
-  for e in facts.codeEdges:
+  for e in boundCodeEdges(v):
     if e.address == want and e.codeHash.len > 0 and e.codeHash notin result:
       result.add e.codeHash
 

@@ -53,7 +53,8 @@ import blocktracer/contract/[sha256, identifier_encoding, shards, container_enco
 import blocktracer/publish/[objectstore, publisher, encoding]
 import blocktracer/verify/container_scan
 
-const ServedTreesVersion* = "served-trees/3"
+const ServedTreesVersion* = "served-trees/4"
+  ## /4: a transaction the served generation withholds is judged with every class withheld.
 const TraceFormatSrc {.strdefine.} = ""
   ## The pinned library's source path the build was handed (its store path names
   ## its content), part of the checker version.
@@ -393,8 +394,18 @@ proc main(): int =
           let cls = e{"codeHash"}.getStr
           if ad.len > 0 and cls.len > 0: subject.classOfAddress[ad] = cls
           if cls.len > 0 and cls notin codeHashes: codeHashes.add cls
+      # A TRANSACTION THE SERVED GENERATION WITHHOLDS (its txstate's `sourceWithheld`,
+      # Source-Resolution §4.4) shows none of its classes, whatever their pointers
+      # admit, and its decision is the empty set's. Every container of it, in either
+      # tree and at any address, is judged that way: a trace written before the
+      # withholding still carries what it showed, and the origin still serves it.
+      let txHeight = txObj{"order"}{"height"}.getInt(-1)
+      let txWithheld = servedSourceWithheld(read, chain, tx, txHeight, enc)
       var decisionError = ""
       for cls in codeHashes:
+        if txWithheld.len > 0:
+          subject.withheld.incl cls
+          continue
         let a = admissionOf(chain, cls, true, synthetic, read)
         if a.error.len > 0: decisionError = a.error
         if a.admitted: subject.shown.incl cls else: subject.withheld.incl cls
@@ -408,7 +419,36 @@ proc main(): int =
       subject.references.paths.sort()
       subject.references.sourceLines.sort()
       let refDigest = referencesDigest(subject.references)
-      let decision = decisionFromPointers(chain, codeHashes, true, synthetic, read)
+      let decision = decisionFromPointers(chain,
+        (if txWithheld.len > 0: newSeq[string]() else: codeHashes), true, synthetic, read)
+      # …AND THE OBJECTS BESIDE EACH OF ITS CONTAINERS, in whichever tree holds them:
+      # no recommended bundle, no source-level claim, no position stream, and no call
+      # frame carrying a name, path, line or arguments from debug information.
+      if txWithheld.len > 0:
+        let why = "transaction " & tx & " is withheld by the generation the chain " &
+          "will serve (" & txWithheld & ")"
+        let sb = m{"sourceBundles"}
+        if sb != nil and sb.kind == JObject and sb.len > 0:
+          fail("withheld-trace", chain, d / "manifest.json", why &
+            " and this manifest recommends " & $sb.len & " source bundle(s)")
+        if m{"execution"}{"sourceLevel"}.getBool:
+          fail("withheld-trace", chain, d / "manifest.json", why &
+            " and this manifest claims sourceLevel")
+        for r in roots:
+          if fileExists(r / d / "positions.json"):
+            fail("withheld-trace", chain, d / "positions.json", why &
+              " and a position stream is published beside its container")
+            break
+        let cf = readJsonAt(roots, d / "calltrace.json")
+        let frames = (if cf != nil and cf.kind == JObject: cf{"frame"} else: nil)
+        if frames != nil and frames.kind == JArray:
+          var fromDebug = 0
+          for f in frames:
+            if f.kind == JObject and frameFromDebug(f{"name"}, f{"path"}, f{"line"}, f{"args"}):
+              inc fromDebug
+          if fromDebug > 0:
+            fail("withheld-trace", chain, d / "calltrace.json", why & " and " &
+              $fromDebug & " call frame(s) carry debug information")
       if decisionError.len > 0 or decision.error.len > 0:
         fail("container", chain, crel, "the current decision for its classes cannot be " &
           "formed: " & (if decision.error.len > 0: decision.error else: decisionError))

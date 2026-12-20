@@ -72,8 +72,14 @@ function registry(dir) {
     traceSchema: 'ctfs/v6', identifierEncoding: { address: 'hex', block: 'hex', transaction: 'hex' },
     ordering: { kind: 'blockIndex' }, vm: { instructionSet: 'aztec-avm' } } } });
 }
-function generation(dir, gen, { marker = true, reads = [] } = {}) {
+// Every generation states the transaction's `sourceWithheld` in its txstate: null
+// (it may bind its classes) unless an arm withholds it, and an arm may leave the
+// member out (`withheld: OMIT`), which a judged chain reads as withheld.
+const OMIT = Symbol('no sourceWithheld member');
+function generation(dir, gen, { marker = true, reads = [], withheld = null } = {}) {
   put(dir, `d/${CHAIN}/current.json`, { chain: CHAIN, generation: gen });
+  put(dir, `d/${CHAIN}/g/${gen}/txstate/${TX.slice(2, 6)}/${TX}.json`,
+    { canonical: true, ...(withheld === OMIT ? {} : { sourceWithheld: withheld }) });
   put(dir, `d/${CHAIN}/g/${gen}/summary.json`,
     { chain: CHAIN, generation: gen, ...(marker ? { sourceDecision: SOURCE_DECISION_RULE } : {}) });
   put(dir, `d/${CHAIN}/g/${gen}/root.json`, { chain: CHAIN, generation: gen, maps: {
@@ -238,6 +244,26 @@ console.log('containers: every served container decodes, and carries no withheld
   const withheldWith = (spec) => scenario((t) => servedMarked(t, spec));
   ok((await run(scenario((t) => { servedMarked(t, withDebug()); admit(t.live); }))).code === 0,
      'CONTROL: a shown class\'s debug data passes');
+  // A TRANSACTION THE SERVED GENERATION WITHHOLDS shows none of its classes, whatever
+  // their pointers admit: the same tree fails, and so does a manifest recommending a
+  // bundle and a position stream beside it. A txstate without the member is withheld.
+  const txWithheld = (state) => scenario((t) => {
+    servedMarked(t, withDebug());
+    const id = admit(t.live);
+    generation(t.live, '1', { withheld: state });
+    generation(t.origin, '1', { withheld: state });
+    put(t.live, `${TRACE}/manifest.json`, { schema: 1, chain: CHAIN, tx: TX,
+      sourceBundles: { [CLS]: id }, container: { file: 'trace.ct' } });
+    put(t.live, `${TRACE}/positions.json`, { steps: [] });
+  });
+  for (const [what, state] of [['states executed-class-unpinned', 'executed-class-unpinned'],
+    ['does not state sourceWithheld', OMIT]]) {
+    const r = await run(txWithheld(state));
+    ok(failsWith(r, `[withheld-debug-data] ${TRACE}/trace.ct: funcs:`)
+       && r.text.includes('[withheld-trace]') && r.text.includes('recommends 1 source bundle(s)')
+       && r.text.includes('a position stream is published beside its container'),
+       `a transaction whose served txstate ${what} fails on its debug data, its recommended bundle and its positions, though its class is admitted`);
+  }
   ok((await run(withheldWith({ ...bytecodeOnly, lineCountTable: true }))).code === 0,
      'CONTROL: the recorder\'s own path with a line count passes');
   const debug = await run(withheldWith(withDebug()));
@@ -552,6 +578,7 @@ mkdir -p "$dest" && echo x > "$dest/one-\${prefix}.json"
 
 console.log(`\nassertion count: ${n}`);
 assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 6 + 2 + 4 + 2 + 4) + 11 + 5 + 3
-  + 5 + 4);
+  + 5 + 4
+  + 2); // a transaction its served txstate withholds: stated, and not stated
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');
