@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 309 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 237 + 47 + 15 + 36 + 24 + 251 + 25 + 15 + 34 + 170 + 24 + 9 = 2275 counted assertions —
+# THIRTY-TWO suites — 167 + 18 + 19 + 24 + 24 + 57 + 26 + 333 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 13 + 10 + 7 + 244 + 47 + 15 + 36 + 24 + 251 + 25 + 15 + 34 + 170 + 24 + 9 = 2353 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -595,6 +595,16 @@ sec962-selftest:
     node tools/chain/frozen-bundles-selftest.mjs
     node tools/chain/follow-to-tip-raced-selftest.mjs
     node tools/chain/check-served-trees-selftest.mjs
+
+# The replay-node declaration (Chain-Data-Ingestion §4.9): offline, and its own recipe rather
+# than a row of `chain-selftest` until the suite's count is also carried in CI.
+node-trust-selftest:
+    node tools/chain/node-trust-selftest.mjs
+
+# The body proxy's interim cross-check (Chain-Data-Ingestion §4.9): offline, two local nodes.
+# Its own recipe until the suite's count is also carried in CI.
+body-proxy-crosscheck-selftest:
+    node tools/chain/body-proxy-crosscheck-selftest.mjs
 
 chain-selftest:
     node tools/chain/replay-selftest.mjs
@@ -1240,8 +1250,13 @@ chain-range from to *ARGS:
 # FIRST. The measured cost of a `retry-after` on this endpoint is 41 minutes and
 # polling it makes that longer.
 #
+# THE NODE MUST BE DECLARED (Chain-Data-Ingestion §4.9): a replay reads state from
+# `--url` and checks it against nothing else, so pass `--trusted-node <that url>
+# --node-trust operator-run|trusted` in ARGS, or the replay session refuses.
+#
 #     just chain-replay-range 45000 45199 \
-#       ../aztec-avm-runtime /path/to/node /path/to/avm.wasm /path/to/aztec_ct_writer.wasm
+#       ../aztec-avm-runtime /path/to/node /path/to/avm.wasm /path/to/aztec_ct_writer.wasm \
+#       --url https://our-node.example --trusted-node https://our-node.example --node-trust operator-run
 chain-replay-range from to runtime node avm ctwriter *ARGS:
     nim c --hints:off -d:release -o:blocktracer-chain-ingest src/blocktracer_chain_ingest.nim
     nim c --hints:off -d:release -o:blocktracer-publish src/blocktracer_publish.nim
@@ -1261,7 +1276,15 @@ chain-replay-range from to runtime node avm ctwriter *ARGS:
 # Putting it in the stock suite would make the stock suite need a checkout, which
 # is how a suite starts getting skipped.
 #
-#     just body-proxy-selftest ../aztec-avm-runtime
+# IT TAKES THE HISTORICAL RUNTIME. Its subject body is built from the runtime's own
+# `replay/fixtures/testnet_replay_tx.json`, a recording from a 5.2.0 node, so the bytes
+# are in the v5 wire format. A v6 stdlib (`.#chain-runtime`) cannot read them — its
+# BlockHeader reads v5 bytes four bytes off — so the suite compares the fixture's
+# `nodeVersion` with the runtime stdlib's version and refuses a different major version
+# with exit 2 before it parses anything. A runtime that ships a v6 recording passes it
+# unchanged.
+#
+#     just body-proxy-selftest "$(nix build .#chain-runtime-historical --no-link --print-out-paths)"
 body-proxy-selftest runtime:
     node tools/chain/body-proxy-selftest.mjs --runtime {{runtime}}
 

@@ -31,6 +31,24 @@
 // `--runtime` is required for the same reason `capture-chain.mjs` requires it: this
 // repository carries no AVM and no Aztec dependency, and the proxy's whole job is to speak a
 // protocol whose serialisation lives over there.
+//
+// ── WHICH RUNTIME: THE ONE WHOSE WIRE VERSION MATCHES THE FIXTURE ──────────────────────
+//
+// The subject fixture is a recording, and a recording has an era. Today's
+// `testnet_replay_tx.json` was captured from a node that reports `nodeVersion` 5.2.0, so its
+// `getTxByHash` bytes are in the v5 wire format. A v6 stdlib (`@aztec-labs/stdlib` 6.x, the
+// runtime `.#chain-runtime` builds) does not read them: its `BlockHeader` reads the v5 bytes
+// four bytes off and `Tx.schema` throws "greater or equal to field modulus" before any
+// assertion runs. That would be a crash about the fixture, not a finding about the proxy.
+//
+// So the suite takes the runtime whose stdlib has the SAME MAJOR VERSION as the node that
+// recorded the fixture, and refuses any other with exit 2 before it parses anything. With
+// today's fixture that is the historical runtime:
+//
+//   nix build .#chain-runtime-historical --no-link --print-out-paths
+//
+// The check compares the two versions rather than naming an era, so a runtime that ships a
+// v6 recording passes it with no change here.
 
 import { createServer } from 'node:http';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
@@ -78,19 +96,22 @@ const at = (p) => pathToFileURL(resolve(runtime, 'replay/node_modules', p)).href
 // loader: a v6 runtime carries no `@aztec/` directory, `--runtime` may name either
 // pin, and this selftest exercises the subject the proxy decodes — so it has to
 // resolve the packages the same way or it tests a loader nobody runs.
+// Returns the module AND the candidate that resolved, because the version check below has
+// to read the package.json of the stdlib that was actually loaded, not of one that merely
+// exists on disk.
 const load = async (candidates, what) => {
   let last;
   for (const c of candidates) {
-    try { return await import(at(c)); } catch (err) { last = err; }
+    try { return { mod: await import(at(c)), resolved: c }; } catch (err) { last = err; }
   }
   console.error(`body-proxy-selftest: no ${what} in ${runtime}/replay/node_modules — tried `
     + `${candidates.join(', ')}. Last error: ${last?.message ?? last}`);
   process.exit(2);
 };
-const { BarretenbergSync } = await load(
+const { mod: { BarretenbergSync } } = await load(
   ['@aztec-foundation/bb.js/dest/node/index.js', '@aztec/bb.js/dest/node/index.js'], 'bb.js');
 await BarretenbergSync.initSingleton();
-const { Tx } = await load(
+const { mod: { Tx }, resolved: stdlibEntry } = await load(
   ['@aztec-labs/stdlib/dest/tx/index.js', '@aztec/stdlib/dest/tx/index.js'], 'stdlib');
 
 const fixturePath = join(runtime, 'replay/fixtures/testnet_replay_tx.json');
@@ -101,6 +122,57 @@ if (!recorded) {
     + 'body from. The fixture format changed and this check would otherwise pass vacuously.');
   process.exit(2);
 }
+
+// ── the fixture's era must be the stdlib's era ──────────────────────────────────────────
+//
+// See the header: a fixture recorded by a node of one major version is not readable by a
+// stdlib of another, and parsing it anyway crashes inside the decoder with an error about
+// field elements. This is checked BEFORE `Tx.schema.parseAsync`, so a mismatch is a named
+// refusal and never that crash. Both versions must be readable: if either is missing, the
+// comparison would pass or fail for no reason, which is the vacuous outcome this file
+// refuses everywhere else.
+const NODE_INFO = 'aztec_getNodeInfo';
+const majorOf = (v) => {
+  const m = /^(\d+)\.\d+\.\d+/.exec(typeof v === 'string' ? v : '');
+  return m ? Number(m[1]) : null;
+};
+// `@scope/name/dest/…` → `@scope/name`: the package root of the entry that resolved.
+const stdlibPkg = stdlibEntry.split('/').slice(0, 2).join('/');
+const stdlibPkgJson = resolve(runtime, 'replay/node_modules', stdlibPkg, 'package.json');
+let stdlibVersion;
+try {
+  stdlibVersion = JSON.parse(await readFile(stdlibPkgJson, 'utf8')).version;
+} catch (err) {
+  console.error(`body-proxy-selftest: cannot read ${stdlibPkgJson}: ${err.message}`);
+}
+const fixtureVersion = fixture.calls.find((c) => c.method === NODE_INFO)?.result?.nodeVersion;
+const stdlibMajor = majorOf(stdlibVersion);
+const fixtureMajor = majorOf(fixtureVersion);
+if (stdlibMajor === null || fixtureMajor === null) {
+  console.error('body-proxy-selftest: the fixture format changed — cannot compare the wire '
+    + `versions. ${fixturePath} ${NODE_INFO} result.nodeVersion = `
+    + `${JSON.stringify(fixtureVersion)}; ${stdlibPkg} version = `
+    + `${JSON.stringify(stdlibVersion)}. Both must be semantic versions.`);
+  process.exit(2);
+}
+if (stdlibMajor !== fixtureMajor) {
+  console.error(`body-proxy-selftest: REFUSED — the subject fixture was recorded from a node `
+    + `${fixtureVersion} and this runtime's stdlib (${stdlibPkg}) is ${stdlibVersion}, whose `
+    + 'wire format differs'
+    + (Math.min(fixtureMajor, stdlibMajor) === 5 && Math.max(fixtureMajor, stdlibMajor) === 6
+      ? ' (a v6 BlockHeader reads v5 bytes four bytes off)' : '')
+    + ', so parsing it would crash inside the decoder rather than test the proxy. Pass a '
+    + 'runtime whose stdlib '
+    + `major version is ${fixtureMajor}`
+    + (fixtureMajor === 5
+      ? '; for a v5 fixture that is the historical runtime: '
+        + 'nix build .#chain-runtime-historical --no-link --print-out-paths'
+      : '.'));
+  process.exit(2);
+}
+console.error(`body-proxy-selftest: fixture recorded from node ${fixtureVersion}, `
+  + `runtime stdlib ${stdlibPkg} ${stdlibVersion} — same major version, proceeding`);
+
 const subject = await Tx.schema.parseAsync(recorded.result);
 const subjectHash = subject.txHash.toString();
 const subjectBytes = subject.toBuffer();

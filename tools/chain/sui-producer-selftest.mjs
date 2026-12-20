@@ -154,11 +154,11 @@ import { createServer as createHttpsServer } from 'node:https';
 import { connect as netConnect, createServer as createNetServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import {
-  chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync,
-  symlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync,
+  statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 
 import { graphqlUrlFor, inputVersionsOf } from './lib/sui-graphql.mjs';
@@ -180,7 +180,8 @@ import {
   pinnedGit, privateScratch, mvrSourcePlan, OUTCOMES, republicationFor, systemSourcePlan,
 } from './lib/sui-source.mjs';
 import {
-  BRIDGE_PORT, CHILD_SCRIPT, EGRESS_HOSTS, egressArgv, egressSandbox, openEgress, startEgressProxy,
+  BRIDGE_PORT, CHILD_SCRIPT, defaultSocketBases, EGRESS_HOSTS, egressArgv, egressSandbox, MAX_SOCKET_PATH, openEgress,
+  startEgressProxy,
 } from './lib/egress-proxy.mjs';
 import { openTunnel, tunnelRequest } from './lib/egress-child.mjs';
 import { enteredIdentities, PLAN, planFor, replan } from './sui-source-plan.mjs';
@@ -214,6 +215,11 @@ const test = (name) => console.error(`\n${name}`);
 // host; the run says when it was forced.
 const PLATFORM = process.env.SUI_SELFTEST_PLATFORM || process.platform;
 const skips = { count: 0, names: [] };
+/**
+ * The proxy options of an egress session that must never start its proxy: reading them throws,
+ * so a session that got as far as starting one fails loudly instead of quietly starting it.
+ */
+const NO_PROXY_MAY_START = Object.freeze({ get socketBases() { throw new Error('no proxy may be started'); } });
 /** Why `platform` cannot run an arm that binds a second loopback address, or null. */
 const secondLoopbackSkip = (platform) => (platform === 'darwin' ? 'darwin: no 127.0.0.2 by default' : null);
 /**
@@ -1046,9 +1052,8 @@ test('§10 source resolution: provider, outcome and revision per package entered
   const srvA = await listen('127.0.0.1', 0, 'a');
   const port = srvA.address().port;
   const srvB = secondLoopbackSkip(PLATFORM) === null ? await listen('127.0.0.2', port, 'b') : null;
-  const proxyDir = privateScratch('sui-egress-selftest');
   const onlyA = (a) => a === '127.0.0.1';
-  const proxyWith = (opts) => startEgressProxy({ dir: proxyDir, addressAllowed: onlyA, upstreamPort: port, log: () => {}, ...opts });
+  const proxyWith = (opts) => startEgressProxy({ addressAllowed: onlyA, upstreamPort: port, log: () => {}, ...opts });
   try {
     // A failure is a red arm, not a crash: a proxy that connected somewhere else fails here.
     const attempt = (px, opts = {}) => fetchLimited(raw, { resolve: async () => [{ address: '127.0.0.1', family: 4 }],
@@ -1091,7 +1096,7 @@ test('§10 source resolution: provider, outcome and revision per package entered
     await px.close();
     // The caller's own check is narrowed to pass, so the refusal is the PROXY's.
     const before = hits.a.length;
-    const strict = await startEgressProxy({ dir: proxyDir, upstreamPort: port, log: () => {},
+    const strict = await startEgressProxy({ upstreamPort: port, log: () => {},
                                             resolve: async () => [{ address: '127.0.0.1', family: 4 }] });
     const strictGot = await attempt(strict);
     await strict.close();
@@ -1103,7 +1108,6 @@ test('§10 source resolution: provider, outcome and revision per package entered
   } finally {
     await new Promise((ok) => srvA.close(ok));
     if (srvB) await new Promise((ok) => srvB.close(ok));
-    rmSync(proxyDir, { recursive: true, force: true });
   }
 
   // The skip rule itself, with the platform forced through the seam and a tally of its own (so
@@ -1186,8 +1190,7 @@ test('§10 source resolution: provider, outcome and revision per package entered
        && /transport 'https' not allowed/.test(httpsLocal));
     // Fail closed: the production runner (no process seam) with an egress session whose sandbox
     // cannot be made refuses the transfer; no proxy is started and no git transfers.
-    const noSandbox = openEgress({ dir: () => { throw new Error('no proxy may be started'); },
-                                   sandbox: { platform: 'darwin' } });
+    const noSandbox = openEgress({ proxy: NO_PROXY_MAY_START, sandbox: { platform: 'darwin' } });
     const gitNoSandbox = await gitResolveRevision({ owner: 'o', repo: 'r', revision: 'v1', cacheDir: gitCache,
       resolve: async () => [{ address: '140.82.112.3', family: 4 }], egress: noSandbox })
       .then((c) => `resolved ${c}`, (e) => e.message);
@@ -1362,7 +1365,9 @@ test('§10 source resolution: provider, outcome and revision per package entered
   // upstream port is the listener's. The allow-list and port 443 are always the production
   // ones (`EGRESS_HOSTS`).
   {
-    const eDir = privateScratch('sui-egress-selftest');
+    // A parent for the socket directory that this arm opens up to others: short, so what is
+    // refused there is the permission and not the length, and fresh (`mkdtemp`, under /tmp).
+    const openBase = mkdtempSync(join(realpathSync('/tmp'), 'sui-egress-open-'));
     const origin = { conns: 0, got: [], mode: 'echo', size: 0 };
     const originSrv = createNetServer((sock) => {
       origin.conns++;
@@ -1379,7 +1384,7 @@ test('§10 source resolution: provider, outcome and revision per package entered
     const oPort = originSrv.address().port;
     const loop = async () => [{ address: '127.0.0.1', family: 4 }];
     const onlyLoop = (a) => a === '127.0.0.1';
-    const proxyAt = (opts = {}) => startEgressProxy({ dir: eDir, upstreamPort: oPort, log: () => {}, ...opts });
+    const proxyAt = (opts = {}) => startEgressProxy({ upstreamPort: oPort, log: () => {}, ...opts });
     // A raw CONNECT: the request head (and any bytes after it) written as given, everything the
     // proxy sends back collected until it closes, or until `ms` passes.
     const connectRaw = (px, head, { after = '', ms = 1500 } = {}) => new Promise((ok) => {
@@ -1394,18 +1399,87 @@ test('§10 source resolution: provider, outcome and revision per package entered
       c.on('connect', () => c.write(`${head}\r\n\r\n${after}`));
     });
     try {
+      // The production defaults: the socket's directory is the proxy's own, made fresh under the
+      // temporary directory (or /tmp, when the path would not fit there) and removed by close().
       const px0 = await proxyAt();
-      const st = statSync(eDir);
-      const sockSt = statSync(px0.socketPath);
-      const openDir = join(eDir, 'open');
-      mkdirSync(openDir, { mode: 0o755 });
-      chmodSync(openDir, 0o755);
-      const openRefused = await startEgressProxy({ dir: openDir }).then(() => false, (e) => /not a private/.test(e.message));
-      ck('the proxy listens on a UNIX socket only, in a private directory (dir 0700, socket 0600), never a TCP port, and '
-         + 'refuses a directory others can read (0755)',
-         sockSt.isSocket() && (st.mode & 0o777) === 0o700 && (sockSt.mode & 0o777) === 0o600
-         && px0.socketPath === join(eDir, 'egress.sock') && openRefused);
+      const st = lstatSync(px0.dir);
+      const sockSt = lstatSync(px0.socketPath);
+      const bases = defaultSocketBases().map((b) => realpathSync(b));
       await px0.close();
+      const removed = !existsSync(px0.dir);
+      // A parent others can write to without the sticky bit is refused (they could rename the
+      // directory and put their own in its place), and nothing is left in it; CONTROL: the same
+      // parent at 0700 is used.
+      chmodSync(openBase, 0o777);
+      const openRefused = await startEgressProxy({ socketBases: [openBase], log: () => {} })
+        .then(async (p) => { await p.close(); return 'accepted'; }, (e) => e.message);
+      const openLeft = readdirSync(openBase).length;
+      chmodSync(openBase, 0o700);
+      const pxClosed = await startEgressProxy({ socketBases: [openBase], log: () => {} });
+      const closedUsed = dirname(pxClosed.dir) === realpathSync(openBase);
+      await pxClosed.close();
+      ck(`the proxy listens on a UNIX socket only, \`egress.sock\` in a fresh directory of its own (${px0.socketPath}, `
+         + `${Buffer.byteLength(px0.socketPath)} bytes, within ${MAX_SOCKET_PATH}: dir 0700 and this user's, socket 0600) `
+         + 'under the temporary directory or /tmp, never a TCP port, and close() removes that directory; it refuses to make '
+         + `it in a parent others can write to without the sticky bit (0777: '${openRefused}'); CONTROL: the same parent `
+         + 'at 0700 is used',
+         sockSt.isSocket() && st.isDirectory() && !st.isSymbolicLink() && st.uid === process.getuid()
+         && (st.mode & 0o777) === 0o700 && (sockSt.mode & 0o777) === 0o600
+         && px0.socketPath === join(px0.dir, 'egress.sock') && /^egress-[A-Za-z0-9]{6}$/.test(basename(px0.dir))
+         && bases.includes(dirname(px0.dir)) && Buffer.byteLength(px0.socketPath) <= MAX_SOCKET_PATH && MAX_SOCKET_PATH === 103
+         && removed && /without the sticky bit/.test(openRefused) && openLeft === 0 && closedUsed);
+
+      // Cleanup must never hide the error that started it. Three starts that fail, or stop,
+      // AFTER the socket directory is made. These arms need a non-root uid: root ignores the
+      // permission bits, so nothing would fail.
+      //
+      // First, an umask that masks every permission bit: `mkdtemp` makes the directory 0000 and
+      // listening in it fails (EACCES). The caller must see that listen failure, and the
+      // (empty) directory must still be removed.
+      const umaskBase = mkdtempSync(join(realpathSync('/tmp'), 'sui-egress-umask-'));
+      const umaskLog = [];
+      const umask0 = process.umask(0o777);
+      let umaskErr;
+      try {
+        umaskErr = await startEgressProxy({ socketBases: [umaskBase], log: (l) => umaskLog.push(l) })
+          .then(async (p) => { await p.close(); return 'accepted'; }, (e) => e);
+      } finally {
+        process.umask(umask0);
+      }
+      const umaskLeft = readdirSync(umaskBase);
+      ck(`under umask 0777 a start that fails after its directory is made rejects with the ORIGINAL error (${
+        umaskErr?.syscall ?? '-'} ${umaskErr?.code ?? umaskErr}: '${umaskErr?.message ?? umaskErr}'), not the cleanup's, `
+         + `and the directory is still removed (${umaskLeft.length} left, ${umaskLog.length} cleanup line(s) logged)`,
+         process.getuid() !== 0 && umaskErr instanceof Error && umaskErr.syscall === 'listen' && umaskErr.code === 'EACCES'
+         && umaskErr.cleanupError === undefined && umaskLeft.length === 0 && umaskLog.length === 0);
+
+      // Then a start that fails once the socket exists in a directory left 0000 (the selftest's
+      // `afterListen` hook closes the directory and throws): it cannot be emptied until it is
+      // opened back up. The caller must see the hook's error, with the directory removed.
+      const forced = new Error('forced failure after listen');
+      let hookDir = null;
+      const afterErr = await startEgressProxy({ socketBases: [umaskBase], log: (l) => umaskLog.push(l),
+        afterListen: ({ dir }) => { hookDir = dir; chmodSync(dir, 0o000); throw forced; } })
+        .then(async (p) => { await p.close(); return 'accepted'; }, (e) => e);
+      const afterLeft = readdirSync(umaskBase);
+      ck(`a start that fails after listening, its socket directory left 0000, rejects with the ORIGINAL error ('${
+        afterErr?.message ?? afterErr}'), not the cleanup's, and the directory is still removed (${afterLeft.length} left)`,
+         afterErr === forced && afterErr.cleanupError === undefined && hookDir !== null && !existsSync(hookDir)
+         && afterLeft.length === 0 && umaskLog.length === 0);
+
+      // And close() of a running proxy whose directory was made 0500 meanwhile: the socket in
+      // it cannot be unlinked until the directory is opened back up. close() must resolve (an
+      // error thrown from the server's close callback would end the whole process) and the
+      // directory must be removed.
+      const pxShut = await startEgressProxy({ socketBases: [umaskBase], log: (l) => umaskLog.push(l) });
+      chmodSync(pxShut.dir, 0o500);
+      const shut = await pxShut.close().then(() => 'resolved', (e) => `rejected: ${e.message}`);
+      const shutLeft = readdirSync(umaskBase);
+      ck(`close() of a proxy whose socket directory was made 0500 while it ran ${shut} and removes the directory `
+         + `(${shutLeft.length} left, ${umaskLog.length} cleanup line(s) logged)`,
+         shut === 'resolved' && !existsSync(pxShut.dir) && shutLeft.length === 0 && umaskLog.length === 0);
+      for (const d of readdirSync(umaskBase)) { try { chmodSync(join(umaskBase, d), 0o700); } catch { /* reported above */ } }
+      rmSync(umaskBase, { recursive: true, force: true });
 
       let lookups = 0;
       const counting = async () => { lookups++; return loop(); };
@@ -1517,7 +1591,7 @@ test('§10 source resolution: provider, outcome and revision per package entered
       // Fail closed: wherever the sandbox cannot be made, `fetchLimited` through an egress session
       // is refused before any proxy starts or any connection is made — never fetched directly.
       const fetchVia = (sandbox) => {
-        const eg = openEgress({ dir: () => { throw new Error('no proxy may be started'); }, sandbox });
+        const eg = openEgress({ proxy: NO_PROXY_MAY_START, sandbox });
         return fetchLimited(raw, { resolve: publicDns, transport: eg.transport })
           .then(() => ({ message: 'fetched', eg }), (e) => ({ message: e.message, eg }));
       };
@@ -1539,7 +1613,7 @@ test('§10 source resolution: provider, outcome and revision per package entered
          && /could not make the namespaces.*Permission denied/.test(closed[4].message) && origin.conns === conns0);
     } finally {
       await new Promise((ok) => originSrv.close(ok));
-      rmSync(eDir, { recursive: true, force: true });
+      rmSync(openBase, { recursive: true, force: true });
     }
   }
 
@@ -2870,6 +2944,8 @@ process.stdout.write(JSON.stringify(out));
 // 127.0.0.1, upstream port the server's). Nothing leaves the host. Skipped by name as NOT
 // MEASURED where bubblewrap, user namespaces or a Nix `node` are unavailable (the git arms also
 // without a Nix `git`), and with SUI_SELFTEST_REQUIRE_SANDBOX=1 such a run FAILS instead.
+// What §11e needs of §11d's sandbox: the options to make it with, or why it cannot be made.
+let sandboxForDeepTmp = null;
 test('§11d the fetch clients\' sandbox: no route out but the egress proxy, made by bubblewrap for real');
 {
   const prereq = (() => {
@@ -2886,6 +2962,7 @@ test('§11d the fetch clients\' sandbox: no route out but the egress proxy, made
   const sandboxOpts = prereq.skip ? null : { bwrap: prereq.bwrap, node: prereq.node };
   const sb = sandboxOpts ? await egressSandbox(sandboxOpts) : null;
   const skipWhy = prereq.skip ?? (sb.refusal ? `NOT MEASURED: ${sb.refusal}` : null);
+  sandboxForDeepTmp = skipWhy ? { skip: skipWhy } : { sandboxOpts };
   const ARMS = ['egress sandbox network namespace', 'egress sandbox route', 'egress sandbox fetch', 'egress sandbox fetch refused',
                 'egress sandbox git', 'egress sandbox git refused'];
   const GIT_ARMS = ARMS.slice(4);
@@ -2899,7 +2976,6 @@ test('§11d the fetch clients\' sandbox: no route out but the egress proxy, made
   if (skipWhy) {
     skipArms(ARMS, skipWhy);
   } else {
-    const eDir = privateScratch('sui-egress-sandbox-selftest');
     const probeDir = privateScratch('sui-egress-probe-selftest');
     const FILE_URL = 'https://raw.githubusercontent.com/o/r/0000000000000000000000000000000000000000/Move.toml';
     const onlyLoop = (a) => a === '127.0.0.1';
@@ -2929,7 +3005,7 @@ if (where === 'inside') {
 }
 process.stdout.write(JSON.stringify(out));
 `);
-      const pxProbe = await startEgressProxy({ dir: eDir, resolve: loop, addressAllowed: onlyLoop, upstreamPort: echoPort, log: () => {} });
+      const pxProbe = await startEgressProxy({ resolve: loop, addressAllowed: onlyLoop, upstreamPort: echoPort, log: () => {} });
       const runNode = (file, args) => runProcess(file, args, { env: {}, timeoutMs: 60_000 });
       const inside = await runNode(sb.bwrap, egressArgv({ closure: sb.closure, socketDir: pxProbe.dir, ro: [probeDir],
         argv: [sb.node, probe, 'inside', String(echoPort), pxProbe.socketPath, CHILD_SCRIPT] }));
@@ -2951,7 +3027,7 @@ process.stdout.write(JSON.stringify(out));
          && i.viaProxy === 'ping' && o.direct === 'connected' && pxProbe.tunnels.length === 1);
 
       // The production fetch client in the sandbox, through the proxy, to the HTTPS server.
-      const egressFor = (proxy) => openEgress({ dir: () => eDir, sandbox: sandboxOpts, trustPem: TEST_CA,
+      const egressFor = (proxy) => openEgress({ sandbox: sandboxOpts, trustPem: TEST_CA,
         proxy: { upstreamPort: site.address().port, log: () => {}, ...proxy } });
       const egOk = egressFor({ resolve: loop, addressAllowed: onlyLoop });
       const fetched = await fetchLimited(FILE_URL, { resolve: loop, addressAllowed: onlyLoop, transport: egOk.transport })
@@ -3015,7 +3091,7 @@ process.stdout.write(JSON.stringify(out));
         });
         await new Promise((ok) => gitSrv.listen(0, '127.0.0.1', ok));
         const gitCacheDir = privateScratch('sui-egress-gitcache-selftest');
-        const gitEgress = (proxy) => openEgress({ dir: () => eDir, sandbox: sandboxOpts,
+        const gitEgress = (proxy) => openEgress({ sandbox: sandboxOpts,
           proxy: { upstreamPort: gitSrv.address().port, log: () => {}, ...proxy } });
         try {
           const egGit = gitEgress({ resolve: loop, addressAllowed: onlyLoop });
@@ -3049,8 +3125,99 @@ process.stdout.write(JSON.stringify(out));
     } finally {
       await new Promise((ok) => echo.close(ok));
       await new Promise((ok) => site.close(ok));
-      for (const d of [eDir, probeDir]) rmSync(d, { recursive: true, force: true });
+      rmSync(probeDir, { recursive: true, force: true });
     }
+  }
+}
+
+// ── §11e A DEEP TEMPORARY DIRECTORY, COUNTED APART ──────────────────────────────────────
+// A UNIX socket path holds at most `MAX_SOCKET_PATH` (103) bytes on every platform the tooling
+// runs on. The proxy's socket used to sit under TMPDIR, so a deep TMPDIR — a self-hosted CI
+// runner's RUNNER_TEMP, a nested scratch directory on a developer's machine — left no room for
+// it and every fetch was refused. These arms set TMPDIR and RUNNER_TEMP to a private directory
+// whose path alone leaves no room, and run the production proxy with no socket seam, then the
+// sandboxed fetch client through it as §11d does. The sandboxed arm is skipped by name as NOT
+// MEASURED where §11d's arms are (and counted, as theirs are), and FAILS the suite then under
+// SUI_SELFTEST_REQUIRE_SANDBOX=1.
+test('§11e a deep temporary directory: the egress proxy\'s socket path stays within the limit');
+{
+  const bytes = (p) => Buffer.byteLength(String(p));
+  const top = privateScratch('sui-egress-deep-tmp-selftest');
+  let deep = top;
+  while (bytes(join(deep, 'egress-XXXXXX', 'egress.sock')) <= MAX_SOCKET_PATH + 8) deep = join(deep, 'a-deep-temporary-directory');
+  mkdirSync(deep, { recursive: true, mode: 0o700 });
+  const underDeep = join(realpathSync(deep), 'egress-XXXXXX', 'egress.sock');
+  const saved = { TMPDIR: process.env.TMPDIR, RUNNER_TEMP: process.env.RUNNER_TEMP };
+  const loop = async () => [{ address: '127.0.0.1', family: 4 }];
+  const onlyLoop = (a) => a === '127.0.0.1';
+  const echo = createNetServer((sock) => { sock.on('error', () => {}); sock.on('data', (c) => sock.write(c)); });
+  await new Promise((ok) => echo.listen(0, '127.0.0.1', ok));
+  const site = createHttpsServer(TEST_TLS, (req, res) => res.end('SITE'));
+  await new Promise((ok) => site.listen(0, '127.0.0.1', ok));
+  try {
+    process.env.TMPDIR = deep;
+    process.env.RUNNER_TEMP = deep;
+    ck(`ANTI-VACUITY: TMPDIR and RUNNER_TEMP name a private directory of ${bytes(deep)} bytes, under which the socket `
+       + `would be ${bytes(underDeep)} bytes, over the ${MAX_SOCKET_PATH} a UNIX socket path may hold`,
+       tmpdir() === deep && bytes(underDeep) > MAX_SOCKET_PATH);
+
+    // The production proxy, no socket seam: where does it put the socket, and does it work?
+    const made = await (async () => {
+      const px = await startEgressProxy({ resolve: loop, addressAllowed: onlyLoop, upstreamPort: echo.address().port, log: () => {} });
+      const st = lstatSync(px.dir);
+      const sockSt = lstatSync(px.socketPath);
+      const echoed = await openTunnel(px.socketPath, 'github.com').then((t) => new Promise((ok) => {
+        t.once('data', (d) => { t.destroy(); ok(String(d)); }); t.write('ping'); }), (e) => `error: ${e.message}`);
+      await px.close();
+      return { px, st, sockSt, echoed, removed: !existsSync(px.dir) };
+    })().catch((e) => ({ error: e.message }));
+    ck(`with TMPDIR deep, the proxy makes its socket where it fits (${made.px?.socketPath ?? made.error}, `
+       + `${bytes(made.px?.socketPath ?? '')} bytes), in a fresh directory under /tmp (0700, this user's; socket 0600); a `
+       + `tunnel through it reaches the origin ('${made.echoed}'), and close() removes the directory`,
+       made.error === undefined && bytes(made.px.socketPath) <= MAX_SOCKET_PATH
+       && dirname(made.px.dir) === realpathSync('/tmp') && !made.px.socketPath.startsWith(deep)
+       && made.st.isDirectory() && !made.st.isSymbolicLink() && made.st.uid === process.getuid()
+       && (made.st.mode & 0o777) === 0o700 && made.sockSt.isSocket() && (made.sockSt.mode & 0o777) === 0o600
+       && made.echoed === 'ping' && made.removed);
+
+    // The sandboxed fetch client, through that proxy, as §11d's fetch arm runs it.
+    const sbx = sandboxForDeepTmp ?? { skip: 'NOT MEASURED: §11d did not run' };
+    if (sbx.skip) {
+      const arm = 'egress sandbox fetch with a deep TMPDIR';
+      skips.count++;
+      skips.names.push(arm);
+      console.error(`  SKIP  (${sbx.skip}): ${arm}`);
+      if (process.env.SUI_SELFTEST_REQUIRE_SANDBOX === '1') {
+        failed++;
+        console.error(`  FAIL  SUI_SELFTEST_REQUIRE_SANDBOX=1, and the arm '${arm}' was NOT MEASURED`);
+      }
+    } else {
+      const eg = openEgress({ sandbox: sbx.sandboxOpts, trustPem: TEST_CA,
+        proxy: { upstreamPort: site.address().port, resolve: loop, addressAllowed: onlyLoop, log: () => {} } });
+      const fileUrl = 'https://raw.githubusercontent.com/o/r/0000000000000000000000000000000000000000/Move.toml';
+      const fetched = await fetchLimited(fileUrl, { resolve: loop, addressAllowed: onlyLoop, transport: eg.transport })
+        .then((b) => b.toString(), (e) => `error: ${e.message}`);
+      const px = await eg.proxy()?.catch((e) => ({ error: e.message }));
+      await eg.close().catch(() => {});
+      ck(`with TMPDIR deep, the sandboxed fetch client reads the HTTPS server through the proxy's socket, bound into the `
+         + `sandbox at ${px?.socketPath ?? px?.error} ('${fetched}'), and the socket's directory is removed after`,
+         fetched === 'SITE' && typeof px?.socketPath === 'string' && bytes(px.socketPath) <= MAX_SOCKET_PATH
+         && !existsSync(px.dir));
+    }
+
+    // Only the deep directory to choose from: a clear refusal naming the path and its length.
+    const tooDeep = await startEgressProxy({ socketBases: [deep], log: () => {} })
+      .then(async (p) => { await p.close(); return 'accepted'; }, (e) => e);
+    const msg = tooDeep instanceof Error ? tooDeep.message : String(tooDeep);
+    ck(`with only a directory too deep to hold the socket, starting the proxy is REFUSED with an error naming the socket `
+       + `path and its length, never truncated and never a crash, and nothing is made there — '${msg}'`,
+       tooDeep instanceof Error && msg.startsWith('egress proxy refused: ') && msg.includes(`'${underDeep}', ${bytes(underDeep)} bytes`)
+       && msg.includes(`holds at most ${MAX_SOCKET_PATH} bytes`) && readdirSync(deep).length === 0);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    await new Promise((ok) => echo.close(ok));
+    await new Promise((ok) => site.close(ok));
+    rmSync(top, { recursive: true, force: true });
   }
 }
 
@@ -3109,8 +3276,8 @@ let realFailed = 0;
 // cross-checks it against the Justfile header and ci.yml. Arms skipped by name on this
 // platform are added to what ran, never counted as passes.
 const skipped = skips.count;
-if (asserted + skipped !== 237) {
-  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 237 — a case was added, `
+if (asserted + skipped !== 244) {
+  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 244 — a case was added, `
     + 'removed or skipped without its name.');
   failed++;
 } else {

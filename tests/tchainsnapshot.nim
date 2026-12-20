@@ -189,7 +189,9 @@ suite "the live mainnet capture the reader used to raise KeyError on":
     ck prov["l1ChainId"].kind == JNull
     # …and the three beside it, which the capture DID record, travel through.
     ck prov["nodeVersion"].getStr == "5.2.0"
-    ck prov["endpoint"].getStr == "https://aztec.drpc.org"
+    # The capture carries an endpoint; the published summary must NOT (§4.9: no node URL is
+    # ever published).
+    ck not prov.hasKey("endpoint")
     ck prov["capturedAt"].getStr.len > 0
 
   expectCount(18)
@@ -795,7 +797,7 @@ proc violate(id, dir: string): string =
     fee["admitted"] = %true
     writeFile(dir / result, pretty(%*{
       "format": "blocktracer/artifact-resolution@1", "chain": ShownChain,
-      "measuredBy": {"runtimeCommit": "f12b2495d71d1305bde505ac6f6ee76b3bf35f71"},
+      "measuredBy": {"runtimeCommit": "53aa86d8f11c512c54c46af49f156b7be39c79fa"},
       "transactions": [{"txHash": SidecarOnlyTx, "artifacts": [fee]}]}, 1))
     doc = parseJson(readFile(dir / "snapshot.json"))
     wrote = false
@@ -3229,7 +3231,7 @@ suite "source is shown only for a class whose records state a listed pinned rele
 # NO MOCKS: the real `ingestSnapshot` and the real validator over the real capture.
 
 const
-  PinnedRuntime = "f12b2495d71d1305bde505ac6f6ee76b3bf35f71"
+  PinnedRuntime = "53aa86d8f11c512c54c46af49f156b7be39c79fa"
     ## flake.lock's `aztec-avm-runtime` revision, listed in tools/chain/sidecar-runtimes.json
   UnlistedRuntime = "1111111111111111111111111111111111111111"
   FixtureSidecarRuntime = "29bd9cfd5b01ea45d9d35ab82c24d1da683dd061"

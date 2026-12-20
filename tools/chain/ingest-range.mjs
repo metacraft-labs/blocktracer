@@ -79,8 +79,20 @@
 //   --refetch     re-fetch a range the ledger already covers (the refresh path)
 //
 //   node tools/chain/ingest-range.mjs --redecide --input SNAPDIR --out SETDIR \
-//     --runtime R [--select generic-error|history-undecided] [--concurrency N] \
-//     [--replay-rps R] [--limit N] [--from N --to M] [--body-dir DIR]
+//     --runtime R [--select generic-error|history-undecided|budget-exceeded|...] [--concurrency N] \
+//     [--replay-rps R] [--replay-budget-s S] [--block-budget-s B] [--limit N] [--from N --to M] \
+//     [--body-dir DIR] --trusted-node <rpc> --node-trust operator-run|trusted \
+//     [--cross-check-url U]
+//
+//   --trusted-node / --node-trust   REQUIRED whenever a row is replayed (Chain-Data-Ingestion
+//                 §4.9): the node a replay reads state from, declared by configuration, and
+//                 why it is acceptable. `--url` must BE that node, or the replay session
+//                 refuses before attempting anything.
+//
+//   --cross-check-url  the INTERIM cross-check (Chain-Data-Ingestion §4.9), off by default: a
+//                 second, independent node every historic state read is also asked of. On
+//                 any difference, or if it cannot be asked, the run stops after saving (exit
+//                 5) and the rows it did not reach are recorded not-attempted.
 //
 //   --redecide    RE-DECIDE named rows instead of ingesting a range (Chain-Data-Ingestion
 //                 §6.2 ⑥): replay exactly the selected rows of SNAPDIR/snapshot.json (a
@@ -96,6 +108,18 @@
 //                 `not-attempted` or `withheld-no-terms`, at any index. not-first-in-block /
 //                 history-not-first-in-block (L6): follower / history rows a pre-L6 producer
 //                 recorded `not-first-in-block`, which the intra-block overlay now replays.
+//                 budget-exceeded / history-budget-exceeded: follower / history rows a replay
+//                 ran out of time on (`runtime-budget-exceeded`); pass a larger
+//                 --replay-budget-s to give them more.
+//                 store-unasked: follower rows `pruned` / `not-attempted` with no `storeOutcome`
+//                 — the node had pruned the body and the file store was never asked — re-run
+//                 through the body proxy, which asks it. l1-to-l2-pending /
+//                 history-l1-to-l2-pending: rows `l1-to-l2-message-unseedable`, GATED on a runtime
+//                 that tools/chain/runtime-capabilities.json lists as seeding L1-to-L2 messages;
+//                 on any other runtime they stay pending and nothing is replayed or written.
+//                 hydration-unconverged: follower rows
+//                 `runtime-refused` with class HydrationDidNotConverge, which an older runtime's
+//                 12-round hydration bound stopped; the current runtime's bound is 64.
 //   --limit       select only the first N rows (oldest first): the measured trial
 //   --max-load5   start a row only while the host's 5-minute load average is below L
 //                 (a shared host's co-tenant bound); a row in flight is never interrupted
@@ -113,6 +137,11 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, statSync,
          linkSync, copyFileSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
+import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
+  publishableProvenance } from './lib/node-trust.mjs';
+import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { join, resolve, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -120,7 +149,8 @@ import { spawnSync } from 'node:child_process';
 import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
          refuseBodyUnavailable, refuseBodySourceUnreachable,
          chainPublishedNoPublicExecution, positionInBlock } from './lib/refusal.mjs';
-import { preflightToolchain, replayTransaction } from './lib/replay.mjs';
+import { BlockBudgets, blockBudgetSpent, parseBlockBudgetS, parseReplayBudgetS, preflightToolchain,
+         replayTransaction } from './lib/replay.mjs';
 import { startBodyProxy } from './lib/body-proxy.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT, settleHeldFormat, assertWritableSnapshot, formatForGrownSnapshot }
@@ -130,7 +160,7 @@ import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
 import { storeBasePath } from './backfill-bodies.mjs';
 import { REDECIDED_FORMAT, sealRedecidedSet, RedecidedSetRefused,
   REDECIDE_SELECTIONS, pendingRedecision, admitWhenLoadBelow, admissionOpen, parseMaxLoad5,
-  leavePending }
+  leavePending, selectionGateProblem, runtimeCommitAt }
   from './lib/redecided-set.mjs';
 import { readSealedHistory, assertSameRollup } from './site-publish.mjs';
 import { rollupIdentity } from './backfill-history.mjs';
@@ -143,6 +173,10 @@ const arg = (name, dflt) => {
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : dflt;
 };
 const flag = (name) => argv.includes(`--${name}`);
+// The argument checks below call `die`, and this file never defined it, so a bad
+// `--compact-threshold` died with "ReferenceError: die is not defined" instead of its sentence.
+// A function declaration, so it is hoisted like the one in follow-chain.mjs.
+function die(m) { console.error(`ingest-range: ${m}`); process.exit(2); }
 
 const url = arg('url', 'https://aztec-testnet.drpc.org');
 const chain = arg('chain', url.includes('testnet') ? 'aztec-testnet' : 'aztec-mainnet');
@@ -204,6 +238,12 @@ const jsonOnly = flag('json');
 // With it on, this tool stops being metadata-only. See `replayRange`.
 const doReplay = flag('replay');
 const runtime = arg('runtime', '');
+// The interim cross-check (Chain-Data-Ingestion §4.9): a second, independent node every
+// historic state read is also asked of. Off when empty.
+// Parsed strictly (lib/cross-check-url.mjs): any doubt refuses, exit 2, before anything runs.
+let crossCheckUrl = '';
+try { crossCheckUrl = crossCheckUrlFromArgv(argv, url); }
+catch (e) { console.error(`ingest-range: ${e.message}`); process.exit(e.exitCode ?? 2); }
 const nodeBin = arg('node', process.execPath);
 const avm = arg('avm', process.env.AVM_WASM_PATH ?? '');
 const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH ?? '');
@@ -227,6 +267,35 @@ const compactThreshold = (() => {
         'raw size asks for nothing.');
   }
   return String(raw);
+})();
+
+// ── `--replay-budget-s`, THE TIME A REPLAY MAY TAKE ───────────────────────────
+//
+// Forwarded to every replay as the runtime's `--budget-s`, and `run` stops the
+// driver's process group at budget + `REPLAY_KILL_GRACE_S`. Over it the row is
+// `runtime-budget-exceeded` (repairable), never a trace. Default 1200 s: see
+// `DEFAULT_REPLAY_BUDGET_S` in lib/replay.mjs for the 902 s measurement behind it.
+// Replays run one after another here, so without it one slow transaction holds
+// every transaction behind it.
+const replayBudgetS = (() => {
+  try {
+    return parseReplayBudgetS(arg('replay-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
+})();
+
+// ── `--block-budget-s`, THE TIME ONE BLOCK'S REPLAYS MAY TAKE TOGETHER ─────────
+//
+// Each replay's budget is its own or what is left of its block's, whichever is less, and a
+// transaction whose block's budget is spent before it starts is filed
+// `runtime-budget-exceeded` without a replay. Default 3600 s: `DEFAULT_BLOCK_BUDGET_S`.
+const blockBudgetS = (() => {
+  try {
+    return parseBlockBudgetS(arg('block-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
 })();
 
 // 0 = every transaction in the range (every index since L6). A budget is a statement
@@ -266,6 +335,30 @@ const allowStoreHosts = allowStoreHostsFromArgv(argv);
 // and belongs in the caller's range, not in an argument check that cannot say
 // why it refused.
 const redecideMode = flag('redecide');
+// THE REPLAY NODE IS DECLARED BEFORE ANYTHING IS FETCHED (Chain-Data-Ingestion §4.9): a run
+// that will replay refuses here, exit 2, with zero requests to the node, rather than after
+// it has fetched the range. The replay session checks again before it starts the proxy.
+// the re-decide's own arguments first: a usage error is reported without a node or a request
+if (redecideMode && redecideUsageProblem()) process.exit(2);
+// A GATED selection (l1-to-l2-pending) on a runtime that cannot answer it: nothing is replayed,
+// nothing is written, and no node is asked; the rows stay pending as published. Exit 0.
+if (redecideMode) {
+  const select = arg('select', 'generic-error');
+  const gate = selectionGateProblem(select, runtimeCommitAt(runtime));
+  if (gate) {
+    console.error(`ingest-range --redecide: LEFT PENDING: ${gate}`);
+    console.log(JSON.stringify({ select, pending: true, replayed: 0, reason: gate }));
+    process.exit(0);
+  }
+}
+if (doReplay || redecideMode) {
+  const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
+  if (problems.length) {
+    console.error(`ingest-range: ${new ReplayNodeNotDeclared(problems).message}`);
+    process.exit(2);
+  }
+  await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
+}
 if (!redecideMode
     && (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from)) {
   console.error('usage: --from N --to M [--url U] [--chain C] [--state DIR] …');
@@ -682,7 +775,9 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
     format: SNAPSHOT_FORMAT,
     provenance: {
       kind: 'live-capture',
-      chain, label, endpoint: url,
+      chain, label,
+      // §4.9: the node this run's replays read state from, and why it is acceptable.
+      ...(doReplay ? { replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) } : {}),
       capturedAt: new Date().toISOString(),
       firstCapturedAt: new Date().toISOString(),
       // §5.3: who recorded this and in what schema, and how the prestate was obtained —
@@ -720,6 +815,7 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
   assertRefusalsAreClosed(snap.transactions);
   assertWritableSnapshot(snap, p);
   const tmp = `${p}.tmp`;
+  assertPublishableProvenance(snap, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
   renameSync(tmp, p);
 
@@ -794,6 +890,11 @@ async function openReplaySession() {
     return { ok: false, problems: ['--replay needs --runtime <path-to-aztec-avm-runtime>; '
       + 'this repository carries no AVM'] };
   }
+  // The node a replay reads state from must be declared (Chain-Data-Ingestion §4.9).
+  const nodeProblems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
+  if (nodeProblems.length) {
+    return { ok: false, problems: [new ReplayNodeNotDeclared(nodeProblems).message] };
+  }
   const pre = await preflightToolchain({ nodeBin, runtime, avm, ctWriter });
   if (!pre.ok) return { ok: false, problems: pre.problems };
 
@@ -825,11 +926,18 @@ async function openReplaySession() {
     return { ok: false, problems: [e.message] };
   }
 
-  const proxy = await startBodyProxy({
+  let proxy;
+  try {
+  proxy = await startBodyProxy({
     upstreamUrl: url, runtime, storeBase: base, storeBasePath: basePath,
-    bodyDir, rps: replayRps, storeAttempts, storeTimeoutMs,
+    bodyDir, rps: replayRps, storeAttempts, storeTimeoutMs, crossCheckUrl,
     log: (m) => say(`proxy: ${m}`),
   });
+  } catch (e) {
+    // A cross-check that will not start (another network, an unreachable second node) is a
+    // refusal of the session, never a silent fall-back to an unchecked replay.
+    return { ok: false, problems: [e.message] };
+  }
 
   // A PACKAGED runtime has no `.git`; it stamps its pinned revision in `.runtime-commit`,
   // which `follow-chain.mjs` already falls back to. Without the same fallback every row a
@@ -968,6 +1076,12 @@ async function decideRow(t, ctx) {
     return {};
   }
 
+  // THE BLOCK'S BUDGET (`--block-budget-s`), as the follower applies it.
+  const txBudgetS = ctx.blocks.budgetFor(t.blockNumber, replayBudgetS);
+  if (txBudgetS === 0) {
+    Object.assign(t, { bodyRetained: true }, blockBudgetSpent(t.blockNumber, blockBudgetS));
+    return {};
+  }
   ctx.attempted++;
   const started = Date.now();
   const ctRel = `ct/${t.txHash}.ct`;
@@ -976,9 +1090,12 @@ async function decideRow(t, ctx) {
     nodeBin, runtime, url: proxy.url, txHash: t.txHash,
     ctPath: join(ctx.dir, ctRel), ctRelative: ctRel,
     sourcesPath: join(ctx.dir, srcRel), sourcesRelative: srcRel,
-    avm, ctWriter, compactThreshold,
+    avm, ctWriter, compactThreshold, budgetS: txBudgetS,
+    // the store's answer for this key (asked above): decides SettledTransactionNotFound's member
+    storeOutcome: seen.outcome,
   });
   const ms = Date.now() - started;
+  ctx.blocks.spend(t.blockNumber, ms);
 
   // A THROTTLE THAT ARRIVED DURING THIS REPLAY IS NOT THIS TRANSACTION'S
   // REFUSAL. The proxy answers a throttled call with a JSON-RPC error, the
@@ -989,12 +1106,26 @@ async function decideRow(t, ctx) {
     ctx.attempted--;
     return { stop: 'endpoint-throttled-this-run' };
   }
+  // THE SAME FOR THE CROSS-CHECK: two nodes disagreeing, or the second one unreachable, is
+  // a fact about this run's sources, not about the transaction. Neither node is trusted
+  // for the rest of the run; the row is left `not-attempted`, and re-running repairs it.
+  if (proxy.crossCheckMismatched) {
+    ctx.attempted--;
+    return { stop: 'node-cross-check-mismatch-this-run' };
+  }
+  if (proxy.crossCheckUnreachable) {
+    ctx.attempted--;
+    return { stop: 'node-cross-check-unreachable-this-run' };
+  }
   ctx.perTxMs.push(ms);
 
   // `recordedBy` is per ROW and not per snapshot: a range may be replayed over
   // more than one runtime build, and `ingest.nim` derives `recorderVersion` from
   // this field first. Same reason `follow-chain.mjs` stamps it.
   Object.assign(t, { bodyRetained: true, recordedBy: ctx.runtimeCommit,
+                     // PER ROW (§4.9): rows replayed against a declared node stay distinguishable
+                     // from earlier rows, whose node nobody declared. {kind, label}, never a URL.
+                     replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }),
                      replayedAt: new Date().toISOString(), replayMs: ms }, decided);
   // A traced row must carry NO refusal reason — `auditRefusals` refuses the two
   // statements folded together — and `decided` does not clear a key it does not
@@ -1012,6 +1143,7 @@ async function replayRange(dir) {
   if (!session.ok) return session;
   const { pre, base, basePath, proxy, runtimeCommit } = session;
   const ctx = { proxy, dir, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
+                blocks: new BlockBudgets(blockBudgetS),
                 mismatchedBodies: [] };
   let stoppedBy = null;
   mkdirSync(join(dir, 'ct'), { recursive: true });
@@ -1024,6 +1156,8 @@ async function replayRange(dir) {
     // not replay. It now replays transaction k against the parent state plus the effects
     // of 0..k-1 from the block body. `snap.transactions` is in block and index order.
     if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
+    if (proxy.crossCheckMismatched) { stoppedBy = 'node-cross-check-mismatch-this-run'; break; }
+    if (proxy.crossCheckUnreachable) { stoppedBy = 'node-cross-check-unreachable-this-run'; break; }
     if (replayMax > 0 && ctx.attempted >= replayMax) { stoppedBy = 'beyond-this-run-budget'; break; }
 
     const r = await decideRow(t, ctx);
@@ -1047,7 +1181,19 @@ async function replayRange(dir) {
         condition: stoppedBy === 'body-store-unreachable-this-run'
           ? 'body-source-could-not-be-asked' : stoppedBy,
         where: 'ingest-range.mjs replayRange',
-        narrative: stoppedBy === 'endpoint-throttled-this-run'
+        narrative: stoppedBy === 'node-cross-check-mismatch-this-run'
+          ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
+            + `the keyless transaction file store, so it is replayable from published data. `
+            + `Before the run reached it, two independent nodes answered the same historic `
+            + `question differently, so neither was trusted for the rest of the run and it `
+            + `stopped. Re-running this range, against nodes that agree, replays it.`
+          : stoppedBy === 'node-cross-check-unreachable-this-run'
+          ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
+            + `the keyless transaction file store, so it is replayable from published data. `
+            + `Before the run reached it, the second node every state read is checked against `
+            + `stopped answering, so reads could no longer be checked and the run stopped. `
+            + `Re-running this range replays it.`
+          : stoppedBy === 'endpoint-throttled-this-run'
           ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
             + `the keyless transaction file store, so it is replayable from published data. `
             + `The node endpoint began rate-limiting this client before the run reached it `
@@ -1074,6 +1220,7 @@ async function replayRange(dir) {
   settleHeldFormat(snap);
   assertWritableSnapshot(snap, p);
   const tmp = `${p}.tmp`;
+  assertPublishableProvenance(snap, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
   renameSync(tmp, p);
 
@@ -1155,7 +1302,7 @@ function mergeSnapshots(keys) {
     (a, b) => a.blockNumber - b.blockNumber || a.txIndexInBlock - b.txIndexInBlock);
   const merged = {
     format: SNAPSHOT_FORMAT,
-    provenance: { ...provenance, tool: 'tools/chain/ingest-range.mjs (merged)',
+    provenance: { ...publishableProvenance(provenance), tool: 'tools/chain/ingest-range.mjs (merged)',
                   range: undefined, mergedRanges: keys.slice().sort() },
     captures, window, counts: {}, blocks, transactions,
   };
@@ -1197,6 +1344,7 @@ function mergeSnapshots(keys) {
   // rows as a snapshot the reader refuses; such a union is `@3`, and only while it has one.
   merged.format = formatForGrownSnapshot(merged);
   assertWritableSnapshot(merged, join(dir, 'snapshot.json'));
+  assertPublishableProvenance(merged, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(join(dir, 'snapshot.json'), JSON.stringify(merged, null, 1) + '\n');
   return { dir, blocks: blocks.length, transactions: transactions.length, linked,
            blockHashes: blocks.map((b) => b.hash) };
@@ -1278,25 +1426,32 @@ function treeStats(dir) {
 
 const isOpen = (t) => t.outcome === 'not-attempted';
 
+/** The re-decide's own arguments, checked at START-UP, before the node declaration and before
+ *  any request: prints the problem and returns true when the command cannot run. */
+function redecideUsageProblem() {
+  try { parseMaxLoad5(arg('max-load5', '0')); }
+  catch (e) { console.error(e.message); return true; }
+  if (!arg('input', '') || !arg('out', '') || !REDECIDE_SELECTIONS[arg('select', 'generic-error')]) {
+    console.error('usage: --redecide --input SNAPDIR --out SETDIR --runtime R '
+      + `[--select ${Object.keys(REDECIDE_SELECTIONS).join('|')}] [--concurrency N] `
+      + '[--replay-rps R] [--replay-budget-s S] [--block-budget-s B] [--limit N] [--from N --to M] [--max-load5 L] [--admit-for S] '
+      + '[--leave-pending CLASS,…]');
+    return true;
+  }
+  return false;
+}
+
 async function runRedecide(nodeInfoAtStart) {
   const input = arg('input', '');
   const out = arg('out', '');
   const select = arg('select', 'generic-error');
   const concurrency = Math.max(1, Number(arg('concurrency', '1')));
   const limit = Math.max(0, Number(arg('limit', '0')));
-  let maxLoad5;
-  try { maxLoad5 = parseMaxLoad5(arg('max-load5', '0')); }
-  catch (e) { console.error(e.message); return 2; }
+  const maxLoad5 = parseMaxLoad5(arg('max-load5', '0')); // checked at start-up (redecideUsageProblem)
   const admitFor = Number(arg('admit-for', '0'));
   const leavePendingClasses = arg('leave-pending', '').split(',').map((x) => x.trim()).filter(Boolean);
   const sel = REDECIDE_SELECTIONS[select];
-  if (!input || !out || !sel) {
-    console.error('usage: --redecide --input SNAPDIR --out SETDIR --runtime R '
-      + `[--select ${Object.keys(REDECIDE_SELECTIONS).join('|')}] [--concurrency N] `
-      + '[--replay-rps R] [--limit N] [--from N --to M] [--max-load5 L] [--admit-for S] '
-      + '[--leave-pending CLASS,…]');
-    return 2;
-  }
+  if (redecideUsageProblem()) return 2;
   if (existsSync(join(out, 'SEALED.json'))) {
     throw new RedecidedSetRefused(`${out} is already sealed; a sealed set is never extended`);
   }
@@ -1339,7 +1494,8 @@ async function runRedecide(nodeInfoAtStart) {
       input: { path: resolve(input), kind: sealed ? 'history' : 'follower',
                sha256: sha(bytes), format: src.format ?? null, selected, limit: limit || null },
       provenance: { chain: p.chain ?? chain, l1ChainId: p.l1ChainId, rollupVersion: p.rollupVersion,
-                    rollupAddress: p.rollupAddress, kind: 'redecided-set' },
+                    rollupAddress: p.rollupAddress, kind: 'redecided-set',
+                    replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) },
       createdAt: new Date().toISOString(),
       transactions: rows.map((t) => pendingRedecision(t, select, 'ingest-range.mjs --redecide')),
     };
@@ -1367,6 +1523,7 @@ async function runRedecide(nodeInfoAtStart) {
   }
   set.runtimeCommit = runtimeCommit;
   const ctx = { proxy, dir: out, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
+                blocks: new BlockBudgets(blockBudgetS),
                 mismatchedBodies: [] };
 
   // A POOL BEHIND ONE PROXY. Each worker decides a CLONE and swaps it in when finished, so
@@ -1392,6 +1549,8 @@ async function runRedecide(nodeInfoAtStart) {
   const worker = async () => {
     while (queue.length && !stoppedBy) {
       if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
+      if (proxy.crossCheckMismatched) { stoppedBy = 'node-cross-check-mismatch-this-run'; break; }
+      if (proxy.crossCheckUnreachable) { stoppedBy = 'node-cross-check-unreachable-this-run'; break; }
       if (proxy.storeThrottled) { stoppedBy = 'body-store-unreachable-this-run'; break; }
       await admitWhenLoadBelow(maxLoad5, {
         stop: () => stoppedBy !== null || !admissionOpen(admitUntil),
@@ -1644,6 +1803,19 @@ if (doReplay) {
     console.log(JSON.stringify(report, null, 2));
     process.exit(3);
   }
+  // ── A CROSS-CHECK STOP ENDS THE RUN TOO, AFTER SAVING, WITH ITS OWN CODE ───
+  // Exit 5, not 3: 3 means "back off and retry", and a disagreement between two nodes is
+  // not cured by waiting. It needs a person to look at which node is wrong.
+  if (report.replay.stoppedBy === 'node-cross-check-mismatch-this-run'
+      || report.replay.stoppedBy === 'node-cross-check-unreachable-this-run') {
+    const cc = report.replay.proxy?.crossCheck ?? {};
+    console.error(`ingest-range: the cross-check ${report.replay.stoppedBy === 'node-cross-check-mismatch-this-run'
+      ? `found two nodes answering differently (first: ${JSON.stringify(cc.firstMismatch)})`
+      : `node ${cc.url} could not be asked`}; ${report.replay.replayed} traced before it, saved; `
+      + `the rest is recorded not-attempted.`);
+    console.log(JSON.stringify(report, null, 2));
+    process.exit(5);
+  }
   // ── THE BODY SOURCE IS THE OTHER HOST, AND IT GETS THE SAME TREATMENT ─────
   //
   // Exit 3 for the same reason: the range is half-done, everything done is
@@ -1780,7 +1952,12 @@ if (!noPublish) {
     || lastVersion.ingestBinDigest !== nowVersion.ingestBinDigest
     || lastVersion.dirty || nowVersion.dirty;
   const doRefresh = flag('refresh') || (versionMoved && lastVersion !== null);
-  const pargs = ['--tree', treeDir, '--backend', backend, '--chain', chain];
+  // --merge-registry: the stored registry row is MERGED from this tree's (R1-R4), rather than
+  // the registry riding along as a skip-if-present object that never changes after its first
+  // write — which is how the served Aztec rows kept a trace schema no published trace was under.
+  const pargs = ['--tree', treeDir, '--backend', backend, '--chain', chain, '--merge-registry'];
+  // R2: the first publish of a chain into a store is a promotion, stated by its own flag.
+  if (flag('allow-new-chain')) pargs.push('--allow-new-chain');
   if (doRefresh) pargs.push('--refresh');
   report.refresh = { requested: doRefresh, reason: flag('refresh') ? 'explicit'
     : (lastVersion === null ? 'first publish into this store — nothing to supersede'

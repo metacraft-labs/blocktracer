@@ -28,7 +28,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import {
   REFUSAL_REASONS, REFUSAL_REASON_IDS, REFUSAL_REASONS_PATH,
@@ -38,7 +38,7 @@ import {
   refuseNotFirstInBlock, refuseBodyUnavailable, refuseBodySourceUnreachable,
   refuseBodyNotSoughtFromStore, storeWasAskedAndSaidNoBody,
   STORE_ANSWERS_MEANING_NO_BODY, BodyUnavailableWithoutStoreEvidence,
-  memberForLegacyUntracedRow,
+  memberForLegacyUntracedRow, reasonForRuntimeClassWithEvidence, refuseSettledNotFoundStoreNotAsked,
   chainPublishedNoPublicExecution, looksLikePrivateOnlyCrash, withholdNoTerms,
   OUTCOMES, TRACED_OUTCOMES, UNTRACED_OUTCOMES, CHAIN_ABSENT_OUTCOMES,
 } from './lib/refusal.mjs';
@@ -266,6 +266,18 @@ function untracedRowOfEveryReason() {
   rows.push(withholdNoTerms({ txHash: '0x0d', blockNumber: 110, txIndexInBlock: 0,
                               revertCode: 0, transactionFee: '0x1', bodySource: 'store',
                               outcome: 'replayed', refusalReason: undefined }));
+  // 14. runtime-budget-exceeded — THE REPLAY RAN OUT OF TIME. Reached through
+  //     `decideOutcome` with the runtime's own throw (aztec-avm-runtime
+  //     `ReplayBudgetExceeded`), for row 10's reason: a hand-written row would pass while the
+  //     class still published as `runtime-refused`. replay-selftest case 15 drives the other
+  //     path to it, a driver `run` stopped at budget + grace.
+  rows.push({ txHash: '0x0e', blockNumber: 111, txIndexInBlock: 0,
+              ...decideOutcome({ code: 1, out: '',
+                                 err: nodeThrow('ReplayBudgetExceeded',
+                                   '0x0e was not replayed within the time budget: 1201 s '
+                                   + 'elapsed of 1200 s after 21 hydration round(s), noticed '
+                                   + 'before round 22.') },
+                               'ct/m.ct', false, 0) });
   return rows;
 }
 
@@ -1016,9 +1028,13 @@ test('the committed captures are inside the closed set');
   // EIGHT BECAME TEN on 2026-12-03: `runtime-threw-unnamed` and `withheld-no-terms`. The
   // first was being filed as `runtime-refused` with `refusal: "Error"` by every committed
   // capture's producer; the second exists only on the site path, which postdates them all.
-  ck('ten members are not yet reached by any committed capture, and that is stated '
+  //
+  // TEN BECAME ELEVEN on 2026-12-20 with `runtime-budget-exceeded`: the replay's time budget
+  // (aztec-avm-runtime `ReplayBudgetExceeded`, and `run`'s hard stop) postdates every
+  // committed capture, whose replays ran without one.
+  ck('eleven members are not yet reached by any committed capture, and that is stated '
      + `rather than silent: ${REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).join(', ')}`,
-     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 10);
+     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 11);
 }
 
 // ── the version policy, and the four store outcomes that are not one fact ───────────────
@@ -2104,8 +2120,12 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
      && late.refusalReason !== 'not-first-in-block' && late.firstInBlock === false);
 
   // ── 3. the re-decide set: what each side may replace, over the WHOLE closed set ────────
-  const want = { follower: ['runtime-refused', 'not-first-in-block'],
-                 history: ['not-attempted', 'withheld-no-terms', 'not-first-in-block'] };
+  // `runtime-budget-exceeded` joined the follower side on 2026-12-20: it is a fact about the
+  // run's time budget, not the transaction, so `ingest-range --redecide` must be able to retry it.
+  const want = { follower: ['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block',
+                            'not-attempted', 'l1-to-l2-message-unseedable'],
+                 history: ['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',
+                           'not-first-in-block', 'l1-to-l2-message-unseedable'] };
   for (const side of ['follower', 'history']) {
     const accepted = REFUSAL_REASON_IDS.filter((id) =>
       isRedecidable({ outcome: id === 'not-first-in-block' ? id : 'refused', refusalReason: id }, side));
@@ -2130,6 +2150,90 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
      && S['history-not-first-in-block'].pick(nfibRow)
      && S['history-undecided'].pick(openK1) && !S['history-undecided'].pick(nfibRow)
      && !S['generic-error'].pick({ ...nfibRow, refusal: 'Error' }));
+  // THE ROWS A REPLAY RAN OUT OF TIME ON are selectable on each side, by exactly one selection
+  // of that side, so `--redecide --select budget-exceeded` (or `history-budget-exceeded`) can
+  // retry them with a larger budget. Without these selections no `--select` reached them.
+  const overBudget = { txHash: '0x42', blockNumber: 9, txIndexInBlock: 0, outcome: 'refused',
+    refusalReason: 'runtime-budget-exceeded', refusal: 'ReplayBudgetExceeded' };
+  const pickers = (side) => Object.entries(S).filter(([, v]) => v.side === side && v.pick(overBudget))
+    .map(([k]) => k);
+  ck('a `runtime-budget-exceeded` row is picked by `budget-exceeded` on the follower side and by '
+     + '`history-budget-exceeded` on the history side, and by no other selection',
+     JSON.stringify(pickers('follower')) === '["budget-exceeded"]'
+     && JSON.stringify(pickers('history')) === '["history-budget-exceeded"]'
+     && !S['budget-exceeded'].pick(nfibRow) && !S['budget-exceeded'].pick(openK1));
+
+  // THE FOLLOWER ROWS NOBODY ASKED THE STORE FOR: `store-unasked` picks exactly them — the
+  // node-pruned rows (refuseBodyNotSoughtFromStore) and the runtime SettledTransactionNotFound
+  // rows (refuseSettledNotFoundStoreNotAsked) — and no other follower selection does.
+  {
+    const { pendingRedecision } = await import('./lib/redecided-set.mjs');
+    const unsought = { txHash: '0x43', blockNumber: 9, txIndexInBlock: 0,
+      ...refuseBodyNotSoughtFromStore({ blockNumber: 9, observedAs: 'x', where: 'selftest' }) };
+    const stnf = { txHash: '0x44', blockNumber: 9, txIndexInBlock: 1,
+      ...refuseSettledNotFoundStoreNotAsked({ where: 'selftest' }) };
+    const fpick = (t) => Object.entries(S).filter(([, v]) => v.side === 'follower' && v.pick(t)).map(([k]) => k);
+    ck('`store-unasked` picks a node-pruned row the store was never asked for, and no other follower selection does',
+       JSON.stringify(fpick(unsought)) === '["store-unasked"]');
+    ck('…and a runtime SettledTransactionNotFound row the store was never asked for, likewise',
+       JSON.stringify(fpick(stnf)) === '["store-unasked"]');
+    ck('…but NOT a row that carries the store\'s answer (it was asked), nor a budget or a generic-error row',
+       !S['store-unasked'].pick({ ...unsought, storeOutcome: 'absent' })
+       && !S['store-unasked'].pick({ ...unsought, storeOutcome: 'verified' })
+       && !S['store-unasked'].pick(overBudget) && !S['store-unasked'].pick({ ...overBudget, refusalReason: 'runtime-refused', refusal: 'Error' }));
+    const pend = pendingRedecision(unsought, 'store-unasked', 'selftest');
+    ck('…and its row waits with a sentence that says the store was not asked and a re-run is deciding it',
+       pend.outcome === 'not-attempted' && /store was not asked/.test(pend.reason) && /re-run that asks the store/.test(pend.reason)
+       && pend.redecided.select === 'store-unasked');
+  }
+
+  // L1-TO-L2 ROWS: a re-decide PATH, gated until a reviewed runtime can seed the message.
+  {
+    const { selectionGateProblem } = await import('./lib/redecided-set.mjs');
+    const l1 = { txHash: '0x45', blockNumber: 9, txIndexInBlock: 0, outcome: 'refused',
+      refusalReason: 'l1-to-l2-message-unseedable', refusal: 'L1ToL2MessageReadUnanswerable' };
+    const sidePick = (side) => Object.entries(S).filter(([, v]) => v.side === side && v.pick(l1)).map(([k]) => k);
+    ck('an l1-to-l2-message-unseedable row is picked ONLY by l1-to-l2-pending (follower) and '
+       + 'history-l1-to-l2-pending (history): no generic-error, history-undecided or other overlap',
+       JSON.stringify(sidePick('follower')) === '["l1-to-l2-pending"]'
+       && JSON.stringify(sidePick('history')) === '["history-l1-to-l2-pending"]');
+    const committed = JSON.parse(readFileSync(new URL('./runtime-capabilities.json', import.meta.url), 'utf8'));
+    ck('the committed runtime-capabilities.json lists NO runtime: no released runtime seeds L1-to-L2 messages',
+       committed.format === 'blocktracer/runtime-capabilities@1' && committed.runtimes.length === 0);
+    ck('the gate keeps the rows pending on an unlisted runtime, for both l1-to-l2 selections, and '
+       + 'leaves ungated selections alone',
+       /stay pending/.test(selectionGateProblem('l1-to-l2-pending', 'cafe1234'))
+       && /stay pending/.test(selectionGateProblem('history-l1-to-l2-pending', 'cafe1234'))
+       && selectionGateProblem('generic-error', 'cafe1234') === '');
+    const dir = await mkdtemp(join(tmpdir(), 'l1gate-'));
+    const caps = join(dir, 'caps.json');
+    await writeFile(caps, JSON.stringify({ format: 'blocktracer/runtime-capabilities@1',
+      runtimes: [{ commit: 'cafe1234', capabilities: ['l1-to-l2-seeding'], reviewedIn: 'selftest' }] }));
+    ck('…CONTROL: a runtime listed with l1-to-l2-seeding opens the gate, and only that commit',
+       selectionGateProblem('l1-to-l2-pending', 'cafe1234', caps) === ''
+       && selectionGateProblem('l1-to-l2-pending', 'beef5678', caps) !== '');
+    // END TO END: ingest-range with the gated selection replays nothing, writes nothing, asks no node.
+    await writeFile(join(dir, '.runtime-commit'), 'cafe1234\n');
+    const r = spawnSync(process.execPath, [join(dirname(new URL(import.meta.url).pathname), 'ingest-range.mjs'),
+      '--redecide', '--select', 'l1-to-l2-pending', '--input', join(dir, 'in'), '--out', join(dir, 'out'),
+      '--runtime', dir], { encoding: 'utf8', timeout: 60000 });
+    ck(`ingest-range --redecide --select l1-to-l2-pending on an unlisted runtime exits 0, LEFT PENDING, writes no set (rc ${r.status})`,
+       r.status === 0 && /LEFT PENDING/.test(r.stderr) && !existsSync(join(dir, 'out')));
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // THE ROWS AN OLDER HYDRATION BOUND STOPPED: picked by `hydration-unconverged` alone.
+  {
+    const hdnc = { txHash: '0x46', blockNumber: 89250, txIndexInBlock: 0, outcome: 'refused',
+      refusalReason: 'runtime-refused', refusal: 'HydrationDidNotConverge' };
+    const fp = Object.entries(S).filter(([, v]) => v.side === 'follower' && v.pick(hdnc)).map(([k]) => k);
+    ck('a runtime-refused HydrationDidNotConverge row is picked by hydration-unconverged and no other follower selection',
+       JSON.stringify(fp) === '["hydration-unconverged"]');
+    ck('…and hydration-unconverged picks no other runtime class, nor a traced row',
+       !S['hydration-unconverged'].pick({ ...hdnc, refusal: 'Error' })
+       && !S['hydration-unconverged'].pick({ ...hdnc, refusal: 'ModuleRefusedReplay' })
+       && !S['hydration-unconverged'].pick({ ...hdnc, outcome: 'replayed' }));
+  }
 
   // ── 4. `@4`, the producer half ────────────────────────────────────────────────────────
   const r4 = retiredValuesFor(SNAPSHOT_FORMAT);
@@ -2271,7 +2375,9 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
     const p = spawn(process.execPath, [new URL('./capture-chain.mjs', import.meta.url).pathname,
       '--runtime', rt, '--url', `http://127.0.0.1:${server.address().port}`, '--chain',
       'aztec-testnet', '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer',
-      join(sdir, 'ct_writer.wasm'), '--depth', '1', '--max', '6'],
+      join(sdir, 'ct_writer.wasm'), '--depth', '1', '--max', '6',
+      // The local node is this run's declared replay node (Chain-Data-Ingestion §4.9).
+      '--trusted-node', `http://127.0.0.1:${server.address().port}`, '--node-trust', 'operator-run'],
       { stdio: ['ignore', 'pipe', 'pipe'] });
     let se = '';
     p.stderr.on('data', (c) => { se += c; });
@@ -2291,6 +2397,100 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
      && row1.refusal === 'IntraBlockOverlayInconsistent' && row1.txIndexInBlock === 1
      && snap.format === SNAPSHOT_FORMAT && retiredRows(snap, SNAPSHOT_FORMAT).length === 0);
   if (cap.code !== 0) console.error(cap.se.split('\n').slice(-8).join('\n'));
+  rmSync(sdir, { recursive: true, force: true });
+}
+
+// ── capture-chain: A STOPPED RUN IS NEVER A TRACE, whatever its stdout says ───────────────
+//
+// capture-chain parsed the driver's stdout BEFORE asking whether `run` had stopped the driver.
+// A driver killed for time after writing a complete report and a container was therefore
+// published as a trace. The stub driver here does exactly that: it writes its container and a
+// reproduced report at once, then never exits. With a 1 s budget and 1 s of grace `run` stops
+// it, and the row must be `runtime-budget-exceeded`. The mutation runs a copy of the producer
+// with the stop check removed, and the same run comes back TRACED: that is the defect.
+{
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync } = await import('node:fs');
+  const T0 = `0x${'d0'.repeat(32)}`;
+  const sdir = mkdtempSync(join(tmpdir(), 'capture-stop-'));
+  const rt = join(sdir, 'runtime');
+  mkdirSync(join(rt, 'replay', 'src'), { recursive: true });
+  mkdirSync(join(rt, 'replay', 'tools'), { recursive: true });
+  writeFileSync(join(rt, 'replay', 'src', 'artifact_resolution.ts'), '// stub\n');
+  const report = { verdict: { reproduced: true, matched: 3, mismatched: 0 }, l2BlockNumber: 5,
+    txIndexInBlock: 0, preStateReadAt: 4, rounds: 2, seedSize: { nullifiers: 1, publicData: 1 },
+    instructionsExecuted: 10, published: { revertCode: 0 }, replayed: { revertCode: 0 },
+    mismatches: [], recording: { steps: 10, declaredRung: 3, stepsPositioned: 0 }, artifacts: [],
+    roots: [], rootsAnyAgree: false, skipped: [] };
+  writeFileSync(join(rt, 'replay', 'tools', 'replay_settled_transaction.mjs'),
+    `import { writeFileSync } from 'node:fs';\n`
+    + `const ct = process.argv[process.argv.indexOf('--ct') + 1];\n`
+    + `writeFileSync(ct, 'a container');\n`
+    + `process.stdout.write(${JSON.stringify(JSON.stringify(report))});\n`
+    + `setInterval(() => {}, 1000);\n`);
+  for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
+  const block5 = { hash: `0x${'b5'.repeat(32)}`, archive: { root: `0x${'c5'.repeat(32)}` },
+    header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'c4'.repeat(32)}` },
+      globalVariables: { timestamp: '1700000005', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const { id, method, params = [] } = JSON.parse(body);
+      let result = null;
+      if (method === 'node_getNodeInfo') result = { nodeVersion: 'stub', l1ChainId: 1, rollupVersion: 1 };
+      else if (method === 'node_getBlockNumber') result = params[0] === undefined ? 5 : 4;
+      else if (method === 'node_getBlock' && params[0] === 5) {
+        result = { ...block5, ...(params[1]?.includeTransactions ? { body: { txEffects: [
+          { txHash: T0, revertCode: 0, transactionFee: '0x2' }] } } : {}) };
+      } else if (method === 'node_getTxByHash' || method === 'node_getTxEffect') {
+        result = { txHash: params[0] };
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const capture = (producer, out) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [producer,
+      '--runtime', rt, '--url', `http://127.0.0.1:${server.address().port}`, '--chain',
+      'aztec-testnet', '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer',
+      join(sdir, 'ct_writer.wasm'), '--depth', '1', '--max', '6',
+      '--replay-budget-s', '1', '--replay-kill-grace-s', '1',
+      // Every replaying producer must declare the node it reads state from (Chain-Data-Ingestion
+      // §4.9); the stub node is this test's own, so it is declared operator-run.
+      '--trusted-node', `http://127.0.0.1:${server.address().port}`, '--node-trust', 'operator-run'],
+      { stdio: ['ignore', 'pipe', 'pipe'] });
+    let se = '';
+    p.stderr.on('data', (c) => { se += c; });
+    p.on('close', (code) => {
+      let snap = null;
+      try { snap = JSON.parse(readFileSync(join(out, 'snapshot.json'), 'utf8')); } catch { /* below */ }
+      resolve({ code, se, row: snap?.transactions?.find((t) => t.txHash === T0) });
+    });
+  });
+  const producer = new URL('./capture-chain.mjs', import.meta.url).pathname;
+  const t0 = Date.now();
+  const fixed = await capture(producer, join(sdir, 'out'));
+  ck(`capture-chain: a driver stopped for time after writing a report and a container is `
+     + `\`runtime-budget-exceeded\`, not a trace (exit ${fixed.code}, ${Date.now() - t0} ms)`,
+     fixed.code === 0 && fixed.row?.outcome === 'refused'
+     && fixed.row.refusalReason === 'runtime-budget-exceeded' && fixed.row.refusal === 'ReplayBudgetExceeded'
+     && Date.now() - t0 < 60_000);
+  if (fixed.code !== 0) console.error(fixed.se.split('\n').slice(-8).join('\n'));
+  const src = readFileSync(producer, 'utf8');
+  const guard = "  if (!stopped) {\n    try { facts = JSON.parse(r.out); } catch { /* no report — fall through to the refusal path */ }\n  }";
+  const copy = join(dirname(producer), `.capture-chain-nostop-${process.pid}.mjs`);
+  try {
+    writeFileSync(copy, src.replace(guard, '  try { facts = JSON.parse(r.out); } catch { /* none */ }'));
+    const broken = await capture(copy, join(sdir, 'out-mut'));
+    bite('mutation: parsing before the stop check publishes the stopped run as a TRACE',
+         src.includes(guard) && broken.row !== undefined && broken.row.outcome !== 'refused');
+  } finally {
+    rmSync(copy, { force: true });
+  }
+  server.close();
   rmSync(sdir, { recursive: true, force: true });
 }
 
@@ -2442,7 +2642,69 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //   +4  `L1ToL2MessageNotConfirmed` (aztec-avm-runtime l1_to_l2_message_seed.ts): its mapping
 //       to `l1-to-l2-message-unseedable`, the refused row under that member, and its rule-2b
 //       sentence (names the message, the leaf and the node's answer; not the cannot-hold one).
-expectCount(309);
+//   +9  SettledTransactionNotFound is the node's answer: the class alone is not-attempted (1), with
+//       the store's no-body answer body-unavailable (1) and with any other answer never (1);
+//       decideOutcome without evidence is pruned / not-attempted, keeps the class, says the
+//       store was not asked (3), with evidence names the answer (1); the migration corrects a
+//       published row and keeps the store-evidenced control (2).
+//   +4  the follower rows nobody asked the store for: `store-unasked` picks the node-pruned and
+//       the SettledTransactionNotFound rows by itself (2), not an asked, budget or generic row
+//       (1), and its waiting sentence is truthful (1). The follower side also replaces
+//       `not-attempted` now (the existing arm's list).
+//   +5  L1-to-L2 rows: picked only by the two gated selections (1), the committed capabilities
+//       file lists no runtime (1), the gate keeps rows pending and leaves ungated selections
+//       alone (1), a listed runtime opens it for that commit only (1), and ingest-range leaves
+//       them pending end to end (1). Both sides' lists include the member (existing arm).
+//   +2  `hydration-unconverged` picks a HydrationDidNotConverge row alone (1) and no other class or
+//       a traced row (1).
+// ── SettledTransactionNotFound is the NODE's answer, not a permanence ────────────────────────
+// The runtime class alone used to publish `body-unavailable` (PERMANENT) with the store never
+// asked; the served generations carried 48 such rows and the store served all 48.
+{
+  ck('SettledTransactionNotFound ALONE is not-attempted: the class is the node\'s answer, one clause',
+     reasonForRuntimeClass('SettledTransactionNotFound') === 'not-attempted');
+  ck('…WITH the store\'s no-body answer (absent, mismatched, truncated) it is body-unavailable: both clauses',
+     ['absent', 'mismatched', 'truncated'].every((o) =>
+       reasonForRuntimeClassWithEvidence('SettledTransactionNotFound', { storeOutcome: o }) === 'body-unavailable'));
+  ck('…and with no store answer, a verified one or an unreachable store it is NEVER body-unavailable',
+     [undefined, null, 'verified', 'unavailable'].every((o) =>
+       reasonForRuntimeClassWithEvidence('SettledTransactionNotFound', { storeOutcome: o }) !== 'body-unavailable'));
+  const bare = decideOutcome({ code: 1, out: '', err: nodeThrow('SettledTransactionNotFound', 'tx not found') }, 'ct/x.ct', false, 0);
+  ck('decideOutcome without store evidence: pruned / not-attempted, the node\'s observation and what the run established',
+     bare.outcome === 'pruned' && bare.refusalReason === 'not-attempted' && bare.replayed === false);
+  ck('…the runtime class stays as evidence', bare.refusal === 'SettledTransactionNotFound');
+  ck('…and the page sentence says the store was NOT asked and never that it cannot be re-executed',
+     /did not ask it/.test(bare.reason) && !/can no longer be re-executed/.test(bare.reason)
+     && refusalDurability(bare.refusalReason) === 'repairable');
+  const asked = decideOutcome({ code: 1, out: '', err: nodeThrow('SettledTransactionNotFound', 'tx not found') }, 'ct/x.ct', false, 0,
+    { storeOutcome: 'absent' });
+  ck('decideOutcome WITH the store\'s absent answer: body-unavailable, and the sentence names that answer',
+     asked.outcome === 'refused' && asked.refusalReason === 'body-unavailable' && /answered absent/.test(asked.reason));
+  // THE MIGRATION, run as a process over a committed fixture with two rows planted: one the old
+  // mapping published (no store evidence), one with the store's absent answer (the control).
+  const dir = await mkdtemp(join(tmpdir(), 'stnf-migrate-'));
+  const fx = JSON.parse(readFileSync(new URL('../../client/fixtures/chain/aztec-testnet/snapshot.json', import.meta.url), 'utf8'));
+  const untraced = fx.transactions.filter((t) => UNTRACED_OUTCOMES.includes(t.outcome)).slice(0, 2);
+  const legacy = { outcome: 'refused', refusal: 'SettledTransactionNotFound', refusalReason: 'body-unavailable',
+    reason: 'This transaction could not be re-executed: the replay runtime refused with SettledTransactionNotFound. No trace was recorded for it.' };
+  Object.assign(untraced[0], legacy);
+  delete untraced[0].storeOutcome;
+  Object.assign(untraced[1], legacy, { storeOutcome: 'absent' });
+  const f = join(dir, 'snapshot.json');
+  await writeFile(f, JSON.stringify(fx, null, 1) + '\n');
+  const run = spawnSync(process.execPath, [join(dirname(new URL(import.meta.url).pathname), 'migrate-refusal-reasons.mjs'), f], { encoding: 'utf8' });
+  const after = JSON.parse(readFileSync(f, 'utf8')).transactions;
+  const a0 = after.find((t) => t.txHash === untraced[0].txHash);
+  const a1 = after.find((t) => t.txHash === untraced[1].txHash);
+  ck(`migrate-refusal-reasons corrects a published SettledTransactionNotFound body-unavailable row with no store evidence (rc ${run.status})`,
+     run.status === 0 && a0.outcome === 'pruned' && a0.refusalReason === 'not-attempted'
+     && a0.refusal === 'SettledTransactionNotFound' && /did not ask it/.test(a0.reason));
+  ck('…CONTROL: the row carrying the store\'s absent answer keeps body-unavailable',
+     a1.outcome === 'refused' && a1.refusalReason === 'body-unavailable' && a1.storeOutcome === 'absent');
+  await rm(dir, { recursive: true, force: true });
+}
+
+expectCount(333);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

@@ -152,11 +152,12 @@
 // re-capture, which matters because these captures cannot be retaken.
 
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { relative, resolve, sep } from 'node:path';
 
 import { isRefusalReason, isUntracedOutcome, memberForLegacyUntracedRow,
          looksLikePrivateOnlyCrash, chainPublishedNoPublicExecution,
-         storeWasAskedAndSaidNoBody, refuseBodyNotSoughtFromStore,
+         storeWasAskedAndSaidNoBody, refuseBodyNotSoughtFromStore, refuseSettledNotFoundStoreNotAsked,
          refusalCounts, auditRefusals } from './lib/refusal.mjs';
 import { recountSnapshot, countsDisagreements } from './lib/recount.mjs';
 import { REFUSAL_REASON_FORMAT, assertReadableSnapshotFormat, requiresRefusalReason,
@@ -297,6 +298,7 @@ for (const path of paths) {
   const noReason = [];
   const reclassified = [];
   const unsought = [];
+  const settledUnsought = [];
   let clauseNotRecovered = 0;
 
   for (const t of rows) {
@@ -347,6 +349,19 @@ for (const path of paths) {
       unsought.push(t.txHash);
       continue;
     }
+    // ── AND THE THIRD, THE SAME SHAPE REACHED THROUGH THE RUNTIME'S CLASS ────────────
+    //
+    // `REASON_FOR_RUNTIME_CLASS` mapped `SettledTransactionNotFound` straight to the
+    // PERMANENT `body-unavailable`, so a runtime that was told by the NODE that the
+    // transaction does not exist published "can no longer be re-executed" with the store
+    // never asked. 48 served rows; the store served all 48. The discriminator is the same:
+    // no `storeOutcome` meaning no body, no second clause.
+    if (t.outcome === 'refused' && t.refusal === 'SettledTransactionNotFound'
+        && t.refusalReason === 'body-unavailable' && !storeWasAskedAndSaidNoBody(t)) {
+      Object.assign(t, refuseSettledNotFoundStoreNotAsked({ where: 'migrate-refusal-reasons.mjs' }));
+      settledUnsought.push(t.txHash);
+      continue;
+    }
     if (isRefusalReason(t.refusalReason)) { already++; continue; }
     const { member: id, why } = memberForLegacyUntracedRow(t);
     if (!id) {
@@ -379,11 +394,19 @@ for (const path of paths) {
     + `${audit.untraced} untraced, ${audit.chainAbsent} chain-absent\n`
     + `  +${added} classified, ${already} already classified, `
     + `${reclassified.length} reclassified private-only, `
-    + `${unsought.length} reclassified not-attempted\n`
+    + `${unsought.length} reclassified not-attempted, `
+    + `${settledUnsought.length} SettledTransactionNotFound reclassified not-attempted\n`
     + `  ${byReason || '(no refusals)'}`);
   if (reclassified.length) {
     console.log(`  private-only, from a driver TypeError on \`forPublic\`:\n    `
       + reclassified.join('\n    '));
+  }
+  if (settledUnsought.length) {
+    console.log(`  ${settledUnsought.length} row(s) the runtime refused with SettledTransactionNotFound `
+      + `claimed \`body-unavailable\` — PERMANENT — with no record of the file store being asked. `
+      + `Reclassified to \`pruned\` / \`not-attempted\`. First few:\n    `
+      + settledUnsought.slice(0, 5).join('\n    ')
+      + (settledUnsought.length > 5 ? `\n    … and ${settledUnsought.length - 5} more` : ''));
   }
   if (unsought.length) {
     // PRINTED AS A COUNT AND A SAMPLE rather than 835 hashes: the interesting figure is
@@ -460,7 +483,7 @@ for (const path of paths) {
   // A RECLASSIFICATION OR A STALE TALLY IS A REASON TO WRITE, not only a new member. The
   // condition was `added > 0`, so a file whose only defect was a wrong member or a count
   // that no longer described its rows was reported and left on disk.
-  if (!check && (added > 0 || reclassified.length > 0 || unsought.length > 0
+  if (!check && (added > 0 || reclassified.length > 0 || unsought.length > 0 || settledUnsought.length > 0
                  || countsWere.length > 0 || promoted.length > 0)) {
     // INDENT 1, which is what `follow-chain.mjs`'s `saveSnapshot` and
     // `backfill-blocks.mjs` both write. These files are forty thousand lines; re-indenting
@@ -471,6 +494,7 @@ for (const path of paths) {
     settleHeldFormat(snap);
     assertWritableSnapshot(snap, path);
     const tmp = `${path}.tmp`;
+    assertPublishableProvenance(snap, 'tools/chain/migrate-refusal-reasons.mjs'); // §4.9, the write-time gate
     writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
     renameSync(tmp, path);
     console.log(`  written`);

@@ -707,8 +707,12 @@ test('§10 the lift is faithful: the producer states exactly what the reader use
   // that one equals the other.
   ck(`the recorder identity is the one the reader spelled — ${RECORDER.id}`,
      RECORDER.id === 'aztec-avm');
-  ck(`the trace schema is the one the reader spelled — ${RECORDER.traceSchema}`,
-     RECORDER.traceSchema === 'ctfs/v4');
+  // CHANGED DELIBERATELY, both copies together: the reader spelled `ctfs/v4`, but the containers
+  // the recorder writes are CTFS version 6 (their header byte, and the pinned engine opens them
+  // as container 6). The label is a term of every trace address, and the stale one published
+  // every Aztec trace where no page looked. `replayTransaction` now checks it against the bytes.
+  ck(`the trace schema is the containers' own version — ${RECORDER.traceSchema}`,
+     RECORDER.traceSchema === 'ctfs/v6');
   ck(`the position language is the one the reader spelled — ${POSITION_LANGUAGE}`,
      POSITION_LANGUAGE === 'noir');
   ck(`the position-stream schema token is the one the reader spelled — ${POSITION_STREAM_SCHEMA}`,

@@ -1499,3 +1499,61 @@ suite "§2.1a — the switch is a compare-and-swap on what the served-pointer ch
       said = e.msg
     check key in said and "deploy-time check" in said
     check not readSyncState(store, DemoChain).present
+
+suite "§2.5 R6 — a tree addressing its traces under another traceSchema is refused":
+  test "the pure check: same, missing on either side, and different (naming both)":
+    let a = %*{"chains": {"x": {"traceSchema": "ctfs/v6"}}}
+    let b = %*{"chains": {"x": {"traceSchema": "ctfs/v4"}}}
+    let none = %*{"chains": {"x": {}}}
+    check traceSchemaConflict(a, a, "x") == ""
+    check traceSchemaConflict(a, none, "x") == "" and traceSchemaConflict(none, a, "x") == ""
+    let why = traceSchemaConflict(a, b, "x")
+    check why.startsWith("R6:") and "'ctfs/v6'" in why and "'ctfs/v4'" in why
+
+  let tree = tmp("r6-tree")
+  genGen1(tree, seed)
+  test "vacuity: the tree carries traces and its registry states a traceSchema":
+    var traces = 0
+    for f in walkDirRec(tree / "t"): inc traces
+    check traces > 0
+    check parseJson(readFile(tree / regRel))["chains"][DemoChain]["traceSchema"].getStr.len > 0
+
+  proc storeWithSchema(name, schema: string): LocalObjectStore =
+    result = newLocalObjectStore(tmp(name))
+    var reg = parseJson(readFile(tree / regRel))
+    reg["chains"][DemoChain]["traceSchema"] = %schema
+    result.put(regRel, pretty(reg))
+
+  test "a stored row on another schema REFUSES the publish, merged or not, and writes no registry":
+    for merged in [true, false]:
+      let store = storeWithSchema("r6-store-" & $merged, "ctfs/v4")
+      let before = store.get(regRel).data
+      var msg = ""
+      try:
+        discard publishTree(store, tree, (if merged: mergedOpts(tree) else: defaultOptions()))
+      except PublishError as e:
+        msg = e.msg
+      check msg.startsWith("R6:") and "'ctfs/v4'" in msg
+      check store.get(regRel).data == before
+
+  test "FAIL CLOSED: a stored registry the store did not answer for refuses, naming the key":
+    var msg = ""
+    try:
+      assertTraceSchemaAgreesWithStore(StubStore(outcome: foUnreadable, body: ""), tree, DemoChain, @["t/a/b/c/trace.ct"])
+    except PublishError as e:
+      msg = e.msg
+    check msg.startsWith("R6: cannot read") and regRel in msg
+
+  test "FAIL CLOSED: a stored registry that does not parse refuses":
+    expect PublishError:
+      assertTraceSchemaAgreesWithStore(StubStore(outcome: foFound, body: "{ not json"), tree, DemoChain, @["t/a/b/c/trace.ct"])
+
+  test "CONTROL: an ABSENT stored registry has nothing to disagree with":
+    assertTraceSchemaAgreesWithStore(StubStore(outcome: foAbsent, body: ""), tree, DemoChain, @["t/a/b/c/trace.ct"])
+    check true
+
+  test "CONTROL: the same publish over a stored row on the tree's own schema goes through":
+    let schema = parseJson(readFile(tree / regRel))["chains"][DemoChain]["traceSchema"].getStr
+    let store = storeWithSchema("r6-store-same", schema)
+    let res = publishTree(store, tree, mergedOpts(tree))[0]
+    check res.pointerFlipped

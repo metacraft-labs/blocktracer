@@ -46,6 +46,7 @@
 //        [--expect-rollup 0x…] [--concurrency 4] [--checkpoint 500] [--chain SLUG]
 
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -122,10 +123,13 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, height
   }
   const snap = existsSync(snapPath) ? JSON.parse(readFileSync(snapPath, 'utf8')) : {
     format: SNAPSHOT_FORMAT,
-    provenance: { kind: list ? 'canonical-refetch' : 'history-backfill', chain, endpoint, ...rollup,
+    // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
+    provenance: { kind: list ? 'canonical-refetch' : 'history-backfill', chain, ...rollup,
                   nodeVersion: info0?.nodeVersion ?? '' },
     captures: [], blocks: [], transactions: [],
   };
+  // a history extended from an older build may carry one: it is dropped, never republished
+  if (snap.provenance) delete snap.provenance.endpoint;
   const prior = rollupIdentity({ l1ChainId: snap.provenance.l1ChainId,
     rollupVersion: snap.provenance.rollupVersion,
     l1ContractAddresses: { rollupAddress: snap.provenance.rollupAddress } });
@@ -144,6 +148,7 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, height
     // A resumed pre-L6 history with no legacy row left is written at `@4` (L6 hold gate).
     settleHeldFormat(snap);
     assertWritableSnapshot(snap, snapPath);
+    assertPublishableProvenance(snap, 'tools/chain/backfill-history.mjs'); // §4.9, the write-time gate
     writeFileSync(`${snapPath}.tmp`, JSON.stringify(snap, null, 1) + '\n');
     renameSync(`${snapPath}.tmp`, snapPath);
   };

@@ -24,7 +24,7 @@ change this study fed is described in §10.
 **Revisions read:** blocktracer `agents` `1887abb` and `design/generation-keys`
 `4c4dc5e`, infra `live` `6cf71097`, and the specs at `0ae01c86`.
 
-**Live sources, all read-only:** blocktracer.org, high-mem-server's Prometheus, and
+**Live sources, all read-only:** blocktracer.org, the ingest host's Prometheus, and
 `aztec.drpc.org` / `aztec-testnet.drpc.org`, 2026-12-01..02.
 
 ## 0. Facts re-checked, and two that changed
@@ -34,7 +34,7 @@ change this study fed is described in §10.
 | the ingest publish oneshot runs on a 120 s timer, uses `aws s3api` + `meta-dat-v7`, writes `blocktracer-ingest-prod` only, never `blocktracer-publish`, `registry/` or `current.json` | **holds** (`services/blocktracer-ingest/default.nix:372-933`; `publishIntervalSeconds` defaults to 120; no occurrence of `blocktracer-publish`) | |
 | the registry guard refuses a one-chain publish | **holds** (`publisher.nim:652`, called before the lease at `:747`) | |
 | the site layout is `d/<slug>/g/<gen>/…`, and `current.json` is the one mutable object | **holds for the data plane**. Live: `aztec-testnet` → `rtestnet0001`, head 99,092. The registry lists `aztec, aztec-testnet, aztec-testnet-frames, demo`. The rendered HTML is mutable too (§8) | |
-| **the publish timers on high-mem-server are STOPPED and 0 files were uploaded** | **NO LONGER TRUE.** Both `-publish.timer` units went to `active=0` at 2026-11-26 12:20Z and **back to `active=1` at 2026-11-28 ~05:10Z**. They were still firing when measured (D4) | **for the manager** |
+| **the publish timers on the ingest host are STOPPED and 0 files were uploaded** | **NO LONGER TRUE.** Both `-publish.timer` units went to `active=0` at 2026-11-26 12:20Z and **back to `active=1` at 2026-11-28 ~05:10Z**. They were still firing when measured (D4) | **for the manager** |
 | NotPolling fires 27 times a week, CaptureBacklog 17 | **25 and 3** over the 7 days to 2026-12-01 21:00Z; **59 and 75** over 14 days. See §7 | the numbers differ; the conclusion holds |
 
 The timer re-arm is most likely a `switch` restarting units that are `wantedBy
@@ -229,9 +229,8 @@ chain:
    sealed history snapshot.
 2. **Build the opening generation:** history ∪ follower snapshot above
    `site.fromBlock`, filtered (§3), then a full ingest and a **full render** on
-   high-mem-server.
-   - This is a one-off, run in `builds.slice` and throttled. Disk write bandwidth is
-     that host's binding resource (~78 MB/s; see AGENTS.md §6).
+   the ingest host.
+   - This is a one-off, run at low priority and throttled.
    - No staging is needed: the data is local.
 3. **Rehearse** against `blocktracer-staging`, seeded with production's registry and
    pointers.
@@ -316,9 +315,8 @@ kept under `redecided.from`, and no top-level `refusal` or `detail`; the manifes
 these rows as `awaitingRedecision`. A row whose runtime named its refusal keeps its verdict.
 This needs no flag. Run: testnet first, after a measured concurrency trial.
 
-**The trial, measured 2026-12-16 on high-mem** (testnet, `builds.slice`, user
-`blocktracer`, runtime `abd5aade`, `--replay-rps 4`, host load 170–256 on 32 cores from CI
-VMs and builds):
+**The trial, measured 2026-12-16 on the ingest host** (testnet, runtime `abd5aade`,
+`--replay-rps 4`, with the host heavily loaded by other work):
 
 | workers (CPU quota) | rows | wall | tx/min | median replay | upstream calls/s | 429s |
 |---|---|---|---|---|---|---|
@@ -387,7 +385,7 @@ plus `query_range`.
 
 **What fired:**
 
-- **The /build outage** (2026-11-24 02:23 → 11-26 12:10): 2 episodes, 1,709 + 1,850
+- **The state-directory outage** (2026-11-24 02:23 → 11-26 12:10): 2 episodes, 1,709 + 1,850
   minutes. These are true positives, split in two by one missing sample.
 - **~57 flaps of 1–21 minutes:** testnet on 11-18..23 (33), and both chains, mostly
   mainnet, since 11-26 (24).
@@ -534,7 +532,7 @@ drop to 300 s.
 | **M2** | txstate stops being re-minted. Either finalized transactions' txstate moves to a generation-independent key, or it moves into per-epoch shards listed in `root.maps.txstate` | **Client SDK + conformance** (`entities.nim:247` builds the path from the generation) |
 | **M3** | `root.json` lists shards, not ~95k paths | follows from M2 |
 | **M4** | the address index (`addressIndexPath(chain, gen, address)`) is gen-scoped in the same way | same as M2 |
-| **I1** | `blocktracer-chain-ingest --scope delta --base <last root>` writes content for Δ plus the open epoch's shards, and nothing else | Without it each tick rewrites the whole local tree, ~1M files at v6 size, on the host whose binding resource is disk write bandwidth |
+| **I1** | `blocktracer-chain-ingest --scope delta --base <last root>` writes content for Δ plus the open epoch's shards, and nothing else | Without it each tick rewrites the whole local tree, ~1M files at v6 size, on the ingest host |
 
 A generation therefore still changes exactly when content changes, and a publish now
 costs O(Δ + one epoch).

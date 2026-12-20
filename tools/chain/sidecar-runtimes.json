@@ -37,11 +37,11 @@
   "pinned": [
     {
       "flakeInput": "aztec-avm-runtime",
-      "rev": "f12b2495d71d1305bde505ac6f6ee76b3bf35f71",
+      "rev": "53aa86d8f11c512c54c46af49f156b7be39c79fa",
       "review": {
         "by": "security review",
         "record": [
-          { "id": "review-blocktracer-runtime-pin-f12b2495-8d59e9c6", "date": "2026-12-19" },
+          { "id": "review-blocktracer-runtime-pin-e0f75963-457b2c7e.md", "date": "2026-12-20" },
           { "id": "review-aztec-runtime-range-abd5aade-f12b2495.md", "date": "2026-12-20" }
         ]
       },

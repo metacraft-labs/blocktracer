@@ -9,6 +9,7 @@
 // runs beside a control, so a function returning a constant fails one side.
 
 import assert from 'node:assert/strict';
+import { provenanceValueProblems } from './lib/provenance-scan.mjs';
 import { execFileSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -147,9 +148,10 @@ arm('address history is the committed answer below the window, refusing what wou
 // `no-container-written` and the stub must never run. That keeps these two arms offline
 // and node-only, and a producer that started reading a container here would turn them red
 // rather than quietly needing a toolchain.
-function produce(mutateResults, mutateBlocks, { mutateCapture, extraArgs = [] } = {}) {
+function produce(mutateResults, mutateBlocks, { mutateCapture, extraArgs = [], toolDir } = {}) {
   const work = mkdtempSync(join(tmpdir(), 'sol-produce-'));
-  const tool = (name) => new URL(`./${name}`, import.meta.url).pathname;
+  // `toolDir`: a COPY of tools/chain to run instead (the terms table is pinned beside the module)
+  const tool = (name) => (toolDir ? join(toolDir, name) : new URL(`./${name}`, import.meta.url).pathname);
   execFileSync(process.execPath, [tool('sol-fixture.mjs'), 'unpack', '--fixture', FIXTURE, '--out', join(work, 'cap')]);
   const stub = join(work, 'ct-print');
   writeFileSync(stub, '#!/bin/sh\necho "ct-print stub invoked" >&2\nexit 99\n', { mode: 0o755 });
@@ -170,7 +172,8 @@ function produce(mutateResults, mutateBlocks, { mutateCapture, extraArgs = [] } 
       '--ct-print', stub, '--recorder-commit', 'c3ca118c312661ae51a68afcccaa49376fdc91dd',
       '--from', '459262600', '--to', '459262602', '--out', join(work, 'snap'),
       ...extraArgs.map((a) => (typeof a === 'function' ? a(work) : a))], { stdio: 'pipe' });
-    return { ok: true, snapshot: JSON.parse(readFileSync(join(work, 'snap', 'snapshot.json'), 'utf8')) };
+    return { ok: true, snapshot: JSON.parse(readFileSync(join(work, 'snap', 'snapshot.json'), 'utf8')),
+             capture: JSON.parse(readFileSync(join(work, 'cap', 'capture.json'), 'utf8')) };
   } catch (e) {
     return { ok: false, stderr: String(e.stderr ?? '') + String(e.stdout ?? '') };
   } finally {
@@ -262,17 +265,37 @@ arm('test_an_unresolved_terms_answer_blocks_publication_not_ingestion', () => {
   // Control: the SAME capture publishes once that source's terms are recorded, so the
   // refusal is the terms' and not the capture's.
   const terms = JSON.parse(readFileSync(new URL('./sol-source-terms.json', import.meta.url), 'utf8'));
-  const resolvedTerms = (work) => {
+  // The table is PINNED: --source-terms naming any other file is refused, by name, before
+  // anything is published.
+  const elsewhere = produce(null, null, { mutateCapture: withPaid, extraArgs: ['--source-terms', (work) => {
     const p = join(work, 'terms.json');
     writeFileSync(p, JSON.stringify({ ...terms, sources: { ...terms.sources, [PAID]: 'selftest: terms permit republication' } }));
     return p;
-  };
-  const allowed = produce(null, null, { mutateCapture: withPaid, extraArgs: ['--source-terms', resolvedTerms] });
+  }] });
+  assert.equal(elsewhere.ok, false);
+  assert.match(elsewhere.stderr, /is not the committed terms table/);
+  assert.doesNotMatch(elsewhere.stderr, /ct-print stub invoked/);
+  // ...and naming the committed table itself is accepted (the flag is pinned, not removed)
+  const committedPath = new URL('./sol-source-terms.json', import.meta.url).pathname;
+  assert.equal(produce(null, null, { extraArgs: ['--source-terms', committedPath] }).ok, true);
+  // Control: a COPY of the tool whose own committed table records the paid source publishes
+  // the same capture, so the refusal above is the terms' and not the capture's.
+  const copy = mkdtempSync(join(tmpdir(), 'sol-tools-'));
+  cpSync(new URL('.', import.meta.url).pathname, copy, { recursive: true });
+  writeFileSync(join(copy, 'sol-source-terms.json'),
+    JSON.stringify({ ...terms, sources: { ...terms.sources, [PAID]: 'selftest: terms permit republication' } }));
+  const allowed = produce(null, null, { mutateCapture: withPaid, toolDir: copy });
+  rmSync(copy, { recursive: true, force: true });
   assert.equal(allowed.ok, true, allowed.stderr);
   assert.equal(allowed.snapshot.transactions.length, produced.snapshot.transactions.length);
+  // the REAL producer output publishes no URL or host in provenance except the attributed
+  // public data sources at their exact path (Data-Contract, snapshot.provenance)
+  assert.ok(produced.snapshot.provenance.accountProviders.length > 0, 'the attribution is exercised');
+  assert.deepEqual(provenanceValueProblems(produced.snapshot), []);
   // And the committed table holds exactly the sources the committed capture read.
   assert.deepEqual(Object.keys(terms.sources).sort(),
-    [...new Set([produced.snapshot.provenance.endpoint, ...produced.snapshot.provenance.accountProviders])].sort());
+    // the blocks source is read from the CAPTURE: provenance no longer names the node (§4.9)
+    [...new Set([produced.capture.providers?.blocks, ...produced.snapshot.provenance.accountProviders])].sort());
 });
 
 // ── the divergence corpus, per cell (CXP-SOL-4) ─────────────────────────────────────────

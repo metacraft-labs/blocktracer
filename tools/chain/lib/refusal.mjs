@@ -243,6 +243,15 @@ const CONDITIONS = Object.freeze({
   // `runtime-refused` publishes a judgement the runtime never made — the same one-clause
   // observation onto two-clause claim that `instruction-unimplemented` was added to stop.
   'driver-died-without-declining': 'runtime-crashed',
+  // ── THE REPLAY RAN OUT OF TIME, AND WE STOPPED IT ─────────────────────────────────────
+  //
+  // `lib/replay.mjs` `run` killed the driver's process group at its budget plus grace
+  // (decideOutcome rule 0a). It died by a signal, but NOT `runtime-crashed`: that member
+  // says the runtime died on its own, and this one we stopped, for time. Nor
+  // `not-attempted`: every narrative of that member says the run did not look, and this run
+  // looked for twenty minutes. Repairable, because a larger budget or a faster host may
+  // trace it, and a re-decided set retries it (lib/redecided-set.mjs).
+  'replay-budget-exhausted': 'runtime-budget-exceeded',
   'beyond-this-run-budget': 'not-attempted',
   // ── THREE CONDITIONS, ONE REASON, AND THAT IS THE POINT OF THE INDIRECTION ──────────
   //
@@ -265,6 +274,11 @@ const CONDITIONS = Object.freeze({
   // run would have traced without trouble, on data nobody would think to re-ask about.
   'historic-range-not-replayed': 'not-attempted',
   'endpoint-throttled-this-run': 'not-attempted',
+  // The interim cross-check (Chain-Data-Ingestion §4.9): two independent nodes disagreed on a
+  // historic answer, or the second could not be asked. Either is a fact about this run's
+  // sources, never about the transaction, and re-running repairs it.
+  'node-cross-check-mismatch-this-run': 'not-attempted',
+  'node-cross-check-unreachable-this-run': 'not-attempted',
   // ── AND THE FOURTH, WHICH IS THE ONE 912 ROWS WERE PUBLISHED WITHOUT ─────────────────
   //
   // The producer watched the NODE prune the body — a real observation, and the only one
@@ -364,7 +378,14 @@ const REASON_FOR_RUNTIME_CLASS = Object.freeze({
   // change (Data-Contract §5.2), as L7 decided for its own class.
   IntraBlockOverlayInconsistent: 'runtime-refused',
   NoteHashReadUnanswerable: 'runtime-refused',
-  SettledTransactionNotFound: 'body-unavailable',
+  // NOT `body-unavailable` BY ITSELF. The runtime asked for the settled transaction and was
+  // told it does not exist: that is the NODE's answer, one clause of `body-unavailable`'s two.
+  // The other — the keyless file store asked and holding no body — is the row's own evidence
+  // (`storeOutcome`), so `reasonForRuntimeClassWithEvidence` decides it; without that
+  // evidence the run did not look, which is `not-attempted` (the same split as
+  // `node-pruned-body-store-not-asked`). 48 served rows had been published permanent by this
+  // map alone, and the store served every one of them.
+  SettledTransactionNotFound: 'not-attempted',
   MissingContractArtifact: 'artifact-unresolvable',
   SettlingBlockUnavailable: 'prestate-unavailable',
   // NOT A REFUSAL, AND THE ONE CLASS HERE THAT SAYS SO. aztec-avm-runtime's
@@ -386,12 +407,25 @@ const REASON_FOR_RUNTIME_CLASS = Object.freeze({
   // did NOT confirm at that index (no such message, another index, or a zero hash). The same
   // member: the message is still not on our side, and `decideOutcome` says which way.
   L1ToL2MessageNotConfirmed: 'l1-to-l2-message-unseedable',
+  // aztec-avm-runtime `replay/src/historical_state.ts` / `replay_budget.ts`, kind
+  // 'replay-budget-exceeded'. The replay checked its wall-clock budget (`--budget-s`)
+  // between steps and stopped itself with no outcome. The same member as our own hard stop
+  // (condition `replay-budget-exhausted`); `decideOutcome` rule 2d gives it its sentence.
+  ReplayBudgetExceeded: 'runtime-budget-exceeded',
 });
 
 /** Which reason a runtime error class produces. Never throws: an unrecognised class is
  *  `runtime-refused`, a member, and the class name is what the row carries as evidence. */
 export function reasonForRuntimeClass(className) {
   return REASON_FOR_RUNTIME_CLASS[className] ?? 'runtime-refused';
+}
+
+/** The member for a runtime class GIVEN the row's evidence: `SettledTransactionNotFound` is
+ *  `body-unavailable` only when the row records the store's answer that it holds no body for
+ *  the key (both clauses of that member); otherwise it is what the class alone allows. */
+export function reasonForRuntimeClassWithEvidence(className, row) {
+  if (className === 'SettledTransactionNotFound' && storeWasAskedAndSaidNoBody(row)) return 'body-unavailable';
+  return reasonForRuntimeClass(className);
 }
 
 /** The property `getPublicCallRequestsWithCalldata()` reads off `data.forPublic` without
@@ -460,11 +494,11 @@ export function looksLikePrivateOnlyCrash(row) {
  * @param {string} [o.where]        the producer, for the failure message
  * @returns {{refusalReason: string, reason: string, durability: string}}
  */
-export function classifyRefusal({ condition, runtimeClass, narrative, where } = {}) {
+export function classifyRefusal({ condition, runtimeClass, narrative, where, storeOutcome } = {}) {
   if (!Object.prototype.hasOwnProperty.call(CONDITIONS, condition)) {
     throw new UnknownRefusalCondition(condition, where);
   }
-  const id = CONDITIONS[condition] ?? reasonForRuntimeClass(runtimeClass);
+  const id = CONDITIONS[condition] ?? reasonForRuntimeClassWithEvidence(runtimeClass, { storeOutcome });
   const member = REFUSAL_REASONS[id];
   if (!member) {
     // Unreachable unless CONDITIONS or REASON_FOR_RUNTIME_CLASS names a reason the table
@@ -669,6 +703,30 @@ export function refuseBodyNotSoughtFromStore({ blockNumber, observedAs, where })
   };
 }
 
+/** A runtime `SettledTransactionNotFound` on a run that did NOT ask the keyless file store:
+ *  the node's answer, and only that. The same claim as `refuseBodyNotSoughtFromStore` —
+ *  outcome `pruned` (what was observed of the node), member `not-attempted` (what the run
+ *  established) — reached through the runtime's class rather than the producer's own check.
+ *  `refusal` keeps the class as evidence. Used by `decideOutcome` and by
+ *  `migrate-refusal-reasons.mjs` for rows an older mapping published as `body-unavailable`. */
+export function refuseSettledNotFoundStoreNotAsked({ where }) {
+  return {
+    outcome: 'pruned',
+    refusal: 'SettledTransactionNotFound',
+    ...classifyRefusal({
+      condition: 'node-pruned-body-store-not-asked',
+      where,
+      narrative:
+        'The node no longer served this transaction\'s body when the replay asked for it (the '
+        + 'runtime was told the settled transaction does not exist). That is the NODE\'s answer '
+        + 'and it is not the only publisher: the keyless transaction file store serves bodies '
+        + 'for the whole of this chain\'s history, and this run did not ask it. So nothing here '
+        + 'says the transaction cannot be re-executed: a run that asks the store will decide '
+        + 'it. No trace was recorded for it.',
+    }),
+  };
+}
+
 /** The fields of a transaction row that the node's BLOCK supplies, and therefore the only
  *  ones a `withheld-no-terms` row keeps. Everything else on a row — the replay's verdict,
  *  effects, container, recorder, detail — was derived from the body. */
@@ -810,7 +868,7 @@ export function memberForLegacyUntracedRow(row) {
     return { member: 'not-attempted', why: 'the outcome names the member' };
   }
   if (outcome === 'refused') {
-    return { member: reasonForRuntimeClass(row?.refusal),
+    return { member: reasonForRuntimeClassWithEvidence(row?.refusal, row),
              why: `the runtime class the row recorded (${row?.refusal ?? 'none'})` };
   }
   if (outcome === 'pruned') {

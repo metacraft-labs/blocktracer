@@ -80,7 +80,19 @@
 //
 //   node tools/chain/follow-chain.mjs --runtime <aztec-avm-runtime> --node <node>=24 \
 //     [--url <rpc>] [--chain <slug>] [--snapshot <dir>] [--interval 60] \
-//     [--deadline-min 480] [--until 1] [--log <file>] [--dry-run]
+//     [--deadline-min 480] [--until 1] [--log <file>] [--dry-run] \
+//     --trusted-node <rpc> --node-trust operator-run|trusted \
+//     [--cross-check-url <rpc>]
+//
+//   --trusted-node / --node-trust   REQUIRED to replay (Chain-Data-Ingestion §4.9): the node a
+//                    replay reads state from, declared by configuration, and why it is
+//                    acceptable. `--url` must BE that node, or the follower refuses (exit 65)
+//                    before polling. `--dry-run` replays nothing and needs neither.
+//
+//   --cross-check-url  the INTERIM cross-check (Chain-Data-Ingestion §4.9), off by default: a
+//                    second, independent node every historic state read is also asked of.
+//                    On any difference, or if it cannot be asked, replaying stops for this
+//                    run (no row is written for the transaction in flight).
 //
 //   --until N        stop after N NEW replays land (default 1; 0 = never stop early)
 //   --until-complete-blocks N
@@ -90,6 +102,9 @@
 //                    a different and weaker thing. Counted over the whole snapshot, so
 //                    blocks captured by earlier sessions count toward it.
 //   --deadline-min   stop after this many minutes regardless (default 480 = 8h)
+//   --block-budget-s B   the time one block's replays may take together (default 3600)
+//   --replay-budget-s S  the time one replay may take (default 1200); past S + 120 s its
+//                    process group is stopped and the row is `runtime-budget-exceeded`
 //   --dry-run        watch and log, never replay and never write the snapshot
 //   --log <file>     append one JSON object per poll. Written even when nothing is caught,
 //                    because "caught nothing" is only an honest claim if the looking is on
@@ -97,11 +112,15 @@
 //                    about it vacuously true, so the LOG is the evidence, not the snapshot.
 
 import { mkdir, writeFile, readFile, rename } from 'node:fs/promises';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
+import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { existsSync } from 'node:fs';
 import { appendFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers }
+import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers,
+         parseReplayBudgetS, parseBlockBudgetS, BlockBudgets, blockBudgetSpent }
   from './lib/replay.mjs';
 import { assertRefusalsAreClosed, refuseBodyNotSoughtFromStore,
          chainPublishedNoPublicExecution } from './lib/refusal.mjs';
@@ -116,6 +135,8 @@ import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat, assertStatedFacts,
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { reconcileFinalized, windowCandidates } from './lib/finality.mjs';
+import { assertReplayNodeDeclared, nodeDeclarationFromArgv, replayNodeProvenance, publishableProvenance }
+  from './lib/node-trust.mjs';
 import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
   from './lib/aztec-network-config.mjs';
 
@@ -132,6 +153,12 @@ const label = arg('label', chain === 'aztec-testnet' ? 'Real Aztec testnet data'
   : 'Real Aztec mainnet data');
 const snapDir = resolve(arg('snapshot', `client/fixtures/chain/${chain}`));
 const runtime = arg('runtime');
+// The interim cross-check (Chain-Data-Ingestion §4.9): a second, independent node every
+// historic state read is also asked of. Off when empty.
+// Parsed strictly (lib/cross-check-url.mjs): any doubt refuses, exit 2, before anything runs.
+let crossCheckUrl = '';
+try { crossCheckUrl = crossCheckUrlFromArgv(argv, url); }
+catch (e) { console.error(`follow-chain: ${e.message}`); process.exit(e.exitCode ?? 2); }
 
 // ── WHERE A BODY COMES FROM WHEN THE NODE NO LONGER HAS ONE ────────────────────────
 //
@@ -186,6 +213,13 @@ const configRef = arg('config', PINNED_NETWORK_CONFIG);
 const allowStoreHosts = allowStoreHostsFromArgv(argv);
 const bodyStore = arg('body-store', '');
 const noBodyStore = flag('no-body-store');
+// A cross-check with no body store has no proxy to run in: refuse at once, before any request.
+if (crossCheckUrl && noBodyStore && !flag('dry-run')) {
+  console.error('follow-chain: refusing to replay: --cross-check-url was given with --no-body-store, so the body '
+    + 'proxy that performs the cross-check is not running and replays would be unchecked '
+    + '(Chain-Data-Ingestion §4.9)');
+  process.exit(2);
+}
 const replayRps = Math.max(1, Number(arg('replay-rps', 6)));
 const avm = arg('avm', process.env.AVM_WASM_PATH);
 const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH);
@@ -211,6 +245,36 @@ const compactThreshold = (() => {
   return String(raw);
 })();
 
+// ── `--replay-budget-s`, THE TIME A REPLAY MAY TAKE ───────────────────────────
+//
+// Forwarded to every replay as the runtime's `--budget-s`, and `run` stops the
+// driver's process group at budget + `REPLAY_KILL_GRACE_S`. Over it the row is
+// `runtime-budget-exceeded` (repairable), never a trace. Default 1200 s: see
+// `DEFAULT_REPLAY_BUDGET_S` in lib/replay.mjs for the 902 s measurement behind it.
+// Replays run one after another here, so without it one slow transaction holds
+// every transaction behind it.
+const replayBudgetS = (() => {
+  try {
+    return parseReplayBudgetS(arg('replay-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
+})();
+
+// ── `--block-budget-s`, THE TIME ONE BLOCK'S REPLAYS MAY TAKE TOGETHER ─────────
+//
+// Each replay's budget is its own or what is left of its block's, whichever is less, and a
+// transaction whose block's budget is spent before it starts is filed
+// `runtime-budget-exceeded` without a replay. Default 3600 s: `DEFAULT_BLOCK_BUDGET_S`.
+const blockBudgetS = (() => {
+  try {
+    return parseBlockBudgetS(arg('block-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
+})();
+const blockBudgets = new BlockBudgets(blockBudgetS);
+
 const nodeBin = arg('node', process.execPath);
 const intervalS = Number(arg('interval', 60));
 const deadlineMin = Number(arg('deadline-min', 480));
@@ -222,7 +286,10 @@ const logPath = arg('log', '');
 const dryRun = flag('dry-run');
 const backfillCap = Number(arg('backfill-cap', 400));
 
-const die = (m) => { console.error(`follow-chain: ${m}`); process.exit(2); };
+// A FUNCTION DECLARATION, SO IT IS HOISTED. It was `const die = (m) => ...` here, below the
+// argument parsing that calls it, so a bad `--compact-threshold` died with "ReferenceError: Cannot
+// access 'die' before initialization" instead of the sentence it was meant to print.
+function die(m) { console.error(`follow-chain: ${m}`); process.exit(2); }
 
 if (!dryRun) {
   if (!runtime) die('--runtime <path-to-aztec-avm-runtime> is required. This repository carries no AVM.');
@@ -231,6 +298,11 @@ if (!dryRun) {
   for (const [what, p] of [['runtime', runtime], ['avm', avm], ['ct-writer', ctWriter]]) {
     if (!existsSync(p)) die(`${what} path does not exist: ${p}`);
   }
+  // Every replay reads state from `url` and checks it against nothing else (§4.9): refuse,
+  // before any request, unless that node is the declared one.
+  try { assertReplayNodeDeclared({ url, ...nodeDeclarationFromArgv(argv) }); }
+  catch (e) { console.error(`follow-chain: ${e.message}`); process.exit(e.exitCode ?? 65); }
+  await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 }
 
 let rpcId = 0;
@@ -319,7 +391,11 @@ async function loadSnapshot() {
     // §5.3: who recorded this and in what schema, and how the prestate was obtained.
     // These were `const`s in the READER until they moved here, which is where they were
     // always facts — every published trace address is derived from the first two.
-    provenance: { kind: 'live-capture', chain, label, endpoint: url,
+    // NO `endpoint`: the node URL is never published (it rode into snapshot.json, the chain
+    // summary and the R2 observation record). The replay node is published as {kind, label}.
+    provenance: { kind: 'live-capture', chain, label,
+                  // §4.9: the node replays read state from, and why it is acceptable.
+                  ...(dryRun ? {} : { replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) }),
                   recorder: { ...RECORDER }, prestateStrategy: PRESTATE_STRATEGY },
     captures: [],
     window: null,
@@ -333,6 +409,7 @@ async function loadSnapshot() {
  *  half-written committed fixture would be a corrupt data plane rather than a missed
  *  capture. */
 async function saveSnapshot(s) {
+  assertPublishableProvenance(s, 'tools/chain/follow-chain.mjs'); // §4.9, the write-time gate
   // ING-3's GATE, and it is here rather than in `recount` on purpose: this is the moment
   // the claim becomes a committed file. `assertRefusalsAreClosed` throws
   // `UnexplainedAbsence` naming every transaction that is untraced with no reason from the
@@ -454,7 +531,7 @@ async function main() {
       try {
         proxy = await startBodyProxy({
           upstreamUrl: url, runtime, storeBase: base, storeBasePath: basePath,
-          bodyDir: join(snapDir, 'bodies'), rps: replayRps,
+          bodyDir: join(snapDir, 'bodies'), rps: replayRps, crossCheckUrl,
           log: (m) => log({ event: 'body-proxy', message: m }),
         });
         replayUrl = proxy.url;
@@ -475,6 +552,15 @@ async function main() {
   } else if (!noBodyStore && !dryRun && !runtime) {
     log({ event: 'body-store', state: 'not-applicable',
           reason: 'no --runtime, so nothing is replayed and no body is needed' });
+  }
+
+  // THE CROSS-CHECK FAILS CLOSED. It lives in the body proxy; a run that asked for it and has
+  // no proxy (it would not start, or --no-body-store) would replay unchecked, so it refuses.
+  if (crossCheckUrl && !dryRun && !proxy) {
+    console.error('follow-chain: refusing to replay: --cross-check-url was given but the body proxy that '
+      + 'performs the cross-check is not running (it did not start, or --no-body-store), so replays would be '
+      + 'unchecked (Chain-Data-Ingestion §4.9)');
+    process.exit(2);
   }
 
   const startedAt = Date.now();
@@ -599,6 +685,16 @@ async function main() {
 
     // ── 2. take one, and ASK whether its body is still there ────────────────────────
     for (const c of replayable) {
+      // THE CROSS-CHECK STOPPED REPLAYING FOR THIS RUN. Two nodes disagreed (or the second
+      // could not be asked), so no answer either gives is trusted until a person looks.
+      // Observation continues; a later run replays what this one did not.
+      if (proxy && (proxy.crossCheckMismatched || proxy.crossCheckUnreachable)) {
+        log({ event: 'cross-check-stop', tx: c.txHash,
+              state: proxy.crossCheckMismatched ? 'mismatch' : 'unreachable',
+              first: proxy.stats.crossCheck.firstMismatch,
+              consequence: 'not replayed this run; no row written for it' });
+        continue;
+      }
       const byHash = await rpc('node_getTxByHash', [c.txHash]);
       const bodyRetained = !!byHash && !byHash.__err;
       let bodySource = 'node';
@@ -686,19 +782,41 @@ async function main() {
                 consequence: 'replayed; its outcome is whatever the driver does' });
         }
       }
+      // THE BLOCK'S BUDGET (`--block-budget-s`): this replay gets its own budget or what is
+      // left of its block's, whichever is less, and none at all once the block's is spent.
+      const txBudgetS = publicCalls === 0 ? 0 : blockBudgets.budgetFor(c.blockNumber, replayBudgetS);
+      const replayStarted = Date.now();
       const decided = publicCalls === 0
         ? { replayed: false, publicCalls: 0,
             ...chainPublishedNoPublicExecution({ blockNumber: c.blockNumber }) }
+        : txBudgetS === 0
+        ? blockBudgetSpent(c.blockNumber, blockBudgetS)
         : await replayTransaction({
             // THROUGH THE PROXY when one is up: it answers `getTxByHash` from the file store
             // and forwards everything else, so a body the node has pruned is transparent to
             // the driver — and the proxy is also the one choke point pacing the endpoint,
             // which `aztec-testnet.drpc.org` makes necessary at 12 req/s sustained.
             nodeBin, runtime, url: replayUrl, txHash: c.txHash,
+            // the store's answer for this key, when this run asked it: what decides whether a
+            // runtime SettledTransactionNotFound is body-unavailable or not-attempted
+            storeOutcome: storeOutcome ?? undefined,
             ctPath: join(snapDir, ctRel), ctRelative: ctRel,
             sourcesPath: join(snapDir, srcRel), sourcesRelative: srcRel,
-            avm, ctWriter, compactThreshold,
+            avm, ctWriter, compactThreshold, budgetS: txBudgetS,
           });
+      // THE BLOCK'S TIME IS SPENT FIRST, before anything below can `continue`: a replay discarded
+      // for a cross-check disagreement still ran, and its time counts against its block's budget.
+      if (publicCalls !== 0 && txBudgetS !== 0) blockBudgets.spend(c.blockNumber, Date.now() - replayStarted);
+      // A disagreement that arrived DURING this replay is not this transaction's outcome:
+      // the proxy refused a call, and the driver's death on it says nothing about the
+      // transaction. Write no row; the loop head above stops further replays this run.
+      if (proxy && (proxy.crossCheckMismatched || proxy.crossCheckUnreachable)) {
+        log({ event: 'cross-check-stop', tx: c.txHash,
+              state: proxy.crossCheckMismatched ? 'mismatch' : 'unreachable',
+              first: proxy.stats.crossCheck.firstMismatch,
+              consequence: 'the replay in flight is discarded; no row written for it' });
+        continue;
+      }
 
       const row = {
         txHash: c.txHash,
@@ -734,6 +852,8 @@ async function main() {
         // `recorderVersion` from this field first for exactly that reason — grep
         // `recordedBy` there for the full fallback chain.
         recordedBy: runtimeCommit,
+        // PER ROW (§4.9): the node this row was replayed against, as {kind, label}, never a URL.
+        replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }),
         ...decided,
       };
       snap.transactions.push(row);
@@ -753,10 +873,13 @@ async function main() {
       // captured by the one-shot scan, whose `capturedAt` is the earliest moment this
       // chain was looked at and is the honest lower bound for "captured over".
       const priorCapturedAt = snap.provenance?.capturedAt;
+      // The grown snapshot's provenance is PUBLISHABLE: an `endpoint` an earlier build wrote
+      // is dropped here, and this run's replay node is stated as {kind, label}.
       snap.provenance = {
-        ...snap.provenance,
+        ...publishableProvenance(snap.provenance),
         kind: 'live-capture',
-        chain, label, endpoint: url,
+        chain, label,
+        ...(dryRun ? {} : { replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) }),
         capturedAt,
         firstCapturedAt: snap.provenance?.firstCapturedAt ?? priorCapturedAt ?? capturedAt,
         // §5.3's two, RESTATED ON THE GROW PATH and not only on the start path.

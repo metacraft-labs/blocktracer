@@ -4867,7 +4867,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       #
       # Reproduced 2026-09-12 against the snapshot the real follower wrote
       # against Aztec MAINNET (`blocktracer-follow-chain`, node 5.2.0, 403
-      # blocks, `/build/bt-ingest/accidental-400block`):
+      # blocks, `<build-dir>/bt-ingest/accidental-400block`):
       #
       #     blocktracer-chain-ingest --snapshot … --out …
       #     { "ok": false, "error": "key not found: l1ChainId",
@@ -4896,7 +4896,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # turns absence into an explicit JSON `null`, which is the honest answer:
       # the capture did not record it. The safe-subscript idiom itself is the
       # file's own — `prov{"label"}`, `prov{"runtimeCommit"}`, `snap{"format"}`.
-      "endpoint": provOrNull("endpoint"),
+      # NO "endpoint": the node URL is never published (Chain-Data-Ingestion §4.9); a capture
+      # may still carry one, and it stops here. The node is published as `replayNode` on rows.
       "capturedAt": provOrNull("capturedAt"),
       "nodeVersion": provOrNull("nodeVersion"),
       "l1ChainId": provOrNull("l1ChainId"),

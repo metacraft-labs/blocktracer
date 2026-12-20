@@ -1,0 +1,5 @@
+{
+  "format": "blocktracer/runtime-capabilities@1",
+  "_comment": "REVIEWED, per runtime commit: what a pinned aztec-avm-runtime can do that a gated re-decide selection needs (tools/chain/lib/redecided-set.mjs SELECTION_NEEDS). EMPTY: no released runtime seeds L1-to-L2 messages yet, so the l1-to-l2 selections leave their rows pending. An entry is {commit, capabilities: [...], reviewedIn}.",
+  "runtimes": []
+}

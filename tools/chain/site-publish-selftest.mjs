@@ -74,7 +74,9 @@ const follower = {
     { txHash: NFIB, blockNumber: 11, txIndexInBlock: 1, revertCode: 0, outcome:
       'not-first-in-block', refusalReason: 'not-first-in-block', reason: 'index 1' },
     { txHash: STORE_REFUSED, blockNumber: 12, txIndexInBlock: 0, revertCode: 0,
-      outcome: 'refused', refusalReason: 'l1-to-l2-message-unseedable', reason: 'r',
+      // a member NO re-decided set may replace (l1-to-l2-message-unseedable became replaceable
+      // by its gated selections, so this row names one that is still not)
+      outcome: 'refused', refusalReason: 'artifact-unresolvable', reason: 'r',
       refusal: 'Nope', detail: 'derived from the store body', bodySource: 'store' },
     { txHash: RR, blockNumber: 13, txIndexInBlock: 0, revertCode: 0, outcome: 'refused',
       refusalReason: 'runtime-refused', reason: 'Error', refusal: 'Error',
@@ -105,7 +107,7 @@ test('L2 — the delta publishes every trace, node, store and unlabelled, with i
        && !('refusalReason' in r && r.refusalReason));
   }
   ck('a store-sourced refusal is published as the follower recorded it',
-     row(STORE_REFUSED).refusalReason === 'l1-to-l2-message-unseedable'
+     row(STORE_REFUSED).refusalReason === 'artifact-unresolvable'
      && row(STORE_REFUSED).detail === 'derived from the store body');
   ck('no row anywhere is withheld-no-terms, and the manifest withholds nothing',
      !d.snapshot.transactions.some((t) => t.refusalReason === 'withheld-no-terms')
@@ -944,12 +946,12 @@ const MUTANTS = [
    'lib/redecided-set.mjs', '      && GENERIC_ERROR_CLASSES.includes(t.refusal),', ','],
   // L6 (Chain-Data-Ingestion §6.2 ⑤ and ⑥, as amended; Data-Contract §5.2a).
   ['L6: a follower `not-first-in-block` row is not replaceable',
-   'lib/redecided-set.mjs', "  follower: Object.freeze(['runtime-refused', 'not-first-in-block']),",
-   "  follower: Object.freeze(['runtime-refused']),"],
+   'lib/redecided-set.mjs', "  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block',\n    'not-attempted', 'l1-to-l2-message-unseedable']),",
+   "  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded',\n    'not-attempted', 'l1-to-l2-message-unseedable']),"],
   ['L6: a history `not-first-in-block` row is not replaceable',
    'lib/redecided-set.mjs',
-   "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'not-first-in-block']),",
-   "  history: Object.freeze(['not-attempted', 'withheld-no-terms']),"],
+   "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',\n    'not-first-in-block', 'l1-to-l2-message-unseedable']),",
+   "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',\n    'l1-to-l2-message-unseedable']),"],
   ['L6: the delta stamps the follower\'s `@4` over joined rows it prohibits',
    'site-publish.mjs', '    format: joinedFormat,', '    format: followerFormat,'],
   ['L6: the history backfill seals an index > 0 row `not-first-in-block` again',

@@ -586,7 +586,7 @@ jobs:
       # They are all offline and toolchain-free, which is why they belong in
       # THIS job rather than behind the Nix runner.
       - name: Does the replay verdict rule bite? (which outcome a driver run is)
-        # 122 assertions over fourteen cases of recorded driver output. The three
+        # 167 assertions over nineteen cases of recorded driver output. The three
         # that have already
         # cost something are pinned as fixtures: a non-zero exit that is a
         # divergence and not a refusal, a refusal whose name was `unknown`
@@ -667,7 +667,7 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 309 assertions, and the reason it is offline is the reason it
+        # ING-3, 333 assertions, and the reason it is offline is the reason it
         # exists. A 400-block mainnet backfill exited 0 reporting "0 divergent,
         # 0 refused" and a sample of 61 mainnet transactions were all at index
         # 0 — so the refusal path has NEVER FIRED in a real run and every
@@ -1090,7 +1090,7 @@ jobs:
         run: node tools/chain/eth-regen-check-selftest.mjs
 
       - name: Are a Flow transaction's three roles and fee vector published as the chain states them?
-        # 11 assertions, offline and needing only node: the committed block listing and
+        # 13 assertions, offline and needing only node: the committed block listing and
         # transcript under fixtures/chain-inputs/flow-mainnet/ are read off disk. Each
         # arm runs beside its control -- distinct payer, proposer and authorizers against
         # one account in every role, a FeesDeducted event against none -- so a function
@@ -1124,12 +1124,12 @@ jobs:
         run: node tools/chain/era-analysis-selftest.mjs
 
       - name: Does the Sui producer state its chain's facts and refuse a broken window?
-        # 237 assertions, offline, needing node and git. Thirteen are skipped by name where a host
+        # 244 assertions, offline, needing node and git. Fourteen are skipped by name where a host
         # cannot run them, and still counted: the two that bind 127.0.0.2 (macOS), the five that
-        # make the compiler's bubblewrap sandbox for real, and the six that make the fetch
+        # make the compiler's bubblewrap sandbox for real, and the seven that make the fetch
         # clients' sandbox for real and drive them through the egress proxy, which need Linux,
         # user namespaces, SUI_SANDBOX_BWRAP (the flake's dev shells set it) and a node from the
-        # Nix store (and, for two of the six, a git from the Nix store). This runner has no Nix
+        # Nix store (and, for two of the seven, a git from the Nix store). This runner has no Nix
         # shell, so they report NOT MEASURED here; the `debug-route` job runs the same suite in
         # `.#ci` and fails if they are not measured there.
         #
@@ -4085,7 +4085,7 @@ jobs:
             --runtime "${CHAIN_RUNTIME}" --stale-runtime "${histo}"
 
       - name: The historic-replay seam's own suite, against the runtime this job built
-        # 32 assertions, offline: the transaction file store and the node are two
+        # 39 assertions, offline: the transaction file store and the node are two
         # `http.Server`s the suite starts itself, and the subject body is built
         # from the runtime's own committed fixture.
         #

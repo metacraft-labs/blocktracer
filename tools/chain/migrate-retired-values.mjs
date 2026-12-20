@@ -33,6 +33,7 @@
 // Dry by default. `--check` exits 1 when any file would change, for a gate; `--write` writes.
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join, dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SNAPSHOT_FORMAT, STATED_FACTS_FORMAT, assertReadableSnapshotFormat, retiredRows,
@@ -100,6 +101,10 @@ for (const dir of targets) {
   assertWritableSnapshot({ ...snap, format: SNAPSHOT_FORMAT }, p);
   wouldChange++;
   say(`${rel}: ${STATED_FACTS_FORMAT} -> ${SNAPSHOT_FORMAT} — no row carries a retired value`);
+  // §4.9, the write-time gate, over the PARSED result: this tool rewrites one token of the
+  // text in place, so the two legacy members the gate would drop stay as they were; anything
+  // else URL-ish is refused.
+  assertPublishableProvenance(JSON.parse(text), 'tools/chain/migrate-retired-values.mjs');
   if (write) {
     writeFileSync(p, text.replace(`"format": ${quoted}`,
                                   `"format": ${JSON.stringify(SNAPSHOT_FORMAT)}`));
