@@ -102,6 +102,7 @@
 //                    about it vacuously true, so the LOG is the evidence, not the snapshot.
 
 import { mkdir, writeFile, readFile, rename } from 'node:fs/promises';
+import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { existsSync } from 'node:fs';
 import { appendFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -139,7 +140,10 @@ const snapDir = resolve(arg('snapshot', `client/fixtures/chain/${chain}`));
 const runtime = arg('runtime');
 // The interim cross-check (Chain-Data-Ingestion §4.9): a second, independent node every
 // historic state read is also asked of. Off when empty.
-const crossCheckUrl = arg('cross-check-url', '');
+// Parsed strictly (lib/cross-check-url.mjs): any doubt refuses, exit 2, before anything runs.
+let crossCheckUrl = '';
+try { crossCheckUrl = crossCheckUrlFromArgv(argv, url); }
+catch (e) { console.error(`follow-chain: ${e.message}`); process.exit(e.exitCode ?? 2); }
 
 // ── WHERE A BODY COMES FROM WHEN THE NODE NO LONGER HAS ONE ────────────────────────
 //
@@ -194,6 +198,13 @@ const configRef = arg('config', PINNED_NETWORK_CONFIG);
 const allowStoreHosts = allowStoreHostsFromArgv(argv);
 const bodyStore = arg('body-store', '');
 const noBodyStore = flag('no-body-store');
+// A cross-check with no body store has no proxy to run in: refuse at once, before any request.
+if (crossCheckUrl && noBodyStore && !flag('dry-run')) {
+  console.error('follow-chain: refusing to replay: --cross-check-url was given with --no-body-store, so the body '
+    + 'proxy that performs the cross-check is not running and replays would be unchecked '
+    + '(Chain-Data-Ingestion §4.9)');
+  process.exit(2);
+}
 const replayRps = Math.max(1, Number(arg('replay-rps', 6)));
 const avm = arg('avm', process.env.AVM_WASM_PATH);
 const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH);
@@ -483,6 +494,15 @@ async function main() {
   } else if (!noBodyStore && !dryRun && !runtime) {
     log({ event: 'body-store', state: 'not-applicable',
           reason: 'no --runtime, so nothing is replayed and no body is needed' });
+  }
+
+  // THE CROSS-CHECK FAILS CLOSED. It lives in the body proxy; a run that asked for it and has
+  // no proxy (it would not start, or --no-body-store) would replay unchecked, so it refuses.
+  if (crossCheckUrl && !dryRun && !proxy) {
+    console.error('follow-chain: refusing to replay: --cross-check-url was given but the body proxy that '
+      + 'performs the cross-check is not running (it did not start, or --no-body-store), so replays would be '
+      + 'unchecked (Chain-Data-Ingestion §4.9)');
+    process.exit(2);
   }
 
   const startedAt = Date.now();

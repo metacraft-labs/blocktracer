@@ -103,12 +103,27 @@ const CACHEABLE = new Set([
  *  named height cannot legitimately differ between honest nodes. `aztec_getNodeInfo` is NOT
  *  compared, since its version and ENR differ between honest nodes by design. */
 export const CROSS_CHECKED = Object.freeze(new Set([
+  'aztec_getBlock',
   'aztec_getBlockData',
   'aztec_getContract',
   'aztec_getContractClass',
   'aztec_getTxEffect',
+  'aztec_getTxsByHash',
   'aztec_getPublicDataWitness',
+  'aztec_getNoteHashMembershipWitness',
   'aztec_getNullifierMembershipWitness',
+  'aztec_getLowNullifierMembershipWitness',
+  'aztec_getL1ToL2MessageMembershipWitness',
+]));
+
+/** AN ALLOW-LIST, NOT A DENY-LIST. While cross-checking, a forwarded method is either compared
+ *  (CROSS_CHECKED) or one of these, whose answers legitimately differ between honest nodes and
+ *  are not state a replay executes against: node info (checked once at start instead: same
+ *  L1 chain, rollup version and rollup address) and the tip number. Any other method is
+ *  refused by name, so a runtime that starts asking something new cannot do so unchecked. */
+export const CROSS_CHECK_UNCOMPARED = Object.freeze(new Set([
+  'aztec_getNodeInfo',
+  'aztec_getBlockNumber',
 ]));
 
 /** One spelling per JSON value: object keys sorted, recursively, so two honest nodes that
@@ -231,7 +246,7 @@ export const PROXY_KEEP_ALIVE_MS = 75_000;
 export async function startBodyProxy({
   upstreamUrl, runtime, storeBase, storeBasePath, bodyDir = '',
   rps = 6, attempts = 6, storeAttempts = 4, storeTimeoutMs = 30_000, log = () => {},
-  crossCheckUrl = '',
+  crossCheckUrl = '', fetchTimeoutMs = 30_000,
 }) {
   const { Tx, jsonStringify } = await loadAztec(runtime);
   if (bodyDir) mkdirSync(bodyDir, { recursive: true });
@@ -264,10 +279,15 @@ export async function startBodyProxy({
     // a node that disagrees with an independent one is not to be trusted for the rest of it,
     // and a second node that cannot be asked leaves the answer unchecked.
     crossCheck: { url: crossCheckUrl || null, batches: 0, calls: 0, compared: 0,
-                  mismatches: 0, firstMismatch: null, mismatched: false, unreachable: false },
+                  mismatches: 0, firstMismatch: null, mismatched: false, unreachable: false,
+                  refusedMethods: [] },
   };
 
   const answers = new Map();      // `${method} ${JSON.stringify(params)}` -> result
+
+  // THE SECOND NODE IS ON THE SAME NETWORK, checked before anything is served: the same L1
+  // chain, rollup version and rollup address. A second node on another network would agree on
+  // nothing and stop every run; one on a forked deployment could agree on the wrong chain.
   const bodies = new Map();       // bare hash -> { outcome, json|null }
   const inflight = new Map();     // bare hash -> Promise, so one hash is fetched once
 
@@ -499,6 +519,7 @@ export async function startBodyProxy({
       let retryAfterMs = 0;
       try {
         const r = await fetch(target, {
+          signal: AbortSignal.timeout(fetchTimeoutMs),
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(requests),
@@ -571,6 +592,26 @@ export async function startBodyProxy({
 
   // ── the server ───────────────────────────────────────────────────────────────────────
 
+  if (crossCheckUrl) {
+    const info = async (target) => {
+      const got = await postUpstream([{ jsonrpc: '2.0', id: 1, method: 'aztec_getNodeInfo', params: [] }], target);
+      const a = Array.isArray(got.response) ? got.response[0] : got.response;
+      return a?.result ?? null;
+    };
+    const [p, c] = [await info(upstreamUrl), await info(crossCheckUrl)];
+    if (!p || !c) {
+      throw new Error(`body-proxy: cross-check refused at start: ${!p ? upstreamUrl : crossCheckUrl} did not answer node_getNodeInfo`);
+    }
+    const id = (x) => [String(x.l1ChainId), String(x.rollupVersion),
+      String(x.l1ContractAddresses?.rollupAddress ?? '').toLowerCase()];
+    const [ip, ic] = [id(p), id(c)];
+    if (ip.join() !== ic.join() || ip.includes('') || ip.includes('undefined')) {
+      throw new Error(`body-proxy: cross-check refused at start: the two nodes are not on one network `
+        + `(l1ChainId/rollupVersion/rollupAddress ${ip.join('/')} vs ${ic.join('/')})`);
+    }
+    log(`cross-check: ${crossCheckUrl} is on the same network (l1ChainId ${ip[0]}, rollupVersion ${ip[1]})`);
+  }
+
   const server = createServer((req, res) => {
     let raw = '';
     req.on('data', (d) => { raw += d; });
@@ -608,6 +649,21 @@ export async function startBodyProxy({
           out[i] = { jsonrpc: '2.0', id: rq.id, result: answers.get(key) };
           continue;
         }
+        if (crossCheckUrl && !CROSS_CHECKED.has(rq?.method) && !CROSS_CHECK_UNCOMPARED.has(rq?.method)) {
+          // Not on the allow-list: answering it would be an answer nobody checked.
+          stats.crossCheck.unreachable = true;
+          stats.crossCheck.refusedMethods.push(String(rq?.method));
+          out[i] = { jsonrpc: '2.0', id: rq?.id ?? null, error: { code: -32601,
+            message: `proxy: ${rq?.method} is not on the cross-check allow-list, so it is refused while cross-checking` } };
+          continue;
+        }
+        if (crossCheckUrl && forward.some((f) => JSON.stringify(f.id) === JSON.stringify(rq?.id))) {
+          // Two requests with one id cannot be told apart in the answers: refuse the later one.
+          out[i] = { jsonrpc: '2.0', id: rq?.id ?? null, error: { code: -32600,
+            message: 'proxy: duplicate request id in one batch, refused while cross-checking' } };
+          stats.crossCheck.unreachable = true;
+          continue;
+        }
         if (CACHEABLE.has(rq?.method)) stats.cacheMisses++;
         forward.push(rq);
         forwardAt.push(i);
@@ -627,21 +683,30 @@ export async function startBodyProxy({
         } else {
           headers = got.headers;
           const list = Array.isArray(got.response) ? got.response : [got.response];
+          // ANSWERS ARE MATCHED BY REQUEST ID, never by position: a node may legally reorder a
+          // batch, and a positional match would compare (or serve) one call's answer as another's.
+          const byId = (arr) => {
+            const m = new Map();
+            for (const a of Array.isArray(arr) ? arr : [arr]) if (a && a.id !== undefined) m.set(JSON.stringify(a.id), a);
+            return m;
+          };
+          const primary = byId(list);
           // THE CROSS-CHECK, when on: the CROSS_CHECKED calls of this batch are asked of the
           // second node too, and an answer is used (and cached) only when both agree.
-          const disagrees = new Set();
+          const disagrees = new Map();     // k -> refusal message
           const checkAt = crossCheckUrl
             ? [...forward.keys()].filter((k) => CROSS_CHECKED.has(forward[k].method)) : [];
           if (checkAt.length > 0) {
             const second = await postUpstream(checkAt.map((k) => forward[k]), crossCheckUrl);
-            const slist = second.throttled || second.transport || second.exhausted ? null
-              : (Array.isArray(second.response) ? second.response : [second.response]);
-            for (const [j, k] of checkAt.entries()) {
-              const a = list[k];
-              const b = slist?.[j];
-              if (!slist || !b) {
+            const secondById = second.throttled || second.transport || second.exhausted ? null
+              : byId(second.response);
+            for (const k of checkAt) {
+              const key = JSON.stringify(forward[k].id);
+              const a = primary.get(key);
+              const b = secondById?.get(key);
+              if (!b) {
                 stats.crossCheck.unreachable = true;
-                disagrees.add(k);
+                disagrees.set(k, `proxy: cross-check node could not be asked for ${forward[k].method}`);
                 continue;
               }
               stats.crossCheck.compared++;
@@ -654,7 +719,7 @@ export async function startBodyProxy({
                 stats.crossCheck.firstMismatch ??= {
                   method: forward[k].method, params: forward[k].params ?? [], at: new Date().toISOString(),
                 };
-                disagrees.add(k);
+                disagrees.set(k, `proxy: cross-check mismatch on ${forward[k].method}: two nodes answered differently`);
                 log(`cross-check MISMATCH: ${forward[k].method} ${JSON.stringify(forward[k].params ?? [])}`
                   + ` answered differently by ${upstreamUrl} and ${crossCheckUrl} — stopping`);
               }
@@ -662,12 +727,9 @@ export async function startBodyProxy({
           }
           for (const [k, at] of forwardAt.entries()) {
             const answer = disagrees.has(k)
-              ? { jsonrpc: '2.0', id: forward[k].id, error: { code: -32000, message:
-                  stats.crossCheck.mismatched && !stats.crossCheck.unreachable
-                    ? `proxy: cross-check mismatch on ${forward[k].method}: two nodes answered differently`
-                    : `proxy: cross-check node could not be asked for ${forward[k].method}` } }
-              : (list[k] ?? { jsonrpc: '2.0', id: forward[k].id,
-                  error: { code: -32000, message: 'proxy: upstream returned a short batch' } });
+              ? { jsonrpc: '2.0', id: forward[k].id, error: { code: -32000, message: disagrees.get(k) } }
+              : (primary.get(JSON.stringify(forward[k].id)) ?? { jsonrpc: '2.0', id: forward[k].id,
+                  error: { code: -32000, message: 'proxy: upstream returned no answer for this request id' } });
             out[at] = answer;
             if (CACHEABLE.has(forward[k].method) && !disagrees.has(k)
                 && Object.prototype.hasOwnProperty.call(answer, 'result')) {

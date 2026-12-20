@@ -118,6 +118,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, statSync,
          linkSync, copyFileSync } from 'node:fs';
+import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { join, resolve, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -209,7 +210,10 @@ const doReplay = flag('replay');
 const runtime = arg('runtime', '');
 // The interim cross-check (Chain-Data-Ingestion §4.9): a second, independent node every
 // historic state read is also asked of. Off when empty.
-const crossCheckUrl = arg('cross-check-url', '');
+// Parsed strictly (lib/cross-check-url.mjs): any doubt refuses, exit 2, before anything runs.
+let crossCheckUrl = '';
+try { crossCheckUrl = crossCheckUrlFromArgv(argv, url); }
+catch (e) { console.error(`ingest-range: ${e.message}`); process.exit(e.exitCode ?? 2); }
 const nodeBin = arg('node', process.execPath);
 const avm = arg('avm', process.env.AVM_WASM_PATH ?? '');
 const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH ?? '');
@@ -831,11 +835,18 @@ async function openReplaySession() {
     return { ok: false, problems: [e.message] };
   }
 
-  const proxy = await startBodyProxy({
+  let proxy;
+  try {
+  proxy = await startBodyProxy({
     upstreamUrl: url, runtime, storeBase: base, storeBasePath: basePath,
     bodyDir, rps: replayRps, storeAttempts, storeTimeoutMs, crossCheckUrl,
     log: (m) => say(`proxy: ${m}`),
   });
+  } catch (e) {
+    // A cross-check that will not start (another network, an unreachable second node) is a
+    // refusal of the session, never a silent fall-back to an unchecked replay.
+    return { ok: false, problems: [e.message] };
+  }
 
   // A PACKAGED runtime has no `.git`; it stamps its pinned revision in `.runtime-commit`,
   // which `follow-chain.mjs` already falls back to. Without the same fallback every row a
