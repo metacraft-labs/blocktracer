@@ -681,7 +681,7 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 309 assertions plus one per suite in `refusal-selftest.mjs`'s
+        # ING-3, 312 assertions plus one per suite in `refusal-selftest.mjs`'s
         # chain-selftest registry (that registry arm reads one count per suite),
         # so registering a suite does not edit this line. The reason it is
         # offline is the reason it exists. A 400-block mainnet backfill exited 0
@@ -1427,7 +1427,7 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 170 arms, host-independent: a stub node and body store on loopback, no network.
+        # 177 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed

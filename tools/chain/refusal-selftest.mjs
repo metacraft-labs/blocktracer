@@ -2253,9 +2253,43 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
        + 'history-l1-to-l2-pending (history): no generic-error, history-undecided or other overlap',
        JSON.stringify(sidePick('follower')) === '["l1-to-l2-pending"]'
        && JSON.stringify(sidePick('history')) === '["history-l1-to-l2-pending"]');
-    const committed = JSON.parse(readFileSync(new URL('./runtime-capabilities.json', import.meta.url), 'utf8'));
-    ck('the committed runtime-capabilities.json lists NO runtime: no released runtime seeds L1-to-L2 messages',
-       committed.format === 'blocktracer/runtime-capabilities@1' && committed.runtimes.length === 0);
+    const capsUrl = new URL('./runtime-capabilities.json', import.meta.url);
+    const committed = JSON.parse(readFileSync(capsUrl, 'utf8'));
+    // THE ONE REVIEWED SEEDING RUNTIME: aztec-avm-runtime fee706d7, the first commit that seeds
+    // L1-to-L2 messages, with the module it needs recorded beside it.
+    const SEEDING = 'fee706d780b464c863e584c02a7787ba4c466ac3';
+    const PREVIOUS_PIN = '53aa86d8';
+    ck('the committed runtime-capabilities.json lists exactly fee706d7, with l1-to-l2-seeding, a review '
+       + 'and the module it needs (avm-wasm-ce867cfb)',
+       committed.format === 'blocktracer/runtime-capabilities@1' && committed.runtimes.length === 1
+       && committed.runtimes[0].commit === SEEDING
+       && JSON.stringify(committed.runtimes[0].capabilities) === '["l1-to-l2-seeding"]'
+       && typeof committed.runtimes[0].reviewedIn === 'string' && committed.runtimes[0].reviewedIn.length > 20
+       && committed.runtimes[0].module?.sha256 === 'ce867cfb8d6439dae8805dfaf027bdf841a4a3b4921418f255e9013fc307f123');
+    ck('the committed file opens both l1-to-l2 selections for fee706d7, and for the runtime flake.lock pins',
+       selectionGateProblem('l1-to-l2-pending', SEEDING) === ''
+       && selectionGateProblem('history-l1-to-l2-pending', SEEDING) === ''
+       && selectionGateProblem('l1-to-l2-pending',
+         JSON.parse(readFileSync(new URL('../../flake.lock', import.meta.url), 'utf8')).nodes['aztec-avm-runtime'].locked.rev) === '');
+    ck('…and keeps them closed for the previous pin (53aa86d8, no seeding) and for an abbreviated commit',
+       /stay pending/.test(selectionGateProblem('l1-to-l2-pending', PREVIOUS_PIN))
+       && /stay pending/.test(selectionGateProblem('history-l1-to-l2-pending', PREVIOUS_PIN))
+       && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING.slice(0, 8))));
+    {
+      // MUTATIONS of the committed entry, each in a scratch copy: the gate must close for fee706d7.
+      const mdir = await mkdtemp(join(tmpdir(), 'l1caps-'));
+      const doctored = async (edit) => {
+        const d = JSON.parse(JSON.stringify(committed)); edit(d.runtimes[0]);
+        const p = join(mdir, `caps-${Math.random()}.json`); await writeFile(p, JSON.stringify(d)); return p;
+      };
+      const commitMoved = await doctored((e) => { e.commit = `${SEEDING.slice(0, -1)}0`; });
+      const capDropped = await doctored((e) => { e.capabilities = []; });
+      bite('mutation: the entry with its commit changed by one digit, or with the capability dropped, '
+         + 'closes the gate for fee706d7',
+         /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING, commitMoved))
+         && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING, capDropped)));
+      await rm(mdir, { recursive: true, force: true });
+    }
     ck('the gate keeps the rows pending on an unlisted runtime, for both l1-to-l2 selections, and '
        + 'leaves ungated selections alone',
        /stay pending/.test(selectionGateProblem('l1-to-l2-pending', 'cafe1234'))
@@ -2835,7 +2869,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
  *  count), so the expected total is this base plus the registry's length, and registering
  *  a suite moves neither this figure nor its CI step's comment. Bump this only when an
  *  arm is added or removed here; the registry reads it as this suite's declared count. */
-const BASE_ARMS = 309;
+const BASE_ARMS = 312;
 expectCount(BASE_ARMS + registeredSuites);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
