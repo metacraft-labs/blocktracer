@@ -1828,6 +1828,46 @@ console.error('\n§11 — the committed reading, and the ratchet H-SOURCE-ABSENT
          && cv.problems[0].startsWith(`finding ${f0.check} ${findingSubject(f0)}:`));
   }
   {
+    // EVERY IDENTITY FIELD THAT TELLS TWO LIVE FINDINGS APART MUST STAY IN THE KEY. The arm
+    // above removes a finding whose subject is unique on any one of its fields, so dropping a
+    // field from the key left it green — and `H-SOURCE-ABSENT chain=aztec-testnet` fires in
+    // three trees, told apart by `path` alone. So for each field, find two findings of one
+    // check that differ in THAT field and in no other, remove one, and require it be named.
+    //
+    // The field list is written out here rather than read from `FINDING_SUBJECT_FIELDS`: read
+    // from there, a field dropped from the key would also drop out of this arm.
+    const IDENTITY = ['path', 'chain', 'txHash', 'container', 'consumer',
+                      'declaredSchemaVersion', 'axis', 'member', 'figure'];
+    const val = (f, k) => JSON.stringify(f?.[k] ?? null);
+    const pairs = new Map();   // field → [kept, removed]
+    for (let i = 0; i < live.findings.length; i++) {
+      for (let j = i + 1; j < live.findings.length; j++) {
+        const a = live.findings[i], b = live.findings[j];
+        if (a.check !== b.check) continue;
+        const differ = IDENTITY.filter((k) => val(a, k) !== val(b, k));
+        if (differ.length === 1 && !pairs.has(differ[0])) pairs.set(differ[0], [a, b]);
+      }
+    }
+    ck(`premise: two live findings of one check differ in \`path\` alone, so the corpus can `
+       + `show a key that dropped it — distinguishing fields here: `
+       + `[${[...pairs.keys()].join(', ') || 'none'}]`, pairs.has('path'));
+    const missed = [];
+    for (const [k, [, gone]] of pairs) {
+      const r = selfReading();
+      r.findings = r.findings.filter((f) => !(f.check === gone.check
+        && IDENTITY.every((x) => val(f, x) === val(gone, x))));
+      const cv = compareToReading(live, r, REG);
+      if (!(!cv.ok && cv.problems.length === 1
+            && cv.problems[0].startsWith(`finding ${gone.check} ${findingSubject(gone)}:`))) {
+        missed.push(`${k} (${gone.check} ${findingSubject(gone)})`);
+      }
+    }
+    bite(`a reading missing one of two findings that differ in a single identity field FAILS, `
+       + `naming exactly it, for every such field — [${[...pairs.keys()].join(', ')}]`
+       + (missed.length ? `; NOT NAMED: ${missed.join('; ')}` : ''),
+         pairs.size > 0 && missed.length === 0);
+  }
+  {
     // UNCHANGED SEMANTICS, pinned: a listed finding that no longer fires is improvement, and
     // refreshing the reading for it is a separate reviewable act.
     const r = selfReading();
@@ -2015,14 +2055,14 @@ console.error('');
 // So the figure is declared in three parts, and the total checked is the one for the
 // configuration that actually ran:
 //
-//   BASE_ARMS                              runs on every host      226
-//   + READER_ARMS         where `ct-print` IS present               31   → 257
-//   + NO_READER_ARMS      where it is NOT                            3   → 229
+//   BASE_ARMS                              runs on every host      228
+//   + READER_ARMS         where `ct-print` IS present               31   → 259
+//   + NO_READER_ARMS      where it is NOT                            3   → 231
 //
 // BASE_ARMS is the one the CI step comment is cross-checked against, and it is now
 // host-independent for real rather than by assertion. It is declared ONCE, as the constant
 // below: `refusal-selftest.mjs` reads that declaration out of this file's source and requires
-// the CI step's numeral to equal it, so a second copy of 226 in this file would be a copy that
+// the CI step's numeral to equal it, so a second copy of 228 in this file would be a copy that
 // can go stale.
 //
 // A SHRINK IS CAUGHT IN EITHER CONFIGURATION, which is the whole point: whichever host this runs
@@ -2030,7 +2070,7 @@ console.error('');
 // figure is a floor and neither is skipped when the reader is missing. The counter belonging to
 // the configuration that did NOT run must be zero — an arm that drifted from one block into the
 // other would otherwise be subtracted from one exact figure and added to an unchecked one.
-const BASE_ARMS = 226;
+const BASE_ARMS = 228;
 const READER_ARMS = 31;
 const NO_READER_ARMS = 3;
 const CONFIG_ARMS = HAVE_REAL_READER ? READER_ARMS : NO_READER_ARMS;
