@@ -445,18 +445,20 @@ async function main() {
        refusalName('  AvmToolchainRegression: imports no memory\n')
          === 'AvmToolchainRegression');
 
-    // The recorded mainnet stderr, verbatim.
+    // The recorded mainnet stderr, verbatim except for the home directory in its paths,
+    // which is a placeholder: the parser keys on the `file://` and `at ` prefixes, not on
+    // what the path holds.
     const MAINNET_TYPEERROR_STDERR = [
       '(node:87500) ExperimentalWarning: WASI is an experimental feature and might change at any time',
       '(Use `node --trace-warnings ...` to show where the warning was created)',
       'replay: 0x2a1cd76f262f23a4bb7609f7cb1b5b4b967256c73da9c7bae6dc386003ba2d6e via https://aztec.drpc.org',
-      'file:///Users/z/aztec-avm-runtime/replay/node_modules/@aztec/stdlib/dest/avm/avm.js:558',
+      'file:///Users/<user>/aztec-avm-runtime/replay/node_modules/@aztec/stdlib/dest/avm/avm.js:558',
       '            noteHashes: tx.data.forPublic.nonRevertibleAccumulatedData.noteHashes.filter((x)=>!x.isZero()),',
       '                                          ^',
       '',
       "TypeError: Cannot read properties of undefined (reading 'nonRevertibleAccumulatedData')",
-      '    at AvmTxHint.fromTx (file:///Users/z/aztec-avm-runtime/replay/node_modules/@aztec/stdlib/dest/avm/avm.js:558:43)',
-      '    at encodeWith (file:///Users/z/aztec-avm-runtime/replay/src/replay_inputs.ts:116:15)',
+      '    at AvmTxHint.fromTx (file:///Users/<user>/aztec-avm-runtime/replay/node_modules/@aztec/stdlib/dest/avm/avm.js:558:43)',
+      '    at encodeWith (file:///Users/<user>/aztec-avm-runtime/replay/src/replay_inputs.ts:116:15)',
       '',
       'Node.js v24.19.0',
       '',
