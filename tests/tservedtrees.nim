@@ -68,3 +68,35 @@ suite "txKeyOne (where a served transaction is keyed)":
     check not txKeyOne("5", "chain-x", bad, "abc")["ok"].getBool
     let unknown = %*{"identifierEncoding": {"transaction": "rot13"}}
     check not txKeyOne("6", "chain-x", unknown, "abc")["ok"].getBool
+
+  test "a tx that is not well formed in its chain's encoding has no key":
+    # The shared derivation shards whatever it is handed; the helper refuses an id
+    # whose payload is empty or leaves the encoding's alphabet, so a trace naming
+    # one fails instead of being keyed where no facts object can ever be.
+    for tx in ["0xnot-a-hex-id", "0xab/cd", "0x", "0x0a/../b", "0xab cd"]:
+      let a = txKeyOne("7", "chain-a", hexRow, tx)
+      check not a["ok"].getBool
+      check "tx" in a["why"].getStr
+
+suite "pathTextRangesOf (where each path text sits in paths.dat)":
+  proc u64s(xs: openArray[int]): seq[byte] =
+    for x in xs:
+      for k in 0 ..< 8: result.add byte((x shr (8 * k)) and 0xff)
+
+  test "a bare record is the text itself":
+    let dat = bytesOf("/a/x.nr/b/y.nr")
+    check pathTextRangesOf(dat, u64s([0, 7, 14]), ["/a/x.nr", "/b/y.nr"]) == @[(0, 7), (7, 14)]
+
+  test "a length-prefixed record places the text after its varint":
+    let dat = bytesOf("\x07/a/x.nr\x03")
+    check pathTextRangesOf(dat, u64s([0, 9]), ["/a/x.nr"]) == @[(1, 8)]
+
+  test "a text that is not where its record puts it gets no range":
+    let dat = bytesOf("/a/x.nr")
+    check pathTextRangesOf(dat, u64s([0, 7]), ["/a/y.nr"]) == @[(-1, -1)]
+    check pathTextRangesOf(dat, u64s([0, 9]), ["/a/x.nr"]) == @[(-1, -1)]   # past the member's end
+    check pathTextRangesOf(dat, u64s([0]), ["/a/x.nr"]) == @[(-1, -1)]      # offsets for no record
+
+  test "bytes after the last record belong to no range":
+    let dat = bytesOf("/a/x.nr/a/x.nr/../../y")
+    check pathTextRangesOf(dat, u64s([0, 7]), ["/a/x.nr"]) == @[(0, 7)]

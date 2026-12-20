@@ -123,6 +123,9 @@ function upstreamContainers() {
   // A path through a dot segment into a home directory, in an I/O event: the
   // patterns must see it (a '.' does not hide a /home/ or /root/).
   out.allListed = container(upSpec({ paths: ['/fixture/tx.avm', ...PINNED.paths] }));
+  // The path table's own bytes carry, after its last entry and outside every range
+  // paths.off delimits, a listed path with a synthetic user's path appended.
+  out.upTrailing = container(upSpec({ pathsDatSuffix: `${UP_A}/../../example-fleet-user/x` }));
   out.dotHome = container(upSpec({ body: [{ call: 0 }, { step: 1, line: 3 },
     { event: 'opened srv/../home/example-fleet-user/key' }, { return: true }] }));
   out.dotRoot = container(upSpec({ body: [{ call: 0 }, { step: 1, line: 3 },
@@ -662,13 +665,25 @@ const listedVersusArtifact = (artifact, listed) => {
   const { patterns } = loadPatterns();
   const allow = loadAllowlist();
   const texts = [{ at: 'paths: path #1', text: UP_A }];
-  const only = privatePathCheck({ texts, raw: [{ member: 'paths.dat', text: `|${UP_A}B@` }] }, { patterns, allow });
+  // `pathTable` is the helper's exact byte range of each path id's text in paths.dat,
+  // and `offset` a run's first byte there.
+  const table = [null, [11, 11 + UP_A.length]];
+  const at = (text, offset = 10) => ({ texts, pathTable: table, raw: [{ member: 'paths.dat', text, offset }] });
+  const only = privatePathCheck(at(`|${UP_A}B@`), { patterns, allow });
   ok(only.length === 2 && only.every((f) => Array.isArray(f.excuse)),
-    'the path table\'s stored bytes holding only an allowed text are excusable with it');
-  const plus = privatePathCheck({ texts, raw: [{ member: 'paths.dat', text: `${UP_A}^${HOST_PATHS['home-linux']}` }] },
-    { patterns, allow });
+    'the path table\'s stored bytes holding only an allowed entry\'s exact range are excusable with it');
+  const plus = privatePathCheck(at(`|${UP_A}^${HOST_PATHS['home-linux']}`), { patterns, allow });
   ok(plus.some((f) => f.what.startsWith('paths.dat:') && !f.excuse),
     'a host path beside an allowed text in the path table\'s stored bytes is a finding no entry excuses');
+  const copy = privatePathCheck(at(`|${UP_A}|${UP_A}/../../example-fleet-user/x`), { patterns, allow });
+  ok(copy.some((f) => f.what.startsWith('paths.dat:') && !f.excuse),
+    'a second copy of a listed path outside every entry\'s range is a finding no entry excuses');
+  const shifted = privatePathCheck(at(`|${UP_A}B@`, 9), { patterns, allow });
+  ok(shifted.some((f) => f.what.startsWith('paths.dat:') && !f.excuse),
+    'a listed path one byte away from its entry\'s range is a finding no entry excuses');
+  const noOffset = privatePathCheck({ texts, pathTable: table, raw: [{ member: 'paths.dat', text: `|${UP_A}B@` }] }, { patterns, allow });
+  ok(noOffset.some((f) => f.what.startsWith('paths.dat:') && !f.excuse),
+    'a path-table run without an offset has nothing removed: a finding no entry excuses');
   const elsewhere = privatePathCheck({ texts, raw: [{ member: 'values.dat', text: `x ${UP_A}` }] }, { patterns, allow });
   ok(elsewhere.some((f) => f.what.startsWith('values.dat:') && !f.excuse),
     'an allowed text in another member\'s stored bytes is a finding no entry excuses');
@@ -729,6 +744,8 @@ const UP_ARMS = [
   { name: 'no served facts for the trace', mutate: (t) => rmSync(t(join(site, UP_FACTS))), needle: NOT_EXCUSED },
   { name: 'a manifest that states no tx', mutate: (t) => writeFileSync(t(join(site, UP_DIR, 'manifest.json')),
     JSON.stringify({ schema: 1, chain: 'chain-a', container: { file: 'trace.ct' } })), needle: NOT_EXCUSED },
+  { name: 'a listed path with a suffix in the path table\'s bytes, outside every entry', mutate: swapUp('upTrailing'),
+    needle: `[private-path] upload:${UP_DIR}/trace.ct: paths.dat: stored bytes hold a private-path-shaped text (pattern home-linux)` },
   { name: 'the upstream container where no manifest names it', mutate: (t) => writeFileSync(t(join(site, 'extra/orphan.ct')), C.upstream),
     needle: '[private-path] upload:extra/orphan.ct: paths: path #1' },
   { name: 'the upstream container in the live copy, whose tree serves no facts for it',
@@ -811,6 +828,9 @@ const MUTANTS = [
     edits: [['    if (r.positioned !== 0) {\n      return `${factsRel} native.replay.contractRungs[${j}] does not state',
       '    if (i !== undefined && r.positioned !== 0) {\n      return `${factsRel} native.replay.contractRungs[${j}] does not state']],
     arms: ['a contract missing from artifacts[] positioned steps'] },
+  { name: 'every copy of an excusable text removed from the path table\'s bytes',
+    edits: [["rest = rest.slice(0, a) + '\\0'.repeat(b - a) + rest.slice(b);", "rest = rest.split(r.text.slice(a, b)).join('\\0');"]],
+    arms: ['a listed path with a suffix in the path table\'s bytes, outside every entry'] },
   { name: 'duplicates not refused',
     edits: [['if (byAddr.has(ak)) return', 'if (false) return'], ['if (byClass.has(ck)) return', 'if (false) return'],
       ['if (rungAt.has(rk)) return', 'if (false) return']],
@@ -928,7 +948,7 @@ for (const [what, replay, art] of [
         "      if (false) {\n        fail('executed-class', object, `native.replay.artifacts["]],
       arms: ['a bindingRefusal without sourceWithheld'] },
     { name: 'the withheld trace\'s own container and sidecars not judged',
-      edits: [['} else if (existsSync(join(root, dir, cfile))) {', '} else if (false) {'],
+      edits: [['          named = `${dir}/${cfile}`;\n          judgeContainer(named);', '          named = `${dir}/${cfile}`;'],
         ["for (const side of ['calltrace.json', 'instructions.json']) {", 'for (const side of []) {']],
       arms: W_ARMS.filter((a) => /container carries|call-trace|call trace|instruction listing/.test(a.name)).map((a) => a.name) },
     { name: 'the tx compared as spelled',
@@ -939,6 +959,51 @@ for (const [what, replay, art] of [
   for (const m of W_MUTANTS) await mutantArms(m, W_ARMS);
 }
 
+// A withheld transaction's facts name no source path, its manifest's container
+// exists, and every container in its trace directory is judged. Each arm FAILS; each
+// mutant (one decision removed) loses its arm's finding.
+const W2_ARMS = [
+  { name: 'the withheld facts name a relative source path', mutate: wPut(site, W_FACTS,
+    wFacts({}, { sources: ['contracts/secret/src/main.nr'] })),
+  needle: `[executed-class] upload:${W_FACTS}: names 1 source path(s) in native.replay.artifacts[0].sources` },
+  { name: 'the manifest names a container the trace directory lacks', mutate: wPut(site, `${W_DIR}/manifest.json`,
+    wManifest({ container: { file: 'missing.ct' } })),
+  needle: `[executed-class] upload:${W_DIR}/manifest.json: names the container missing.ct, which the trace directory does not hold` },
+  { name: 'a container the manifest does not name shows source', mutate: (t) => put(site, t(join(site, W_DIR, 'extra.ct')) && `${W_DIR}/extra.ct`, C.wSourcePath),
+    needle: `[executed-class] upload:${W_DIR}/extra.ct: its path table holds 1 source path(s)` },
+  { name: 'a container in a subdirectory of the trace shows source', mutate: (t) => put(site, t(join(site, W_DIR, 'sub/x.ct')) && `${W_DIR}/sub/x.ct`, C.wFunction),
+    needle: `[executed-class] upload:${W_DIR}/sub/x.ct: its function table holds 1 source-level function name(s)` },
+  { name: 'a container the manifest does not name does not decode', mutate: (t) => put(site, t(join(site, W_DIR, 'extra.ct')) && `${W_DIR}/extra.ct`, 'not a container'),
+    needle: `[executed-class] upload:${W_DIR}/extra.ct: was not decoded` },
+];
+for (const a of W2_ARMS) await arm(`withheld: ${a.name}`, a.mutate, fails(a.needle));
+await arm('withheld control: empty sources in the withheld facts', wPut(site, W_FACTS, wFacts({}, { sources: [] })), passes);
+// The mutants: each arm's finding is gone under the mutant that removes its decision
+// (the undecodable container still fails as a container, so the judgement is that
+// the arm's own finding is absent).
+async function mutantLoses(m, arms) {
+  await withMutant(m.name, m.edits, async (mutant) => {
+    for (const armName of m.arms) {
+      const a = arms.find((x) => x.name === armName);
+      assert.ok(a, `mutation ${m.name}: no arm ${armName}`);
+      await arm(`mutation "${m.name}": ${armName}`, a.mutate, (r, name) => {
+        if (r.out.includes(a.needle)) console.log(r.out);
+        ok(!r.out.includes(a.needle), `${name}: the planted defect is NOT found under the mutant (its arm goes red)`);
+      }, std, { run: mutant.main, cache: join(WORK, 'cache-mutant') });
+    }
+  });
+}
+await mutantLoses({ name: 'the withheld facts\' sources not judged',
+  edits: [["if (n > 0) fail('executed-class', object, `names ${n} source path(s)", "if (false) fail('executed-class', object, `names ${n} source path(s)"]],
+  arms: ['the withheld facts name a relative source path'] }, W2_ARMS);
+await mutantLoses({ name: 'a missing named container skipped',
+  edits: [['shows(at, `names the container ${cfile}, which', 'void (at, `names the container ${cfile}, which']],
+  arms: ['the manifest names a container the trace directory lacks'] }, W2_ARMS);
+await mutantLoses({ name: 'only the named container judged',
+  edits: [['for (const crel of containersOf(label, dir)) {', 'for (const crel of []) {']],
+  arms: ['a container the manifest does not name shows source', 'a container in a subdirectory of the trace shows source',
+    'a container the manifest does not name does not decode'] }, W2_ARMS);
+
 // ── 6a. Every trace is tied to a chain and a tx; facts sit where they are keyed ──
 const L_ARMS = [
   { name: 'a trace manifest that states no tx', mutate: wPut(site, `${W_DIR}/manifest.json`, wManifest({ tx: undefined })),
@@ -947,6 +1012,17 @@ const L_ARMS = [
     needle: `[trace-manifest] upload:${W_DIR}/manifest.json: states no chain` },
   { name: 'a trace directory with no manifest', mutate: (t) => rmSync(t(join(site, W_DIR, 'manifest.json'))),
     needle: `[trace-manifest] upload:${W_DIR}/manifest.json: is missing` },
+  // A manifest whose chain and tx derive no key: every per-transaction check would
+  // miss it (each arm names a source bundle, which a keyed withheld trace fails on).
+  { name: 'a trace manifest whose tx is malformed', mutate: wPut(site, `${W_DIR}/manifest.json`,
+    wManifest({ tx: '0xnot-a-hex-id', sourceBundles: { [W_CLASS]: W_BUNDLE_ID } })),
+  needle: `[trace-manifest] upload:${W_DIR}/manifest.json: its chain and tx cannot be keyed` },
+  { name: 'a trace manifest naming a chain no registry lists', mutate: wPut(site, `${W_DIR}/manifest.json`,
+    wManifest({ chain: 'chain-zz', sourceBundles: { [W_CLASS]: W_BUNDLE_ID } })),
+  needle: `[trace-manifest] upload:${W_DIR}/manifest.json: its chain and tx cannot be keyed (no client registry lists the chain` },
+  { name: 'a trace manifest whose tx holds a path separator', mutate: wPut(site, `${W_DIR}/manifest.json`,
+    wManifest({ tx: `${W_TX.slice(0, 10)}/${W_TX.slice(10)}`, sourceBundles: { [W_CLASS]: W_BUNDLE_ID } })),
+  needle: `[trace-manifest] upload:${W_DIR}/manifest.json: its chain and tx cannot be keyed` },
   { name: 'transaction facts in the wrong shard', mutate: (t) => {
     rmSync(t(join(site, W_FACTS)));
     wPut(site, `d/chain-a/tx/0000/${W_TX}.json`, wFacts())(t);
@@ -960,6 +1036,10 @@ for (const a of L_ARMS) await arm(a.name, a.mutate, fails(a.needle));
 await mutantArms({ name: 'trace manifests not required', edits: [
   ['export const PER_CLASS_CHECKS = [traceManifestCheck, ', 'export const PER_CLASS_CHECKS = [']],
 arms: ['a trace manifest that states no tx', 'a trace manifest that states no chain', 'a trace directory with no manifest'] }, L_ARMS);
+await mutantArms({ name: 'trace keys not required', edits: [
+  ["      if (!a?.ok) {\n        fail('trace-manifest', at, `its chain and tx cannot be keyed", "      if (false) {\n        fail('trace-manifest', at, `its chain and tx cannot be keyed"]],
+arms: ['a trace manifest whose tx is malformed', 'a trace manifest naming a chain no registry lists',
+  'a trace manifest whose tx holds a path separator'] }, L_ARMS);
 await mutantArms({ name: 'facts layout not judged', edits: [
   ['export const PER_CLASS_CHECKS = [traceManifestCheck, txFactsLayoutCheck, ', 'export const PER_CLASS_CHECKS = [traceManifestCheck, ']],
 arms: ['transaction facts in the wrong shard', 'transaction facts not named by the key form'] }, L_ARMS);

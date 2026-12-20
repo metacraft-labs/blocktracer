@@ -7,7 +7,7 @@
 ## Usage: served_trees_fixture SPEC.json
 ##
 ## SPEC: `{out, paths: [path], functions: [name], body: [item], srcviews?,
-## extraMember?, truncate?}`. A body item is one of
+## extraMember?, pathsDatSuffix?, truncate?}`. A body item is one of
 ##
 ## * `{call: i, args?: [{name, value}]}` — a call of `functions[i]`;
 ## * `{step: i, line: n, values?: [{name, value}]}` — a step in `paths[i]`;
@@ -18,6 +18,8 @@
 ## `{struct: [value], fields?: [name]}` or `{variant, of: value}`.
 ## `srcviews: [{path: i, text}]` registers an alternate source view of `paths[i]`
 ## holding `text`. `extraMember` appends a member of that name the decoder does not know;
+## `pathsDatSuffix` appends those bytes to the `paths.dat` member after its last record,
+## outside every entry `paths.off` delimits;
 ## `truncate` cuts the written container to that many bytes.
 
 import std/[json, os]
@@ -100,6 +102,14 @@ proc main(): int =
   var full = newSeq[byte](fullStr.len)
   for i, c in fullStr: full[i] = byte(c)
   var members = compactMembersOf(full).get
+  let suffix = spec{"pathsDatSuffix"}.getStr
+  if suffix.len > 0:
+    var found = false
+    for m in members.mitems:
+      if m.name == "paths.dat":
+        for c in suffix: m.payload.add byte(c)
+        found = true
+    doAssert found, "the container has no paths.dat member"
   let extra = spec{"extraMember"}.getStr
   if extra.len > 0:
     members.add CompactMember(name: extra, encodedName: base40Encode(extra),
