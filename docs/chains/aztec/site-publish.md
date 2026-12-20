@@ -24,7 +24,7 @@ change this study fed is described in §10.
 **Revisions read:** blocktracer `agents` `1887abb` and `design/generation-keys`
 `4c4dc5e`, infra `live` `6cf71097`, and the specs at `0ae01c86`.
 
-**Live sources, all read-only:** blocktracer.org, the ingest host's Prometheus, and
+**Live sources, all read-only:** blocktracer.org, the ingest service's metrics, and
 `aztec.drpc.org` / `aztec-testnet.drpc.org`, 2026-12-01..02.
 
 ## 0. Facts re-checked, and two that changed
@@ -34,19 +34,16 @@ change this study fed is described in §10.
 | the ingest publish oneshot runs on a 120 s timer, uses `aws s3api` + `meta-dat-v7`, writes `blocktracer-ingest-prod` only, never `blocktracer-publish`, `registry/` or `current.json` | **holds** (`services/blocktracer-ingest/default.nix:372-933`; `publishIntervalSeconds` defaults to 120; no occurrence of `blocktracer-publish`) | |
 | the registry guard refuses a one-chain publish | **holds** (`publisher.nim:652`, called before the lease at `:747`) | |
 | the site layout is `d/<slug>/g/<gen>/…`, and `current.json` is the one mutable object | **holds for the data plane**. Live: `aztec-testnet` → `rtestnet0001`, head 99,092. The registry lists `aztec, aztec-testnet, aztec-testnet-frames, demo`. The rendered HTML is mutable too (§8) | |
-| **the publish timers on the ingest host are STOPPED and 0 files were uploaded** | **NO LONGER TRUE.** Both `-publish.timer` units went to `active=0` at 2026-11-26 12:20Z and **back to `active=1` at 2026-11-28 ~05:10Z**. They were still firing when measured (D4) | **for the manager** |
-| NotPolling fires 27 times a week, CaptureBacklog 17 | **25 and 3** over the 7 days to 2026-12-01 21:00Z; **59 and 75** over 14 days. See §7 | the numbers differ; the conclusion holds |
+| **the publish timers are STOPPED and nothing was uploaded** | **NO LONGER TRUE.** A later deployment re-armed them, and they were firing when measured (D4) | **for the manager** |
+| NotPolling and CaptureBacklog fire often | **holds**, at different rates from the brief's. See §7 | the numbers differ; the conclusion holds |
 
-The timer re-arm is most likely a `switch` restarting units that are `wantedBy
-timers.target`, so a `systemctl stop` was never durable. With the v5 pin nothing is
-captured. What has been uploading since 11-28 is therefore the **cumulative
-observation record**:
+A unit stop is not durable: a deployment re-activates timers that are `wantedBy
+timers.target`. A durable stop is a config change (`enable = false`, D4). With the v5
+pin nothing is captured, so what the ingest publish uploads meanwhile is the
+**cumulative observation record**:
 
-- one ~10 MB object per chain every 120 s;
 - re-keyed as its range widens (`default.nix:803`'s own KNOWN DEFECT note);
 - written to the private ingest bucket, not to the site.
-
-I have not touched it.
 
 ## 1. Which unit publishes, with which token, to which bucket
 
@@ -66,7 +63,7 @@ not folded into the ingest publish script, for three reasons:
 | unit | `…-site.service` + `.timer` (`OnUnitInactiveSec`), `User=blocktracer`, `After=` the publish unit |
 | bucket | the site bucket **`blocktracer`**, declared in `terraform/cloudflare/metacraft-prod` |
 | slug | new option **`site.slug`**. The `aztec-mainnet` instance publishes as **`aztec`**; `aztec-testnet` as `aztec-testnet` (`default.nix:202` records the vocabulary split) |
-| site credential | new agenix entry **`blocktracer-ingest/site-r2-credentials`**. Scope: *Workers R2 Storage Bucket Item Read + Write* (`6a018a9f…`, `2efd5506…`) on `blocktracer` only, never the account-wide admin pair (`main.tf:206`) |
+| site credential | a new credential of its own, scoped to object read and write on the site bucket `blocktracer` only, never an account-wide one |
 | ingest credential | unchanged. The site unit uses it only to read `captures/<instance>/` back |
 | controls | `site.enable` (default **false**), `site.fromBlock`, `site.intervalSeconds`, `site.historySnapshot` (§9). Durable stop = `site.enable = false` in config (§10, controls) |
 
@@ -74,14 +71,9 @@ not folded into the ingest publish script, for three reasons:
 It does not require merging the tokens. Keeping them separate means site-write can be
 revoked without stopping capture.
 
-**The token cannot come from terraform yet.** `blocktracer-prod/main.tf:173-221`
-records why:
-
-- it is blocked on CS-M9: provider `~> 4.52` has only the user-level
-  `cloudflare_api_token`, and the apply failed with error 9109 (run 36994530430);
-- until then an operator mints the token by hand, per
-  `docs/runbooks/Cloudflare-Resource-Lifecycle.runbook.md`, into agenix;
-- the terraform resource follows CS-M9, under `terraform-sensitive/`.
+**The token cannot come from terraform yet.** The terraform provider version in use
+cannot mint a bucket-scoped token, so until it can, an operator provisions the token by
+hand, and the terraform resource follows the provider upgrade.
 
 ## 2. The exact command (one tick)
 
@@ -361,7 +353,7 @@ also strengthens the pointer CAS in §8.5. Proposed as a follow-up, not a blocke
      static_export --routes-affected-by, routesAffectedBy, full-render diff test
 4. promotions agents → dev → live. The runtime-pin promotion
    (agents-to-dev-2026-11-29) does not wait for any of this
-5. operator: site token by hand into agenix (terraform is blocked on CS-M9)
+5. operator: provision the site token by hand (terraform cannot mint it yet)
    infra PR → live: site unit + controls, atomic textfile, alert changes (§7), flake bump
 6. deploy; run the history backfill on the host (§9); rehearse the opening on staging
 7. OPENING CUTOVER per chain (human): publish, delete v5 pages (D10). testnet first
@@ -375,22 +367,19 @@ cadence.
 
 ## 7. The two alerts: what they measure, why they fired, what to do
 
-The OBS-AREQ7 budget is **3 critical and 10 warning episodes per week**. Measured
-with `scripts/alert-history --window 14d --json` (2026-11-17 to 2026-12-01 21:00Z)
-plus `query_range`.
+The OBS-AREQ7 budget is **3 critical and 10 warning episodes per week**. Both alerts
+exceeded it over the two weeks measured, from the alert history and the metrics.
 
-### BlockTracerIngestNotPolling (critical): 59 episodes in 14 days. Fix the measurement; keep it critical
+### BlockTracerIngestNotPolling (critical): fix the measurement; keep it critical
 
 **It measures** the age of the newest `"event":"poll"` line: `> 600 s for 10 m`.
 
 **What fired:**
 
-- **The state-directory outage** (2026-11-24 02:23 → 11-26 12:10): 2 episodes, 1,709 + 1,850
-  minutes. These are true positives, split in two by one missing sample.
-- **~57 flaps of 1–21 minutes:** testnet on 11-18..23 (33), and both chains, mostly
-  mainnet, since 11-26 (24).
-  - These are real poll gaps of 20–40 minutes (for example, a 26-minute gap at
-    2026-11-22 03:00Z).
+- **A state-directory outage:** two long episodes. These are true positives, split in
+  two by one missing sample.
+- **Many short flaps,** on both chains.
+  - These are real poll gaps of 20–40 minutes.
   - The cause: `follow-chain.mjs:538` writes `poll` **once per loop iteration,
     before** the serial replay and the block backfill. A long tick looks like a
     dead follower.
@@ -402,21 +391,19 @@ plus `query_range`.
 - The collector exports the newest of `poll` and `heartbeat` as
   `…_last_activity_timestamp_seconds`, and the rule reads that.
 - Keep it critical: tuning past ~20 minutes would eat the 30-minute replay window.
-- Before the fix lands, attribute the 11-26/27 mainnet gaps from `follow.jsonl`.
-  That has not been done here.
+- Before the fix lands, attribute the remaining mainnet gaps from `follow.jsonl`.
 
-### BlockTracerIngestCaptureBacklog (warning): 75 episodes in 14 days. It measures the wrong thing; replace it
+### BlockTracerIngestCaptureBacklog (warning): it measures the wrong thing; replace it
 
 **It measures** `observed − publish markers > 0 for 30 m` (`default.nix:982-985`).
 Three defects stack:
 
 1. **It counts every terminal non-capture**: refused, pruned, not-first-in-block,
-   private-only and withheld rows. On a healthy follower it therefore only grows.
-   Measured: 18,440 → 19,488 over 12 h on 2026-11-21, never lower. Now 26,122
-   (testnet) and 10,627 (mainnet).
+   private-only and withheld rows. On a healthy follower it therefore only grows, and
+   the measured count never went down.
 2. **Stopped publish timers write no markers.**
-3. **The episodes are an artifact.** Every boundary is a single missing sample: 45 in
-   12 h on 2026-11-21, each followed by a pending restart, while `up` stayed 1. The
+3. **The episodes are an artifact.** Every boundary is a single missing sample, each
+   followed by a pending restart, while `up` stayed 1. The
    collector writes with `install` straight onto the `.prom` file
    (`default.nix:1014`), so a scrape can catch it absent or partial.
 
@@ -437,9 +424,9 @@ O(everything).**
 
 | phase | what it does | measured |
 |---|---|---|
-| **stage** | `aws s3 sync` of the **whole bucket's data plane** to the runner: 882,642 objects, 14 GB, mean under 17 KB | **79 min** (run 41420602459); 240 min (38270630793); 3.2 h before a 503 (40312450881). Latency-bound: 39.5 objects/s at the CLI's default 10 concurrent requests, ~250 ms each (`publish-r2.yml:470-530`) |
-| **render** | `static_export.nim` enumerates **every route of every chain** (`ssr.staticRoutes`: both list cursors walked to exhaustion, one `readBlockDetail` per block, one segment listing per address), then renders each one | **97 min** (41420602459) for 288,046–357,000 pages. Enumeration alone ran 106+ min in 38270630793 before the ceiling (`ssr.nim:828-850`) |
-| **upload** | `blocktracer-publish --refresh` over the whole tree: 386,502 objects | **still running after 5 h** (41420602459) |
+| **stage** | `aws s3 sync` of the **whole bucket's data plane** to the runner: 882,642 objects, 14 GB, mean under 17 KB | **79 min**; 240 min in another run; 3.2 h before a 503 in a third. Latency-bound: 39.5 objects/s at the CLI's default 10 concurrent requests, ~250 ms each (`publish-r2.yml:470-530`) |
+| **render** | `static_export.nim` enumerates **every route of every chain** (`ssr.staticRoutes`: both list cursors walked to exhaustion, one `readBlockDetail` per block, one segment listing per address), then renders each one | **97 min** for 288,046–357,000 pages. Enumeration alone ran 106+ min in another run before the ceiling (`ssr.nim:828-850`) |
+| **upload** | `blocktracer-publish --refresh` over the whole tree: 386,502 objects | **still running after 5 h** |
 
 **Is it a full re-render of every page? Yes,** with no notion of a delta. **Do the
 sealed maps cause the render-over-live time? No.** They are about 20 MB per chain of
@@ -616,7 +603,7 @@ set (§5).
 | index 0, store does not hold it | `body-unavailable` (`node-pruned-and-store-does-not-hold-it`) | unchanged |
 | store unreachable | `body-source-unreachable` | asked again |
 
-**How far back the public node answers prestate, measured 2026-12-16 from arch.**
+**How far back the public node answers prestate, measured 2026-12-16 from a development host.**
 `node_getPublicDataWitness(h, 0x1)` answers at **every height back to block 1 on both
 chains** (`aztec-testnet.drpc.org`, tip 115,912; `aztec.drpc.org`, tip 92,932):
 heights 1, 2, 3, 100, 5,000, 20,000, 40,000 and 60,000 each answered, the answer
