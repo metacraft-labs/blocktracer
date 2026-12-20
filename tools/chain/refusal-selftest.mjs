@@ -2271,7 +2271,9 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
     const p = spawn(process.execPath, [new URL('./capture-chain.mjs', import.meta.url).pathname,
       '--runtime', rt, '--url', `http://127.0.0.1:${server.address().port}`, '--chain',
       'aztec-testnet', '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer',
-      join(sdir, 'ct_writer.wasm'), '--depth', '1', '--max', '6'],
+      join(sdir, 'ct_writer.wasm'), '--depth', '1', '--max', '6',
+      // The local node is this run's declared replay node (Chain-Data-Ingestion §4.9).
+      '--trusted-node', `http://127.0.0.1:${server.address().port}`, '--node-trust', 'operator-run'],
       { stdio: ['ignore', 'pipe', 'pipe'] });
     let se = '';
     p.stderr.on('data', (c) => { se += c; });

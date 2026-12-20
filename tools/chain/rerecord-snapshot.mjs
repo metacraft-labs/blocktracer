@@ -56,6 +56,8 @@
 // was expected.
 
 import { readFile, writeFile, mkdir, rm, copyFile, mkdtemp } from 'node:fs/promises';
+import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
+  from './lib/node-trust.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, resolve, dirname } from 'node:path';
@@ -237,6 +239,13 @@ async function main() {
   // caller re-recording a RECENT transaction should be asking the node.
   const bodyStore = arg('body-store', '');
   const dryRun = has('dry-run');
+  // THE URL IS THE DECLARED NODE OR NOTHING (Chain-Data-Ingestion §4.9). A re-record replays
+  // against `url`, which may come from the snapshot's own provenance: a recorded endpoint is
+  // history, not a declaration, so it is used only when it IS the node declared now.
+  if (!dryRun) {
+    const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
+    if (problems.length) die(new ReplayNodeNotDeclared(problems).message);
+  }
 
   const subjects = subjectsOf(snapshot);
   if (subjects.length === 0) die(`${snapPath} names no transaction carrying a container.`);
@@ -355,6 +364,8 @@ async function main() {
   // container against `capturedAt` would otherwise conclude the producer wrote
   // it then, which is the sentence this entry exists to prevent.
   snapshot.provenance = snapshot.provenance ?? {};
+  // §4.9: the node THIS re-record's replays read state from, and why it is acceptable.
+  snapshot.provenance.replayNode = replayNodeProvenance({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
 
   // ── THE RECORDER IDENTITY MOVES, OR THE NEW BYTES INHERIT THE OLD URL ─────
   //

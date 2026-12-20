@@ -122,7 +122,7 @@ import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat, assertStatedFacts,
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { reconcileFinalized, windowCandidates } from './lib/finality.mjs';
-import { assertReplayNodeDeclared, nodeDeclarationFromArgv } from './lib/node-trust.mjs';
+import { assertReplayNodeDeclared, nodeDeclarationFromArgv, replayNodeProvenance } from './lib/node-trust.mjs';
 import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
   from './lib/aztec-network-config.mjs';
 
@@ -331,6 +331,8 @@ async function loadSnapshot() {
     // These were `const`s in the READER until they moved here, which is where they were
     // always facts — every published trace address is derived from the first two.
     provenance: { kind: 'live-capture', chain, label, endpoint: url,
+                  // §4.9: the node replays read state from, and why it is acceptable.
+                  ...(dryRun ? {} : { replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) }),
                   recorder: { ...RECORDER }, prestateStrategy: PRESTATE_STRATEGY },
     captures: [],
     window: null,

@@ -13,9 +13,14 @@
 //      65 with the refusal, and a local node sees ZERO requests. The control is the same run with
 //      the declaration: it gets past the check (a different outcome, no refusal message);
 //   D. `ingest-range.mjs` checks the declaration in its replay session BEFORE it starts the body
-//      proxy that forwards to the node (source order, since a session needs a sealed input).
+//      proxy that forwards to the node (source order, since a session needs a sealed input);
+//   E. end to end, every other producer that replays refuses (exit 2) with ZERO requests to the
+//      node: `ingest-range --replay` (before fetching the range), `capture-chain`, and
+//      `rerecord-snapshot` (whose URL comes from the snapshot's own provenance); controls show
+//      the same runs with the declaration DO reach the node;
+//   F. plain http only on loopback; and every producer records the node in its provenance.
 import { readFileSync } from 'node:fs';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -23,7 +28,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   NODE_TRUST_KINDS, ReplayNodeNotDeclared, assertReplayNodeDeclared, replayNodeProblems,
-  normaliseNodeUrl, nodeDeclarationFromArgv,
+  normaliseNodeUrl, nodeDeclarationFromArgv, replayNodeProvenance,
 } from './lib/node-trust.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -95,6 +100,65 @@ const check = session.indexOf('replayNodeProblems(');
 const proxy = session.indexOf('startBodyProxy(');
 ok(check > 0 && proxy > 0 && check < proxy, 'D1 ingest-range: the declaration is checked before the body proxy starts');
 ok(/if \(nodeProblems\.length\)[\s\S]{0,120}return \{ ok: false/.test(session), 'D2 ingest-range: an undeclared node ends the session (ok: false)');
+
+// ── E. every other producer that replays, end to end ─────────────────────────────────────────
+{
+  let hits = 0;
+  const node = createServer((req, res) => { hits++; res.writeHead(500); res.end(); });
+  await new Promise((r) => node.listen(0, '127.0.0.1', r));
+  const nodeUrl = `http://127.0.0.1:${node.address().port}`;
+  const dir = await mkdtemp(join(tmpdir(), 'node-trust-producers-'));
+  for (const f of ['avm.wasm', 'ct.wasm']) await writeFile(join(dir, f), '');
+  // capture-chain checks the runtime can resolve artifacts before it asks the node.
+  await mkdir(join(dir, 'replay/src'), { recursive: true });
+  await writeFile(join(dir, 'replay/src/artifact_resolution.ts'), '');
+  await writeFile(join(dir, 'snapshot.json'), JSON.stringify({ format: 'blocktracer/chain-snapshot@4',
+    provenance: { chain: 'aztec-testnet', endpoint: nodeUrl }, transactions: [] }, null, 2) + '\n');
+  const tool = (file, args) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(HERE, file), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    p.stderr.on('data', (b) => { err += b; });
+    const t = setTimeout(() => p.kill('SIGKILL'), 30000);
+    p.on('exit', (code) => { clearTimeout(t); resolve({ code, err }); });
+  });
+  const decl = ['--trusted-node', nodeUrl, '--node-trust', 'operator-run'];
+  const common = ['--runtime', dir, '--avm', join(dir, 'avm.wasm'), '--ct-writer', join(dir, 'ct.wasm'), '--node', process.execPath];
+  const cases = [
+    ['ingest-range.mjs --replay', 'ingest-range.mjs', ['--url', nodeUrl, '--from', '10', '--to', '11', '--replay', '--no-publish',
+      '--state', join(dir, 'state'), ...common]],
+    ['capture-chain.mjs', 'capture-chain.mjs', ['--url', nodeUrl, '--out', join(dir, 'out'), ...common]],
+    ['rerecord-snapshot.mjs (URL from the snapshot)', 'rerecord-snapshot.mjs', ['--dir', dir, ...common]],
+  ];
+  for (const [what, file, args] of cases) {
+    const before = hits;
+    const r = await tool(file, args);
+    ok(r.code === 2 && r.err.includes('refusing to replay'), `E ${what}: no declaration exits 2 with the refusal (got ${r.code})`);
+    ok(hits === before, `E ${what}: ZERO requests to the node (saw ${hits - before})`);
+  }
+  // Controls: the same runs, declared, get past the check. ingest-range and capture-chain then
+  // ask the node (proof the zero above is the refusal, not an unreachable node); rerecord has
+  // nothing to replay in an empty snapshot, so its control is "no refusal".
+  for (const [what, file, args] of cases) {
+    const before = hits;
+    const r = await tool(file, [...args, ...decl]);
+    const reached = file === 'rerecord-snapshot.mjs' ? true : hits > before;
+    ok(!r.err.includes('refusing to replay') && reached,
+      `E ${what}: control, declared: no refusal${file === 'rerecord-snapshot.mjs' ? '' : `, and the node was asked (${hits - before})`}`);
+  }
+  node.close();
+  await rm(dir, { recursive: true, force: true });
+}
+
+// ── F. plain http only on loopback; provenance records the node ──────────────────────────────
+ok(replayNodeProblems({ url: 'http://node.example.org', trustedNode: 'http://node.example.org', nodeTrust: 'trusted' }).length > 0,
+  'F1 plain http to a non-loopback host is refused');
+ok(replayNodeProblems({ url: 'http://127.0.0.1:8080', trustedNode: 'http://127.0.0.1:8080', nodeTrust: 'operator-run' }).length === 0,
+  'F1 control: plain http on loopback is admitted');
+const prov = replayNodeProvenance({ url: `${N}/`, trustedNode: N, nodeTrust: 'operator-run' });
+ok(prov.url === N && prov.kind === 'operator-run', 'F2 the provenance record is the normalised node and its kind');
+for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'rerecord-snapshot.mjs']) {
+  ok(/replayNode(: | = )replayNodeProvenance\(/.test(readFileSync(join(HERE, f), 'utf8')), `F3 ${f} records the replay node in its provenance`);
+}
 
 console.log(`\n${n - failed}/${n} passed`);
 process.exit(failed ? 1 : 0);

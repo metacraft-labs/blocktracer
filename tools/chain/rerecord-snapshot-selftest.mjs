@@ -107,7 +107,9 @@ export async function selftest() {
 
   const common = async (d, stub, extra = []) => run([
     '--dir', join(d, 'snap'), '--runtime', d, '--avm', stub, '--ct-writer', stub,
-    '--node', stub, '--url', 'http://node.invalid', ...extra,
+    '--node', stub, '--url', 'http://127.0.0.1:1', ...extra,
+    // The stub driver never asks the node, but every re-record must declare it (§4.9).
+    '--trusted-node', 'http://127.0.0.1:1', '--node-trust', 'operator-run',
   ]);
 
   // ── base case: it re-records, installs, and says what moved ──────────────

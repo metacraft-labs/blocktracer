@@ -119,7 +119,8 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, statSync,
          linkSync, copyFileSync } from 'node:fs';
-import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared } from './lib/node-trust.mjs';
+import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
+  from './lib/node-trust.mjs';
 import { join, resolve, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -271,6 +272,16 @@ const allowStoreHosts = allowStoreHostsFromArgv(argv);
 // and belongs in the caller's range, not in an argument check that cannot say
 // why it refused.
 const redecideMode = flag('redecide');
+// THE REPLAY NODE IS DECLARED BEFORE ANYTHING IS FETCHED (Chain-Data-Ingestion §4.9): a run
+// that will replay refuses here, exit 2, with zero requests to the node, rather than after
+// it has fetched the range. The replay session checks again before it starts the proxy.
+if (doReplay || redecideMode) {
+  const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
+  if (problems.length) {
+    console.error(`ingest-range: ${new ReplayNodeNotDeclared(problems).message}`);
+    process.exit(2);
+  }
+}
 if (!redecideMode
     && (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from)) {
   console.error('usage: --from N --to M [--url U] [--chain C] [--state DIR] …');
@@ -688,6 +699,8 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
     provenance: {
       kind: 'live-capture',
       chain, label, endpoint: url,
+      // §4.9: the node this run's replays read state from, and why it is acceptable.
+      ...(doReplay ? { replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) } : {}),
       capturedAt: new Date().toISOString(),
       firstCapturedAt: new Date().toISOString(),
       // §5.3: who recorded this and in what schema, and how the prestate was obtained —
@@ -1349,7 +1362,8 @@ async function runRedecide(nodeInfoAtStart) {
       input: { path: resolve(input), kind: sealed ? 'history' : 'follower',
                sha256: sha(bytes), format: src.format ?? null, selected, limit: limit || null },
       provenance: { chain: p.chain ?? chain, l1ChainId: p.l1ChainId, rollupVersion: p.rollupVersion,
-                    rollupAddress: p.rollupAddress, kind: 'redecided-set' },
+                    rollupAddress: p.rollupAddress, kind: 'redecided-set',
+                    replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) },
       createdAt: new Date().toISOString(),
       transactions: rows.map((t) => pendingRedecision(t, select, 'ingest-range.mjs --redecide')),
     };

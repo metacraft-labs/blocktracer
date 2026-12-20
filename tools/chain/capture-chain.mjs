@@ -57,6 +57,8 @@
 // for a fact.
 
 import { spawn } from 'node:child_process';
+import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
+  from './lib/node-trust.mjs';
 import { mkdir, rm, writeFile, readFile, copyFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -103,6 +105,12 @@ const die = (m) => { console.error(`capture-chain: ${m}`); process.exit(2); };
 if (!runtime) die('--runtime <path-to-aztec-avm-runtime> is required. This repository carries no AVM.');
 if (!avm) die('--avm <avm.wasm> (or $AVM_WASM_PATH) is required. It must be the --import-memory build.');
 if (!ctWriter) die('--ct-writer <aztec_ct_writer.wasm> (or $CT_WRITER_WASM_PATH) is required.');
+// Every capture replays against `url` and checks it against nothing else (Chain-Data-Ingestion
+// §4.9): refuse, before any request, unless that node is the declared one.
+{
+  const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
+  if (problems.length) die(new ReplayNodeNotDeclared(problems).message);
+}
 
 // §1e's ceiling in RAW bytes. 0 is never compact and is the default, so a run
 // that does not ask for it writes exactly the containers it wrote before this
@@ -501,6 +509,8 @@ const snapshot = {
     chain,
     label,
     endpoint: url,
+    // §4.9: the node this capture's replays read state from, and why it is acceptable.
+    replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }),
     capturedAt,
     // §5.3: who recorded this and in what schema, and how the prestate was obtained.
     // These were `const`s in the READER until they moved here, which is where they were

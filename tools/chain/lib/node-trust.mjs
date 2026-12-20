@@ -12,6 +12,7 @@
 // node and no default trust.
 
 export const NODE_TRUST_KINDS = Object.freeze(['operator-run', 'trusted']);
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
 export class ReplayNodeNotDeclared extends Error {
   constructor(problems) {
@@ -27,6 +28,9 @@ export function normaliseNodeUrl(u) {
   let p;
   try { p = new URL(String(u)); } catch { return null; }
   if (p.protocol !== 'https:' && p.protocol !== 'http:') return null;
+  // PLAIN HTTP ONLY ON LOOPBACK (a local test node, or a local proxy in front of one): a
+  // replay node reached over the network unencrypted could be anyone on the path.
+  if (p.protocol === 'http:' && !LOOPBACK.has(p.hostname.toLowerCase())) return null;
   if (p.username || p.password || p.search || p.hash) return null;
   const port = p.port && !((p.protocol === 'https:' && p.port === '443')
     || (p.protocol === 'http:' && p.port === '80')) ? `:${p.port}` : '';
@@ -44,8 +48,8 @@ export function replayNodeProblems({ url, trustedNode, nodeTrust }) {
   if (trustedNode) {
     const want = normaliseNodeUrl(trustedNode);
     const have = normaliseNodeUrl(url);
-    if (want === null) problems.push(`--trusted-node ${trustedNode} is not a plain http(s) URL`);
-    else if (have === null) problems.push(`the replay endpoint ${url} is not a plain http(s) URL`);
+    if (want === null) problems.push(`--trusted-node ${trustedNode} is not an https URL (plain http only on loopback), without credentials, query or fragment`);
+    else if (have === null) problems.push(`the replay endpoint ${url} is not an https URL (plain http only on loopback), without credentials, query or fragment`);
     else if (have !== want) problems.push(`the replay endpoint ${url} is not the declared node ${trustedNode}`);
   }
   return problems;
@@ -56,6 +60,12 @@ export function assertReplayNodeDeclared(decl) {
   const problems = replayNodeProblems(decl);
   if (problems.length) throw new ReplayNodeNotDeclared(problems);
   return { node: normaliseNodeUrl(decl.url), kind: decl.nodeTrust };
+}
+
+/** What a snapshot's provenance records about the node its replays read from (§4.9). */
+export function replayNodeProvenance(decl) {
+  const d = assertReplayNodeDeclared(decl);
+  return { url: d.node, kind: d.kind };
 }
 
 /** The declaration as given on a command line. */
