@@ -13,9 +13,13 @@
 //
 // The proxy:
 //
-//   - listens on a UNIX socket only, `egress.sock` in a private directory (owned by the user,
-//     mode 0700, which the caller creates; `sui-source.mjs` makes it with `privateScratch`),
-//     never on a TCP port of the host, so no other process on the host can use it;
+//   - listens on a UNIX socket only, `egress.sock` in a fresh private directory it makes for
+//     itself (`egressSocketDir`: `mkdtemp`, owned by the user, mode 0700, under a parent only
+//     root or the user can add to) and removes when it stops, never on a TCP port of the
+//     host, so no other process on the host can use it. The directory is made under the
+//     temporary directory when the socket's path fits there and under `/tmp` when it does
+//     not: a UNIX socket path has a hard length limit, and a deep TMPDIR (a CI runner's
+//     work directory, say) would otherwise leave no room for it;
 //   - accepts HTTP CONNECT only (RFC 9110 §9.3.6,
 //     https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6): TLS runs end to end between the
 //     client and the origin inside the tunnel, so the proxy sees ciphertext, holds no key and
@@ -64,9 +68,10 @@
 
 import { spawn } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
-import { chmodSync, lstatSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { connect as netConnect, createServer, isIP } from 'node:net';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
@@ -193,43 +198,131 @@ export async function validatedAddress(name, {
 
 // ── THE PROXY ─────────────────────────────────────────────────────────────────────────
 
-/** The longest UNIX socket path Linux accepts (`sun_path` is 108 bytes with its NUL). */
-const MAX_SOCKET_PATH = 107;
+/**
+ * The longest UNIX socket path the proxy listens on, in bytes. `sun_path` holds 108 bytes on
+ * Linux and 104 on macOS and the BSDs, the terminating NUL included (unix(7),
+ * https://man7.org/linux/man-pages/man7/unix.7.html; <sys/un.h> on macOS); the smaller bound
+ * holds on both. A longer path is refused with its length, never truncated: a truncated path
+ * names another file.
+ */
+export const MAX_SOCKET_PATH = 103;
+const SOCKET_NAME = 'egress.sock';
+/** The socket directory's name: this prefix and the six characters `mkdtemp` appends. */
+const SOCKET_DIR_PREFIX = 'egress-';
 
 const defaultLog = (line) => process.stderr.write(`${line}\n`);
+const currentUid = () => (typeof process.getuid === 'function' ? process.getuid() : -1);
+
+/**
+ * Why `base` may not hold the socket directory, or null when it may. `base` is a real path
+ * (no symbolic link in it); every component must be owned by root or the user and, when
+ * writable by its group or others, carry the sticky bit — as `/tmp` does — so nobody else can
+ * rename or remove what the user makes in it. `mkdtemp` then makes a name nobody can have made
+ * first, and only this user can change or replace it.
+ */
+function baseRefusal(base, uid) {
+  let cur = sep;
+  for (const part of ['', ...base.split(sep).filter(Boolean)]) {
+    cur = part === '' ? sep : join(cur, part);
+    let st;
+    try { st = lstatSync(cur); } catch (e) { return `'${cur}': ${e.code ?? e.message}`; }
+    if (!st.isDirectory() || st.isSymbolicLink()) return `'${cur}' is not a directory`;
+    if (st.uid !== 0 && st.uid !== uid) return `'${cur}' is owned by another user (uid ${st.uid})`;
+    if ((st.mode & 0o022) && !(st.mode & 0o1000)) return `'${cur}' is writable by its group or by others without the sticky bit`;
+  }
+  return null;
+}
 
 /**
  * Checks `dir` is a directory of this user's, not a symbolic link, with no group or other
- * permission bit (0700). The caller makes it (`privateScratch`); the proxy refuses any other.
+ * permission bit (0700). Returns it, or throws.
  */
-function privateSocketDir(dir) {
-  const st = lstatSync(String(dir));
-  const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+function privateSocketDir(dir, uid) {
+  const st = lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== uid || (st.mode & 0o077)) {
     throw new Error(`egress proxy refused: '${dir}' is not a private (0700, this user's) directory`);
   }
   return dir;
 }
 
+/** The temporary directory, then `/tmp`: where the socket directory is made, first that fits. */
+export const defaultSocketBases = () => [tmpdir(), '/tmp'];
+
 /**
- * Starts the egress proxy on `<dir>/egress.sock` and resolves with `{ socketPath, dir, refusals,
- * cuts, tunnels, close }`: `refusals` and `cuts` are `{ authority, reason }` records of what it
- * refused and cut off (each also logged through `log`), `tunnels` the `{ host, address, bytes }`
- * of each tunnel it opened, and `close()` stops it and removes the socket.
+ * Makes the proxy's socket directory: a fresh `<base>/egress-XXXXXX` (`mkdtemp`, mode 0700),
+ * in the first of `bases` whose real path is absolute, keeps `<dir>/egress.sock` within
+ * `MAX_SOCKET_PATH` bytes and passes `baseRefusal`. Returns `{ dir, socketPath }`; the caller
+ * removes `dir`. When no base qualifies it throws, naming each base and why — for a long one,
+ * the socket path it would have given and that path's length.
+ */
+export function egressSocketDir({ bases = defaultSocketBases(), uid = currentUid() } = {}) {
+  const tried = [];
+  for (const given of bases) {
+    if (typeof given !== 'string' || !isAbsolute(given)) { tried.push(`'${given}' is not an absolute path`); continue; }
+    let base;
+    try { base = realpathSync(resolvePath(given)); } catch (e) { tried.push(`'${given}': ${e.code ?? e.message}`); continue; }
+    const planned = join(base, `${SOCKET_DIR_PREFIX}XXXXXX`, SOCKET_NAME);
+    const length = Buffer.byteLength(planned);
+    if (length > MAX_SOCKET_PATH) {
+      tried.push(`under '${given}' the socket path would be '${planned}', ${length} bytes`);
+      continue;
+    }
+    const why = baseRefusal(base, uid);
+    if (why !== null) { tried.push(`'${given}' may not hold it: ${why}`); continue; }
+    const dir = mkdtempSync(join(base, SOCKET_DIR_PREFIX));
+    try {
+      privateSocketDir(dir, uid);
+      const socketPath = join(dir, SOCKET_NAME);
+      // The planned length is the made one (mkdtemp appends exactly six characters); checked
+      // again on the real name all the same, because a socket at a longer path cannot exist.
+      if (Buffer.byteLength(socketPath) > MAX_SOCKET_PATH) {
+        throw new Error(`egress proxy refused: the socket path '${socketPath}' is ${Buffer.byteLength(socketPath)} bytes, `
+          + `over the ${MAX_SOCKET_PATH} a UNIX socket path may hold`);
+      }
+      return { dir, socketPath };
+    } catch (e) {
+      rmSync(dir, { recursive: true, force: true });
+      throw e;
+    }
+  }
+  throw new Error(`egress proxy refused: no directory may hold its socket (${tried.join('; ')}); a UNIX socket path `
+    + `holds at most ${MAX_SOCKET_PATH} bytes, so where the temporary directory is too deep, set TMPDIR to a shorter one`);
+}
+
+// The socket directories of the proxies still running, removed when the process exits, so a
+// process that never stops its proxy leaves none behind. One `exit` listener for all of them.
+const liveSocketDirs = new Set();
+let exitHook = false;
+const removeAtExit = (dir) => {
+  liveSocketDirs.add(dir);
+  if (!exitHook) {
+    exitHook = true;
+    process.once('exit', () => { for (const d of liveSocketDirs) rmSync(d, { recursive: true, force: true }); });
+  }
+};
+const removeNow = (dir) => { liveSocketDirs.delete(dir); rmSync(dir, { recursive: true, force: true }); };
+
+/**
+ * Starts the egress proxy on `<dir>/egress.sock`, `dir` a fresh private directory it makes for
+ * itself (`egressSocketDir`, in the first of `socketBases` that fits), and resolves with
+ * `{ socketPath, dir, refusals, cuts, tunnels, close }`: `refusals` and `cuts` are
+ * `{ authority, reason }` records of what it refused and cut off (each also logged through
+ * `log`), `tunnels` the `{ host, address, bytes }` of each tunnel it opened, and `close()` stops
+ * it and removes the socket and its directory. A proxy that fails to start removes the
+ * directory before it rejects, and one never stopped has it removed when the process exits.
  *
  * The production rule is the defaults. The seams, each for the selftest's own servers on the
  * host's loopback: `hosts` (the allow-list), `resolve` (the name lookup), `addressAllowed` (the
  * address rule), and `upstreamPort`, the port the proxy connects to in place of 443 while the
  * CONNECT request must still name 443 (an unprivileged test server cannot listen on 443).
+ * `socketBases` is the seam of where the socket directory may be made (`defaultSocketBases`).
  */
 export async function startEgressProxy({
-  dir, hosts = EGRESS_HOSTS, resolve, addressAllowed, upstreamPort = EGRESS_PORT,
+  socketBases = defaultSocketBases(), hosts = EGRESS_HOSTS, resolve, addressAllowed, upstreamPort = EGRESS_PORT,
   maxTunnelBytes = EGRESS_LIMITS.maxTunnelBytes, tunnelTimeoutMs = EGRESS_LIMITS.tunnelTimeoutMs, log = defaultLog,
 } = {}) {
-  const socketPath = join(privateSocketDir(dir), 'egress.sock');
-  if (Buffer.byteLength(socketPath) > MAX_SOCKET_PATH) {
-    throw new Error(`egress proxy refused: the socket path '${socketPath}' is longer than ${MAX_SOCKET_PATH} bytes`);
-  }
+  const { dir, socketPath } = egressSocketDir({ bases: socketBases });
+  removeAtExit(dir);
   const refusals = [];
   const cuts = [];
   const tunnels = [];
@@ -326,14 +419,19 @@ export async function startEgressProxy({
   };
 
   const server = createServer(handle);
-  rmSync(socketPath, { force: true });
-  await new Promise((ok, bad) => { server.once('error', bad); server.listen(socketPath, ok); });
-  chmodSync(socketPath, 0o600);
+  try {
+    await new Promise((ok, bad) => { server.once('error', bad); server.listen(socketPath, ok); });
+    chmodSync(socketPath, 0o600);
+  } catch (e) {
+    server.close();
+    removeNow(dir);
+    throw e;
+  }
   // The proxy keeps no process alive by itself: a client it serves does, while it runs.
   server.unref();
   const close = () => new Promise((ok) => {
     for (const s of live) s.destroy();
-    server.close(() => { rmSync(socketPath, { force: true }); ok(); });
+    server.close(() => { removeNow(dir); ok(); });
   });
   return { socketPath, dir, refusals, cuts, tunnels, close };
 }
@@ -394,8 +492,8 @@ function toResponse({ status, headers }, body, method) {
 }
 
 /**
- * An egress session: the proxy (started on first use, in the directory `dir()` makes) and the
- * sandbox (checked on first use), and the two clients that use them:
+ * An egress session: the proxy (started on first use, its socket in a directory of its own) and
+ * the sandbox (checked on first use), and the two clients that use them:
  *
  *   transport(u, { method, headers, body, signal })
  *       one HTTPS request through the proxy by a Node child in the sandbox, as a `Response`
@@ -412,13 +510,13 @@ function toResponse({ status, headers }, body, method) {
  * `sandbox` is `egressSandbox`'s options, `proxy` `startEgressProxy`'s; `trustPem` replaces the
  * fetch child's certificate authorities with one PEM (the selftest's own; never set otherwise).
  */
-export function openEgress({ dir, sandbox: sandboxOpts = {}, proxy: proxyOpts = {}, trustPem } = {}) {
+export function openEgress({ sandbox: sandboxOpts = {}, proxy: proxyOpts = {}, trustPem } = {}) {
   let sandbox = null;
   let proxy = null;
   const ready = async () => {
     const sb = await (sandbox ??= egressSandbox(sandboxOpts));
     if (sb.refusal) throw new Error(`fetch refused: ${sb.refusal}; there is no other way out`);
-    const px = await (proxy ??= (async () => startEgressProxy({ ...proxyOpts, dir: dir() }))());
+    const px = await (proxy ??= (async () => startEgressProxy(proxyOpts))());
     return { sb, px };
   };
 
