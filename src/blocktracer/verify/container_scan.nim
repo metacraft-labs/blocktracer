@@ -58,7 +58,7 @@ import codetracer_trace_writer/[new_trace_reader, step_map_builder, call_stream,
 
 import ../chain/source_display
 
-const ContainerScanVersion* = "container-scan/3"
+const ContainerScanVersion* = "container-scan/4"
   ## Part of every cache key a caller derives from this module's verdict: a change
   ## to what is decoded or how it is judged changes this, so no verdict reached by
   ## an older rule is reused. `/2`: variable values are decoded and judged. `/3`:
@@ -178,11 +178,39 @@ proc text(b: openArray[byte]): string =
   result = newString(b.len)
   if b.len > 0: copyMem(addr result[0], unsafeAddr b[0], b.len)
 
-proc collectValueTexts(v: ValueRecord, acc: var seq[string]) =
-  ## Every text `v` carries, at any depth. Numeric kinds (ints, floats, bools,
-  ## big integers) carry none. A `ValueRef` names a compound value encoded
-  ## earlier in the same stream, whose texts are collected where it is encoded;
-  ## a `Cell` names a place, whose value arrives in its own value-stream event.
+proc spellsText*(typeName: string): bool =
+  ## Whether a value of this type (by its name in the container's type table)
+  ## spells text (Source-Resolution §4.4, "What the container check judges as debug
+  ## data"): a byte array or slice (`[u8; N]`, `[u8]`, `&[u8]`, `&[u8; N]`) or a
+  ## string (`str<N>`, `str`). Such a value is a sequence of bytes, and it is
+  ## decoded to text and judged like any string; only an isolated numeric scalar
+  ## (an integer or a field element) is a number that carries no text.
+  var n = ""
+  for c in typeName:
+    if c notin Whitespace: n.add c
+  if n.startsWith("&"): n = n[1 .. ^1]
+  n == "str" or (n.startsWith("str<") and n.endsWith(">")) or n == "[u8]" or
+    (n.startsWith("[u8;") and n.endsWith("]"))
+
+proc bytesText(v: ValueRecord): tuple[ok: bool, text: string] =
+  ## The text a sequence of byte values spells: every element an integer in
+  ## 0..255. Anything else (a field element, a wider integer) spells nothing that
+  ## can be read without guessing its packing, and is not decoded.
+  if v.kind != vrkSequence: return
+  for e in v.seqElements:
+    if e.kind != vrkInt or e.intVal < 0 or e.intVal > 255: return
+    result.text.add char(e.intVal)
+  result.ok = true
+
+proc collectValueTexts(v: ValueRecord, types: openArray[string], acc: var seq[string]) =
+  ## Every text `v` carries, at any depth. An isolated numeric scalar (int, float,
+  ## bool, big integer) carries none. A sequence whose type (`types`, the
+  ## container's type table) spells text (`spellsText`) is decoded to that text,
+  ## wherever it is nested. A string packed into field elements is not typed as one
+  ## and is not decoded: its packing cannot be read without guessing. A `ValueRef`
+  ## names a compound value encoded earlier in the same stream, whose texts are
+  ## collected where it is encoded; a `Cell` names a place, whose value arrives in
+  ## its own value-stream event.
   case v.kind
   of vrkString: acc.add v.text
   of vrkRaw: acc.add v.rawStr
@@ -190,19 +218,23 @@ proc collectValueTexts(v: ValueRecord, acc: var seq[string]) =
   of vrkChar: acc.add $v.charVal
   of vrkEnum: acc.add v.enumName
   of vrkSequence:
-    for e in v.seqElements: collectValueTexts(e, acc)
+    let t = int(topLevelTypeId(v))
+    if t >= 0 and t < types.len and spellsText(types[t]):
+      let b = bytesText(v)
+      if b.ok: acc.add b.text
+    for e in v.seqElements: collectValueTexts(e, types, acc)
   of vrkTuple:
-    for e in v.tupleElements: collectValueTexts(e, acc)
+    for e in v.tupleElements: collectValueTexts(e, types, acc)
   of vrkSet:
-    for e in v.setMembers: collectValueTexts(e, acc)
+    for e in v.setMembers: collectValueTexts(e, types, acc)
   of vrkStruct:
     for n in v.fieldNames: acc.add n
-    for e in v.fieldValues: collectValueTexts(e, acc)
+    for e in v.fieldValues: collectValueTexts(e, types, acc)
   of vrkVariant:
     acc.add v.discriminator
-    for e in v.contents: collectValueTexts(e, acc)
+    for e in v.contents: collectValueTexts(e, types, acc)
   of vrkReference:
-    for e in v.dereferenced: collectValueTexts(e, acc)
+    for e in v.dereferenced: collectValueTexts(e, types, acc)
   of vrkInt, vrkFloat, vrkBool, vrkNone, vrkCell, vrkBigInt, vrkValueRef: discard
 
 proc collectTypeIds(v: ValueRecord, acc: var seq[uint64]) =
@@ -240,7 +272,7 @@ proc addValue(facts: var ContainerFacts, record, call, varnameId: int, at: strin
   collectTypeIds(v.get, use.typeIds)
   facts.valueUses.add use
   var texts: seq[string]
-  collectValueTexts(v.get, texts)
+  collectValueTexts(v.get, facts.types, texts)
   for t in texts:
     if t.len > 0:
       facts.valueTexts.add ValueText(record: record, call: call, at: at, text: t)

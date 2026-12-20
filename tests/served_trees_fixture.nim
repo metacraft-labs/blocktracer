@@ -16,16 +16,23 @@
 ## `{string}`, `{int}`, `{seq: [value]}`, `{tuple: [value]}`, `{struct: [value],
 ## fields?: [name]}`, `{variant, of: value}`, `{raw}`, `{error}`, `{enum}`, or
 ## `{cborHex}` — bytes written as they are, for a value that does not decode.
+## Any value may carry `type: NAME`: it, and the values nested in it, are written
+## with that type, registered in the type table under NAME (e.g. `[u8; 5]`,
+## `str<5>`); otherwise the type is `Field`.
 
-import std/[json, os, strutils]
+import std/[json, os, strutils, tables]
 import results
 import codetracer_trace_types
 import codetracer_ctfs/[compact, base40]
 import codetracer_trace_writer/[multi_stream_writer, compact_profile, cbor, call_stream,
   value_stream]
 
-proc valueOf(j: JsonNode, typeId: TypeId): ValueRecord =
+var namedTypes = initTable[string, TypeId]()
+  ## The type ids of the `type` names the spec's values carry (`registerValueTypes`).
+
+proc valueOf(j: JsonNode, parentType: TypeId): ValueRecord =
   ## The ValueRecord a fixture spec describes (see the module comment).
+  let typeId = (if j.hasKey("type"): namedTypes[j["type"].getStr] else: parentType)
   if j.hasKey("string"): ValueRecord(kind: vrkString, text: j["string"].getStr, strTypeId: typeId)
   elif j.hasKey("int"): ValueRecord(kind: vrkInt, intVal: j["int"].getInt, intTypeId: typeId)
   elif j.hasKey("raw"): ValueRecord(kind: vrkRaw, rawStr: j["raw"].getStr, rawTypeId: typeId)
@@ -60,6 +67,18 @@ proc valueBytes(j: JsonNode, typeId: TypeId): seq[byte] =
     enc.encodeCborValueRecord(valueOf(j, typeId))
     result = enc.getBytes
 
+proc registerValueTypes(w: var MultiStreamTraceWriter, j: JsonNode) =
+  ## Register, once, every `type` name a value in `j` carries, at any depth.
+  case j.kind
+  of JObject:
+    if j.hasKey("type") and j["type"].kind == JString and j["type"].getStr notin namedTypes:
+      namedTypes[j["type"].getStr] = TypeId(w.registerType(j["type"].getStr,
+                                                           uint8(ord(tkString))).get)
+    for _, x in j: registerValueTypes(w, x)
+  of JArray:
+    for x in j: registerValueTypes(w, x)
+  else: discard
+
 proc main(): int =
   let spec = parseJson(readFile(paramStr(1)))
   let outPath = spec["out"].getStr
@@ -78,6 +97,7 @@ proc main(): int =
   let addrVar = w.registerVarname("contractAddress").get
   for n in spec{"varnames"}.getElems: discard w.registerVarname(n.getStr).get
   for t in spec{"types"}.getElems: discard w.registerType(t.getStr, uint8(ord(tkString))).get
+  registerValueTypes(w, spec["body"])
   for sv in spec{"sourceViews"}.getElems:
     let t = sv["text"].getStr
     var content = newSeq[byte](t.len)

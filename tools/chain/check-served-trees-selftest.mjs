@@ -335,6 +335,25 @@ console.log('variable values: decoded in full; names unscanned, values judged (S
     ok(failsWith(await run(valueCase(v({ string: value }), { withBundle: false })), `(${shape})`),
        `the private-path matcher recognises ${shape}`);
   }
+  // A byte array or a string type spells text: it is decoded and judged like a string,
+  // nested or not. Only an isolated numeric scalar is a number that carries none.
+  const bytesOf = (s, type) => ({ type, seq: [...Buffer.from(s, 'utf8')].map((b) => ({ int: b })) });
+  for (const [what, value, needle, opts] of [
+    ['a private-path-shaped [u8; N] value', bytesOf(PRIVATE, `[u8; ${PRIVATE.length}]`), 'private-path-shaped text', { withBundle: false }],
+    ['a private-path-shaped str<N> value', bytesOf(PRIVATE, `str<${PRIVATE.length}>`), 'private-path-shaped text', { withBundle: false }],
+    ['a private-path-shaped [u8; N] value nested in a struct and an array',
+      { struct: [{ int: 1 }, { seq: [bytesOf(PRIVATE, `[u8; ${PRIVATE.length}]`)] }], fields: ['a', 'b'] },
+      'private-path-shaped text', { withBundle: false }],
+    ['a withheld class\'s path in a [u8] value', bytesOf(`at ${SECRET_PATH}:5`, '[u8]'), `names the path '${SECRET_PATH}'`, {}],
+  ]) {
+    const r = await run(valueCase(v(value), opts));
+    ok(failsWith(r, needle) && !r.text.includes(PRIVATE) && !r.text.includes('example-user'),
+       `${what} is decoded to text and fails (values)`);
+  }
+  ok((await run(valueCase(v({ type: 'Field', int: 1234567 }), { withBundle: false }))).code === 0,
+     'CONTROL: a numeric scalar is a number, not text, and passes');
+  ok((await run(valueCase(v(bytesOf('transfer ok', '[u8; 11]'))))).code === 0,
+     'CONTROL: a [u8] value spelling clean text passes');
   ok((await run(valueCase([{ name: 'opcode', value: { string: 'src/home/user.nr' } }, { name: 'contextId', value: { string: '/home/' } },
     { name: 'l2Gas', value: { string: 'homework/home/x' } }, { name: 'daGas', value: { string: '/nix/store/short-x' } }],
     { withBundle: false }))).code === 0,
@@ -552,6 +571,7 @@ mkdir -p "$dest" && echo x > "$dest/one-\${prefix}.json"
 
 console.log(`\nassertion count: ${n}`);
 assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 6 + 2 + 4 + 2 + 4) + 11 + 5 + 3
-  + 5 + 4);
+  + 5 + 4
+  + 6);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');
