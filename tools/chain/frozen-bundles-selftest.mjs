@@ -133,7 +133,7 @@ console.log('a resolution with its debug information removed is read without thr
 
 console.log('the sidecar names one exact, clean runtime revision, or is not written');
 {
-  const C = 'fee706d780b464c863e584c02a7787ba4c466ac3';
+  const C = '44341aef94c6822ddf298ab9ab5eb399b05c7210';
   ok(sidecarRuntimeCommitOf({ commit: C, dirty: false }) === C, 'a clean commit is recorded');
   ok(assert.throws(() => sidecarRuntimeCommitOf({ commit: C, dirty: true }),
                    /uncommitted changes/) === undefined, 'a dirty runtime is refused');

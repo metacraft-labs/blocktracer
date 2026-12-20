@@ -700,7 +700,8 @@ chain-selftest:
     # one — and the history backfill's named rows, seal and refusals.
     node tools/chain/site-publish-selftest.mjs
     # Offline: the follower re-checks its block record at finality and replaces a block a
-    # reorg replaced, with its rows re-decided (lib/finality.mjs).
+    # reorg replaced, with its rows re-decided (lib/finality.mjs), and bounds each tick so a
+    # burst cannot hold off the next poll (lib/follower-tick.mjs).
     node tools/chain/follower-finality-selftest.mjs
     # Offline and toolchain-free: Recorder-EVM CXP-EVM-1's declared instance set and
     # each instance's identity (CAIP-2, currency, block time, finality), each arm beside
@@ -1293,6 +1294,15 @@ body-proxy-selftest runtime:
 #       "$(nix build .#chain-runtime-historical --no-link --print-out-paths)"
 body-recheck-selftest runtime stale:
     node tools/chain/body-recheck-selftest.mjs --runtime {{runtime}} --stale-runtime {{stale}}
+
+# The class recomputation for real: build the release runtime this repository pins
+# (`packages.aztec-recomputer-runtime`) and recompute FeeJuice's executed class through the
+# recomputation client, with the unit's fixed command (tools/chain/recompute-client-real.mjs).
+recompute-client-real:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rel="$(nix build .#aztec-recomputer-runtime --no-link --print-out-paths)"
+    node tools/chain/recompute-client-real.mjs "$rel"
 
 # After moving the aztec-avm-runtime pin in flake.nix/flake.lock: rewrite lib/runtime-pin.json from
 # the runtime the flake now builds, then commit it WITH the pin move (body-recheck-selftest fails

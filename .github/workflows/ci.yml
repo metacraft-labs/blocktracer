@@ -600,7 +600,7 @@ jobs:
       # They are all offline and toolchain-free, which is why they belong in
       # THIS job rather than behind the Nix runner.
       - name: Does the replay verdict rule bite? (which outcome a driver run is)
-        # 188 assertions over nineteen cases of recorded driver output. The three
+        # 199 assertions over nineteen cases of recorded driver output. The three
         # that have already
         # cost something are pinned as fixtures: a non-zero exit that is a
         # divergence and not a refusal, a refusal whose name was `unknown`
@@ -1442,12 +1442,16 @@ jobs:
         run: node tools/chain/site-publish-selftest.mjs
 
       - name: Does the follower replace a block a reorg replaced?
-        # 24 assertions, host-independent: the node is a function over a canonical chain.
+        # 46 assertions, host-independent: the node is a function over a canonical chain
+        # (one arm serves it on loopback to a --dry-run follower).
         #
         # The follower records blocks up to the proposed tip; lib/finality.mjs re-checks each
         # height once it finalizes, replaces a block the node no longer has, re-decides its
         # rows, and forgets a dropped transaction so it can be caught again. A source mutant
-        # with the hash comparison disabled must keep the orphan.
+        # with the hash comparison disabled must keep the orphan. A tick is bounded
+        # (lib/follower-tick.mjs): a burst in fake time must re-poll at a block boundary, a
+        # cut candidate keeps no outcome and the record stops below it, and a mutant without
+        # the in-loop bound must replay the burst unbroken.
         run: node tools/chain/follower-finality-selftest.mjs
 
       - name: Is the EVM instance set the declared one, each with its own identity?
