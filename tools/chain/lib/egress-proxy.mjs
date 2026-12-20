@@ -281,26 +281,67 @@ export function egressSocketDir({ bases = defaultSocketBases(), uid = currentUid
       }
       return { dir, socketPath };
     } catch (e) {
-      rmSync(dir, { recursive: true, force: true });
-      throw e;
+      throw keepingOriginal(e, removeSocketDir(dir, uid));
     }
   }
   throw new Error(`egress proxy refused: no directory may hold its socket (${tried.join('; ')}); a UNIX socket path `
     + `holds at most ${MAX_SOCKET_PATH} bytes, so where the temporary directory is too deep, set TMPDIR to a shorter one`);
 }
 
+/**
+ * Removes a socket directory `egressSocketDir` made, and returns the error that stopped it, or
+ * null: it never throws, so a failed cleanup can never take the place of the error that led to
+ * it. The directory is opened back up to 0700 first, because a directory without its owner's
+ * write and search bits (an umask that masks them, or a mode changed while it ran) cannot be
+ * emptied. Only that one directory is touched: it must still be a directory of this user's
+ * and not a symbolic link (`lstat`), so no link is followed and nothing outside it is changed;
+ * what it holds is the proxy's socket.
+ */
+function removeSocketDir(dir, uid = currentUid()) {
+  liveSocketDirs.delete(dir);
+  try {
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== uid) {
+      return new Error(`'${dir}' is no longer this user's directory, so it was left as it is`);
+    }
+    chmodSync(dir, 0o700);
+    rmSync(dir, { recursive: true, force: true });
+    return null;
+  } catch (e) {
+    return e?.code === 'ENOENT' ? null : e;
+  }
+}
+
+/**
+ * `original`, with `cleanup` (an error from `removeSocketDir`, or null) attached to it as
+ * `cleanupError` where it can carry one: the error a caller sees is always the original.
+ */
+function keepingOriginal(original, cleanup) {
+  if (cleanup !== null && original !== null && typeof original === 'object' && !('cleanupError' in original)) {
+    try { original.cleanupError = cleanup; } catch { /* a frozen error keeps its own shape */ }
+  }
+  return original;
+}
+
+const cleanupLine = (dir, e) => `egress proxy could not remove its socket directory '${dir}': ${e?.message ?? e}`;
+
 // The socket directories of the proxies still running, removed when the process exits, so a
-// process that never stops its proxy leaves none behind. One `exit` listener for all of them.
+// process that never stops its proxy leaves none behind. One `exit` listener for all of them;
+// a directory it cannot remove is reported and does not stop the others.
 const liveSocketDirs = new Set();
 let exitHook = false;
 const removeAtExit = (dir) => {
   liveSocketDirs.add(dir);
   if (!exitHook) {
     exitHook = true;
-    process.once('exit', () => { for (const d of liveSocketDirs) rmSync(d, { recursive: true, force: true }); });
+    process.once('exit', () => {
+      for (const d of [...liveSocketDirs]) {
+        const e = removeSocketDir(d);
+        if (e !== null) defaultLog(cleanupLine(d, e));
+      }
+    });
   }
 };
-const removeNow = (dir) => { liveSocketDirs.delete(dir); rmSync(dir, { recursive: true, force: true }); };
 
 /**
  * Starts the egress proxy on `<dir>/egress.sock`, `dir` a fresh private directory it makes for
@@ -315,11 +356,14 @@ const removeNow = (dir) => { liveSocketDirs.delete(dir); rmSync(dir, { recursive
  * host's loopback: `hosts` (the allow-list), `resolve` (the name lookup), `addressAllowed` (the
  * address rule), and `upstreamPort`, the port the proxy connects to in place of 443 while the
  * CONNECT request must still name 443 (an unprivileged test server cannot listen on 443).
- * `socketBases` is the seam of where the socket directory may be made (`defaultSocketBases`).
+ * `socketBases` is the seam of where the socket directory may be made (`defaultSocketBases`),
+ * and `afterListen({ dir, socketPath })` runs once the socket exists and before it is made
+ * 0600, so the selftest can fail a start at that point (never set otherwise).
  */
 export async function startEgressProxy({
   socketBases = defaultSocketBases(), hosts = EGRESS_HOSTS, resolve, addressAllowed, upstreamPort = EGRESS_PORT,
   maxTunnelBytes = EGRESS_LIMITS.maxTunnelBytes, tunnelTimeoutMs = EGRESS_LIMITS.tunnelTimeoutMs, log = defaultLog,
+  afterListen,
 } = {}) {
   const { dir, socketPath } = egressSocketDir({ bases: socketBases });
   removeAtExit(dir);
@@ -421,17 +465,23 @@ export async function startEgressProxy({
   const server = createServer(handle);
   try {
     await new Promise((ok, bad) => { server.once('error', bad); server.listen(socketPath, ok); });
+    if (afterListen !== undefined) await afterListen({ dir, socketPath });
     chmodSync(socketPath, 0o600);
   } catch (e) {
     server.close();
-    removeNow(dir);
-    throw e;
+    const cleanup = removeSocketDir(dir);
+    if (cleanup !== null) log(cleanupLine(dir, cleanup));
+    throw keepingOriginal(e, cleanup);
   }
   // The proxy keeps no process alive by itself: a client it serves does, while it runs.
   server.unref();
   const close = () => new Promise((ok) => {
     for (const s of live) s.destroy();
-    server.close(() => { removeNow(dir); ok(); });
+    server.close(() => {
+      const cleanup = removeSocketDir(dir);
+      if (cleanup !== null) log(cleanupLine(dir, cleanup));
+      ok();
+    });
   });
   return { socketPath, dir, refusals, cuts, tunnels, close };
 }

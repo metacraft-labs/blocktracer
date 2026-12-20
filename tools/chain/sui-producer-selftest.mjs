@@ -1429,6 +1429,58 @@ test('§10 source resolution: provider, outcome and revision per package entered
          && bases.includes(dirname(px0.dir)) && Buffer.byteLength(px0.socketPath) <= MAX_SOCKET_PATH && MAX_SOCKET_PATH === 103
          && removed && /without the sticky bit/.test(openRefused) && openLeft === 0 && closedUsed);
 
+      // Cleanup must never hide the error that started it. Three starts that fail, or stop,
+      // AFTER the socket directory is made. These arms need a non-root uid: root ignores the
+      // permission bits, so nothing would fail.
+      //
+      // First, an umask that masks every permission bit: `mkdtemp` makes the directory 0000 and
+      // listening in it fails (EACCES). The caller must see that listen failure, and the
+      // (empty) directory must still be removed.
+      const umaskBase = mkdtempSync(join(realpathSync('/tmp'), 'sui-egress-umask-'));
+      const umaskLog = [];
+      const umask0 = process.umask(0o777);
+      let umaskErr;
+      try {
+        umaskErr = await startEgressProxy({ socketBases: [umaskBase], log: (l) => umaskLog.push(l) })
+          .then(async (p) => { await p.close(); return 'accepted'; }, (e) => e);
+      } finally {
+        process.umask(umask0);
+      }
+      const umaskLeft = readdirSync(umaskBase);
+      ck(`under umask 0777 a start that fails after its directory is made rejects with the ORIGINAL error (${
+        umaskErr?.syscall ?? '-'} ${umaskErr?.code ?? umaskErr}: '${umaskErr?.message ?? umaskErr}'), not the cleanup's, `
+         + `and the directory is still removed (${umaskLeft.length} left, ${umaskLog.length} cleanup line(s) logged)`,
+         process.getuid() !== 0 && umaskErr instanceof Error && umaskErr.syscall === 'listen' && umaskErr.code === 'EACCES'
+         && umaskErr.cleanupError === undefined && umaskLeft.length === 0 && umaskLog.length === 0);
+
+      // Then a start that fails once the socket exists in a directory left 0000 (the selftest's
+      // `afterListen` hook closes the directory and throws): it cannot be emptied until it is
+      // opened back up. The caller must see the hook's error, with the directory removed.
+      const forced = new Error('forced failure after listen');
+      let hookDir = null;
+      const afterErr = await startEgressProxy({ socketBases: [umaskBase], log: (l) => umaskLog.push(l),
+        afterListen: ({ dir }) => { hookDir = dir; chmodSync(dir, 0o000); throw forced; } })
+        .then(async (p) => { await p.close(); return 'accepted'; }, (e) => e);
+      const afterLeft = readdirSync(umaskBase);
+      ck(`a start that fails after listening, its socket directory left 0000, rejects with the ORIGINAL error ('${
+        afterErr?.message ?? afterErr}'), not the cleanup's, and the directory is still removed (${afterLeft.length} left)`,
+         afterErr === forced && afterErr.cleanupError === undefined && hookDir !== null && !existsSync(hookDir)
+         && afterLeft.length === 0 && umaskLog.length === 0);
+
+      // And close() of a running proxy whose directory was made 0500 meanwhile: the socket in
+      // it cannot be unlinked until the directory is opened back up. close() must resolve (an
+      // error thrown from the server's close callback would end the whole process) and the
+      // directory must be removed.
+      const pxShut = await startEgressProxy({ socketBases: [umaskBase], log: (l) => umaskLog.push(l) });
+      chmodSync(pxShut.dir, 0o500);
+      const shut = await pxShut.close().then(() => 'resolved', (e) => `rejected: ${e.message}`);
+      const shutLeft = readdirSync(umaskBase);
+      ck(`close() of a proxy whose socket directory was made 0500 while it ran ${shut} and removes the directory `
+         + `(${shutLeft.length} left, ${umaskLog.length} cleanup line(s) logged)`,
+         shut === 'resolved' && !existsSync(pxShut.dir) && shutLeft.length === 0 && umaskLog.length === 0);
+      for (const d of readdirSync(umaskBase)) { try { chmodSync(join(umaskBase, d), 0o700); } catch { /* reported above */ } }
+      rmSync(umaskBase, { recursive: true, force: true });
+
       let lookups = 0;
       const counting = async () => { lookups++; return loop(); };
       const pxList = await proxyAt({ resolve: counting, addressAllowed: onlyLoop });
@@ -3224,8 +3276,8 @@ let realFailed = 0;
 // cross-checks it against the Justfile header and ci.yml. Arms skipped by name on this
 // platform are added to what ran, never counted as passes.
 const skipped = skips.count;
-if (asserted + skipped !== 241) {
-  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 241 — a case was added, `
+if (asserted + skipped !== 244) {
+  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 244 — a case was added, `
     + 'removed or skipped without its name.');
   failed++;
 } else {
