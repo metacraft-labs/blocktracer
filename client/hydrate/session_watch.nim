@@ -7,9 +7,9 @@
 ## The engine deadline in `hydrate.nim` used to choose between two sentences on
 ## ONE fact: whether the worker had posted `wasm-loaded`. Once it had, the page
 ## said the engine "would not open this trace container … it rejected the
-## container's format". That inference was measured false (codetracer-pm
-## `issues/2026-11-26-large-evm-recordings-cannot-be-debugged-in-the-hydrated-
-## debug-page.md`): on a 673,363-step EVM recording the engine had loaded the
+## container's format". That inference was measured false, while finding why a
+## large EVM recording could not be debugged in the hydrated debug page: on a
+## 673,363-step EVM recording the engine had loaded the
 ## container in 0.6 s and was still working on `launch` when the deadline fired.
 ## It had refused nothing.
 ##

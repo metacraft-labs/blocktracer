@@ -1456,7 +1456,10 @@ test('§7 the census is well formed');
 {
   ck(`it declares the format this build reads`,
      contract.format === 'blocktracer/snapshot-contract@1');
-  ck('it names the spec section it transcribes', /Data-Contract\.md §5/.test(contract.spec));
+  // The specification is not part of this repository, so the field names the document and
+  // section rather than a path into another checkout.
+  ck('it names the spec section it transcribes, and no path outside this repository',
+     /^Data-Contract §5\b/.test(contract.spec) && !contract.spec.includes('/'));
   ck('it names the reader it is checked against',
      contract.reader === 'src/blocktracer/chain/ingest.nim'
      && existsSync(join(root, contract.reader)));
@@ -1486,5 +1489,5 @@ if (failed) {
   console.error(`snapshot-contract-selftest: ${failed} failing assertion(s)`);
   process.exit(1);
 }
-console.error('PASS — the reader and Data-Contract.md §5 name the same members, '
+console.error('PASS — the reader and Data-Contract §5 name the same members, '
   + 'the same rules, and the same paths.');

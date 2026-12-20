@@ -203,8 +203,8 @@ export async function run({ browser, site, j }) {
     // for: the landing's answer on the DOM, and a live reveal
     // (`data-reveal-seq`, which the exporter does not write). Bounded; on a
     // timeout the read below is of whatever is there, and judged as such
-    // (codetracer-pm
-    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // (see
+    // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
     const landed = await waitForLanding(live.page);
     await waitForFacts(
       live.page,

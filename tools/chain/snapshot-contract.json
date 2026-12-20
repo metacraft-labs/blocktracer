@@ -50,7 +50,7 @@
   ],
 
   "format": "blocktracer/snapshot-contract@1",
-  "spec": "codetracer-specs/BlockTracer/Data-Contract.md §5",
+  "spec": "Data-Contract §5, the snapshot data contract",
   "reader": "src/blocktracer/chain/ingest.nim",
 
   "rules": {
@@ -278,7 +278,7 @@
     "from a stated set rather than from whatever a snapshot says."
   ],
   "prestateStrategies": {
-    "source": "codetracer-specs/BlockTracer/Chain-Support-Matrix.md §1.4",
+    "source": "Chain-Support-Matrix §1.4, the table of prestate strategies",
     "tokens": [
       "version-addressed",
       "self-contained",

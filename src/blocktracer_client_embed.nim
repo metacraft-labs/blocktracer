@@ -2,7 +2,7 @@
 ##
 ## **This is the only module in the repository that imports `codetracer_embed`,
 ## and the dependency runs one way: Client SDK → Embed SDK, never the reverse**
-## ([Client-SDK.md](../../codetracer-specs/BlockTracer/Client-SDK.md) §1.1).
+## (the Client SDK specification, §1.1).
 ## `ci/test/client-sdk-boundary.sh` enforces both halves of that sentence.
 ##
 ## ## Why this is a separate module and not part of the facade

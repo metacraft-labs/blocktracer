@@ -48,19 +48,28 @@
 //   - A repository path or file path with `..`, a leading `/`, a backslash, a control
 //     character or an empty segment is refused, as is a revision that is not a plain
 //     ref name or a 40-hex commit.
+//   - Every transfer leaves through ONE egress path (`egress-proxy.mjs`): the client that
+//     makes it — Node for a file or a registry answer, git for a tree listing — runs in a
+//     bubblewrap sandbox with a network namespace of its own, holding only a loopback
+//     interface, and the egress proxy's UNIX socket bound into it is its only way out. The
+//     proxy allows the fixed host list on port 443 alone, resolves each name once itself,
+//     refuses every special-purpose address, connects only to the address it checked, caps
+//     each tunnel's bytes and time, and carries TLS end to end (it sees no plaintext and holds
+//     no credential). A host where the sandbox cannot be made refuses the fetch; there is no
+//     direct path to fall back to.
 //   - Bytes are fetched by `fetchLimited` alone: `https:` only, a fixed host allow-list
-//     (`FETCH_HOSTS`), the host resolved once and every address it resolves to checked
-//     public, the connection made to the checked address and no other (the name stays the
-//     Host header, the TLS server name and the name the certificate is verified for), no
-//     proxy, redirects refused rather than followed, and a byte cap and a deadline enforced
-//     WHILE the body streams, so a response that never ends or is larger than declared is
-//     cut off.
+//     (`FETCH_HOSTS`), the host resolved and checked public before the sandbox is started,
+//     the name kept as the Host header, the TLS server name and the name the certificate is
+//     verified for, redirects refused rather than followed, and a byte cap and a deadline
+//     enforced WHILE the body streams, so a response that never ends or is larger than
+//     declared is cut off.
 //   - The tree a revision holds is read with git over https from github.com — trees only
 //     (`--depth 1 --filter=blob:none`, lazy fetching disabled with `GIT_NO_LAZY_FETCH`),
-//     with no user or system git configuration, no credential helper, no proxy, certificate
-//     verification on and redirects off. github.com is resolved and checked the same way,
-//     and git is handed the checked address (`http.curloptResolve`, git 2.37 or later), so
-//     its transfers connect only to it.
+//     with no user or system git configuration, no credential helper, certificate
+//     verification on against a system bundle from a fixed list (the caller's CA variables are
+//     dropped), and redirects off. github.com is checked the same way before a transfer, and
+//     git's only proxy is the egress bridge inside the sandbox (`GIT_PROXY_ARGS`); every git
+//     invocation that does not transfer runs with every transport refused (`GIT_LOCAL_ARGS`).
 //     The tree's blob ids then bind each fetched file: a file whose git blob id is not the one
 //     the tree names at that commit is refused. Listing first also means the file-count
 //     limit is applied before any file is fetched.
@@ -77,14 +86,16 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
-import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
-import { request as httpsRequest } from 'node:https';
-import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import {
+  accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  realpathSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve as resolvePath, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 import { Bcs } from './aptos-source.mjs';
+import { BRIDGE_PORT, isNonPublicAddress, openEgress, validatedAddress } from './egress-proxy.mjs';
 import { isSystemPackage, moduleSelfId, normalizeId } from './sui-packages.mjs';
 
 const run = promisify(execFile);
@@ -351,150 +362,43 @@ export function mvrSourcePlan(pkg, { name, atVersion }) {
 
 // ── THE ONE FETCH PATH ────────────────────────────────────────────────────────────────
 
-// The IPv4 ranges that are not globally reachable unicast, as `[base, prefix length]`: the
-// IANA IPv4 Special-Purpose Address Registry's entries that are not globally reachable
-// (https://www.iana.org/assignments/iana-ipv4-special-registry/), 6to4 relay anycast
-// 192.88.99.0/24 (deprecated by RFC 7526), multicast 224.0.0.0/4 and 240.0.0.0/4, which
-// together are 224.0.0.0/3 and hold the limited broadcast 255.255.255.255.
-const V4_NON_PUBLIC = [
-  [0x00000000, 8],   // 0.0.0.0/8       "this network"
-  [0x0a000000, 8],   // 10.0.0.0/8      private
-  [0x64400000, 10],  // 100.64.0.0/10   shared address space (CGN)
-  [0x7f000000, 8],   // 127.0.0.0/8     loopback
-  [0xa9fe0000, 16],  // 169.254.0.0/16  link-local
-  [0xac100000, 12],  // 172.16.0.0/12   private
-  [0xc0000000, 24],  // 192.0.0.0/24    IETF protocol assignments
-  [0xc0000200, 24],  // 192.0.2.0/24    documentation (TEST-NET-1)
-  [0xc0586300, 24],  // 192.88.99.0/24  6to4 relay anycast
-  [0xc0a80000, 16],  // 192.168.0.0/16  private
-  [0xc6120000, 15],  // 198.18.0.0/15   benchmarking
-  [0xc6336400, 24],  // 198.51.100.0/24 documentation (TEST-NET-2)
-  [0xcb007100, 24],  // 203.0.113.0/24  documentation (TEST-NET-3)
-  [0xe0000000, 3],   // 224.0.0.0/3     multicast, reserved, limited broadcast
-];
-
-const v4NonPublic = (n) => V4_NON_PUBLIC.some(([base, bits]) =>
-  Math.floor(n / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits)));
+// The address rule (`isNonPublicAddress`) and the one-lookup check (`validatedAddress`) are the
+// egress proxy's, which applies them to every tunnel it opens; they are re-exported here, and
+// `fetchLimited` and `pinnedGit` also apply them first, so a name that resolves to a
+// special-purpose address is refused before a sandbox is started for it.
+export { isNonPublicAddress, validatedAddress };
 
 /**
- * The eight 16-bit groups of an IPv6 address in any RFC 4291 §2.2 spelling
- * (https://www.rfc-editor.org/rfc/rfc4291#section-2.2): `::` compression, leading zeros, a
- * dotted IPv4 tail. The caller has checked `isIP(addr) === 6` and removed any zone id.
+ * The egress session every fetch and every git transfer here goes through unless a caller hands
+ * its own (`openEgress`): the proxy's socket in a fresh private directory (`privateScratch`),
+ * removed when the process exits. Made on first use, so a run that fetches nothing starts no
+ * proxy and needs no sandbox.
  */
-function v6Groups(addr) {
-  let text = addr.toLowerCase();
-  const tail = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
-  if (tail) {
-    const [a, b, c, d] = tail[1].split('.').map(Number);
-    text = `${text.slice(0, tail.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+let egressSession = null;
+export function defaultEgress() {
+  if (egressSession === null) {
+    let made = null;
+    egressSession = openEgress({ dir: () => (made = privateScratch('sui-egress')) });
+    process.once('exit', () => { if (made !== null) rmSync(made, { recursive: true, force: true }); });
   }
-  const [head, rest] = text.split('::');
-  const part = (t) => (t ? t.split(':').map((g) => parseInt(g, 16)) : []);
-  const hi = part(head);
-  const lo = rest === undefined ? [] : part(rest);
-  return [...hi, ...Array(8 - hi.length - lo.length).fill(0), ...lo];
+  return egressSession;
 }
-
-/**
- * Whether `addr` must not be connected to: anything that is not an IP address, and every
- * address that is not globally reachable unicast. IPv4 is judged by `V4_NON_PUBLIC`. IPv6
- * refuses ::/96 (the unspecified address, loopback and the deprecated IPv4-compatible
- * form), 100::/64 (discard), 2001::/23 (IETF protocol assignments), 2001:db8::/32
- * (documentation), fc00::/7 (unique local), fe80::/10 (link-local) and ff00::/8 (multicast),
- * per the IANA IPv6 Special-Purpose Address Registry
- * (https://www.iana.org/assignments/iana-ipv6-special-registry/). The forms that carry an
- * IPv4 address are judged by that address: ::ffff:0:0/96 (IPv4-mapped), 64:ff9b::/96
- * (NAT64, RFC 6052) and 2002::/16 (6to4, RFC 3056, the address in bits 16-47).
- */
-export function isNonPublicAddress(addr) {
-  const a = String(addr).replace(/%.*$/, '');
-  const kind = isIP(a);
-  if (kind === 4) return v4NonPublic(a.split('.').reduce((n, o) => n * 256 + Number(o), 0));
-  if (kind !== 6) return true;
-  const g = v6Groups(a);
-  const v4At = (i) => g[i] * 65536 + g[i + 1];
-  const zero = (from, to) => g.slice(from, to).every((x) => x === 0);
-  if (zero(0, 6)) return true;
-  if (zero(0, 5) && g[5] === 0xffff) return v4NonPublic(v4At(6));
-  if (g[0] === 0x64 && g[1] === 0xff9b && zero(2, 6)) return v4NonPublic(v4At(6));
-  if (g[0] === 0x2002) return v4NonPublic(v4At(1));
-  if (g[0] === 0x100 && zero(1, 4)) return true;
-  if (g[0] === 0x2001 && (g[1] < 0x200 || g[1] === 0xdb8)) return true;
-  return (g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xff00) === 0xff00;
-}
-
-/**
- * The one address `name` may be connected to: `resolve(name)` is asked ONCE, every address it
- * answers must pass `addressAllowed`, and the first is returned as `{ address, family }`.
- * Every connection this module makes goes to the address this returns and to no other, so a
- * name whose answer changes after the check cannot redirect the connection.
- */
-export async function validatedAddress(name, {
-  resolve = (h) => lookup(h, { all: true }), addressAllowed = (a) => !isNonPublicAddress(a),
-} = {}) {
-  const addrs = await resolve(name);
-  if (!Array.isArray(addrs) || !addrs.length
-      || addrs.some((a) => isIP(String(a?.address)) === 0 || !addressAllowed(a.address))) {
-    throw new Error(`fetch refused: ${name} resolves to a non-public address`);
-  }
-  const { address } = addrs[0];
-  return { address, family: isIP(address) };
-}
-
-/**
- * The HTTP transport `fetchLimited` uses: one request on a fresh connection to the address it
- * is given, never to whatever the name resolves to at connect time. The URL's host stays the
- * request's name: it is the `Host` header, the TLS SNI and the name the server certificate is
- * verified against (Node's default verification, left on). The socket's `lookup` answers the
- * pinned address for any name (https://nodejs.org/api/net.html#socketconnectoptions-connectlistener),
- * and `agent: false` keeps a pooled connection made elsewhere from being reused.
- * `request` and `port` select the client and port; production uses `https.request` on 443.
- * Returns a standard `Response` whose body is the socket's stream.
- */
-export const pinnedTransport = ({ request = httpsRequest, port } = {}) => (u, {
-  address, family, method = 'GET', headers = {}, body, signal,
-}) => new Promise((resolvePromise, reject) => {
-  const pinned = (_name, opts, cb) => {
-    if (typeof opts === 'function') { cb = opts; opts = {}; }
-    if (opts?.all) cb(null, [{ address, family }]);
-    else cb(null, address, family);
-  };
-  const req = request({
-    host: u.hostname, servername: u.hostname, port: port ?? (u.port || 443),
-    path: `${u.pathname}${u.search}`, method, headers, signal, lookup: pinned, agent: false,
-  }, (res) => {
-    // A header or status `Response` will not hold rejects the request instead of throwing
-    // out of this callback.
-    try {
-      const h = new Headers();
-      for (const [k, v] of Object.entries(res.headers)) {
-        for (const x of Array.isArray(v) ? v : [v]) h.append(k, String(x));
-      }
-      const noBody = [204, 205, 304].includes(res.statusCode) || method === 'HEAD';
-      if (noBody) res.resume();
-      resolvePromise(new Response(noBody ? null : Readable.toWeb(res),
-                                  { status: res.statusCode, headers: h }));
-    } catch (e) {
-      res.destroy();
-      reject(e);
-    }
-  });
-  req.on('error', reject);
-  req.end(body);
-});
 
 /**
  * Fetch `url` and return its body as a Buffer. `https:` to an allow-listed host only; the host
- * is resolved once, every address it resolves to must be public, and the connection goes to
- * the address that was checked (`validatedAddress`, `pinnedTransport`); no redirect is
- * followed; the body is read as a stream and refused the moment it passes `maxBytes` or
- * `timeoutMs`. `resolve` is the DNS seam, `transport` the HTTP one (called with the URL and
- * the validated `{ address, family }`), and `addressAllowed` the address rule; the selftest
- * replaces them.
+ * is resolved once and refused unless every address it resolves to is public
+ * (`validatedAddress`); the request is made by `transport`, by default the egress session's
+ * (`defaultEgress`): a Node client in a sandbox with no network of its own, whose one way out is
+ * the egress proxy, which resolves and checks the host again itself and connects only to the
+ * address IT checked. No redirect is followed; the body is read as a stream and refused the
+ * moment it passes `maxBytes` or `timeoutMs`. `resolve` is the DNS seam, `transport` the HTTP
+ * one (called with the URL and the validated `{ address, family }`, which the egress transport
+ * does not use: the proxy's own check is the one that binds the connection), and
+ * `addressAllowed` the address rule; the selftest replaces them.
  */
 export async function fetchLimited(url, {
   maxBytes = LIMITS.maxFileBytes, timeoutMs = LIMITS.timeoutMs, method = 'GET', body,
-  headers = {}, transport = pinnedTransport(), resolve = (h) => lookup(h, { all: true }),
+  headers = {}, transport = (u, o) => defaultEgress().transport(u, o), resolve = (h) => lookup(h, { all: true }),
   addressAllowed,
 } = {}) {
   const u = new URL(url);
@@ -543,111 +447,437 @@ export async function fetchLimited(url, {
 export const rawUrl = (owner, repo, commit, path) => `https://raw.githubusercontent.com/${owner}/${repo}/${
   safeRevision(commit)}/${safeRepoPath(path).split('/').map(encodeURIComponent).join('/')}`;
 
-// git, run with no inherited configuration and no way to prompt, fetch blobs, follow a
-// redirect, go through a proxy or skip certificate verification. The environment variables
-// that would inject configuration (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG`),
-// select another repository and so its configuration (`GIT_DIR`, `GIT_COMMON_DIR`,
-// `GIT_WORK_TREE`), disable verification (`GIT_SSL_NO_VERIFY`) or route through a proxy
-// (curl's `*_proxy`) are dropped.
-const GIT_ENV = (() => {
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
-                GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_ASKPASS: '/bin/false' };
-  for (const k of Object.keys(env)) {
-    if (/^(GIT_CONFIG(_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+))?|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_SSL_NO_VERIFY|GIT_PROXY_COMMAND)$/.test(k)
-        || /^(https?|all|no)_proxy$/i.test(k)) delete env[k];
-  }
-  return env;
-})();
-const GIT_SAFE = ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
-                  '-c', 'credential.helper=', '-c', 'http.followRedirects=false',
-                  '-c', 'http.sslVerify=true', '-c', 'http.proxy='];
+// ── PRIVATE DIRECTORIES ───────────────────────────────────────────────────────────────
+//
+// Every directory this module and its callers write into — the bare tree caches, git's
+// scratch HOME, a build's scratch directory, the dependency cache — must be the user's own:
+// a directory under a shared, world-writable parent with a predictable name (`/tmp/x`) can be
+// made first by another user, or be a symbolic link to somewhere else, and whatever is then
+// read back from it is theirs. `ensurePrivateDir` is the one check, and `privateScratch`
+// makes a fresh directory under a checked parent: `$TMPDIR` when it passes the check, else a
+// directory of the user's cache (`$XDG_CACHE_HOME/blocktracer/<name>` or
+// `~/.cache/blocktracer/<name>`). A `$TMPDIR` that is the shared `/tmp` does not pass (it is
+// root's), so a host with no private TMPDIR builds under the cache directory instead.
 
-/** The host every git transfer here talks to, and the port it is reached on. */
-export const GIT_HOST = 'github.com';
-/**
- * The oldest git that pins a connection's address: `http.curloptResolve` (git 2.37,
- * https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpcurloptResolve) hands
- * curl a `host:port:address` entry (CURLOPT_RESOLVE, https://curl.se/libcurl/c/CURLOPT_RESOLVE.html),
- * so the transfer connects to that address while TLS still verifies the certificate for the
- * host name.
- */
-export const MIN_GIT_VERSION = Object.freeze([2, 37, 0]);
+/** A directory that is refused by `ensurePrivateDir`; its message names why. */
+export class CacheRefusal extends Error {}
 
-/** The `-c` arguments that pin `GIT_HOST:443` to `address` for one git invocation. */
-export const gitPinArgs = (address) => {
-  if (isIP(address) === 0) throw new Error(`'${address}' is not an IP address`);
-  return ['-c', `http.curloptResolve=${GIT_HOST}:443:${isIP(address) === 6 ? `[${address}]` : address}`];
-};
-
-/** `[major, minor, patch]` from `git --version`'s output, or null. */
-export const parseGitVersion = (out) => {
-  const m = /git version (\d+)\.(\d+)(?:\.(\d+))?/.exec(String(out));
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : null;
-};
-
-const defaultGitRun = (args, opts = {}) => run('git', args,
-  { env: GIT_ENV, timeout: LIMITS.timeoutMs * 4, maxBuffer: 64 << 20, ...opts });
+/** This process's uid, or -1 where the platform has none. */
+export const currentUid = () => (typeof process.getuid === 'function' ? process.getuid() : -1);
 
 /**
- * A git runner for `gitTree`: every invocation carries `GIT_SAFE`, and every invocation that
- * reaches the network (`network: true`) also carries the pin for an address of `GIT_HOST`
- * resolved once and validated like `fetchLimited`'s, so git connects only to the address
- * that was checked. Refuses a git older than `MIN_GIT_VERSION`, which would ignore the pin.
- * `runImpl(args, opts)` is the process seam, `resolve` and `addressAllowed` the DNS ones.
+ * `dir`, created (each missing component mode 0700) and checked: every component of its path
+ * is a directory that is not a symbolic link (a root-owned link above `dir` is followed and
+ * its target checked: that is the system's own layout, such as macOS's `/var` ->
+ * `/private/var`), each ancestor is owned by root or the user and, when group- or
+ * world-writable, has the sticky bit; and `dir` itself is owned by the user (`uid`) and
+ * writable by nobody else — with `exclusive`, accessible by nobody else (no group or other
+ * bit at all, as 0700). Returns the checked absolute path, or throws a `CacheRefusal`.
  */
-export function pinnedGit({ runImpl = defaultGitRun, resolve, addressAllowed } = {}) {
-  let pin = null;
-  let checked = null;
-  const ensureVersion = () => (checked ??= (async () => {
-    const { stdout } = await runImpl(['--version']);
-    const v = parseGitVersion(stdout);
-    const ok = v !== null && (v[0] - MIN_GIT_VERSION[0] || v[1] - MIN_GIT_VERSION[1]
-                              || v[2] - MIN_GIT_VERSION[2]) >= 0;
-    if (!ok) {
-      throw new Error(`git refused: '${String(stdout).trim()}' is older than `
-        + `${MIN_GIT_VERSION.join('.')}, which cannot pin the address it connects to (http.curloptResolve)`);
+export function ensurePrivateDir(dir, { uid = currentUid(), create = true, exclusive = false } = {}) {
+  const parts = resolvePath(String(dir)).split(sep).filter(Boolean);
+  let cur = sep;
+  for (let k = 0; k < parts.length; k++) {
+    const last = k === parts.length - 1;
+    let next = join(cur, parts[k]);
+    let st;
+    try { st = lstatSync(next); } catch (e) {
+      if (e.code !== 'ENOENT' || !create) throw new CacheRefusal(`${next}: ${e.code ?? e.message}`);
+      mkdirSync(next, { mode: 0o700 });
+      st = lstatSync(next);
     }
-  })());
-  const ensurePin = () => (pin ??= validatedAddress(GIT_HOST, {
-    ...(resolve ? { resolve } : {}), ...(addressAllowed ? { addressAllowed } : {}),
-  }).then(({ address }) => gitPinArgs(address)));
-  return async (args, { network = false, ...opts } = {}) => {
-    await ensureVersion();
-    const extra = network ? await ensurePin() : [];
-    return runImpl([...GIT_SAFE, ...extra, ...args], opts);
+    if (st.isSymbolicLink()) {
+      if (last || st.uid !== 0) throw new CacheRefusal(`${next} is a symbolic link; the cache path may hold none`);
+      next = realpathSync(next);
+      st = lstatSync(next);
+    }
+    if (!st.isDirectory()) throw new CacheRefusal(`${next} is not a directory`);
+    if (last) {
+      if (st.uid !== uid) throw new CacheRefusal(`${next} is not owned by this user (uid ${st.uid})`);
+      if (st.mode & 0o022) {
+        throw new CacheRefusal(`${next} is writable by its group or by others (mode ${(st.mode & 0o777).toString(8)})`);
+      }
+      if (exclusive && (st.mode & 0o077)) {
+        throw new CacheRefusal(`${next} is accessible by its group or by others (mode ${(st.mode & 0o777).toString(8)}, not 0700)`);
+      }
+    } else {
+      if (st.uid !== 0 && st.uid !== uid) throw new CacheRefusal(`${next} is owned by another user (uid ${st.uid})`);
+      if ((st.mode & 0o022) && !(st.mode & 0o1000)) {
+        throw new CacheRefusal(`${next} is writable by its group or by others without the sticky bit`);
+      }
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+/** `$XDG_CACHE_HOME/blocktracer/<name>` (an absolute XDG_CACHE_HOME only), else `~/.cache/blocktracer/<name>`. */
+export function blocktracerCacheDir(name, env = process.env) {
+  const xdg = env.XDG_CACHE_HOME;
+  const base = typeof xdg === 'string' && xdg.startsWith('/') ? xdg : join(env.HOME || homedir(), '.cache');
+  return join(base, 'blocktracer', name);
+}
+
+/** `$TMPDIR` when it is set, absolute and passes `ensurePrivateDir` as it is (nothing created), else null. */
+export function privateTmpdir({ env = process.env, uid = currentUid() } = {}) {
+  const t = env.TMPDIR;
+  if (typeof t !== 'string' || !t.startsWith('/')) return null;
+  try { return ensurePrivateDir(t, { uid, create: false }); } catch (e) {
+    if (e instanceof CacheRefusal) return null;
+    throw e;
+  }
+}
+
+/**
+ * A FRESH directory `<base>/<name>-XXXXXX` (`mkdtemp`), checked owned by the user and 0700,
+ * where `<base>` is `privateTmpdir()` or else `blocktracerCacheDir(name)` (created 0700 and
+ * checked). The caller removes it. `env` and `uid` are the seams.
+ */
+export function privateScratch(name, { env = process.env, uid = currentUid() } = {}) {
+  if (!/^[a-z0-9-]+$/.test(name)) throw new Error(`'${name}' is not a scratch name`);
+  const base = privateTmpdir({ env, uid }) ?? ensurePrivateDir(blocktracerCacheDir(name, env), { uid });
+  const dir = mkdtempSync(join(base, `${name}-`));
+  try { return ensurePrivateDir(dir, { uid, create: false, exclusive: true }); } catch (e) {
+    rmSync(dir, { recursive: true, force: true });
+    throw e;
+  }
+}
+
+/**
+ * The default directory of the plan's source cache and bare tree caches: `$TMPDIR/sui-src-cache`
+ * under a private TMPDIR (`privateTmpdir`), else `blocktracerCacheDir('sui-src-cache')`. Not
+ * created here; every git run in it checks it (`bareCache`).
+ */
+export const defaultSourceCacheDir = ({ env = process.env, uid = currentUid() } = {}) => {
+  const t = privateTmpdir({ env, uid });
+  return t !== null ? join(t, 'sui-src-cache') : blocktracerCacheDir('sui-src-cache', env);
+};
+
+// git, run with no inherited configuration and no way to prompt, fetch blobs, follow a
+// redirect, go through a proxy or skip certificate verification. Its environment is an
+// ALLOWLIST (`gitEnv`): a scratch `HOME`, a fixed `PATH`, the C locale and the `GIT_*`
+// settings below, and nothing of the caller's. So no variable that would inject
+// configuration (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`), choose another repository or
+// object store (`GIT_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`),
+// replace objects (`GIT_REPLACE_REF_BASE`), run other helpers (`GIT_EXEC_PATH`,
+// `GIT_PROXY_COMMAND`, `GIT_SSH_COMMAND`), load code into git (`LD_PRELOAD`,
+// `LD_LIBRARY_PATH`), disable verification (`GIT_SSL_NO_VERIFY`), route through a proxy
+// (curl's `*_proxy`) or choose which certificate authorities are trusted (`GIT_SSL_CAINFO`,
+// `SSL_CERT_FILE`, `NIX_SSL_CERT_FILE`, `CURL_CA_BUNDLE`, …) reaches it. The trust store git
+// verifies github.com against is chosen here instead, from `CA_BUNDLES` (`caBundleArgs`), and
+// handed over with `-c`, which outranks every configuration file, the repository's included
+// (https://git-scm.com/docs/git-config#SCOPES).
+
+// Four of them keep git from ever asking for, or reading, a credential or a setting of the
+// caller's (https://git-scm.com/docs/git#_environment_variables,
+// https://git-scm.com/docs/gitcredentials#_requesting_credentials):
+//   - `GIT_TERMINAL_PROMPT=0`: git never prompts on the terminal; a transfer that would need a
+//     username or password fails instead of waiting for one.
+//   - `GIT_ASKPASS=/bin/false`: the askpass program git asks before the terminal answers
+//     nothing and exits non-zero. Where `/bin/false` does not exist (NixOS, or inside the
+//     egress sandbox, whose root holds only Nix closures) git cannot start it and fails the same
+//     way ("could not read Username ...: terminal prompts disabled"), so the setting fails
+//     closed on every host. `SSH_ASKPASS` and `core.askPass`, which git also consults, are not
+//     set: the environment is an allowlist and no configuration file is read.
+//   - `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=<an empty file>`: neither the system nor
+//     the user's configuration is read (https://git-scm.com/docs/git-config#ENVIRONMENT), so no
+//     credential helper, proxy, `url.<base>.insteadOf` rewrite or include of theirs applies.
+// They are `GIT_NO_PROMPT_ENV`, which `gitEnv` starts from; the selftest runs every git of
+// its own on the host with the same four (the global configuration there is `/dev/null`).
+
+/** The settings that keep git from prompting or reading the caller's configuration (above). */
+export const GIT_NO_PROMPT_ENV = Object.freeze({ GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '/bin/false',
+                                                 GIT_CONFIG_NOSYSTEM: '1' });
+
+/** The variables git runs with, each set here (see above). */
+export const GIT_ENV_KEYS = Object.freeze(['HOME', 'PATH', 'LANG', 'LC_ALL', 'GIT_TERMINAL_PROMPT',
+  'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_GLOBAL', 'GIT_NO_LAZY_FETCH', 'GIT_NO_REPLACE_OBJECTS',
+  'GIT_ATTR_NOSYSTEM', 'GIT_ASKPASS']);
+
+/** The fixed `PATH` git runs with: it needs no helper outside its own exec path. */
+export const GIT_PATH = '/usr/bin:/bin';
+
+/**
+ * A fresh scratch HOME for one git session (`privateScratch`: under a private TMPDIR or the
+ * user's cache directory, 0700), holding an empty file that is its global configuration. `pinnedGit` makes one on first use and removes it (`dispose`); `gitTree` and
+ * `gitResolveRevision` dispose of theirs in a `finally`.
+ */
+export function makeGitHome() {
+  const home = privateScratch('sui-git-home');
+  const config = join(home, 'gitconfig');
+  writeFileSync(config, '', { mode: 0o600 });
+  return { home, config };
+}
+
+/**
+ * The environment git runs with: the allowlist above, with `scratch` (`makeGitHome`) as its
+ * HOME, and nothing from `_base` (the caller's environment), which is accepted only so a
+ * caller can show that it does not reach git.
+ */
+export function gitEnv(_base, scratch) {
+  if (scratch === null || typeof scratch !== 'object' || typeof scratch.home !== 'string') {
+    throw new Error('gitEnv needs a scratch home (makeGitHome)');
+  }
+  const { home, config } = scratch;
+  return { HOME: home, PATH: GIT_PATH, LANG: 'C', LC_ALL: 'C', ...GIT_NO_PROMPT_ENV,
+           GIT_CONFIG_GLOBAL: config, GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1',
+           GIT_ATTR_NOSYSTEM: '1' };
+}
+
+/**
+ * The git binary: the first `git` on the caller's PATH, as an absolute path, because git's own
+ * environment has the fixed `GIT_PATH` and not the caller's. Resolved once.
+ */
+let gitBinaryPath = null;
+export function gitBinary(pathVar = process.env.PATH ?? '') {
+  if (gitBinaryPath !== null) return gitBinaryPath;
+  for (const d of String(pathVar).split(':')) {
+    if (!d.startsWith('/')) continue;
+    const p = join(d, 'git');
+    try { accessSync(p, fsConstants.X_OK); if (statSync(p).isFile()) { gitBinaryPath = p; return p; } } catch { /* next */ }
+  }
+  throw new Error('git refused: no git on PATH');
+}
+
+/**
+ * The `-c` settings every git invocation carries. Every transport is refused but https
+ * (`protocol.allow=never`, `protocol.https.allow=always`), and the file and ext transports
+ * are named as refused too, so a repository-local setting cannot re-allow them; no credential
+ * helper, redirect or hook; certificate verification on; and no proxy, which a transfer then
+ * replaces with the egress bridge (`GIT_PROXY_ARGS`) and nothing else can.
+ */
+const GIT_SAFE = ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
+                  '-c', 'protocol.file.allow=never', '-c', 'protocol.ext.allow=never',
+                  '-c', 'credential.helper=', '-c', 'http.followRedirects=false',
+                  '-c', 'http.sslVerify=true', '-c', 'http.proxy=', '-c', 'core.hooksPath=/dev/null'];
+export const GIT_SAFE_ARGS = Object.freeze([...GIT_SAFE]);
+
+/**
+ * The whole configuration of a bare tree cache, as written here. `gitTree` writes it before
+ * every use, so a setting someone else wrote into the cache's `config` is gone before git
+ * reads it, and removes the files through which a repository borrows or rewrites objects
+ * (`objects/info/alternates`, `info/grafts`).
+ */
+export const BARE_CONFIG = '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = true\n';
+
+/**
+ * The system certificate bundles git may verify github.com against, in the order they are
+ * tried: Debian, Ubuntu, Arch and NixOS; Fedora and RHEL; macOS, Alpine and Arch; openSUSE.
+ * The list is fixed here and never extended from the environment, so a caller's variable
+ * cannot add a certificate authority to the transfers.
+ */
+export const CA_BUNDLES = Object.freeze(['/etc/ssl/certs/ca-certificates.crt',
+  '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/cert.pem', '/etc/ssl/ca-bundle.pem']);
+
+/**
+ * `-c http.sslCAInfo=<bundle>` for the first of `CA_BUNDLES` that exists (`exists` is the
+ * filesystem seam). Throws when none does: git would then fall back to whatever trust store
+ * its build names, which is not a choice this module makes.
+ */
+export function caBundleArgs({ bundles = CA_BUNDLES, exists = existsSync } = {}) {
+  const found = bundles.find((p) => exists(p));
+  if (found === undefined) {
+    throw new Error(`git refused: no system certificate bundle at ${bundles.join(', ')}`);
+  }
+  return ['-c', `http.sslCAInfo=${found}`];
+}
+
+/** The host every git transfer here talks to. */
+export const GIT_HOST = 'github.com';
+
+/**
+ * The proxy every git transfer is configured with: the egress child's bridge on the sandbox's
+ * own loopback (`BRIDGE_PORT`, `egress-proxy.mjs`), through which libcurl tunnels https with
+ * CONNECT to the egress proxy. Given after `GIT_SAFE`'s empty `http.proxy`, so it is the value
+ * git uses (the last `-c` of a key wins).
+ */
+export const GIT_PROXY_ARGS = Object.freeze(['-c', `http.proxy=http://127.0.0.1:${BRIDGE_PORT}`]);
+
+/**
+ * What every invocation that does NOT transfer carries after `GIT_SAFE`: https refused as well,
+ * so with every transport refused such an invocation cannot reach any network, whatever its
+ * arguments or the repository it reads; only `network: true` invocations, which run in the
+ * egress sandbox, may.
+ */
+export const GIT_LOCAL_ARGS = Object.freeze(['-c', 'protocol.https.allow=never']);
+
+// The environment is always the one `pinnedGit` hands over (`opts.env`); there is no default.
+const defaultGitRun = (args, opts = {}) => {
+  if (opts.env === undefined) throw new Error('git refused: no environment was given');
+  return run(gitBinary(), args, { timeout: LIMITS.timeoutMs * 4, maxBuffer: 256 << 20, ...opts });
+};
+
+/**
+ * A git runner for `gitTree`: every invocation carries `GIT_SAFE` and runs with `gitEnv`
+ * (built from `baseEnv`, the caller's environment by default). An invocation that reaches the
+ * network (`network: true`) also carries the certificate bundle `caBundleArgs` chose and
+ * `GIT_PROXY_ARGS`, is refused first when github.com does not resolve to public addresses only
+ * (`validatedAddress`, asked once per runner), and runs in the egress sandbox (`egress.git`,
+ * `defaultEgress()` unless given), where the proxy is its only way out; every other invocation
+ * carries `GIT_LOCAL_ARGS` and runs on the host. `runImpl(args, opts)` replaces the process for
+ * every invocation, network ones included (it is handed the environment as `opts.env`);
+ * `resolve` and `addressAllowed` are the DNS seams, `caBundles` and `exists` the trust-store
+ * ones. The runner's `dispose()` removes the scratch HOME it made (`makeGitHome`); a later call
+ * makes a new one.
+ */
+export function pinnedGit({ runImpl, resolve, addressAllowed, baseEnv = process.env,
+                            caBundles, exists, egress } = {}) {
+  let network = null;
+  let scratch = null;
+  let env = null;
+  const envNow = () => {
+    if (env === null) { scratch = makeGitHome(); env = gitEnv(baseEnv, scratch); }
+    return env;
   };
+  const ensureNetwork = () => (network ??= (async () => {
+    const ca = caBundleArgs({ ...(caBundles ? { bundles: caBundles } : {}), ...(exists ? { exists } : {}) });
+    await validatedAddress(GIT_HOST, {
+      ...(resolve ? { resolve } : {}), ...(addressAllowed ? { addressAllowed } : {}) });
+    return [...ca, ...GIT_PROXY_ARGS];
+  })());
+  const git = async (args, { network: net = false, ...opts } = {}) => {
+    const full = [...GIT_SAFE, ...(net ? await ensureNetwork() : GIT_LOCAL_ARGS), ...args];
+    if (runImpl !== undefined) return runImpl(full, { env: envNow(), ...opts });
+    if (!net) return defaultGitRun(full, { env: envNow(), ...opts });
+    return (egress ?? defaultEgress()).git(gitBinary(), full, { env: envNow(), ...opts });
+  };
+  git.dispose = () => {
+    if (scratch !== null) rmSync(scratch.home, { recursive: true, force: true });
+    scratch = null;
+    env = null;
+  };
+  return git;
+}
+
+/** Git's id of an object of `type` with content `raw`: SHA-1 over `<type> <length>\0<raw>`. */
+export const gitObjectId = (type, raw) => createHash('sha1')
+  .update(Buffer.concat([Buffer.from(`${type} ${raw.length}\0`), raw])).digest('hex');
+
+/**
+ * The entries of a raw git tree object (`<mode> <name>\0<20-byte id>`, repeated, as
+ * `git cat-file tree` prints it; https://git-scm.com/book/en/v2/Git-Internals-Git-Objects), as a Map
+ * of name to `{ mode, id }`. Throws on a malformed tree or a name given twice.
+ */
+export function parseGitTree(raw) {
+  const out = new Map();
+  let p = 0;
+  while (p < raw.length) {
+    const sp = raw.indexOf(0x20, p);
+    const nul = sp < 0 ? -1 : raw.indexOf(0, sp);
+    if (sp < 0 || nul < 0 || nul + 21 > raw.length) throw new Error('a malformed git tree object');
+    const mode = raw.toString('latin1', p, sp);
+    const name = raw.toString('utf8', sp + 1, nul);
+    if (!/^[0-7]{5,6}$/.test(mode) || name === '' || out.has(name)) throw new Error('a malformed git tree object');
+    out.set(name, { mode, id: raw.subarray(nul + 1, nul + 21).toString('hex') });
+    p = nul + 21;
+  }
+  return out;
+}
+
+/**
+ * The object a raw annotated tag object names: its header begins `object <id>` then
+ * `type <type>` (https://git-scm.com/docs/git-mktag). Returns `{ object, type }`, or null when
+ * the header is not that.
+ */
+export function tagTarget(raw) {
+  const m = /^object ([0-9a-f]{40})\ntype (commit|tree|blob|tag)\n/.exec(raw.subarray(0, 64).toString('latin1'));
+  return m === null ? null : { object: m[1], type: m[2] };
+}
+
+/** How many annotated tags may stand between a 40-hex revision and the commit it names. */
+export const MAX_TAG_CHAIN = 8;
+
+/**
+ * The bare tree cache of a repository under `cacheDir`, made ready for this module's git.
+ * `cacheDir` and every directory down to the bare repository are checked by
+ * `ensurePrivateDir` (the user's own, writable by nobody else, no symbolic link) BEFORE git
+ * runs in it, so every git invocation here — a tree read and a revision lookup alike — runs
+ * only in a directory of the user's.
+ */
+function bareCache(git, cacheDir, parsed) {
+  return (async () => {
+    let bare;
+    try {
+      const root = ensurePrivateDir(cacheDir);
+      bare = ensurePrivateDir(join(root, 'git', `${parsed.owner}__${parsed.repo}.git`));
+    } catch (e) {
+      if (e instanceof CacheRefusal) throw new Error(`git refused: the tree cache is not private: ${e.message}`);
+      throw e;
+    }
+    await git(['init', '-q', '--bare', bare]);
+    // Only the configuration written here, whatever the cache held before (see BARE_CONFIG).
+    // Removed first and created exclusively, so the write never follows a link planted there.
+    rmSync(join(bare, 'config'), { force: true });
+    writeFileSync(join(bare, 'config'), BARE_CONFIG, { flag: 'wx', mode: 0o600 });
+    rmSync(join(bare, 'objects', 'info', 'alternates'), { force: true });
+    rmSync(join(bare, 'info', 'grafts'), { force: true });
+    return bare;
+  })();
+}
+
+/**
+ * The commit a named revision (a tag or a branch; a 40-hex commit is returned as it is) names
+ * NOW in `https://github.com/<owner>/<repo>`, asked of github.com through `pinnedGit`
+ * (`git ls-remote`), or null when the repository has no such ref. Nothing is cached: each call
+ * asks again, so a tag that was moved is seen as moved. The seams are `gitTree`'s.
+ */
+export async function gitResolveRevision({ owner, repo, revision, cacheDir, runImpl, resolve, addressAllowed,
+                                           baseEnv, caBundles, exists, egress, git: given }) {
+  const rev = safeRevision(revision);
+  if (/^[0-9a-f]{40}$/.test(rev)) return rev;
+  const git = given ?? pinnedGit({ runImpl, resolve, addressAllowed, baseEnv, caBundles, exists, egress });
+  // A runner made here is disposed of here (its scratch HOME removed); a given one is the caller's.
+  try { return await resolveWith(git, owner, repo, rev, cacheDir); } finally { if (given === undefined) git.dispose(); }
+}
+
+async function resolveWith(git, owner, repo, rev, cacheDir) {
+  const parsed = parseRepository(`https://github.com/${owner}/${repo}`);
+  const bare = await bareCache(git, cacheDir, parsed);
+  // Inside the bare cache, so the only repository configuration git reads is the one
+  // `bareCache` just wrote, not that of whatever repository the caller's directory is in.
+  const { stdout } = await git(['-C', bare, 'ls-remote', parsed.url, `refs/tags/${rev}`,
+                                `refs/tags/${rev}^{}`, `refs/heads/${rev}`], { network: true });
+  const refs = new Map(String(stdout).trim().split('\n').filter(Boolean)
+    .map((l) => l.split('\t')).map(([sha, ref]) => [ref, sha]));
+  const commit = refs.get(`refs/tags/${rev}^{}`) ?? refs.get(`refs/tags/${rev}`) ?? refs.get(`refs/heads/${rev}`) ?? null;
+  return commit !== null && /^[0-9a-f]{40}$/.test(commit) ? commit : null;
 }
 
 /**
  * The commit `revision` names in `https://github.com/<owner>/<repo>` and the tree under
  * `path` at it (plus the repository root's top level, where a LICENSE is), read with git
  * into a bare cache under `cacheDir`. Trees only: no blob is fetched. git runs through
- * `pinnedGit`, so the transfers connect only to a validated address of github.com; `runImpl`,
- * `resolve` and `addressAllowed` are its seams.
- * Returns `{ commit, entries: [{ path, blobId }], root: [{ path, blobId }] }`, or null when
- * the revision does not exist.
+ * `pinnedGit`, so the transfers run in the egress sandbox and reach github.com only through the
+ * egress proxy; `runImpl`, `resolve`, `addressAllowed`, `baseEnv`, `caBundles`, `exists` and
+ * `egress` are its seams.
+ * Returns `{ commit, treeId, entries: [{ path, blobId }], root: [{ path, blobId }] }`, or null
+ * when the revision does not exist. `treeId` is git's id of the tree at `path` (null when git
+ * does not answer one).
+ *
+ * With `proof: true` the result also carries `proof: { commit, tags, trees }`: the raw
+ * annotated tag objects a 40-hex revision passes through before its commit (none when the
+ * revision is a commit id), the raw commit object, and every raw tree object from the
+ * commit's root tree down to `path`, and below `path` the trees of `sources/` (base64), and
+ * `commitObject`, the id of that commit. Each object's id is its own hash, so the set proves,
+ * from the 40-hex revision alone, which blob every package file is (`verifyTreeProof` in
+ * sui-deps.mjs).
  */
-export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, resolve, addressAllowed }) {
-  const git = pinnedGit({ runImpl, resolve, addressAllowed });
+export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, resolve, addressAllowed,
+                                baseEnv, caBundles, exists, egress, proof = false }) {
+  const git = pinnedGit({ runImpl, resolve, addressAllowed, baseEnv, caBundles, exists, egress });
+  // The runner's scratch HOME is removed however the read ends.
+  try { return await gitTreeWith(git, { owner, repo, revision, path, cacheDir, proof }); } finally { git.dispose(); }
+}
+
+async function gitTreeWith(git, { owner, repo, revision, path, cacheDir, proof }) {
   const parsed = parseRepository(`https://github.com/${owner}/${repo}`);
   const url = parsed.url;
   const rev = safeRevision(revision);
   const sub = safeRepoPath(path, { allowEmpty: true });
-  const bare = join(cacheDir, 'git', `${parsed.owner}__${parsed.repo}.git`);
-  mkdirSync(bare, { recursive: true });
-  await git(['init', '-q', '--bare', bare]);
-  let commit = /^[0-9a-f]{40}$/.test(rev) ? rev : null;
-  if (commit === null) {
-    // Inside the bare cache, so the only repository configuration git reads is the one
-    // `init` just wrote, not that of whatever repository the caller's directory is in.
-    const { stdout } = await git(['-C', bare, 'ls-remote', url, `refs/tags/${rev}`,
-                                  `refs/tags/${rev}^{}`, `refs/heads/${rev}`], { network: true });
-    const refs = new Map(stdout.trim().split('\n').filter(Boolean)
-      .map((l) => l.split('\t')).map(([sha, ref]) => [ref, sha]));
-    commit = refs.get(`refs/tags/${rev}^{}`) ?? refs.get(`refs/tags/${rev}`)
-      ?? refs.get(`refs/heads/${rev}`) ?? null;
-    if (commit === null) return null;
-  }
+  const bare = await bareCache(git, cacheDir, parsed);
+  const commit = /^[0-9a-f]{40}$/.test(rev) ? rev
+    : await gitResolveRevision({ owner, repo, revision: rev, cacheDir, git });
+  if (commit === null) return null;
   try {
     await git(['-C', bare, 'cat-file', '-e', `${commit}^{commit}`]);
   } catch {
@@ -667,27 +897,121 @@ export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, 
       return { mode, type, blobId, path: p };
     });
     if (rows.length > LIMITS.maxTreeEntries) throw new Error(`${url}@${commit}: tree too large`);
-    return rows.filter((r) => r.type === 'blob').map(({ path: p, blobId, mode }) => ({ path: p, blobId, mode }));
+    // Files, symbolic links (blobs of mode 120000) and submodules (mode 160000, type
+    // `commit`) are all kept, so `selectPackageFiles` can refuse a package that holds a link
+    // or a submodule where its files are taken from rather than never seeing it.
+    return rows.filter((r) => r.type === 'blob' || r.type === 'commit')
+      .map(({ path: p, blobId, mode }) => ({ path: p, blobId, mode }));
   };
   const entries = await list(['-r', commit, '--', ...(sub === '' ? [] : [`${sub}/`])]);
   const root = await list([commit]);
-  return { commit, entries, root };
+  const { stdout: tid } = await git(['-C', bare, 'rev-parse', sub === '' ? `${commit}^{tree}` : `${commit}:${sub}`]);
+  const treeId = /^[0-9a-f]{40}$/.test(String(tid).trim()) ? String(tid).trim() : null;
+  if (!proof) return { commit, treeId, entries, root };
+
+  // The proof: raw objects, each read as ITS OWN type. `cat-file <type> <id>` prints an
+  // object's content exactly when `<type>` is the object's real type, but when it is not, git
+  // dereferences: `cat-file commit <tag id>` prints the commit the tag points at
+  // (https://git-scm.com/docs/git-cat-file, `<type>`). A 40-hex revision may name an
+  // annotated TAG object rather than a commit (git resolves either to the same tree), so the
+  // type is asked first (`cat-file -t`), and a tag's own raw object is kept and followed to
+  // the object it names, up to `MAX_TAG_CHAIN` tags, until a commit. Each object is checked
+  // against its id here, so a cache that holds a different object under that id is caught
+  // before anything is stored.
+  const typeOf = async (id) => String((await git(['-C', bare, 'cat-file', '-t', id])).stdout).trim();
+  const rawObject = async (type, id) => {
+    const { stdout } = await git(['-C', bare, 'cat-file', type, id], { encoding: 'buffer' });
+    const raw = Buffer.from(stdout);
+    if (gitObjectId(type, raw) !== id) throw new Error(`${url}@${commit}: the ${type} object ${id} is not that object`);
+    return raw;
+  };
+  const tagsRaw = [];
+  let commitId = commit;
+  for (let type = await typeOf(commitId); type !== 'commit'; type = await typeOf(commitId)) {
+    if (type !== 'tag') throw new Error(`${url}@${commit}: ${commitId} is a ${type} object, not a commit or a tag`);
+    if (tagsRaw.length >= MAX_TAG_CHAIN) throw new Error(`${url}@${commit}: more than ${MAX_TAG_CHAIN} tags before a commit`);
+    const raw = await rawObject('tag', commitId);
+    const t = tagTarget(raw);
+    if (t === null || (t.type !== 'commit' && t.type !== 'tag')) {
+      throw new Error(`${url}@${commit}: the tag object ${commitId} names no commit`);
+    }
+    tagsRaw.push(raw);
+    commitId = t.object;
+  }
+  const commitRaw = await rawObject('commit', commitId);
+  const top = /^tree ([0-9a-f]{40})\n/.exec(commitRaw.subarray(0, 46).toString('latin1'));
+  if (top === null) throw new Error(`${url}@${commit}: the commit names no tree`);
+  const trees = {};
+  let count = 0;
+  const treeAt = async (id) => {
+    if (++count > LIMITS.maxTreeEntries) throw new Error(`${url}@${commit}: too many trees`);
+    const raw = await rawObject('tree', id);
+    trees[id] = raw.toString('base64');
+    return parseGitTree(raw);
+  };
+  let id = top[1];
+  let here = await treeAt(id);
+  for (const seg of sub === '' ? [] : sub.split('/')) {
+    const e = here.get(seg);
+    if (e === undefined || e.mode !== '40000') return null;
+    id = e.id;
+    here = await treeAt(id);
+  }
+  const below = async (t) => {
+    for (const e of t.values()) if (e.mode === '40000') await below(await treeAt(e.id));
+  };
+  const sources = here.get('sources');
+  if (sources !== undefined && sources.mode === '40000') await below(await treeAt(sources.id));
+  return { commit, commitObject: commitId, treeId: id, entries, root,
+           proof: { commit: commitRaw.toString('base64'), tags: tagsRaw.map((t) => t.toString('base64')), trees } };
+}
+
+/** Git's modes for a regular file (https://git-scm.com/docs/gitformat-index, "mode"). */
+export const isRegularMode = (mode) => mode === '100644' || mode === '100755';
+
+/** What a non-regular tree entry is, for a refusal's reason. */
+const entryKind = (mode) => (mode === '120000' ? 'a symbolic link' : mode === '160000' ? 'a submodule'
+  : `an entry of mode ${mode}`);
+
+/**
+ * Why a package's tree cannot be taken as it is, or null: an entry where the package's files
+ * are taken from — `Move.toml`, one of `extra`, `sources` itself or anything under
+ * `sources/` — that is not a regular file (a symbolic link, a submodule, any other mode). Such
+ * a package is REFUSED, not trimmed: the compiler would follow the link or see the submodule
+ * as missing, so the files taken would not be the package the tree holds. `entries` are
+ * `{ path, mode }` relative to the package (`base` is the prefix to strip).
+ */
+export function packageTreeRefusal(entries, { base = '', extra = [] } = {}) {
+  const named = new Set(['Move.toml', ...extra, 'sources']);
+  for (const e of entries) {
+    if (!e.path.startsWith(base)) continue;
+    const rel = e.path.slice(base.length);
+    if (!(named.has(rel) || rel.startsWith('sources/')) || isRegularMode(e.mode)) continue;
+    return `${e.path} is ${entryKind(e.mode)}; a package whose Move.toml, lock files or sources/ hold `
+      + 'a symbolic link or a submodule is refused';
+  }
+  return null;
 }
 
 /**
- * The files of a Move package at `path`, chosen from a tree listing: its `Move.toml` and
- * every `.move` file under `sources/`. Null when there is no `Move.toml`. Symlinks and
- * submodules are not followed (only regular files, modes 100644/100755, are taken).
+ * The files of a Move package at `path`, chosen from a tree listing: its `Move.toml`, the
+ * files named in `extra` that the package directory holds (package-relative; a dependency
+ * fetch asks for its lock files), and every `.move` file under `sources/`. Null when there is
+ * no `Move.toml`. Throws when one of those places holds a symbolic link, a submodule or any
+ * other entry that is not a regular file (`packageTreeRefusal`).
  */
-export function selectPackageFiles(entries, path) {
+export function selectPackageFiles(entries, path, { extra = [] } = {}) {
   const base = path === '' ? '' : `${path}/`;
-  const regular = entries.filter((e) => e.mode === '100644' || e.mode === '100755');
+  const refusal = packageTreeRefusal(entries, { base, extra });
+  if (refusal !== null) throw new Error(`the package at ${path || '.'} is refused: ${refusal}`);
+  const regular = entries.filter((e) => isRegularMode(e.mode));
   const toml = regular.find((e) => e.path === `${base}Move.toml`);
   if (toml === undefined) return null;
+  const extras = extra.map((x) => regular.find((e) => e.path === `${base}${x}`)).filter(Boolean);
   const sources = regular.filter((e) => e.path.startsWith(`${base}sources/`) && e.path.endsWith('.move'))
     .sort((a, b) => (a.path < b.path ? -1 : 1));
-  for (const e of [toml, ...sources]) safeRepoPath(e.path);
-  return [toml, ...sources];
+  for (const e of [toml, ...extras, ...sources]) safeRepoPath(e.path);
+  return [toml, ...extras, ...sources];
 }
 
 /** The repository's licence file at the root, by GitHub's usual names. */
@@ -760,8 +1084,8 @@ export function moveTomlDependencies(text) {
  * `sha256`) and the bytes. Refuses on the limits; null when the path is not a Move package.
  */
 export async function fetchPackageFiles({ owner, repo, commit, path, entries, transport, resolve,
-                                         pace = () => Promise.resolve() }) {
-  const chosen = selectPackageFiles(entries, path);
+                                         pace = () => Promise.resolve(), extra = [] }) {
+  const chosen = selectPackageFiles(entries, path, { extra });
   if (chosen === null) return null;
   if (chosen.length > LIMITS.maxFiles) return { limits: `${chosen.length} files, over ${LIMITS.maxFiles}` };
   const files = [];
@@ -778,7 +1102,7 @@ export async function fetchPackageFiles({ owner, repo, commit, path, entries, tr
     total += bytes.length;
     if (total > LIMITS.maxPackageBytes) return { limits: `over ${LIMITS.maxPackageBytes} bytes` };
     files.push({ path: path === '' ? e.path : e.path.slice(path.length + 1), size: bytes.length,
-                 sha256: sha256(bytes), bytes });
+                 sha256: sha256(bytes), blobId: e.blobId, bytes });
   }
   return { files, bytes: total };
 }

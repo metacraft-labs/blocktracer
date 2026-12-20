@@ -153,7 +153,7 @@ The chain-aware read layer lives in **`src/blocktracer_client.nim`** (the
 facade) plus `src/blocktracer_client/**` (private). It reads the published
 `/d/**` tree, pins a generation, resolves a transaction to a trace, parses and
 emits debug deep links, and resolves source bundles per code hash. Spec:
-[`../codetracer-specs/BlockTracer/Client-SDK.md`](../codetracer-specs/BlockTracer/Client-SDK.md).
+`Client-SDK.md`, in the private spec checkout configured for your workspace.
 
 **Two layers, one direction.** The Client SDK depends on the CodeTracer **Embed
 SDK** (`codetracer_embed`, in the `codetracer` repo) and never the reverse. The
@@ -592,6 +592,7 @@ Layout under **`client/src/`**:
 | `ssr.nim` | **Route table** (`staticRoutes`) + `renderRoute` dispatcher; `SiteDomain = "https://blocktracer.org"` for canonical URLs |
 | `static_export.nim` | Export entry (`just export` compiles & runs it → `dist/`) |
 | `reader.nim`, `viewutil.nim` | Chain-data loading + view helpers. `viewutil.txMetadataRows` is the ONE producer of the transaction's facts — the tx page's overview grid and the debugger's metadata pane both render it (§7.1: "from one source", and they "cannot be allowed to diverge") |
+| `emailshield.nim` | Renderer-free post-processor over rendered HTML: `shieldEmailLike` writes the `@` of every address-shaped run as `&#64;` so an edge email obfuscator has nothing to rewrite. Not a view, so it sits outside `components/` |
 | `pages/*.nim` | `home`, `chains`, `chain`, `blocklist`, `blockview`, `txs`, `tx`, `debug`, `address`, `code`, `search`, `settings`, `about`, `notfound` |
 | `components/*.nim` | `layout` (both shells), `styles`, `debugger_css`, `nav`, `footer`, `tables` (the shared `<TransactionsTable>`), `pager` (the cursor pager — §2.2 rules out ordinal pages, so there are no page numbers anywhere), `degraded` (the ONE `case` over `ChainDegradation` in the explorer: §14's treatments, rendered from the enum `viewmodel/chain_degradation.nim` resolves), `debugger` (the pane renderers + the LayoutNode walk) |
 | `debugger/*.nim` | The debug route's renderer-free layer: `session_layout.nim` (BlockTracer's OWN arrangement, `blockTracerReplayLayout()` — the debug route walks THIS, not CodeTracer's `defaultReplayLayout()`), `session_view.nim` (what a pane renders), `source_document.nim` (the static source renderer's input), `demo_session.nim` (the static tree's producer), `flow_view.nim` (**omniscience** — recorded values placed against the source), `demo_flow.nim` (the static tree's flow window, extracted from the REAL `zk_shields.ct` by `client/fixtures/demo-session/extract-flow.mjs`) |
@@ -909,10 +910,10 @@ explicitly: running jobs are lost and the queue is unchanged.
 `zahary`, who is in `super-admins`, so it can decrypt every service secret in
 the tree — including the R2 credential — and reaches `incus`/`virsh` without
 sudo and GARM through a `super-admins`-scoped passwordless `garm-admin` wrapper.
-`codetracer-specs/BlockTracer/Deployment-And-Operations.md` §6c says agents never
-hold production credentials; this host is a deliberate, operator-approved
-exception, written down so a future reader knows it was chosen and not
-overlooked.
+`Deployment-And-Operations.md` §6c, in the private spec checkout configured for
+your workspace, says agents never hold production credentials; this host is a
+deliberate, operator-approved exception, written down so a future reader knows
+it was chosen and not overlooked.
 
 ## 7. Private repositories in CI — the mechanism, and why nothing here uses it
 

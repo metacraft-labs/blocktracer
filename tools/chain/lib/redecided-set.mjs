@@ -44,7 +44,7 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
  *             the store was cleared on 2026-12-16): the history pass never replays, so
  *             these are the rows the replay exists for.
  *   both      `not-first-in-block` (Chain-Data-Ingestion §6.2 ⑥, as amended for
- *             Aztec-Live-Chain-Replay L6). The reason it recorded — the runtime could replay
+ *             L6, intra-block replay). The reason it recorded — the runtime could replay
  *             only index 0 — no longer holds once the intra-block overlay ships, which is the
  *             "gate since lifted" case. The member is retired (`chain-snapshot@4` prohibits
  *             it) and its rows exist only in older snapshots and sealed histories, which are

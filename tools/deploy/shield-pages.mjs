@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// shield-pages.mjs ROOT LIST [--check]: apply `client/src/components/emailshield.nim`'s
+// shield-pages.mjs ROOT LIST [--check]: apply `client/src/emailshield.nim`'s
 // transform to already-rendered pages, in place.
 //
 // For a tree rendered before the shield existed (the Aztec openings, 2026-12): the `@`

@@ -2,7 +2,7 @@
 ##
 ## `blocktracer/contract/model.nim` defines the types and their `toJson`
 ## (the producer half). This module is the exact inverse, and it is the reason
-## [Client-SDK.md](../../../codetracer-specs/BlockTracer/Client-SDK.md) §4 can
+## the Client SDK specification (§4) can
 ## call this package "the contract's consumer-side reference implementation":
 ## M5b's validator checks that a *producer* emitted conformant bytes; this
 ## checks that those bytes read back into the same typed model, on the far side

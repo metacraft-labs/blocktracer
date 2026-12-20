@@ -11,7 +11,7 @@
 ## fails at `endians.nim(131)` before a line of this package's own code is
 ## considered. That is not a bug to route around; the artifact-id derivation
 ## genuinely needs a hash, and a browser genuinely cannot compute this one
-## ([Trace-Artifacts.md](../../codetracer-specs/BlockTracer/Trace-Artifacts.md)
+## (the trace-artifact specification's
 ## §2.1 says the browser cannot recompute `executionInputId` at all).
 ##
 ## But the *deep link* is the one part of this package a browser must have.

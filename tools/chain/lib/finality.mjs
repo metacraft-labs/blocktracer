@@ -49,7 +49,7 @@ export const isEmptyBlock = (head) => /^0x0*$/.test(String(head.header.totalMana
 /**
  * The replay candidates one block in the follower's window contributes: EVERY transaction of
  * the block the follower has not seen, at any index, in the order the body lists them
- * (Aztec-Live-Chain-Replay L6). Index > 0 was skipped as `not-first-in-block` until the
+ * (L6, intra-block replay). Index > 0 was skipped as `not-first-in-block` until the
  * runtime could rebuild the state transaction k saw from the parent state and the published
  * effects of 0..k-1; it now refuses by name where it cannot, so nothing is skipped here.
  * Kept out of `follow-chain.mjs`'s loop so a selftest can drive the selection itself.

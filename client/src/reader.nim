@@ -6,7 +6,7 @@
 ## trace and interpreting `availability` all moved to the Client SDK
 ## (`blocktracer_client`, M12a) so a third party can do the same things without
 ## taking the explorer with them
-## ([Client-SDK.md](../../../codetracer-specs/BlockTracer/Client-SDK.md)). What
+## (the Client SDK specification). What
 ## is left here is what is genuinely BlockTracer's rather than any consumer's:
 ## the row and view structs the three M5 pages render, projected from the SDK's
 ## types.

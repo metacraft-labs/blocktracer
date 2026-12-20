@@ -664,7 +664,7 @@
       "outcome": "not-first-in-block",
       "refusalReason": "not-first-in-block",
       "statedBy": "tools/chain/lib/refusal.mjs refuseNotFirstInBlock (legacy only since L6)",
-      "justification": "ADMISSIBLE ON ROWS WRITTEN UNDER `@1`-`@3` ONLY. The pre-L6 producers wrote this outcome with this reason, in the same object literal, and `memberForLegacyUntracedRow` classifies it the same way: the outcome names the member. Since Aztec-Live-Chain-Replay L6 no producer writes it (`blocktracer/chain-snapshot@4` prohibits both, and the reader refuses a `@4` row carrying either by S5-NOT-FIRST-IN-BLOCK-RETIRED), so the pair stays here for the older captures that carry it and are read whole."
+      "justification": "ADMISSIBLE ON ROWS WRITTEN UNDER `@1`-`@3` ONLY. The pre-L6 producers wrote this outcome with this reason, in the same object literal, and `memberForLegacyUntracedRow` classifies it the same way: the outcome names the member. Since L6 (intra-block replay) no producer writes it (`blocktracer/chain-snapshot@4` prohibits both, and the reader refuses a `@4` row carrying either by S5-NOT-FIRST-IN-BLOCK-RETIRED), so the pair stays here for the older captures that carry it and are read whole."
     },
     {
       "outcome": "pruned",

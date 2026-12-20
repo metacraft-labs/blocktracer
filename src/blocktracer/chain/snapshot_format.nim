@@ -43,8 +43,8 @@
 ##
 ## ## What `@4` is
 ##
-## `@3`'s members plus ONE PROHIBITION (Data-Contract.md §5.2a, Aztec-Live-Chain-
-## Replay L6): no row carries `outcome` or `refusalReason` `not-first-in-block`,
+## `@3`'s members plus ONE PROHIBITION (Data-Contract.md §5.2a, L6, intra-block
+## replay): no row carries `outcome` or `refusalReason` `not-first-in-block`,
 ## the member retired once the runtime replays a transaction at any index of its
 ## block. The prohibition is `retiredValues` in the policy file, and the reader
 ## refuses a `@4` row carrying one, naming the row and the rule

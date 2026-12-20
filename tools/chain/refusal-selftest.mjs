@@ -1706,8 +1706,9 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     ['flow-awkward-cases-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     // The era expectation's judge, offline, so its `BASE_ARMS` is its total.
     ['era-analysis-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
-    // The Sui producer's offline suite, in the commonest pattern.
-    ['sui-producer-selftest.mjs', /asserted !== (\d+)\) \{/],
+    // The Sui producer's offline suite. Its literal is what ran plus what a platform skipped
+    // by name (the arms that bind 127.0.0.2, on darwin), so it is read in that spelling.
+    ['sui-producer-selftest.mjs', /asserted \+ skipped !== (\d+)\) \{/],
     // The Starknet producer's offline suite, which states its figure as a constant.
     ['starknet-producer-selftest.mjs', /^const DECLARED = (\d+);/m],
     // The Solana producer's offline suite: no host configurations, so `BASE_ARMS` is its total.
@@ -1967,7 +1968,7 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════════════
-//  L6 — EVERY PUBLIC TRANSACTION REPLAYS (codetracer-pm Aztec-Live-Chain-Replay L6)
+//  L6 — EVERY PUBLIC TRANSACTION REPLAYS, NOT ONLY THE FIRST OF ITS BLOCK
 // ═══════════════════════════════════════════════════════════════════════════════════════
 //
 // The milestone's blocktracer verification, by its spec name. Four claims, each with a
@@ -2070,7 +2071,10 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
      refusalDurability('not-first-in-block') === 'repairable'
      && REFUSAL_REASONS['not-first-in-block'].condition.startsWith(
        'Recorded by a producer that did not apply intra-block predecessor effects; retired: '
-       + 'no @4 producer writes it'));
+       + 'no @4 producer writes it')
+     // The intra-block overlay is cited by section and opaque plan id only.
+     && REFUSAL_REASONS['not-first-in-block'].condition.includes(
+       'the runtime now builds it as the intra-block overlay (Chain-Data-Ingestion.md §3.1, L6).'));
   const callers = PRODUCERS.filter((f) => /refuseNotFirstInBlock\(/.test(producerSrc[f]));
   ck(`L6: no producer calls the legacy \`refuseNotFirstInBlock\` (${callers.join(', ') || 'none'})`,
      callers.length === 0);
@@ -2417,7 +2421,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //   +4  `blocktracer/chain-snapshot@3` (CPC-7): `@3` is readable, it promises §5.3's facts
 //       and `@1`/`@2` promise none, a writer refuses `@3` over a row with no `executions`,
 //       and the `@2` -> `@3` stamp is earned only from `@2` with every fact stated.
-//   +23 L6, `test_intra_block_rows_reach_runtime_and_redecide` (Aztec-Live-Chain-Replay L6):
+//   +23 L6, `test_intra_block_rows_reach_runtime_and_redecide` (L6, intra-block replay):
 //       the three runtime classes and their explicit table entries (4), the overlay and
 //       note-hash sentences (4), the retired sentence gone, the member repairable, no
 //       producer calling the legacy refusal and none skipping index > 0, a late index-1 row

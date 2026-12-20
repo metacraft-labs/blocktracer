@@ -1,7 +1,7 @@
 ## M8 — publisher conformance suite (local backend, no credentials).
 ##
 ## Proves the incremental publishing contract from
-## `codetracer-specs/BlockTracer/Publishing-And-Caching.md`:
+## the publishing and caching specification:
 ##
 ##   * §2.1/§2.2 incremental delta + ordering — generation 1 publishes fully and is
 ##     crawlable; generation 2 (a new block) uploads ONLY the delta and flips the

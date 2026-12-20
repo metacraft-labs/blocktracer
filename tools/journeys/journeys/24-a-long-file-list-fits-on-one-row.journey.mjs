@@ -294,8 +294,8 @@ const readStrip = (page) =>
  * replaces the editor's markup on the landing stop), or the hydrated one. One
  * reading caught on the wrong side is enough, and CI job 145171954994 went red
  * on "the open file list is drawn over the source … counted 1", green on the
- * re-run over the same bytes (codetracer-pm
- * issues/2026-12-05-blocktracer-preset-chord-and-file-list-journeys-went-red-on-a-slow-runner.md).
+ * re-run over the same bytes: a reading that raced hydration on a slow
+ * runner, not a change in the page.
  *
  * So each side is read deliberately, never whichever one a race delivers:
  *
@@ -307,8 +307,8 @@ const readStrip = (page) =>
  *   deterministically, before the menu was fitted to its pane: on two chain
  *   captures the live pane lands in the instruction listing below two source
  *   notices, the strip sits low in a scrolled pane, and the open list dropped
- *   159px out of the pane's bottom (codetracer-pm
- *   issues/2026-12-05-blocktracer-open-file-list-overflows-the-live-code-pane.md).
+ *   159px out of the pane's bottom, so the list overflowed the live code
+ *   pane it belongs to.
  *
  * Then the fonts, and the pane's geometry — its scroll offset included, since
  * the landing's reveal scrolls it — reading the same three times.

@@ -553,7 +553,7 @@ suite "2 — past the retention horizon, and saying so":
     check "empty permanently" notin body
     # AND THE PERMANENT CASE IS STILL REACHABLE, so neither check above is
     # passing because the wording was simply removed from the product. Its
-    # subject was `not-first-in-block` until Aztec-Live-Chain-Replay L6 made that
+    # subject was `not-first-in-block` until L6 (intra-block replay) made that
     # member REPAIRABLE (Data-Contract §5.2); `body-unavailable` is permanent.
     check "permanent answer rather than a failed fetch" in
       availabilityNote(taAbsent, "body-unavailable", false)
@@ -5466,8 +5466,8 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     # live chain's rows to say its traces can never arrive.
     ck refusalReasonDurability("not-attempted") == "repairable"
     ck refusalReasonDurability("runtime-refused") == "repairable"
-    # RETIRED AS PERMANENT, 2026-12-19 (Data-Contract §5.2, Aztec-Live-Chain-
-    # Replay L6): the runtime replays a transaction at any index of its block,
+    # RETIRED AS PERMANENT, 2026-12-19 (Data-Contract §5.2, L6, intra-block
+    # replay): the runtime replays a transaction at any index of its block,
     # so `not-first-in-block` is repairable and a page grades its rows as
     # awaiting re-decision. `body-unavailable` is the permanent subject now.
     ck refusalReasonDurability("not-first-in-block") == "repairable"

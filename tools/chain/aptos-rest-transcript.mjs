@@ -126,6 +126,22 @@ export function decodeBody(text) {
   return gunzipSync(Buffer.from(text.trim(), 'base64'));
 }
 
+/** A body's name: the SHA-256 of its bytes, as 64 lower-case hex digits and nothing else. */
+const BODY_NAME = /^[0-9a-f]{64}$/;
+
+/**
+ * The path of the body a call record names, under `dir`. The name comes from a file in the
+ * directory, so it is held to the digest format BEFORE anything is opened: a name that is
+ * not exactly a digest (a `../` path, a separator, an empty string, anything else) is refused
+ * and never reaches the filesystem.
+ */
+export function bodyPath(dir, name) {
+  if (typeof name !== 'string' || !BODY_NAME.test(name)) {
+    throw new Error(`a call record of ${dir} names its body ${JSON.stringify(name)}, which is not a SHA-256 digest`);
+  }
+  return join(dir, 'bodies', name);
+}
+
 function loadDir(dir) {
   const calls = new Map();
   const d = join(dir, 'calls');
@@ -136,6 +152,34 @@ function loadDir(dir) {
     calls.set(rec.key, rec);
   }
   return calls;
+}
+
+/**
+ * A `fetch` that answers from the transcript directory `dir` and from nothing else: no socket
+ * is opened, so a reader handed it reaches no network by construction. A request the directory
+ * does not hold is answered 599, as replay mode answers it. Each body is checked against its
+ * name (the SHA-256 of its bytes) before it is served, so a body changed on disk is refused
+ * rather than read.
+ */
+export function transcriptFetch(dir) {
+  const calls = loadDir(dir);
+  return async (url, { method = 'GET', headers = {}, body } = {}) => {
+    const u = new URL(url);
+    const path = `${u.pathname}${u.search}`;
+    const accept = headers.accept ?? headers.Accept ?? '';
+    const { key } = requestKey({ method: method.toUpperCase(), path, accept,
+                                 body: body === undefined ? Buffer.alloc(0) : Buffer.from(body) });
+    const r = calls.get(key);
+    if (!r) {
+      return new Response(`transcript MISS: no recorded answer for ${method} ${path}`, { status: 599 });
+    }
+    const p = bodyPath(dir, r.body);
+    const bytes = decodeBody(readFileSync(p, 'utf8'));
+    if (createHash('sha256').update(bytes).digest('hex') !== r.body) {
+      throw new Error(`${p} does not hold the body its name is the digest of`);
+    }
+    return new Response(bytes, { status: r.status, headers: r.headers });
+  };
 }
 
 /**
@@ -311,7 +355,7 @@ export async function startTranscriptServer({ mode, dir, upstream = null, port =
       if (calls.has(key)) {
         hits.add(key);
         const r = calls.get(key);
-        send(r.status, r.headers, decodeBody(readFileSync(join(dir, 'bodies', r.body), 'utf8')));
+        send(r.status, r.headers, decodeBody(readFileSync(bodyPath(dir, r.body), 'utf8')));
         return;
       }
       if (mode === 'replay') {

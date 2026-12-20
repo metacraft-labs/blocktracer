@@ -301,7 +301,7 @@ const servedNavRows = (page, url) =>
  * was the "answer" and its late `t=` write (one paint after the panes,
  * `Hydration.pendingQuery`) was the "advanced" coordinate — the CONTROL then
  * passed on a click that had not been answered, and the verdicts read the
- * landing (codetracer-pm issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ * landing (see `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
  * Now a line repeating the tick the page already reported does not end the
  * wait, and the address bar must name the answered tick (`urlNames`; step 0
  * carries no `t=`, and this journey's call-trace target IS step 0).

@@ -1283,7 +1283,7 @@ proc renderSource*(p: EditorPane; pos = DebugControlsPane()): string =
   # reader sees one at a time, and hydration's first paint rebuilt all of them
   # from the island regardless. Pre-rendering the unopened ones bought no
   # speed, and it put two Aptos pages and a Starknet one over Cloudflare Pages'
-  # 25 MiB per-file limit (codetracer-pm #103). The island still carries every
+  # 25 MiB per-file limit. The island still carries every
   # document's text, so nothing a session can open is missing from the page.
   proc lazyBody(d: SourceDocument): string =
     let isListing = d.path == ListingPath

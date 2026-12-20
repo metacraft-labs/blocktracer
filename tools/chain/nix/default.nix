@@ -72,8 +72,8 @@
 #
 # It is absent for a stated reason and not an unexamined one. `avm.wasm` is a
 # barretenberg build: aztec-packages @ 233d8e099336c1773b89e939100af047ed9c4f71
-# (`pins.json`'s `cpp` anchor) with THIRTEEN patches applied — four from
-# `codetracer-specs/upstream-bugs`, nine from `aztec-avm-runtime` itself —
+# (`pins.json`'s `cpp` anchor) with THIRTEEN patches applied — four
+# upstream-bug fixes, nine from `aztec-avm-runtime` itself —
 # configured with the `wasm-avm` CMake preset against wasi-sdk 33. Every one of
 # those inputs is pinned and fetchable, so this is buildable in principle. Two
 # things stop it being built here:

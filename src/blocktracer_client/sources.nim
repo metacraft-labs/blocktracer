@@ -1,6 +1,6 @@
 ## Source bundles, per code hash.
 ##
-## [Source-Resolution.md](../../../codetracer-specs/BlockTracer/Source-Resolution.md)
+## The source-resolution specification,
 ## §5. Two objects, and the split is the whole design:
 ##
 ## ```

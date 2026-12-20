@@ -147,8 +147,8 @@ async function settledReading(page, timeoutMs = 15000) {
   // THE PANE'S OWN TERMINAL STATE FIRST, then quiet. A quiet period alone is
   // satisfied by a pane that has not started changing yet — the pending note,
   // or the served `.strow` rows before the landing is painted — and the latter
-  // made `stale` count 1 on a correct build (codetracer-pm
-  // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+  // made `stale` count 1 on a correct build (see
+  // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
   // On timeout this falls through to the reading, which the verdicts judge.
   await waitForValuesSettled(page, timeoutMs);
   const deadline = Date.now() + timeoutMs;

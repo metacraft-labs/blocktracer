@@ -49,7 +49,7 @@
 # an x86-64-v3 CI runner; it is only slower there. Measured: the four containers it records
 # are byte-identical to the ones a CLI built outside Nix records. `-mpclmul` stays, because RocksDB's build
 # needs it.
-{ lib, stdenv, stdenvNoCC, runCommand, makeRustPlatform, cacert, git, llvmPackages, pkg-config, protobuf, cmake
+{ lib, stdenv, stdenvNoCC, runCommand, closureInfo, bubblewrap, makeRustPlatform, cacert, git, llvmPackages, pkg-config, protobuf, cmake
 , perl, openssl, systemd, zlib, elfutils, postgresql, zstd, pcre, nim, nodejs, bash, curl
 , rustToolchain
 , aptosCoreSrc, aptosCoreRev
@@ -222,7 +222,20 @@ let
     ];
   };
 
+  # The CLI's runtime closure as a list of store paths. The producer binds exactly these into
+  # the bubblewrap sandbox its rebuild compiles in; inside this build there is no `nix-store`
+  # to ask for them, so the list is handed over instead (`--aptos-closure`).
+  aptosClosure = closureInfo { rootPaths = [ aptosCli ]; };
+
   # `just aptos-capture`, inside the sandbox, with no network.
+  #
+  # THE PRODUCER REBUILDS EVERY VERIFIED MODULE ITSELF, and publishes its source only when the
+  # rebuilt files equal the ones the capture wrote (`tools/chain/lib/aptos-rebuild.mjs`). That
+  # rebuild runs the CLI inside bubblewrap, nested in this build's own sandbox, and it needs two
+  # things only this derivation can give it: the pinned bubblewrap (SUI_SANDBOX_BWRAP, as the
+  # dev shells set it) and the CLI's closure (`aptosClosure`). Without them the producer fails
+  # closed and the tree carries no source at all, so the install phase refuses a tree without a
+  # rebuild record, or with one whose bytes are not the bytes the snapshot lists.
   aptosCaptureTree = stdenv.mkDerivation {
     name = "aptos-mainnet-capture";
     src = captureSrc;
@@ -232,6 +245,7 @@ let
     buildPhase = ''
       runHook preBuild
       export HOME=$TMPDIR
+      export SUI_SANDBOX_BWRAP=${bubblewrap}/bin/bwrap
       node tools/chain/capture-aptos-range.mjs \
         --transcript fixtures/chain-inputs/aptos-mainnet/${captureWindow.dir} \
         --from ${toString captureWindow.from} --to ${toString captureWindow.to} --max 1000 \
@@ -240,6 +254,7 @@ let
         --recorder-commit ${recorderRev} \
         --positions-reader ${moveRecorder}/bin/codetracer-move-recorder \
         --aptos ${aptosCli}/bin/aptos \
+        --aptos-closure ${aptosClosure}/store-paths \
         --ct-print ${ctPrint}/bin/ct-print \
         --work $TMPDIR/work --out $TMPDIR/tree
       runHook postBuild
@@ -248,6 +263,7 @@ let
       runHook preInstall
       cp -r $TMPDIR/tree $out
       test -s $out/snapshot.json
+      node tools/chain/check-aptos-rebuild-records.mjs $out
       runHook postInstall
     '';
     meta.platforms = [ "x86_64-linux" ];

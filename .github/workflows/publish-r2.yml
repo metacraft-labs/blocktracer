@@ -19,7 +19,7 @@ name: Publish the site tree to R2
 # the more useful-sounding lie. The 201,780-block corpus is ~10 GB of ingested
 # state that took hours of RPC against a live node; CI has neither the state
 # nor the time, and a 14 GB tree exceeds every artifact limit here. Until the
-# ingest runs somewhere persistent (the high-mem-server plan), a full-history
+# ingest runs somewhere persistent (planned), a full-history
 # publish stays an operator run against a locally assembled tree.
 #
 # So: this workflow keeps the SITE fresh. It does not keep the HISTORY fresh.
@@ -296,7 +296,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -307,32 +307,7 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      # NIX IS PROVISIONED, NOT SELECTED — and this workflow was the one job in
-      # the repository that did neither.
-      #
-      # Every step below runs `nix develop .#ci --command`, and there was no
-      # `setup-nix`. It worked for as long as the job happened to land on a
-      # PERSISTENT host, which bakes Nix in; run 38312510438 landed on
-      # `garm-dugkgplfvt4u` — an ephemeral incus guest — and died at the first
-      # step with `nix: command not found`, exit 127, before staging a single
-      # object. The label sets are the tell:
-      #
-      #   high-mem-server-mcl-00*  self-hosted, Linux, X64, nixos, bare-metal, …
-      #   garm-*                   self-hosted, Linux, X64, ephemeral, incus, …
-      #
-      # `[self-hosted, linux, x64]` matches both, so this was a coin flip that
-      # had been coming up heads.
-      #
-      # THE FIX IS NOT TO ADD `nixos` TO THE SELECTOR, and `ci.yml` already
-      # argues why in its own words: "`setup-nix` INSTALLS Nix when the host has
-      # none (`DeterminateSystems/nix-installer-action`, gated on a
-      # `command -v nix` probe). Nix is a property this workflow provisions, not
-      # one it must select a host for. `nixos` is advertised only by the
-      # PERSISTENT hosts, so requiring it would exclude every ephemeral guest."
-      # Narrowing the labels would trade a provisioning step for permanent
-      # contention on the bare-metal pool — and `metacraft-dev-guidelines`'
-      # §"Contention is answered by class selection, not by reaching for hosted"
-      # is about picking a class, not about shrinking the set that can serve.
+      # Runs on the release runner pool; setup-nix provisions Nix where a runner has none.
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
@@ -422,7 +397,7 @@ jobs:
           # "Deleting the contents of" with EACCES, and the runner stays
           # poisoned for every job after that until someone chmods it by hand.
           # The chmod that stood here named three trees and missed
-          # fixtures/chain-artifacts, which is exactly how mcl-bench-001 was
+          # fixtures/chain-artifacts, which is exactly how a runner was
           # poisoned. The copy itself has to be writable; a list of trees to
           # repair afterwards is a list that goes stale.
           cp -r --no-preserve=mode,ownership "$RUNNER_TEMP/fixture-recordings"/. .

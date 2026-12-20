@@ -199,8 +199,8 @@ const READ_ROWS = () => {
 // served rows are gone, so the arm either judged the export under a "LIVE"
 // label or, if the mount came between its reading and its click, timed out
 // clicking a row that no longer existed (journey 25's failure, c2f779bd).
-// codetracer-pm
-// issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md.
+// See
+// `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT".
 //
 // The same questions, asked of the mounted row's own markup:
 //   name           `data-function`; painted as `.call-text`, "<name> #<ordinal>"

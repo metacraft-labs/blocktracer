@@ -1491,9 +1491,9 @@ const
     "CTFS from_bytes failed for \"trace/trace.ct\": meta.dat is malformed: " &
     "meta.dat: version 6 is not readable: this reader reads version 7 only"
     ## The shape of the refusal from an engine carrying codetracer's
-    ## handshake fix (codetracer-pm CodeTracer-DAP-Extensions, "A container
-    ## the browser engine cannot open is refused on the handshake"): ONE
-    ## answer to the request that completes the handshake, `success: false`.
+    ## handshake fix, which refuses a container the browser engine cannot
+    ## open on the handshake itself: ONE answer to the request that
+    ## completes the handshake, `success: false`.
 
 type
   WorkerScript = enum
@@ -1688,8 +1688,8 @@ suite "the opening watch — what the page may say about a session that is not l
 # A click on a live-drawn step control is never dropped
 # ---------------------------------------------------------------------------
 #
-# codetracer-pm `2026-12-05-blocktracer-a-live-looking-step-control-drops-the-
-# click-while-the-last-move-is-still-arriving.md`. The first test is the
+# A step control that looks live must not drop the click while the last move
+# is still arriving. The first test is the
 # INSTRUMENT: it shows the SDK itself discarding a step the controls say is
 # allowed, in the order the engine's answers were measured arriving (the stop
 # applied, the `next` response not yet). Without it the gate's tests would be

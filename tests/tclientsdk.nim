@@ -1,6 +1,6 @@
 ## SDK-CONSUMER: the consumer-side conformance suite for @blocktracer/client.
 ##
-## M12a's test suite for the Client SDK (BlockTracer/Client-SDK.md).
+## M12a's test suite for the Client SDK (the Client SDK specification).
 ##
 ## Covers the milestone's verification points that are checkable in this
 ## repository:

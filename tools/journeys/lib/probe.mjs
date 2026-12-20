@@ -1286,8 +1286,8 @@ export function tickOf(positionLine) {
 // `visit`'s `settle` (`phase === "ready" && controlsLive > 0`) says the engine
 // has answered and SOME control is live. It does not say that the rendering a
 // journey goes on to judge has been written. One unledgered red per CI run,
-// each time in a different journey, came from that gap (codetracer-pm
-// issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md):
+// each time in a different journey, came from that gap. The journeys acted
+// before the live session had settled:
 //
 //   * CodeTracer's shared views mount a moment AFTER `ready`. Until they do,
 //     the served rows are on screen, and a reading falls back to them

@@ -5,7 +5,7 @@
 #
 # WHY THIS EXISTS
 # ---------------
-# BlockTracer/Client-SDK.md §1.1: "Enforcement is a **bidirectional import
+# The Client SDK specification, §1.1: "Enforcement is a **bidirectional import
 # lint** (M12a), not a review convention, for the same reason BlockTracer
 # already lints its facade boundary: a rule that depends on someone remembering
 # it is not a boundary."
@@ -637,7 +637,7 @@ if [ "${list_graph}" -eq 1 ]; then
 	exit 0
 fi
 
-echo "=== Client SDK boundary (BlockTracer/Client-SDK.md §1.1, M12a) ==="
+echo "=== Client SDK boundary (Client SDK specification §1.1, M12a) ==="
 
 facade_ok=0
 if [ ! -f "${FACADE_REL}" ]; then

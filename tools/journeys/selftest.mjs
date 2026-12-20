@@ -170,8 +170,9 @@ const ARMS = [
       " see it because their fixture supplied the position they then asserted back." +
       " RE-AIMED 2026-11-27, from `demo_session.nim`'s `focus(pane, posPath, posLine)`" +
       " to the rule that decides which document panel is on screen. The old mutation" +
-      " set the pane's ACTIVE document to the manifest. Since a429545f (codetracer-pm" +
-      " #103) only the active document carries rows; every other panel is a" +
+      " set the pane's ACTIVE document to the manifest. Since a429545f (which keeps" +
+      " pages under the host's per-file limit) only the active document carries" +
+      " rows; every other panel is a" +
       " `.srclazy` placeholder drawn when it is opened. So the mutation also took" +
       " every row of the positioned file off the page, the `.fv` value chips with" +
       " them, and `lib/corpus.mjs`'s `hasRecordedValues` is read off those chips." +
@@ -491,10 +492,10 @@ const ARMS = [
   // `client/hydrate/live_origin.nim` to offer an origin control on every row
   // that had a summary. That file was removed when the live session became the
   // Embed SDK's DebuggerSession (0f412a6), and the State pane became CodeTracer's
-  // shared view (7ffa280), which badges EVERY summarized row by specification:
-  // codetracer-pm `spec/GUI/Debugging-Features/Value-Origin-Tracking.md`
-  // §3.2.1, "Every variable row in the Variable State Pane carries a compact
-  // inline origin badge", with a question-mark glyph for `UnknownSource`. The
+  // shared view (7ffa280), which badges EVERY summarized row by design:
+  // CodeTracer's value-origin tracking gives every variable row in the State
+  // pane a compact inline origin badge, with a question-mark glyph for
+  // `UnknownSource`. The
   // defect this arm planted is now the specified behaviour, so there is nothing
   // to mutate toward it. What the journey still guards — that no badge CLAIMS an
   // origin where none could be classified — is asserted by journey 07's
@@ -1883,8 +1884,8 @@ let queryMode = false;
 // BY MEASURED COST, NOT BY STRIDE, since 2026-12-08. The stride spread the
 // expensive arms but not their COST: at 8 shards its slices ranged from 18 to
 // 58 minutes of median arm time, and shard 5 — K, P, R, Z1, SC3, PH2, FJ2 —
-// was cut off at 150 minutes on two slow runners (codetracer-pm
-// issues/2026-12-08-blocktracer-journeys-bite-shard-5-exceeds-its-150-minute-bound-on-slow-runners-and-z1-does-not-restore-green.md).
+// was cut off at 150 minutes on two slow runners, over the bound a shard is
+// given.
 // Now each arm carries its median seconds from `arm-costs.json`, and the arms
 // are dealt longest-first to whichever shard holds the least so far (ties to
 // the earlier arm and the lower shard, so the slice is a pure function of the
