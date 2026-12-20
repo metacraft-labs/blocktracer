@@ -26,7 +26,7 @@ const IPV6_BRACKET_RE = /\[[0-9a-f:.]+\](?::\d+)?/gi;
 const IPV6_BARE_RE = /(?<![\w:.])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,8}(?:\.\d{1,3}){0,3}(?![\w:])/gi;
 const IPV4_RE = /\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g;
 const HOST_RE = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,63})\b(?::\d+)?/gi;
-const LABEL_PORT_RE = /(?<![\w.\/@:<-])[a-z][a-z0-9-]{0,62}:\d{2,5}\b(?![.:\d])/gi;
+const LABEL_PORT_RE = /(?<![\w.\/@:<-])[a-z][a-z0-9-]{0,62}:\d{2,5}\b(?!\.\d|:\d)/gi;
 const PERCENT_RE = /[^\s'"<>]*%[0-9a-f]{2}[^\s'"<>]*/gi;
 
 const declared = new Set();
@@ -56,6 +56,20 @@ export const declaredNodeRefs = () => [...declared];
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+/** The declared literal as a regex with TOKEN BOUNDARIES chosen per kind, so it is never cut
+ *  out of a neighbour and never misses itself:
+ *   - IPv6 (any `::` form): no hex digit, `:` or `.` on either side. `fd00::5` is not inside
+ *     `fd00::55` or `fd00::5:8` (a different address); a port is written `[fd00::5]:8545`;
+ *   - IPv4: no digit or `.digit` on either side; `:port` may follow;
+ *   - a host name (single-label `geth` or an FQDN): no label character or `.label` on either
+ *     side; `:port` may follow, and so may a `:` after it (`dial tcp geth:8545: connect`). */
+function literalRe(lit, flags) {
+  const e = escapeRe(lit);
+  if (lit.includes(':')) return new RegExp(`(?<![0-9a-f:.])${e}(?![0-9a-f:.])`, flags);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(lit)) return new RegExp(`(?<![\\w.])${e}(?![\\w]|\\.\\d)`, flags);
+  return new RegExp(`(?<![\\w.-])${e}(?![\\w-]|\\.[\\w-])`, flags);
+}
+
 function isV6(tok) {
   const t = tok.replace(/^\[|\](?::\d+)?$/g, '');
   return /[0-9a-f]/i.test(t) && (t.includes('::') || (t.match(/:/g) ?? []).length >= 4);
@@ -79,14 +93,11 @@ export function redactNodeRefs(text) {
   let s = String(text ?? '');
   // longest first, so a host is never half-replaced by a registered suffix of it
   for (const lit of [...declared].sort((a, b) => b.length - a.length)) {
-    // at TOKEN BOUNDARIES: not inside a longer host label, address or number, so a node at
-    // 10.0.0.5 leaves 10.0.0.50 and 110.0.0.5 to the generic rules and `node.lan` leaves
-    // `mynode.lan` and `node.lan.example` alone. A port, a path or a closing bracket may follow.
-    s = s.replace(new RegExp(`(?<![\\w.:-])${escapeRe(lit)}(?![\\w-]|\\.[\\w-]|:[0-9a-f]*:)`, 'gi'), '<node>');
+    s = s.replace(literalRe(lit, 'gi'), '<node>');
   }
   s = s.replace(PERCENT_RE, (tok) => {
     const dec = decodePercent(decodePercent(tok));
-    return redactPlain(dec) !== dec || [...declared].some((l) => new RegExp(`(?<![\\w.:-])${escapeRe(l)}(?![\\w-]|\\.[\\w-])`, 'i').test(dec)) ? '<url>' : tok;
+    return redactPlain(dec) !== dec || [...declared].some((l) => literalRe(l, 'i').test(dec)) ? '<url>' : tok;
   });
   return redactPlain(s);
 }

@@ -310,6 +310,8 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
   // a quote inside a REGEX LITERAL must not open a phantom string that hides the code after it
   ok(t("const q = /(['\"`])\\s*\\1/g; const r = a / b / c;\nsnap.provenance.endpoint = u;") === 'provenance.endpoint',
     'K3 a regex literal holding quotes, and division, do not hide a later assignment');
+  ok(t("if (ok) /'/.test(x);\nsnap.provenance.endpoint = u;") === 'provenance.endpoint',
+    'K4 a regex after `)` the blanker reads as division hides at most its own line');
 }
 
 // ── L. the WRITE-TIME gate: a snapshot is refused before it reaches disk ─────────────────────
@@ -451,6 +453,24 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
   ok(found({ 'x.mjs': "// writes snapshot.json\nwriteFileSync(join(d, 'report.json'), t);" }) === '', 'L6 control: snapshot.json only in a comment');
   ok(found({ 'x.mjs': "const s = readFileSync(join(d, 'snapshot.json'));" }) === '', 'L6 control: a reader that writes nothing');
   ok(found({ 'x.mjs': "assertPublishableProvenance(doc, 'x'); writeFileSync(join(d, 'snapshot.json'), t);" }) === '', 'L6 control: a gated writer');
+}
+
+// ── J7. boundaries per literal KIND: a single-label host with a port, and IPv6 :: forms ────────
+{
+  const { registerNodeRef, redactNodeRefs: r } = await import('./lib/redact-node-refs.mjs');
+  registerNodeRef('http://geth:8545');
+  ok(r('dial tcp geth:8545: connect: connection refused') === 'dial tcp <node>:8545: connect: connection refused',
+    `J7 a declared SINGLE-LABEL node with a port, then a colon, is replaced: ${JSON.stringify(r('dial tcp geth:8545: connect: connection refused'))}`);
+  for (const t of ['dial tcp geth2:8545: connect', 'mygeth:8545 x', 'geth.example:8545 x']) {
+    ok(!r(t).includes('<node>') && !/geth/.test(r(t)), `J7 near miss: not the node, still redacted: ${JSON.stringify(t)} -> ${JSON.stringify(r(t))}`);
+  }
+  ok(r('dial tcp other:8545: connect') === 'dial tcp <host>: connect', 'J7 the generic single-label rule also redacts host:port followed by a colon');
+  // fd00::5 is declared (J6): a DIFFERENT address that begins with it is not the node
+  ok(!r('fd00::5:8 refused').includes('<node>') && r('fd00::5:8 refused') === '<host> refused',
+    `J7 a different IPv6 (fd00::5:8) is not cut by the literal fd00::5: ${JSON.stringify(r('fd00::5:8 refused'))}`);
+  ok(r('fd00::5 refused') === '<node> refused' && r('[fd00::5]:8545 closed') === '[<node>]:8545 closed',
+    'J7 near miss: fd00::5 itself, bare or bracketed with a port, IS the node');
+  ok(r('fd00::55 refused') === '<host> refused', 'J7 near miss: fd00::55 is another address, redacted generically');
 }
 
 console.log(`\n${n - failed}/${n} passed`);

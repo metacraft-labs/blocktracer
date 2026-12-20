@@ -55,8 +55,11 @@ function blank(src) {
     }
     if (c === "'" || c === '"' || c === '`') {
       out += c; i++;
-      while (i < src.length && src[i] !== c) { if (src[i] === '\\') { out += '  '; i += 2; continue; } out += keep(src[i]); i++; }
-      out += c; i++; continue;
+      // a '…' or "…" string ENDS at a newline (JS cannot continue one there), so a quote the
+      // blanker mistook for a string start (e.g. in a regex after `)`) hides one line at most
+      while (i < src.length && src[i] !== c && !(c !== '`' && src[i] === '\n')) { if (src[i] === '\\') { out += '  '; i += 2; continue; } out += keep(src[i]); i++; }
+      if (src[i] === c) { out += c; i++; }
+      continue;
     }
     out += c; i++;
   }
