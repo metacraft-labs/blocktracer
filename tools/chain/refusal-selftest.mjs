@@ -1790,6 +1790,13 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // Not a standalone program but a module the tool imports under `--selftest`:
     // `just rerecord-snapshot-selftest`, until its count is carried in CI.
     ['rerecord-snapshot-selftest.mjs', 'tools/chain/rerecord-snapshot.mjs --selftest'],
+    // SEC-962's suites: `just sec962-selftest`, until their counts are carried in CI.
+    // check-served-trees builds its helper against the trace-format library, so it needs
+    // the dev shell; the others run under the same recipe to keep the set together.
+    ['check-served-trees-selftest.mjs', 'tools/chain/check-served-trees-selftest.mjs'],
+    ['follow-to-tip-raced-selftest.mjs', 'tools/chain/follow-to-tip-raced-selftest.mjs'],
+    ['frozen-bundles-selftest.mjs', 'tools/chain/frozen-bundles-selftest.mjs'],
+    ['release-rederive-selftest.mjs', 'tools/chain/release-rederive-selftest.mjs'],
   ];
   const terms = [];
   for (const [file, re] of declared) {
