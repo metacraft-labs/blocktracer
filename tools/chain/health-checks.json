@@ -207,6 +207,15 @@
       "why": "A defect found in a recording is worth reporting only if it can be attributed. `recordedBy` is per row because a range may be replayed over more than one build; `provenance.runtimeCommit` is the snapshot-wide fallback. A row with neither is a recording nobody can pin to a build, and nothing requires either member: `S5-RECORDER-STATED` is about a DIFFERENT member — `provenance.recorder`, the recorder's id and trace schema, which is an identity rather than a build — and it ranges over the snapshot, not the row.",
       "scope": "rows that name a container"
     },
+    "H-EXECUTED-CLASS-UNPINNED": {
+      "kind": "unhealthy",
+      "needsContainer": false,
+      "implemented": true,
+      "question": "Does every traced Aztec row record the class each contract executed, pinned to its block?",
+      "healthy": "Every traced row of an Aztec snapshot has `contractReferenceBlock` equal to its `blockNumber`, and every `artifacts[]` entry names a `contractClassId`.",
+      "fires": "a traced Aztec row the producer flagged `executedClassUnpinned`, or one whose record fails either test whether or not it was flagged",
+      "why": "An upgraded contract runs a later class than the one a past transaction executed, and a public node keeps too little history to ask later, so the executed class has to be recorded at capture (Chain-Data-Ingestion §2). A row without it binds nothing at source level (Source-Resolution §4.4). A runtime that stopped pinning would otherwise make every later capture's class unknowable without a sound."
+    },
     "H-CONTAINER-UNREADABLE": {
       "kind": "unhealthy",
       "needsContainer": true,

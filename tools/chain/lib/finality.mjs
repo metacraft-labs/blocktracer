@@ -72,11 +72,9 @@ export function windowCandidates(n, full, seen) {
  * (`blocktracer/chain-snapshot@4` prohibits it): the runtime replays a transaction at any
  * index, so one the follower did not reach is the run not reaching it, as at index 0.
  */
-export function lateTxRow(n, i, eff, where) {
-  const why = refuseBodyNotSoughtFromStore({ blockNumber: n,
-    observedAs: 'it was already below the replayable window when this '
-      + 'follower first saw it',
-    where });
+export function lateTxRow(n, i, eff, where, observedAs = 'it was already below the replayable '
+  + 'window when this follower first saw it') {
+  const why = refuseBodyNotSoughtFromStore({ blockNumber: n, observedAs, where });
   return {
     txHash: eff.txHash, blockNumber: n, txIndexInBlock: i,
     revertCode: eff.revertCode, transactionFee: eff.transactionFee,
@@ -178,4 +176,124 @@ async function rowReincluded(snap, report, { getBlock, seen, log }) {
   }
   report.reinclusionPending = pending;
   if (pending.length) snap.reinclusionPending = pending; else delete snap.reinclusionPending;
+}
+
+/** What a deferred candidate's row says was observed of it, once its block left the window. */
+export const DEFERRED_OBSERVED_AS = 'it was in the replayable window when this follower saw it, '
+  + 'and its block finalized before a tick reached it (the ticks that offered it were bounded)';
+
+/**
+ * The window candidates a bounded tick did NOT reach (lib/follower-tick.mjs `runBoundedTick`),
+ * and the rules that keep them without an outcome and keep the follower from claiming
+ * progress it did not make.
+ *
+ * A bounded tick works newest block first and stops at a block boundary, so what it leaves is
+ * the OLDER end of the window. The follower's block record is contiguous (a hole is a wrong
+ * answer) and the record's head is what everything downstream reads as how far the follower
+ * has got: the snapshot's newest block, and the head of what the site publishes from it
+ * (`site-publish.mjs` publishes the blocks the record holds, and the rows at or below them).
+ *
+ *   * `ceiling(tip, finalized)` is how far the record may extend this tick: the block below the
+ *     LOWEST block still in the window that holds a deferred candidate, or the tip when there is
+ *     none. Above that block the tick did complete blocks, but the record cannot reach them
+ *     without stepping over one it did not complete. Their replayed rows are kept; their blocks
+ *     are recorded by the tick that completes, or loses, the block below them.
+ *   * Because the record stops below a deferred block, the backfill writes no row for a
+ *     deferred candidate while it is in the window, and does not mark it seen: the next poll
+ *     lists it again (`windowCandidates`).
+ *   * A candidate a later tick reaches is no longer deferred (`reached`), whatever that tick
+ *     then decides for it, exactly as a candidate reached on its first tick.
+ *   * Once its block has FINALIZED it has left the window, and the follower never reaches below
+ *     the finalized tip, so it stops holding the ceiling down. The backfill then records its
+ *     block, and its row says what was observed (`rowObservedAs`): it was in the window, and no
+ *     tick reached it before it finalized.
+ *
+ * In memory only, and nothing is lost to a restart: a deferred block is not in the record, so a
+ * new process lists its candidates again while it is in the window, and records it, like any
+ * block it did not see in time, once it is not.
+ */
+export class DeferredCandidates {
+  constructor() { this.byTx = new Map(); }           // txHash -> blockNumber
+  get size() { return this.byTx.size; }
+  has(txHash) { return this.byTx.has(txHash); }
+  /** Defer the candidates a tick left (`runBoundedTick`'s `left`). */
+  defer(candidates) {
+    for (const c of candidates) this.byTx.set(c.txHash, c.blockNumber);
+  }
+  /** The candidates a tick reached are no longer deferred, whatever it decided for them. */
+  reached(candidates) {
+    for (const c of candidates) this.byTx.delete(c.txHash);
+  }
+  /** The highest block the record may hold this tick (see the class comment). */
+  ceiling(tip, finalized) {
+    let low = Infinity;
+    for (const n of this.byTx.values()) if (n > finalized && n < low) low = n;
+    return low === Infinity ? tip : Math.min(tip, low - 1);
+  }
+  /**
+   * The `observedAs` for the late row of `txHash`, recorded in block `n` by the backfill: the
+   * deferred wording when it was deferred (and it is forgotten), `undefined` otherwise.
+   */
+  rowObservedAs(txHash) {
+    if (!this.byTx.has(txHash)) return undefined;
+    this.byTx.delete(txHash);
+    return DEFERRED_OBSERVED_AS;
+  }
+  /** Forget what can no longer matter: a candidate with a row, or one at or below `recordedTo`. */
+  prune(seen, recordedTo) {
+    for (const [t, n] of [...this.byTx]) if (seen.has(t) || n <= recordedTo) this.byTx.delete(t);
+  }
+}
+
+/**
+ * The follower's backfill: record blocks `from .. to` that the record does not hold yet, so the
+ * block list stays contiguous, and give every transaction of a recorded block that has no row
+ * the row of one seen too late. `to` is `deferred.ceiling(tip, finalized)`, never above it: the
+ * record's head is the follower's progress, and a bounded tick must not move it past a block it
+ * did not complete. `getBlock(n, full)` is the node. Mutates `snap`, `seen`, `knownBlocks` and
+ * `deferred`. Returns how many blocks it added and the record's head after it.
+ *
+ * Moved here from `follow-chain.mjs` unchanged but for `to` and the deferred wording, so a
+ * selftest can drive the bound the record obeys.
+ */
+export async function recordBlocks(snap, { from, to, getBlock, seen, knownBlocks, deferred,
+                                           where = 'follow-chain.mjs backfill',
+                                           heartbeat = () => {} }) {
+  let added = 0;
+  for (let n = from; n <= to; n++) {
+    if (knownBlocks.has(n)) continue;
+    const head = await getBlock(n, false);
+    if (!head || head.__err) continue;
+    const row = blockRow(n, head);
+    if (!isEmptyBlock(head)) {
+      const full = await getBlock(n, true);
+      for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
+        row.transactions.push(eff.txHash);
+        if (!seen.has(eff.txHash)) {
+          // Seen too late to replay: it is below the window, at any index of its block.
+          // Recorded with the reason, never omitted — the explorer has to be able to say why a
+          // visible transaction has no trace. The sentence, and the closed-set reason it
+          // carries, come from `lib/refusal.mjs` (`refuseBodyNotSoughtFromStore`, through
+          // `lateTxRow`): this follower talks to the node and to nothing else, so it cannot
+          // honestly reach the PERMANENT `body-unavailable`.
+          //
+          // A CANDIDATE A BOUNDED TICK LEFT reaches this line only once its block has
+          // finalized (the record stops below it until then), and its row says so.
+          //
+          // AN INDEX > 0 ROW USED TO BE `refuseNotFirstInBlock` HERE. That member is retired
+          // (L6, `chain-snapshot@4`): the runtime replays any index, so a transaction this
+          // follower did not reach is the run not reaching it, whatever its index.
+          snap.transactions.push(lateTxRow(n, i, eff, where, deferred?.rowObservedAs(eff.txHash)));
+          seen.add(eff.txHash);
+        }
+      }
+    }
+    snap.blocks.push(row);
+    knownBlocks.set(n, row);
+    added++;
+    if (added % 100 === 0) heartbeat('backfill', { block: n, added });
+  }
+  const head = snap.blocks.reduce((m, b) => Math.max(m, b.number), -Infinity);
+  deferred?.prune(seen, head);
+  return { added, head: head === -Infinity ? null : head };
 }

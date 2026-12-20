@@ -310,7 +310,7 @@ async function main() {
     const before = readFileSync(join(dir, ctRel));
     const beforeHdr = headerOf(before);
     const decided = await replayTransaction({
-      nodeBin, runtime, url, txHash: row.txHash,
+      nodeBin, runtime, url, txHash: row.txHash, blockNumber: row.blockNumber,
       ctPath: out, ctRelative: ctRel,
       sourcesPath: join(stage, `${row.txHash}.sources.json`),
       sourcesRelative: `sources/${row.txHash}.json`,

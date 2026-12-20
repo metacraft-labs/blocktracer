@@ -1217,9 +1217,9 @@ async function main() {
        && /blockBudgets\.spend\(c\.blockNumber/.test(fc) && /blockBudgetSpent\(c\.blockNumber/.test(fc)
        && /ctx\.blocks\.budgetFor\(t\.blockNumber, replayBudgetS\)/.test(ir) && /budgetS: txBudgetS/.test(ir)
        && /ctx\.blocks\.spend\(t\.blockNumber/.test(ir) && /blockBudgetSpent\(t\.blockNumber/.test(ir));
-    // THE SPEND COMES BEFORE ANY `continue` THAT FOLLOWS THE REPLAY. A replay discarded for a
+    // THE SPEND COMES BEFORE ANY EARLY EXIT THAT FOLLOWS THE REPLAY. A replay discarded for a
     // cross-check disagreement (`cross-check-stop`) still ran, so its time must count against its
-    // block; spent after the `continue`, it would not. Asserted on the follower's own text, with
+    // block; spent after the exit, it would not. Asserted on the follower's own text, with
     // the mutation that swaps the two.
     const spendFirst = (text) => {
       const spend = text.indexOf('blockBudgets.spend(c.blockNumber');
@@ -1232,10 +1232,12 @@ async function main() {
        spendFirst(fc));
     const spendLine = fc.split('\n').find((l) => l.includes('blockBudgets.spend(c.blockNumber')) + '\n';
     const without = fc.replace(spendLine, '');
-    const after = without.indexOf('        continue;\n      }\n', without.indexOf('the replay in flight is discarded'))
-      + '        continue;\n      }\n'.length;
+    // The discard ends the candidate's turn with `return` since the follower's tick is bounded
+    // (lib/follower-tick.mjs runs each candidate as a call); it was a loop `continue` before.
+    const after = without.indexOf('        return;\n      }\n', without.indexOf('the replay in flight is discarded'))
+      + '        return;\n      }\n'.length;
     const swapped = without.slice(0, after) + spendLine + without.slice(after);
-    bite('mutation: the spend moved after the cross-check `continue` fails that check',
+    bite('mutation: the spend moved after the cross-check discard fails that check',
          swapped !== fc && !spendFirst(swapped));
     // MUTATION: a tracker that ignores what the block has spent hands out full budgets forever.
     const ignoring = new (class extends BlockBudgets { budgetFor(_b, perTxS) { return perTxS; } })(3000);
@@ -1280,7 +1282,132 @@ async function main() {
     ck('the data publish path (ingest-range) publishes with --merge-registry',
        /const pargs = \[[^\]]*'--merge-registry'\]/.test(src));
   }
-  expectCount(167);
+  {
+    // THE EXECUTED CLASS OF AN ADDRESS (lib/executed-class.mjs, Source-Resolution §4.4): the row's
+    // own block-pinned record, else a query pinned to the row's block, else a named refusal. Never
+    // an unpinned query, whose answer for an upgraded contract is its LATER class.
+    const { executedClassIdFor, classAnswerIsTheClass, EXECUTED_CLASS_UNKNOWN } = await import('./lib/executed-class.mjs');
+    const A3 = '0x' + '0'.repeat(63) + '3';
+    const OLD = '0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4';
+    const NEW = '0x1fa4d16b00000000000000000000000000000000000000000000000000000000';
+    const asked = [];
+    const node = (answer) => async (address, block) => { asked.push([address, block]); return answer(block); };
+    const row = (ref) => ({ blockNumber: 63670, contractReferenceBlock: ref,
+      artifacts: [{ address: A3, contractClassId: OLD, resolved: true }] });
+    asked.length = 0;
+    const own = await executedClassIdFor(row(63670), A3, node(() => ({ currentContractClassId: NEW })));
+    ck('the row\'s own record pinned to its block is the executed class, and the node is not asked',
+       own.classId === OLD && own.from === 'capture' && asked.length === 0);
+    asked.length = 0;
+    const latest = await executedClassIdFor(row('latest'), A3,
+      node((block) => ({ currentContractClassId: block === 63670 ? OLD : NEW })));
+    ck('a record resolved as of \'latest\' is not used: the node is asked AT THE ROW\'S BLOCK, never unpinned',
+       latest.classId === OLD && latest.from === 'node-at-block'
+       && asked.length === 1 && asked[0][1] === 63670);
+    const pruned = await executedClassIdFor(row('latest'), A3, async () => { throw new Error('block 63670 not found'); });
+    ck('a node that no longer holds the block REFUSES the class as executed-class-unknown, naming the block',
+       pruned.refused === EXECUTED_CLASS_UNKNOWN && /63670/.test(pruned.detail));
+    ck('a getContractClass answer naming another class is refused; the asked one is accepted',
+       !classAnswerIsTheClass({ id: NEW }, OLD) && classAnswerIsTheClass({ id: OLD.toUpperCase().replace('0X', '0x') }, OLD)
+       && !classAnswerIsTheClass(null, OLD));
+    ck('a class answer registered AFTER the row\'s block is refused; at or before it, accepted',
+       !classAnswerIsTheClass({ id: OLD, l2BlockNumber: 63671 }, OLD, 63670)
+       && classAnswerIsTheClass({ id: OLD, l2BlockNumber: 63670 }, OLD, 63670)
+       && classAnswerIsTheClass({ id: OLD, l2BlockNumber: 0 }, OLD, 63670));
+    // MUTATION: drop the block-pin condition, and the 'latest' record would be taken as executed.
+    const src = _rfs(new URL('./lib/executed-class.mjs', import.meta.url), 'utf8');
+    const needle = '\n    && row.contractReferenceBlock === block;';
+    const md = await mkdtemp(join(tmpdir(), 'execclass-'));
+    const mp = join(md, 'executed-class.mjs');
+    await writeFile(mp, src.replace(needle, ';'));
+    const mutant = await import(new URL(`file://${mp}`).href);
+    const mres = await mutant.executedClassIdFor({ ...row('latest'), artifacts: [{ address: A3, contractClassId: NEW }] }, A3,
+      node(() => ({ currentContractClassId: OLD })));
+    bite('mutation: without the block-pin condition a \'latest\' record is taken as the executed class',
+       src.split(needle).length === 2 && mres.classId === NEW && mres.from === 'capture');
+    await rm(md, { recursive: true, force: true });
+  }
+  {
+    // THE EXECUTED CLASSES, RECORDED AND PINNED (Chain-Data-Ingestion §2): a traced row whose
+    // report does not pin them to its block, or names no class for a contract, is flagged
+    // `executedClassUnpinned` and keeps its trace.
+    const { executedClassesPinned } = await import('./lib/replay.mjs');
+    const ARTS = [{ address: '0x' + '0'.repeat(63) + '3', contractClassId: '0x1f85', resolved: true }];
+    const report = (over) => ({ ...reproducedReport, l2BlockNumber: 63670, contractReferenceBlock: 63670, artifacts: ARTS, ...over });
+    const run = (over) => decide({ code: 0, out: JSON.stringify(report(over)), err: '' });
+    const good = run({});
+    ck('a report pinned to its block with a class per contract is traced and NOT flagged',
+       good.outcome === 'replayed' && good.executedClassUnpinned === undefined);
+    const latest = run({ contractReferenceBlock: 'latest' });
+    const none = run({ artifacts: undefined });
+    const noClass = run({ artifacts: [{ address: ARTS[0].address, resolved: false }] });
+    ck('a \'latest\' reference, no artifacts, or an entry with no class: each traced AND flagged',
+       [latest, none, noClass].every((d) => d.outcome === 'replayed' && d.container === REL && d.executedClassUnpinned === true));
+    const empty = run({ artifacts: [] });
+    ck('an EMPTY artifacts list records no class: traced AND flagged, not vacuously pinned',
+       empty.outcome === 'replayed' && empty.executedClassUnpinned === true
+       && executedClassesPinned({ l2BlockNumber: 63670, contractReferenceBlock: 63670, artifacts: [] }) === false);
+    const src = _rfs(new URL('./lib/replay.mjs', import.meta.url), 'utf8');
+    const needle = ' && row.contractReferenceBlock === block';
+    const md = await mkdtemp(join(tmpdir(), 'pinned-'));
+    const mp = join(md, 'pinned.mjs');
+    const fn = src.slice(src.indexOf('export function executedClassesPinned'), src.indexOf('\n}\n', src.indexOf('export function executedClassesPinned')) + 3);
+    await writeFile(mp, fn.replace(needle, ''));
+    const mutant = (await import(new URL(`file://${mp}`).href)).executedClassesPinned;
+    bite('mutation: without the block comparison a \'latest\' row reads as pinned',
+       fn.split(needle).length === 2 && mutant({ l2BlockNumber: 63670, contractReferenceBlock: 'latest', artifacts: ARTS }) === true
+       && executedClassesPinned({ l2BlockNumber: 63670, contractReferenceBlock: 'latest', artifacts: ARTS }) === false);
+    await rm(md, { recursive: true, force: true });
+  }
+  {
+    // A REFUSED ROW'S RESOLVED CONTRACTS (Chain-Data-Ingestion §2): from the driver's refusal-facts
+    // line, kept only when every contract was resolved as of the settling block.
+    const { contractsFromRefusalFacts } = await import('./lib/replay.mjs');
+    const C = { address: '0x' + '0'.repeat(63) + '3', contractClassId: '0x1f85', originalContractClassId: '0x1f85', resolvedAsOf: 63675 };
+    const factsLine = (over = {}, contracts = [C]) => 'replay: refusal-facts ' + JSON.stringify({
+      format: 'aztec-avm-runtime/refusal-facts@1', txHash: '0x45', l2BlockNumber: 63675, contracts, ...over });
+    const ROW = { txHash: '0x45', blockNumber: 63675 };
+    const refused = (extra, row = ROW) => decideOutcome({ code: 1, out: '', err: factsLine(...extra) + '\n' + REFUSAL_STDERR },
+      REL, true, 188_416, { ...row });
+    const with_ = refused([]);
+    ck('a refusal with the facts line keeps its name and detail, and gains contracts[] pinned to the block',
+       with_.outcome === 'refused' && with_.refusal === 'IntraBlockPredecessorsUnavailable'
+       && JSON.stringify(with_.contracts) === JSON.stringify([C]) && !/refusal-facts/.test(with_.detail ?? ''));
+    const without = decideOutcome({ code: 1, out: '', err: REFUSAL_STDERR }, REL, true, 188_416, { ...ROW });
+    ck('a refusal without the line (an older runtime, or before resolution) has NO contracts member',
+       without.outcome === 'refused' && !('contracts' in without));
+    const latest = refused([{}, [{ ...C, resolvedAsOf: 'latest' }]]);
+    ck('facts resolved as of anything but the settling block are not recorded',
+       latest.outcome === 'refused' && !('contracts' in latest));
+    const other = refused([{ txHash: '0x46' }]);
+    const stale = refused([{ l2BlockNumber: 63600 }, [{ ...C, resolvedAsOf: 63600 }]]);
+    const unknownRow = decideOutcome({ code: 1, out: '', err: factsLine() + '\n' + REFUSAL_STDERR }, REL, true, 188_416, {});
+    ck('the facts must be THIS row\'s: another transaction\'s line, a stale line from an earlier block, or a row '
+       + 'the caller cannot name records nothing',
+       [other, stale, unknownRow].every((d) => d.outcome === 'refused' && !('contracts' in d)));
+    const srcA = _rfs(new URL('./lib/replay.mjs', import.meta.url), 'utf8');
+    const idNeedle = "  if (String(facts.txHash ?? '').toLowerCase() !== expected.txHash.toLowerCase()\n    || block !== expected.blockNumber) return null;\n";
+    const fnA = srcA.slice(srcA.indexOf('export function contractsFromRefusalFacts'), srcA.indexOf('\n}\n', srcA.indexOf('export function contractsFromRefusalFacts')) + 3);
+    const mdA = await mkdtemp(join(tmpdir(), 'factsid-'));
+    await writeFile(join(mdA, 'f.mjs'), "const REFUSAL_FACTS_PREFIX = 'replay: refusal-facts ';\n" + fnA.replace(idNeedle, ''));
+    const mutantA = (await import(new URL(`file://${join(mdA, 'f.mjs')}`).href)).contractsFromRefusalFacts;
+    bite('mutation: without the row check another transaction\'s facts are recorded on this row',
+       fnA.split(idNeedle).length === 2 && Array.isArray(mutantA(factsLine({ txHash: '0x46' }), ROW))
+       && contractsFromRefusalFacts(factsLine({ txHash: '0x46' }), ROW) === null);
+    await rm(mdA, { recursive: true, force: true });
+    const src = _rfs(new URL('./lib/replay.mjs', import.meta.url), 'utf8');
+    const needle = '\n    && c.contractClassId !== \'\' && c.resolvedAsOf === block);';
+    const fn = src.slice(src.indexOf('export function contractsFromRefusalFacts'), src.indexOf('\n}\n', src.indexOf('export function contractsFromRefusalFacts')) + 3);
+    const md = await mkdtemp(join(tmpdir(), 'facts-'));
+    const mp = join(md, 'facts.mjs');
+    await writeFile(mp, "const REFUSAL_FACTS_PREFIX = 'replay: refusal-facts ';\n" + fn.replace(needle, ');'));
+    const mutant = (await import(new URL(`file://${mp}`).href)).contractsFromRefusalFacts;
+    bite('mutation: without the settling-block check a \'latest\' resolution is recorded as executed',
+       fn.split(needle).length === 2 && Array.isArray(mutant(factsLine({}, [{ ...C, resolvedAsOf: 'latest' }]), ROW))
+       && contractsFromRefusalFacts(factsLine({}, [{ ...C, resolvedAsOf: 'latest' }]), ROW) === null);
+    await rm(md, { recursive: true, force: true });
+  }
+  expectCount(183);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

@@ -113,6 +113,8 @@ import { spawnSync, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolve, join, dirname, relative } from 'node:path';
+// The one test of a recorded executed class, shared with the producer that flags it.
+import { executedClassesPinned } from './lib/replay.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(HERE, '..', '..');
@@ -397,6 +399,7 @@ export function examineSnapshot(dir, { registry, requested, readerArgv } = {}) {
     sourceLevelRows: 0, stepsPositionedRows: 0, sourceBundleRows: 0,
     artifacts: 0, artifactsResolved: 0,
     attributedRows: 0, unattributedRows: 0,
+    executedClassScopeRows: 0, executedClassUnpinnedRows: 0,
     declaredRungs: {},
     jointScopeRows: 0,
     // THE SCHEMA CENSUS IS PUBLISHED WHETHER OR NOT THE SKEW FINDING FIRES, for the same
@@ -464,6 +467,29 @@ export function examineSnapshot(dir, { registry, requested, readerArgv } = {}) {
             says: 'this row names a container and reaches neither its own `recordedBy` nor '
                 + 'the snapshot\'s `provenance.runtimeCommit`, so a defect found in this '
                 + 'recording cannot be pinned to the build that wrote it',
+          });
+        }
+      }
+    }
+
+    // ── H-EXECUTED-CLASS-UNPINNED — scope: traced rows of an Aztec snapshot ──────────
+    // The producer flags a row whose executed classes are not recorded pinned to its block
+    // (Chain-Data-Ingestion §2); this re-applies the same test, so a row the producer forgot to
+    // flag is found too. Such a row keeps its trace and binds nothing at source level.
+    if (traced && String(prov.chain ?? '').startsWith('aztec')) {
+      sum.executedClassScopeRows++;
+      const flagged = t?.executedClassUnpinned === true;
+      if (flagged || !executedClassesPinned(t)) {
+        sum.executedClassUnpinnedRows++;
+        row.executedClassUnpinned = true;
+        if (want.includes('H-EXECUTED-CLASS-UNPINNED')) {
+          add('H-EXECUTED-CLASS-UNPINNED', {
+            txHash: row.txHash,
+            flaggedByProducer: flagged,
+            says: 'this traced row does not record its executed classes pinned to its block '
+                + '(`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no '
+                + '`contractClassId`), so no artifact can be bound to the code it ran'
+                + (flagged ? '' : '; the producer did not flag it'),
           });
         }
       }
@@ -860,6 +886,7 @@ export function examineSnapshot(dir, { registry, requested, readerArgv } = {}) {
     'H-SOURCE-ABSENT': sum.tracedRows,
     'H-OUTCOME-REASON-JOINT': sum.jointScopeRows,
     'H-RECORDER-UNATTRIBUTED': sum.containersNamed,
+    'H-EXECUTED-CLASS-UNPINNED': sum.executedClassScopeRows,
     // The containers this sweep actually PROBED — not the ones the rows name. With no reader
     // the two differ by everything, and the difference is the whole point of the accounting.
     'H-CONTAINER-UNREADABLE': sum.containersOpened + sum.containersRefused,
@@ -1205,6 +1232,9 @@ export function sweep(dirs, { registry, requested, readerArgv, now, baseline } =
  * this campaign than any other, so BOTH sides are floored and a side below its floor is a
  * FAILURE with the figure quoted — never a comparison that came out fine.
  *
+ * It also compares the FINDINGS, not only the figures: a check the reading never requested, or
+ * a finding (check id plus subject) the reading does not list, is a problem named by both.
+ *
  * @returns {{ok: boolean, problems: string[], compared: number, skipped: string[]}}
  */
 export function compareToReading(report, reading, registry) {
@@ -1309,7 +1339,74 @@ export function compareToReading(report, reading, registry) {
       + `[${Object.keys(nowByChain).join(', ') || 'none'}]. A per-chain rule over an empty `
       + `intersection is satisfied by everything`);
   }
+
+  // ── THE FINDINGS THEMSELVES, NOT ONLY THE FIGURES ─────────────────────────────────────
+  //
+  // Everything above compares roll-up FIGURES. None of them moves when a check fires a new
+  // finding, so until this block existed a check added to the registry could fire on any number
+  // of trees and `--expect` still answered that the reading described the tree: the reading's
+  // `findings` and `checksRequested` were written and never read back. The reading is the
+  // reviewed list of what stands; a finding it does not list has not been reviewed, so it fails
+  // here BY NAME — check id and subject — in both of its shapes:
+  //
+  //   * a check this sweep ran that the reading never requested. Its silence in the reading is
+  //     not evidence of health, because the reading never looked. Named even when it fired
+  //     nothing, since the reading must be refreshed to say that it ran.
+  //   * a finding whose (check, subject) the reading does not list, from a known check or not.
+  //
+  // A finding the reading lists and this sweep no longer raises is NOT a problem, and it was
+  // not one before this block either: a defect going away is improvement, and the figures
+  // above already report the tree change that usually causes it. Refreshing the reading is a
+  // separate reviewable act, as it is for a `floor` figure that rose.
+  const readingChecks = Array.isArray(reading.checksRequested) ? reading.checksRequested : [];
+  const sweepChecks = Array.isArray(report.checksRequested) ? report.checksRequested : [];
+  for (const id of sweepChecks) {
+    compared++;
+    if (!readingChecks.includes(id)) {
+      problems.push(`check ${id}: this sweep ran it and the committed reading never requested `
+        + `it, so the reading says nothing about what it finds. \`just chain-health-corpus\` `
+        + `records it, and the diff is the review of its findings`);
+    }
+  }
+  const listed = new Set((Array.isArray(reading.findings) ? reading.findings : [])
+    .map(findingKey));
+  for (const f of Array.isArray(report.findings) ? report.findings : []) {
+    compared++;
+    if (!listed.has(findingKey(f))) {
+      problems.push(`finding ${f.check} ${findingSubject(f)}: raised by this sweep and not `
+        + `listed in the committed reading${readingChecks.includes(f.check) ? '' : ' (a check '
+        + 'the reading never requested)'}. A finding nobody reviewed must not land silently`);
+    }
+  }
   return { ok: problems.length === 0, problems, compared, skipped };
+}
+
+/**
+ * The fields that say WHAT a finding is about, in the order they are printed.
+ *
+ * Only identity: where (`path`, `chain`), which row (`txHash`), which file (`container`), which
+ * consumer and declared version (`consumer`, `declaredSchemaVersion` — a container's own
+ * declaration, so a property of the tree), which axis or joint (`axis`, `member`) and which
+ * ratcheted figure (`figure`). Never `says` and never a measured count, because those move
+ * with every reader build and pin while the subject does not — keying on them would turn every
+ * pin bump into a wall of "new" findings and teach the reader to refresh without reading.
+ */
+export const FINDING_SUBJECT_FIELDS = Object.freeze([
+  'path', 'chain', 'txHash', 'container', 'consumer', 'declaredSchemaVersion', 'axis',
+  'member', 'figure',
+]);
+
+/** A finding's subject, printable: `path=… txHash=…`, or `(the sweep as a whole)`. */
+export function findingSubject(f) {
+  const parts = FINDING_SUBJECT_FIELDS
+    .filter((k) => f?.[k] !== undefined && f?.[k] !== null)
+    .map((k) => `${k}=${typeof f[k] === 'string' ? f[k] : JSON.stringify(f[k])}`);
+  return parts.length ? parts.join(' ') : '(the sweep as a whole)';
+}
+
+/** The key a sweep's finding and a reading's finding are matched on: check id plus subject. */
+export function findingKey(f) {
+  return `${f?.check}\0${findingSubject(f)}`;
 }
 
 // ── rendering ──────────────────────────────────────────────────────────────────────────
