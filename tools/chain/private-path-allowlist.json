@@ -1,0 +1,31 @@
+{
+  "format": "blocktracer/private-path-allowlist@1",
+  "_comment": [
+    "SEC-962. The upstream path prefixes tools/chain/check-served-trees.mjs excuses, and nothing else. A published release of a third-party contract artifact carries the absolute paths of the machine that built it in its own debug information (file_map), and a trace that resolves source through that artifact interns those paths in its path table. They name the release builder's layout, not any host of ours, and they are public in the release itself.",
+    "THIS IS A REVIEWED DATA FILE, like private-path-patterns.json beside it. Every change to it, adding, widening or removing an entry, is a reviewed change; nothing in code adds to it or overrides it.",
+    "WHERE AN ENTRY APPLIES, ALL OF: (1) the text is an entry of a trace container's source-path table (the paths member), never a value, an argument, an event, a source view, any other member, or any file other than a container; (2) the text STARTS with one of the entry's prefixes, compared as literal bytes (no pattern, no case folding), and every prefix ends with '/', so a prefix that merely contains or extends an allowed one is not excused; (3) what follows the prefix matches no private-path pattern; (4) the served transaction facts of that trace, d/<chain>/tx/<shard>/<tx>.json in the same tree as the trace, where <chain> and <tx> are the trace manifest's own `chain` and `tx`, carry in native.replay.artifacts[] an entry whose `contractClassId` EQUALS the entry's class.contractClassId, whose `resolved` is true and whose `origin` EQUALS the entry's class.origin; and (5) every other entry of native.replay.artifacts[] has a native.replay.contractRungs[] entry for its `address` stating `positioned: 0`, so no other class of that transaction contributed a source position. When any of these fields is absent, empty, unparsable or names something else, the exclusion does not apply and the text is a finding.",
+    "Stored bytes: the printable runs of the paths member's stored bytes are judged with the excused path texts removed, under the same five conditions; any other member's bytes are judged unchanged.",
+    "PROVENANCE. `release` names the npm release the prefixes were read from, by name, version, tarball and the registry's sha512 integrity of that tarball; `artifact` is the member of that tarball whose file_map carries them. check-served-trees-selftest.mjs reads that tarball (by $BT_UPSTREAM_ARTIFACT_TGZ, or a fetch verified against the integrity), and fails when a prefix here does not start a file_map path of that artifact. `class.contractClassId` is the class the chain publishes for that artifact, and `class.origin` the resolution string the ingest writes for it; the repository's resolution records (client/fixtures/chain/aztec-testnet/artifact-resolution.json) state that recomputing the class id from that artifact returns this id and that its artifactHash equals the class's."
+  ],
+  "entries": [
+    {
+      "name": "aztec-protocol-contracts-fee-juice",
+      "prefixes": [
+        "/home/aztec-dev/aztec-packages/",
+        "/home/aztec-dev/nargo/"
+      ],
+      "release": {
+        "package": "@aztec/protocol-contracts",
+        "version": "5.3.0-nightly.20260819",
+        "tarball": "https://registry.npmjs.org/@aztec/protocol-contracts/-/protocol-contracts-5.3.0-nightly.20260819.tgz",
+        "integrity": "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg=="
+      },
+      "artifact": "package/artifacts/FeeJuice.json",
+      "class": {
+        "contractClassId": "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4",
+        "artifactHash": "0x1a57ff2a8e653094229bd15c028683e08b2086dfeadecac4c6b950c383b3ae1d",
+        "origin": "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice"
+      }
+    }
+  ]
+}

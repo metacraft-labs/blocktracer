@@ -252,12 +252,14 @@ let
       test -f "$out/tools/chain/site-publish.mjs"
       test -f "$out/tools/chain/backfill-history.mjs"
       # The served-trees check (SEC-962) builds its Nim helper from the two
-      # sources beside it and reads its patterns from the data file at run time,
-      # so a copy missing any of the four would refuse every run.
+      # sources beside it and reads its patterns and its upstream allow-list from
+      # the data files at run time, so a copy missing any of the five would refuse
+      # every run.
       test -f "$out/tools/chain/check-served-trees.mjs"
       test -f "$out/tools/chain/served_trees_scan.nim"
       test -f "$out/tools/chain/served_trees_decode.nim"
       test -f "$out/tools/chain/private-path-patterns.json"
+      test -f "$out/tools/chain/private-path-allowlist.json"
       runHook postInstall
     '';
 

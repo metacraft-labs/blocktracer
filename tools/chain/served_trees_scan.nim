@@ -10,7 +10,9 @@
 ##
 ## Output: one JSON object per job, one per line:
 ##   {"id", "ok": true, "members": [name], "steps", "calls", "values",
-##    "texts": [{"at", "text"}],      every distinct decoded text, at its first place
+##    "texts": [{"at", "text"}],      every distinct decoded text of each section
+##                                     (the part of `at` before its colon), at its
+##                                     first place in that section
 ##    "raw": [{"member", "text"}]}    every distinct printable run of each member's bytes
 ##   {"id", "ok": false, "why"}       the container did not decode
 ## and a last line `{"done": N, "peakRssKiB": K}`.
@@ -22,7 +24,9 @@ import std/[json, os, sets, strutils]
 import results
 import ./served_trees_decode
 
-const ScanVersion* = "served-trees-scan/1"
+const ScanVersion* = "served-trees-scan/2"
+  ## /2: a text is reported once per SECTION rather than once per container, so
+  ## a text the path table carries is still reported where a value repeats it.
 const TraceFormatSrc {.strdefine.} = ""
   ## The pinned library's source path the build was handed. Its store path names
   ## its content, so it is part of the checker version.
@@ -51,7 +55,10 @@ proc scanOne*(id, path: string): JsonNode =
   var texts = newJArray()
   var seen = initHashSet[string]()
   for x in t.get.texts:
-    if not seen.containsOrIncl(x.text):
+    # Once per section, not once per container: the check excuses some texts in
+    # the path table only, so the same text elsewhere must reach it on its own.
+    let section = x.at.split(':')[0]
+    if not seen.containsOrIncl(section & "\0" & x.text):
       texts.add %*{"at": x.at, "text": x.text}
   var rawRuns = newJArray()
   for m in t.get.rawMembers:

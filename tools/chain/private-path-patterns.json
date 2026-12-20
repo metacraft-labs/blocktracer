@@ -37,6 +37,16 @@
       "name": "guix-store",
       "regex": "(?:^|[^A-Za-z0-9._~-])/gnu/store/[0-9a-df-np-sv-z]{32}-[^/\\\\\"\\x27\\x60\\x09\\x0a\\x0b\\x0c\\x0d \\x00]",
       "description": "a Guix store path, /gnu/store/<32 base-32 characters>-<name>, which names the host's build inputs"
+    },
+    {
+      "name": "build-dir",
+      "regex": "(?:^|[^A-Za-z0-9._~-])/build/[^/\\\\\"\\x27\\x60\\x09\\x0a\\x0b\\x0c\\x0d \\x00]",
+      "description": "a build directory under /build/…, the Nix build sandbox's working directory and a build host's scratch volume"
+    },
+    {
+      "name": "nix-var",
+      "regex": "(?:^|[^A-Za-z0-9._~-])/nix/var/[^/\\\\\"\\x27\\x60\\x09\\x0a\\x0b\\x0c\\x0d \\x00]",
+      "description": "Nix's state directory, /nix/var/… (per-user profiles, garbage-collector roots, the daemon socket), which names the host's accounts and layout"
     }
   ]
 }

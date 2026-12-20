@@ -11,6 +11,9 @@
 //
 // The private-path values planted below ("/home/example-user/…" and the like) are
 // synthetic: they are shaped like private paths on purpose and name no real host.
+// The one exception is the upstream release build prefix the allow-list names
+// (`/home/aztec-dev/…`), which is public: it is read from the pinned npm artifact,
+// and section 3c reads that artifact to prove it.
 //
 // Needs the dev shell (`$CT_TRACE_FORMAT_NIM_SRC`, `nim`).
 // Run: `just check-served-trees-selftest`.
@@ -23,10 +26,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { brotliCompressSync } from 'node:zlib';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { brotliCompressSync, gunzipSync } from 'node:zlib';
 import {
   main, resolveHelper, loadPatterns, nonPortable, privatePathCheck, PATTERNS_FILE, PATTERNS_FORMAT,
+  loadAllowlist, ALLOWLIST_FILE, ALLOWLIST_FORMAT,
 } from './check-served-trees.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -65,6 +69,49 @@ function container(spec) {
 }
 
 // ── The containers ───────────────────────────────────────────────────────────
+// The upstream release build prefixes the allow-list names, and a path below each.
+// Only the prefixes are upstream's; the rest of each path is synthetic.
+const ALLOW = JSON.parse(readFileSync(ALLOWLIST_FILE, 'utf8'));
+const PINNED = ALLOW.entries[0];
+const UP_A = `${PINNED.prefixes[0]}noir-projects/example-contract/src/main.nr`;
+const UP_B = `${PINNED.prefixes[1]}github.com/example-org/example-lib/v0.1.0/src/lib.nr`;
+// Synthetic host paths of OUR machines, one per pattern a build or fleet host
+// would leave: none of them is excused, even in the path table.
+const HOST_PATHS = {
+  'home-linux': '/home/example-fleet-user/work/src/main.nr',
+  'home-macos': '/Users/example-fleet-user/work/src/main.nr',
+  'build-dir': '/build/example-build-dir/src/main.nr',
+  'nix-var': '/nix/var/nix/profiles/per-user/example-fleet-user/profile/src/main.nr',
+};
+// Texts that come close to an allowed prefix and are not under it: one that
+// CONTAINS it, one that EXTENDS its user segment, one that extends its last
+// segment, and one that continues it with a private path of its own.
+const NEAR_PREFIX = {
+  contains: `file://${UP_A}`,
+  'extends the user segment of': UP_A.replace('/aztec-dev/', '/aztec-dev-x/'),
+  'extends the last segment of': UP_A.replace('/aztec-packages/', '/aztec-packagesx/'),
+  'continues with a private path after': `${PINNED.prefixes[1]}/root/example-dir/src/lib.nr`,
+};
+const upSpec = (over = {}) => cleanSpec({
+  paths: ['/fixture/tx.avm', UP_A, 'std/cmp.nr', UP_B],
+  body: [{ call: 0 }, { step: 1, line: 3 }, { step: 3, line: 4 }, { step: 0, line: 1 }, { return: true }],
+  ...over,
+});
+function upstreamContainers() {
+  const out = {
+    upstream: container(upSpec()),
+    upValue: container(upSpec({ body: [{ call: 0 },
+      { step: 1, line: 3, values: [{ name: 'p', value: { string: UP_A } }] }, { return: true }] })),
+    upEvent: container(upSpec({ body: [{ call: 0 }, { step: 1, line: 3 }, { event: `opened ${UP_B}` }, { return: true }] })),
+    upArg: container(upSpec({ body: [{ call: 0 },
+      { call: 1, args: [{ name: 'src', value: { string: UP_A } }] }, { step: 1, line: 3 }, { return: true }, { return: true }] })),
+  };
+  // The planted text is path #2 in each; UP_A beside it (path #1) stays excusable.
+  for (const [name, p] of Object.entries(HOST_PATHS)) out[`host:${name}`] = container(upSpec({ paths: ['/fixture/tx.avm', UP_A, p, UP_B] }));
+  for (const [name, p] of Object.entries(NEAR_PREFIX)) out[`near:${name}`] = container(upSpec({ paths: ['/fixture/tx.avm', UP_A, p, UP_B] }));
+  return out;
+}
+
 // The clean one carries texts that come CLOSE to the private-path shapes and are
 // not one (relative paths through `home`, a bare `/home/`, `/homepage`, a store
 // prefix with a short hash), so the control shows the definition does not match
@@ -105,6 +152,7 @@ const C = {
   event: container(cleanSpec({ body: [{ call: 0 }, { step: 0, line: 1 },
     { event: 'opened /root/example-dir/key' }, { return: true }] })),
   truncated: container({ ...clean, truncate: 200 }),
+  ...upstreamContainers(),
   unknownMember: container({ ...clean, extraMember: 'extra.dat' }),
 };
 
@@ -142,6 +190,26 @@ put(live, 'src/chain-a/0xabc/current.json', { chain: 'chain-a', codeHash: '0xabc
 put(live, 'src/chain-b/0xdef/current.json', { chain: 'chain-b', codeHash: '0xdef', withheld: true });
 traceDir(live, SHARED, C.clean);
 traceDir(live, LIVE_ONLY, C.two, { encoding: 'br' });
+// A trace whose path table carries the allow-listed upstream prefixes, beside the
+// served facts that resolve its class to the pinned release (its manifest's chain
+// and tx name them): the control PASSES with those findings excused.
+const UP_DIR = 't/up/st/upstreamtrace';
+const UP_TX = `0x${'ab'.repeat(32)}`;
+const UP_FACTS = `d/chain-a/tx/abab/${UP_TX}.json`;
+const OTHER_CLASS = `0x${'cd'.repeat(32)}`;
+const upFacts = (replayOver = {}) => ({ chain: 'chain-a', id: { kind: 'hash', hash: UP_TX },
+  native: { replay: {
+    sourceLevel: false,
+    contractRungs: [{ address: '0x03', rung: 2, positioned: 4 }, { address: '0x2f', rung: 3, positioned: 0 }],
+    artifacts: [
+      { address: '0x03', contractClassId: PINNED.class.contractClassId, resolved: true, origin: PINNED.class.origin },
+      { address: '0x2f', contractClassId: OTHER_CLASS, resolved: false, origin: null },
+    ],
+    ...replayOver,
+  } } });
+put(site, `${UP_DIR}/trace.ct`, C.upstream);
+put(site, `${UP_DIR}/manifest.json`, { schema: 1, chain: 'chain-a', tx: UP_TX, container: { file: 'trace.ct' } });
+put(site, UP_FACTS, upFacts());
 // A container no manifest names, in both trees: it is scanned like any other.
 put(site, 'extra/orphan.ct', C.two);
 put(live, 't/99/99/9999orphan/trace.ct', C.two);
@@ -160,9 +228,9 @@ function treeDigest(root) {
 }
 const CLEAN_DIGEST = treeDigest(CLEAN);
 
-async function check(args, opts = {}) {
+async function check(args, { run = main, cache = CACHE, ...opts } = {}) {
   const lines = [];
-  const code = await main([...args, '--cache', CACHE, '--helper', HELPER], { log: (s) => lines.push(s), ...opts });
+  const code = await run([...args, '--cache', cache, '--helper', HELPER], { log: (s) => lines.push(s), ...opts });
   return { code, out: lines.join('\n') };
 }
 const std = () => ['--site', site, '--origin', origin, '--pointer-targets', live];
@@ -172,7 +240,7 @@ const std = () => ['--site', site, '--origin', origin, '--pointer-targets', live
  * restored afterwards), run the check, judge the result, then assert the trees are
  * byte-for-byte the clean ones again.
  */
-async function arm(name, mutate, judge, args = std) {
+async function arm(name, mutate, judge, args = std, opts = {}) {
   const saved = new Map();
   const touch = (file) => {
     if (!saved.has(file)) saved.set(file, existsSync(file) ? readFileSync(file) : null);
@@ -180,7 +248,7 @@ async function arm(name, mutate, judge, args = std) {
   };
   mutate(touch);
   let r;
-  try { r = await check(args()); } finally {
+  try { r = await check(args(), opts); } finally {
     for (const [file, body] of saved) {
       if (body === null) { rmSync(file, { force: true }); continue; }
       if (existsSync(file)) chmodSync(file, 0o644);
@@ -206,11 +274,13 @@ console.log('check-served-trees selftest');
   const r = await check(std());
   if (r.code !== 0) console.log(r.out);
   ok(r.code === 0 && r.out.includes('PASS'), 'control: the clean trees PASS');
-  ok(/6 containers \(6 decoded, 0 from cache/.test(r.out),
-    'control: all six containers are decoded, the unnamed ones and the brotli-encoded one included');
+  ok(/7 containers \(7 decoded, 0 from cache/.test(r.out),
+    'control: all seven containers are decoded, the unnamed ones and the brotli-encoded one included');
+  ok(/, [1-9]\d* upstream path finding\(s\) excused/.test(r.out),
+    'control: the upstream trace\'s path-table entries are excused (served facts resolve its class to the pinned release)');
   ok(r.out.includes('1 trace(s) in both trees'), 'control: the shared trace is compared');
   const again = await check(std());
-  ok(again.code === 0 && /6 containers \(0 decoded, 6 from cache/.test(again.out),
+  ok(again.code === 0 && /7 containers \(0 decoded, 7 from cache/.test(again.out),
     'control: a second run answers every container from the cache and still PASSES');
   const viaUploadTree = await check(['--upload-tree', site, '--origin', origin, '--pointer-targets', live,
     '--chain', 'chain-a', '--generation', 'g2']);
@@ -265,7 +335,7 @@ await arm('private path, in a brotli-encoded container',
 await arm('private path, answered from the cache', (t) => writeFileSync(t(join(site, SITE_ONLY, 'trace.ct')), C.flat),
   (r, name) => {
     fails('[private-path]')(r, name);
-    ok(/\(0 decoded, 6 from cache/.test(r.out), `${name}: every verdict came from the cache`);
+    ok(/\(0 decoded, 7 from cache/.test(r.out), `${name}: every verdict came from the cache`);
   });
 
 // ── 3b. The pattern file ─────────────────────────────────────────────────────
@@ -279,13 +349,15 @@ const EXAMPLES = {
   'home-root': ['(/root/example-dir)', '/rooted/x'],
   'nix-store': [`/nix/store/${NIX_HASH}-example-source`, '/nix/store/0123456789abcdefghijklmnpqrstuvw-x'],
   'guix-store': [`x=/gnu/store/${NIX_HASH}-example`, `/gnu/store/${NIX_HASH}-`],
+  'build-dir': ['cd /build/example-build-dir', 'out/build/example'],
+  'nix-var': ['/nix/var/nix/profiles/per-user/example-user', '/nix/variant/x'],
 };
 {
   const doc = JSON.parse(readFileSync(PATTERNS_FILE, 'utf8'));
   ok(doc.format === PATTERNS_FORMAT, `the pattern file states format ${PATTERNS_FORMAT}`);
   ok(Array.isArray(doc._comment) && doc._comment.length > 0 && doc._comment.join(' ').includes('PORTABLE SUBSET'),
     'the pattern file says why, and states the portable subset');
-  ok(Array.isArray(doc.patterns) && doc.patterns.length >= 6
+  ok(Array.isArray(doc.patterns) && doc.patterns.length >= 8
     && doc.patterns.every((p) => typeof p.name === 'string' && p.name.trim() && typeof p.description === 'string' && p.description.trim()),
     'every pattern has a non-empty name and description');
   const loaded = loadPatterns();
@@ -346,6 +418,221 @@ const EXAMPLES = {
   try { r = await check(std()); } finally { writeFileSync(join(site, SITE_ONLY, 'trace.ct'), saved); }
   ok(r.code === 1 && r.out.includes('(pattern home-linux)'), 'a verdict reached under another pattern file is not reused');
   assert.equal(treeDigest(CLEAN), CLEAN_DIGEST, 'the trees are restored (sha256)');
+}
+
+// ── 3c. Upstream paths: the allow-list ───────────────────────────────────────
+// The pinned artifact itself, read: every allow-listed prefix must start a path in
+// that artifact's own debug information (its `file_map`), or the entry is wrong.
+// The tarball comes from $BT_UPSTREAM_ARTIFACT_TGZ, else a cache, else a fetch
+// under a hard timeout; whichever it is, its sha512 must equal the integrity the
+// allow-list cites, so no unverified byte is read.
+function tarMember(tar, want) {
+  let paxPath = null;
+  for (let off = 0; off + 512 <= tar.length;) {
+    const h = tar.subarray(off, off + 512);
+    if (h.every((b) => b === 0)) break;
+    const field = (a, b) => h.subarray(a, b).toString('latin1').replace(/\0.*$/s, '');
+    const size = parseInt(field(124, 136).trim() || '0', 8);
+    const type = String.fromCharCode(h[156] || 48);
+    const body = tar.subarray(off + 512, off + 512 + size);
+    off += 512 + Math.ceil(size / 512) * 512;
+    if (type === 'x') {
+      const m = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(body.toString('utf8'));
+      paxPath = m ? m[1] : null;
+      continue;
+    }
+    const prefix = field(345, 500);
+    const name = paxPath ?? (prefix ? `${prefix}/${field(0, 100)}` : field(0, 100));
+    paxPath = null;
+    if (name === want) return body;
+  }
+  return null;
+}
+async function pinnedTarball(entry) {
+  const want = entry.release.integrity;
+  const verify = (b) => `sha512-${createHash('sha512').update(b).digest('base64')}` === want;
+  const env = process.env.BT_UPSTREAM_ARTIFACT_TGZ;
+  if (env) {
+    const b = readFileSync(env);
+    assert.ok(verify(b), `$BT_UPSTREAM_ARTIFACT_TGZ (${env}) does not match the cited integrity`);
+    return { bytes: b, from: '$BT_UPSTREAM_ARTIFACT_TGZ' };
+  }
+  const cached = join(process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? '.', '.cache'), 'blocktracer', 'upstream',
+    `${createHash('sha256').update(want).digest('hex').slice(0, 32)}.tgz`);
+  if (existsSync(cached) && verify(readFileSync(cached))) return { bytes: readFileSync(cached), from: 'the cache' };
+  let res;
+  try {
+    res = await fetch(entry.release.tarball, { signal: AbortSignal.timeout(60000), headers: { 'user-agent': 'artifact-check/1' } });
+  } catch (e) {
+    throw new Error(`the pinned release cannot be read: set $BT_UPSTREAM_ARTIFACT_TGZ to ${entry.release.tarball} (${e.message})`);
+  }
+  assert.ok(res.ok, `fetching ${entry.release.tarball}: HTTP ${res.status}`);
+  const b = Buffer.from(await res.arrayBuffer());
+  assert.ok(verify(b), `${entry.release.tarball} does not match the cited integrity`);
+  mkdirSync(dirname(cached), { recursive: true });
+  writeFileSync(cached, b);
+  return { bytes: b, from: entry.release.tarball };
+}
+/** The prefixes of `prefixes` that start no `file_map` path of `artifact`. */
+const prefixesNotInArtifact = (artifact, prefixes) => {
+  const paths = Object.values(artifact.file_map ?? {}).map((f) => f?.path).filter((p) => typeof p === 'string');
+  return prefixes.filter((pre) => !paths.some((p) => p.startsWith(pre)));
+};
+{
+  const doc = ALLOW;
+  ok(doc.format === ALLOWLIST_FORMAT, `the allow-list states format ${ALLOWLIST_FORMAT}`);
+  const comment = Array.isArray(doc._comment) ? doc._comment.join(' ') : '';
+  ok(comment.includes('REVIEWED DATA FILE') && comment.includes('native.replay.artifacts[]')
+    && comment.includes('contractClassId') && comment.includes('native.replay.contractRungs[]'),
+  'the allow-list says every change to it is reviewed, and names the served fields it rests on');
+  const loaded = loadAllowlist();
+  ok(!loaded.why && loaded.entries.length === doc.entries.length, 'the committed allow-list loads');
+  for (const e of doc.entries) {
+    const tgz = await pinnedTarball(e);
+    const member = tarMember(gunzipSync(tgz.bytes), e.artifact);
+    ok(member !== null, `${e.name}: the pinned release (read from ${tgz.from}, sha512 verified) holds ${e.artifact}`);
+    const artifact = JSON.parse(member.toString('utf8'));
+    const missing = prefixesNotInArtifact(artifact, e.prefixes);
+    ok(missing.length === 0, `${e.name}: every allow-listed prefix starts a file_map path of the pinned artifact`);
+    // The same reading refuses a prefix the artifact does not carry, so the
+    // assertion above can fail.
+    ok(prefixesNotInArtifact(artifact, ['/home/aztec-dev-x/', '/home/example-fleet-user/']).length === 2,
+      `${e.name}: control: a prefix the artifact does not carry is reported missing`);
+  }
+}
+{
+  // A missing or malformed allow-list refuses the run, as the pattern file does.
+  const bad = join(WORK, 'allowlists');
+  mkdirSync(bad, { recursive: true });
+  const variant = (name, body) => { const f = join(bad, name); writeFileSync(f, typeof body === 'string' ? body : JSON.stringify(body)); return f; };
+  const withEntry = (over) => ({ ...ALLOW, entries: [{ ...PINNED, ...over }] });
+  const refused = async (what, file, needle) => {
+    const r = await check(std(), { allowlistFile: file });
+    ok(r.code === 2 && r.out.includes('the upstream allow-list cannot be used') && r.out.includes(needle),
+      `allow-list ${what}: the run is REFUSED`);
+  };
+  await refused('missing', join(bad, 'absent.json'), 'cannot be read');
+  await refused('not JSON', variant('broken.json', '{"format": '), 'does not parse as JSON');
+  await refused('of another format', variant('format.json', { ...ALLOW, format: 'x@1' }), 'states format');
+  await refused('with no entries', variant('empty.json', { ...ALLOW, entries: [] }), 'lists no entries');
+  await refused('with a prefix not ending in /', variant('noslash.json', withEntry({ prefixes: ['/home/aztec-dev'] })), 'ending in /');
+  await refused('with a one-segment prefix', variant('short.json', withEntry({ prefixes: ['/home/'] })), 'ending in /');
+  await refused('with a relative prefix', variant('relative.json', withEntry({ prefixes: ['home/aztec-dev/'] })), 'ending in /');
+  await refused('without a sha512 integrity', variant('nointegrity.json',
+    withEntry({ release: { ...PINNED.release, integrity: 'sha1-abc' } })), 'sha512 integrity');
+  await refused('without a class id', variant('noclass.json',
+    withEntry({ class: { ...PINNED.class, contractClassId: '0x1F85' } })), 'contractClassId');
+}
+{
+  // The stored bytes of the path table: an allowed text is removed before its
+  // printable runs are judged, so what is left is judged unchanged; any other
+  // member's bytes are judged as they are.
+  const { patterns } = loadPatterns();
+  const allow = loadAllowlist();
+  const texts = [{ at: 'paths: path #1', text: UP_A }];
+  const only = privatePathCheck({ texts, raw: [{ member: 'paths.dat', text: `|${UP_A}B@` }] }, { patterns, allow });
+  ok(only.length === 2 && only.every((f) => Array.isArray(f.excuse)),
+    'the path table\'s stored bytes holding only an allowed text are excusable with it');
+  const plus = privatePathCheck({ texts, raw: [{ member: 'paths.dat', text: `${UP_A}^${HOST_PATHS['home-linux']}` }] },
+    { patterns, allow });
+  ok(plus.some((f) => f.what.startsWith('paths.dat:') && !f.excuse),
+    'a host path beside an allowed text in the path table\'s stored bytes is a finding no entry excuses');
+  const elsewhere = privatePathCheck({ texts, raw: [{ member: 'values.dat', text: `x ${UP_A}` }] }, { patterns, allow });
+  ok(elsewhere.some((f) => f.what.startsWith('values.dat:') && !f.excuse),
+    'an allowed text in another member\'s stored bytes is a finding no entry excuses');
+  const inValue = privatePathCheck({ texts: [{ at: 'values: record 0, value of variable #0', text: UP_A }] }, { patterns, allow });
+  ok(inValue.length === 1 && !inValue[0].excuse, 'an allowed text outside the path table is a finding no entry excuses');
+}
+
+// The arms over real containers and trees. Each must FAIL; the control (the clean
+// trees, whose upstream trace PASSES) is the "field equal" case.
+const NOT_EXCUSED = 'is not excused here';
+const swapUp = (key) => (t) => writeFileSync(t(join(site, UP_DIR, 'trace.ct')), C[key]);
+const setFacts = (body) => (t) => writeFileSync(t(join(site, UP_FACTS)), typeof body === 'string' ? body : `${JSON.stringify(body)}\n`);
+const UP_ARMS = [
+  { name: 'an upstream path in a value', mutate: swapUp('upValue'),
+    needle: '[private-path] upload:t/up/st/upstreamtrace/trace.ct: values: record 0, value of variable #0 holds' },
+  { name: 'an upstream path in an I/O event', mutate: swapUp('upEvent'),
+    needle: 'events: event #0, content holds a private-path-shaped text (pattern home-linux)' },
+  { name: 'an upstream path in a call argument', mutate: swapUp('upArg'),
+    needle: 'calls: call 1, argument #0 holds a private-path-shaped text (pattern home-linux)' },
+  ...Object.keys(HOST_PATHS).map((p) => ({ name: `a host path (${p}) in the path table`, mutate: swapUp(`host:${p}`),
+    needle: `paths: path #2 holds a private-path-shaped text (pattern ${p})` })),
+  ...Object.keys(NEAR_PREFIX).map((k) => ({ name: `a path that ${k} an allowed prefix, in the path table`,
+    mutate: swapUp(`near:${k}`), needle: 'paths: path #2 holds a private-path-shaped text' })),
+  { name: 'the facts field absent (no native.replay.artifacts)', mutate: setFacts(upFacts({ artifacts: undefined })), needle: NOT_EXCUSED },
+  { name: 'the facts name a different class', mutate: setFacts(upFacts({ artifacts: [
+    { address: '0x03', contractClassId: OTHER_CLASS, resolved: true, origin: PINNED.class.origin }] })), needle: NOT_EXCUSED },
+  { name: 'the facts name the class unresolved', mutate: setFacts(upFacts({ artifacts: [
+    { address: '0x03', contractClassId: PINNED.class.contractClassId, resolved: false, origin: null }] })), needle: NOT_EXCUSED },
+  { name: 'the facts resolve the class to another origin', mutate: setFacts(upFacts({ artifacts: [
+    { address: '0x03', contractClassId: PINNED.class.contractClassId, resolved: true, origin: 'npm:example-user-package@1.0.0 Example' }] })),
+  needle: NOT_EXCUSED },
+  { name: 'the class id upper-cased in the facts', mutate: setFacts(upFacts({ artifacts: [
+    { address: '0x03', contractClassId: PINNED.class.contractClassId.toUpperCase(), resolved: true, origin: PINNED.class.origin }] })),
+  needle: NOT_EXCUSED },
+  { name: 'a user class beside it positioned steps', mutate: setFacts(upFacts({ contractRungs: [
+    { address: '0x03', positioned: 4 }, { address: '0x2f', positioned: 7 }] })), needle: NOT_EXCUSED },
+  { name: 'a user class beside it with no contractRungs', mutate: setFacts(upFacts({ contractRungs: undefined })), needle: NOT_EXCUSED },
+  { name: 'the facts unparsable', mutate: setFacts('{"native": '), needle: NOT_EXCUSED },
+  { name: 'no served facts for the trace', mutate: (t) => rmSync(t(join(site, UP_FACTS))), needle: NOT_EXCUSED },
+  { name: 'a manifest that states no tx', mutate: (t) => writeFileSync(t(join(site, UP_DIR, 'manifest.json')),
+    JSON.stringify({ schema: 1, chain: 'chain-a', container: { file: 'trace.ct' } })), needle: NOT_EXCUSED },
+  { name: 'the upstream container where no manifest names it', mutate: (t) => writeFileSync(t(join(site, 'extra/orphan.ct')), C.upstream),
+    needle: '[private-path] upload:extra/orphan.ct: paths: path #1' },
+  { name: 'the upstream container in the live copy, whose tree serves no facts for it',
+    mutate: (t) => writeFileSync(t(join(live, SHARED, 'trace.ct')), C.upstream), needle: `[private-path] live:${SHARED}/trace.ct` },
+];
+for (const a of UP_ARMS) await arm(`upstream: ${a.name}`, a.mutate, fails(a.needle));
+// "Field equal → passes", stated as its own arm: the clean trees with the facts
+// rewritten byte-for-byte the same PASS, and the excused count is not zero.
+await arm('upstream: the facts name the pinned class, resolved, to its origin', setFacts(upFacts()), (r, name) => {
+  if (r.code !== 0) console.log(r.out);
+  ok(r.code === 0 && /, [1-9]\d* upstream path finding\(s\) excused/.test(r.out), `${name}: PASSES with the findings excused`);
+});
+
+// THE MUTATIONS. Each is a copy of the check with one decision changed, run over the
+// arms that decision serves; each arm must stop failing under it, or the arm does
+// not test that decision. The copies sit beside the original (so they read the same
+// data files) and are removed afterwards; they use their own cache, so no verdict
+// the original reached is reused. (The I/O-event arm is not listed under the first
+// mutant: its text does not START with the prefix, so the anchoring alone keeps it
+// failing there. The value and argument arms carry the upstream path bare.) The
+// scan's per-section reporting is load-bearing too: reporting each text once per
+// container instead hides the value arm's text behind the path table's.
+const MUTANTS = [
+  { name: 'the allow-list applied everywhere, not only in the path table',
+    from: 'const entry = section === PATH_TABLE_SECTION ? allowEntryFor(', to: 'const entry = true ? allowEntryFor(',
+    arms: ['an upstream path in a value', 'an upstream path in a call argument'] },
+  { name: 'the prefix matched unanchored',
+    from: 'if (text.startsWith(prefix) && !patterns.some((p) => p.re.test(text.slice(prefix.length)))) return e.name;',
+    to: 'if (text.includes(prefix)) return e.name;',
+    arms: ['a path that contains an allowed prefix, in the path table',
+      'a path that continues with a private path after an allowed prefix, in the path table'] },
+  { name: 'the served-facts condition dropped',
+    from: 'const why = upstreamExcuse({', to: "const why = '' && upstreamExcuse({",
+    arms: ['the facts name a different class', 'the facts name the class unresolved', 'the facts field absent (no native.replay.artifacts)',
+      'a user class beside it positioned steps', 'no served facts for the trace'] },
+];
+{
+  const src = readFileSync(join(HERE, 'check-served-trees.mjs'), 'utf8');
+  for (const m of MUTANTS) {
+    ok(src.split(m.from).length === 2, `mutation "${m.name}": its target occurs once in the check`);
+    const file = join(HERE, `.check-served-trees-mutant-${process.pid}.mjs`);
+    writeFileSync(file, src.replace(m.from, m.to));
+    try {
+      const mutant = await import(`${pathToFileURL(file).href}?${Date.now()}`);
+      for (const armName of m.arms) {
+        const a = UP_ARMS.find((x) => x.name === armName);
+        assert.ok(a, `mutation ${m.name}: no arm ${armName}`);
+        await arm(`mutation "${m.name}": ${armName}`, a.mutate, (r, name) => {
+          ok(r.code === 0, `${name}: the planted defect PASSES under the mutant (its arm goes red)`);
+        }, std, { run: mutant.main, cache: join(WORK, 'cache-mutant') });
+      }
+    } finally {
+      rmSync(file, { force: true });
+    }
+  }
 }
 
 // ── 4. Unchanged traces (N7) ─────────────────────────────────────────────────

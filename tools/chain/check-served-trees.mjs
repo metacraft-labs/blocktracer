@@ -31,9 +31,16 @@
 //     value, call argument and nested value, and every printable run of every
 //     member's stored bytes — matches a private-path pattern. The patterns are
 //     data, read at run time from `tools/chain/private-path-patterns.json` (home
-//     directories under /home, /Users, C:\Users and /root, and Nix or Guix store
-//     paths); a missing or malformed file refuses the run. A finding names the
-//     pattern and where the text is, never the text.
+//     directories under /home, /Users, C:\Users and /root, Nix or Guix store
+//     paths, /build and /nix/var); a missing or malformed file refuses the run. A
+//     finding names the pattern and where the text is, never the text.
+//  3a. UPSTREAM PATHS. The one exception is data too, read from
+//     `tools/chain/private-path-allowlist.json`: exact path prefixes a pinned
+//     third-party release carries in its own debug information. A text is excused
+//     only when it is an entry of a container's source-path table, starts with an
+//     allowed prefix, and the trace's served transaction facts resolve a class to
+//     that pinned release (`upstreamExcuse` below; the file's `_comment` states
+//     every condition). A missing or malformed file refuses the run.
 //  4. UNCHANGED TRACES (N7). A trace directory both trees hold carries
 //     byte-identical `positions.json`, `calltrace.json` and `instructions.json`:
 //     an unchanged trace address means unchanged objects.
@@ -51,7 +58,10 @@
 //
 // THE CACHE. A container's verdict is cached under the sha256 of its stored bytes
 // and the checker version (the helper's sources, the pinned library's path and the
-// sha256 of the pattern file), and reused only when both are equal.
+// sha256 of the pattern and allow-list files), and reused only when both are equal.
+// A verdict records which findings an allow-list entry could excuse; whether it
+// does depends on the served facts beside the container, so that is decided on
+// every run and never cached.
 //
 // Exit 0 when every check passes, 1 on a finding, 2 on a usage error.
 
@@ -72,6 +82,12 @@ const HELPER_SOURCES = ['served_trees_scan.nim', 'served_trees_decode.nim'];
 const JOBS_PER_BATCH = 2000;
 export const PATTERNS_FILE = join(HERE, 'private-path-patterns.json');
 export const PATTERNS_FORMAT = 'blocktracer/private-path-patterns@1';
+export const ALLOWLIST_FILE = join(HERE, 'private-path-allowlist.json');
+export const ALLOWLIST_FORMAT = 'blocktracer/private-path-allowlist@1';
+/** The decoder's section for a source-path-table entry (`at` = "paths: path #N"). */
+const PATH_TABLE_SECTION = 'paths';
+/** The member that stores the source-path table's texts. */
+const PATH_TABLE_MEMBER = 'paths.dat';
 
 /**
  * Whether `regex` keeps to the portable subset the pattern file's `_comment` states
@@ -128,33 +144,175 @@ export function loadPatterns(file = PATTERNS_FILE) {
 }
 
 /**
+ * The upstream allow-list, read and checked: `{entries, digest}` or `{why}`. The
+ * file is the ONE definition of what may be excused; nothing here adds to it.
+ */
+export function loadAllowlist(file = ALLOWLIST_FILE) {
+  let bytes;
+  try { bytes = readFileSync(file); } catch (e) { return { why: `${file} cannot be read (${e.code ?? e.message})` }; }
+  let doc;
+  try { doc = JSON.parse(bytes.toString('utf8')); } catch (e) { return { why: `${file} does not parse as JSON (${e.message})` }; }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { why: `${file} is not a JSON object` };
+  if (doc.format !== ALLOWLIST_FORMAT) return { why: `${file} states format ${JSON.stringify(doc.format)}, not ${ALLOWLIST_FORMAT}` };
+  if (!Array.isArray(doc.entries) || doc.entries.length === 0) return { why: `${file} lists no entries` };
+  const str = (v) => typeof v === 'string' && v.trim() !== '';
+  const names = new Set();
+  const entries = [];
+  for (const [i, e] of doc.entries.entries()) {
+    const at = `${file} entries[${i}]`;
+    if (!e || typeof e !== 'object') return { why: `${at} is not an object` };
+    if (!str(e.name)) return { why: `${at} has no name` };
+    if (names.has(e.name)) return { why: `${at} repeats the name ${e.name}` };
+    names.add(e.name);
+    if (!Array.isArray(e.prefixes) || e.prefixes.length === 0) return { why: `${at} (${e.name}) lists no prefixes` };
+    for (const p of e.prefixes) {
+      // Absolute, at least two segments deep, and ending at a segment boundary, so
+      // a startsWith comparison cannot excuse a path that only extends a segment.
+      if (typeof p !== 'string' || !/^\/[^/\0]+\/[^/\0]+\/(?:[^/\0]+\/)*$/.test(p)) {
+        return { why: `${at} (${e.name}) has the prefix ${JSON.stringify(p)}, which is not an absolute path of two or more segments ending in /` };
+      }
+    }
+    const r = e.release;
+    if (!r || !str(r.package) || !str(r.version) || typeof r.tarball !== 'string' || !r.tarball.startsWith('https://')
+      || typeof r.integrity !== 'string' || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(r.integrity)) {
+      return { why: `${at} (${e.name}) does not cite its release by package, version, https tarball and sha512 integrity` };
+    }
+    if (!str(e.artifact)) return { why: `${at} (${e.name}) names no artifact` };
+    const c = e.class;
+    if (!c || typeof c.contractClassId !== 'string' || !/^0x[0-9a-f]{64}$/.test(c.contractClassId) || !str(c.origin)) {
+      return { why: `${at} (${e.name}) names no class by contractClassId (0x and 64 lower-case hex digits) and origin` };
+    }
+    entries.push({ name: e.name, prefixes: [...e.prefixes], contractClassId: c.contractClassId, origin: c.origin });
+  }
+  return { entries, digest: createHash('sha256').update(bytes).digest('hex') };
+}
+
+/**
+ * The allow-list entry that could excuse `text` as a source-path-table entry: the
+ * text STARTS with one of the entry's prefixes and what follows the prefix matches
+ * no private-path pattern. `null` when none does.
+ */
+export function allowEntryFor(text, allow, patterns) {
+  for (const e of allow?.entries ?? []) {
+    for (const prefix of e.prefixes) {
+      if (text.startsWith(prefix) && !patterns.some((p) => p.re.test(text.slice(prefix.length)))) return e.name;
+    }
+  }
+  return null;
+}
+
+/**
  * The private-path judgement over one decoded container: every decoded text, then
  * the printable runs of each member's stored bytes (a member already found to carry
  * one through its decoded texts is not reported again through its bytes). A finding
  * names the pattern and the place, never the text.
+ *
+ * A source-path-table entry an allow-list entry could excuse (`allowEntryFor`) is
+ * still a finding, marked `excuse: [entry names]`: whether it is excused depends on
+ * the served facts beside the container, which `upstreamExcuse` decides per run.
+ * The path-table member's stored bytes are judged with those texts removed; nothing
+ * outside the path table is ever marked.
  */
-export function privatePathCheck(decoded, { patterns }) {
+export function privatePathCheck(decoded, { patterns, allow }) {
   const out = [];
   const membersHit = new Set();
+  const excusable = new Map();   // text -> allow-list entry name
   const first = (text) => patterns.find((p) => p.re.test(text));
   for (const t of decoded.texts ?? []) {
     const p = first(t.text);
     if (!p) continue;
-    out.push({ check: 'private-path', what: `${t.at} holds a private-path-shaped text (pattern ${p.name})` });
-    membersHit.add(t.at.split(':')[0]);
+    const what = `${t.at} holds a private-path-shaped text (pattern ${p.name})`;
+    const section = t.at.split(':')[0];
+    const entry = section === PATH_TABLE_SECTION ? allowEntryFor(t.text, allow, patterns) : null;
+    if (entry) {
+      excusable.set(t.text, entry);
+      out.push({ check: 'private-path', what, excuse: [entry] });
+      continue;
+    }
+    out.push({ check: 'private-path', what });
+    membersHit.add(section);
   }
-  const rawHit = new Map();
+  // Longest first, so a text that contains a shorter excusable text is removed whole.
+  const removable = [...excusable.keys()].sort((a, b) => b.length - a.length);
+  const rawHit = new Map();   // member -> {name, excuse?}
   for (const r of decoded.raw ?? []) {
-    if (rawHit.has(r.member)) continue;
+    if (rawHit.has(r.member) && !rawHit.get(r.member).excuse) continue;
     const stem = r.member.split('.')[0];
     if (membersHit.has(r.member) || membersHit.has(stem)) continue;
     const p = first(r.text);
-    if (p) rawHit.set(r.member, p.name);
+    if (!p) continue;
+    let rest = r.text;
+    const used = new Set();
+    if (r.member === PATH_TABLE_MEMBER) {
+      for (const x of removable) {
+        if (rest.includes(x)) { used.add(excusable.get(x)); rest = rest.split(x).join('\0'); }
+      }
+    }
+    const q = first(rest);
+    if (q || used.size === 0) { rawHit.set(r.member, { name: (q ?? p).name }); continue; }
+    const prior = rawHit.get(r.member);
+    rawHit.set(r.member, { name: p.name, excuse: [...new Set([...(prior?.excuse ?? []), ...used])].sort() });
   }
-  for (const [member, name] of rawHit) {
-    out.push({ check: 'private-path', what: `${member}: stored bytes hold a private-path-shaped text (pattern ${name})` });
+  for (const [member, h] of rawHit) {
+    out.push({ check: 'private-path', what: `${member}: stored bytes hold a private-path-shaped text (pattern ${h.name})`,
+      ...(h.excuse ? { excuse: h.excuse } : {}) });
   }
   return out;
+}
+
+/** The served transaction-facts objects of each tree, by `label\0chain\0tx`. */
+function factsKey(label, chain, tx) { return `${label}\0${chain}\0${tx}`; }
+
+/**
+ * Whether the allow-list entries `names` excuse a finding in the container `rel`
+ * of the tree `root` (labelled `label`): '' when they do, else why not. FAIL-CLOSED:
+ * every field read here must be present and equal to what the entry states.
+ *
+ *  - the trace's `manifest.json` names this container and states `chain` and `tx`;
+ *  - exactly one served facts object `d/<chain>/tx/<shard>/<tx>.json` in the same
+ *    tree, which parses;
+ *  - its `native.replay.artifacts[]` holds an entry whose `contractClassId` equals
+ *    the allow-list entry's, with `resolved: true` and an equal `origin`;
+ *  - every other `native.replay.artifacts[]` entry has a `native.replay.contractRungs[]`
+ *    entry for its `address` stating `positioned: 0`: no other class of the
+ *    transaction contributed a source position, so no path-table entry is its.
+ */
+export function upstreamExcuse({ root, label, rel, names, allow, facts }) {
+  const m = readJsonObject(join(root, dirname(rel), 'manifest.json'));
+  if (!m.ok) return `the trace's manifest.json ${m.why}`;
+  const declared = m.json.container;
+  if (!declared || typeof declared !== 'object' || (declared.file ?? 'trace.ct') !== rel.split('/').pop()) {
+    return 'the trace\'s manifest.json does not name this container';
+  }
+  const { chain, tx } = m.json;
+  if (typeof chain !== 'string' || !chain || typeof tx !== 'string' || !tx) return 'the trace\'s manifest.json states no chain and tx';
+  const found = facts.get(factsKey(label, chain, tx)) ?? facts.get(factsKey(label, chain, tx.toLowerCase())) ?? [];
+  if (found.length !== 1) return `the tree serves ${found.length} transaction facts object(s) for the trace's tx, not one`;
+  const f = readJsonObject(join(root, found[0]));
+  if (!f.ok) return `${found[0]} ${f.why}`;
+  const replay = f.json.native?.replay;
+  const arts = replay?.artifacts;
+  if (!Array.isArray(arts) || arts.length === 0) return `${found[0]} carries no native.replay.artifacts[]`;
+  for (const name of names) {
+    const e = allow.entries.find((x) => x.name === name);
+    if (!e) return `the allow-list has no entry ${name}`;
+    const mine = arts.filter((a) => a && typeof a === 'object' && a.contractClassId === e.contractClassId);
+    if (mine.length === 0) return `${found[0]} names no native.replay.artifacts[].contractClassId equal to the entry's class`;
+    if (!mine.every((a) => a.resolved === true && a.origin === e.origin)) {
+      return `${found[0]} does not resolve that class (resolved: true) to the entry's origin`;
+    }
+    const others = arts.filter((a) => !(a && typeof a === 'object' && a.contractClassId === e.contractClassId));
+    if (others.length === 0) continue;
+    const rungs = replay.contractRungs;
+    if (!Array.isArray(rungs)) return `${found[0]} carries other classes and no native.replay.contractRungs[]`;
+    for (const o of others) {
+      const rung = o && typeof o.address === 'string' ? rungs.find((r) => r && r.address === o.address) : null;
+      if (!rung || rung.positioned !== 0) {
+        return `${found[0]} carries another class whose native.replay.contractRungs[] entry does not state positioned: 0`;
+      }
+    }
+  }
+  return '';
 }
 
 /**
@@ -232,7 +390,7 @@ export function registryChains(site) {
  * pointers. Prints a progress line every PROGRESS_EVERY objects.
  */
 export function walkTrees(roots, { log = (s) => console.error(s) } = {}) {
-  const w = { objects: 0, containers: new Map(), traceDirs: new Map(), pointers: [] };
+  const w = { objects: 0, containers: new Map(), traceDirs: new Map(), pointers: [], txFacts: new Map() };
   const started = Date.now();
   const visit = (root, label) => {
     const stack = [''];
@@ -260,6 +418,11 @@ export function walkTrees(roots, { log = (s) => console.error(s) } = {}) {
           const d = parts.slice(0, -1).join('/');
           if (!w.traceDirs.has(d)) w.traceDirs.set(d, new Set());
           w.traceDirs.get(d).add(label);
+        }
+        if (parts[0] === 'd' && parts[2] === 'tx' && parts.length === 5 && e.name.endsWith('.json')) {
+          const k = factsKey(label, parts[1], e.name.slice(0, -'.json'.length));
+          if (!w.txFacts.has(k)) w.txFacts.set(k, []);
+          w.txFacts.get(k).push(r);
         }
         if ((parts[0] === 'src' && e.name === 'current.json')
           || (parts[0] === 'd' && parts.length === 3 && e.name === 'current.json')) {
@@ -365,14 +528,22 @@ function rawContainer(root, rel) {
 
 /** Decode and judge every container; `fail(check, object, what)` per finding. */
 function scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx, fail, log }) {
-  const stats = { containers: 0, scanned: 0, cacheHits: 0, containerBytes: 0, values: 0, helperPeakRssKiB: 0 };
+  const stats = { containers: 0, scanned: 0, cacheHits: 0, containerBytes: 0, values: 0, helperPeakRssKiB: 0, excused: 0 };
   const verdictDir = join(cacheDir, 'verdicts');
   const tmpDir = join(cacheDir, 'tmp', `${process.pid}`);
-  const pending = [];   // {id, path, object, cachePath, containerHash}
-  const report = (object, v) => {
+  const pending = [];   // {id, path, object, label, rel, cachePath, containerHash}
+  const report = (object, label, rel, v) => {
     if (!v.ok) { fail('container', object, `undecodable: ${v.why}`); return; }
     stats.values += v.values ?? 0;
-    for (const f of v.findings) fail(f.check, object, f.what);
+    for (const f of v.findings) {
+      if (Array.isArray(f.excuse)) {
+        const why = upstreamExcuse({ root: roots.get(label), label, rel, names: f.excuse, allow: ctx.allow, facts: walk.txFacts });
+        if (!why) { stats.excused += 1; continue; }
+        fail(f.check, object, `${f.what}; the allow-listed upstream prefix (${f.excuse.join(', ')}) is not excused here: ${why}`);
+        continue;
+      }
+      fail(f.check, object, f.what);
+    }
   };
   // The verdict on one decoded container: what the helper reported, judged.
   const judge = (d) => {
@@ -403,7 +574,7 @@ function scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx, fa
       if (!d) { fail('container', p.object, 'the scan returned no verdict for it'); continue; }
       const v = judge(d);
       stats.scanned += 1;
-      report(p.object, v);
+      report(p.object, p.label, p.rel, v);
       mkdirSync(dirname(p.cachePath), { recursive: true });
       const tmp = `${p.cachePath}.tmp.${process.pid}`;
       writeFileSync(tmp, JSON.stringify({ containerHash: p.containerHash, checkerVersion, verdict: v }));
@@ -437,7 +608,7 @@ function scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx, fa
         if (cached.ok && cached.json.containerHash === containerHash
           && cached.json.checkerVersion === checkerVersion && cached.json.verdict) {
           stats.cacheHits += 1;
-          report(object, cached.json.verdict);
+          report(object, label, rel, cached.json.verdict);
           continue;
         }
       }
@@ -446,7 +617,7 @@ function scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx, fa
         path = join(tmpDir, `${pending.length}.ct`);
         writeFileSync(path, c.raw);
       }
-      pending.push({ id: String(pending.length), path, object, cachePath, containerHash });
+      pending.push({ id: String(pending.length), path, object, label, rel, cachePath, containerHash });
       if (pending.length >= JOBS_PER_BATCH) flush();
     }
   }
@@ -456,7 +627,7 @@ function scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx, fa
 }
 
 export async function main(argv = process.argv.slice(2),
-  { fetchImpl, log = (s) => console.error(s), patternsFile = PATTERNS_FILE } = {}) {
+  { fetchImpl, log = (s) => console.error(s), patternsFile = PATTERNS_FILE, allowlistFile = ALLOWLIST_FILE } = {}) {
   const t0 = Date.now();
   let o;
   try { o = parseArgs(argv); } catch (e) {
@@ -466,6 +637,11 @@ export async function main(argv = process.argv.slice(2),
   const pats = loadPatterns(patternsFile);
   if (pats.why) {
     log(`check-served-trees: the private-path patterns cannot be used, so the run is refused: ${pats.why}`);
+    return 2;
+  }
+  const allow = loadAllowlist(allowlistFile);
+  if (allow.why) {
+    log(`check-served-trees: the upstream allow-list cannot be used, so the run is refused: ${allow.why}`);
     return 2;
   }
   const findings = [];
@@ -535,13 +711,13 @@ export async function main(argv = process.argv.slice(2),
     helper = resolveHelper({ helper: o.helper, cacheDir });
     const v = spawnSync(helper, ['--checker-version'], { encoding: 'utf8' });
     if (v.status !== 0 || !v.stdout.trim()) throw new Error(`${helper} --checker-version exited ${v.status}`);
-    checkerVersion = `${v.stdout.trim()}+patterns:${pats.digest.slice(0, 16)}`;
+    checkerVersion = `${v.stdout.trim()}+patterns:${pats.digest.slice(0, 16)}+allow:${allow.digest.slice(0, 16)}`;
   } catch (e) {
     fail('container', '(helper)', `the container check cannot run: ${e.message}`);
   }
   let stats = null;
   if (helper && checkerVersion) {
-    stats = scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx: { patterns: pats.patterns }, fail, log });
+    stats = scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx: { patterns: pats.patterns, allow }, fail, log });
   }
 
   // The per-class judgements (none in this form; see PER_CLASS_CHECKS).
@@ -549,10 +725,12 @@ export async function main(argv = process.argv.slice(2),
 
   const peakKiB = process.resourceUsage().maxRSS;
   log(`check-served-trees: ${pats.patterns.length} private-path patterns (sha256 ${pats.digest.slice(0, 16)}), `
+    + `${allow.entries.length} allow-list entr${allow.entries.length === 1 ? 'y' : 'ies'} (sha256 ${allow.digest.slice(0, 16)}), `
     + `${chains.length} chain(s) [${chains.join(', ')}], ${walk.objects} objects, `
     + `${walk.pointers.length} pointers, ${sharedTraces} trace(s) in both trees`
     + (stats ? `, ${stats.containers} containers (${stats.scanned} decoded, ${stats.cacheHits} from cache, `
-      + `${stats.containerBytes} bytes stored, ${stats.values} values decoded), checker ${checkerVersion}` : '')
+      + `${stats.containerBytes} bytes stored, ${stats.values} values decoded, ${stats.excused} upstream path finding(s) excused), `
+      + `checker ${checkerVersion}` : '')
     + `, ${Date.now() - t0} ms, peak RSS ${peakKiB} KiB (helper ${stats?.helperPeakRssKiB ?? 0} KiB)`);
   if (findings.length) {
     log(`check-served-trees: FAIL, ${findings.length} finding(s):`);
