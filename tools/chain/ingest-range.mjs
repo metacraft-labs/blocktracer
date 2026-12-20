@@ -937,15 +937,10 @@ async function openReplaySession() {
     return { ok: false, problems: [e.message] };
   }
 
-  // A PACKAGED runtime has no `.git`; it stamps its pinned revision in `.runtime-commit`,
-  // which `follow-chain.mjs` already falls back to. Without the same fallback every row a
-  // nix-built run decided would claim no recorder version.
-  const runtimeCommit = (() => {
-    const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: runtime, encoding: 'utf8' });
-    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
-    const stamp = join(runtime, '.runtime-commit');
-    return existsSync(stamp) ? readFileSync(stamp, 'utf8').trim() : '';
-  })();
+  // A PACKAGED runtime has no `.git`; it stamps its pinned revision in `.runtime-commit`.
+  // `runtimeCommitAt` reads the runtime's OWN HEAD or that stamp, never the HEAD of a
+  // repository the runtime merely sits inside, and answers '' otherwise.
+  const runtimeCommit = runtimeCommitAt(runtime);
 
   return { ok: true, pre, base, basePath, proxy, runtimeCommit };
 }
