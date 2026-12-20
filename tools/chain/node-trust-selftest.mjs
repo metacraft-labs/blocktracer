@@ -32,6 +32,11 @@ import {
 } from './lib/node-trust.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+// THE DECLARED COUNT. Every arm below is offline and host-independent, so this is the total,
+// and `ci.yml`'s step for this suite states the same figure (`refusal-selftest.mjs` compares
+// the two). A run that executes a different number of arms fails, so an arm that stopped
+// running cannot pass by being absent.
+const BASE_ARMS = 187;
 let n = 0, failed = 0;
 const ok = (cond, what) => { n++; if (!cond) { failed++; console.log(`FAIL ${what}`); } else console.log(`ok   ${what}`); };
 const N = 'https://node.example.org';
@@ -484,4 +489,8 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
 }
 
 console.log(`\n${n - failed}/${n} passed`);
+if (n !== BASE_ARMS) {
+  console.error(`node-trust-selftest: ${n} arm(s) ran and ${BASE_ARMS} are declared`);
+  process.exit(1);
+}
 process.exit(failed ? 1 : 0);

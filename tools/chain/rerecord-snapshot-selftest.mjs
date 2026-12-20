@@ -15,6 +15,12 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+
+// THE DECLARED COUNT. Every arm is offline (the driver is a stub), so this is the total, and
+// `ci.yml`'s step for `rerecord-snapshot.mjs --selftest` states the same figure
+// (`refusal-selftest.mjs` compares the two). A run that executes a different number of
+// assertions fails.
+const BASE_ARMS = 26;
 const TOOL = join(HERE, 'rerecord-snapshot.mjs');
 
 const CTFS = Buffer.from([0xc0, 0xde, 0x72, 0xac, 0xe2]);
@@ -215,5 +221,9 @@ export async function selftest() {
 
   await rm(dir, { recursive: true, force: true });
   console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} — ${pass} of ${pass + fail} assertion(s)`);
+  if (pass + fail !== BASE_ARMS) {
+    console.error(`rerecord-snapshot-selftest: ${pass + fail} assertion(s) ran and ${BASE_ARMS} are declared`);
+    return 1;
+  }
   return fail === 0 ? 0 : 1;
 }
