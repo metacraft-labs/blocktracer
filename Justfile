@@ -178,9 +178,11 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY-TWO suites — 167 + 18 + 19 + 24 + 24 + 57 + 26 + 333 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 13 + 10 + 7 + 244 + 47 + 15 + 36 + 24 + 251 + 25 + 15 + 34 + 177 + 24 + 9 = 2360 counted assertions —
-# over the twelve decisions the capture path makes that nothing else can check
-# afterwards:
+# Each suite below declares its own assertion count, and `refusal-selftest`
+# checks each one against the suite's own CI step and prints their sum. No count
+# and no total is kept in this comment, so a branch that adds assertions to a
+# suite never edits it. The suites range over the decisions the capture path
+# makes that nothing else can check afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
 # called frozen (`freeze-snapshot-selftest`), when a supervised watch is
 # allowed to stop (`watch-chain-selftest`), which call frames a container's
@@ -324,49 +326,26 @@ test-runquota-bridge:
 # different counts: a hole in the corpus, a corpus that lied, and a run that
 # could not ask are three different facts.
 #
-# THIS COUNT HAS NOW BEEN WRONG THREE TIMES, IN THE SAME WAY EACH TIME, and the
-# pattern is worth stating because the next person to add a suite will be in it.
-# It said "three suites, 124" while the recipe ran four: the fold suite was wired
-# in with the folded Call Trace and the sentence above it was not moved. It was
-# wrong again when ING-3 added the sixth — the body verifier printed 57 while
-# this sentence said 31, its own CI step having said 57 for as long as the
-# enumeration split. And it was wrong a third time at the pre-landing review:
-# `87 + 19 + 24 + 24 + 57 + 102 = 313` against a real total of **334**, because
-# `replay-selftest` had grown to 93 and `refusal-selftest` to 117 while both
-# terms stayed at the value they had when somebody last read them. The failure
-# mode is always the same: the suites DECLARE their own counts and this sentence
-# is a copy, so it goes stale silently and nothing compares the two.
+# THERE IS NO TOTAL IN THIS COMMENT, AND THAT IS DELIBERATE. It used to state
+# every suite's count and their sum as one hand-summed line. That line went
+# stale three times in the same way — the suites DECLARE their own counts and the
+# line was a copy — so `refusal-selftest` was made to check it term by term. A
+# checked copy no longer drifted, but it was ONE line that every branch adding an
+# assertion to any suite had to edit, so any two such branches conflicted on it.
+# The line is gone, and nothing was lost with it: what the checker compared it to
+# — each suite's own declared count — is still compared, to that suite's own CI
+# step (`ci.yml`), which only that suite's branch edits. `refusal-selftest`
+# prints the sum on every run, and it fails if a stored total ever reappears here.
+# `git log -p -S'counted assertions' -- Justfile` holds the line's history.
 #
-# SO THE SENTENCE IS NOW CHECKED, which is the only thing that makes a fourth
-# time impossible. `refusal-selftest` reads each term out of the suite that
-# declares it, in recipe order, and checks this arithmetic as arithmetic — and it
-# caught this very line stale on the run that introduced it. `calltrace-fold-selftest`
-# gained a declared count for the same reason: it was the only one that
-# printed its total and asserted nothing about it, so its term here was a
-# number nobody could check.
-#
-# AND THE RECIPE BODY BELOW IS CHECKED AGAINST BOTH. The sentence and the
-# checker's list were, for a while, compared only to EACH OTHER — two
-# descriptions agreeing, with nothing holding either to the lines that run. A
-# ninth invocation added below, with this sentence and that list left alone,
-# kept all three mutually consistent at eight while nine suites executed, and
-# the ninth's declared count was verified by nobody. `refusal-selftest` now
-# parses these invocation lines and requires them to be the checker's list, in
-# this order; a body it cannot parse, or one that parses to nothing, is a
-# failure rather than a silent pass.
-#
-# Every term below was re-read off a run on 2026-09-12, after the review's
-# fixes: `replay-selftest` 93 -> 98 (case 12's interpreter stubs) and
-# `refusal-selftest` 117 -> 170 (the eighth closed-set member, the shared tally,
-# the version policy, the store-outcome split, the committed captures'
-# `counts` / token / `captures` shape, the three producers' argument guards, and
-# this header). Then 170 -> 213 at the pre-landing fixes: the two clauses of
-# `body-unavailable` (a corpus sweep for a permanent claim with no store answer
-# behind it, the producer that now refuses to write one, and the legacy
-# classifier that decides `pruned` from evidence instead of from the outcome's
-# name), the three `@1` subjects the migration tool holds out, and
-# `counts.captureSessions` — which appeared at ONE site tree-wide and was
-# covered by nothing, so a review's revert of it passed every suite.
+# THE RECIPE BODY BELOW IS CHECKED, and so is the directory beside it.
+# `refusal-selftest` parses these invocation lines and requires them to be its
+# suite registry, in this order; a body it cannot parse, or one that parses to
+# nothing, is a failure rather than a silent pass. And every
+# `tools/chain/*-selftest.{mjs,sh}` must be either in that registry or in its
+# short, commented list of suites deliberately run elsewhere — so a suite that is
+# never registered, or one dropped from both the registry and this body, is a red
+# rather than a test that quietly stopped running.
 #
 # `yield-method-selftest` IS THE ONE WHOSE SUBJECT IS A COMMITTED READING, and it
 # was added because the two readings in `tools/chain/measurements/` were read by
@@ -580,15 +559,21 @@ check-chain-compat *ARGS:
 check-chain-compat-selftest:
     node tools/chain/check-chain-compat-selftest.mjs
 
-# The replay-node declaration (Chain-Data-Ingestion §4.9): offline, and its own recipe rather
-# than a row of `chain-selftest` until the suite's count is also carried in CI.
+# The replay-node declaration (Chain-Data-Ingestion §4.9): offline. Also a row of
+# `chain-selftest`; this recipe runs it alone.
 node-trust-selftest:
     node tools/chain/node-trust-selftest.mjs
 
 # The body proxy's interim cross-check (Chain-Data-Ingestion §4.9): offline, two local nodes.
-# Its own recipe until the suite's count is also carried in CI.
+# Also a row of `chain-selftest`; this recipe runs it alone.
 body-proxy-crosscheck-selftest:
     node tools/chain/body-proxy-crosscheck-selftest.mjs
+
+# The re-record tool's refusals (`rerecord-snapshot-selftest.mjs`, a module the tool imports
+# under `--selftest`): offline, with a stub driver. Also a row of `chain-selftest`, invoked
+# the same way; this recipe runs it alone.
+rerecord-snapshot-selftest:
+    node tools/chain/rerecord-snapshot.mjs --selftest
 
 chain-selftest:
     node tools/chain/replay-selftest.mjs
@@ -702,6 +687,15 @@ chain-selftest:
     # its control — an undeclared id refused, a planted protocol-constant block time on
     # the rollup caught.
     node tools/chain/eth-producer-facts-selftest.mjs
+    # Offline: a replay refuses unless its node is declared operator-run or trusted,
+    # end to end through every producer that replays, each refusal beside its control.
+    node tools/chain/node-trust-selftest.mjs
+    # Offline, two local nodes and a stub runtime: the body proxy's interim
+    # cross-check asks a second node, refuses on any difference, and fails closed.
+    node tools/chain/body-proxy-crosscheck-selftest.mjs
+    # Offline, with a stub driver: the re-record tool's refusals. The suite is a
+    # module the tool imports, so it runs through the tool's own `--selftest`.
+    node tools/chain/rerecord-snapshot.mjs --selftest
 
 # ── RECORD the one container a current reader can open ─────────────────────
 #
@@ -2422,7 +2416,7 @@ engine-pin-check:
 # `build-freshness-selftest.mjs`'s `SITES` held ten, having been re-measured on
 # 2026-09-05 (the register before that said fifteen across both repos and the
 # tree said otherwise) and never moved again as sites were added. It is the same
-# copy-goes-stale failure as the `chain-selftest` header above, in a second
+# copy-goes-stale failure the `chain-selftest` header above once had, in a second
 # comment, and it was found the same way — by reading the tool instead of the
 # sentence. The suite now parses this line and compares it to its own list, so a
 # site added there without moving this number is a red rather than a drift.

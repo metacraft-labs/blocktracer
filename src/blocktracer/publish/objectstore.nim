@@ -97,7 +97,7 @@ type
       ## silently — a directory has no per-file metadata, which is exactly why the
       ## Cloudflare Pages half of the delivery path needs a `_headers` rule and why
       ## that is `Chain-Delivery` DEL-1b's deliverable and not this one's.
-    cacheControl*: string  ## "" = none (the default). Never immutable for a superseded key.
+    cacheControl*: string  ## "" = none. Set by the publisher per object class: sitemaps short and mutable; never immutable for a superseded key (a block object).
 
   ObjectStore* = ref object of RootObj
 
@@ -319,9 +319,12 @@ method putMany*(s: LocalObjectStore, items: seq[BulkItem]) =
   ## that would read it.
   var headers: seq[string]
   for it in items:
-    if it.contentEncoding.len > 0:
+    if it.contentEncoding.len > 0 or it.cacheControl.len > 0:
       headers.add "/" & it.key.strip(chars = {'/'})
-      headers.add "  Content-Encoding: " & it.contentEncoding
+      if it.contentEncoding.len > 0:
+        headers.add "  Content-Encoding: " & it.contentEncoding
+      if it.cacheControl.len > 0:
+        headers.add "  Cache-Control: " & it.cacheControl
     s.put(it.key, readFile(it.srcPath))
   if headers.len > 0:
     # APPENDED, never rewritten. `putMany` is called once per Content-Encoding
@@ -861,14 +864,18 @@ method putMany*(s: S3ObjectStore, items: seq[BulkItem]) =
   ## every tree this repository publishes today that is exactly one group with no
   ## flag, i.e. byte-for-byte the call this method always made.
   if items.len == 0: return
+  # Grouped by BOTH headers, because each is a property of the whole `cp` command.
   var byEncoding = initOrderedTable[string, seq[BulkItem]]()
   for it in items:
-    if not byEncoding.hasKey(it.contentEncoding):
-      byEncoding[it.contentEncoding] = @[]
-    byEncoding[it.contentEncoding].add it
+    let g = it.contentEncoding & "\t" & it.cacheControl
+    if not byEncoding.hasKey(g):
+      byEncoding[g] = @[]
+    byEncoding[g].add it
   let dest = "s3://" & s.bucket & "/" &
     (if s.prefix.len > 0: s.prefix.strip(chars = {'/'}) & "/" else: "")
-  for enc, group in byEncoding:
+  for groupKey, group in byEncoding:
+    let enc = group[0].contentEncoding
+    let cc = group[0].cacheControl
     let stage = getTempDir() / "bt-bulk-" & $getpid() & "-" & $epochTime().int64 & "-" &
                 $(cast[uint](group[0].key.hash) mod 1_000_000'u)
     createDir stage
@@ -882,6 +889,7 @@ method putMany*(s: S3ObjectStore, items: seq[BulkItem]) =
         copyFile(it.srcPath, dst)
     var args = @["s3", "cp", stage, dest, "--recursive", "--only-show-errors"]
     if enc.len > 0: args.add ["--content-encoding", enc]
+    if cc.len > 0: args.add ["--cache-control", cc]
     let (outp, code) = s.run(args & s.endpointArgs(), env = s.transferEnv())
     if code != 0:
       raise newException(CatchableError,

@@ -22,7 +22,7 @@ import { EVM_INSTANCES, evmInstanceFor } from './lib/eth-producer-facts.mjs';
 import { DECLARED_CHAIN_KEYS, NOT_A_CHAIN } from './lib/yield.mjs';
 
 // The assertion count this suite declares, which `refusal-selftest.mjs` cross-checks
-// against the `chain-selftest` header. No host configurations, so the base is the total.
+// against its `ci.yml` step. No host configurations, so the base is the total.
 const BASE_ARMS = 9;
 
 let passed = 0;

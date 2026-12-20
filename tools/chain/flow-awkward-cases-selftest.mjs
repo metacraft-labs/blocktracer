@@ -22,7 +22,7 @@ import { readFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 
 // The assertion count this suite declares, which `refusal-selftest.mjs` cross-checks
-// against the `chain-selftest` header. No host configurations, so the base is the total.
+// against its `ci.yml` step. No host configurations, so the base is the total.
 const BASE_ARMS = 10;
 
 let passed = 0;

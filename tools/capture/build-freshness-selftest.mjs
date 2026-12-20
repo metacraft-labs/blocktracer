@@ -310,9 +310,11 @@ const SITES = [
 //
 // It had gone stale exactly as copies do: it said EIGHT while this list held ten.
 // Nobody could have seen that without opening both files, which is the whole
-// argument for checking it here. This is the same remedy `refusal-selftest.mjs`
-// applies to `chain-selftest`'s header, for the same reason and after the same
-// failure — a sentence about a list, compared to the list.
+// argument for checking it here. `refusal-selftest.mjs` applied the same remedy to
+// `chain-selftest`'s header after the same failure — a sentence about a list,
+// compared to the list — until that header was dropped, because every branch adding
+// an assertion to any suite had to edit its one line. This count moves only when a
+// reuse decision is added, so it stays.
 {
   const justfile = readFileSync(join(REPO_ROOT, "Justfile"), "utf8");
   const m = /# One mechanism, (\d+) reuse-decision sites in this repository\./.exec(justfile);
