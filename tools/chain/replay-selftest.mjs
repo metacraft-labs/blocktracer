@@ -33,7 +33,8 @@ import { join } from 'node:path';
 import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericThrowClass,
          completeBlockNumbers, preflightToolchain, resolverPresence, RESOLVER_PATH,
          replayTransaction, run, parseReplayBudgetS, DEFAULT_REPLAY_BUDGET_S,
-         REPLAY_KILL_GRACE_S }
+         REPLAY_KILL_GRACE_S, BlockBudgets, blockBudgetSpent, parseBlockBudgetS,
+         DEFAULT_BLOCK_BUDGET_S }
   from './lib/replay.mjs';
 import { REDECIDABLE } from './lib/redecided-set.mjs';
 
@@ -1119,11 +1120,113 @@ async function main() {
     }
   }
 
+  // ── case 17: THE PARENT'S DEATH TAKES ITS DRIVERS WITH IT ───────────────────────────────
+  //
+  // `run` puts each driver in its own process group so a stop reaches everything it started;
+  // the price is that a signal to THIS process no longer reaches them. So `run` kills every
+  // live group when its process is told to stop or dies. Driven with REAL signals: a parent
+  // Node process runs a driver through `run`, the driver leaves a sleeping grandchild that
+  // writes its pid, and the parent is then sent SIGTERM, sent SIGINT, or crashes.
+  console.error('\ncase 17 — the parent\'s SIGTERM, SIGINT or crash kills its drivers\' groups');
+  {
+    const chainDir = dirname(fileURLToPath(import.meta.url));
+    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    const waitFor = async (pred, ms) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) { if (await pred()) return true; await new Promise((r) => setTimeout(r, 50)); }
+      return false;
+    };
+    const parentRun = async (lib, how) => {
+      const pidFile = join(dir, `gc-${how}-${Date.now()}.pid`);
+      const script = join(dir, `parent-${how}-${Date.now()}.mjs`);
+      await writeFile(script,
+        `import { run } from ${JSON.stringify(lib)};\n`
+        + (how === 'crash'
+          ? `setTimeout(() => { throw new Error('the parent crashed'); }, 400);\n` : '')
+        + `await run('/bin/sh', ['-c', 'sleep 300 & echo $! > ${pidFile}; wait'], ${JSON.stringify(dir)});\n`);
+      const { spawn } = await import('node:child_process');
+      const parent = spawn(process.execPath, [script], { stdio: ['ignore', 'ignore', 'pipe'] });
+      const exited = new Promise((r) => parent.on('exit', (code, signal) => r({ code, signal })));
+      await waitFor(async () => existsSync(pidFile) && (await readFile(pidFile, 'utf8')).trim() !== '', 10_000);
+      const gc = Number((await readFile(pidFile, 'utf8')).trim());
+      if (how !== 'crash') parent.kill(how);
+      const end = await exited;
+      const gone = await waitFor(() => !alive(gc), 3_000);
+      return { gc, end, gone };
+    };
+    const lib = join(chainDir, 'lib', 'replay.mjs');
+    for (const sig of ['SIGTERM', 'SIGINT']) {
+      const r = await parentRun(lib, sig);
+      ck(`${sig} to the parent: the driver's grandchild is killed, and the parent ends by ${sig}`,
+         Number.isInteger(r.gc) && r.gone && r.end.signal === sig);
+    }
+    const crashed = await parentRun(lib, 'crash');
+    ck('a parent that CRASHES (uncaught exception) still kills the driver\'s grandchild',
+       Number.isInteger(crashed.gc) && crashed.gone && crashed.end.code === 1);
+    // MUTATION: the handlers disabled, in a copy beside the original so its imports resolve.
+    const src = await readFile(lib, 'utf8');
+    const install = '  if (parentHandlersInstalled) return;\n';
+    const mutLib = join(chainDir, 'lib', `.replay-nohandlers-${process.pid}.mjs`);
+    try {
+      await writeFile(mutLib, src.replace(install, '  return;\n'));
+      const r = await parentRun(mutLib, 'SIGTERM');
+      bite('mutation: without the handlers the grandchild OUTLIVES its SIGTERMed parent',
+           src.includes(install) && Number.isInteger(r.gc) && !r.gone);
+      if (Number.isInteger(r.gc) && alive(r.gc)) process.kill(r.gc, 'SIGKILL');
+    } finally {
+      await rm(mutLib, { force: true });
+    }
+  }
+
+  // ── case 18: A BLOCK'S REPLAYS SHARE ONE BUDGET ─────────────────────────────────────────
+  //
+  // Each replay is bounded by its own budget, and a block's transactions are replayed one after
+  // another, so N slow transactions held the pipeline for N x (budget + grace). `BlockBudgets`
+  // gives each replay its own budget or what is left of its block's, whichever is less, and none
+  // once the block's is spent; the transaction is then filed `runtime-budget-exceeded`, without
+  // a replay, and is selectable for re-decision like any other over-budget row.
+  console.error('\ncase 18 — a block\'s replays share one budget');
+  {
+    const b = new BlockBudgets(3000);
+    ck('a fresh block gives a replay its full own budget', b.budgetFor(7, 1200) === 1200);
+    b.spend(7, 1_000_000); b.spend(7, 1_000_000);
+    ck('…then only what is left of the block\'s (3000 s - 2000 s spent = 1000 s)',
+       b.budgetFor(7, 1200) === 1000);
+    b.spend(7, 999_500);
+    ck('…and none once less than a second is left', b.budgetFor(7, 1200) === 0);
+    ck('…while another block is untouched by it', b.budgetFor(8, 1200) === 1200);
+    const row = blockBudgetSpent(7, 3000);
+    ck('a transaction whose block\'s budget is spent is `runtime-budget-exceeded`, not replayed, '
+       + 'and says which block\'s budget ran out',
+       row.replayed === false && row.outcome === 'refused'
+       && row.refusalReason === 'runtime-budget-exceeded' && /block 7's budget of 3000 s/.test(row.reason));
+    ck('the default block budget is 3600 s, and a bad value is refused',
+       DEFAULT_BLOCK_BUDGET_S === 3600 && parseBlockBudgetS('') === 3600
+       && ['0', 'x', '1.5'].every((v) => { try { parseBlockBudgetS(v); return false; } catch { return true; } }));
+    // WIRED, in both producers: the replay is given the block's share, and its time is spent.
+    const chainDir = dirname(fileURLToPath(import.meta.url));
+    const fc = await readFile(join(chainDir, 'follow-chain.mjs'), 'utf8');
+    const ir = await readFile(join(chainDir, 'ingest-range.mjs'), 'utf8');
+    ck('the follower and ingest-range give each replay its block\'s share and spend its time',
+       /blockBudgets\.budgetFor\(c\.blockNumber, replayBudgetS\)/.test(fc) && /budgetS: txBudgetS/.test(fc)
+       && /blockBudgets\.spend\(c\.blockNumber/.test(fc) && /blockBudgetSpent\(c\.blockNumber/.test(fc)
+       && /ctx\.blocks\.budgetFor\(t\.blockNumber, replayBudgetS\)/.test(ir) && /budgetS: txBudgetS/.test(ir)
+       && /ctx\.blocks\.spend\(t\.blockNumber/.test(ir) && /blockBudgetSpent\(t\.blockNumber/.test(ir));
+    // MUTATION: a tracker that ignores what the block has spent hands out full budgets forever.
+    const ignoring = new (class extends BlockBudgets { budgetFor(_b, perTxS) { return perTxS; } })(3000);
+    ignoring.spend(7, 5_000_000);
+    bite('mutation: ignoring the block\'s spent time gives a spent block a full budget again',
+         ignoring.budgetFor(7, 1200) === 1200 && b.budgetFor(7, 1200) === 0);
+  }
+
   // 116 before case 14. +1: the TypeError control split in two. +5: case 14.
   // 122 before case 15. +20: the time budget (decided 8 incl. 1 mutation, the flag 2, the
   // process group 5, the caps 2, forwarding and the hard stop 3).
   // 142 before case 16. +5: four bad-argument runs and the mutation that restores the TDZ.
-  expectCount(147);
+  // 147 before case 17. +4: SIGTERM, SIGINT and a crash of the parent, and the mutation.
+  // 151 before case 18. +8: the block budget's tracker (4), its row, its flag, the wiring in
+  // both producers, and the mutation.
+  expectCount(159);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

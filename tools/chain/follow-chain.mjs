@@ -90,6 +90,7 @@
 //                    a different and weaker thing. Counted over the whole snapshot, so
 //                    blocks captured by earlier sessions count toward it.
 //   --deadline-min   stop after this many minutes regardless (default 480 = 8h)
+//   --block-budget-s B   the time one block's replays may take together (default 3600)
 //   --replay-budget-s S  the time one replay may take (default 1200); past S + 120 s its
 //                    process group is stopped and the row is `runtime-budget-exceeded`
 //   --dry-run        watch and log, never replay and never write the snapshot
@@ -104,7 +105,7 @@ import { appendFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers,
-         parseReplayBudgetS }
+         parseReplayBudgetS, parseBlockBudgetS, BlockBudgets, blockBudgetSpent }
   from './lib/replay.mjs';
 import { assertRefusalsAreClosed, refuseBodyNotSoughtFromStore,
          chainPublishedNoPublicExecution } from './lib/refusal.mjs';
@@ -229,6 +230,20 @@ const replayBudgetS = (() => {
     die(e.message);
   }
 })();
+
+// ── `--block-budget-s`, THE TIME ONE BLOCK'S REPLAYS MAY TAKE TOGETHER ─────────
+//
+// Each replay's budget is its own or what is left of its block's, whichever is less, and a
+// transaction whose block's budget is spent before it starts is filed
+// `runtime-budget-exceeded` without a replay. Default 3600 s: `DEFAULT_BLOCK_BUDGET_S`.
+const blockBudgetS = (() => {
+  try {
+    return parseBlockBudgetS(arg('block-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
+})();
+const blockBudgets = new BlockBudgets(blockBudgetS);
 
 const nodeBin = arg('node', process.execPath);
 const intervalS = Number(arg('interval', 60));
@@ -708,9 +723,15 @@ async function main() {
                 consequence: 'replayed; its outcome is whatever the driver does' });
         }
       }
+      // THE BLOCK'S BUDGET (`--block-budget-s`): this replay gets its own budget or what is
+      // left of its block's, whichever is less, and none at all once the block's is spent.
+      const txBudgetS = publicCalls === 0 ? 0 : blockBudgets.budgetFor(c.blockNumber, replayBudgetS);
+      const replayStarted = Date.now();
       const decided = publicCalls === 0
         ? { replayed: false, publicCalls: 0,
             ...chainPublishedNoPublicExecution({ blockNumber: c.blockNumber }) }
+        : txBudgetS === 0
+        ? blockBudgetSpent(c.blockNumber, blockBudgetS)
         : await replayTransaction({
             // THROUGH THE PROXY when one is up: it answers `getTxByHash` from the file store
             // and forwards everything else, so a body the node has pruned is transparent to
@@ -719,8 +740,9 @@ async function main() {
             nodeBin, runtime, url: replayUrl, txHash: c.txHash,
             ctPath: join(snapDir, ctRel), ctRelative: ctRel,
             sourcesPath: join(snapDir, srcRel), sourcesRelative: srcRel,
-            avm, ctWriter, compactThreshold, budgetS: replayBudgetS,
+            avm, ctWriter, compactThreshold, budgetS: txBudgetS,
           });
+      if (publicCalls !== 0 && txBudgetS !== 0) blockBudgets.spend(c.blockNumber, Date.now() - replayStarted);
 
       const row = {
         txHash: c.txHash,

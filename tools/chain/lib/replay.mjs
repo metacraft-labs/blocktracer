@@ -67,6 +67,70 @@ export function parseReplayBudgetS(raw) {
   return Number(s);
 }
 
+/** THE BUDGET OF ONE BLOCK, in whole seconds. A block's transactions are replayed one after
+ *  another, each within its own budget, so without this a block of N slow transactions would
+ *  hold the pipeline for N x (budget + grace). 3600 s is three full per-transaction budgets: a
+ *  block whose transactions all converge as slowly as the slowest measured (902 s) still fits
+ *  three of them, and no block holds the pipeline for more than about an hour. */
+export const DEFAULT_BLOCK_BUDGET_S = 3600;
+
+/** Parse `--block-budget-s` as `parseReplayBudgetS` parses `--replay-budget-s`. */
+export function parseBlockBudgetS(raw) {
+  if (raw === undefined || raw === '') return DEFAULT_BLOCK_BUDGET_S;
+  const s = String(raw);
+  if (!/^[0-9]+$/.test(s) || Number(s) <= 0 || !Number.isSafeInteger(Number(s) * 1000)) {
+    throw new RangeError(`--block-budget-s must be a positive whole number of seconds, got [${s}]. `
+      + `The default is ${DEFAULT_BLOCK_BUDGET_S} s.`);
+  }
+  return Number(s);
+}
+
+/**
+ * PER-BLOCK TIME, shared by every replay of one block. `budgetFor(block, perTxS)` is the
+ * budget the next replay of that block may have: its own budget, or what is left of the
+ * block's if that is less, or 0 when the block's is spent (the caller then files
+ * `blockBudgetSpent` instead of replaying). `spend(block, ms)` records a replay's wall time.
+ * `now` is injectable for a selftest.
+ */
+export class BlockBudgets {
+  constructor(blockBudgetS = DEFAULT_BLOCK_BUDGET_S) {
+    this.blockBudgetMs = blockBudgetS * 1000;
+    this.spentMs = new Map();
+  }
+  remainingMs(block) {
+    return this.blockBudgetMs - (this.spentMs.get(block) ?? 0);
+  }
+  budgetFor(block, perTxS) {
+    const left = this.remainingMs(block);
+    if (left < 1000) return 0;
+    return Math.min(perTxS, Math.floor(left / 1000));
+  }
+  spend(block, ms) {
+    this.spentMs.set(block, (this.spentMs.get(block) ?? 0) + Math.max(0, ms));
+  }
+}
+
+/** The row of a transaction whose BLOCK's budget was spent before its replay started. The
+ *  same member as a replay that ran out of time (`runtime-budget-exceeded`, repairable): the
+ *  budget is a property of the run, and `--select budget-exceeded` retries it. */
+export function blockBudgetSpent(blockNumber, blockBudgetS) {
+  return {
+    replayed: false,
+    outcome: 'refused',
+    refusal: 'ReplayBudgetExceeded',
+    ...classifyRefusal({
+      condition: 'replay-budget-exhausted',
+      narrative: `This transaction was not replayed within the time budget: block `
+        + `${blockNumber}'s budget of ${blockBudgetS} s was spent on the transactions before it, `
+        + `so its replay did not start. Nothing here says the transaction cannot be `
+        + `re-executed; a later pass with a larger budget may trace it. No trace was recorded `
+        + `for it.`,
+      where: 'lib/replay.mjs blockBudgetSpent',
+    }),
+    detail: `block ${blockNumber}'s budget of ${blockBudgetS} s was spent before this replay started`,
+  };
+}
+
 /** How long past the budget `run` waits before it STOPS the driver itself. The runtime checks
  *  its budget between steps and cannot interrupt a round in flight (simulation is synchronous,
  *  6-30 s a round), and a driver too old to know `--budget-s` never checks at all. 120 s covers
@@ -81,6 +145,39 @@ export const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
 /** The most stderr `run` keeps: the LAST this many bytes, because a refusal's name and message
  *  are printed at the end. The dropped head is replaced by a marker that says how much went. */
 export const MAX_STDERR_BYTES = 8 * 1024 * 1024;
+
+// ── THE PARENT'S DEATH TAKES ITS DRIVERS WITH IT ───────────────────────────────────────
+//
+// `run` starts each child as the leader of its OWN process group (below), which is what lets a
+// stop reach the whole group. The price is that a terminal's ^C, or `kill <pid>` of this
+// process, no longer reaches the child: it is in another group. So every live group is
+// registered here, and this process kills them all with SIGKILL when it is told to stop
+// (SIGINT, SIGTERM, SIGHUP) or exits for any reason, a crash included (Node emits 'exit' on an
+// uncaught exception as on a normal exit). A signal is then re-raised with the default action,
+// so the process ends by the signal as it would have without the handler, unless the program
+// has its own handler for it, which then decides. SIGKILL of this process cannot be caught;
+// under systemd the unit's cgroup is killed whole, so a service is covered there.
+const liveGroups = new Set();
+let parentHandlersInstalled = false;
+const PARENT_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+function killLiveGroups() {
+  for (const pid of liveGroups) {
+    try { process.kill(-pid, 'SIGKILL'); } catch { /* ESRCH: already gone */ }
+  }
+}
+function installParentHandlers() {
+  if (parentHandlersInstalled) return;
+  parentHandlersInstalled = true;
+  process.on('exit', killLiveGroups);
+  for (const sig of PARENT_SIGNALS) {
+    process.once(sig, () => {
+      killLiveGroups();
+      // Ours was the only listener (`once` has removed it): end by the signal, as the default
+      // action would have. Otherwise the program's own handler is in charge of exiting.
+      if (process.listenerCount(sig) === 0) process.kill(process.pid, sig);
+    });
+  }
+}
 
 /** Run a command to completion, capturing both streams. Never rejects: the caller's
  *  decision is made from the streams, and a spawn failure is reported as an empty
@@ -114,7 +211,9 @@ export function run(cmd, args, cwd, {
     // leader of a new process group, and every stop below signals the GROUP (`-pid`).
     // Stopping the service still stops it: systemd kills the unit's whole cgroup, which does
     // not depend on process groups.
+    installParentHandlers();
     const p = spawn(cmd, args, { cwd, env: { ...process.env }, detached: true });
+    if (Number.isInteger(p.pid)) liveGroups.add(p.pid);
     const outChunks = [];
     let outBytes = 0;
     let outTruncated = false;
@@ -176,6 +275,7 @@ export function run(cmd, args, cwd, {
     const finish = (fields, errSuffix = '') => {
       if (settled) return;
       settled = true;
+      liveGroups.delete(p.pid);
       for (const t of timers) clearTimeout(t);
       const err = (errDroppedBytes > 0
         ? `[run(): the first ${errDroppedBytes} byte(s) of stderr were dropped; the last ${errBytes} are kept]\n`

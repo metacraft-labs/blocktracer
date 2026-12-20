@@ -28,7 +28,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import {
   REFUSAL_REASONS, REFUSAL_REASON_IDS, REFUSAL_REASONS_PATH,
@@ -2123,7 +2123,8 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   // `runtime-budget-exceeded` joined the follower side on 2026-12-20: it is a fact about the
   // run's time budget, not the transaction, so `ingest-range --redecide` must be able to retry it.
   const want = { follower: ['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block'],
-                 history: ['not-attempted', 'withheld-no-terms', 'not-first-in-block'] };
+                 history: ['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',
+                           'not-first-in-block'] };
   for (const side of ['follower', 'history']) {
     const accepted = REFUSAL_REASON_IDS.filter((id) =>
       isRedecidable({ outcome: id === 'not-first-in-block' ? id : 'refused', refusalReason: id }, side));
@@ -2148,6 +2149,18 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
      && S['history-not-first-in-block'].pick(nfibRow)
      && S['history-undecided'].pick(openK1) && !S['history-undecided'].pick(nfibRow)
      && !S['generic-error'].pick({ ...nfibRow, refusal: 'Error' }));
+  // THE ROWS A REPLAY RAN OUT OF TIME ON are selectable on each side, by exactly one selection
+  // of that side, so `--redecide --select budget-exceeded` (or `history-budget-exceeded`) can
+  // retry them with a larger budget. Without these selections no `--select` reached them.
+  const overBudget = { txHash: '0x42', blockNumber: 9, txIndexInBlock: 0, outcome: 'refused',
+    refusalReason: 'runtime-budget-exceeded', refusal: 'ReplayBudgetExceeded' };
+  const pickers = (side) => Object.entries(S).filter(([, v]) => v.side === side && v.pick(overBudget))
+    .map(([k]) => k);
+  ck('a `runtime-budget-exceeded` row is picked by `budget-exceeded` on the follower side and by '
+     + '`history-budget-exceeded` on the history side, and by no other selection',
+     JSON.stringify(pickers('follower')) === '["budget-exceeded"]'
+     && JSON.stringify(pickers('history')) === '["history-budget-exceeded"]'
+     && !S['budget-exceeded'].pick(nfibRow) && !S['budget-exceeded'].pick(openK1));
 
   // ── 4. `@4`, the producer half ────────────────────────────────────────────────────────
   const r4 = retiredValuesFor(SNAPSHOT_FORMAT);
@@ -2312,6 +2325,97 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   rmSync(sdir, { recursive: true, force: true });
 }
 
+// ── capture-chain: A STOPPED RUN IS NEVER A TRACE, whatever its stdout says ───────────────
+//
+// capture-chain parsed the driver's stdout BEFORE asking whether `run` had stopped the driver.
+// A driver killed for time after writing a complete report and a container was therefore
+// published as a trace. The stub driver here does exactly that: it writes its container and a
+// reproduced report at once, then never exits. With a 1 s budget and 1 s of grace `run` stops
+// it, and the row must be `runtime-budget-exceeded`. The mutation runs a copy of the producer
+// with the stop check removed, and the same run comes back TRACED: that is the defect.
+{
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync } = await import('node:fs');
+  const T0 = `0x${'d0'.repeat(32)}`;
+  const sdir = mkdtempSync(join(tmpdir(), 'capture-stop-'));
+  const rt = join(sdir, 'runtime');
+  mkdirSync(join(rt, 'replay', 'src'), { recursive: true });
+  mkdirSync(join(rt, 'replay', 'tools'), { recursive: true });
+  writeFileSync(join(rt, 'replay', 'src', 'artifact_resolution.ts'), '// stub\n');
+  const report = { verdict: { reproduced: true, matched: 3, mismatched: 0 }, l2BlockNumber: 5,
+    txIndexInBlock: 0, preStateReadAt: 4, rounds: 2, seedSize: { nullifiers: 1, publicData: 1 },
+    instructionsExecuted: 10, published: { revertCode: 0 }, replayed: { revertCode: 0 },
+    mismatches: [], recording: { steps: 10, declaredRung: 3, stepsPositioned: 0 }, artifacts: [],
+    roots: [], rootsAnyAgree: false, skipped: [] };
+  writeFileSync(join(rt, 'replay', 'tools', 'replay_settled_transaction.mjs'),
+    `import { writeFileSync } from 'node:fs';\n`
+    + `const ct = process.argv[process.argv.indexOf('--ct') + 1];\n`
+    + `writeFileSync(ct, 'a container');\n`
+    + `process.stdout.write(${JSON.stringify(JSON.stringify(report))});\n`
+    + `setInterval(() => {}, 1000);\n`);
+  for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
+  const block5 = { hash: `0x${'b5'.repeat(32)}`, archive: { root: `0x${'c5'.repeat(32)}` },
+    header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'c4'.repeat(32)}` },
+      globalVariables: { timestamp: '1700000005', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const { id, method, params = [] } = JSON.parse(body);
+      let result = null;
+      if (method === 'node_getNodeInfo') result = { nodeVersion: 'stub', l1ChainId: 1, rollupVersion: 1 };
+      else if (method === 'node_getBlockNumber') result = params[0] === undefined ? 5 : 4;
+      else if (method === 'node_getBlock' && params[0] === 5) {
+        result = { ...block5, ...(params[1]?.includeTransactions ? { body: { txEffects: [
+          { txHash: T0, revertCode: 0, transactionFee: '0x2' }] } } : {}) };
+      } else if (method === 'node_getTxByHash' || method === 'node_getTxEffect') {
+        result = { txHash: params[0] };
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const capture = (producer, out) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [producer,
+      '--runtime', rt, '--url', `http://127.0.0.1:${server.address().port}`, '--chain',
+      'aztec-testnet', '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer',
+      join(sdir, 'ct_writer.wasm'), '--depth', '1', '--max', '6',
+      '--replay-budget-s', '1', '--replay-kill-grace-s', '1'],
+      { stdio: ['ignore', 'pipe', 'pipe'] });
+    let se = '';
+    p.stderr.on('data', (c) => { se += c; });
+    p.on('close', (code) => {
+      let snap = null;
+      try { snap = JSON.parse(readFileSync(join(out, 'snapshot.json'), 'utf8')); } catch { /* below */ }
+      resolve({ code, se, row: snap?.transactions?.find((t) => t.txHash === T0) });
+    });
+  });
+  const producer = new URL('./capture-chain.mjs', import.meta.url).pathname;
+  const t0 = Date.now();
+  const fixed = await capture(producer, join(sdir, 'out'));
+  ck(`capture-chain: a driver stopped for time after writing a report and a container is `
+     + `\`runtime-budget-exceeded\`, not a trace (exit ${fixed.code}, ${Date.now() - t0} ms)`,
+     fixed.code === 0 && fixed.row?.outcome === 'refused'
+     && fixed.row.refusalReason === 'runtime-budget-exceeded' && fixed.row.refusal === 'ReplayBudgetExceeded'
+     && Date.now() - t0 < 60_000);
+  if (fixed.code !== 0) console.error(fixed.se.split('\n').slice(-8).join('\n'));
+  const src = readFileSync(producer, 'utf8');
+  const guard = "  if (!stopped) {\n    try { facts = JSON.parse(r.out); } catch { /* no report — fall through to the refusal path */ }\n  }";
+  const copy = join(dirname(producer), `.capture-chain-nostop-${process.pid}.mjs`);
+  try {
+    writeFileSync(copy, src.replace(guard, '  try { facts = JSON.parse(r.out); } catch { /* none */ }'));
+    const broken = await capture(copy, join(sdir, 'out-mut'));
+    bite('mutation: parsing before the stop check publishes the stopped run as a TRACE',
+         src.includes(guard) && broken.row !== undefined && broken.row.outcome !== 'refused');
+  } finally {
+    rmSync(copy, { force: true });
+  }
+  server.close();
+  rmSync(sdir, { recursive: true, force: true });
+}
+
 // 102 before `ingest-range.mjs --replay`.
 //   +4  the fourth producer: its own gate, its per-reason counts, its outcome literals, and
 //       the arm that keeps a rate limit off the transaction's row. Each of the four was run
@@ -2460,7 +2564,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //   +4  `L1ToL2MessageNotConfirmed` (aztec-avm-runtime l1_to_l2_message_seed.ts): its mapping
 //       to `l1-to-l2-message-unseedable`, the refused row under that member, and its rule-2b
 //       sentence (names the message, the leaf and the node's answer; not the cannot-hold one).
-expectCount(310);
+expectCount(313);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

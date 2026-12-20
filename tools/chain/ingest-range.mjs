@@ -79,8 +79,8 @@
 //   --refetch     re-fetch a range the ledger already covers (the refresh path)
 //
 //   node tools/chain/ingest-range.mjs --redecide --input SNAPDIR --out SETDIR \
-//     --runtime R [--select generic-error|history-undecided] [--concurrency N] \
-//     [--replay-rps R] [--replay-budget-s S] [--limit N] [--from N --to M] [--body-dir DIR]
+//     --runtime R [--select generic-error|history-undecided|budget-exceeded|...] [--concurrency N] \
+//     [--replay-rps R] [--replay-budget-s S] [--block-budget-s B] [--limit N] [--from N --to M] [--body-dir DIR]
 //
 //   --redecide    RE-DECIDE named rows instead of ingesting a range (Chain-Data-Ingestion
 //                 §6.2 ⑥): replay exactly the selected rows of SNAPDIR/snapshot.json (a
@@ -96,6 +96,9 @@
 //                 `not-attempted` or `withheld-no-terms`, at any index. not-first-in-block /
 //                 history-not-first-in-block (L6): follower / history rows a pre-L6 producer
 //                 recorded `not-first-in-block`, which the intra-block overlay now replays.
+//                 budget-exceeded / history-budget-exceeded: follower / history rows a replay
+//                 ran out of time on (`runtime-budget-exceeded`); pass a larger
+//                 --replay-budget-s to give them more.
 //   --limit       select only the first N rows (oldest first): the measured trial
 //   --max-load5   start a row only while the host's 5-minute load average is below L
 //                 (a shared host's co-tenant bound); a row in flight is never interrupted
@@ -120,7 +123,8 @@ import { spawnSync } from 'node:child_process';
 import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
          refuseBodyUnavailable, refuseBodySourceUnreachable,
          chainPublishedNoPublicExecution, positionInBlock } from './lib/refusal.mjs';
-import { parseReplayBudgetS, preflightToolchain, replayTransaction } from './lib/replay.mjs';
+import { BlockBudgets, blockBudgetSpent, parseBlockBudgetS, parseReplayBudgetS, preflightToolchain,
+         replayTransaction } from './lib/replay.mjs';
 import { startBodyProxy } from './lib/body-proxy.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT, settleHeldFormat, assertWritableSnapshot, formatForGrownSnapshot }
@@ -242,6 +246,19 @@ const compactThreshold = (() => {
 const replayBudgetS = (() => {
   try {
     return parseReplayBudgetS(arg('replay-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
+})();
+
+// ── `--block-budget-s`, THE TIME ONE BLOCK'S REPLAYS MAY TAKE TOGETHER ─────────
+//
+// Each replay's budget is its own or what is left of its block's, whichever is less, and a
+// transaction whose block's budget is spent before it starts is filed
+// `runtime-budget-exceeded` without a replay. Default 3600 s: `DEFAULT_BLOCK_BUDGET_S`.
+const blockBudgetS = (() => {
+  try {
+    return parseBlockBudgetS(arg('block-budget-s', ''));
   } catch (e) {
     die(e.message);
   }
@@ -986,6 +1003,12 @@ async function decideRow(t, ctx) {
     return {};
   }
 
+  // THE BLOCK'S BUDGET (`--block-budget-s`), as the follower applies it.
+  const txBudgetS = ctx.blocks.budgetFor(t.blockNumber, replayBudgetS);
+  if (txBudgetS === 0) {
+    Object.assign(t, { bodyRetained: true }, blockBudgetSpent(t.blockNumber, blockBudgetS));
+    return {};
+  }
   ctx.attempted++;
   const started = Date.now();
   const ctRel = `ct/${t.txHash}.ct`;
@@ -994,9 +1017,10 @@ async function decideRow(t, ctx) {
     nodeBin, runtime, url: proxy.url, txHash: t.txHash,
     ctPath: join(ctx.dir, ctRel), ctRelative: ctRel,
     sourcesPath: join(ctx.dir, srcRel), sourcesRelative: srcRel,
-    avm, ctWriter, compactThreshold, budgetS: replayBudgetS,
+    avm, ctWriter, compactThreshold, budgetS: txBudgetS,
   });
   const ms = Date.now() - started;
+  ctx.blocks.spend(t.blockNumber, ms);
 
   // A THROTTLE THAT ARRIVED DURING THIS REPLAY IS NOT THIS TRANSACTION'S
   // REFUSAL. The proxy answers a throttled call with a JSON-RPC error, the
@@ -1030,6 +1054,7 @@ async function replayRange(dir) {
   if (!session.ok) return session;
   const { pre, base, basePath, proxy, runtimeCommit } = session;
   const ctx = { proxy, dir, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
+                blocks: new BlockBudgets(blockBudgetS),
                 mismatchedBodies: [] };
   let stoppedBy = null;
   mkdirSync(join(dir, 'ct'), { recursive: true });
@@ -1385,6 +1410,7 @@ async function runRedecide(nodeInfoAtStart) {
   }
   set.runtimeCommit = runtimeCommit;
   const ctx = { proxy, dir: out, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
+                blocks: new BlockBudgets(blockBudgetS),
                 mismatchedBodies: [] };
 
   // A POOL BEHIND ONE PROXY. Each worker decides a CLONE and swaps it in when finished, so
