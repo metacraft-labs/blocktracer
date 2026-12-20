@@ -94,6 +94,33 @@ const CACHEABLE = new Set([
   'aztec_getNullifierMembershipWitness',
 ]);
 
+/** THE INTERIM CROSS-CHECK (Chain-Data-Ingestion §4.9; off unless `crossCheckUrl` is given).
+ *
+ *  A replay checks what the node answers against nothing outside that node, so a node that
+ *  answers falsely but consistently yields a trace that completes and is wrong. Until the
+ *  runtime verifies witnesses itself, a second, independent node is asked the same HISTORIC
+ *  question and the two answers must be identical: these are the methods whose answer at a
+ *  named height cannot legitimately differ between honest nodes. `aztec_getNodeInfo` is NOT
+ *  compared, since its version and ENR differ between honest nodes by design. */
+export const CROSS_CHECKED = Object.freeze(new Set([
+  'aztec_getBlockData',
+  'aztec_getContract',
+  'aztec_getContractClass',
+  'aztec_getTxEffect',
+  'aztec_getPublicDataWitness',
+  'aztec_getNullifierMembershipWitness',
+]));
+
+/** One spelling per JSON value: object keys sorted, recursively, so two honest nodes that
+ *  serialise the same answer in a different key order compare equal. */
+export function canonicalJson(v) {
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
+  if (v && typeof v === 'object') {
+    return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(v[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
 /** Past this, a `Retry-After` is reported rather than slept through — the same cap
  *  `ingest-range.mjs` uses, and for the same reason: this endpoint asks for 2465 seconds and
  *  sleeping that inside a request handler is indistinguishable from a hang. */
@@ -193,6 +220,9 @@ export async function nodeBodyPublicCalls(runtime) {
  * @param {number} [o.attempts]    upstream attempts before giving a batch up
  * @param {number} [o.storeAttempts]  BODY STORE attempts before the run is stopped
  * @param {number} [o.storeTimeoutMs] per-attempt timeout on a body fetch
+ * @param {string} [o.crossCheckUrl] a SECOND, independent node: every CROSS_CHECKED call is
+ *                                 asked of both, and any difference refuses that call and
+ *                                 marks the run (`crossCheckMismatched`). Off when empty.
  * @param {(m: string) => void} [o.log]
  */
 /** How long the proxy keeps an idle keep-alive socket (see the server below). */
@@ -201,6 +231,7 @@ export const PROXY_KEEP_ALIVE_MS = 75_000;
 export async function startBodyProxy({
   upstreamUrl, runtime, storeBase, storeBasePath, bodyDir = '',
   rps = 6, attempts = 6, storeAttempts = 4, storeTimeoutMs = 30_000, log = () => {},
+  crossCheckUrl = '',
 }) {
   const { Tx, jsonStringify } = await loadAztec(runtime);
   if (bodyDir) mkdirSync(bodyDir, { recursive: true });
@@ -229,6 +260,11 @@ export async function startBodyProxy({
     storeAttempts: 0, storeRetries: 0, storeBackoffMs: 0, storeFaults: 0,
     storeRateLimited: 0, storeTimeouts: 0,
     storeThrottled: false, storeThrottledAt: null, storeThrottledRetryAfterMs: 0,
+    // The interim cross-check. `mismatched` and `unreachable` end the run, like `throttled`:
+    // a node that disagrees with an independent one is not to be trusted for the rest of it,
+    // and a second node that cannot be asked leaves the answer unchecked.
+    crossCheck: { url: crossCheckUrl || null, batches: 0, calls: 0, compared: 0,
+                  mismatches: 0, firstMismatch: null, mismatched: false, unreachable: false },
   };
 
   const answers = new Map();      // `${method} ${JSON.stringify(params)}` -> result
@@ -437,26 +473,32 @@ export async function startBodyProxy({
 
   /** POST a batch upstream, paced, with the throttle discipline. Returns the parsed array
    *  and the response headers, or `{ throttled: true }`. */
-  async function postUpstream(requests) {
+  const pace = new Map();          // target url -> last reserved slot
+  async function postUpstream(requests, target = upstreamUrl) {
     // THE SLOT IS RESERVED BEFORE THE WAIT, NOT AFTER IT. Read-wait-then-write let every
     // caller arriving during one wait compute the same slot and fire together, so N
     // concurrent replays (`ingest-range.mjs --redecide --concurrency N`) sent N batches per
     // gap instead of one. Reserving synchronously makes the pace a property of the proxy,
     // whatever the number of clients behind it.
     if (minGapMs > 0) {
-      const slot = Math.max(Date.now(), lastCallAt + minGapMs);
-      lastCallAt = slot;
+      const slot = Math.max(Date.now(), (target === upstreamUrl ? lastCallAt : (pace.get(target) ?? 0)) + minGapMs);
+      if (target === upstreamUrl) lastCallAt = slot; else pace.set(target, slot);
       const wait = slot - Date.now();
       if (wait > 0) await sleep(wait);
     }
-    stats.upstreamBatches++;
-    stats.upstreamCalls += requests.length;
+    if (target === upstreamUrl) {
+      stats.upstreamBatches++;
+      stats.upstreamCalls += requests.length;
+    } else {
+      stats.crossCheck.batches++;
+      stats.crossCheck.calls += requests.length;
+    }
     let sawThrottle = false;
     for (let attempt = 0; attempt < attempts; attempt++) {
       let limited = false;
       let retryAfterMs = 0;
       try {
-        const r = await fetch(upstreamUrl, {
+        const r = await fetch(target, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(requests),
@@ -498,11 +540,15 @@ export async function startBodyProxy({
         stats.rateLimited++;
         sawThrottle = true;
         if (retryAfterMs > MAX_HONOURED_RETRY_AFTER_MS) {
-          stats.retryAfterMs = Math.max(stats.retryAfterMs, retryAfterMs);
-          stats.throttled = true;
-          stats.throttledAt = new Date().toISOString();
-          stats.throttledRetryAfterMs = retryAfterMs;
-          log(`endpoint asked for ${Math.round(retryAfterMs / 1000)}s — stopping`);
+          // Only the PRIMARY node's throttle is `stats.throttled`; the cross-check node's
+          // is reported by the caller as `crossCheck.unreachable`.
+          if (target === upstreamUrl) {
+            stats.retryAfterMs = Math.max(stats.retryAfterMs, retryAfterMs);
+            stats.throttled = true;
+            stats.throttledAt = new Date().toISOString();
+            stats.throttledRetryAfterMs = retryAfterMs;
+          }
+          log(`${target === upstreamUrl ? 'endpoint' : 'cross-check node'} asked for ${Math.round(retryAfterMs / 1000)}s — stopping`);
           return { throttled: true };
         }
         const backoff = retryAfterMs > 0
@@ -513,9 +559,11 @@ export async function startBodyProxy({
       }
     }
     if (sawThrottle) {
-      stats.throttled = true;
-      stats.throttledAt = new Date().toISOString();
-      log('out of attempts while rate limited — stopping');
+      if (target === upstreamUrl) {
+        stats.throttled = true;
+        stats.throttledAt = new Date().toISOString();
+      }
+      log(`${target === upstreamUrl ? 'endpoint' : 'cross-check node'}: out of attempts while rate limited — stopping`);
       return { throttled: true };
     }
     return { exhausted: true };
@@ -579,11 +627,49 @@ export async function startBodyProxy({
         } else {
           headers = got.headers;
           const list = Array.isArray(got.response) ? got.response : [got.response];
+          // THE CROSS-CHECK, when on: the CROSS_CHECKED calls of this batch are asked of the
+          // second node too, and an answer is used (and cached) only when both agree.
+          const disagrees = new Set();
+          const checkAt = crossCheckUrl
+            ? [...forward.keys()].filter((k) => CROSS_CHECKED.has(forward[k].method)) : [];
+          if (checkAt.length > 0) {
+            const second = await postUpstream(checkAt.map((k) => forward[k]), crossCheckUrl);
+            const slist = second.throttled || second.transport || second.exhausted ? null
+              : (Array.isArray(second.response) ? second.response : [second.response]);
+            for (const [j, k] of checkAt.entries()) {
+              const a = list[k];
+              const b = slist?.[j];
+              if (!slist || !b) {
+                stats.crossCheck.unreachable = true;
+                disagrees.add(k);
+                continue;
+              }
+              stats.crossCheck.compared++;
+              const same = Object.prototype.hasOwnProperty.call(a ?? {}, 'result')
+                && Object.prototype.hasOwnProperty.call(b, 'result')
+                && canonicalJson(a.result) === canonicalJson(b.result);
+              if (!same) {
+                stats.crossCheck.mismatches++;
+                stats.crossCheck.mismatched = true;
+                stats.crossCheck.firstMismatch ??= {
+                  method: forward[k].method, params: forward[k].params ?? [], at: new Date().toISOString(),
+                };
+                disagrees.add(k);
+                log(`cross-check MISMATCH: ${forward[k].method} ${JSON.stringify(forward[k].params ?? [])}`
+                  + ` answered differently by ${upstreamUrl} and ${crossCheckUrl} — stopping`);
+              }
+            }
+          }
           for (const [k, at] of forwardAt.entries()) {
-            const answer = list[k] ?? { jsonrpc: '2.0', id: forward[k].id,
-              error: { code: -32000, message: 'proxy: upstream returned a short batch' } };
+            const answer = disagrees.has(k)
+              ? { jsonrpc: '2.0', id: forward[k].id, error: { code: -32000, message:
+                  stats.crossCheck.mismatched && !stats.crossCheck.unreachable
+                    ? `proxy: cross-check mismatch on ${forward[k].method}: two nodes answered differently`
+                    : `proxy: cross-check node could not be asked for ${forward[k].method}` } }
+              : (list[k] ?? { jsonrpc: '2.0', id: forward[k].id,
+                  error: { code: -32000, message: 'proxy: upstream returned a short batch' } });
             out[at] = answer;
-            if (CACHEABLE.has(forward[k].method)
+            if (CACHEABLE.has(forward[k].method) && !disagrees.has(k)
                 && Object.prototype.hasOwnProperty.call(answer, 'result')) {
               answers.set(`${forward[k].method} ${JSON.stringify(forward[k].params ?? [])}`,
                           answer.result);
@@ -619,7 +705,7 @@ export async function startBodyProxy({
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const { port } = server.address();
   const url = `http://127.0.0.1:${port}`;
-  log(`serving ${url} -> ${upstreamUrl} (bodies from ${storeBase}/${storeBasePath}/txs/)`);
+  log(`serving ${url} -> ${upstreamUrl}${crossCheckUrl ? `, cross-checked against ${crossCheckUrl}` : ''} (bodies from ${storeBase}/${storeBasePath}/txs/)`);
 
   return {
     url,
@@ -631,6 +717,13 @@ export async function startBodyProxy({
      *  call for different waits — and because a caller that could not tell them apart
      *  would report one outage as the other. The caller MUST stop on either. */
     get storeThrottled() { return stats.storeThrottled; },
+    /** The interim cross-check (off without `crossCheckUrl`): two independent nodes answered a
+     *  historic question differently. Neither is trusted for the rest of the run, so the
+     *  caller MUST stop, leaving the rows it did not finish repairable. */
+    get crossCheckMismatched() { return stats.crossCheck.mismatched; },
+    /** The cross-check node could not be asked, so an answer went unchecked: the caller MUST
+     *  stop on this too. */
+    get crossCheckUnreachable() { return stats.crossCheck.unreachable; },
     /**
      * What the store says about one transaction, WITHOUT the driver being spawned.
      *

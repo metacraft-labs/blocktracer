@@ -80,7 +80,12 @@
 //
 //   node tools/chain/ingest-range.mjs --redecide --input SNAPDIR --out SETDIR \
 //     --runtime R [--select generic-error|history-undecided] [--concurrency N] \
-//     [--replay-rps R] [--limit N] [--from N --to M] [--body-dir DIR]
+//     [--replay-rps R] [--limit N] [--from N --to M] [--body-dir DIR] [--cross-check-url U]
+//
+//   --cross-check-url  the INTERIM cross-check (Chain-Data-Ingestion §4.9), off by default: a
+//                 second, independent node every historic state read is also asked of. On
+//                 any difference, or if it cannot be asked, the run stops after saving (exit
+//                 5) and the rows it did not reach are recorded not-attempted.
 //
 //   --redecide    RE-DECIDE named rows instead of ingesting a range (Chain-Data-Ingestion
 //                 §6.2 ⑥): replay exactly the selected rows of SNAPDIR/snapshot.json (a
@@ -202,6 +207,9 @@ const jsonOnly = flag('json');
 // With it on, this tool stops being metadata-only. See `replayRange`.
 const doReplay = flag('replay');
 const runtime = arg('runtime', '');
+// The interim cross-check (Chain-Data-Ingestion §4.9): a second, independent node every
+// historic state read is also asked of. Off when empty.
+const crossCheckUrl = arg('cross-check-url', '');
 const nodeBin = arg('node', process.execPath);
 const avm = arg('avm', process.env.AVM_WASM_PATH ?? '');
 const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH ?? '');
@@ -825,7 +833,7 @@ async function openReplaySession() {
 
   const proxy = await startBodyProxy({
     upstreamUrl: url, runtime, storeBase: base, storeBasePath: basePath,
-    bodyDir, rps: replayRps, storeAttempts, storeTimeoutMs,
+    bodyDir, rps: replayRps, storeAttempts, storeTimeoutMs, crossCheckUrl,
     log: (m) => say(`proxy: ${m}`),
   });
 
@@ -987,6 +995,17 @@ async function decideRow(t, ctx) {
     ctx.attempted--;
     return { stop: 'endpoint-throttled-this-run' };
   }
+  // THE SAME FOR THE CROSS-CHECK: two nodes disagreeing, or the second one unreachable, is
+  // a fact about this run's sources, not about the transaction. Neither node is trusted
+  // for the rest of the run; the row is left `not-attempted`, and re-running repairs it.
+  if (proxy.crossCheckMismatched) {
+    ctx.attempted--;
+    return { stop: 'node-cross-check-mismatch-this-run' };
+  }
+  if (proxy.crossCheckUnreachable) {
+    ctx.attempted--;
+    return { stop: 'node-cross-check-unreachable-this-run' };
+  }
   ctx.perTxMs.push(ms);
 
   // `recordedBy` is per ROW and not per snapshot: a range may be replayed over
@@ -1022,6 +1041,8 @@ async function replayRange(dir) {
     // not replay. It now replays transaction k against the parent state plus the effects
     // of 0..k-1 from the block body. `snap.transactions` is in block and index order.
     if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
+    if (proxy.crossCheckMismatched) { stoppedBy = 'node-cross-check-mismatch-this-run'; break; }
+    if (proxy.crossCheckUnreachable) { stoppedBy = 'node-cross-check-unreachable-this-run'; break; }
     if (replayMax > 0 && ctx.attempted >= replayMax) { stoppedBy = 'beyond-this-run-budget'; break; }
 
     const r = await decideRow(t, ctx);
@@ -1045,7 +1066,19 @@ async function replayRange(dir) {
         condition: stoppedBy === 'body-store-unreachable-this-run'
           ? 'body-source-could-not-be-asked' : stoppedBy,
         where: 'ingest-range.mjs replayRange',
-        narrative: stoppedBy === 'endpoint-throttled-this-run'
+        narrative: stoppedBy === 'node-cross-check-mismatch-this-run'
+          ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
+            + `the keyless transaction file store, so it is replayable from published data. `
+            + `Before the run reached it, two independent nodes answered the same historic `
+            + `question differently, so neither was trusted for the rest of the run and it `
+            + `stopped. Re-running this range, against nodes that agree, replays it.`
+          : stoppedBy === 'node-cross-check-unreachable-this-run'
+          ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
+            + `the keyless transaction file store, so it is replayable from published data. `
+            + `Before the run reached it, the second node every state read is checked against `
+            + `stopped answering, so reads could no longer be checked and the run stopped. `
+            + `Re-running this range replays it.`
+          : stoppedBy === 'endpoint-throttled-this-run'
           ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
             + `the keyless transaction file store, so it is replayable from published data. `
             + `The node endpoint began rate-limiting this client before the run reached it `
@@ -1390,6 +1423,8 @@ async function runRedecide(nodeInfoAtStart) {
   const worker = async () => {
     while (queue.length && !stoppedBy) {
       if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
+      if (proxy.crossCheckMismatched) { stoppedBy = 'node-cross-check-mismatch-this-run'; break; }
+      if (proxy.crossCheckUnreachable) { stoppedBy = 'node-cross-check-unreachable-this-run'; break; }
       if (proxy.storeThrottled) { stoppedBy = 'body-store-unreachable-this-run'; break; }
       await admitWhenLoadBelow(maxLoad5, {
         stop: () => stoppedBy !== null || !admissionOpen(admitUntil),
@@ -1641,6 +1676,19 @@ if (doReplay) {
       + `GO SILENT AND WAIT — polling this endpoint extends the ban.`);
     console.log(JSON.stringify(report, null, 2));
     process.exit(3);
+  }
+  // ── A CROSS-CHECK STOP ENDS THE RUN TOO, AFTER SAVING, WITH ITS OWN CODE ───
+  // Exit 5, not 3: 3 means "back off and retry", and a disagreement between two nodes is
+  // not cured by waiting. It needs a person to look at which node is wrong.
+  if (report.replay.stoppedBy === 'node-cross-check-mismatch-this-run'
+      || report.replay.stoppedBy === 'node-cross-check-unreachable-this-run') {
+    const cc = report.replay.proxy?.crossCheck ?? {};
+    console.error(`ingest-range: the cross-check ${report.replay.stoppedBy === 'node-cross-check-mismatch-this-run'
+      ? `found two nodes answering differently (first: ${JSON.stringify(cc.firstMismatch)})`
+      : `node ${cc.url} could not be asked`}; ${report.replay.replayed} traced before it, saved; `
+      + `the rest is recorded not-attempted.`);
+    console.log(JSON.stringify(report, null, 2));
+    process.exit(5);
   }
   // ── THE BODY SOURCE IS THE OTHER HOST, AND IT GETS THE SAME TREATMENT ─────
   //

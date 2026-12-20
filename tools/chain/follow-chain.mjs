@@ -80,7 +80,12 @@
 //
 //   node tools/chain/follow-chain.mjs --runtime <aztec-avm-runtime> --node <node>=24 \
 //     [--url <rpc>] [--chain <slug>] [--snapshot <dir>] [--interval 60] \
-//     [--deadline-min 480] [--until 1] [--log <file>] [--dry-run]
+//     [--deadline-min 480] [--until 1] [--log <file>] [--dry-run] [--cross-check-url <rpc>]
+//
+//   --cross-check-url  the INTERIM cross-check (Chain-Data-Ingestion §4.9), off by default: a
+//                    second, independent node every historic state read is also asked of.
+//                    On any difference, or if it cannot be asked, replaying stops for this
+//                    run (no row is written for the transaction in flight).
 //
 //   --until N        stop after N NEW replays land (default 1; 0 = never stop early)
 //   --until-complete-blocks N
@@ -132,6 +137,9 @@ const label = arg('label', chain === 'aztec-testnet' ? 'Real Aztec testnet data'
   : 'Real Aztec mainnet data');
 const snapDir = resolve(arg('snapshot', `client/fixtures/chain/${chain}`));
 const runtime = arg('runtime');
+// The interim cross-check (Chain-Data-Ingestion §4.9): a second, independent node every
+// historic state read is also asked of. Off when empty.
+const crossCheckUrl = arg('cross-check-url', '');
 
 // ── WHERE A BODY COMES FROM WHEN THE NODE NO LONGER HAS ONE ────────────────────────
 //
@@ -454,7 +462,7 @@ async function main() {
       try {
         proxy = await startBodyProxy({
           upstreamUrl: url, runtime, storeBase: base, storeBasePath: basePath,
-          bodyDir: join(snapDir, 'bodies'), rps: replayRps,
+          bodyDir: join(snapDir, 'bodies'), rps: replayRps, crossCheckUrl,
           log: (m) => log({ event: 'body-proxy', message: m }),
         });
         replayUrl = proxy.url;
@@ -599,6 +607,16 @@ async function main() {
 
     // ── 2. take one, and ASK whether its body is still there ────────────────────────
     for (const c of replayable) {
+      // THE CROSS-CHECK STOPPED REPLAYING FOR THIS RUN. Two nodes disagreed (or the second
+      // could not be asked), so no answer either gives is trusted until a person looks.
+      // Observation continues; a later run replays what this one did not.
+      if (proxy && (proxy.crossCheckMismatched || proxy.crossCheckUnreachable)) {
+        log({ event: 'cross-check-stop', tx: c.txHash,
+              state: proxy.crossCheckMismatched ? 'mismatch' : 'unreachable',
+              first: proxy.stats.crossCheck.firstMismatch,
+              consequence: 'not replayed this run; no row written for it' });
+        continue;
+      }
       const byHash = await rpc('node_getTxByHash', [c.txHash]);
       const bodyRetained = !!byHash && !byHash.__err;
       let bodySource = 'node';
@@ -699,6 +717,16 @@ async function main() {
             sourcesPath: join(snapDir, srcRel), sourcesRelative: srcRel,
             avm, ctWriter, compactThreshold,
           });
+      // A disagreement that arrived DURING this replay is not this transaction's outcome:
+      // the proxy refused a call, and the driver's death on it says nothing about the
+      // transaction. Write no row; the loop head above stops further replays this run.
+      if (proxy && (proxy.crossCheckMismatched || proxy.crossCheckUnreachable)) {
+        log({ event: 'cross-check-stop', tx: c.txHash,
+              state: proxy.crossCheckMismatched ? 'mismatch' : 'unreachable',
+              first: proxy.stats.crossCheck.firstMismatch,
+              consequence: 'the replay in flight is discarded; no row written for it' });
+        continue;
+      }
 
       const row = {
         txHash: c.txHash,

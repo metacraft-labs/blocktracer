@@ -265,6 +265,11 @@ const CONDITIONS = Object.freeze({
   // run would have traced without trouble, on data nobody would think to re-ask about.
   'historic-range-not-replayed': 'not-attempted',
   'endpoint-throttled-this-run': 'not-attempted',
+  // The interim cross-check (Chain-Data-Ingestion §4.9): two independent nodes disagreed on a
+  // historic answer, or the second could not be asked. Either is a fact about this run's
+  // sources, never about the transaction, and re-running repairs it.
+  'node-cross-check-mismatch-this-run': 'not-attempted',
+  'node-cross-check-unreachable-this-run': 'not-attempted',
   // ── AND THE FOURTH, WHICH IS THE ONE 912 ROWS WERE PUBLISHED WITHOUT ─────────────────
   //
   // The producer watched the NODE prune the body — a real observation, and the only one
