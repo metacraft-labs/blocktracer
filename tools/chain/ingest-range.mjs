@@ -111,6 +111,9 @@
 //                 budget-exceeded / history-budget-exceeded: follower / history rows a replay
 //                 ran out of time on (`runtime-budget-exceeded`); pass a larger
 //                 --replay-budget-s to give them more.
+//                 store-unasked: follower rows `pruned` / `not-attempted` with no `storeOutcome`
+//                 — the node had pruned the body and the file store was never asked — re-run
+//                 through the body proxy, which asks it.
 //   --limit       select only the first N rows (oldest first): the measured trial
 //   --max-load5   start a row only while the host's 5-minute load average is below L
 //                 (a shared host's co-tenant bound); a row in flight is never interrupted
