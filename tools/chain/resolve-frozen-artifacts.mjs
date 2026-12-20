@@ -69,6 +69,17 @@ import { pathToFileURL } from 'node:url';
 import { POSITION_LANGUAGE, POSITION_STREAM_SCHEMA } from './lib/producer-facts.mjs';
 
 const argv = process.argv.slice(2);
+// --endpoint <chain>=<url>, repeatable: the node to re-ask for each chain (§4.9: a snapshot no
+// longer names its own).
+const endpointFor = (chain) => {
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] !== '--endpoint') continue;
+    const v = argv[i + 1] ?? '';
+    const eq = v.indexOf('=');
+    if (eq > 0 && v.slice(0, eq) === chain) return v.slice(eq + 1);
+  }
+  return undefined;
+};
 const arg = (name, fallback) => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : fallback;
@@ -181,8 +192,10 @@ let transactions = 0, contracts = 0, resolved = 0;
 for (const dir of snapshotDirs) {
   const snap = JSON.parse(readFileSync(join(dir, 'snapshot.json'), 'utf8'));
   const chain = snap.provenance?.chain ?? '';
-  const url = snap.provenance?.endpoint;
-  if (!url) die(`${dir}: the snapshot names no endpoint, so its chain cannot be re-asked`);
+  // A snapshot no longer names its node (no node URL is published, §4.9), so the node to
+  // re-ask is given per chain: --endpoint <chain>=<url>. An older snapshot's own is a fallback.
+  const url = endpointFor(chain) ?? snap.provenance?.endpoint;
+  if (!url) die(`${dir}: no --endpoint ${chain || '<chain>'}=<url> was given and the snapshot names none, so its chain cannot be re-asked`);
   const scanChain = SCAN_CHAIN[chain];
   if (scanChain === undefined) {
     die(`${dir}: no Aztecscan deployment is known for chain '${chain}'. Refusing to guess: a `
@@ -453,7 +466,7 @@ for (const dir of snapshotDirs) {
     // used one that can, and those are two different commits.
     capturedWithRuntimeCommit: snap.provenance?.runtimeCommit ?? null,
     snapshotFrozenAt: snap.provenance?.frozenAt ?? null,
-    endpoint: url,
+    // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
     counts: {
       transactionsConsidered: considered.length,
       transactionsWithSourceBundle: sourcesWritten,

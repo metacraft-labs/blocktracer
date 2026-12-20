@@ -415,6 +415,8 @@ async function main() {
   }
 
   snapshot.provenance.rerecordings = snapshot.provenance.rerecordings ?? [];
+  // NO node URL in a re-recording entry either (§4.9); one an older build wrote is dropped.
+  for (const r of snapshot.provenance.rerecordings) if (r && typeof r === 'object') delete r.url;
   snapshot.provenance.rerecordings.push({
     at: new Date().toISOString(),
     by: 'tools/chain/rerecord-snapshot.mjs',
@@ -429,7 +431,7 @@ async function main() {
         return acc;
       }, {})).sort(),
     ),
-    url,
+    replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) }),
   });
   await writeFile(snapPath, `${JSON.stringify(snapshot, null, indent)}\n`);
   await rm(stage, { recursive: true, force: true });

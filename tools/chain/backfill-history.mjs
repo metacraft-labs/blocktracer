@@ -122,10 +122,13 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, height
   }
   const snap = existsSync(snapPath) ? JSON.parse(readFileSync(snapPath, 'utf8')) : {
     format: SNAPSHOT_FORMAT,
-    provenance: { kind: list ? 'canonical-refetch' : 'history-backfill', chain, endpoint, ...rollup,
+    // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
+    provenance: { kind: list ? 'canonical-refetch' : 'history-backfill', chain, ...rollup,
                   nodeVersion: info0?.nodeVersion ?? '' },
     captures: [], blocks: [], transactions: [],
   };
+  // a history extended from an older build may carry one: it is dropped, never republished
+  if (snap.provenance) delete snap.provenance.endpoint;
   const prior = rollupIdentity({ l1ChainId: snap.provenance.l1ChainId,
     rollupVersion: snap.provenance.rollupVersion,
     l1ContractAddresses: { rollupAddress: snap.provenance.rollupAddress } });
