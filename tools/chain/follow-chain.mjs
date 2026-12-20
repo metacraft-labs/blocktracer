@@ -797,6 +797,9 @@ async function main() {
             // the driver — and the proxy is also the one choke point pacing the endpoint,
             // which `aztec-testnet.drpc.org` makes necessary at 12 req/s sustained.
             nodeBin, runtime, url: replayUrl, txHash: c.txHash,
+            // the store's answer for this key, when this run asked it: what decides whether a
+            // runtime SettledTransactionNotFound is body-unavailable or not-attempted
+            storeOutcome: storeOutcome ?? undefined,
             ctPath: join(snapDir, ctRel), ctRelative: ctRel,
             sourcesPath: join(snapDir, srcRel), sourcesRelative: srcRel,
             avm, ctWriter, compactThreshold, budgetS: txBudgetS,

@@ -1069,6 +1069,8 @@ async function decideRow(t, ctx) {
     ctPath: join(ctx.dir, ctRel), ctRelative: ctRel,
     sourcesPath: join(ctx.dir, srcRel), sourcesRelative: srcRel,
     avm, ctWriter, compactThreshold, budgetS: txBudgetS,
+    // the store's answer for this key (asked above): decides SettledTransactionNotFound's member
+    storeOutcome: seen.outcome,
   });
   const ms = Date.now() - started;
   ctx.blocks.spend(t.blockNumber, ms);
