@@ -145,6 +145,27 @@
     # that infra's resident follower actually runs (`services/blocktracer-ingest`
     # binds both). The fixtures want it frozen; the follower wants it current.
     #
+    # MOVED 2026-12-20 TO fee706d7 (aztec-avm-runtime `agents`), FOR L7 — THE L1-TO-L2 SEED
+    # REPLAYS BRIDGE CLAIMS. The move is linear (53aa86d8 is an ancestor). What it carries:
+    #   * d33dae01: an L1-to-L2 read the node does not confirm is refused only on a round that
+    #     changed nothing else, and deferred otherwise. A bridge hashes its portal address (read
+    #     from its own storage) into the message, so the round that first fetches that slot had
+    #     hashed with zero; two testnet claims now reproduce 21/21 where they were refused.
+    #   * 2c8b9fbc: the seed's leaf index goes to the module as an integer (a JS number of 2^32 or
+    #     more went as a float, which the module's unpack rejected).
+    #   * 84ac6fb2 (in the same range): a --body-file is recorded by its sha256, never its path, so
+    #     `replay/tools/body_store.mjs` changed and `tools/chain/lib/runtime-pin.json`'s verifier
+    #     sha256 moves with it (407fe5e1 -> f96ae4e1).
+    #   * 27a06d85: a `--control skip-l1-to-l2-seed` flag for L7's N4 control, refused beside every
+    #     flag a follower passes; nothing here passes it.
+    #   * the range also brings the 22-round discovery-chain regression fixture, L7's offline
+    #     checks (`verify-l7`), R1/R2 at the reactor level and re-measured REACTOR-ABI figures,
+    #     none of which the follower runs.
+    # `replay/package*.json`, `ct-writer/` and `pins.json` are byte-identical to 53aa86d8, so
+    # `avmRuntimeNpmDepsHash` and the writer's derivation are unchanged. The lock's narHash was
+    # computed from the commit's tree the way the `github:` fetcher does, and the same
+    # computation reproduces 53aa86d8's recorded narHash exactly.
+    #
     # MOVED 2026-12-19 TO f12b2495 (aztec-avm-runtime `agents`): THE MERGE OF THE CONTRACT
     # DEBUG-INFORMATION BINDING (79bf02fc) ONTO 539d347c, WHICH MAKES THE REPLAY REFUSE A FOREIGN
     # NATIVE `bb` AND NAME A BODY IT CANNOT DECODE.
@@ -240,7 +261,7 @@
     # `238a3a5b` is an ANCESTOR of 9e9ba381fd, and 9e9ba381fd is an ancestor of
     # 6c28eb93, so both moves are linear.
     aztec-avm-runtime = {
-      url = "github:metacraft-labs/aztec-avm-runtime/53aa86d8f11c512c54c46af49f156b7be39c79fa";
+      url = "github:metacraft-labs/aztec-avm-runtime/fee706d780b464c863e584c02a7787ba4c466ac3";
       flake = false;
     };
     # THE HISTORICAL RUNTIME, AND IT IS PINNED SEPARATELY BECAUSE THE WIRE FORMAT
