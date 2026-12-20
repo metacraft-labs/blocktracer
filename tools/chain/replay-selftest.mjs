@@ -30,6 +30,9 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { containerLabelProblem } from './lib/replay.mjs';
+import { RECORDER } from './lib/producer-facts.mjs';
+import { readFileSync as _rfs } from 'node:fs';
 import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericThrowClass,
          completeBlockNumbers, preflightToolchain, resolverPresence, RESOLVER_PATH,
          replayTransaction, run, parseReplayBudgetS, DEFAULT_REPLAY_BUDGET_S,
@@ -1247,7 +1250,35 @@ async function main() {
   // 151 before case 18. +8: the block budget's tracker (4), its row, its flag, the wiring in
   // both producers, and the mutation. +2: the spend precedes the cross-check discard, and its
   // mutation.
-  expectCount(161);
+  // 161 before case 19. +5: the trace-schema label is the container header's version. +1: the
+  // data publish path merges the registry.
+  {
+    const d = await mkdtemp(join(tmpdir(), 'ctfs-label-'));
+    const v6 = join(d, 'v6.ct'), v4 = join(d, 'v4.ct');
+    await writeFile(v6, Buffer.from([0xc0, 0xde, 0x72, 0xac, 0, 6, 0, 0]));
+    await writeFile(v4, Buffer.from([0xc0, 0xde, 0x72, 0xac, 0, 4, 0, 0]));
+    ck('label: a CTFS v6 container under ctfs/v6 passes', containerLabelProblem(v6, 'ctfs/v6') === '');
+    const why = containerLabelProblem(v4, 'ctfs/v6');
+    ck('label: a CTFS v4 container under ctfs/v6 is refused, naming both', /v4 container/.test(why) && /ctfs\/v6/.test(why));
+    ck('label: the Aztec producer labels its traces ctfs/v6, the version its containers are',
+       RECORDER.traceSchema === 'ctfs/v6');
+    // ONE SOURCE: the committed Aztec fixtures (what a whole-site publish writes into the
+    // registry) and the live producer must state the same schema; they had drifted to v6/v4.
+    const fx = JSON.parse(_rfs(new URL('../../client/fixtures/chain/aztec/snapshot.json', import.meta.url), 'utf8'));
+    ck('label: the committed Aztec fixture states the producer\'s schema', fx.provenance.recorder.traceSchema === RECORDER.traceSchema);
+    // MUTATION: a check that compared nothing would pass the v4 container too
+    const vacuous = (f, l) => '';
+    bite('mutation: a check that never refuses passes the v4 container', vacuous(v4, 'ctfs/v6') === '' && why !== '');
+    await rm(d, { recursive: true, force: true });
+  }
+  {
+    // (c) the data publish path MERGES the registry row: without it the registry rides along
+    // as a skip-if-present object and never moves after its first write.
+    const src = _rfs(new URL('./ingest-range.mjs', import.meta.url), 'utf8');
+    ck('the data publish path (ingest-range) publishes with --merge-registry',
+       /const pargs = \[[^\]]*'--merge-registry'\]/.test(src));
+  }
+  expectCount(167);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

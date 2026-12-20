@@ -1935,7 +1935,12 @@ if (!noPublish) {
     || lastVersion.ingestBinDigest !== nowVersion.ingestBinDigest
     || lastVersion.dirty || nowVersion.dirty;
   const doRefresh = flag('refresh') || (versionMoved && lastVersion !== null);
-  const pargs = ['--tree', treeDir, '--backend', backend, '--chain', chain];
+  // --merge-registry: the stored registry row is MERGED from this tree's (R1-R4), rather than
+  // the registry riding along as a skip-if-present object that never changes after its first
+  // write — which is how the served Aztec rows kept a trace schema no published trace was under.
+  const pargs = ['--tree', treeDir, '--backend', backend, '--chain', chain, '--merge-registry'];
+  // R2: the first publish of a chain into a store is a promotion, stated by its own flag.
+  if (flag('allow-new-chain')) pargs.push('--allow-new-chain');
   if (doRefresh) pargs.push('--refresh');
   report.refresh = { requested: doRefresh, reason: flag('refresh') ? 'explicit'
     : (lastVersion === null ? 'first publish into this store — nothing to supersede'
