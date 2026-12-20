@@ -9,6 +9,7 @@
 // runs beside a control, so a function returning a constant fails one side.
 
 import assert from 'node:assert/strict';
+import { provenanceValueProblems } from './lib/provenance-scan.mjs';
 import { execFileSync } from 'node:child_process';
 import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -170,7 +171,8 @@ function produce(mutateResults, mutateBlocks, { mutateCapture, extraArgs = [] } 
       '--ct-print', stub, '--recorder-commit', 'c3ca118c312661ae51a68afcccaa49376fdc91dd',
       '--from', '459262600', '--to', '459262602', '--out', join(work, 'snap'),
       ...extraArgs.map((a) => (typeof a === 'function' ? a(work) : a))], { stdio: 'pipe' });
-    return { ok: true, snapshot: JSON.parse(readFileSync(join(work, 'snap', 'snapshot.json'), 'utf8')) };
+    return { ok: true, snapshot: JSON.parse(readFileSync(join(work, 'snap', 'snapshot.json'), 'utf8')),
+             capture: JSON.parse(readFileSync(join(work, 'cap', 'capture.json'), 'utf8')) };
   } catch (e) {
     return { ok: false, stderr: String(e.stderr ?? '') + String(e.stdout ?? '') };
   } finally {
@@ -270,9 +272,14 @@ arm('test_an_unresolved_terms_answer_blocks_publication_not_ingestion', () => {
   const allowed = produce(null, null, { mutateCapture: withPaid, extraArgs: ['--source-terms', resolvedTerms] });
   assert.equal(allowed.ok, true, allowed.stderr);
   assert.equal(allowed.snapshot.transactions.length, produced.snapshot.transactions.length);
+  // the REAL producer output publishes no URL or host in provenance except the attributed
+  // public data sources at their exact path (Data-Contract, snapshot.provenance)
+  assert.ok(produced.snapshot.provenance.accountProviders.length > 0, 'the attribution is exercised');
+  assert.deepEqual(provenanceValueProblems(produced.snapshot), []);
   // And the committed table holds exactly the sources the committed capture read.
   assert.deepEqual(Object.keys(terms.sources).sort(),
-    [...new Set([produced.snapshot.provenance.endpoint, ...produced.snapshot.provenance.accountProviders])].sort());
+    // the blocks source is read from the CAPTURE: provenance no longer names the node (§4.9)
+    [...new Set([produced.capture.providers?.blocks, ...produced.snapshot.provenance.accountProviders])].sort());
 });
 
 // ── the divergence corpus, per cell (CXP-SOL-4) ─────────────────────────────────────────

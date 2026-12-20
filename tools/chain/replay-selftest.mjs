@@ -1212,6 +1212,26 @@ async function main() {
        && /blockBudgets\.spend\(c\.blockNumber/.test(fc) && /blockBudgetSpent\(c\.blockNumber/.test(fc)
        && /ctx\.blocks\.budgetFor\(t\.blockNumber, replayBudgetS\)/.test(ir) && /budgetS: txBudgetS/.test(ir)
        && /ctx\.blocks\.spend\(t\.blockNumber/.test(ir) && /blockBudgetSpent\(t\.blockNumber/.test(ir));
+    // THE SPEND COMES BEFORE ANY `continue` THAT FOLLOWS THE REPLAY. A replay discarded for a
+    // cross-check disagreement (`cross-check-stop`) still ran, so its time must count against its
+    // block; spent after the `continue`, it would not. Asserted on the follower's own text, with
+    // the mutation that swaps the two.
+    const spendFirst = (text) => {
+      const spend = text.indexOf('blockBudgets.spend(c.blockNumber');
+      // The discard AFTER the replay, named by its own consequence (the loop head logs the same
+      // event before a replay, which is not the one in question).
+      const stop = text.indexOf('the replay in flight is discarded');
+      return spend !== -1 && stop !== -1 && spend < stop;
+    };
+    ck('the follower spends a replay\'s time on its block BEFORE the cross-check may discard the replay',
+       spendFirst(fc));
+    const spendLine = fc.split('\n').find((l) => l.includes('blockBudgets.spend(c.blockNumber')) + '\n';
+    const without = fc.replace(spendLine, '');
+    const after = without.indexOf('        continue;\n      }\n', without.indexOf('the replay in flight is discarded'))
+      + '        continue;\n      }\n'.length;
+    const swapped = without.slice(0, after) + spendLine + without.slice(after);
+    bite('mutation: the spend moved after the cross-check `continue` fails that check',
+         swapped !== fc && !spendFirst(swapped));
     // MUTATION: a tracker that ignores what the block has spent hands out full budgets forever.
     const ignoring = new (class extends BlockBudgets { budgetFor(_b, perTxS) { return perTxS; } })(3000);
     ignoring.spend(7, 5_000_000);
@@ -1225,8 +1245,9 @@ async function main() {
   // 142 before case 16. +5: four bad-argument runs and the mutation that restores the TDZ.
   // 147 before case 17. +4: SIGTERM, SIGINT and a crash of the parent, and the mutation.
   // 151 before case 18. +8: the block budget's tracker (4), its row, its flag, the wiring in
-  // both producers, and the mutation.
-  expectCount(159);
+  // both producers, and the mutation. +2: the spend precedes the cross-check discard, and its
+  // mutation.
+  expectCount(161);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

@@ -39,6 +39,7 @@
 // no path that publishes a container the driver did not write.
 
 import { spawn } from 'node:child_process';
+import { redactNodeRefs } from './redact-node-refs.mjs';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -449,7 +450,8 @@ export function refusalDetail(stderr, name) {
       if (!isNoise(l)) picked.push(l.trim());
     }
   }
-  return picked.join(' ').slice(0, 400);
+  // PUBLISHED as the row's `detail`: no URL or host of the node may survive (§4.9).
+  return redactNodeRefs(picked.join(' ')).slice(0, 400);
 }
 
 /** How many blocks in this snapshot are COMPLETE — every transaction the chain put in the
