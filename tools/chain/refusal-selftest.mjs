@@ -1766,8 +1766,22 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // THE EVM INSTANCE SET AND ITS IDENTITIES, offline, so its `BASE_ARMS` is its total.
     // Recorder-EVM CXP-EVM-1 (Arbitrum Sepolia declared, 2026-12-18).
     ['eth-producer-facts-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE REPLAY-NODE DECLARATION and THE BODY PROXY'S INTERIM CROSS-CHECK, both offline,
+    // so each `BASE_ARMS` is its total. Both ran only from their own recipes, listed below
+    // as run elsewhere, until their counts were carried in CI.
+    ['node-trust-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    ['body-proxy-crosscheck-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE ONE ROW WITH AN INVOCATION OF ITS OWN. `rerecord-snapshot-selftest.mjs` is not a
+    // program but a module `rerecord-snapshot.mjs` imports under `--selftest`, so the row is
+    // keyed by the FILE (that is what the directory sweep finds, and where the count is
+    // declared) and carries a third element: the command the recipe and `ci.yml` run,
+    // which is what their checks below match. Offline, with a stub driver.
+    ['rerecord-snapshot-selftest.mjs', /^const BASE_ARMS = (\d+);/m, 'rerecord-snapshot.mjs --selftest'],
   ];
   registeredSuites = declared.length;
+  // What the recipe and `ci.yml` run for a row: `tools/chain/<this>`. The file itself unless
+  // the row names an invocation.
+  const runOf = ([file, , run]) => run ?? file;
 
   // The `tools/chain/*-selftest.{mjs,sh}` files DELIBERATELY not in `chain-selftest`, each
   // with the command text that runs it instead. The sweep below requires every selftest
@@ -1783,16 +1797,15 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // Needs the current and a stale chain runtime: `just body-recheck-selftest` and its
     // own `ci.yml` step.
     ['body-recheck-selftest.mjs', 'tools/chain/body-recheck-selftest.mjs'],
-    // `just body-proxy-crosscheck-selftest`, until its count is carried in CI.
-    ['body-proxy-crosscheck-selftest.mjs', 'tools/chain/body-proxy-crosscheck-selftest.mjs'],
-    // `just node-trust-selftest`, until its count is carried in CI.
-    ['node-trust-selftest.mjs', 'tools/chain/node-trust-selftest.mjs'],
-    // Not a standalone program but a module the tool imports under `--selftest`:
-    // `just rerecord-snapshot-selftest`, until its count is carried in CI.
-    ['rerecord-snapshot-selftest.mjs', 'tools/chain/rerecord-snapshot.mjs --selftest'],
-    // SEC-962's suites: `just sec962-selftest`, until their counts are carried in CI.
-    // check-served-trees builds its helper against the trace-format library, so it needs
-    // the dev shell; the others run under the same recipe to keep the set together.
+    // Only suites that need something `chain-selftest`'s job lacks belong here. A suite that
+    // is offline and needs only node is registered in `declared` instead, with its count in
+    // its own `ci.yml` step: `node-trust`, `body-proxy-crosscheck` and `rerecord-snapshot`
+    // were listed here, run only by their own recipes, until they were moved there.
+    // SEC-962's suites, run by `just sec962-selftest`. check-served-trees needs the dev
+    // shell (it builds its helper against the trace-format library), which this job lacks.
+    // The other three are offline and need only node, so they belong in `declared` with a
+    // count in their own `ci.yml` step; that is a workflow change, which waits for its own
+    // review, so until it lands they are listed here with the recipe that runs them.
     ['check-served-trees-selftest.mjs', 'tools/chain/check-served-trees-selftest.mjs'],
     ['follow-to-tip-raced-selftest.mjs', 'tools/chain/follow-to-tip-raced-selftest.mjs'],
     ['frozen-bundles-selftest.mjs', 'tools/chain/frozen-bundles-selftest.mjs'],
@@ -1892,7 +1905,11 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // the ONE exception, and it is narrow on purpose: a gate that reddens on a
     // harmless edit is a gate someone weakens.
     if (/^[ \t]*#/.test(line)) continue;
-    const inv = /^[ \t]+(?:node|bash) +tools\/chain\/(\S+)$/.exec(line);
+    // A path, then optionally `--flag`s: the one row that names an invocation of its own
+    // (`rerecord-snapshot.mjs --selftest`) is run that way. Anything else after the path
+    // is still unparsed, and a flag on a row that names no invocation fails the order
+    // comparison below, because the comparison is against each row's whole command.
+    const inv = /^[ \t]+(?:node|bash) +tools\/chain\/(\S+(?: --[a-z][a-z-]*)*)$/.exec(line);
     if (inv) invoked.push(inv[1]); else unparsed.push(line.trim());
   }
   ck(`every line of the recipe body is a recognised suite invocation — `
@@ -1906,8 +1923,8 @@ test('every chain selftest is registered, and each one\'s declared count is its 
   ck(`the recipe body parses to at least one invocation — ${invoked.length} found`,
      invoked.length > 0);
   ck(`the recipe RUNS exactly the suites the array names, in order — `
-     + `[${invoked.join(', ')}] vs [${declared.map(([f]) => f).join(', ')}]`,
-     invoked.length === declared.length && invoked.every((f, i) => f === declared[i][0]));
+     + `[${invoked.join(', ')}] vs [${declared.map(runOf).join(', ')}]`,
+     invoked.length === declared.length && invoked.every((f, i) => f === runOf(declared[i])));
 
   // ── AND CI'S COPY, WHICH IS A THIRD ONE OF THE SAME NUMBERS ──────────────────────
   //
@@ -1947,8 +1964,9 @@ test('every chain selftest is registered, and each one\'s declared count is its 
   const ciLines = ciText.split('\n');
   const ciTerms = [];
   const ciProblems = [];
-  for (const [file] of declared) {
-    const at = ciLines.findIndex((l) => /^\s*run:/.test(l) && l.includes(`tools/chain/${file}`));
+  for (const row of declared) {
+    const [file] = row;
+    const at = ciLines.findIndex((l) => /^\s*run:/.test(l) && l.includes(`tools/chain/${runOf(row)}`));
     if (at < 0) {
       ciProblems.push(`${file}: no ci.yml step runs it`);
       ciTerms.push(NaN);

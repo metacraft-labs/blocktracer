@@ -575,19 +575,19 @@ sec962-selftest:
     node tools/chain/follow-to-tip-raced-selftest.mjs
     node tools/chain/check-served-trees-selftest.mjs
 
-# The replay-node declaration (Chain-Data-Ingestion §4.9): offline, and its own recipe rather
-# than a row of `chain-selftest` until the suite's count is also carried in CI.
+# The replay-node declaration (Chain-Data-Ingestion §4.9): offline. Also a row of
+# `chain-selftest`; this recipe runs it alone.
 node-trust-selftest:
     node tools/chain/node-trust-selftest.mjs
 
 # The body proxy's interim cross-check (Chain-Data-Ingestion §4.9): offline, two local nodes.
-# Its own recipe until the suite's count is also carried in CI.
+# Also a row of `chain-selftest`; this recipe runs it alone.
 body-proxy-crosscheck-selftest:
     node tools/chain/body-proxy-crosscheck-selftest.mjs
 
 # The re-record tool's refusals (`rerecord-snapshot-selftest.mjs`, a module the tool imports
-# under `--selftest`): offline, with a stub driver. Its own recipe until its count is also
-# carried in CI.
+# under `--selftest`): offline, with a stub driver. Also a row of `chain-selftest`, invoked
+# the same way; this recipe runs it alone.
 rerecord-snapshot-selftest:
     node tools/chain/rerecord-snapshot.mjs --selftest
 
@@ -703,6 +703,15 @@ chain-selftest:
     # its control — an undeclared id refused, a planted protocol-constant block time on
     # the rollup caught.
     node tools/chain/eth-producer-facts-selftest.mjs
+    # Offline: a replay refuses unless its node is declared operator-run or trusted,
+    # end to end through every producer that replays, each refusal beside its control.
+    node tools/chain/node-trust-selftest.mjs
+    # Offline, two local nodes and a stub runtime: the body proxy's interim
+    # cross-check asks a second node, refuses on any difference, and fails closed.
+    node tools/chain/body-proxy-crosscheck-selftest.mjs
+    # Offline, with a stub driver: the re-record tool's refusals. The suite is a
+    # module the tool imports, so it runs through the tool's own `--selftest`.
+    node tools/chain/rerecord-snapshot.mjs --selftest
 
 # ── RECORD the one container a current reader can open ─────────────────────
 #

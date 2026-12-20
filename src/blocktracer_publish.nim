@@ -47,6 +47,11 @@
 ##                           chain and registry leases (writer id
 ##                           `<unit>@<machine-id>:<boot-id>:<pid>[:<nonce>]`);
 ##                           never another writer's
+##   --forget-sitemap-part P --reason TEXT
+##                           the operator's RECORDED step for a sitemap part that is lost
+##                           or deliberately removed (a demoted chain): writes the tombstone
+##                           sitemap/_forgotten/P.json that the index merge honours (S8);
+##                           needs no --tree; deletes nothing; exits 65 without a reason.
 ##
 ## SIGTERM releases every lease this process holds before exiting 143, so a
 ## stopped or timed-out unit does not wedge its chain for every other writer.
@@ -131,6 +136,8 @@ proc main() =
     parallelism = 16
     transferConcurrency = 64
     opts = defaultOptions()
+    forgetPart = ""
+    forgetReason = ""
   opts.progress = true
   # Accept both `--flag value` (space) and `--flag:value` / `--flag=value` (colon).
   var pending = ""
@@ -150,6 +157,8 @@ proc main() =
       for ln in readFile(v).splitLines():
         if ln.strip().len > 0: opts.declaredGlobals.add ln.strip()
     of "base-generation": opts.baseGeneration = v
+    of "forget-sitemap-part": forgetPart = v
+    of "reason": forgetReason = v
     of "overwrite-pages":
       for ln in readFile(v).splitLines():
         if ln.strip().len > 0: opts.overwritePages.add ln.strip()
@@ -157,7 +166,7 @@ proc main() =
   const valueFlags = ["tree", "t", "backend", "b", "dest", "d", "bucket",
                       "endpoint", "prefix", "chain", "c", "writer", "w",
                       "declared-globals", "base-generation", "overwrite-pages",
-                      "parallelism", "transfer-concurrency"]
+                      "parallelism", "transfer-concurrency", "forget-sitemap-part", "reason"]
   var recoverOwn = false
   var p = initOptParser()
   for kind, key, val in p.getopt():
@@ -183,7 +192,7 @@ proc main() =
       if pending.len > 0: assign(pending, key); pending = ""
     else: discard
 
-  if tree.len == 0 or not dirExists(tree):
+  if forgetPart.len == 0 and (tree.len == 0 or not dirExists(tree)):
     stderr.writeLine "error: --tree must be an existing directory"
     usage(); quit 2
 
@@ -201,6 +210,14 @@ proc main() =
                              transferConcurrency = transferConcurrency)
   else:
     stderr.writeLine "error: unknown --backend '" & backend & "'"; quit 2
+
+  if forgetPart.len > 0:
+    # S8: the operator's recorded "forget part X" step: a tombstone, no tree, no delete.
+    try:
+      forgetSitemapPart(store, forgetPart, forgetReason, opts.writer)
+    except PublishError as e:
+      stderr.writeLine "error: ", e.msg; quit 65
+    quit 0
 
   theStore = store
   leaseHeld = onHeld
