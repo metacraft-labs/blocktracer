@@ -681,7 +681,7 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 302 assertions plus one per suite in `refusal-selftest.mjs`'s
+        # ING-3, 305 assertions plus one per suite in `refusal-selftest.mjs`'s
         # chain-selftest registry (that registry arm reads one count per suite),
         # so registering a suite does not edit this line. The reason it is
         # offline is the reason it exists. A 400-block mainnet backfill exited 0
