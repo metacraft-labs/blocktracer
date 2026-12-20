@@ -216,6 +216,12 @@ concurrency:
 #
 # ---------------------------------------------------------------------------
 
+# The default for every job: read this repository, nothing else. A job
+# that needs more says so in its own `permissions:` block, which replaces
+# this one for that job rather than adding to it.
+permissions:
+  contents: read
+
 jobs:
   # Does every suite this repository has actually run, on every branch it ships
   # from? Nothing measured that until 2026-09-01, and the answer was no on both
@@ -240,6 +246,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           # Step 4 resolves the trigger's branch names against real refs. A
           # shallow clone has none, and the check would SKIP — which this job
           # reports as a skip, not a pass, but it is better to just have them.
@@ -299,6 +306,8 @@ jobs:
   # fail is a gate that gets skipped when the runner is busy.
   deploy-gates:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
       # out of the Nix store keeps the store's 0555, and nothing can be
@@ -315,6 +324,8 @@ jobs:
         run: chmod -R u+w . 2>/dev/null || true
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -1644,6 +1655,8 @@ jobs:
         run: chmod -R u+w . 2>/dev/null || true
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -1786,6 +1799,8 @@ jobs:
         run: chmod -R u+w . 2>/dev/null || true
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -1942,6 +1957,7 @@ jobs:
 
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           # B4 compares each `ledger@<rev>:` citation against the ledger AS IT
           # STOOD at the revision cited, which it reads out of git history. A
           # shallow clone has none, so B4 fell back to bare revision-currency
@@ -1995,6 +2011,7 @@ jobs:
       - name: Check out the pinned design system
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           repository: metacraft-labs/codetracer-design-system
           ref: ${{ steps.ds.outputs.rev }}
           path: .design-system
@@ -2130,6 +2147,8 @@ jobs:
         run: chmod -R u+w . 2>/dev/null || true
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -2503,6 +2522,8 @@ jobs:
         run: chmod -R u+w . 2>/dev/null || true
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -2610,6 +2631,8 @@ jobs:
         run: chmod -R u+w . 2>/dev/null || true
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -2920,6 +2943,8 @@ jobs:
         run: chmod -R u+w . 2>/dev/null || true
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -3317,6 +3342,8 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -3376,6 +3403,8 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -3474,6 +3503,8 @@ jobs:
         run: chmod -R u+w . 2>/dev/null || true
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -3678,6 +3709,8 @@ jobs:
         run: chmod -R u+w . 2>/dev/null || true
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -3774,6 +3807,8 @@ jobs:
         run: chmod -R u+w . 2>/dev/null || true
 
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
