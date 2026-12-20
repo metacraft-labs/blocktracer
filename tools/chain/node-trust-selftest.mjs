@@ -473,5 +473,15 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
   ok(r('fd00::55 refused') === '<host> refused', 'J7 near miss: fd00::55 is another address, redacted generically');
 }
 
+// ── J8. an IPv4 address glued to a letter is still an address ─────────────────────────────────
+{
+  const { redactNodeRefs: r } = await import('./lib/redact-node-refs.mjs');
+  // 10.0.0.5 is declared (J6)
+  ok(r('dial ip10.0.0.5:8080 x') === 'dial ip<node>:8080 x', `J8 the declared IPv4 after a letter is replaced: ${JSON.stringify(r('dial ip10.0.0.5:8080 x'))}`);
+  ok(r('dial ip10.0.0.6:80 x') === 'dial ip<host> x', `J8 any IPv4 after a letter is redacted generically, port included: ${JSON.stringify(r('dial ip10.0.0.6:80 x'))}`);
+  ok(r('ip10.0.0.50 x') === 'ip<host> x' && r('ip110.0.0.5 x') === 'ip<host> x',
+    'J8 near miss: 10.0.0.50 and 110.0.0.5 after a letter are not the node, and are still redacted');
+}
+
 console.log(`\n${n - failed}/${n} passed`);
 process.exit(failed ? 1 : 0);

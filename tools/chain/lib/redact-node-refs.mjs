@@ -24,7 +24,8 @@ const FILE_EXT = new Set(['ts', 'js', 'mjs', 'cjs', 'nim', 'json', 'wasm', 'cpp'
 const URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s'"<>()[\]{}]+/gi;
 const IPV6_BRACKET_RE = /\[[0-9a-f:.]+\](?::\d+)?/gi;
 const IPV6_BARE_RE = /(?<![\w:.])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,8}(?:\.\d{1,3}){0,3}(?![\w:])/gi;
-const IPV4_RE = /\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g;
+// digits and dots are the only boundaries: an address glued to a letter (`ip10.0.0.5`) is one too
+const IPV4_RE = /(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?!\d|\.\d)/g;
 const HOST_RE = /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,63})\b(?::\d+)?/gi;
 const LABEL_PORT_RE = /(?<![\w.\/@:<-])[a-z][a-z0-9-]{0,62}:\d{2,5}\b(?!\.\d|:\d)/gi;
 const PERCENT_RE = /[^\s'"<>]*%[0-9a-f]{2}[^\s'"<>]*/gi;
@@ -60,13 +61,14 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  *  out of a neighbour and never misses itself:
  *   - IPv6 (any `::` form): no hex digit, `:` or `.` on either side. `fd00::5` is not inside
  *     `fd00::55` or `fd00::5:8` (a different address); a port is written `[fd00::5]:8545`;
- *   - IPv4: no digit or `.digit` on either side; `:port` may follow;
+ *   - IPv4: no digit or `.` before and no digit or `.digit` after (a letter is not a boundary:
+ *     `ip10.0.0.5` holds the node); `:port` may follow;
  *   - a host name (single-label `geth` or an FQDN): no label character or `.label` on either
  *     side; `:port` may follow, and so may a `:` after it (`dial tcp geth:8545: connect`). */
 function literalRe(lit, flags) {
   const e = escapeRe(lit);
   if (lit.includes(':')) return new RegExp(`(?<![0-9a-f:.])${e}(?![0-9a-f:.])`, flags);
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(lit)) return new RegExp(`(?<![\\w.])${e}(?![\\w]|\\.\\d)`, flags);
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(lit)) return new RegExp(`(?<![\\d.])${e}(?!\\d|\\.\\d)`, flags);
   return new RegExp(`(?<![\\w.-])${e}(?![\\w-]|\\.[\\w-])`, flags);
 }
 
