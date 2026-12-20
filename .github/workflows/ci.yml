@@ -1090,7 +1090,7 @@ jobs:
         run: node tools/chain/eth-regen-check-selftest.mjs
 
       - name: Are a Flow transaction's three roles and fee vector published as the chain states them?
-        # 11 assertions, offline and needing only node: the committed block listing and
+        # 13 assertions, offline and needing only node: the committed block listing and
         # transcript under fixtures/chain-inputs/flow-mainnet/ are read off disk. Each
         # arm runs beside its control -- distinct payer, proposer and authorizers against
         # one account in every role, a FeesDeducted event against none -- so a function

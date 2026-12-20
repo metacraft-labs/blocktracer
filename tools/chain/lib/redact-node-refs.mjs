@@ -79,11 +79,14 @@ export function redactNodeRefs(text) {
   let s = String(text ?? '');
   // longest first, so a host is never half-replaced by a registered suffix of it
   for (const lit of [...declared].sort((a, b) => b.length - a.length)) {
-    s = s.replace(new RegExp(escapeRe(lit), 'gi'), '<node>');
+    // at TOKEN BOUNDARIES: not inside a longer host label, address or number, so a node at
+    // 10.0.0.5 leaves 10.0.0.50 and 110.0.0.5 to the generic rules and `node.lan` leaves
+    // `mynode.lan` and `node.lan.example` alone. A port, a path or a closing bracket may follow.
+    s = s.replace(new RegExp(`(?<![\\w.:-])${escapeRe(lit)}(?![\\w-]|\\.[\\w-]|:[0-9a-f]*:)`, 'gi'), '<node>');
   }
   s = s.replace(PERCENT_RE, (tok) => {
     const dec = decodePercent(decodePercent(tok));
-    return redactPlain(dec) !== dec || [...declared].some((l) => dec.toLowerCase().includes(l)) ? '<url>' : tok;
+    return redactPlain(dec) !== dec || [...declared].some((l) => new RegExp(`(?<![\\w.:-])${escapeRe(l)}(?![\\w-]|\\.[\\w-])`, 'i').test(dec)) ? '<url>' : tok;
   });
   return redactPlain(s);
 }

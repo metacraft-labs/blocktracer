@@ -64,7 +64,7 @@ import {
 import {
   RECORDER, PRESTATE_STRATEGY, POSITION_LANGUAGE, POSITION_STREAM_SCHEMA,
   CALLTRACE_STREAM_SCHEMA, INSTRUCTION_SET, VERIFICATION, costVectorForRow, executionsForRow,
-  reachReasonFor, rolesForRow,
+  reachReasonFor, publishedFloorProbe, rolesForRow,
 } from './lib/flow-producer-facts.mjs';
 
 const run = promisify(execFile);
@@ -335,7 +335,7 @@ async function main() {
       tool: HERE,
       runtimeCommit: recorderCommit,
       replayEngine: [...recordings.values()][0].verdict.flowGoVersion,
-      floorProbe: floor,
+      floorProbe: publishedFloorProbe(floor), // the node it asked is not published (§4.9)
       containerVersion: [...recordings.values()][0].c.version,
       containerFlags: [...recordings.values()][0].c.flags,
     },

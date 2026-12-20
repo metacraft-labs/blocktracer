@@ -23,16 +23,39 @@ export const EXEMPT = Object.freeze([
 ]);
 const OPENERS = /\bprovenance\s*[:=]\s*\{|\bprovenance(?:\??\.\w+)+\.push\(\s*\{/g;
 
-/** The source with comments and string/template contents replaced by spaces (positions kept). */
+/** The source with comments, string/template contents and REGEX LITERALS replaced by spaces
+ *  (positions kept). A regex literal is recognised where an expression may start (after an
+ *  operator, an opening bracket, a comma or semicolon, or `return` / `typeof` / …): without
+ *  that, a quote inside `/(['"])/` opened a phantom string that blanked the rest of the file. */
 function blank(src) {
   let out = '', i = 0;
+  const regexMayStart = () => {
+    let j = out.length - 1;
+    while (j >= 0 && /\s/.test(out[j])) j--;
+    if (j < 0) return true;
+    if (/[(,=:[!&|?{};+\-*%<>~^]/.test(out[j])) return true;
+    const word = /([A-Za-z_$][\w$]*)$/.exec(out.slice(0, j + 1));
+    return !!word && ['return', 'typeof', 'case', 'do', 'else', 'in', 'of', 'new', 'delete', 'void', 'throw', 'yield', 'await'].includes(word[1]);
+  };
+  const keep = (ch) => (ch === '\n' ? '\n' : ' ');
   while (i < src.length) {
     const c = src[i], d = src[i + 1];
     if (c === '/' && d === '/') { while (i < src.length && src[i] !== '\n') { out += ' '; i++; } continue; }
-    if (c === '/' && d === '*') { while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) { out += src[i] === '\n' ? '\n' : ' '; i++; } out += '  '; i += 2; continue; }
+    if (c === '/' && d === '*') { while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) { out += keep(src[i]); i++; } out += '  '; i += 2; continue; }
+    if (c === '/' && regexMayStart()) {
+      out += '/'; i++;
+      let inClass = false;
+      while (i < src.length && src[i] !== '\n' && (inClass || src[i] !== '/')) {
+        if (src[i] === '\\') { out += '  '; i += 2; continue; }
+        if (src[i] === '[') inClass = true; else if (src[i] === ']') inClass = false;
+        out += ' '; i++;
+      }
+      if (src[i] === '/') { out += '/'; i++; }
+      continue;
+    }
     if (c === "'" || c === '"' || c === '`') {
       out += c; i++;
-      while (i < src.length && src[i] !== c) { if (src[i] === '\\') { out += '  '; i += 2; continue; } out += src[i] === '\n' ? '\n' : ' '; i++; }
+      while (i < src.length && src[i] !== c) { if (src[i] === '\\') { out += '  '; i += 2; continue; } out += keep(src[i]); i++; }
       out += c; i++; continue;
     }
     out += c; i++;
@@ -193,5 +216,44 @@ export function provenanceValueProblems(snapshot) {
       && !EXEMPT_VALUE_PATHS.some((e) => e.chain.test(chain) && e.path.test(path) && e.allows(v))) out.push(path);
   };
   walk(snapshot?.provenance, 'provenance');
+  return out;
+}
+
+// ── which tools WRITE a snapshot ─────────────────────────────────────────────────────────────
+// A tool is a CANDIDATE writer when its code (comments removed) names `snapshot.json` or the
+// snapshot format (lib/snapshot-format.mjs, SNAPSHOT_FORMAT, assertWritableSnapshot) AND it
+// writes, renames or copies any file (fs.writeFile*, appendFile*, rename*, copyFile*, cpSync,
+// createWriteStream, or a writeJson / atomic-write helper). Every candidate calls
+// assertPublishableProvenance, unless it is listed here with the reason it never writes a
+// snapshot.
+export const NOT_SNAPSHOT_WRITERS = Object.freeze({
+  'capture-eth-range.mjs': 'writes its run log and done marker; reads snapshots only',
+  'chain-health.mjs': 'writes its health report (--out); reads snapshots only',
+  'derive-calltrace.mjs': 'writes <snapshot>/calltrace/<tx>.json sidecars, which carry no provenance',
+  'derive-instructions.mjs': 'writes <snapshot>/instructions/<tx>.json sidecars, which carry no provenance',
+  'derive-positions.mjs': 'writes <snapshot>/positions/<tx>.json sidecars, which carry no provenance',
+  'eth-yield-reading.mjs': 'writes its yield reading (--out); reads snapshots only',
+  'sui-yield-reading.mjs': 'writes its yield reading (--out); reads snapshots only',
+  'lib/redecided-set.mjs': 'writes a re-decided set\'s SEALED.json; never a snapshot',
+  'make-readable-container.mjs': 'writes a container (.ct); reads snapshots only',
+  'resolve-frozen-artifacts.mjs': 'writes source sidecars and artifact-resolution.json, whose literals the static scan reads',
+  'produce-eth-snapshot-control.mjs': 'a CHECKER\'s control: writes mutated copies into its own temporary work directory, never a published tree',
+});
+const WRITE_CALL = /\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|renameSync|rename|copyFile(?:Sync)?|cpSync|writeJson|writeFileAtomic|atomicWrite\w*|createWriteStream)\s*\(/;
+const SNAPSHOT_SIGNAL = /snapshot\.json|snapshot-format\.mjs|\bSNAPSHOT_FORMAT\b|\bassertWritableSnapshot\b/;
+
+/** Candidate snapshot writers that do not call the gate and are not listed: [{file}] (relative). */
+export function ungatedSnapshotWriters(dir) {
+  const out = [];
+  for (const f of producerFiles(dir)) {
+    const rel = f.slice(dir.length + 1);
+    if (rel === 'lib/publishable.mjs' || rel === 'lib/snapshot-format.mjs') continue;
+    const code = blank(readFileSync(f, 'utf8')).replace(/(['"`])\s*\1/g, '');
+    const src = readFileSync(f, 'utf8');
+    const named = SNAPSHOT_SIGNAL.test(src.split('\n').filter((l) => !/^\s*(\/\/|\*)/.test(l)).join('\n'));
+    if (!named || !WRITE_CALL.test(code)) continue;
+    if (/assertPublishableProvenance\(/.test(code) || Object.hasOwn(NOT_SNAPSHOT_WRITERS, rel)) continue;
+    out.push(rel);
+  }
   return out;
 }

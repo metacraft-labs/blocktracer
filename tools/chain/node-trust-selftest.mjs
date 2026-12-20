@@ -307,6 +307,9 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
     ['provenance: { endpointControl: { http: 1 }, rollupAddress: 3 }', 'a measurement and a contract address'],
     ["// snap.provenance.endpoint = u\nconst s = 'snap.provenance.url = u';", 'an assignment inside a comment or a string'],
   ]) ok(t(src) === '', `K2 control: not reported: ${what}`);
+  // a quote inside a REGEX LITERAL must not open a phantom string that hides the code after it
+  ok(t("const q = /(['\"`])\\s*\\1/g; const r = a / b / c;\nsnap.provenance.endpoint = u;") === 'provenance.endpoint',
+    'K3 a regex literal holding quotes, and division, do not hide a later assignment');
 }
 
 // ── L. the WRITE-TIME gate: a snapshot is refused before it reaches disk ─────────────────────
@@ -402,6 +405,52 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
   const so = (u) => vp({ provenance: { chain: 'solana-mainnet', accountProviders: [u] } }).length;
   ok(so('https://api.mainnet-beta.solana.com') === 0 && so('https://evil.example.org') === 1,
     'N3 a Solana attribution must be a source the committed terms table lists');
+}
+
+// ── J6. the declared node is replaced at TOKEN BOUNDARIES, never inside a neighbour ────────────
+{
+  const { registerNodeRef, redactNodeRefs: r } = await import('./lib/redact-node-refs.mjs');
+  registerNodeRef('http://10.0.0.5:8080'); registerNodeRef('https://node.lan'); registerNodeRef('https://[fd00::5]:8545');
+  for (const [t, want] of [
+    ['peer 10.0.0.5:8080 reset', 'peer <node>:8080 reset'],
+    ['at 10.0.0.5.', 'at <node>.'],
+    ['GET http://10.0.0.5/rpc', 'GET http://<node>/rpc'],
+    ['node.lan:443 said no', '<node>:443 said no'],
+    ['[fd00::5]:8545 closed', '[<node>]:8545 closed'],
+  ]) ok(r(t) === want, `J6 the declared node itself is replaced: ${JSON.stringify(t)} -> ${JSON.stringify(r(t))}`);
+  for (const t of ['peer 10.0.0.50 reset', 'peer 110.0.0.5 reset', 'mynode.lan said', 'node.lan.example said',
+    'sub.node.lan said', 'fd00::50 closed', 'GET https://10.0.0.55/rpc']) {
+    const got = r(t);
+    ok(!got.includes('<node>') && !/<node>\w|\w<node>/.test(got), `J6 a NEIGHBOUR is not cut by the literal: ${JSON.stringify(t)} -> ${JSON.stringify(got)}`);
+    ok(got !== t && !/\d+\.\d+\.\d+\.\d+|\.lan\b|fd00/.test(got), `J6 ...and the generic rules still redact it: ${JSON.stringify(got)}`);
+  }
+}
+
+// ── L6. EVERY snapshot writer is found: any tool naming a snapshot that writes any file ─────────
+{
+  const { ungatedSnapshotWriters, NOT_SNAPSHOT_WRITERS } = await import('./lib/provenance-scan.mjs');
+  const { mkdtempSync: mk, mkdirSync: md, writeFileSync: wf, rmSync: rm, existsSync: ex } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  ok(ungatedSnapshotWriters(HERE).length === 0, `L6 no tool that names a snapshot and writes a file is ungated: ${ungatedSnapshotWriters(HERE).join(', ')}`);
+  ok(Object.keys(NOT_SNAPSHOT_WRITERS).every((f) => ex(join(HERE, f))), 'L6 every listed non-writer exists (the list cannot outlive its files)');
+  const found = (files) => {
+    const d = mk(join(tmpdir(), 'writers-'));
+    md(join(d, 'lib'));
+    for (const [f, src] of Object.entries(files)) wf(join(d, f), src);
+    const got = ungatedSnapshotWriters(d).join(' ');
+    rm(d, { recursive: true, force: true });
+    return got;
+  };
+  for (const [src, what] of [
+    ["const p = join(dir, 'snapshot.json'); fs.writeFileSync(p, JSON.stringify(doc));", 'writeFileSync of any variable'],
+    ["await rename(tmp, join(d, 'snapshot.json'));", 'a rename into place'],
+    ["copyFileSync(a, `${d}/snapshot.json`);", 'a copy'],
+    ["import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs'; writeFileSync(argv[0], text);", 'a path from argv, named only by the format'],
+    ["writeFileAtomic(join(d, 'snapshot.json'), body);", 'an atomic-write helper'],
+  ]) ok(found({ 'x.mjs': src }) === 'x.mjs', `L6 found as a writer: ${what}`);
+  ok(found({ 'x.mjs': "// writes snapshot.json\nwriteFileSync(join(d, 'report.json'), t);" }) === '', 'L6 control: snapshot.json only in a comment');
+  ok(found({ 'x.mjs': "const s = readFileSync(join(d, 'snapshot.json'));" }) === '', 'L6 control: a reader that writes nothing');
+  ok(found({ 'x.mjs': "assertPublishableProvenance(doc, 'x'); writeFileSync(join(d, 'snapshot.json'), t);" }) === '', 'L6 control: a gated writer');
 }
 
 console.log(`\n${n - failed}/${n} passed`);
