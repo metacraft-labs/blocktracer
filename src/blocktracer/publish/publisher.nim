@@ -453,6 +453,21 @@ proc unrecordedTracedRows*(treeDir, chain: string, limit = 5): seq[string] =
       result.add path.relativePath(treeDir)
       if result.len >= limit: return
 
+proc traceSchemaConflict*(stored, tree: JsonNode, chain: string): string =
+  ## R6. "" when `tree`'s row for `chain` addresses its traces under the stored
+  ## row's `traceSchema` (or either side states none); otherwise the refusal,
+  ## naming both.
+  let s = stored{"chains"}{chain}{"traceSchema"}.getStr
+  let t = tree{"chains"}{chain}{"traceSchema"}.getStr
+  if s.len == 0 or t.len == 0 or s == t: return ""
+  "R6: chain '" & chain & "' is registered with traceSchema '" & s & "' and this " &
+    "tree addresses its traces under '" & t & "'. Pages and clients derive every " &
+    "trace address from the registered schema, so these containers would be " &
+    "published where nothing looks for them, and a merge would strand every trace " &
+    "already published under '" & s & "'. Label the producer from its containers' " &
+    "own header (the schema the bytes are), or move the chain to the new schema " &
+    "deliberately, with its published traces."
+
 proc mergeRegistryRows*(stored, tree: JsonNode, chains: seq[string],
                         allowNewChain: bool,
                         unrecorded: proc (chain: string): seq[string]): JsonNode =
@@ -780,6 +795,23 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   result.listedPrefixes = listingPrefixes(probe)
   let stored = listScoped(store, result.listedPrefixes)
   let regRel = if opts.mergeRegistry: treeRegistryRel(treeDir) else: ""
+
+  # ── R6: THE TRACE SCHEMA A TRACE IS ADDRESSED UNDER IS THE STORED ROW'S ────
+  #
+  # A trace's address (`/t/**`) is derived from the chain's `traceSchema`, and a
+  # page or client derives it from the STORED registry row, not from the tree that
+  # uploaded the trace. A tree whose traces were addressed under another schema
+  # publishes every container where nothing looks for it — the published Aztec
+  # generations did exactly that (`ctfs/v4` containers, a `ctfs/v6` row) and every
+  # trace link answered 404. Refused whether or not this publish merges: a merge
+  # would move the row and strand every trace already published under the old one.
+  block:
+    let treeReg = treeRegistryRel(treeDir)
+    if treeReg.len > 0 and keys.anyIt(it.startsWith("t/")):
+      let (data, outcome) = store.fetch(treeReg)
+      if outcome == foFound:
+        let why = traceSchemaConflict(parseJson(data), parseJson(readFile(treeDir / treeReg)), chain)
+        if why.len > 0: raise newException(PublishError, why)
 
   # ── IS THIS STORE'S ETag AN MD5 OF THE OBJECT? ────────────────────────────
   #
