@@ -35,12 +35,14 @@
 //     paths, /build and /nix/var); a missing or malformed file refuses the run. A
 //     finding names the pattern and where the text is, never the text.
 //  3a. UPSTREAM PATHS. The one exception is data too, read from
-//     `tools/chain/private-path-allowlist.json`: exact path prefixes a pinned
+//     `tools/chain/private-path-allowlist.json`: the exact paths a pinned
 //     third-party release carries in its own debug information. A text is excused
-//     only when it is an entry of a container's source-path table, starts with an
-//     allowed prefix, and the trace's served transaction facts resolve a class to
-//     that pinned release (`upstreamExcuse` below; the file's `_comment` states
-//     every condition). A missing or malformed file refuses the run.
+//     only when it is an entry of a container's source-path table, EQUALS a listed
+//     path byte for byte, and the trace's served transaction facts resolve a class
+//     to that pinned release with no other contract positioned
+//     (`upstreamExcuse`/`replayExcuse` below; the file's `_comment` states every
+//     condition). The excuse is per path: every other text of the same table is
+//     judged. A missing or malformed file refuses the run.
 //  4. UNCHANGED TRACES (N7). A trace directory both trees hold carries
 //     byte-identical `positions.json`, `calltrace.json` and `instructions.json`:
 //     an unchanged trace address means unchanged objects.
@@ -53,10 +55,24 @@
 //     its facts withhold source — `native.replay.sourceWithheld` set, or any
 //     `native.replay.artifacts[].bindingRefusal` set — then in the same tree no
 //     trace of that tx (its manifest's `chain` and `tx`) names a source bundle,
-//     serves positions or claims source level, the facts claim no source level,
-//     no refused class's `src/<chain>/<class>/current.json` names a bundle, and none
-//     of those objects carries `debug_symbols` or `file_map`. A `bindingRefusal`
-//     without `sourceWithheld` fails on its own: the two must agree.
+//     serves positions or claims source level; its own container holds no source
+//     path, no source-level function name and no source view, and its
+//     `calltrace.json` and `instructions.json` place nothing in source; the facts
+//     claim no source level, no refused class's `src/<chain>/<class>/current.json`
+//     names a bundle, and none of those objects carries `debug_symbols` or
+//     `file_map`. A `bindingRefusal` without `sourceWithheld` fails on its own: the
+//     two must agree.
+//  6a. EVERY TRACE AND EVERY FACTS OBJECT IS WHERE IT IS KEYED
+//     (`traceManifestCheck`, `txFactsLayoutCheck`). Every trace directory `t/**`
+//     holds a `manifest.json` stating its `chain` and `tx`, so no trace escapes the
+//     per-transaction checks; every facts object is named by its tx's key form and
+//     sits in the shard that tx derives (the chain's declared transaction encoding
+//     over `identifier-encodings.json`, the rule `contract/shards.nim` writes by).
+//     A tx is compared in its key form throughout (hex: case-insensitively).
+//  7. NO PRIVATE PATH IN THE FACTS (`factsPrivatePathCheck`). Every string of every
+//     served facts object, at any depth, is matched against the patterns; only a
+//     listed path under the pinned, resolved class's `native.replay.artifacts[i].sources`
+//     is excused.
 //
 // THE EXTENSION POINT. Further per-class judgements belong in `CONTAINER_CHECKS`
 // below (one entry per judgement over a decoded container) and `PER_CLASS_CHECKS`
@@ -85,12 +101,25 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 export const PROGRESS_EVERY = 50000;
 export const UNCHANGED_TRACE_FILES = ['positions.json', 'calltrace.json', 'instructions.json'];
 const CTFS_MAGIC = Buffer.from([0xc0, 0xde, 0x72, 0xac, 0xe2]);
-const HELPER_SOURCES = ['served_trees_scan.nim', 'served_trees_decode.nim'];
+/**
+ * The helper's sources, relative to this directory: its own two, and the shared
+ * derivation of where a transaction is keyed (`shards.nim`, `identifier_encoding.nim`
+ * and the table the latter reads at compile time), which it imports rather than this
+ * module restating.
+ */
+const HELPER_SOURCES = ['served_trees_scan.nim', 'served_trees_decode.nim',
+  '../../src/blocktracer/contract/shards.nim', '../../src/blocktracer/contract/identifier_encoding.nim',
+  'identifier-encodings.json'];
 const JOBS_PER_BATCH = 2000;
 export const PATTERNS_FILE = join(HERE, 'private-path-patterns.json');
 export const PATTERNS_FORMAT = 'blocktracer/private-path-patterns@1';
 export const ALLOWLIST_FILE = join(HERE, 'private-path-allowlist.json');
-export const ALLOWLIST_FORMAT = 'blocktracer/private-path-allowlist@1';
+export const ALLOWLIST_FORMAT = 'blocktracer/private-path-allowlist@2';
+/**
+ * The verdict shape this module caches. Part of the checker version, so a verdict
+ * cached in an older shape (without `display`) is never reused.
+ */
+const VERDICT_SHAPE = 'verdict/2';
 /** The decoder's section for a source-path-table entry (`at` = "paths: path #N"). */
 const PATH_TABLE_SECTION = 'paths';
 /** The member that stores the source-path table's texts. */
@@ -171,13 +200,16 @@ export function loadAllowlist(file = ALLOWLIST_FILE) {
     if (!str(e.name)) return { why: `${at} has no name` };
     if (names.has(e.name)) return { why: `${at} repeats the name ${e.name}` };
     names.add(e.name);
-    if (!Array.isArray(e.prefixes) || e.prefixes.length === 0) return { why: `${at} (${e.name}) lists no prefixes` };
-    for (const p of e.prefixes) {
-      // Absolute, at least two segments deep, and ending at a segment boundary, so
-      // a startsWith comparison cannot excuse a path that only extends a segment.
-      if (typeof p !== 'string' || !/^\/[^/\0]+\/[^/\0]+\/(?:[^/\0]+\/)*$/.test(p)) {
-        return { why: `${at} (${e.name}) has the prefix ${JSON.stringify(p)}, which is not an absolute path of two or more segments ending in /` };
-      }
+    if (e.prefixes !== undefined) {
+      return { why: `${at} (${e.name}) lists prefixes: format @2 excuses exact paths only (\`paths\`)` };
+    }
+    if (!Array.isArray(e.paths) || e.paths.length === 0) return { why: `${at} (${e.name}) lists no paths` };
+    const seen = new Set();
+    for (const p of e.paths) {
+      const bad = unlistablePath(p);
+      if (bad) return { why: `${at} (${e.name}) has the path ${JSON.stringify(p)}, which ${bad}` };
+      if (seen.has(p)) return { why: `${at} (${e.name}) repeats the path ${JSON.stringify(p)}` };
+      seen.add(p);
     }
     const r = e.release;
     if (!r || !str(r.package) || !str(r.version) || typeof r.tarball !== 'string' || !r.tarball.startsWith('https://')
@@ -189,23 +221,89 @@ export function loadAllowlist(file = ALLOWLIST_FILE) {
     if (!c || typeof c.contractClassId !== 'string' || !/^0x[0-9a-f]{64}$/.test(c.contractClassId) || !str(c.origin)) {
       return { why: `${at} (${e.name}) names no class by contractClassId (0x and 64 lower-case hex digits) and origin` };
     }
-    entries.push({ name: e.name, prefixes: [...e.prefixes], contractClassId: c.contractClassId, origin: c.origin });
+    entries.push({ name: e.name, paths: new Set(e.paths), contractClassId: c.contractClassId, origin: c.origin });
   }
   return { entries, digest: createHash('sha256').update(bytes).digest('hex') };
 }
 
 /**
- * The allow-list entry that could excuse `text` as a source-path-table entry: the
- * text STARTS with one of the entry's prefixes and what follows the prefix matches
- * no private-path pattern. `null` when none does.
+ * Why `p` cannot be an allow-listed path, or ''. A listed path is compared byte for
+ * byte, so it must be the one spelling of a file: absolute, no `.` or `..` segment,
+ * no empty segment, no trailing `/`, no backslash, no percent-escape, no control
+ * character. A spelling that could be read as another path is refused rather than
+ * normalised, so the list never names a file other than the one it shows.
  */
-export function allowEntryFor(text, allow, patterns) {
+export function unlistablePath(p) {
+  if (typeof p !== 'string' || p === '') return 'is not a non-empty string';
+  if (!p.startsWith('/')) return 'is not absolute';
+  if (p.endsWith('/')) return 'ends in / (a directory, not a file)';
+  if (p.includes('//')) return 'holds an empty segment (//)';
+  if (p.includes('\\')) return 'holds a backslash';
+  if (p.includes('%')) return 'holds a percent sign (an escape could spell another path)';
+  if (/[\x00-\x1f\x7f]/.test(p)) return 'holds a control character';
+  if (p.split('/').some((s) => s === '.' || s === '..')) return 'holds a . or .. segment';
+  return '';
+}
+
+/**
+ * The allow-list entry that could excuse `text` as a source-path-table entry: the
+ * text EQUALS, byte for byte, one of the entry's listed paths. `null` when none does.
+ */
+export function allowEntryFor(text, allow) {
   for (const e of allow?.entries ?? []) {
-    for (const prefix of e.prefixes) {
-      if (text.startsWith(prefix) && !patterns.some((p) => p.re.test(text.slice(prefix.length)))) return e.name;
-    }
+    if (e.paths.has(text)) return e.name;
   }
   return null;
+}
+
+/**
+ * Each tree's client-registry rows by chain (`chains[<chain>]` of its newest
+ * `registry/chains.v*.json`); a tree with no registry is read with the upload's.
+ * Returns `rowOf(label, chain)` -> the row, or `undefined` for a chain neither
+ * registry lists. The rows are handed to the helper whole: how a row declares its
+ * identifiers is the shared derivation's to read (`parseChainIdentifierEncoding`).
+ */
+export function treeRegistryRows(roots) {
+  const byLabel = new Map();
+  for (const [label, root] of roots) {
+    const reg = registryChains(root);
+    if (reg.why) continue;
+    byLabel.set(label, readJsonObject(join(root, reg.rel)).json.chains);
+  }
+  return (label, chain) => {
+    const own = byLabel.get(label) ?? byLabel.get('upload');
+    return own && Object.hasOwn(own, chain) ? own[chain] : undefined;
+  };
+}
+
+/**
+ * Where the producers key each `(label, chain, tx)` of `wanted`: the helper's
+ * `--tx-keys` answer through the shared derivation (`txFactsPath`), as a Map `label\0chain\0tx` -> `{ok, key, factsPath}` or
+ * `{ok: false, why}`. A tx whose chain no registry lists is answered `ok: false`
+ * here, never keyed by a default.
+ */
+export function txKeys({ helper, wanted, rowOf, tmpDir }) {
+  const out = new Map();
+  const jobs = [];
+  for (const [k, { label, chain, tx }] of wanted) {
+    const row = rowOf(label, chain);
+    if (row === undefined) { out.set(k, { ok: false, why: 'no client registry lists the chain, so its transaction encoding is unknown' }); continue; }
+    jobs.push({ id: k, chain, row, tx });
+  }
+  if (jobs.length === 0) return out;
+  mkdirSync(tmpDir, { recursive: true });
+  const file = join(tmpDir, 'tx-keys.jsonl');
+  writeFileSync(file, jobs.map((j) => JSON.stringify(j)).join('\n') + '\n');
+  const r = spawnSync(helper, ['--tx-keys', file], { encoding: 'utf8', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'inherit'] });
+  rmSync(file, { force: true });
+  for (const line of (r.stdout ?? '').split('\n')) {
+    if (!line.trim()) continue;
+    try { const j = JSON.parse(line); out.set(j.id, j); } catch { /* below */ }
+  }
+  for (const j of jobs) {
+    if (!out.has(j.id)) out.set(j.id, { ok: false, why: `the key derivation returned no answer for it (exit ${r.status})` });
+  }
+  return out;
 }
 
 /**
@@ -230,7 +328,7 @@ export function privatePathCheck(decoded, { patterns, allow }) {
     if (!p) continue;
     const what = `${t.at} holds a private-path-shaped text (pattern ${p.name})`;
     const section = t.at.split(':')[0];
-    const entry = section === PATH_TABLE_SECTION ? allowEntryFor(t.text, allow, patterns) : null;
+    const entry = section === PATH_TABLE_SECTION ? allowEntryFor(t.text, allow) : null;
     if (entry) {
       excusable.set(t.text, entry);
       out.push({ check: 'private-path', what, excuse: [entry] });
@@ -271,20 +369,85 @@ export function privatePathCheck(decoded, { patterns, allow }) {
 function factsKey(label, chain, tx) { return `${label}\0${chain}\0${tx}`; }
 
 /**
+ * Why the served facts `replay` (`native.replay` of `factsRel`) cannot carry an
+ * upstream excuse for the allow-list entries `es`, or ''. FAIL-CLOSED: every field
+ * read here must be present and equal to what the entries state.
+ *
+ *  - `native.replay.artifacts[]` is a non-empty array of objects, each naming an
+ *    `address`; no two entries name one address, and no two name one
+ *    `contractClassId` (a duplicate makes "the" class of an address ambiguous);
+ *  - for each entry: an artifact whose `contractClassId` equals the entry's, every
+ *    such artifact `resolved: true` with an equal `origin`;
+ *  - `native.replay.contractRungs[]` is an array of objects naming an `address`, no
+ *    two naming one address; EVERY rung whose address is not an artifact of an
+ *    entry's class states `positioned: 0`, whether or not its contract is in
+ *    `artifacts[]` (a contract that ran with positioned steps and is missing from
+ *    `artifacts[]` is not excused by its absence); and every other artifact has
+ *    such a rung. So no contract but the pinned one contributed a source position,
+ *    and no path-table entry can be another contract's.
+ */
+export function replayExcuse(replay, factsRel, es) {
+  const arts = replay?.artifacts;
+  if (!Array.isArray(arts) || arts.length === 0) return `${factsRel} carries no native.replay.artifacts[]`;
+  const byAddr = new Map();
+  const byClass = new Map();
+  for (const [i, a] of arts.entries()) {
+    if (!a || typeof a !== 'object' || typeof a.address !== 'string' || !a.address) {
+      return `${factsRel} native.replay.artifacts[${i}] names no address`;
+    }
+    const ak = a.address.toLowerCase();
+    if (byAddr.has(ak)) return `${factsRel} native.replay.artifacts[${byAddr.get(ak)}] and [${i}] name one address`;
+    byAddr.set(ak, i);
+    if (typeof a.contractClassId === 'string' && a.contractClassId) {
+      const ck = a.contractClassId.toLowerCase();
+      if (byClass.has(ck)) return `${factsRel} native.replay.artifacts[${byClass.get(ck)}] and [${i}] name one contractClassId`;
+      byClass.set(ck, i);
+    }
+  }
+  const pinnedAt = new Set();
+  for (const e of es) {
+    const mine = arts.flatMap((a, i) => (a.contractClassId === e.contractClassId ? [i] : []));
+    if (mine.length === 0) return `${factsRel} names no native.replay.artifacts[].contractClassId equal to the entry's class`;
+    if (!mine.every((i) => arts[i].resolved === true && arts[i].origin === e.origin)) {
+      return `${factsRel} does not resolve that class (resolved: true) to the entry's origin`;
+    }
+    for (const i of mine) pinnedAt.add(i);
+  }
+  const rungs = replay.contractRungs;
+  if (!Array.isArray(rungs)) return `${factsRel} carries no native.replay.contractRungs[]`;
+  const rungAt = new Map();
+  for (const [j, r] of rungs.entries()) {
+    if (!r || typeof r !== 'object' || typeof r.address !== 'string' || !r.address) {
+      return `${factsRel} native.replay.contractRungs[${j}] names no address`;
+    }
+    const rk = r.address.toLowerCase();
+    if (rungAt.has(rk)) return `${factsRel} native.replay.contractRungs[${rungAt.get(rk)}] and [${j}] name one address`;
+    rungAt.set(rk, j);
+    const i = byAddr.get(rk);
+    if (i !== undefined && pinnedAt.has(i)) continue;
+    if (r.positioned !== 0) {
+      return `${factsRel} native.replay.contractRungs[${j}] does not state positioned: 0 for a contract that is not `
+        + (i === undefined ? 'in native.replay.artifacts[]' : 'of the pinned class');
+    }
+  }
+  for (const [i, a] of arts.entries()) {
+    if (pinnedAt.has(i)) continue;
+    if (!rungAt.has(a.address.toLowerCase())) {
+      return `${factsRel} carries another class (native.replay.artifacts[${i}]) with no native.replay.contractRungs[] entry stating positioned: 0`;
+    }
+  }
+  return '';
+}
+
+/**
  * Whether the allow-list entries `names` excuse a finding in the container `rel`
  * of the tree `root` (labelled `label`): '' when they do, else why not. FAIL-CLOSED:
- * every field read here must be present and equal to what the entry states.
- *
- *  - the trace's `manifest.json` names this container and states `chain` and `tx`;
- *  - exactly one served facts object `d/<chain>/tx/<shard>/<tx>.json` in the same
- *    tree, which parses;
- *  - its `native.replay.artifacts[]` holds an entry whose `contractClassId` equals
- *    the allow-list entry's, with `resolved: true` and an equal `origin`;
- *  - every other `native.replay.artifacts[]` entry has a `native.replay.contractRungs[]`
- *    entry for its `address` stating `positioned: 0`: no other class of the
- *    transaction contributed a source position, so no path-table entry is its.
+ * the trace's `manifest.json` names this container and states `chain` and `tx`; the
+ * tree serves exactly one facts object for that tx (`d/<chain>/tx/<shard>/<tx>.json`,
+ * matched by the chain's key form of the tx), which parses; and `replayExcuse`
+ * finds nothing against its `native.replay`.
  */
-export function upstreamExcuse({ root, label, rel, names, allow, facts }) {
+export function upstreamExcuse({ root, label, rel, names, allow, facts, ids }) {
   const m = readJsonObject(join(root, dirname(rel), 'manifest.json'));
   if (!m.ok) return `the trace's manifest.json ${m.why}`;
   const declared = m.json.container;
@@ -293,33 +456,17 @@ export function upstreamExcuse({ root, label, rel, names, allow, facts }) {
   }
   const { chain, tx } = m.json;
   if (typeof chain !== 'string' || !chain || typeof tx !== 'string' || !tx) return 'the trace\'s manifest.json states no chain and tx';
-  const found = facts.get(factsKey(label, chain, tx)) ?? facts.get(factsKey(label, chain, tx.toLowerCase())) ?? [];
+  const found = facts.get(factsKey(label, chain, ids.txKey(label, chain, tx))) ?? [];
   if (found.length !== 1) return `the tree serves ${found.length} transaction facts object(s) for the trace's tx, not one`;
   const f = readJsonObject(join(root, found[0]));
   if (!f.ok) return `${found[0]} ${f.why}`;
-  const replay = f.json.native?.replay;
-  const arts = replay?.artifacts;
-  if (!Array.isArray(arts) || arts.length === 0) return `${found[0]} carries no native.replay.artifacts[]`;
+  const es = [];
   for (const name of names) {
     const e = allow.entries.find((x) => x.name === name);
     if (!e) return `the allow-list has no entry ${name}`;
-    const mine = arts.filter((a) => a && typeof a === 'object' && a.contractClassId === e.contractClassId);
-    if (mine.length === 0) return `${found[0]} names no native.replay.artifacts[].contractClassId equal to the entry's class`;
-    if (!mine.every((a) => a.resolved === true && a.origin === e.origin)) {
-      return `${found[0]} does not resolve that class (resolved: true) to the entry's origin`;
-    }
-    const others = arts.filter((a) => !(a && typeof a === 'object' && a.contractClassId === e.contractClassId));
-    if (others.length === 0) continue;
-    const rungs = replay.contractRungs;
-    if (!Array.isArray(rungs)) return `${found[0]} carries other classes and no native.replay.contractRungs[]`;
-    for (const o of others) {
-      const rung = o && typeof o.address === 'string' ? rungs.find((r) => r && r.address === o.address) : null;
-      if (!rung || rung.positioned !== 0) {
-        return `${found[0]} carries another class whose native.replay.contractRungs[] entry does not state positioned: 0`;
-      }
-    }
+    es.push(e);
   }
-  return '';
+  return replayExcuse(f.json.native?.replay, found[0], es);
 }
 
 /**
@@ -346,6 +493,86 @@ function deepKey(json, keys, at = '') {
 const DEBUG_KEYS = ['debug_symbols', 'file_map'];
 
 /**
+ * The function names an instruction-level recording carries and nothing else: the
+ * trace writer's synthetic `<toplevel>` and the AVM's own frames, one per enqueued
+ * call (`enqueued-call-<n>`) and one per nested call context (`context<n>`) — the
+ * frames `tools/chain/derive-calltrace.mjs` and `fold_rules.mjs` describe as having
+ * no source path. Any other name is a source-level function name.
+ */
+export const REGISTER_FRAME = /^(?:<toplevel>|enqueued-call-\d+|context\d+)$/;
+/**
+ * The one path an instruction-level recording's path table holds: the transaction's
+ * own bytecode pseudo-file, `/<family>/<tx>.avm` (`derive-instructions.mjs` publishes
+ * it as `instructions.json`'s `path`). Its tx must be the trace's own.
+ */
+const INSTRUCTION_PATH = /^\/[A-Za-z0-9_-]+\/(0x[0-9A-Fa-f]+)\.avm$/;
+/**
+ * Keys that place a step or a frame in source. In a withheld transaction's
+ * `calltrace.json` and `instructions.json` any of them carrying a value other than
+ * `null` fails (the instruction listing's own top-level `path` excepted, which must
+ * be the instruction path).
+ */
+const SOURCE_KEYS = ['path', 'paths', 'line', 'lines', 'column', 'file', 'files', 'source', 'sources',
+  'sourceView', 'sourceViews', 'srcview', 'srcviews', 'sourceText'];
+
+/** Every key path at which `json` carries one of `keys` with a non-null value. */
+function deepKeysSet(json, keys, at = '', out = []) {
+  if (!json || typeof json !== 'object') return out;
+  for (const [k, v] of Object.entries(json)) {
+    const here = Array.isArray(json) ? `${at}[${k}]` : (at ? `${at}.${k}` : k);
+    if (!Array.isArray(json) && keys.includes(k) && v !== null && v !== undefined) out.push(here);
+    deepKeysSet(v, keys, here, out);
+  }
+  return out;
+}
+
+/**
+ * A trace directory's manifest is how its container is tied to a chain and a
+ * transaction: every one of the checks above that reads served facts for a trace
+ * reads them through it. So every trace directory `t/**` in either tree must hold a
+ * `manifest.json` that parses and states a non-empty `chain` and `tx`; a trace that
+ * states neither would escape every per-transaction judgement.
+ */
+export function traceManifestCheck({ roots, walk, fail }) {
+  for (const [dir, labels] of walk.traceDirs) {
+    for (const label of labels) {
+      const at = `${label}:${dir}/manifest.json`;
+      const file = join(roots.get(label), dir, 'manifest.json');
+      if (!existsSync(file)) { fail('trace-manifest', at, 'is missing, so the trace is tied to no chain and transaction'); continue; }
+      const m = readJsonObject(file);
+      if (!m.ok) { fail('trace-manifest', at, `${m.why}, so the trace is tied to no chain and transaction`); continue; }
+      for (const k of ['chain', 'tx']) {
+        if (typeof m.json[k] !== 'string' || m.json[k] === '') {
+          fail('trace-manifest', at, `states no ${k}, so no served facts can be judged against the trace`);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Every served transaction-facts object sits where the producers write it:
+ * `d/<chain>/tx/<shard>/<name>.json`, where `<name>` is the tx in its chain's KEY
+ * form and `<shard>` is `shardKeyFor` of it, read through the chain's registry row. A facts object elsewhere
+ * is one no reader looks up, and one the per-transaction checks would key wrongly.
+ * Both are derived by the helper through `txFactsPath` (`contract/shards.nim`), the
+ * function the producers write with.
+ */
+export function txFactsLayoutCheck({ walk, fail, ids }) {
+  for (const { label, rel } of walk.txFactsFiles) {
+    const [, chain, , , file] = rel.split('/');
+    const a = ids.keyOf(label, chain, file.slice(0, -'.json'.length));
+    if (!a?.ok) { fail('tx-facts', `${label}:${rel}`, `where it belongs cannot be derived: ${a?.why ?? 'no answer'}`); continue; }
+    if (a.factsPath !== rel) {
+      const want = a.factsPath.split('/');
+      const have = rel.split('/');
+      fail('tx-facts', `${label}:${rel}`, want[4] !== have[4] ? 'is not named by the tx\'s key form'
+        : `sits in shard ${have[3]}, and its tx derives shard ${want[3]}`);
+    }
+  }
+}
+
+/**
  * Check 6: a served transaction whose facts withhold source shows none. The facts
  * object is `d/<chain>/tx/<shard>/<tx>.json`; the withholding fields are
  * `native.replay.sourceWithheld` and `native.replay.artifacts[].bindingRefusal`
@@ -354,30 +581,39 @@ const DEBUG_KEYS = ['debug_symbols', 'file_map'];
  *
  *  - a `bindingRefusal` without `sourceWithheld` fails (the two must agree);
  *  - `native.replay.sourceLevel` set fails (a source-level claim);
- *  - every trace whose `manifest.json` states that `chain` and `tx`: a non-empty
- *    `sourceBundles` fails; `execution.sourceLevel` set fails; a `positions.json`
- *    that does not state `positioned: 0` with no `paths` fails;
+ *  - every trace whose `manifest.json` states that `chain` and `tx` (the tx compared
+ *    in the chain's key form): a non-empty `sourceBundles` fails;
+ *    `execution.sourceLevel` set fails; a `positions.json` that does not state
+ *    `positioned: 0` with no `paths` fails;
+ *  - that trace's OWN container, as decoded: a path-table entry other than the
+ *    transaction's instruction path, a function name other than an instruction-level
+ *    frame (`REGISTER_FRAME`), or any source view fails;
+ *  - that trace's `calltrace.json` and `instructions.json`: a frame name other than
+ *    an instruction-level frame, or a source-placing key (`SOURCE_KEYS`) with a value
+ *    other than `null`, fails (the listing's own `path` must be the instruction
+ *    path); either file that does not parse fails;
  *  - each refused class's pointer `src/<chain>/<contractClassId>/current.json`
  *    naming a bundle (`bundle` or `sourceBundleId`) fails;
- *  - the facts, those manifests and positions, and every bundle file named above
- *    that the tree holds: a `debug_symbols` or `file_map` key at any depth fails.
+ *  - the facts, those manifests, positions, call traces and listings, and every
+ *    bundle file named above that the tree holds: a `debug_symbols` or `file_map`
+ *    key at any depth fails.
  *
  * An unparsable facts object fails, since whether it withholds cannot be read.
  */
-export function executedClassDisplayCheck({ roots, walk, fail }) {
-  // Every trace, by the (tree, chain, tx) its manifest states.
+export function executedClassDisplayCheck({ roots, walk, fail, ids, decoded }) {
+  // Every trace, by the (tree, chain, tx) its manifest states, tx in key form.
   const traces = new Map();
   for (const [dir, labels] of walk.traceDirs) {
     for (const label of labels) {
       const m = readJsonObject(join(roots.get(label), dir, 'manifest.json'));
-      if (!m.ok || typeof m.json.chain !== 'string' || typeof m.json.tx !== 'string') continue;
-      const k = factsKey(label, m.json.chain, m.json.tx);
+      if (!m.ok || typeof m.json.chain !== 'string' || typeof m.json.tx !== 'string') continue;   // traceManifestCheck
+      const k = factsKey(label, m.json.chain, ids.txKey(label, m.json.chain, m.json.tx));
       if (!traces.has(k)) traces.set(k, []);
       traces.get(k).push({ dir, manifest: m.json });
     }
   }
   for (const [key, rels] of walk.txFacts) {
-    const [label, chain, tx] = key.split('\0');
+    const [label, chain] = key.split('\0');
     const root = roots.get(label);
     for (const rel of rels) {
       const object = `${label}:${rel}`;
@@ -399,6 +635,7 @@ export function executedClassDisplayCheck({ roots, walk, fail }) {
           + 'and native.replay.sourceWithheld is not');
       }
       if (isSet(replay.sourceLevel)) fail('executed-class', object, `claims native.replay.sourceLevel while ${why}`);
+      const shows = (at, what) => fail('executed-class', at, `${what} for a transaction whose facts withhold source (${why})`);
       const debugIn = (label2, rel2, json) => {
         const k = deepKey(json, DEBUG_KEYS);
         if (k) fail('executed-class', `${label2}:${rel2}`, `carries ${k} for a transaction whose facts withhold source (${object}: ${why})`);
@@ -411,8 +648,12 @@ export function executedClassDisplayCheck({ roots, walk, fail }) {
         const b = readJsonObject(join(root, bundleRel));
         if (b.ok) debugIn(label, bundleRel, b.json);
       };
-      const mine = traces.get(key) ?? traces.get(factsKey(label, chain, tx.toLowerCase())) ?? [];
-      for (const { dir, manifest } of mine) {
+      // The path's tx as the trace's manifest spells it, or in its key form.
+      const isInstructionPath = (p, tx) => {
+        const m = INSTRUCTION_PATH.exec(p);
+        return !!m && typeof tx === 'string' && (m[1] === tx || m[1] === ids.txKey(label, chain, tx));
+      };
+      for (const { dir, manifest } of traces.get(key) ?? []) {
         const at = `${label}:${dir}/manifest.json`;
         const sb = manifest.sourceBundles;
         if (sb && typeof sb === 'object' && Object.keys(sb).length > 0) {
@@ -432,6 +673,45 @@ export function executedClassDisplayCheck({ roots, walk, fail }) {
           if (!none) fail('executed-class', `${label}:${dir}/positions.json`, `serves source positions for a transaction whose facts withhold source (${why})`);
           if (p.ok) debugIn(label, `${dir}/positions.json`, p.json);
         }
+        // The trace's own container, as the scan decoded it.
+        const cfile = manifest.container && typeof manifest.container === 'object' && manifest.container.file !== undefined
+          ? manifest.container.file : 'trace.ct';
+        if (typeof cfile !== 'string' || cfile === '' || cfile.includes('/') || cfile.includes('\\') || cfile === '.' || cfile === '..') {
+          shows(at, 'names a container outside its trace directory');
+        } else if (existsSync(join(root, dir, cfile))) {
+          const crel = `${dir}/${cfile}`;
+          const d = decoded.get(`${label}\0${crel}`);
+          const cat = `${label}:${crel}`;
+          if (!d) {
+            shows(cat, 'was not decoded, so what it shows cannot be judged');
+          } else {
+            const paths = d.paths.filter((p) => !isInstructionPath(p, manifest.tx));
+            if (paths.length) shows(cat, `its path table holds ${paths.length} source path(s)`);
+            const funcs = d.funcs.filter((n) => !REGISTER_FRAME.test(n));
+            if (funcs.length) shows(cat, `its function table holds ${funcs.length} source-level function name(s)`);
+            if (d.srcviews > 0) shows(cat, `it carries ${d.srcviews} source view(s)`);
+          }
+        }
+        // The call trace and the instruction listing beside it.
+        for (const side of ['calltrace.json', 'instructions.json']) {
+          const file = join(root, dir, side);
+          if (!existsSync(file)) continue;
+          const sat = `${label}:${dir}/${side}`;
+          const j = readJsonObject(file);
+          if (!j.ok) { shows(sat, `${j.why}, so what it shows cannot be read`); continue; }
+          debugIn(label, `${dir}/${side}`, j.json);
+          const frames = side === 'calltrace.json' && Array.isArray(j.json.frame) ? j.json.frame : [];
+          const named = frames.filter((fr) => !(fr && typeof fr === 'object' && typeof fr.name === 'string' && REGISTER_FRAME.test(fr.name)));
+          if (named.length) shows(sat, `holds ${named.length} frame(s) with a source-level function name`);
+          let keys = deepKeysSet(j.json, SOURCE_KEYS);
+          if (side === 'instructions.json' && keys.includes('path')) {
+            keys = keys.filter((k) => k !== 'path');
+            if (typeof j.json.path !== 'string' || !isInstructionPath(j.json.path, manifest.tx)) {
+              shows(sat, 'names a path other than the transaction\'s instruction path');
+            }
+          }
+          if (keys.length) shows(sat, `places ${keys.length} item(s) in source (${keys.slice(0, 3).join(', ')}${keys.length > 3 ? ', …' : ''})`);
+        }
       }
       for (const i of refusedAt) {
         const cls = arts[i].contractClassId;
@@ -450,10 +730,53 @@ export function executedClassDisplayCheck({ roots, walk, fail }) {
 }
 
 /**
- * Judgements over the walked trees, run after the checks above; each entry is
- * `({ roots, site, live, chains, walk, fail }) => void`.
+ * Check 7: no private path in the served transaction facts. Every string of every
+ * facts object `d/<chain>/tx/<shard>/<tx>.json` in either tree, keys included and at
+ * any depth (`native.replay.artifacts[].sources` among them), is matched against the
+ * private-path patterns. The one exception is the allow-list's, per path: a string
+ * under `native.replay.artifacts[i].sources` that EQUALS a listed path of an entry
+ * whose class `artifacts[i]` resolves (`resolved: true`, equal `contractClassId` and
+ * `origin`). A finding names the pattern and the field, never the text. An unparsable
+ * facts object is check 6's finding.
  */
-export const PER_CLASS_CHECKS = [executedClassDisplayCheck];
+export function factsPrivatePathCheck({ roots, walk, fail, patterns, allow }) {
+  for (const { label, rel } of walk.txFactsFiles) {
+    const f = readJsonObject(join(roots.get(label), rel));
+    if (!f.ok) continue;
+    const arts = f.json.native?.replay?.artifacts;
+    const excusing = (i) => {
+      const a = Array.isArray(arts) ? arts[i] : null;
+      if (!a || typeof a !== 'object' || a.resolved !== true) return [];
+      return (allow?.entries ?? []).filter((e) => a.contractClassId === e.contractClassId && a.origin === e.origin);
+    };
+    const visit = (v, at, under) => {
+      const judge = (text, where) => {
+        const p = patterns.find((q) => q.re.test(text));
+        if (!p) return;
+        if (under !== null && excusing(under).some((e) => e.paths.has(text))) return;
+        fail('private-path', `${label}:${rel}`, `${where} holds a private-path-shaped text (pattern ${p.name})`);
+      };
+      if (typeof v === 'string') { judge(v, at || '(the document)'); return; }
+      if (!v || typeof v !== 'object') return;
+      for (const [k, x] of Object.entries(v)) {
+        const here = Array.isArray(v) ? `${at}[${k}]` : (at ? `${at}.${k}` : k);
+        if (!Array.isArray(v)) judge(k, `the key ${here}`);
+        // `native.replay.artifacts[i].sources` and below: the only place a listed path may be excused.
+        let u = under;
+        const m = /^native\.replay\.artifacts\[(\d+)\]\.sources$/.exec(here);
+        if (m) u = Number(m[1]);
+        visit(x, here, u);
+      }
+    };
+    visit(f.json, '', null);
+  }
+}
+
+/**
+ * Judgements over the walked trees, run after the checks above; each entry is
+ * `({ roots, site, live, chains, walk, fail, ids, decoded, patterns, allow }) => void`.
+ */
+export const PER_CLASS_CHECKS = [traceManifestCheck, txFactsLayoutCheck, executedClassDisplayCheck, factsPrivatePathCheck];
 
 /**
  * A reader over an origin: an `https://…` base or a local directory. Each answer is
@@ -516,7 +839,7 @@ export function registryChains(site) {
  * pointers. Prints a progress line every PROGRESS_EVERY objects.
  */
 export function walkTrees(roots, { log = (s) => console.error(s) } = {}) {
-  const w = { objects: 0, containers: new Map(), traceDirs: new Map(), pointers: [], txFacts: new Map() };
+  const w = { objects: 0, containers: new Map(), traceDirs: new Map(), pointers: [], txFacts: new Map(), txFactsFiles: [] };
   const started = Date.now();
   const visit = (root, label) => {
     const stack = [''];
@@ -546,9 +869,9 @@ export function walkTrees(roots, { log = (s) => console.error(s) } = {}) {
           w.traceDirs.get(d).add(label);
         }
         if (parts[0] === 'd' && parts[2] === 'tx' && parts.length === 5 && e.name.endsWith('.json')) {
-          const k = factsKey(label, parts[1], e.name.slice(0, -'.json'.length));
-          if (!w.txFacts.has(k)) w.txFacts.set(k, []);
-          w.txFacts.get(k).push(r);
+          // Keyed later (keyTxFacts) by the tx in its chain's key form; where the
+          // file sits is txFactsLayoutCheck's to judge.
+          w.txFactsFiles.push({ label, rel: r });
         }
         if ((parts[0] === 'src' && e.name === 'current.json')
           || (parts[0] === 'd' && parts.length === 3 && e.name === 'current.json')) {
@@ -653,17 +976,18 @@ function rawContainer(root, rel) {
 }
 
 /** Decode and judge every container; `fail(check, object, what)` per finding. */
-function scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx, fail, log }) {
+function scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx, fail, log, decoded }) {
   const stats = { containers: 0, scanned: 0, cacheHits: 0, containerBytes: 0, values: 0, helperPeakRssKiB: 0, excused: 0 };
   const verdictDir = join(cacheDir, 'verdicts');
   const tmpDir = join(cacheDir, 'tmp', `${process.pid}`);
   const pending = [];   // {id, path, object, label, rel, cachePath, containerHash}
   const report = (object, label, rel, v) => {
     if (!v.ok) { fail('container', object, `undecodable: ${v.why}`); return; }
+    decoded.set(`${label}\0${rel}`, v.display);
     stats.values += v.values ?? 0;
     for (const f of v.findings) {
       if (Array.isArray(f.excuse)) {
-        const why = upstreamExcuse({ root: roots.get(label), label, rel, names: f.excuse, allow: ctx.allow, facts: walk.txFacts });
+        const why = upstreamExcuse({ root: roots.get(label), label, rel, names: f.excuse, allow: ctx.allow, facts: walk.txFacts, ids: ctx.ids });
         if (!why) { stats.excused += 1; continue; }
         fail(f.check, object, `${f.what}; the allow-listed upstream prefix (${f.excuse.join(', ')}) is not excused here: ${why}`);
         continue;
@@ -676,7 +1000,11 @@ function scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx, fa
     if (!d.ok) return { ok: false, why: d.why };
     const findings = [];
     for (const check of CONTAINER_CHECKS) findings.push(...check(d, ctx));
-    return { ok: true, values: d.values, findings };
+    // What the container would SHOW, kept for the per-transaction judgements (check 6):
+    // its path and function tables and how many source views it carries.
+    const sec = (name) => (d.texts ?? []).filter((t) => t.at.split(':')[0] === name).map((t) => t.text);
+    const display = { paths: sec('paths'), funcs: sec('funcs'), srcviews: sec('srcviews').length };
+    return { ok: true, values: d.values, findings, display };
   };
   const flush = () => {
     if (pending.length === 0) return;
@@ -732,7 +1060,8 @@ function scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx, fa
       if (existsSync(cachePath)) {
         const cached = readJsonObject(cachePath);
         if (cached.ok && cached.json.containerHash === containerHash
-          && cached.json.checkerVersion === checkerVersion && cached.json.verdict) {
+          && cached.json.checkerVersion === checkerVersion && cached.json.verdict
+          && (!cached.json.verdict.ok || cached.json.verdict.display)) {
           stats.cacheHits += 1;
           report(object, label, rel, cached.json.verdict);
           continue;
@@ -837,17 +1166,51 @@ export async function main(argv = process.argv.slice(2),
     helper = resolveHelper({ helper: o.helper, cacheDir });
     const v = spawnSync(helper, ['--checker-version'], { encoding: 'utf8' });
     if (v.status !== 0 || !v.stdout.trim()) throw new Error(`${helper} --checker-version exited ${v.status}`);
-    checkerVersion = `${v.stdout.trim()}+patterns:${pats.digest.slice(0, 16)}+allow:${allow.digest.slice(0, 16)}`;
+    checkerVersion = `${v.stdout.trim()}+${VERDICT_SHAPE}+patterns:${pats.digest.slice(0, 16)}+allow:${allow.digest.slice(0, 16)}`;
   } catch (e) {
     fail('container', '(helper)', `the container check cannot run: ${e.message}`);
   }
-  let stats = null;
-  if (helper && checkerVersion) {
-    stats = scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx: { patterns: pats.patterns, allow }, fail, log });
+  // A transaction id in its chain's KEY form (hex: lower case), so the tx a manifest
+  // states and the name of a facts object compare as the producers key them. The
+  // helper derives it (`txFactsPath`); without the helper every lookup misses, and
+  // the run has already failed on the helper.
+  const wanted = new Map();
+  const want = (label, chain, tx) => {
+    if (typeof chain === 'string' && chain && typeof tx === 'string' && tx) wanted.set(factsKey(label, chain, tx), { label, chain, tx });
+  };
+  for (const { label, rel } of walk.txFactsFiles) {
+    const parts = rel.split('/');
+    want(label, parts[1], parts[4].slice(0, -'.json'.length));
+  }
+  for (const [dir, labels] of walk.traceDirs) {
+    for (const label of labels) {
+      const m = readJsonObject(join(roots.get(label), dir, 'manifest.json'));
+      if (m.ok) want(label, m.json.chain, m.json.tx);
+    }
+  }
+  const keyed = helper ? txKeys({ helper, wanted, rowOf: treeRegistryRows(roots), tmpDir: join(cacheDir, 'tmp', `keys-${process.pid}`) })
+    : new Map();
+  const ids = {
+    keyOf: (label, chain, tx) => keyed.get(factsKey(label, chain, tx)) ?? { ok: false, why: 'the key derivation did not run' },
+    txKey: (label, chain, tx) => { const a = keyed.get(factsKey(label, chain, tx)); return a?.ok ? a.key : tx; },
+  };
+  for (const { label, rel } of walk.txFactsFiles) {
+    const parts = rel.split('/');
+    const k = factsKey(label, parts[1], ids.txKey(label, parts[1], parts[4].slice(0, -'.json'.length)));
+    if (!walk.txFacts.has(k)) walk.txFacts.set(k, []);
+    walk.txFacts.get(k).push(rel);
   }
 
-  // 6. The per-class judgements (PER_CLASS_CHECKS).
-  for (const check of PER_CLASS_CHECKS) check({ roots, site: o.site, live: o.live, chains, walk, fail });
+  let stats = null;
+  const decoded = new Map();   // `label\0rel` -> what the container shows (`display`)
+  if (helper && checkerVersion) {
+    stats = scanContainers({ roots, walk, helper, cacheDir, checkerVersion, ctx: { patterns: pats.patterns, allow, ids }, fail, log, decoded });
+  }
+
+  // 6 and 7. The per-class judgements (PER_CLASS_CHECKS).
+  for (const check of PER_CLASS_CHECKS) {
+    check({ roots, site: o.site, live: o.live, chains, walk, fail, ids, decoded, patterns: pats.patterns, allow });
+  }
 
   const peakKiB = process.resourceUsage().maxRSS;
   log(`check-served-trees: ${pats.patterns.length} private-path patterns (sha256 ${pats.digest.slice(0, 16)}), `

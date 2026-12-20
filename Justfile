@@ -577,7 +577,10 @@ check-chain-compat-selftest:
 # The Nim suite pins the private-path definition; the selftest plants one defect per
 # arm in real trees whose containers the pinned library's writer produced. Both build
 # against `$CT_TRACE_FORMAT_NIM_SRC`, so this needs the dev shell, and it is kept out
-# of `chain-selftest` because that recipe's membership is mirrored in CI.
+# of `chain-selftest` because that recipe's membership is mirrored in CI. The selftest
+# also proves the upstream allow-list against the pinned release it cites: it reads that
+# tarball from `$BT_UPSTREAM_ARTIFACT_TGZ` (verified against the cited sha512), else its
+# cache, else a time-limited fetch, and fails rather than skipping when none is available.
 check-served-trees-selftest:
     #!/usr/bin/env bash
     set -euo pipefail

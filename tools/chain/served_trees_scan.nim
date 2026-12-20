@@ -6,6 +6,7 @@
 ## the files it is given and writes only to stdout.
 ##
 ##   served-trees-scan --jobs FILE      one JSON object per line: {"id", "path"}
+##   served-trees-scan --tx-keys FILE   one JSON object per line: {"id", "chain", "row", "tx"}
 ##   served-trees-scan --checker-version
 ##
 ## Output: one JSON object per job, one per line:
@@ -17,12 +18,20 @@
 ##   {"id", "ok": false, "why"}       the container did not decode
 ## and a last line `{"done": N, "peakRssKiB": K}`.
 ##
+## `--tx-keys` answers, for each transaction id, where the producers key it: one
+## line `{"id", "ok": true, "key", "factsPath"}` or `{"id", "ok": false, "why"}`.
+## `row` is the chain's row of the client registry (`null` when none) and is read
+## with `parseChainIdentifierEncoding`; `factsPath` is `txFactsPath`
+## (`src/blocktracer/contract/shards.nim`) and `key` its last segment, the tx in
+## its key form, so the check holds no second copy of the shard or case rule.
+##
 ## Exit 0 when every job was processed (whatever the verdicts), 2 on a usage
 ## error or an unreadable job list.
 
 import std/[json, os, sets, strutils]
 import results
 import ./served_trees_decode
+import ../../src/blocktracer/contract/shards
 
 const ScanVersion* = "served-trees-scan/2"
   ## /2: a text is reported once per SECTION rather than once per container, so
@@ -67,13 +76,38 @@ proc scanOne*(id, path: string): JsonNode =
   %*{"id": id, "ok": true, "members": t.get.members, "steps": t.get.stepPath.len,
      "calls": t.get.calls, "values": t.get.values, "texts": texts, "raw": rawRuns}
 
+proc txKeyOne*(id, chain: string, row: JsonNode, tx: string): JsonNode =
+  ## Where the producers key one transaction id of `chain`, read through the
+  ## chain's registry row: its key form and its facts path. A row that declares an
+  ## encoding outside the closed set, or an encoding that cannot be a path segment,
+  ## raises in the shared derivation; that is reported, never defaulted.
+  try:
+    let enc = parseChainIdentifierEncoding(row)
+    let path = txFactsPath(chain, tx, enc)
+    # The key form is the path's last segment: `txFactsPath` names the object by it.
+    %*{"id": id, "ok": true, "key": path.extractFilename.changeFileExt(""),
+       "factsPath": path}
+  except CatchableError as e:
+    %*{"id": id, "ok": false, "why": e.msg}
+
 proc main(): int =
   let args = commandLineParams()
   if args.len == 1 and args[0] == "--checker-version":
     echo CheckerVersion
     return 0
+  if args.len == 2 and args[0] == "--tx-keys":
+    try:
+      for line in lines(args[1]):
+        if line.strip.len == 0: continue
+        let j = parseJson(line)
+        let row = if j.hasKey("row") and j["row"].kind != JNull: j["row"] else: nil
+        stdout.writeLine $txKeyOne(j["id"].getStr, j["chain"].getStr, row, j["tx"].getStr)
+    except CatchableError as e:
+      stderr.writeLine "served-trees-scan: the key list cannot be read: " & e.msg
+      return 2
+    return 0
   if args.len != 2 or args[0] != "--jobs":
-    stderr.writeLine "served-trees-scan: usage: served-trees-scan --jobs FILE | --checker-version"
+    stderr.writeLine "served-trees-scan: usage: served-trees-scan --jobs FILE | --tx-keys FILE | --checker-version"
     return 2
   var jobs: seq[(string, string)]
   try:

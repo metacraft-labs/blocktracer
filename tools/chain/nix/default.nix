@@ -239,6 +239,13 @@ let
       runHook preInstall
       mkdir -p "$out/tools"
       cp -r tools/chain "$out/tools/chain"
+      # The served-trees helper imports the one derivation of where a transaction
+      # is keyed (SEC-962), at the same relative path as in the repository;
+      # identifier_encoding.nim reads ../../../tools/chain/identifier-encodings.json
+      # at compile time, which this layout also preserves.
+      mkdir -p "$out/src/blocktracer/contract"
+      cp src/blocktracer/contract/shards.nim src/blocktracer/contract/identifier_encoding.nim \
+        "$out/src/blocktracer/contract/"
       # The module names this exact path; assert it rather than assume the copy.
       test -f "$out/tools/chain/follow-chain.mjs"
       test -f "$out/tools/chain/lib/replay.mjs"
@@ -252,14 +259,18 @@ let
       test -f "$out/tools/chain/site-publish.mjs"
       test -f "$out/tools/chain/backfill-history.mjs"
       # The served-trees check (SEC-962) builds its Nim helper from the two
-      # sources beside it and reads its patterns and its upstream allow-list from
-      # the data files at run time, so a copy missing any of the five would refuse
-      # every run.
+      # sources beside it and the two shared contract modules above (which read
+      # the identifier-encoding table), and reads its patterns and its upstream
+      # allow-list at run time, so a copy missing any of these would refuse every
+      # run.
       test -f "$out/tools/chain/check-served-trees.mjs"
       test -f "$out/tools/chain/served_trees_scan.nim"
       test -f "$out/tools/chain/served_trees_decode.nim"
       test -f "$out/tools/chain/private-path-patterns.json"
       test -f "$out/tools/chain/private-path-allowlist.json"
+      test -f "$out/tools/chain/identifier-encodings.json"
+      test -f "$out/src/blocktracer/contract/shards.nim"
+      test -f "$out/src/blocktracer/contract/identifier_encoding.nim"
       runHook postInstall
     '';
 

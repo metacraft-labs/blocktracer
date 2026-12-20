@@ -6,8 +6,8 @@
 ##
 ## Usage: served_trees_fixture SPEC.json
 ##
-## SPEC: `{out, paths: [path], functions: [name], body: [item], extraMember?,
-## truncate?}`. A body item is one of
+## SPEC: `{out, paths: [path], functions: [name], body: [item], srcviews?,
+## extraMember?, truncate?}`. A body item is one of
 ##
 ## * `{call: i, args?: [{name, value}]}` — a call of `functions[i]`;
 ## * `{step: i, line: n, values?: [{name, value}]}` — a step in `paths[i]`;
@@ -16,7 +16,8 @@
 ##
 ## A value is `{string}`, `{int}`, `{seq: [value]}`, `{tuple: [value]}`,
 ## `{struct: [value], fields?: [name]}` or `{variant, of: value}`.
-## `extraMember` appends a member of that name the decoder does not know;
+## `srcviews: [{path: i, text}]` registers an alternate source view of `paths[i]`
+## holding `text`. `extraMember` appends a member of that name the decoder does not know;
 ## `truncate` cuts the written container to that many bytes.
 
 import std/[json, os]
@@ -86,6 +87,12 @@ proc main(): int =
       var data = newSeq[byte](t.len)
       for i, c in t: data[i] = byte(c)
       doAssert w.registerIOEvent(elkTraceLogEvent, data).isOk
+  for v in spec{"srcviews"}.getElems:
+    let t = v["text"].getStr
+    var content = newSeq[byte](t.len)
+    for i, c in t: content[i] = byte(c)
+    doAssert w.registerSourceView(pathIds[v["path"].getInt], 0'u8, "fixture-view", content,
+                                  newSeq[byte]()).isOk
   doAssert w.close().isOk
   doAssert w.closeCtfs().isOk
   let fullStr = readFile(fullPath)
