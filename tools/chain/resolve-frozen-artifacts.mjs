@@ -67,6 +67,8 @@ import { join, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 // §5.3's facts this producer states: a bundle's language, a stream's schema token.
 import { POSITION_LANGUAGE, POSITION_STREAM_SCHEMA } from './lib/producer-facts.mjs';
+// The executed class of each address, never the current one (Source-Resolution §4.4).
+import { executedClassIdFor, classAnswerIsTheClass } from './lib/executed-class.mjs';
 
 const argv = process.argv.slice(2);
 // --endpoint <chain>=<url>, repeatable: the node to re-ask for each chain (§4.9: a snapshot no
@@ -229,17 +231,28 @@ for (const dir of snapshotDirs) {
       ? JSON.parse(readFileSync(insPath, 'utf8'))
       : null;
     for (const address of addresses) {
-      const instance = await rpc(url, 'node_getContract', [address]);
-      if (!instance) {
+      // THE EXECUTED CLASS, NOT THE CURRENT ONE (lib/executed-class.mjs): the row's own
+      // block-pinned record, else a query pinned to the row's block, else a named refusal. An
+      // unpinned `node_getContract([address])` answers an upgraded contract's LATER class.
+      const executed = await executedClassIdFor(t, address,
+        (a, block) => rpc(url, 'node_getContract', [a, block]));
+      if ('refused' in executed) {
         rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address,
-                    note: 'no contract instance at this address' });
+                    refusal: executed.refused, note: executed.detail });
         continue;
       }
-      const classId = instance.currentContractClassId ?? instance.contractClassId;
+      const classId = executed.classId;
       const cc = await rpc(url, 'node_getContractClass', [classId]);
       if (!cc) {
         rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
+                    executedClassFrom: executed.from,
                     note: 'the node serves no class for this instance' });
+        continue;
+      }
+      if (!classAnswerIsTheClass(cc, classId)) {
+        rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
+                    executedClassFrom: executed.from,
+                    note: `the node answered getContractClass(${classId}) with class ${cc.id}: refused` });
         continue;
       }
       const packedBytecode = Buffer.isBuffer(cc.packedBytecode)
@@ -310,6 +323,9 @@ for (const dir of snapshotDirs) {
       rows.push({
         chain, txHash: t.txHash, blockNumber: t.blockNumber, address,
         contractClassId: like.id,
+        // Where the executed class id came from: the capture's own block-pinned record, or a
+        // node query pinned to this block (lib/executed-class.mjs).
+        executedClassFrom: executed.from,
         artifactHash: like.artifactHash,
         packedBytecodeBytes: Buffer.from(packedBytecode, 'base64').length,
         // WHAT THE CAPTURE RECORDED, beside what the resolver now says. Both, always: the

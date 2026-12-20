@@ -1280,7 +1280,48 @@ async function main() {
     ck('the data publish path (ingest-range) publishes with --merge-registry',
        /const pargs = \[[^\]]*'--merge-registry'\]/.test(src));
   }
-  expectCount(167);
+  {
+    // THE EXECUTED CLASS OF AN ADDRESS (lib/executed-class.mjs, Source-Resolution §4.4): the row's
+    // own block-pinned record, else a query pinned to the row's block, else a named refusal. Never
+    // an unpinned query, whose answer for an upgraded contract is its LATER class.
+    const { executedClassIdFor, classAnswerIsTheClass, EXECUTED_CLASS_UNKNOWN } = await import('./lib/executed-class.mjs');
+    const A3 = '0x' + '0'.repeat(63) + '3';
+    const OLD = '0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4';
+    const NEW = '0x1fa4d16b00000000000000000000000000000000000000000000000000000000';
+    const asked = [];
+    const node = (answer) => async (address, block) => { asked.push([address, block]); return answer(block); };
+    const row = (ref) => ({ blockNumber: 63670, contractReferenceBlock: ref,
+      artifacts: [{ address: A3, contractClassId: OLD, resolved: true }] });
+    asked.length = 0;
+    const own = await executedClassIdFor(row(63670), A3, node(() => ({ currentContractClassId: NEW })));
+    ck('the row\'s own record pinned to its block is the executed class, and the node is not asked',
+       own.classId === OLD && own.from === 'capture' && asked.length === 0);
+    asked.length = 0;
+    const latest = await executedClassIdFor(row('latest'), A3,
+      node((block) => ({ currentContractClassId: block === 63670 ? OLD : NEW })));
+    ck('a record resolved as of \'latest\' is not used: the node is asked AT THE ROW\'S BLOCK, never unpinned',
+       latest.classId === OLD && latest.from === 'node-at-block'
+       && asked.length === 1 && asked[0][1] === 63670);
+    const pruned = await executedClassIdFor(row('latest'), A3, async () => { throw new Error('block 63670 not found'); });
+    ck('a node that no longer holds the block REFUSES the class as executed-class-unknown, naming the block',
+       pruned.refused === EXECUTED_CLASS_UNKNOWN && /63670/.test(pruned.detail));
+    ck('a getContractClass answer naming another class is refused; the asked one is accepted',
+       !classAnswerIsTheClass({ id: NEW }, OLD) && classAnswerIsTheClass({ id: OLD.toUpperCase().replace('0X', '0x') }, OLD)
+       && !classAnswerIsTheClass(null, OLD));
+    // MUTATION: drop the block-pin condition, and the 'latest' record would be taken as executed.
+    const src = _rfs(new URL('./lib/executed-class.mjs', import.meta.url), 'utf8');
+    const needle = '\n    && row.contractReferenceBlock === block;';
+    const md = await mkdtemp(join(tmpdir(), 'execclass-'));
+    const mp = join(md, 'executed-class.mjs');
+    await writeFile(mp, src.replace(needle, ';'));
+    const mutant = await import(new URL(`file://${mp}`).href);
+    const mres = await mutant.executedClassIdFor({ ...row('latest'), artifacts: [{ address: A3, contractClassId: NEW }] }, A3,
+      node(() => ({ currentContractClassId: OLD })));
+    bite('mutation: without the block-pin condition a \'latest\' record is taken as the executed class',
+       src.split(needle).length === 2 && mres.classId === NEW && mres.from === 'capture');
+    await rm(md, { recursive: true, force: true });
+  }
+  expectCount(172);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;
