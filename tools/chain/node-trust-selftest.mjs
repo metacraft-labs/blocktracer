@@ -197,6 +197,44 @@ ok(replayNodeProvenance({ url: N, trustedNode: N, nodeTrust: 'operator-run', nod
     'H3 control: …an artifact-resolution sidecar');
   ok(keys("provenance: { chain: url, label: 'url', ...meta } // endpoint: x") === '', 'H3 control: values, strings, spreads and comments are not keys');
 }
+// H4. THE ONE EXEMPTION is by FILE and EXACT PATH (Solana's attributed public data sources,
+// provenance.accountProviders, Data-Contract snapshot.provenance), never by key name.
+{
+  const { scanAll, provenanceValueProblems, EXEMPT } = await import('./lib/provenance-scan.mjs');
+  const { mkdtempSync, mkdirSync, writeFileSync: wf, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  ok(EXEMPT.length === 1 && EXEMPT[0].file === 'produce-sol-snapshot.mjs' && EXEMPT[0].path === 'provenance.accountProviders',
+    'H4 exactly one static exemption: produce-sol-snapshot.mjs provenance.accountProviders');
+  const tree = (files) => {
+    const d = mkdtempSync(join(tmpdir(), 'prov-scan-'));
+    mkdirSync(join(d, 'lib'));
+    for (const [f, src] of Object.entries(files)) wf(join(d, f), src);
+    const got = scanAll(d).map((h) => `${h.file.split('/').pop()}:${h.path}`).sort().join(' ');
+    rmSync(d, { recursive: true, force: true });
+    return got;
+  };
+  ok(tree({ 'produce-sol-snapshot.mjs': 'const s = { provenance: { chain, accountProviders: a } };' }) === '',
+    'H4 control: the exempt path itself is not reported');
+  ok(tree({ 'produce-sol-snapshot.mjs': 'const s = { provenance: { chain, accountProviders: a, accessNode: n, rpcUrl: u } };' })
+    === 'produce-sol-snapshot.mjs:provenance.accessNode produce-sol-snapshot.mjs:provenance.rpcUrl',
+    'H4 a URL-ish key NEXT TO the exempt one, in the same file and literal, is still reported');
+  ok(tree({ 'produce-sol-snapshot.mjs': 'const s = { provenance: { meta: { accountProviders: a } } };' })
+    === 'produce-sol-snapshot.mjs:provenance.meta.accountProviders',
+    'H4 the same key at ANOTHER path is reported (exact path, not key name)');
+  ok(tree({ 'produce-eth-snapshot.mjs': 'const s = { provenance: { accountProviders: a } };' })
+    === 'produce-eth-snapshot.mjs:provenance.accountProviders',
+    'H4 the same path in ANOTHER producer is reported (exempt per file)');
+  // VALUES: what a producer actually wrote. A URL under ANY key name is caught by its value.
+  const sol = { provenance: { chain: 'solana-mainnet', accountProviders: ['https://api.mainnet-beta.solana.com', 'https://solana-rpc.publicnode.com'] } };
+  ok(provenanceValueProblems(sol).length === 0, 'H4 value control: Solana attribution URLs at the exact path pass');
+  ok(provenanceValueProblems({ provenance: { ...sol.provenance, dataSource: 'https://n.example.org', note: 'via 10.0.0.5' } }).join() === 'provenance.dataSource,provenance.note',
+    'H4 a URL or IP under any OTHER key beside the exempt one is caught by value');
+  ok(provenanceValueProblems({ provenance: { ...sol.provenance, chain: 'aztec-mainnet' } }).length === 2,
+    'H4 the exempt path on ANOTHER chain is caught (exempt per chain)');
+  ok(provenanceValueProblems({ provenance: { chain: 'solana-mainnet', accountProviders: [{ url: 'https://x.example.org' }], extra: { accountProviders: ['rpc.example.org'] } } }).join()
+    === 'provenance.accountProviders[0].url,provenance.extra.accountProviders[0]',
+    'H4 a URL nested below, or under the same key at another path, is caught');
+}
 ok(/for \(const r of snapshot\.provenance\.rerecordings\)[^\n]*delete r\.url/.test(readFileSync(join(HERE, 'rerecord-snapshot.mjs'), 'utf8')),
   'H3 rerecord-snapshot drops the url an older re-recording entry carries');
 ok(/delete snapshot\.provenance\.endpoint/.test(readFileSync(join(HERE, 'rerecord-snapshot.mjs'), 'utf8')), 'H3 rerecord-snapshot drops an inherited endpoint');
