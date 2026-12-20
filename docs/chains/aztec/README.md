@@ -29,7 +29,7 @@ Read that too; it is not optional background.
 | metrics | `…-metrics.service` + timer, Prometheus textfile; alert rules in `services/monitoring/rules/mcl-blocktracer-ingest.yml` |
 | concurrency | a **per-chain lease** with staleness takeover — two writers must never own a chain |
 | bucket | R2 `blocktracer-ingest-prod`, credentials via agenix on the host |
-| state | `/build/blocktracer-ingest/<chain>/{snapshots,uploaded}/<chain>` |
+| state | `<build-dir>/blocktracer-ingest/<chain>/{snapshots,uploaded}/<chain>` |
 
 **The tool it runs is `tools/chain/follow-chain.mjs`**, with `--interval` and
 `--until`. It is *not* `follow-to-tip.mjs`, which does not exist at the deployed
@@ -59,9 +59,9 @@ crash-looped from 2026-11-24 02:23 on
 `mkdir: cannot create directory '<stateDir>/snapshots': Permission denied`.
 Cause, in systemd's own words:
 
-> Detected unsafe path transition /build (owned by zahary) →
-> /build/blocktracer-ingest (owned by blocktracer) during canonicalization of
-> build/blocktracer-ingest/aztec-testnet.
+> Detected unsafe path transition <build-dir> (owned by <user>) →
+> <build-dir>/blocktracer-ingest (owned by blocktracer) during canonicalization of
+> <build-dir>/blocktracer-ingest/aztec-testnet.
 
 `systemd-tmpfiles` declines a subtree whose ownership transitions from a human to
 a service user, so the per-chain dirs never got their declared
@@ -486,7 +486,7 @@ assumed to finish the job.
 |---|---|---|
 | 1 | ~~the AVM crash~~ **fixed** (aztec-avm-runtime `6c28eb93`). ~~the 43-of-276 revert divergence~~ **refused by name** (`abd5aade`, pinned here, as `l1-to-l2-message-unseedable`). Replaying them needs the L1→L2 message hash (upstream) | runtime |
 | 2 | infra PR: `ExecStartPre=+ install -d` on all three units, so no unit depends on tmpfiles traversing a human-owned parent | this lane |
-| 3 | relocating `stateDir` off `/build` to a root-owned parent — **the operator's storage call, not a bug fix**; `/build` and `/var/lib` are the same zroot pool, 8.8T free each | operator |
+| 3 | relocating `stateDir` off `<build-dir>` to a root-owned parent — **the operator's storage call, not a bug fix**; the state directory and `/var/lib` share one storage pool, so the move costs no capacity | operator |
 | 4 | the pin bump (3 hops above): blocktracer `agents` carries the fix; next are the agents → dev promotion, dev → live, and then infra's `blocktracer` input | manager → operator |
 | 5 | generation-qualified publish keys, so v5 and v6 stop competing for one slug and `replace-chain-row` stops being the only answer | unassigned |
 | 6 | re-enable the publish timers once traces exist | this lane |
