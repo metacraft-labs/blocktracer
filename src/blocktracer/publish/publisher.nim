@@ -468,6 +468,30 @@ proc traceSchemaConflict*(stored, tree: JsonNode, chain: string): string =
     "own header (the schema the bytes are), or move the chain to the new schema " &
     "deliberately, with its published traces."
 
+proc assertTraceSchemaAgreesWithStore*(store: ObjectStore, treeDir, chain: string,
+                                       keys: seq[string]) =
+  ## R6 against the store. FAILS CLOSED: a stored registry the store did not answer for, or
+  ## that does not parse, refuses the publish, because "could not check" is not "agrees".
+  ## An ABSENT registry has no row to disagree with.
+  let treeReg = treeRegistryRel(treeDir)
+  if treeReg.len == 0 or not keys.anyIt(it.startsWith("t/")): return
+  let (data, outcome) = store.fetch(treeReg)
+  case outcome
+  of foAbsent: return
+  of foUnreadable:
+    raise newException(PublishError,
+      "R6: cannot read the stored " & treeReg & ", so this tree's traceSchema cannot be " &
+      "checked against the registered one; refusing rather than publishing traces that " &
+      "may be addressed where nothing looks")
+  of foFound:
+    var stored: JsonNode
+    try: stored = parseJson(data)
+    except JsonParsingError as e:
+      raise newException(PublishError,
+        "R6: the stored " & treeReg & " does not parse (" & e.msg & "); refusing")
+    let why = traceSchemaConflict(stored, parseJson(readFile(treeDir / treeReg)), chain)
+    if why.len > 0: raise newException(PublishError, why)
+
 proc mergeRegistryRows*(stored, tree: JsonNode, chains: seq[string],
                         allowNewChain: bool,
                         unrecorded: proc (chain: string): seq[string]): JsonNode =
@@ -805,13 +829,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   # generations did exactly that (`ctfs/v4` containers, a `ctfs/v6` row) and every
   # trace link answered 404. Refused whether or not this publish merges: a merge
   # would move the row and strand every trace already published under the old one.
-  block:
-    let treeReg = treeRegistryRel(treeDir)
-    if treeReg.len > 0 and keys.anyIt(it.startsWith("t/")):
-      let (data, outcome) = store.fetch(treeReg)
-      if outcome == foFound:
-        let why = traceSchemaConflict(parseJson(data), parseJson(readFile(treeDir / treeReg)), chain)
-        if why.len > 0: raise newException(PublishError, why)
+  assertTraceSchemaAgreesWithStore(store, treeDir, chain, keys)
 
   # ── IS THIS STORE'S ETag AN MD5 OF THE OBJECT? ────────────────────────────
   #

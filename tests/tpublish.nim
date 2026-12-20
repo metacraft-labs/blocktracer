@@ -1212,6 +1212,22 @@ suite "§2.5 R6 — a tree addressing its traces under another traceSchema is re
       check msg.startsWith("R6:") and "'ctfs/v4'" in msg
       check store.get(regRel).data == before
 
+  test "FAIL CLOSED: a stored registry the store did not answer for refuses, naming the key":
+    var msg = ""
+    try:
+      assertTraceSchemaAgreesWithStore(StubStore(outcome: foUnreadable, body: ""), tree, DemoChain, @["t/a/b/c/trace.ct"])
+    except PublishError as e:
+      msg = e.msg
+    check msg.startsWith("R6: cannot read") and regRel in msg
+
+  test "FAIL CLOSED: a stored registry that does not parse refuses":
+    expect PublishError:
+      assertTraceSchemaAgreesWithStore(StubStore(outcome: foFound, body: "{ not json"), tree, DemoChain, @["t/a/b/c/trace.ct"])
+
+  test "CONTROL: an ABSENT stored registry has nothing to disagree with":
+    assertTraceSchemaAgreesWithStore(StubStore(outcome: foAbsent, body: ""), tree, DemoChain, @["t/a/b/c/trace.ct"])
+    check true
+
   test "CONTROL: the same publish over a stored row on the tree's own schema goes through":
     let schema = parseJson(readFile(tree / regRel))["chains"][DemoChain]["traceSchema"].getStr
     let store = storeWithSchema("r6-store-same", schema)
