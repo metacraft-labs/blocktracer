@@ -143,6 +143,10 @@ const arg = (name, dflt) => {
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : dflt;
 };
 const flag = (name) => argv.includes(`--${name}`);
+// The argument checks below call `die`, and this file never defined it, so a bad
+// `--compact-threshold` died with "ReferenceError: die is not defined" instead of its sentence.
+// A function declaration, so it is hoisted like the one in follow-chain.mjs.
+function die(m) { console.error(`ingest-range: ${m}`); process.exit(2); }
 
 const url = arg('url', 'https://aztec-testnet.drpc.org');
 const chain = arg('chain', url.includes('testnet') ? 'aztec-testnet' : 'aztec-mainnet');
@@ -239,9 +243,7 @@ const replayBudgetS = (() => {
   try {
     return parseReplayBudgetS(arg('replay-budget-s', ''));
   } catch (e) {
-    // Not `die`: this runs before it is declared (a call would be a TDZ ReferenceError).
-    console.error(`ingest-range: ${e.message}`);
-    process.exit(2);
+    die(e.message);
   }
 })();
 

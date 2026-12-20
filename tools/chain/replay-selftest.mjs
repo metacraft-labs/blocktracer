@@ -23,6 +23,9 @@
 // assertion with no positive twin running through the same code path has nothing to fail).
 
 import { mkdtemp, mkdir, writeFile, readFile, chmod, rm } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1080,10 +1083,47 @@ async function main() {
        })()) && REPLAY_KILL_GRACE_S === 120);
   }
 
+  // ── case 16: A BAD ARGUMENT IS REFUSED WITH ITS SENTENCE, NOT A ReferenceError ───────────
+  //
+  // `follow-chain.mjs` declared `const die` BELOW the argument parsing that calls it, and
+  // `ingest-range.mjs` never declared `die` at all, so a bad `--compact-threshold` died with
+  // "Cannot access 'die' before initialization" / "die is not defined" instead of the sentence
+  // naming the flag. Both now declare `die` as a hoisted function. The tools are run for real,
+  // with nothing but the bad argument: the refusal comes before any network or file access.
+  console.error('\ncase 16 — a bad argument is refused with its sentence, not a ReferenceError');
+  {
+    const chainDir = dirname(fileURLToPath(import.meta.url));
+    const runTool = (file, args) => spawnSync(process.execPath, [join(chainDir, file), ...args],
+      { encoding: 'utf8', timeout: 60_000, cwd: chainDir });
+    for (const tool of ['follow-chain', 'ingest-range']) {
+      for (const [flag, value] of [['--compact-threshold', 'abc'], ['--replay-budget-s', '0']]) {
+        const r = runTool(`${tool}.mjs`, [flag, value]);
+        ck(`${tool} ${flag} ${value}: exit 2 with its own sentence, no ReferenceError`,
+           r.status === 2 && r.stderr.startsWith(`${tool}: ${flag} must be`)
+           && !/ReferenceError/.test(r.stderr));
+      }
+    }
+    // MUTATION: the old declaration, restored in a copy beside the original (so its relative
+    // imports resolve), dies with the ReferenceError this case exists to keep out.
+    const src = await readFile(join(chainDir, 'follow-chain.mjs'), 'utf8');
+    const hoisted = "function die(m) { console.error(`follow-chain: ${m}`); process.exit(2); }";
+    const copy = join(chainDir, `.follow-chain-tdz-${process.pid}.mjs`);
+    try {
+      await writeFile(copy, src.replace(hoisted,
+        "const die = (m) => { console.error(`follow-chain: ${m}`); process.exit(2); };"));
+      const old = runTool(`.follow-chain-tdz-${process.pid}.mjs`, ['--compact-threshold', 'abc']);
+      bite('mutation: `const die` below its first caller dies with a ReferenceError',
+           src.includes(hoisted) && /ReferenceError: Cannot access 'die' before initialization/.test(old.stderr));
+    } finally {
+      await rm(copy, { force: true });
+    }
+  }
+
   // 116 before case 14. +1: the TypeError control split in two. +5: case 14.
   // 122 before case 15. +20: the time budget (decided 8 incl. 1 mutation, the flag 2, the
   // process group 5, the caps 2, forwarding and the hard stop 3).
-  expectCount(142);
+  // 142 before case 16. +5: four bad-argument runs and the mutation that restores the TDZ.
+  expectCount(147);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

@@ -226,9 +226,7 @@ const replayBudgetS = (() => {
   try {
     return parseReplayBudgetS(arg('replay-budget-s', ''));
   } catch (e) {
-    // Not `die`: this runs before it is declared (a call would be a TDZ ReferenceError).
-    console.error(`follow-chain: ${e.message}`);
-    process.exit(2);
+    die(e.message);
   }
 })();
 
@@ -243,7 +241,10 @@ const logPath = arg('log', '');
 const dryRun = flag('dry-run');
 const backfillCap = Number(arg('backfill-cap', 400));
 
-const die = (m) => { console.error(`follow-chain: ${m}`); process.exit(2); };
+// A FUNCTION DECLARATION, SO IT IS HOISTED. It was `const die = (m) => ...` here, below the
+// argument parsing that calls it, so a bad `--compact-threshold` died with "ReferenceError: Cannot
+// access 'die' before initialization" instead of the sentence it was meant to print.
+function die(m) { console.error(`follow-chain: ${m}`); process.exit(2); }
 
 if (!dryRun) {
   if (!runtime) die('--runtime <path-to-aztec-avm-runtime> is required. This repository carries no AVM.');
