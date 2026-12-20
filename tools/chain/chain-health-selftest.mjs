@@ -72,8 +72,8 @@ let asserted = 0, failed = 0;
 //
 // A single declared total would therefore be TWO different numbers depending on the host, and a
 // suite whose declared count is unreproducible is a suite whose count checks nothing: the
-// `chain-selftest` header, the recipe body and the CI step comments all cross-check it, and all
-// three would have to name whichever host the last person ran on.
+// CI step comment is cross-checked against it, and would have to name whichever host the last
+// person ran on.
 //
 // So the arms that run in only ONE configuration are counted in that configuration's own
 // counter, and the host-independent BASE is what the three cross-check sites read.
@@ -1975,11 +1975,11 @@ console.error('');
 //   + READER_ARMS         where `ct-print` IS present               31   → 252
 //   + NO_READER_ARMS      where it is NOT                            3   → 224
 //
-// BASE_ARMS is the one the `chain-selftest` header, the recipe body and the CI step comments
-// cross-check, and it is now host-independent for real rather than by assertion. It is declared
-// ONCE, as the constant below: `refusal-selftest.mjs` reads that declaration out of this file's
-// source and requires the Justfile header's term and the CI step's numeral to equal it, so a
-// second copy of 221 in this file would be a copy that can go stale.
+// BASE_ARMS is the one the CI step comment is cross-checked against, and it is now
+// host-independent for real rather than by assertion. It is declared ONCE, as the constant
+// below: `refusal-selftest.mjs` reads that declaration out of this file's source and requires
+// the CI step's numeral to equal it, so a second copy of 221 in this file would be a copy that
+// can go stale.
 //
 // A SHRINK IS CAUGHT IN EITHER CONFIGURATION, which is the whole point: whichever host this runs
 // on, the base is checked exactly and that configuration's own block is checked exactly. Neither
