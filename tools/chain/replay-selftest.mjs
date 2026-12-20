@@ -1341,6 +1341,10 @@ async function main() {
     const noClass = run({ artifacts: [{ address: ARTS[0].address, resolved: false }] });
     ck('a \'latest\' reference, no artifacts, or an entry with no class: each traced AND flagged',
        [latest, none, noClass].every((d) => d.outcome === 'replayed' && d.container === REL && d.executedClassUnpinned === true));
+    const empty = run({ artifacts: [] });
+    ck('an EMPTY artifacts list records no class: traced AND flagged, not vacuously pinned',
+       empty.outcome === 'replayed' && empty.executedClassUnpinned === true
+       && executedClassesPinned({ l2BlockNumber: 63670, contractReferenceBlock: 63670, artifacts: [] }) === false);
     const src = _rfs(new URL('./lib/replay.mjs', import.meta.url), 'utf8');
     const needle = ' && row.contractReferenceBlock === block';
     const md = await mkdtemp(join(tmpdir(), 'pinned-'));
@@ -1353,7 +1357,7 @@ async function main() {
        && executedClassesPinned({ l2BlockNumber: 63670, contractReferenceBlock: 'latest', artifacts: ARTS }) === false);
     await rm(md, { recursive: true, force: true });
   }
-  expectCount(176);
+  expectCount(177);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

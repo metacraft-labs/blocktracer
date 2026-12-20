@@ -702,14 +702,17 @@ export function containerLabelProblem(file, label) {
 
 /**
  * Whether a replay's facts record the executed class of every contract, pinned to the block the
- * transaction settled in: `contractReferenceBlock` equals `l2BlockNumber`, and `artifacts` is a list
- * whose every entry names a `contractClassId` (Chain-Data-Ingestion §2). Also the test
+ * transaction settled in: `contractReferenceBlock` equals `l2BlockNumber`, and `artifacts` is a
+ * NON-EMPTY list whose every entry names a `contractClassId` (Chain-Data-Ingestion §2). Also the test
  * `chain-health.mjs` applies to a published row (`blockNumber` there), so a row the producer
  * forgot to flag is still found.
  */
 export function executedClassesPinned(row) {
   const block = row?.l2BlockNumber ?? row?.blockNumber;
-  return Array.isArray(row?.artifacts) && Number.isInteger(block) && row.contractReferenceBlock === block
+  // NON-EMPTY: a traced row executed contract code, so an empty list records no class at all (and
+  // `every` over it would pass vacuously).
+  return Array.isArray(row?.artifacts) && row.artifacts.length > 0
+    && Number.isInteger(block) && row.contractReferenceBlock === block
     && row.artifacts.every((a) => typeof a?.contractClassId === 'string' && a.contractClassId !== '');
 }
 
