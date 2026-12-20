@@ -46,7 +46,7 @@ import { resolve } from 'node:path';
 
 import { containerVersion } from './producer-runtime.mjs';
 import { RECORDER } from './producer-facts.mjs';
-import { classifyRefusal } from './refusal.mjs';
+import { classifyRefusal, storeWasAskedAndSaidNoBody, refuseSettledNotFoundStoreNotAsked } from './refusal.mjs';
 
 /** THE REPLAY'S TIME BUDGET, in whole seconds: passed to the driver as `--budget-s`.
  *
@@ -700,7 +700,10 @@ export function containerLabelProblem(file, label) {
     + '(lib/producer-facts.mjs RECORDER).';
 }
 
-export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
+/** `ev.storeOutcome`: the keyless file store's answer for this transaction's key when the run
+ *  asked it (follow-chain, ingest-range); absent when it did not. It decides whether a runtime
+ *  `SettledTransactionNotFound` is `body-unavailable` (asked, no body) or `not-attempted`. */
+export function decideOutcome(r, ctPath, containerOnDisk, containerBytes, ev = {}) {
   // ── RULE 0: A RUN THAT WAS STOPPED HAS NO VERDICT ─────────────────────────────────────
   //
   // Before rule 1, because whatever a stopped run printed is not its report: a driver killed
@@ -1018,6 +1021,12 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
       };
     }
 
+    // SettledTransactionNotFound is the NODE's answer. Unless this run asked the store and
+    // it held no body (`ev.storeOutcome`), the run did not look: `pruned` / `not-attempted`.
+    if (why === 'SettledTransactionNotFound' && !storeWasAskedAndSaidNoBody({ storeOutcome: ev.storeOutcome })) {
+      return { replayed: false, ...refuseSettledNotFoundStoreNotAsked({ where: 'lib/replay.mjs decideOutcome rule 2' }),
+               detail: refusalDetail(r.err, why) };
+    }
     // ING-3: the runtime's class name is EVIDENCE and stays in `refusal`; the published
     // reason is a member of the closed set in `lib/refusal.mjs`, chosen from that class.
     // Four classes resolve to one of the milestone's named reasons and the rest to
@@ -1029,8 +1038,14 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
       ...classifyRefusal({
         condition: 'runtime-named-refusal',
         runtimeClass: why,
-        narrative: `This transaction could not be re-executed: the replay runtime refused `
-          + `with ${why}. No trace was recorded for it.`,
+        storeOutcome: ev.storeOutcome,
+        narrative: why === 'SettledTransactionNotFound'
+          ? 'The node no longer serves this transaction\'s body (the replay runtime was told the '
+            + 'settled transaction does not exist), and the keyless transaction file store was '
+            + `asked for it and answered ${ev.storeOutcome}, so nothing serves it: it can no `
+            + 'longer be re-executed and no trace was recorded for it.'
+          : `This transaction could not be re-executed: the replay runtime refused `
+            + `with ${why}. No trace was recorded for it.`,
         where: 'lib/replay.mjs decideOutcome rule 2',
       }),
       detail: refusalDetail(r.err, why),
@@ -1160,7 +1175,7 @@ async function sourceBundleCount(path) {
  *  not knowable before the replay has run. */
 export async function replayTransaction({
   nodeBin, runtime, url, txHash, ctPath, ctRelative, sourcesPath, sourcesRelative,
-  avm, ctWriter, compactThreshold = 0, bodyStore = '',
+  avm, ctWriter, compactThreshold = 0, bodyStore = '', storeOutcome,
   budgetS = DEFAULT_REPLAY_BUDGET_S, killGraceS = REPLAY_KILL_GRACE_S,
 }) {
   if (!Number.isSafeInteger(budgetS) || budgetS <= 0 || !Number.isSafeInteger(killGraceS) || killGraceS < 0) {
@@ -1228,7 +1243,7 @@ export async function replayTransaction({
 
   const onDisk = existsSync(ctPath);
   const bytes = onDisk ? (await readFile(ctPath)).length : 0;
-  const decided = decideOutcome(r, ctRelative ?? ctPath, onDisk, bytes);
+  const decided = decideOutcome(r, ctRelative ?? ctPath, onDisk, bytes, { storeOutcome });
   // THE LABEL IS THE BYTES: a container this recorder wrote must be the CTFS version the
   // producer publishes it under (`RECORDER.traceSchema`), because that string is a term of the
   // trace's address. A mismatch is a stale label, and every trace under it would be published

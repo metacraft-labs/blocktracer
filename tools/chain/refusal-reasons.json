@@ -34,7 +34,7 @@
         {
             "id": "body-unavailable",
             "durability": "permanent",
-            "statedBy": "aztec-avm-runtime replay/src/node_client.ts SettledTransactionNotFound",
+            "statedBy": "tools/chain/lib/refusal.mjs refuseBodyUnavailable (the store answered absent for the key); aztec-avm-runtime replay/src/node_client.ts SettledTransactionNotFound only WITH the row's store evidence (reasonForRuntimeClassWithEvidence)",
             "condition": "The node no longer serves the transaction's body and the file store cannot supply it either. getTxByHash reads the mempool, which is emptied at finalization; getTxEffect reads the archive, which is not — so the effects remain visible after the body is gone, which is why such a transaction is in the snapshot at all. BOTH CLAUSES ARE REQUIRED AND THE SECOND ONE IS NOW ENFORCED: this member may only be reached by a producer that ASKED the keyless transaction file store and got a negative answer about this key (`absent`, `truncated` or `mismatched`), and `refuseBodyUnavailable` throws `BodyUnavailableWithoutStoreEvidence` rather than publish it on the node's word alone. A pruned body is half of a permanent claim; 912 committed rows once carried the whole claim off that half, and the store was measured serving bodies across the exact range they sit in."
         },
         {

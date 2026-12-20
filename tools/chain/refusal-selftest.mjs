@@ -38,7 +38,7 @@ import {
   refuseNotFirstInBlock, refuseBodyUnavailable, refuseBodySourceUnreachable,
   refuseBodyNotSoughtFromStore, storeWasAskedAndSaidNoBody,
   STORE_ANSWERS_MEANING_NO_BODY, BodyUnavailableWithoutStoreEvidence,
-  memberForLegacyUntracedRow,
+  memberForLegacyUntracedRow, reasonForRuntimeClassWithEvidence, refuseSettledNotFoundStoreNotAsked,
   chainPublishedNoPublicExecution, looksLikePrivateOnlyCrash, withholdNoTerms,
   OUTCOMES, TRACED_OUTCOMES, UNTRACED_OUTCOMES, CHAIN_ABSENT_OUTCOMES,
 } from './lib/refusal.mjs';
@@ -2569,7 +2569,59 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //   +4  `L1ToL2MessageNotConfirmed` (aztec-avm-runtime l1_to_l2_message_seed.ts): its mapping
 //       to `l1-to-l2-message-unseedable`, the refused row under that member, and its rule-2b
 //       sentence (names the message, the leaf and the node's answer; not the cannot-hold one).
-expectCount(313);
+//   +9  SettledTransactionNotFound is the node's answer: the class alone is not-attempted (1), with
+//       the store's no-body answer body-unavailable (1) and with any other answer never (1);
+//       decideOutcome without evidence is pruned / not-attempted, keeps the class, says the
+//       store was not asked (3), with evidence names the answer (1); the migration corrects a
+//       published row and keeps the store-evidenced control (2).
+// ── SettledTransactionNotFound is the NODE's answer, not a permanence ────────────────────────
+// The runtime class alone used to publish `body-unavailable` (PERMANENT) with the store never
+// asked; the served generations carried 48 such rows and the store served all 48.
+{
+  ck('SettledTransactionNotFound ALONE is not-attempted: the class is the node\'s answer, one clause',
+     reasonForRuntimeClass('SettledTransactionNotFound') === 'not-attempted');
+  ck('…WITH the store\'s no-body answer (absent, mismatched, truncated) it is body-unavailable: both clauses',
+     ['absent', 'mismatched', 'truncated'].every((o) =>
+       reasonForRuntimeClassWithEvidence('SettledTransactionNotFound', { storeOutcome: o }) === 'body-unavailable'));
+  ck('…and with no store answer, a verified one or an unreachable store it is NEVER body-unavailable',
+     [undefined, null, 'verified', 'unavailable'].every((o) =>
+       reasonForRuntimeClassWithEvidence('SettledTransactionNotFound', { storeOutcome: o }) !== 'body-unavailable'));
+  const bare = decideOutcome({ code: 1, out: '', err: nodeThrow('SettledTransactionNotFound', 'tx not found') }, 'ct/x.ct', false, 0);
+  ck('decideOutcome without store evidence: pruned / not-attempted, the node\'s observation and what the run established',
+     bare.outcome === 'pruned' && bare.refusalReason === 'not-attempted' && bare.replayed === false);
+  ck('…the runtime class stays as evidence', bare.refusal === 'SettledTransactionNotFound');
+  ck('…and the page sentence says the store was NOT asked and never that it cannot be re-executed',
+     /did not ask it/.test(bare.reason) && !/can no longer be re-executed/.test(bare.reason)
+     && refusalDurability(bare.refusalReason) === 'repairable');
+  const asked = decideOutcome({ code: 1, out: '', err: nodeThrow('SettledTransactionNotFound', 'tx not found') }, 'ct/x.ct', false, 0,
+    { storeOutcome: 'absent' });
+  ck('decideOutcome WITH the store\'s absent answer: body-unavailable, and the sentence names that answer',
+     asked.outcome === 'refused' && asked.refusalReason === 'body-unavailable' && /answered absent/.test(asked.reason));
+  // THE MIGRATION, run as a process over a committed fixture with two rows planted: one the old
+  // mapping published (no store evidence), one with the store's absent answer (the control).
+  const dir = await mkdtemp(join(tmpdir(), 'stnf-migrate-'));
+  const fx = JSON.parse(readFileSync(new URL('../../client/fixtures/chain/aztec-testnet/snapshot.json', import.meta.url), 'utf8'));
+  const untraced = fx.transactions.filter((t) => UNTRACED_OUTCOMES.includes(t.outcome)).slice(0, 2);
+  const legacy = { outcome: 'refused', refusal: 'SettledTransactionNotFound', refusalReason: 'body-unavailable',
+    reason: 'This transaction could not be re-executed: the replay runtime refused with SettledTransactionNotFound. No trace was recorded for it.' };
+  Object.assign(untraced[0], legacy);
+  delete untraced[0].storeOutcome;
+  Object.assign(untraced[1], legacy, { storeOutcome: 'absent' });
+  const f = join(dir, 'snapshot.json');
+  await writeFile(f, JSON.stringify(fx, null, 1) + '\n');
+  const run = spawnSync(process.execPath, [join(dirname(new URL(import.meta.url).pathname), 'migrate-refusal-reasons.mjs'), f], { encoding: 'utf8' });
+  const after = JSON.parse(readFileSync(f, 'utf8')).transactions;
+  const a0 = after.find((t) => t.txHash === untraced[0].txHash);
+  const a1 = after.find((t) => t.txHash === untraced[1].txHash);
+  ck(`migrate-refusal-reasons corrects a published SettledTransactionNotFound body-unavailable row with no store evidence (rc ${run.status})`,
+     run.status === 0 && a0.outcome === 'pruned' && a0.refusalReason === 'not-attempted'
+     && a0.refusal === 'SettledTransactionNotFound' && /did not ask it/.test(a0.reason));
+  ck('…CONTROL: the row carrying the store\'s absent answer keeps body-unavailable',
+     a1.outcome === 'refused' && a1.refusalReason === 'body-unavailable' && a1.storeOutcome === 'absent');
+  await rm(dir, { recursive: true, force: true });
+}
+
+expectCount(322);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

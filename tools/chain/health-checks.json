@@ -675,7 +675,7 @@
     {
       "outcome": "pruned",
       "refusalReason": "not-attempted",
-      "statedBy": "tools/chain/lib/refusal.mjs refuseBodyNotSoughtFromStore",
+      "statedBy": "tools/chain/lib/refusal.mjs refuseBodyNotSoughtFromStore and refuseSettledNotFoundStoreNotAsked",
       "justification": "THIS PAIR LOOKS WRONG AND IS THE CORRECTION, which is exactly why a derived table matters here. The outcome names what the producer OBSERVED of the node — the body was pruned — and the reason names what the run ESTABLISHED, which is nothing, because it never asked the file store. 912 committed rows carry it after the migration that put it there, and a table written from the outcome's name rather than from the producer would redden every one of them."
     },
     {
@@ -705,8 +705,8 @@
     {
       "outcome": "refused",
       "refusalReason": "body-unavailable",
-      "statedBy": "tools/chain/lib/refusal.mjs REASON_FOR_RUNTIME_CLASS SettledTransactionNotFound",
-      "justification": "The runtime asked for the settled transaction and was told it does not exist. Same member as the `pruned` route, reached through the runtime's own class rather than through the node-and-store observation."
+      "statedBy": "tools/chain/lib/replay.mjs decideOutcome rule 2, SettledTransactionNotFound WITH the row's store evidence (reasonForRuntimeClassWithEvidence)",
+      "justification": "The runtime was told the settled transaction does not exist (the node's answer) AND this run asked the keyless file store, which answered that it holds no body for the key (`storeOutcome` absent, mismatched or truncated): both clauses of the member. Without that store evidence the same class is `pruned` / `not-attempted` (refuseSettledNotFoundStoreNotAsked), and `migrate-refusal-reasons.mjs` corrects rows an older mapping published here without it."
     },
     {
       "outcome": "refused",

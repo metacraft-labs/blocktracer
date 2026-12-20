@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY-TWO suites — 167 + 18 + 19 + 24 + 24 + 57 + 26 + 313 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 13 + 10 + 7 + 237 + 47 + 15 + 36 + 24 + 251 + 25 + 15 + 34 + 170 + 24 + 9 = 2326 counted assertions —
+# THIRTY-TWO suites — 167 + 18 + 19 + 24 + 24 + 57 + 26 + 322 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 13 + 10 + 7 + 237 + 47 + 15 + 36 + 24 + 251 + 25 + 15 + 34 + 170 + 24 + 9 = 2335 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be

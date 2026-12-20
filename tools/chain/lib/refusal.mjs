@@ -378,7 +378,14 @@ const REASON_FOR_RUNTIME_CLASS = Object.freeze({
   // change (Data-Contract §5.2), as L7 decided for its own class.
   IntraBlockOverlayInconsistent: 'runtime-refused',
   NoteHashReadUnanswerable: 'runtime-refused',
-  SettledTransactionNotFound: 'body-unavailable',
+  // NOT `body-unavailable` BY ITSELF. The runtime asked for the settled transaction and was
+  // told it does not exist: that is the NODE's answer, one clause of `body-unavailable`'s two.
+  // The other — the keyless file store asked and holding no body — is the row's own evidence
+  // (`storeOutcome`), so `reasonForRuntimeClassWithEvidence` decides it; without that
+  // evidence the run did not look, which is `not-attempted` (the same split as
+  // `node-pruned-body-store-not-asked`). 48 served rows had been published permanent by this
+  // map alone, and the store served every one of them.
+  SettledTransactionNotFound: 'not-attempted',
   MissingContractArtifact: 'artifact-unresolvable',
   SettlingBlockUnavailable: 'prestate-unavailable',
   // NOT A REFUSAL, AND THE ONE CLASS HERE THAT SAYS SO. aztec-avm-runtime's
@@ -411,6 +418,14 @@ const REASON_FOR_RUNTIME_CLASS = Object.freeze({
  *  `runtime-refused`, a member, and the class name is what the row carries as evidence. */
 export function reasonForRuntimeClass(className) {
   return REASON_FOR_RUNTIME_CLASS[className] ?? 'runtime-refused';
+}
+
+/** The member for a runtime class GIVEN the row's evidence: `SettledTransactionNotFound` is
+ *  `body-unavailable` only when the row records the store's answer that it holds no body for
+ *  the key (both clauses of that member); otherwise it is what the class alone allows. */
+export function reasonForRuntimeClassWithEvidence(className, row) {
+  if (className === 'SettledTransactionNotFound' && storeWasAskedAndSaidNoBody(row)) return 'body-unavailable';
+  return reasonForRuntimeClass(className);
 }
 
 /** The property `getPublicCallRequestsWithCalldata()` reads off `data.forPublic` without
@@ -479,11 +494,11 @@ export function looksLikePrivateOnlyCrash(row) {
  * @param {string} [o.where]        the producer, for the failure message
  * @returns {{refusalReason: string, reason: string, durability: string}}
  */
-export function classifyRefusal({ condition, runtimeClass, narrative, where } = {}) {
+export function classifyRefusal({ condition, runtimeClass, narrative, where, storeOutcome } = {}) {
   if (!Object.prototype.hasOwnProperty.call(CONDITIONS, condition)) {
     throw new UnknownRefusalCondition(condition, where);
   }
-  const id = CONDITIONS[condition] ?? reasonForRuntimeClass(runtimeClass);
+  const id = CONDITIONS[condition] ?? reasonForRuntimeClassWithEvidence(runtimeClass, { storeOutcome });
   const member = REFUSAL_REASONS[id];
   if (!member) {
     // Unreachable unless CONDITIONS or REASON_FOR_RUNTIME_CLASS names a reason the table
@@ -688,6 +703,30 @@ export function refuseBodyNotSoughtFromStore({ blockNumber, observedAs, where })
   };
 }
 
+/** A runtime `SettledTransactionNotFound` on a run that did NOT ask the keyless file store:
+ *  the node's answer, and only that. The same claim as `refuseBodyNotSoughtFromStore` —
+ *  outcome `pruned` (what was observed of the node), member `not-attempted` (what the run
+ *  established) — reached through the runtime's class rather than the producer's own check.
+ *  `refusal` keeps the class as evidence. Used by `decideOutcome` and by
+ *  `migrate-refusal-reasons.mjs` for rows an older mapping published as `body-unavailable`. */
+export function refuseSettledNotFoundStoreNotAsked({ where }) {
+  return {
+    outcome: 'pruned',
+    refusal: 'SettledTransactionNotFound',
+    ...classifyRefusal({
+      condition: 'node-pruned-body-store-not-asked',
+      where,
+      narrative:
+        'The node no longer served this transaction\'s body when the replay asked for it (the '
+        + 'runtime was told the settled transaction does not exist). That is the NODE\'s answer '
+        + 'and it is not the only publisher: the keyless transaction file store serves bodies '
+        + 'for the whole of this chain\'s history, and this run did not ask it. So nothing here '
+        + 'says the transaction cannot be re-executed: a run that asks the store will decide '
+        + 'it. No trace was recorded for it.',
+    }),
+  };
+}
+
 /** The fields of a transaction row that the node's BLOCK supplies, and therefore the only
  *  ones a `withheld-no-terms` row keeps. Everything else on a row — the replay's verdict,
  *  effects, container, recorder, detail — was derived from the body. */
@@ -829,7 +868,7 @@ export function memberForLegacyUntracedRow(row) {
     return { member: 'not-attempted', why: 'the outcome names the member' };
   }
   if (outcome === 'refused') {
-    return { member: reasonForRuntimeClass(row?.refusal),
+    return { member: reasonForRuntimeClassWithEvidence(row?.refusal, row),
              why: `the runtime class the row recorded (${row?.refusal ?? 'none'})` };
   }
   if (outcome === 'pruned') {
