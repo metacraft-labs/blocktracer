@@ -42,7 +42,7 @@ import { fileURLToPath } from 'node:url';
 import {
   healthChecks, healthCheckIds, contractRuleIds, corpusSnapshotDirs,
   examineSnapshot, sweep, render, verdict, readerBuildId, modeFlagInCallerArgv,
-  compareToReading, COMMITTED_READING_PATH, HEALTH_CHECKS_PATH, REPO_ROOT,
+  compareToReading, findingKey, findingSubject, COMMITTED_READING_PATH, HEALTH_CHECKS_PATH, REPO_ROOT,
 } from './chain-health.mjs';
 import { REFUSAL_REASON_IDS, UNTRACED_OUTCOMES, TRACED_OUTCOMES, CHAIN_ABSENT_OUTCOMES }
   from './lib/refusal.mjs';
@@ -1792,6 +1792,50 @@ console.error('\n§11 — the committed reading, and the ratchet H-SOURCE-ABSENT
   bite('…and IS compared when both ran the same way — otherwise the skip would be a hole',
        !compareToReading(live, bump(SPEC.reader[0], 1), REG).ok);
 
+  // ── A FINDING THE READING DOES NOT LIST FAILS, BY NAME ────────────────────────────
+  //
+  // The figures above do not move when a check fires, so a reading compared on figures alone
+  // passed while a new check's findings landed unreviewed. These arms build the reading from
+  // THIS sweep, so they do not depend on whether the committed reading is current, and then
+  // take one thing out of it.
+  const selfReading = () => JSON.parse(JSON.stringify(live));
+  const firing = [...new Set(live.findings.map((f) => f.check))];
+  ck(`premise: this sweep raises findings to take out of a reading — ${live.findings.length} `
+     + `from [${firing.join(', ')}]`,
+     live.findings.length >= 2 && firing.length >= 1);
+  ck('control: a reading made from this very sweep describes it, findings and all',
+     compareToReading(live, selfReading(), REG).ok);
+  {
+    const gone = firing[0];
+    const r = selfReading();
+    r.checksRequested = r.checksRequested.filter((id) => id !== gone);
+    r.findings = r.findings.filter((f) => f.check !== gone);
+    const cv = compareToReading(live, r, REG);
+    const named = live.findings.filter((f) => f.check === gone)
+      .every((f) => cv.problems.some((p) => p.startsWith(`finding ${gone} ${findingSubject(f)}:`)));
+    bite(`a reading that never requested ${gone} FAILS, naming the check and every finding it `
+       + `raised — a new check's findings must not land silently`,
+         !cv.ok && cv.problems.some((p) => p.startsWith(`check ${gone}:`)) && named);
+  }
+  {
+    const f0 = live.findings[0];
+    const r = selfReading();
+    r.findings = r.findings.filter((f) => findingKey(f) !== findingKey(f0));
+    const cv = compareToReading(live, r, REG);
+    bite(`a reading missing ONE finding of a check it knows FAILS, naming exactly that one — `
+       + `${f0.check} ${findingSubject(f0)}`,
+         !cv.ok && cv.problems.length === 1
+         && cv.problems[0].startsWith(`finding ${f0.check} ${findingSubject(f0)}:`));
+  }
+  {
+    // UNCHANGED SEMANTICS, pinned: a listed finding that no longer fires is improvement, and
+    // refreshing the reading for it is a separate reviewable act.
+    const r = selfReading();
+    r.findings.push({ ...live.findings[0], txHash: '0xno-longer-fires' });
+    ck('a finding the reading lists and this sweep no longer raises is NOT a problem',
+       compareToReading(live, r, REG).ok);
+  }
+
   // ── THE SCHEMA AXIS DOES NOT NEED A BUNDLE, AND THE CORPUS COULD NOT SHOW THAT ────
   //
   // The axis's subject is the positions stream. It used to sit inside the bundle-language block,
@@ -1971,14 +2015,14 @@ console.error('');
 // So the figure is declared in three parts, and the total checked is the one for the
 // configuration that actually ran:
 //
-//   BASE_ARMS                              runs on every host      221
-//   + READER_ARMS         where `ct-print` IS present               31   → 252
-//   + NO_READER_ARMS      where it is NOT                            3   → 224
+//   BASE_ARMS                              runs on every host      226
+//   + READER_ARMS         where `ct-print` IS present               31   → 257
+//   + NO_READER_ARMS      where it is NOT                            3   → 229
 //
 // BASE_ARMS is the one the CI step comment is cross-checked against, and it is now
 // host-independent for real rather than by assertion. It is declared ONCE, as the constant
 // below: `refusal-selftest.mjs` reads that declaration out of this file's source and requires
-// the CI step's numeral to equal it, so a second copy of 221 in this file would be a copy that
+// the CI step's numeral to equal it, so a second copy of 226 in this file would be a copy that
 // can go stale.
 //
 // A SHRINK IS CAUGHT IN EITHER CONFIGURATION, which is the whole point: whichever host this runs
@@ -1986,7 +2030,7 @@ console.error('');
 // figure is a floor and neither is skipped when the reader is missing. The counter belonging to
 // the configuration that did NOT run must be zero — an arm that drifted from one block into the
 // other would otherwise be subtracted from one exact figure and added to an unchecked one.
-const BASE_ARMS = 221;
+const BASE_ARMS = 226;
 const READER_ARMS = 31;
 const NO_READER_ARMS = 3;
 const CONFIG_ARMS = HAVE_REAL_READER ? READER_ARMS : NO_READER_ARMS;
