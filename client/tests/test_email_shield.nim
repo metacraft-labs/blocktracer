@@ -10,7 +10,7 @@
 
 import std/[strutils, re, os, osproc]
 import ../src/components/layout
-import ../src/components/emailshield
+import ../src/emailshield
 import isonim/ssr/renderer
 import isonim/dsl/ui
 

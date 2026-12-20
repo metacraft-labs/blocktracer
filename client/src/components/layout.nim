@@ -27,7 +27,7 @@ import isonim/ssr/renderer
 import isonim/ssr/escape
 import isonim/dsl/ui
 import ./styles
-import ./emailshield
+import ../emailshield
 import ./debugger_css
 import ./nav
 import ./footer
