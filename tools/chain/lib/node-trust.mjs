@@ -11,6 +11,8 @@
 // `--url` IS that declared node. With no declaration the replay refuses: there is no default
 // node and no default trust.
 
+import { registerNodeRef } from './redact-node-refs.mjs';
+
 export const NODE_TRUST_KINDS = Object.freeze(['operator-run', 'trusted']);
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
@@ -25,7 +27,9 @@ export function isPublicDefaultHost(u) {
 
 /** The DEFAULT public label for a node of each kind. A label is published; a URL never is. */
 const DEFAULT_LABEL = Object.freeze({ 'operator-run': 'operator-run node', trusted: 'operator-trusted node' });
-const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9 ()_-]{0,59}$/;
+export const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9 ()_-]{0,59}$/;
+/** A decision is an operator decision ID (a fleet-ask id), never prose: q-YYYYMMDDTHHMMSS-xxxxxx. */
+export const DECISION_ID_RE = /^q-\d{8}T\d{6}-[0-9a-f]{6}$/;
 
 export class ReplayNodeNotDeclared extends Error {
   constructor(problems) {
@@ -52,6 +56,10 @@ export function normaliseNodeUrl(u) {
 
 /** The problems with a replay's node declaration; empty when the replay may run. */
 export function replayNodeProblems({ url, trustedNode, nodeTrust }) {
+  // Every node named here is replaced literally in every published row detail (B3), whether
+  // or not the declaration passes: a refused run's stderr names it too.
+  registerNodeRef(url);
+  registerNodeRef(trustedNode);
   const problems = [];
   if (!trustedNode) problems.push('no --trusted-node is declared');
   if (!NODE_TRUST_KINDS.includes(nodeTrust)) {
@@ -94,10 +102,31 @@ export function replayNodeProvenance(decl) {
   return { kind: d.kind, label };
 }
 
-/** Provenance as it may be PUBLISHED: the node URL removed (it rode along as `endpoint`). */
+/** The provenance members a published Aztec snapshot carries: an ALLOW-list (as infra's
+ *  published-provenance.jq), so a member an older build or a later producer writes (a node URL
+ *  under any name) is DROPPED unless named here. The followers' own members, plus the ones a
+ *  frozen, re-recorded or generated snapshot carries. */
+export const PUBLISHED_PROVENANCE_MEMBERS = Object.freeze(['kind', 'chain', 'label', 'replayNode',
+  'capturedAt', 'firstCapturedAt', 'recorder', 'prestateStrategy', 'nodeVersion', 'l1ChainId',
+  'rollupVersion', 'rollupAddress', 'runtimeCommit', 'tool', 'range', 'rerecordings',
+  'generatedRecordings', 'frozen', 'frozenAt', 'completeBlocks', 'note', 'of']);
+
+/** Provenance as it may be PUBLISHED: only the allow-listed members; `replayNode` cut to its
+ *  kind, label and decision; each re-recording entry without a `url`. */
 export function publishableProvenance(p) {
-  const out = { ...(p ?? {}) };
-  delete out.endpoint;
+  const out = {};
+  for (const k of PUBLISHED_PROVENANCE_MEMBERS) if (p && Object.hasOwn(p, k)) out[k] = p[k];
+  if (out.replayNode && typeof out.replayNode === 'object') {
+    const { kind, label, decision } = out.replayNode;
+    out.replayNode = { kind, label, ...(decision === undefined ? {} : { decision }) };
+  }
+  if (Array.isArray(out.rerecordings)) {
+    out.rerecordings = out.rerecordings.map((r) => {
+      if (!r || typeof r !== 'object') return r;
+      const { url, ...rest } = r;
+      return rest;
+    });
+  }
   return out;
 }
 

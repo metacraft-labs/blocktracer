@@ -128,6 +128,8 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, statSync,
          linkSync, copyFileSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
   publishableProvenance } from './lib/node-trust.mjs';
 import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
@@ -333,6 +335,7 @@ if (doReplay || redecideMode) {
     console.error(`ingest-range: ${new ReplayNodeNotDeclared(problems).message}`);
     process.exit(2);
   }
+  await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 }
 if (!redecideMode
     && (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from)) {
@@ -790,6 +793,7 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
   assertRefusalsAreClosed(snap.transactions);
   assertWritableSnapshot(snap, p);
   const tmp = `${p}.tmp`;
+  assertPublishableProvenance(snap, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
   renameSync(tmp, p);
 
@@ -1192,6 +1196,7 @@ async function replayRange(dir) {
   settleHeldFormat(snap);
   assertWritableSnapshot(snap, p);
   const tmp = `${p}.tmp`;
+  assertPublishableProvenance(snap, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
   renameSync(tmp, p);
 
@@ -1315,6 +1320,7 @@ function mergeSnapshots(keys) {
   // rows as a snapshot the reader refuses; such a union is `@3`, and only while it has one.
   merged.format = formatForGrownSnapshot(merged);
   assertWritableSnapshot(merged, join(dir, 'snapshot.json'));
+  assertPublishableProvenance(merged, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(join(dir, 'snapshot.json'), JSON.stringify(merged, null, 1) + '\n');
   return { dir, blocks: blocks.length, transactions: transactions.length, linked,
            blockHashes: blocks.map((b) => b.hash) };

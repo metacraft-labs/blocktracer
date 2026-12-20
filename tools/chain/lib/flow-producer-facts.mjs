@@ -26,10 +26,20 @@ export const PRESTATE_STRATEGY = 'replay-preceding';
  * (Recorder-Flow CXP-FLOW-1; `tools/chain/flow-floor-census.mjs` measures which still do).
  * The reader's generic sentence would read as the start of the chain's history.
  */
-export const reachReasonFor = (probe) => `the access node this capture read (${probe.accessNode}) `
+export const reachReasonFor = (probe) => `the access node this capture read `
   + `serves state only from its own spork's root, block ${probe.floor}, and refuses the block `
   + 'below it. That is the node\'s retention, an operational limit: earlier sporks are served '
   + 'only by their own nodes, so it is not where the chain\'s history begins';
+
+/**
+ * `provenance.floorProbe` as PUBLISHED: the probe's measurements without the node it asked. The
+ * access node's host is never published (Chain-Data-Ingestion §4.9), in the probe or in the
+ * reachReason sentence above; its heights, version and verdict are.
+ */
+export const publishedFloorProbe = (probe) => {
+  const { accessNode, ...rest } = probe ?? {};
+  return rest;
+};
 
 /**
  * `provenance.verification` — what each trace is checked against, where its source comes

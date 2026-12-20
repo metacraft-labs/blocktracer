@@ -48,8 +48,9 @@
 // failed conformance; see the facts module's header.
 
 import { execFile } from 'node:child_process';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync,
-  statSync, writeFileSync } from 'node:fs';
+  statSync, writeFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -150,7 +151,19 @@ async function main() {
 
   // CXP-SOL-1, Chain-Support-Matrix.md §1.1: nothing read from a source whose terms are not
   // recorded is published. The capture was free to read from it; this is where it stops.
-  const termsPath = resolve(flag('source-terms') ?? new URL('./sol-source-terms.json', import.meta.url).pathname);
+  // The table is PINNED: the committed sol-source-terms.json beside this module, and no
+  // other. `--source-terms` is accepted only when it names that same file, so a run cannot
+  // publish against a table nobody reviewed.
+  const termsPath = new URL('./sol-source-terms.json', import.meta.url).pathname;
+  const givenTerms = flag('source-terms');
+  if (givenTerms !== undefined) {
+    let same = false;
+    try { same = realpathSync(resolve(givenTerms)) === realpathSync(termsPath); } catch { same = false; }
+    if (!same) {
+      throw refuse(CONFIG_REFUSAL, `--source-terms ${givenTerms} is not the committed terms table `
+        + `${termsPath}; the table is pinned, and a change to it is a reviewed commit`);
+    }
+  }
   const history = readHistory(join(captureDir, 'history'), from, to);
   const sources = sourcesOf(capture, history);
   const unresolved = sourcesWithoutTerms(sources, JSON.parse(readFileSync(termsPath, 'utf8')).sources ?? {});
@@ -450,6 +463,7 @@ async function main() {
       frame: frames,
     });
   }
+  assertPublishableProvenance(snapshot, 'tools/chain/produce-sol-snapshot.mjs'); // §4.9, the write-time gate
   writeJson('snapshot.json', snapshot);
   console.error(JSON.stringify({ chain, window: snapshot.window, counts: snapshot.counts }));
 }

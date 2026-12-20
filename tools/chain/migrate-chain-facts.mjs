@@ -53,6 +53,7 @@
 // Dry by default: it prints what it would change and writes nothing without `--write`.
 
 import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { STATED_FACTS_FORMAT, REFUSAL_REASON_FORMAT, requiresStatedFacts, statedFactsMissing,
@@ -161,6 +162,8 @@ function indentOf(text, path) {
 
 function save(path, doc, indent) {
   if (indent === null) return;
+  // §4.9, the write-time gate (a no-op on a document with no provenance)
+  assertPublishableProvenance(doc, 'tools/chain/migrate-chain-facts.mjs');
   if (write) writeFileSync(path, JSON.stringify(doc, null, indent) + '\n');
 }
 

@@ -57,6 +57,7 @@
 //        [--url https://aztec-testnet.drpc.org] [--checkpoint 100] [--dry-run]
 
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join } from 'node:path';
 
 import { assertRefusalsAreClosed, classifyRefusal, positionInBlock } from './lib/refusal.mjs';
@@ -169,6 +170,7 @@ function save() {
   // whole-file diff in which the fifty rows that actually changed cannot be
   // found, and a reviewer's only way to check that a frozen capture survived
   // is to read the diff.
+  assertPublishableProvenance(snap, 'tools/chain/backfill-blocks.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
   renameSync(tmp, snapPath);
 }

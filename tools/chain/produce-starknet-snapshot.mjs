@@ -44,6 +44,7 @@
 //   2  a CONFIGURATION refusal: a flag is missing or malformed
 
 import { spawn } from 'node:child_process';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync,
          writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -827,6 +828,7 @@ export async function main(argv) {
     })),
   });
 
+  assertPublishableProvenance(snapshot, 'tools/chain/produce-starknet-snapshot.mjs'); // §4.9, the write-time gate
   writeJson('snapshot.json', snapshot);
 
   console.log(`${HERE}: wrote ${out}`);

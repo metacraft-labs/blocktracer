@@ -152,6 +152,7 @@
 // re-capture, which matters because these captures cannot be retaken.
 
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { relative, resolve, sep } from 'node:path';
 
 import { isRefusalReason, isUntracedOutcome, memberForLegacyUntracedRow,
@@ -471,6 +472,7 @@ for (const path of paths) {
     settleHeldFormat(snap);
     assertWritableSnapshot(snap, path);
     const tmp = `${path}.tmp`;
+    assertPublishableProvenance(snap, 'tools/chain/migrate-refusal-reasons.mjs'); // §4.9, the write-time gate
     writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
     renameSync(tmp, path);
     console.log(`  written`);

@@ -66,6 +66,7 @@
 //   2  a CONFIGURATION refusal: a flag is missing or malformed
 
 import { execFile } from 'node:child_process';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { createHash } from 'node:crypto';
 import {
   copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync,
@@ -777,6 +778,7 @@ async function main(argv, seams = {}) {
       renameSync(`${p}.tmp`, p);
     }
   }
+  assertPublishableProvenance(snapshot, 'tools/chain/produce-aptos-snapshot.mjs'); // §4.9, the write-time gate
   writeJson('snapshot.json', snapshot);
   console.log(`wrote ${out}: blocks ${lo}..${hi}, ${rows.length} transaction(s), `
     + `${traced.size} with a recording`);

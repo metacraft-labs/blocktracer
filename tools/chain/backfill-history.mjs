@@ -46,6 +46,7 @@
 //        [--expect-rollup 0x…] [--concurrency 4] [--checkpoint 500] [--chain SLUG]
 
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -147,6 +148,7 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, height
     // A resumed pre-L6 history with no legacy row left is written at `@4` (L6 hold gate).
     settleHeldFormat(snap);
     assertWritableSnapshot(snap, snapPath);
+    assertPublishableProvenance(snap, 'tools/chain/backfill-history.mjs'); // §4.9, the write-time gate
     writeFileSync(`${snapPath}.tmp`, JSON.stringify(snap, null, 1) + '\n');
     renameSync(`${snapPath}.tmp`, snapPath);
   };

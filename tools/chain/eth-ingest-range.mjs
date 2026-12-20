@@ -185,6 +185,7 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync,
          statSync, linkSync, copyFileSync, rmSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join, resolve, dirname, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -607,6 +608,7 @@ export function main() {
         linked++;
       }
     }
+    assertPublishableProvenance(merged, 'tools/chain/eth-ingest-range.mjs'); // §4.9, the write-time gate
     writeFileSync(join(MERGED, 'snapshot.json'), JSON.stringify(merged, null, 1) + '\n');
     return { dir: MERGED, blocks: blocks.length, transactions: transactions.length,
              linked, blockHashes: blocks.map((b) => b.hash),

@@ -56,6 +56,8 @@
 // count. If a datum could not be read, the row says so by name; there is no default that stands in
 // for a fact.
 
+import { assertPublishableProvenance } from './lib/publishable.mjs';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
   from './lib/node-trust.mjs';
 import { mkdir, rm, writeFile, readFile, copyFile } from 'node:fs/promises';
@@ -127,6 +129,7 @@ if (!ctWriter) die('--ct-writer <aztec_ct_writer.wasm> (or $CT_WRITER_WASM_PATH)
   const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
   if (problems.length) die(new ReplayNodeNotDeclared(problems).message);
 }
+await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 const REPLAY_NODE = (() => {
   try { return replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }); }
   catch (e) { die(e.message); }
@@ -589,6 +592,7 @@ const snapshot = {
 // ING-3's gate, applied before this becomes a file, exactly as the follower applies it.
 assertRefusalsAreClosed(snapshot.transactions);
 assertWritableSnapshot(snapshot, join(outDir, 'snapshot.json'));
+assertPublishableProvenance(snapshot, 'tools/chain/capture-chain.mjs'); // §4.9, the write-time gate
 await writeFile(join(outDir, 'snapshot.json'), JSON.stringify(snapshot, null, 1) + '\n');
 console.error(`capture-chain: wrote ${join(outDir, 'snapshot.json')}`);
 console.error(`capture-chain: ${snapshot.counts.replayed} reproduced, ${snapshot.counts.divergent} divergent `

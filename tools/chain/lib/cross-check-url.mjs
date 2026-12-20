@@ -5,6 +5,8 @@
 // the URL is refused when it is malformed, given twice or without a value, plain http off
 // loopback, the primary node itself, or any dRPC host (the primary's own substrate today).
 
+import { registerNodeRef } from './redact-node-refs.mjs';
+
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const SAME_SUBSTRATE = [/(^|\.)drpc\.org$/i];
 
@@ -47,6 +49,7 @@ export function crossCheckUrlFromArgv(argv, primaryUrl) {
     }
   }
   if (found.length === 0) return '';
+  for (const f of found) registerNodeRef(f); // replaced literally in every row detail (B3)
   if (found.length > 1) throw new CrossCheckUrlRefused(`given ${found.length} times`);
   const url = normaliseCrossCheckUrl(found[0]);
   if (url === null) {

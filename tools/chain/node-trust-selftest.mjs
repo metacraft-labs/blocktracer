@@ -257,10 +257,230 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
     ['error at [2001:db8::1]:8545', '2001:db8'],
     ['ws://node.example.org/ws closed', 'node.example.org'],
   ]) ok(!redactNodeRefs(t).includes(gone), `J1 redacted: ${t}`);
+  for (const [t, gone] of [
+    ['connect ECONNREFUSED fd00::5:8545', 'fd00'],
+    ['at 2001:db8:0:0:0:0:0:1 port', '2001'],
+    ['aztec-node-01:8080 refused', 'aztec-node-01'],
+    ['localhost:8545 down', 'localhost'],
+    ['GET https%3A%2F%2Fnode.example.org%2Frpc failed', 'example'],
+    ['host node%2Eexample%2Eorg', 'example'],
+    ['node.example.sh:8545', 'example'],
+    ['peer evil.md', 'evil'],
+    ['peer x.rs and y.py', 'x.rs'],
+  ]) ok(!redactNodeRefs(t).includes(gone), `J4 redacted (IPv6 bare, single label:port, percent-encoded, ccTLD): ${t}`);
+  ok(redactNodeRefs('peer x.rs and y.py').includes('<host> and <host>'), 'J4 .rs and .py are ccTLDs, never kept as file names');
+  ok(redactNodeRefs('at 10:27:20, 2026-12-20T10:27:20.123Z, ratio 3:4, abcd:ef01, replay.mjs:42') === 'at 10:27:20, 2026-12-20T10:27:20.123Z, ratio 3:4, abcd:ef01, replay.mjs:42',
+    'J4 control: times, ratios, short hex pairs and file:line are kept');
+  {
+    const { registerNodeRef, resolveNodeRefs, declaredNodeRefs } = await import('./lib/redact-node-refs.mjs');
+    const { replayNodeProblems: rnp } = await import('./lib/node-trust.mjs');
+    rnp({ url: 'https://my-aztec-box.lan:8080', trustedNode: 'https://my-aztec-box.lan:8080', nodeTrust: 'operator-run' });
+    registerNodeRef('localhost');
+    await resolveNodeRefs();
+    ok(declaredNodeRefs().includes('my-aztec-box.lan'), 'J5 replayNodeProblems registers the declared node');
+    ok(declaredNodeRefs().some((a) => a === '127.0.0.1' || a === '::1'), 'J5 a registered host\'s resolved addresses are registered (localhost)');
+    const d5 = redactNodeRefs('MY-AZTEC-BOX.lan said no; peer my-aztec-box.lan%3A8080 reset');
+    ok(!/aztec-box/i.test(d5), `J5 the DECLARED host is replaced literally, any case, any shape: ${JSON.stringify(d5)}`);
+  }
   ok(redactNodeRefs('in historical_state.ts via replay.mjs and ingest.nim at 0x2e17') === 'in historical_state.ts via replay.mjs and ingest.nim at 0x2e17',
     'J2 control: file names and hex values are kept');
   const d = refusalDetail('NodeUnreachable: fetch https://aztec.drpc.org failed at 10.1.2.3:80', 'NodeUnreachable');
   ok(d.length > 0 && !/drpc|10\.1\.2\.3/.test(d), `J3 refusalDetail (every row detail) publishes no URL or host: ${JSON.stringify(d)}`);
+}
+
+// ── K. the scan reads every way a member reaches provenance ──────────────────────────────────
+{
+  const { scanSource } = await import('./lib/provenance-scan.mjs');
+  const t = (src) => scanSource(src).map((h) => h.path).join();
+  for (const [src, want, what] of [
+    ["provenance: { 'endpoint': u, \"rpcUrl\": v, ok: 1 }", 'provenance.endpoint,provenance.rpcUrl', 'QUOTED keys'],
+    ['snap.provenance.endpoint = url;', 'provenance.endpoint', 'a member ASSIGNMENT'],
+    ["snap.provenance['nodeUrl'] = url;", 'provenance.nodeUrl', 'a bracketed member assignment'],
+    ['snap.provenance.meta = { host };', 'provenance.meta.host', 'an object literal assigned to a member'],
+    ['Object.assign(snap.provenance, { url }, { ok: 1, accessNode: n });', 'provenance.url,provenance.accessNode', 'Object.assign literals'],
+    ["Object.assign(s.provenance['x'], { rpcUrl });", 'provenance.x.rpcUrl', 'Object.assign into a bracketed member'],
+    ['provenance: { chain, ...{ endpoint }, ...(c ? { host: h } : {}) }', 'provenance.endpoint,provenance.host', 'object literals inside a SPREAD'],
+  ]) ok(t(src) === want, `K1 the scan catches ${what}: ${t(src) || '(nothing)'}`);
+  for (const [src, what] of [
+    ['if (snap.provenance.endpoint === u) {} const e = snap.provenance.endpoint;', 'comparisons and reads'],
+    ["provenance: { chain: url, label: 'url', ...meta } // endpoint: x", 'values, strings, opaque spreads and comments'],
+    ['provenance: { endpointControl: { http: 1 }, rollupAddress: 3 }', 'a measurement and a contract address'],
+    ["// snap.provenance.endpoint = u\nconst s = 'snap.provenance.url = u';", 'an assignment inside a comment or a string'],
+  ]) ok(t(src) === '', `K2 control: not reported: ${what}`);
+  // a quote inside a REGEX LITERAL must not open a phantom string that hides the code after it
+  ok(t("const q = /(['\"`])\\s*\\1/g; const r = a / b / c;\nsnap.provenance.endpoint = u;") === 'provenance.endpoint',
+    'K3 a regex literal holding quotes, and division, do not hide a later assignment');
+  ok(t("if (ok) /'/.test(x);\nsnap.provenance.endpoint = u;") === 'provenance.endpoint',
+    'K4 a regex after `)` the blanker reads as division hides at most its own line');
+}
+
+// ── L. the WRITE-TIME gate: a snapshot is refused before it reaches disk ─────────────────────
+{
+  const { publishableProblems } = await import('./lib/publishable.mjs');
+  const { producerFiles } = await import('./lib/provenance-scan.mjs');
+  const base = () => ({ provenance: { chain: 'aztec-mainnet', kind: 'live-capture', label: 'g',
+    replayNode: { kind: 'operator-run', label: 'operator-run node' } } });
+  ok(publishableProblems(base()).length === 0, 'L1 control: a clean provenance passes');
+  const legacy = base(); legacy.provenance.endpoint = N; legacy.provenance.rerecordings = [{ at: 'x', url: N }];
+  ok(publishableProblems(legacy).length === 0 && !('endpoint' in legacy.provenance) && !('url' in legacy.provenance.rerecordings[0]),
+    'L2 the two legacy members (endpoint, rerecordings[].url) are DROPPED, as the reader drops them');
+  for (const [mut, what] of [
+    [(p) => { p.dataSource = 'https://n.example.org'; }, 'a URL under any other key'],
+    [(p) => { p.note = 'taken via 10.0.0.5'; }, 'an IP inside prose'],
+    [(p) => { p.replayNode.url = 'https://n.example.org'; }, 'a URL inside replayNode'],
+    [(p) => { p.replayNode.host = 'x'; }, 'a replayNode member other than kind, label, decision'],
+    [(p) => { p.replayNode.decision = 'the operator said yes on chat'; }, 'a decision in PROSE'],
+    [(p) => { p.replayNode.decision = 'q-2026-12-20-fa1ce4'; }, 'a malformed decision id'],
+    [(p) => { p.replayNode.label = 'node.example.org'; }, 'a host passed off as a label'],
+    [(p) => { p.replayNode.kind = 'public'; }, 'an unknown kind'],
+  ]) { const x = base(); mut(x.provenance); ok(publishableProblems(x).length > 0, `L3 refused at write time: ${what}`); }
+  const okDecision = base(); okDecision.provenance.replayNode.decision = 'q-20261220T083345-fa1ce4';
+  ok(publishableProblems(okDecision).length === 0, 'L3 control: a decision that is a fleet-ask id passes');
+  // DISCOVERED: every tool that writes a snapshot calls the gate at least once per write
+  // a write call whose LINE names snapshot.json or serialises a snapshot-shaped variable
+  const writeRe = /(?:writeFile(?:Sync)?|writeJson)\([^\n]*(?:'snapshot\.json'|JSON\.stringify\((?:snap|snapshot|merged)\b)/g;
+  const missing = [];
+  let writers = 0;
+  for (const f of producerFiles(HERE)) {
+    const src = readFileSync(f, 'utf8');
+    const writes = (src.match(writeRe) ?? []).length;
+    if (!writes) continue;
+    writers++;
+    const gates = (src.match(/assertPublishableProvenance\(/g) ?? []).length;
+    if (gates < writes) missing.push(`${f.split('/').pop()} (${writes} write(s), ${gates} gate(s))`);
+  }
+  ok(writers >= 15 && missing.length === 0, `L4 every one of the ${writers} snapshot writers gates each write${missing.length ? `: ${missing.join(', ')}` : ''}`);
+  ok((readFileSync(join(HERE, 'follow-chain.mjs'), 'utf8').match(/async function saveSnapshot\(s\) \{\n[^\n]*assertPublishableProvenance\(s,/) ?? []).length === 1,
+    'L4 follow-chain gates inside saveSnapshot, the one place it writes');
+  // REAL BOUNDARY: a writer run as a process refuses a hostile snapshot and leaves the file as it was
+  {
+    const { mkdtempSync: mk, writeFileSync: wf, rmSync: rm } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { createHash } = await import('node:crypto');
+    const { spawnSync } = await import('node:child_process');
+    const fx = JSON.parse(readFileSync(join(HERE, '../../tests/fixtures/chain-snapshots/aztec-mainnet-live/snapshot.json'), 'utf8'));
+    fx.counts.blocks += 7; // a stale tally, so the tool has a reason to write
+    const d = mk(join(tmpdir(), 'gate-'));
+    const run = (snap) => {
+      const f = join(d, 'snapshot.json');
+      wf(f, `${JSON.stringify(snap, null, 1)}\n`);
+      const before = createHash('sha256').update(readFileSync(f)).digest('hex');
+      const r = spawnSync(process.execPath, [join(HERE, 'migrate-refusal-reasons.mjs'), f], { encoding: 'utf8' });
+      return { rc: r.status, err: r.stderr, changed: createHash('sha256').update(readFileSync(f)).digest('hex') !== before, after: JSON.parse(readFileSync(f, 'utf8')) };
+    };
+    const hostile = run({ ...fx, provenance: { ...fx.provenance, dataSource: 'https://n.example.org' } });
+    ok(hostile.rc !== 0 && /ProvenanceNotPublishable/.test(hostile.err) && !hostile.changed,
+      `L5 migrate-refusal-reasons REFUSES a hostile provenance and leaves the file byte-identical (rc ${hostile.rc})`);
+    const clean = run(fx);
+    ok(clean.rc === 0 && clean.changed && !('endpoint' in clean.after.provenance),
+      `L5 control: the same stale snapshot without it is written, legacy endpoint dropped (rc ${clean.rc})`);
+    rm(d, { recursive: true, force: true });
+  }
+}
+
+// ── M. publishableProvenance is an ALLOW-list ─────────────────────────────────────────────────
+{
+  const { PUBLISHED_PROVENANCE_MEMBERS } = await import('./lib/node-trust.mjs');
+  const got = publishableProvenance({ chain: 'c', kind: 'live-capture', endpoint: N, rpcUrl: N, nodeHost: 'n.example.org',
+    recorder: { r: 1 }, replayNode: { kind: 'trusted', label: 'x', url: N, decision: 'q-20261220T083345-fa1ce4' },
+    rerecordings: [{ at: 't', url: N }] });
+  ok(JSON.stringify(got) === JSON.stringify({ kind: 'live-capture', chain: 'c', replayNode: { kind: 'trusted', label: 'x', decision: 'q-20261220T083345-fa1ce4' }, recorder: { r: 1 }, rerecordings: [{ at: 't' }] }),
+    `M1 only named members survive; replayNode cut to kind/label/decision; re-recordings lose url: ${JSON.stringify(got)}`);
+  const { URLISH_RE } = await import('./lib/provenance-scan.mjs');
+  ok(PUBLISHED_PROVENANCE_MEMBERS.length > 10 && !PUBLISHED_PROVENANCE_MEMBERS.some((k) => URLISH_RE.test(k)),
+    'M2 the allow-list names no member the scan reads as URL-ish');
+  const { DECISION_ID_RE } = await import('./lib/node-trust.mjs');
+  ok(DECISION_ID_RE.test('q-20261220T083345-fa1ce4') && !DECISION_ID_RE.test('yes, per chat') && !DECISION_ID_RE.test('q-20261220T083345-fa1ce4 approved'),
+    'M3 a decision is an id only: prose, or an id with prose after it, is not one');
+}
+
+// ── N. each VALUE exemption allows exact values at an exact path on one chain ──────────────────
+{
+  const { provenanceValueProblems: vp, EXEMPT_VALUE_PATHS } = await import('./lib/provenance-scan.mjs');
+  ok(EXEMPT_VALUE_PATHS.length === 2, 'N1 exactly two value exemptions (Solana attribution, Starknet executor registry)');
+  const sn = (e, chain = 'starknet-mainnet') => vp({ provenance: { chain, executor: e } }).length;
+  ok(sn('blockifier 0.20.0-rc.1 (crates.io) + blockifier-patch') === 0, 'N2 control: the Starknet executor may name crates.io');
+  ok(sn('blockifier via node.example.io') === 1 && sn('https://crates.io/x') === 1 && sn('crates.io and rpc.example.org') === 1,
+    'N2 any OTHER host, or a URL, in the executor string is refused');
+  ok(sn('x (crates.io)', 'aztec-mainnet') === 1 && vp({ provenance: { chain: 'starknet-mainnet', note: 'crates.io' } }).length === 1,
+    'N2 crates.io on another chain, or at another path, is refused');
+  const so = (u) => vp({ provenance: { chain: 'solana-mainnet', accountProviders: [u] } }).length;
+  ok(so('https://api.mainnet-beta.solana.com') === 0 && so('https://evil.example.org') === 1,
+    'N3 a Solana attribution must be a source the committed terms table lists');
+}
+
+// ── J6. the declared node is replaced at TOKEN BOUNDARIES, never inside a neighbour ────────────
+{
+  const { registerNodeRef, redactNodeRefs: r } = await import('./lib/redact-node-refs.mjs');
+  registerNodeRef('http://10.0.0.5:8080'); registerNodeRef('https://node.lan'); registerNodeRef('https://[fd00::5]:8545');
+  for (const [t, want] of [
+    ['peer 10.0.0.5:8080 reset', 'peer <node>:8080 reset'],
+    ['at 10.0.0.5.', 'at <node>.'],
+    ['GET http://10.0.0.5/rpc', 'GET http://<node>/rpc'],
+    ['node.lan:443 said no', '<node>:443 said no'],
+    ['[fd00::5]:8545 closed', '[<node>]:8545 closed'],
+  ]) ok(r(t) === want, `J6 the declared node itself is replaced: ${JSON.stringify(t)} -> ${JSON.stringify(r(t))}`);
+  for (const t of ['peer 10.0.0.50 reset', 'peer 110.0.0.5 reset', 'mynode.lan said', 'node.lan.example said',
+    'sub.node.lan said', 'fd00::50 closed', 'GET https://10.0.0.55/rpc']) {
+    const got = r(t);
+    ok(!got.includes('<node>') && !/<node>\w|\w<node>/.test(got), `J6 a NEIGHBOUR is not cut by the literal: ${JSON.stringify(t)} -> ${JSON.stringify(got)}`);
+    ok(got !== t && !/\d+\.\d+\.\d+\.\d+|\.lan\b|fd00/.test(got), `J6 ...and the generic rules still redact it: ${JSON.stringify(got)}`);
+  }
+}
+
+// ── L6. EVERY snapshot writer is found: any tool naming a snapshot that writes any file ─────────
+{
+  const { ungatedSnapshotWriters, NOT_SNAPSHOT_WRITERS } = await import('./lib/provenance-scan.mjs');
+  const { mkdtempSync: mk, mkdirSync: md, writeFileSync: wf, rmSync: rm, existsSync: ex } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  ok(ungatedSnapshotWriters(HERE).length === 0, `L6 no tool that names a snapshot and writes a file is ungated: ${ungatedSnapshotWriters(HERE).join(', ')}`);
+  ok(Object.keys(NOT_SNAPSHOT_WRITERS).every((f) => ex(join(HERE, f))), 'L6 every listed non-writer exists (the list cannot outlive its files)');
+  const found = (files) => {
+    const d = mk(join(tmpdir(), 'writers-'));
+    md(join(d, 'lib'));
+    for (const [f, src] of Object.entries(files)) wf(join(d, f), src);
+    const got = ungatedSnapshotWriters(d).join(' ');
+    rm(d, { recursive: true, force: true });
+    return got;
+  };
+  for (const [src, what] of [
+    ["const p = join(dir, 'snapshot.json'); fs.writeFileSync(p, JSON.stringify(doc));", 'writeFileSync of any variable'],
+    ["await rename(tmp, join(d, 'snapshot.json'));", 'a rename into place'],
+    ["copyFileSync(a, `${d}/snapshot.json`);", 'a copy'],
+    ["import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs'; writeFileSync(argv[0], text);", 'a path from argv, named only by the format'],
+    ["writeFileAtomic(join(d, 'snapshot.json'), body);", 'an atomic-write helper'],
+  ]) ok(found({ 'x.mjs': src }) === 'x.mjs', `L6 found as a writer: ${what}`);
+  ok(found({ 'x.mjs': "// writes snapshot.json\nwriteFileSync(join(d, 'report.json'), t);" }) === '', 'L6 control: snapshot.json only in a comment');
+  ok(found({ 'x.mjs': "const s = readFileSync(join(d, 'snapshot.json'));" }) === '', 'L6 control: a reader that writes nothing');
+  ok(found({ 'x.mjs': "assertPublishableProvenance(doc, 'x'); writeFileSync(join(d, 'snapshot.json'), t);" }) === '', 'L6 control: a gated writer');
+}
+
+// ── J7. boundaries per literal KIND: a single-label host with a port, and IPv6 :: forms ────────
+{
+  const { registerNodeRef, redactNodeRefs: r } = await import('./lib/redact-node-refs.mjs');
+  registerNodeRef('http://geth:8545');
+  ok(r('dial tcp geth:8545: connect: connection refused') === 'dial tcp <node>:8545: connect: connection refused',
+    `J7 a declared SINGLE-LABEL node with a port, then a colon, is replaced: ${JSON.stringify(r('dial tcp geth:8545: connect: connection refused'))}`);
+  for (const t of ['dial tcp geth2:8545: connect', 'mygeth:8545 x', 'geth.example:8545 x']) {
+    ok(!r(t).includes('<node>') && !/geth/.test(r(t)), `J7 near miss: not the node, still redacted: ${JSON.stringify(t)} -> ${JSON.stringify(r(t))}`);
+  }
+  ok(r('dial tcp other:8545: connect') === 'dial tcp <host>: connect', 'J7 the generic single-label rule also redacts host:port followed by a colon');
+  // fd00::5 is declared (J6): a DIFFERENT address that begins with it is not the node
+  ok(!r('fd00::5:8 refused').includes('<node>') && r('fd00::5:8 refused') === '<host> refused',
+    `J7 a different IPv6 (fd00::5:8) is not cut by the literal fd00::5: ${JSON.stringify(r('fd00::5:8 refused'))}`);
+  ok(r('fd00::5 refused') === '<node> refused' && r('[fd00::5]:8545 closed') === '[<node>]:8545 closed',
+    'J7 near miss: fd00::5 itself, bare or bracketed with a port, IS the node');
+  ok(r('fd00::55 refused') === '<host> refused', 'J7 near miss: fd00::55 is another address, redacted generically');
+}
+
+// ── J8. an IPv4 address glued to a letter is still an address ─────────────────────────────────
+{
+  const { redactNodeRefs: r } = await import('./lib/redact-node-refs.mjs');
+  // 10.0.0.5 is declared (J6)
+  ok(r('dial ip10.0.0.5:8080 x') === 'dial ip<node>:8080 x', `J8 the declared IPv4 after a letter is replaced: ${JSON.stringify(r('dial ip10.0.0.5:8080 x'))}`);
+  ok(r('dial ip10.0.0.6:80 x') === 'dial ip<host> x', `J8 any IPv4 after a letter is redacted generically, port included: ${JSON.stringify(r('dial ip10.0.0.6:80 x'))}`);
+  ok(r('ip10.0.0.50 x') === 'ip<host> x' && r('ip110.0.0.5 x') === 'ip<host> x',
+    'J8 near miss: 10.0.0.50 and 110.0.0.5 after a letter are not the node, and are still redacted');
 }
 
 console.log(`\n${n - failed}/${n} passed`);
