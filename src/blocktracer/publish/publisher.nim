@@ -121,7 +121,33 @@ func supersedableKey*(k: string): bool =
   ## which left 27 served mainnet transactions missing from their blocks' pages. Every other
   ## content object keeps skip-if-present unless `--refresh`. An unchanged block object is
   ## still not rewritten.
-  k.startsWith("d/") and "/block/" in k
+  ## EXACTLY that shape: four segments, `d`, a chain, `block`, a `.json` name. A look-alike
+  ## (`d/x/blocks/…`, `d/x/y/block/…`, `t/…/block/…`) is not a block object.
+  let p = k.split('/')
+  p.len == 4 and p[0] == "d" and p[1].len > 0 and p[2] == "block" and p[3].endsWith(".json")
+
+func cacheControlFor*(key: string): string =
+  ## The Cache-Control a published object is uploaded with: none, for every class today (the
+  ## edge decides from its own rules). Stated as a function so the guard below has one place
+  ## to check.
+  ""
+
+func immutableCacheProblem*(key, cacheControl: string): string =
+  ## A SUPERSEDED key (a block object) must never be uploaded with a header that lets an edge
+  ## keep it unchanged: `immutable`, or a max-age / s-maxage above one hour. A cached old block
+  ## object would outlive the supersede. "" when acceptable.
+  if not supersedableKey(key) or cacheControl.len == 0: return ""
+  let c = cacheControl.toLowerAscii
+  if "immutable" in c:
+    return key & " would be uploaded as immutable (" & cacheControl & ") and it is superseded when its content changes"
+  for d in c.split(','):
+    let kv = d.strip.split('=')
+    if kv.len == 2 and kv[0].strip in ["max-age", "s-maxage"]:
+      try:
+        if parseInt(kv[1].strip) > 3600:
+          return key & " would be cached for " & kv[1].strip & "s (" & cacheControl & ") and it is superseded when its content changes"
+      except ValueError: discard
+  ""
 
 func rankOf*(cls: ObjClass): int =
   ## Upload order (§2.2). Lower first; `ocCurrent` is always last.
@@ -914,7 +940,10 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     m{"container"}{"encoding"}.getStr("")
 
   proc item(key, srcPath: string): BulkItem =
-    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key))
+    let cc = cacheControlFor(key)
+    let bad = immutableCacheProblem(key, cc)
+    if bad.len > 0: raise newException(PublishError, bad)
+    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key), cacheControl: cc)
 
   let overwrite = toHashSet(opts.overwritePages)
 

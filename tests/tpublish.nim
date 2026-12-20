@@ -1271,3 +1271,33 @@ suite "a BLOCK object is superseded when its content changes; other content keep
     let res = publishTree(store, tree, defaultOptions())[0]
     check txKey notin res.contentRefreshed
     check store.get(txKey).data == before
+
+suite "a block object is recognised by its EXACT key shape, and is never uploaded as immutable":
+  test "the exact shape d/{chain}/block/{hash}.json, and look-alikes that are not":
+    check supersedableKey("d/aztec/block/0xab.json")
+    check not supersedableKey("d/aztec/blocks/0xab.json")
+    check not supersedableKey("d/aztec/x/block/0xab.json")
+    check not supersedableKey("t/ab/cd/block/0xab.json")
+    check not supersedableKey("d/aztec/block/0xab.ct")
+    check not supersedableKey("d//block/0xab.json")
+    check not supersedableKey("xd/aztec/block/0xab.json")
+
+  test "the guard refuses an immutable or long-lived header on a block object, and only there":
+    check immutableCacheProblem("d/aztec/block/0xab.json", "public, max-age=31536000, immutable").len > 0
+    check immutableCacheProblem("d/aztec/block/0xab.json", "public, s-maxage=86400").len > 0
+    check immutableCacheProblem("d/aztec/block/0xab.json", "public, max-age=60").len == 0
+    check immutableCacheProblem("d/aztec/block/0xab.json", "").len == 0
+    check immutableCacheProblem("d/aztec/tx/ab/0xab.json", "public, max-age=31536000, immutable").len == 0
+
+  test "the publisher's own header for a block object passes the guard (none is set)":
+    check immutableCacheProblem("d/aztec/block/0xab.json", cacheControlFor("d/aztec/block/0xab.json")).len == 0
+    check cacheControlFor("d/aztec/block/0xab.json") == ""
+
+  test "a full publish writes no Cache-Control rule for any block object":
+    let tree = tmp("nocache-tree")
+    genGen1(tree, seed)
+    let dest = tmp("nocache-store")
+    discard publishTree(newLocalObjectStore(dest), tree, defaultOptions())
+    let hp = dest / "_headers"
+    let rules = if fileExists(hp): readFile(hp) else: ""
+    check "Cache-Control" notin rules
