@@ -170,7 +170,8 @@ function produce(mutateResults, mutateBlocks, { mutateCapture, extraArgs = [] } 
       '--ct-print', stub, '--recorder-commit', 'c3ca118c312661ae51a68afcccaa49376fdc91dd',
       '--from', '459262600', '--to', '459262602', '--out', join(work, 'snap'),
       ...extraArgs.map((a) => (typeof a === 'function' ? a(work) : a))], { stdio: 'pipe' });
-    return { ok: true, snapshot: JSON.parse(readFileSync(join(work, 'snap', 'snapshot.json'), 'utf8')) };
+    return { ok: true, snapshot: JSON.parse(readFileSync(join(work, 'snap', 'snapshot.json'), 'utf8')),
+             capture: JSON.parse(readFileSync(join(work, 'cap', 'capture.json'), 'utf8')) };
   } catch (e) {
     return { ok: false, stderr: String(e.stderr ?? '') + String(e.stdout ?? '') };
   } finally {
@@ -272,7 +273,8 @@ arm('test_an_unresolved_terms_answer_blocks_publication_not_ingestion', () => {
   assert.equal(allowed.snapshot.transactions.length, produced.snapshot.transactions.length);
   // And the committed table holds exactly the sources the committed capture read.
   assert.deepEqual(Object.keys(terms.sources).sort(),
-    [...new Set([produced.snapshot.provenance.endpoint, ...produced.snapshot.provenance.accountProviders])].sort());
+    // the blocks source is read from the CAPTURE: provenance no longer names the node (§4.9)
+    [...new Set([produced.capture.providers?.blocks, ...produced.snapshot.provenance.accountProviders])].sort());
 });
 
 // ── the divergence corpus, per cell (CXP-SOL-4) ─────────────────────────────────────────

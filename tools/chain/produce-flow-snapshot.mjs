@@ -317,7 +317,7 @@ async function main() {
       kind: 'live-capture',
       chain: CHAIN_SLUG,
       label: 'Real Flow mainnet data',
-      endpoint: anyTranscript.accessNode,
+      // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
       recorder: recorderProvenance(RECORDER, recorderBinary),
       prestateStrategy: PRESTATE_STRATEGY,
       reachReason: reachReasonFor(floor),
@@ -501,7 +501,7 @@ async function main() {
     measuredBy: { tool: HERE,
                   resolver: 'contract code registers of the replayed state, through the recorder',
                   runtimeCommit: recorderCommit },
-    endpoint: anyTranscript.accessNode,
+    // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
     counts: {
       transactionsConsidered: traced.length,
       transactionsWithSourceBundle: traced.length,

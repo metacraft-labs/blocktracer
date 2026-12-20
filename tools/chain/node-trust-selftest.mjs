@@ -180,19 +180,49 @@ try { replayNodeProvenance({ url: N, trustedNode: N, nodeTrust: 'operator-run', 
 ok(badLabel instanceof ReplayNodeNotDeclared, 'H2 a label that is a hostname is refused');
 ok(replayNodeProvenance({ url: N, trustedNode: N, nodeTrust: 'operator-run', nodeLabel: 'ING-5 node (mainnet)' }).label === 'ING-5 node (mainnet)',
   'H2 control: a plain label is published as given');
-for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs']) {
-  const src = readFileSync(join(HERE, f), 'utf8');
-  // every provenance literal the producer writes (`provenance: {`, `provenance = {`)
-  const blocks = [...src.matchAll(/provenance(: | = )\{[\s\S]{0,3000}?\n\s*\}/g)].map((m) => m[0]);
-  ok(blocks.length > 0 && blocks.every((b) => !/\bendpoint:/.test(b)),
-    `H3 ${f} writes no endpoint into any of its ${blocks.length} provenance literal(s)`);
+// DISCOVERED, not a hard-coded list: every tools/chain producer, every object written to
+// provenance or as an artifact-resolution sidecar, no URL-ish key (keyed or shorthand).
+{
+  const { scanAll, scanSource, producerFiles } = await import('./lib/provenance-scan.mjs');
+  const files = producerFiles(HERE);
+  const hits = scanAll(HERE);
+  ok(files.length > 30 && hits.length === 0,
+    `H3 none of the ${files.length} producers writes a URL-ish key into provenance or an artifact-resolution sidecar`
+    + (hits.length ? `: ${hits.map((h) => `${h.file.split('/').pop()}:${h.line} ${h.key}`).join(', ')}` : ''));
+  const keys = (src) => scanSource(src).map((h) => h.key).join();
+  ok(keys('s.provenance = { chain, endpoint }') === 'endpoint', 'H3 control: the scanner sees a shorthand endpoint');
+  ok(keys('provenance: { kind: 1, url: u }') === 'url', 'H3 control: …a keyed url');
+  ok(keys('snapshot.provenance.rerecordings.push({ at, url, })') === 'url', 'H3 control: …a pushed entry');
+  ok(keys("writeJson('a.json', { format: 'blocktracer/artifact-resolution@1', endpoint: e })") === 'endpoint',
+    'H3 control: …an artifact-resolution sidecar');
+  ok(keys("provenance: { chain: url, label: 'url', ...meta } // endpoint: x") === '', 'H3 control: values, strings, spreads and comments are not keys');
 }
+ok(/for \(const r of snapshot\.provenance\.rerecordings\)[^\n]*delete r\.url/.test(readFileSync(join(HERE, 'rerecord-snapshot.mjs'), 'utf8')),
+  'H3 rerecord-snapshot drops the url an older re-recording entry carries');
 ok(/delete snapshot\.provenance\.endpoint/.test(readFileSync(join(HERE, 'rerecord-snapshot.mjs'), 'utf8')), 'H3 rerecord-snapshot drops an inherited endpoint');
 ok(/\.\.\.publishableProvenance\(snap\.provenance\)/.test(readFileSync(join(HERE, 'follow-chain.mjs'), 'utf8')), 'H3 follow-chain\'s grow path drops an inherited endpoint');
 const nim = readFileSync(join(HERE, '../../src/blocktracer/chain/ingest.nim'), 'utf8');
 ok(!/"endpoint": provOrNull/.test(nim), 'H4 the summary writer does not publish provenance.endpoint');
 for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'rerecord-snapshot.mjs']) {
   ok(/replayNode(: | = )(replayNodeProvenance\(|REPLAY_NODE)/.test(readFileSync(join(HERE, f), 'utf8')), `H5 ${f} records the node PER ROW`);
+}
+
+// ── J. a row's detail (driver stderr) never publishes a URL or host ───────────────────────────
+{
+  const { redactNodeRefs } = await import('./lib/redact-node-refs.mjs');
+  const { refusalDetail } = await import('./lib/replay.mjs');
+  for (const [t, gone] of [
+    ['NodeUnreachable: fetch https://aztec.drpc.org/rpc failed', 'drpc'],
+    ['connect ECONNREFUSED 10.0.0.5:8080', '10.0.0.5'],
+    ['host aztec-node.internal.example.com:443 refused', 'example.com'],
+    ['getaddrinfo ENOTFOUND rpc.aztec.citizenweb3.com', 'citizenweb3'],
+    ['error at [2001:db8::1]:8545', '2001:db8'],
+    ['ws://node.example.org/ws closed', 'node.example.org'],
+  ]) ok(!redactNodeRefs(t).includes(gone), `J1 redacted: ${t}`);
+  ok(redactNodeRefs('in historical_state.ts via replay.mjs and ingest.nim at 0x2e17') === 'in historical_state.ts via replay.mjs and ingest.nim at 0x2e17',
+    'J2 control: file names and hex values are kept');
+  const d = refusalDetail('NodeUnreachable: fetch https://aztec.drpc.org failed at 10.1.2.3:80', 'NodeUnreachable');
+  ok(d.length > 0 && !/drpc|10\.1\.2\.3/.test(d), `J3 refusalDetail (every row detail) publishes no URL or host: ${JSON.stringify(d)}`);
 }
 
 console.log(`\n${n - failed}/${n} passed`);

@@ -617,7 +617,8 @@ export async function main(argv) {
   }
 
   const capturedAt = capturedAtFlag ?? new Date().toISOString();
-  const endpointLabel = args.one('endpoint-label', newest.endpoint);
+  // `--endpoint-label` is no longer read: no node URL, host or endpoint label is published
+  // (Chain-Data-Ingestion §4.9).
   const containerVersions = [...new Set([...recordings.values()].map((x) => x.c?.version)
     .filter((v) => v !== undefined))];
   const snapshot = {
@@ -626,7 +627,7 @@ export async function main(argv) {
       kind: 'live-capture',
       chain: CHAIN_SLUG,
       label: args.one('label', 'Real Starknet mainnet data'),
-      endpoint: endpointLabel,
+      // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
       recorder: recorderProvenance(RECORDER, recorderBinary),
       prestateStrategy: PRESTATE_STRATEGY,
       identifierEncoding: { ...IDENTIFIER_ENCODING },
@@ -811,7 +812,7 @@ export async function main(argv) {
                   resolver: 'codetracer-cairo-onchain bind-class bindings, re-checked against '
                     + 'the class that ran (trace-block --class-sources); names, not lines',
                   runtimeCommit: recorderCommit },
-    endpoint: endpointLabel,
+    // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
     counts: {
       transactionsConsidered: recordings.size,
       transactionsWithSourceBundle: recordings.size,

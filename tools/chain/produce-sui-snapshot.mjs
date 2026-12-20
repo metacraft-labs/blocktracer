@@ -503,7 +503,7 @@ async function main(argv) {
       kind: 'live-capture',
       chain,
       label,
-      endpoint: acq.endpoint,
+      // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
       recorder: recorderProvenance(RECORDER, recorderBinary),
       prestateStrategy: PRESTATE_STRATEGY,
       identifierEncoding: { ...IDENTIFIER_ENCODING },

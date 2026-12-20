@@ -307,7 +307,7 @@ async function main() {
       kind: 'live-capture',
       chain,
       label,
-      endpoint: capture.providers?.blocks ?? '',
+      // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
       recorder: recorderProvenance(RECORDER, recorderBinary),
       prestateStrategy: PRESTATE_STRATEGY,
       identifierEncoding: { ...IDENTIFIER_ENCODING },
