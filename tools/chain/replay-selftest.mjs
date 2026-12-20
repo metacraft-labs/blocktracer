@@ -1217,9 +1217,9 @@ async function main() {
        && /blockBudgets\.spend\(c\.blockNumber/.test(fc) && /blockBudgetSpent\(c\.blockNumber/.test(fc)
        && /ctx\.blocks\.budgetFor\(t\.blockNumber, replayBudgetS\)/.test(ir) && /budgetS: txBudgetS/.test(ir)
        && /ctx\.blocks\.spend\(t\.blockNumber/.test(ir) && /blockBudgetSpent\(t\.blockNumber/.test(ir));
-    // THE SPEND COMES BEFORE ANY `continue` THAT FOLLOWS THE REPLAY. A replay discarded for a
+    // THE SPEND COMES BEFORE ANY EARLY EXIT THAT FOLLOWS THE REPLAY. A replay discarded for a
     // cross-check disagreement (`cross-check-stop`) still ran, so its time must count against its
-    // block; spent after the `continue`, it would not. Asserted on the follower's own text, with
+    // block; spent after the exit, it would not. Asserted on the follower's own text, with
     // the mutation that swaps the two.
     const spendFirst = (text) => {
       const spend = text.indexOf('blockBudgets.spend(c.blockNumber');
@@ -1232,10 +1232,12 @@ async function main() {
        spendFirst(fc));
     const spendLine = fc.split('\n').find((l) => l.includes('blockBudgets.spend(c.blockNumber')) + '\n';
     const without = fc.replace(spendLine, '');
-    const after = without.indexOf('        continue;\n      }\n', without.indexOf('the replay in flight is discarded'))
-      + '        continue;\n      }\n'.length;
+    // The discard ends the candidate's turn with `return` since the follower's tick is bounded
+    // (lib/follower-tick.mjs runs each candidate as a call); it was a loop `continue` before.
+    const after = without.indexOf('        return;\n      }\n', without.indexOf('the replay in flight is discarded'))
+      + '        return;\n      }\n'.length;
     const swapped = without.slice(0, after) + spendLine + without.slice(after);
-    bite('mutation: the spend moved after the cross-check `continue` fails that check',
+    bite('mutation: the spend moved after the cross-check discard fails that check',
          swapped !== fc && !spendFirst(swapped));
     // MUTATION: a tracker that ignores what the block has spent hands out full budgets forever.
     const ignoring = new (class extends BlockBudgets { budgetFor(_b, perTxS) { return perTxS; } })(3000);

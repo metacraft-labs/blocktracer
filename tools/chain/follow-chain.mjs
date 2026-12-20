@@ -101,7 +101,14 @@
 //                    is the capture-once target; `--until` counts transactions, which is
 //                    a different and weaker thing. Counted over the whole snapshot, so
 //                    blocks captured by earlier sessions count toward it.
-//   --deadline-min   stop after this many minutes regardless (default 480 = 8h)
+//   --deadline-min   stop after this many minutes regardless (default 480 = 8h). Checked
+//                    between candidates as well as between ticks, so a long tick honours it.
+//   --tick-max-candidates N  end a tick after N candidates (default 6; 0 = no count bound)
+//   --tick-max-min M         end a tick after M minutes (default 20; 0 = no time bound)
+//                    Whichever comes first ends the tick at the next BLOCK BOUNDARY, and the
+//                    follower polls again. A candidate the tick did not reach gets no outcome
+//                    and is offered again while it is still in the window. See
+//                    `lib/follower-tick.mjs` for the defaults' reasoning.
 //   --block-budget-s B   the time one block's replays may take together (default 3600)
 //   --replay-budget-s S  the time one replay may take (default 1200); past S + 120 s its
 //                    process group is stopped and the row is `runtime-budget-exceeded`
@@ -123,8 +130,7 @@ import { join, resolve } from 'node:path';
 import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers,
          parseReplayBudgetS, parseBlockBudgetS, BlockBudgets, blockBudgetSpent }
   from './lib/replay.mjs';
-import { assertRefusalsAreClosed, refuseBodyNotSoughtFromStore,
-         chainPublishedNoPublicExecution } from './lib/refusal.mjs';
+import { assertRefusalsAreClosed, chainPublishedNoPublicExecution } from './lib/refusal.mjs';
 import { startBodyProxy, nodeBodyPublicCalls } from './lib/body-proxy.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
@@ -135,7 +141,9 @@ import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat, assertStatedFacts,
 // §5.3's six facts, stated by the producer that knows them rather than by the reader.
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
-import { reconcileFinalized, windowCandidates } from './lib/finality.mjs';
+import { reconcileFinalized, windowCandidates, DeferredCandidates, recordBlocks }
+  from './lib/finality.mjs';
+import { parseTickBound, runBoundedTick } from './lib/follower-tick.mjs';
 import { assertReplayNodeDeclared, nodeDeclarationFromArgv, replayNodeProvenance, publishableProvenance }
   from './lib/node-trust.mjs';
 import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
@@ -279,6 +287,19 @@ const blockBudgets = new BlockBudgets(blockBudgetS);
 const nodeBin = arg('node', process.execPath);
 const intervalS = Number(arg('interval', 60));
 const deadlineMin = Number(arg('deadline-min', 480));
+// ── `--tick-max-candidates` / `--tick-max-min`, HOW LONG ONE TICK MAY RUN ─────────────────
+//
+// A tick replays the window's candidates serially, and nothing bounded it: a burst of 202
+// candidates at ~3.5 min each ran ten hours without a poll. Each bound ends the tick at the
+// next block boundary; `lib/follower-tick.mjs` holds the rule and the defaults' reasoning.
+const tickBound = (() => {
+  try {
+    return parseTickBound({ maxCandidates: arg('tick-max-candidates', undefined),
+                            maxMin: arg('tick-max-min', undefined) });
+  } catch (e) {
+    die(e.message);
+  }
+})();
 const until = Number(arg('until', 1));
 // THE DEMO'S ACTUAL BAR: whole blocks that step, not transactions that step. See
 // `completeBlockCount` in lib/replay.mjs for why the two are different targets.
@@ -593,6 +614,7 @@ async function main() {
   log({ event: 'start', chain, url, nodeVersion: nodeInfo.nodeVersion,
         knownTransactions: seen.size, knownBlocks: knownBlocks.size,
         intervalS, deadlineMin, until, untilComplete, dryRun,
+        tickMaxCandidates: tickBound.maxCandidates, tickMaxMin: tickBound.maxMin,
         completeBlocks: completeBlockCount(snap),
         completeBlockNumbers: completeBlockNumbers(snap) });
 
@@ -629,8 +651,15 @@ async function main() {
   let consecutivePollFailures = 0;
   let unreachable = null;
 
+  // THE CANDIDATES A BOUNDED TICK LEFT (lib/finality.mjs `DeferredCandidates`). The block
+  // record stops below the oldest of them, so the backfill writes no row for one and claims no
+  // progress past it; the next poll offers it again while it is in the window. In memory only:
+  // a deferred block is not in the record, so a restart simply lists it again.
+  const deferred = new DeferredCandidates();
+
   while (Date.now() < deadline) {
     polls++;
+    const tickStartedAt = Date.now();
     const tip = await rpc('node_getBlockNumber');
     const finalized = await rpc('node_getBlockNumber', ['finalized']);
     if (tip?.__err || finalized?.__err) {
@@ -679,7 +708,12 @@ async function main() {
           elapsedMin: Math.round((Date.now() - startedAt) / 60000) });
 
     // ── 2. take one, and ASK whether its body is still there ────────────────────────
-    for (const c of replayable) {
+    //
+    // BOUNDED (lib/follower-tick.mjs): after `--tick-max-candidates` candidates or
+    // `--tick-max-min` minutes, whichever comes first, the tick ends at the next block
+    // boundary and the follower polls again; the run deadline is checked between candidates.
+    // `offer` is one candidate's turn: `return` goes on to the next, `'stop'` ends the run.
+    const offer = async (c) => {
       // THE CROSS-CHECK STOPPED REPLAYING FOR THIS RUN. Two nodes disagreed (or the second
       // could not be asked), so no answer either gives is trusted until a person looks.
       // Observation continues; a later run replays what this one did not.
@@ -688,7 +722,7 @@ async function main() {
               state: proxy.crossCheckMismatched ? 'mismatch' : 'unreachable',
               first: proxy.stats.crossCheck.firstMismatch,
               consequence: 'not replayed this run; no row written for it' });
-        continue;
+        return;
       }
       const byHash = await rpc('node_getTxByHash', [c.txHash]);
       const bodyRetained = !!byHash && !byHash.__err;
@@ -703,7 +737,7 @@ async function main() {
         if (!proxy) {
           log({ event: 'body-gone', tx: c.txHash, block: c.blockNumber,
                 askedStore: false, reason: 'no body store resolved for this run' });
-          continue;
+          return;
         }
         // THE STORE'S OWN ANSWER, before a process is spent on it. `inspect` decodes the
         // body once and caches it, so the replay a moment later pays nothing for this.
@@ -720,7 +754,7 @@ async function main() {
           // reason is now the STORE's answer and not an assumption.
           log({ event: 'body-gone', tx: c.txHash, block: c.blockNumber,
                 askedStore: true, storeOutcome: ans.outcome, storeReason: ans.reason });
-          continue;
+          return;
         }
         if (proxy.storeThrottled) {
           // The store has refused past the honoured wait. Every later transaction would
@@ -728,7 +762,7 @@ async function main() {
           // stops asking rather than filing a queue of them.
           log({ event: 'body-store', state: 'throttled', tx: c.txHash,
                 consequence: 'no further bodies are sought from the store this run' });
-          continue;
+          return;
         }
         bodySource = 'store';
         bodiesFromStore += 1;
@@ -738,7 +772,7 @@ async function main() {
       }
       log({ event: 'catch', tx: c.txHash, block: c.blockNumber, tip, finalized,
             blocksOfHeadroom: c.blockNumber - finalized });
-      if (dryRun) { seen.add(c.txHash); continue; }
+      if (dryRun) { seen.add(c.txHash); return; }
 
       const capturedAt = new Date().toISOString();
       const ctRel = `ct/${c.txHash}.ct`;
@@ -810,7 +844,7 @@ async function main() {
               state: proxy.crossCheckMismatched ? 'mismatch' : 'unreachable',
               first: proxy.stats.crossCheck.firstMismatch,
               consequence: 'the replay in flight is discarded; no row written for it' });
-        continue;
+        return;
       }
 
       const row = {
@@ -969,7 +1003,26 @@ async function main() {
       recount(snap);
       await saveSnapshot(snap);
       heartbeat('replayed', { tx: c.txHash });
-      if (stopReached()) break;
+      if (stopReached()) return 'stop';
+    };
+    const tick = await runBoundedTick(replayable, offer, {
+      startedAt: tickStartedAt, deadline,
+      maxCandidates: tickBound.maxCandidates, maxMs: tickBound.maxMs,
+    });
+    // What the tick reached is no longer deferred, whatever it decided for it.
+    deferred.reached(replayable.slice(0, tick.done));
+    if (tick.left.length) {
+      // NO OUTCOME FOR WHAT THE TICK DID NOT REACH: deferred, so the record stops below it and
+      // the backfill writes no row for it; the next poll offers it again while it is in the
+      // window.
+      deferred.defer(tick.left);
+      if (tick.reason !== 'stop') {
+        log({ event: 'tick-bounded', reason: tick.reason,
+              candidatesDone: tick.done, candidatesLeft: tick.left.length,
+              blocksLeft: new Set(tick.left.map((c) => c.blockNumber)).size,
+              elapsedS: Math.round(tick.elapsedMs / 1000), tip, finalized,
+              tickMaxCandidates: tickBound.maxCandidates, tickMaxMin: tickBound.maxMin });
+      }
     }
 
     // ── 3. backfill the block record so the chain stays contiguous ──────────────────
@@ -986,67 +1039,19 @@ async function main() {
       const known = snap.blocks.map((b) => b.number);
       const highest = known.length ? Math.max(...known) : tip - backfillCap;
       const from = known.length ? highest + 1 : Math.max(1, tip - backfillCap + 1);
-      let added = 0;
-      for (let n = from; n <= tip; n++) {
-        if (knownBlocks.has(n)) continue;
-        const head = await rpc('node_getBlock', [n]);
-        if (!head || head.__err) continue;
-        const mana = String(head.header.totalManaUsed);
-        const row = {
-          number: n,
-          hash: head.hash,
-          timestamp: Number(head.header.globalVariables.timestamp),
-          totalManaUsed: mana,
-          coinbase: head.header.globalVariables.coinbase,
-          feePerL2Gas: head.header.globalVariables.gasFees.feePerL2Gas,
-          archiveRoot: head.archive.root,
-          parentArchiveRoot: head.header.lastArchive.root,
-          transactions: [],
-        };
-        if (!/^0x0*$/.test(mana)) {
-          const full = await rpc('node_getBlock', [n, { includeTransactions: true }]);
-          for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
-            row.transactions.push(eff.txHash);
-            if (!seen.has(eff.txHash)) {
-              // Seen too late to replay: it is below the window, at any index of its block.
-              // Recorded with the reason, never omitted — the explorer has to be able to
-              // say why a visible transaction has no trace. The sentence, and the
-              // closed-set reason it carries, come from `lib/refusal.mjs`.
-              //
-              // AN INDEX > 0 ROW USED TO BE `refuseNotFirstInBlock` HERE. That member is
-              // retired (L6, `chain-snapshot@4`): the runtime replays any index, so a
-              // transaction this follower did not reach is the run not reaching it,
-              // whatever its index, and it reads the same as an index-0 one.
-              const why =
-                // WAS `refuseBodyUnavailable`, WHICH THIS PRODUCER CANNOT HONESTLY REACH.
-                // That member is durability PERMANENT and its condition needs the file
-                // store to have been asked and to have said no; this follower talks to
-                // the node and to nothing else, so it establishes one clause of two. It
-                // wrote 57 of the 912 committed rows that published the whole claim off
-                // that half. `refuseBodyUnavailable` now throws rather than let it.
-                refuseBodyNotSoughtFromStore({ blockNumber: n,
-                    observedAs: 'it was already below the replayable window when this '
-                      + 'follower first saw it',
-                    where: 'follow-chain.mjs backfill' });
-              snap.transactions.push({
-                txHash: eff.txHash, blockNumber: n, txIndexInBlock: i,
-                revertCode: eff.revertCode, transactionFee: eff.transactionFee,
-                cost: costVectorForRow(eff.transactionFee),
-                executions: executionsForRow(),
-                bodyRetained: false, effectVisible: true, firstInBlock: i === 0,
-                observedAt: new Date().toISOString(), ...why,
-              });
-              seen.add(eff.txHash);
-            }
-          }
-        }
-        snap.blocks.push(row);
-        knownBlocks.set(n, row);
-        added++;
-        if (added % 100 === 0) heartbeat('backfill', { block: n, added });
-      }
+      // THE RECORD STOPS BELOW THE OLDEST BLOCK A BOUNDED TICK LEFT IN THE WINDOW
+      // (lib/finality.mjs `DeferredCandidates.ceiling`). The record's head is this follower's
+      // progress, read by everything downstream, and a cut-short tick must not claim a block
+      // it did not complete. The tip when nothing is deferred, as before.
+      const recordTo = deferred.ceiling(tip, finalized);
+      const { added } = await recordBlocks(snap, {
+        from, to: recordTo,
+        getBlock: (n, full) => rpc('node_getBlock', full ? [n, { includeTransactions: true }] : [n]),
+        seen, knownBlocks, deferred, heartbeat,
+      });
       // ── 3b. RE-CHECK WHAT HAS FINALIZED SINCE THE LAST TICK (lib/finality.mjs) ──────
-      // The record above reaches the proposed tip, and a reorg or a pruned epoch can replace
+      // The record above reaches the proposed tip (or the block below the oldest one a
+      // bounded tick left), and a reorg or a pruned epoch can replace
       // a block there. Each newly finalized height is compared with the node; a replaced
       // block is swapped for the canonical one and its rows re-decided.
       const rec = await reconcileFinalized(snap, {
@@ -1078,7 +1083,10 @@ async function main() {
                         blocks: tip - finalized };
         recount(snap);
         await saveSnapshot(snap);
-        log({ event: 'backfill', added, highest: tip });
+        // `highest` is the RECORD's head, which a bounded tick holds below a block it left;
+        // the polled tip is on the `poll` event.
+        log({ event: 'backfill', added, highest: snap.blocks[0]?.number ?? null,
+              ...(recordTo < tip ? { heldBelowTip: tip - recordTo } : {}) });
       }
     }
 

@@ -680,7 +680,8 @@ chain-selftest:
     # one — and the history backfill's named rows, seal and refusals.
     node tools/chain/site-publish-selftest.mjs
     # Offline: the follower re-checks its block record at finality and replaces a block a
-    # reorg replaced, with its rows re-decided (lib/finality.mjs).
+    # reorg replaced, with its rows re-decided (lib/finality.mjs), and bounds each tick so a
+    # burst cannot hold off the next poll (lib/follower-tick.mjs).
     node tools/chain/follower-finality-selftest.mjs
     # Offline and toolchain-free: Recorder-EVM CXP-EVM-1's declared instance set and
     # each instance's identity (CAIP-2, currency, block time, finality), each arm beside
