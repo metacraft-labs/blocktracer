@@ -113,7 +113,9 @@
 //                 --replay-budget-s to give them more.
 //                 store-unasked: follower rows `pruned` / `not-attempted` with no `storeOutcome`
 //                 — the node had pruned the body and the file store was never asked — re-run
-//                 through the body proxy, which asks it.
+//                 through the body proxy, which asks it. hydration-unconverged: follower rows
+//                 `runtime-refused` with class HydrationDidNotConverge, which an older runtime's
+//                 12-round hydration bound stopped; the current runtime's bound is 64.
 //   --limit       select only the first N rows (oldest first): the measured trial
 //   --max-load5   start a row only while the host's 5-minute load average is below L
 //                 (a shared host's co-tenant bound); a row in flight is never interrupted

@@ -221,6 +221,14 @@ export const REDECIDE_SELECTIONS = Object.freeze({
     pick: (t) => isRedecidable(t, 'follower') && t.outcome === 'pruned'
       && t.refusalReason === 'not-attempted' && !t.storeOutcome,
   },
+  // THE ROWS AN OLDER RUNTIME'S HYDRATION BOUND STOPPED. `HydrationDidNotConverge` was raised
+  // under a 12-round bound; a transaction that discovers one nested call per round needs more
+  // (the mainnet burst at blocks 89,250-89,327 needs 22), and the bound is now 64. Re-run on the
+  // current runtime. `generic-error` does not pick these: their class is named, not generic.
+  'hydration-unconverged': {
+    side: 'follower',
+    pick: (t) => isRedecidable(t, 'follower') && t.refusal === 'HydrationDidNotConverge',
+  },
 });
 
 /** Fields that are a previous run's JUDGEMENT about a row, beyond the ones `decideRow`
