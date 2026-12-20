@@ -131,6 +131,12 @@
       "fires": "no expectation is declared, or the declared variable is outside the vocabulary",
       "why": "So the measurement can contradict the expectation instead of confirming a story written afterwards. It is also why no chain inherits another's answer: the one chain measured here found depth NOT MONOTONE — its third-deepest window beat its second-shallowest — while its two deepest windows were its two worst. That is a reading from five windows on one testnet. What generalises is the design; the answer about which variable dominated does not."
     },
+    "Y-ONE-CHAIN": {
+      "question": "Is the reading keyed by exactly one chain, or by a family, a VM, or several chains?",
+      "healthy": "`chain` is one chain slug — lowercase words joined by single hyphens — that a producer declares as the key of a chain it captures (a facts module's `YIELD_KEY` or `CHAIN_SLUG`, an EVM instance's `pinned` key, or an Aztec deployment in `chain-identity.json`), that no producer declares as a family (`provenance.identity.family`), an instruction set (`provenance.vm`) or a recorder id; the reading carries no `chains` list; and any window that names a chain names the reading's.",
+      "fires": "`chain` is absent, empty or not a string; it joins several names (`+`, `,`, `/`, whitespace); it is a family, VM or recorder token such as `move` or `sui-move`; no producer declares it as a chain's key, as for an invented `suiaptos`; or the reading or one of its windows names a second chain",
+      "why": "Two chains of one family can sit on opposite sides of every variable this method measures. Sui and Aptos both run Move, and they differ in tracer, endpoint retention, era boundaries and prestate source, so a figure over both is a weighted average that neither chain has and that moves when the window counts move. That is the single-aggregate failure this method already refuses between two windows, one level up. Keying a reading by its chain is not enough on its own, because a later method could pin a `move` entry and the chain lookup would then pass; so the key is checked against the producers' own declarations, which are where the family and VM tokens live. For the same reason a key must be one a producer declares as a chain it captures: otherwise a pooled reading filed under an invented key, with a pinned entry planted beside it, would pass every other check."
+    },
     "Y-BOUNDED-RANGE": {
       "question": "Was the reading taken against a bounded historic range rather than against production traffic?",
       "healthy": "Every window lies wholly inside the chain's declared `historicRange`, and every window's last block is below the finalized head recorded with the reading.",
@@ -1003,6 +1009,128 @@
           "window carries its replay ledger, naming codetracer-move-recorder a6e676e."
         ]
       }
+    },
+    "aptos-mainnet": {
+      "pinnedOn": "2026-12-18",
+      "_whyThisIsCommittedBeforeAnyReading": [
+        "THE WINDOWS WERE PLACED BY A RULE, NOT BY THEIR CONTENTS: `lib/aptos-windows.mjs` turns",
+        "two timestamps (block 1's and the archive head's at pinning) into five targets, and each",
+        "window starts at the first block at or after its target. The constants were fixed before",
+        "any window was enumerated; the self-test (`aptos-producer-selftest.mjs` §9) holds every",
+        "start to the two headers that bracket its target, recorded in",
+        "measurements/aptos-yield-windows.json, and these windows to that file. Nothing has been",
+        "replayed in any of them.",
+        "",
+        "NO EXPECTATION IS DECLARED YET, and none is copied: see `expectationNotDeclaredBecause`."
+      ],
+      "historicRange": {
+        "from": 0,
+        "to": 1261185890
+      },
+      "historicRangeRecordedBy": "the archive's own ledger info (`oldest_block_height` 0, `oldest_ledger_version` 0) and tools/chain/measurements/aptos-endpoint-horizon.json, which read state from the archive at every rung down to version 1,000,000; the top is the archive's block height at pinning (tools/chain/measurements/aptos-yield-windows.json `head`).",
+      "windows": [
+        [
+          9051974,
+          9051983
+        ],
+        [
+          108122940,
+          108122949
+        ],
+        [
+          252265533,
+          252265542
+        ],
+        [
+          510106225,
+          510106234
+        ],
+        [
+          1258781216,
+          1258781225
+        ]
+      ],
+      "blocksPerWindow": 10,
+      "blocksAre": "blocks, by height (`capture-aptos-range.mjs --from --to`); rows inside them are ordered by ledger version",
+      "windowsNote": [
+        "FIVE WINDOWS OF TEN BLOCKS, by the rule in tools/chain/lib/aptos-windows.mjs: four at",
+        "fractions 0.02, 0.25, 0.5 and 0.75 of the time from block 1 (2022-10-12T21:22:40Z) to the",
+        "archive head at pinning (block 1261185890, 2026-12-18T14:49:15.494Z), and one at that head",
+        "less one day. Each starts at the first block at or after its target:",
+        "",
+        "  9051974-9051983         2022-11-12, versions 29736189-29736211, 3 user of 23",
+        "  108122940-108122949     2023-10-29, versions 314219775-314219805, 11 user of 31",
+        "  252265533-252265542     2024-11-14, versions 1924371524-1924371624, 81 user of 101",
+        "  510106225-510106234     2025-12-01, versions 3829189755-3829189819, 45 user of 65",
+        "  1258781216-1258781225   2026-12-17, versions 8544144809-8544144863, 35 user of 55",
+        "",
+        "The first precedes 2023; the middle three are far below the public fullnodes' pruning",
+        "window (about 150M versions, 10.8 days), so only the archive serves them; the last is",
+        "inside it, so it can be read from both. Ten blocks because the ledger-wide mean is about",
+        "6.8 versions per block, two of them the block's own system transactions: roughly fifty",
+        "user transactions a window, a Sui window's replay cost. Nothing is sampled within a window.",
+        "",
+        "The rule fixed the block count, not the transaction count, so the windows hold 3, 11, 81,",
+        "45 and 35 user transactions. The method sets no minimum per window and the windows are",
+        "not re-chosen for it; the first two windows' per-window figures are coarse (one",
+        "transaction is 33% and 9% of them), and a reading should say so beside them."
+      ],
+      "tipAtPinning": 1261185890,
+      "finalizedAtPinning": 1261185890,
+      "finalizedMeaning": "an Aptos block is final once committed (AptosBFT), so the newest block the archive serves is finalized",
+      "expectedDominantVariable": null,
+      "expectationDeclaredInAdvance": false,
+      "expectationNotDeclaredBecause": [
+        "NOT DECLARED YET, AND NOT COPIED FROM SUI. The Move charter's `endpoint-retention` was",
+        "declared for Sui's yield, and Sui's reading refuted it (the edge was the execution",
+        "layer's, at protocol 38). Repeated for Aptos it predicts nothing that is not already",
+        "measured: the archive these windows are read from serves every version down to 0, so",
+        "against it no window can sit below an endpoint horizon, and the public fullnodes'",
+        "horizon (about 150M versions) is a committed reading",
+        "(measurements/aptos-endpoint-horizon.json), not a prediction. A declaration that cannot",
+        "fail is not one, and a chain inheriting another chain's answer is what",
+        "`Y-EXPECTED-VARIABLE` refuses.",
+        "",
+        "So the rule reports NOT MEASURED for this chain until an expectation is declared here,",
+        "from the closed vocabulary, with its date and reasoning, BEFORE any of these windows is",
+        "replayed. Declared after a replay it would be the story written afterwards that the",
+        "rule forbids, and this entry would then have to stay NOT MEASURED, as Aztec's does."
+      ],
+      "exclusions": [],
+      "exclusionsNote": [
+        "ZERO. The denominator is every USER transaction in the window, every one attempted.",
+        "The protocol's own transactions (block metadata, state checkpoint, block epilogue,",
+        "validator, genesis) are not rows at all (S5-SYSTEM-TRANSACTIONS): they run no user",
+        "payload and are listed in each block's `systemTransactions`, so they are not an",
+        "exclusion from the row population but outside it. measurements/aptos-yield-windows.json",
+        "counts them beside the user transactions so the two populations stay visible."
+      ],
+      "declinedColumns": [
+        "refused",
+        "bodyUnavailable",
+        "notAttempted"
+      ],
+      "tracedColumns": [
+        "replayed",
+        "divergent"
+      ],
+      "denominators": [
+        {
+          "id": "all-transactions",
+          "member": "transactions",
+          "yieldMember": "tracedOverAllTransactions",
+          "excludes": []
+        },
+        {
+          "id": "observable",
+          "member": "observable",
+          "yieldMember": "tracedOverObservable",
+          "excludes": []
+        }
+      ],
+      "denominatorsNote": [
+        "TWO, EQUAL, as for Sui and for the same reason (`carried.eth-has-no-structural-exclusion`)."
+      ]
     }
   },
 

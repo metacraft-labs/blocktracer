@@ -88,6 +88,15 @@ export const CALLTRACE_STREAM_SCHEMA = 'cadence-call-frames/1';
  */
 export const INSTRUCTION_SET = 'cadence-ast';
 
+/**
+ * The key this chain's yield readings and its pinned entry in `tools/chain/yield-method.json`
+ * are filed under. `flow` and not the registry slug `flow-mainnet`, because the pinned entry
+ * was committed under `flow` before any reading was taken, and a pinned key is not renamed
+ * after the fact. `lib/yield.mjs` admits a reading only under a key a producer declares, so
+ * this is the declaration that admits Flow's.
+ */
+export const YIELD_KEY = 'flow';
+
 /** `transactions[].executions` — one transaction, one execution. */
 // DEL-7: the one `*ForRow` helper all five chains had byte-identically (5 definitions,
 // 1 distinct text, against 5-in-5 for `costVectorForRow` and `rolesForRow`). The shared

@@ -202,6 +202,25 @@ export function pendingRedecision(t, select, where) {
  *  answer what is known to be one runtime revision's crash. */
 export const awaitsRedecision = (t) => REDECIDE_SELECTIONS['generic-error'].pick(t);
 
+/** THE ADMISSION WINDOW (`ingest-range.mjs --redecide --admit-for S`): a run may START a row
+ *  only until `admitUntilMs`; a row already replaying is never interrupted. A step with a time
+ *  cap (a 50-minute turn) closes admission early enough for its in-flight rows to finish, so
+ *  the cap throws no decided work away. `admitUntilMs` of Infinity (no `--admit-for`) never
+ *  closes. */
+export const admissionOpen = (admitUntilMs, nowMs = Date.now()) => nowMs < admitUntilMs;
+
+/** `--max-load5 L` as given on the command line: a finite number >= 0 (0, the default, means
+ *  no bound). Anything else is refused rather than read as NaN, because `admitWhenLoadBelow`
+ *  treats a non-positive bound as "no bound" and a typo would silently switch the throttle off. */
+export function parseMaxLoad5(raw) {
+  const s = String(raw ?? '').trim();
+  const v = /^[0-9]+(\.[0-9]+)?$/.test(s) ? Number(s) : NaN;
+  if (!Number.isFinite(v)) {
+    throw new RangeError(`--max-load5 must be a non-negative number (0 = no bound), got ${JSON.stringify(String(raw))}`);
+  }
+  return v;
+}
+
 /** ADMISSION ON A SHARED HOST: a re-decide worker starts its next row only while the host's
  *  five-minute load average is below `maxLoad5` (`ingest-range.mjs --redecide --max-load5`).
  *  It waits, polling, while the load is at or above it, and returns how many polls it waited

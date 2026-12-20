@@ -21,6 +21,27 @@
     "captures could not pass the gate their own producers now run. Left at `@1`, the token",
     "would mean two different things and nothing in the artifact could say which.",
     "",
+    "── WHY `@3` EXISTS ────────────────────────────────────────────────────────────────────",
+    "",
+    "Data-Contract.md §5.2a and Chain-Producer-Contract CPC-7: §5.3's producer-stated facts —",
+    "`provenance.recorder` (`id`, `traceSchema`), `provenance.prestateStrategy`,",
+    "`transactions[].cost` and `transactions[].executions` — are MANDATORY from `@3` on, so a",
+    "producer can read what it owes off the token alone. `@3` is `@2`'s members plus those",
+    "four, which is why its list below repeats `refusalReason` rather than inheriting it: a",
+    "token's requirements are stated whole, never by reference to another token's line.",
+    "",
+    "WHAT THE READER DOES WITH `@1`/`@2` SHORT OF A FACT: it REFUSES them by name, exactly as",
+    "it did before `@3` existed (operator ruling 2026-12-19, q-20261219T015711-97a463). §5.2a",
+    "once said such a snapshot is 'read and publishes them as not stated'; the published",
+    "contract has no not-stated form for any of the four, so that reading would have needed",
+    "a new published shape, and that is a separate future design. What `@3` changes is",
+    "therefore what the TOKEN PROMISES, not what the reader accepts: an `@3` snapshot is one",
+    "whose producer undertook to state them, and the refusal on `@3` cites that promise.",
+    "",
+    "The four facts are one set and a token lists all of them or none: both readers refuse",
+    "to load a policy that lists some, because a token requiring the recorder but not the",
+    "execution partition is a token whose trace addresses still could not be derived.",
+    "",
     "── WHAT THE READER DOES WITH `@1` ─────────────────────────────────────────────────────",
     "",
     "It reads it, FULLY, with `refusalReason` optional — which is the behaviour it has always",
@@ -46,14 +67,18 @@
     "reasoning behind each is in that file's headers."
   ],
   "format": "blocktracer/snapshot-format@1",
-  "current": "blocktracer/chain-snapshot@2",
+  "current": "blocktracer/chain-snapshot@3",
   "readable": [
     "blocktracer/chain-snapshot@1",
-    "blocktracer/chain-snapshot@2"
+    "blocktracer/chain-snapshot@2",
+    "blocktracer/chain-snapshot@3"
   ],
   "mandatoryMembers": {
     "blocktracer/chain-snapshot@1": [],
-    "blocktracer/chain-snapshot@2": ["transactions[].refusalReason"]
+    "blocktracer/chain-snapshot@2": ["transactions[].refusalReason"],
+    "blocktracer/chain-snapshot@3": ["transactions[].refusalReason",
+                                     "provenance.recorder", "provenance.prestateStrategy",
+                                     "transactions[].cost", "transactions[].executions"]
   },
   "outcomes": {
     "traced": ["replayed", "divergent"],

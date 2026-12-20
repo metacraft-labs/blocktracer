@@ -174,7 +174,7 @@ const arms = [
   ['snapshot.json', '`provenance.recorder` removed',
    (s) => { delete s.provenance.recorder; }, 'S5-RECORDER-STATED'],
   ['snapshot.json', 'the `format` token bumped to one no reader states',
-   (s) => { s.format = 'blocktracer/chain-snapshot@3'; }, 'S5-FORMAT-UNKNOWN'],
+   (s) => { s.format = 'blocktracer/chain-snapshot@4'; }, 'S5-FORMAT-UNKNOWN'],
   // THESE TWO ARMS ARE A PAIR AND THE PAIRING IS A MEASUREMENT, NOT A STYLE.
   //
   // The first expectation written here was "`counts` removed whole => S5-COUNTS-PRESENT",

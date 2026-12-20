@@ -27,6 +27,7 @@ import isonim/ssr/renderer
 import isonim/ssr/escape
 import isonim/dsl/ui
 import ./styles
+import ../emailshield
 import ./debugger_css
 import ./nav
 import ./footer
@@ -128,7 +129,8 @@ proc pageLayout*(title, description, content: string,
   ## that register has no centered column, and there the banner spanning the
   ## viewport is the correct full-width treatment rather than an escape from one.
   let css = siteCss()
-  "<!doctype html>\n" & renderToString(proc(): string =
+  # The `@` of an address-shaped run goes out as `&#64;`: see `emailshield`.
+  shieldEmailLike "<!doctype html>\n" & renderToString(proc(): string =
     ui:
       html(lang = "en", `data-register` = "explorer"):
         head:
@@ -305,7 +307,8 @@ proc debugLayout*(title, description, content: string,
   ## route's crawl surface to be UNCHANGED by this milestone, and giving the
   ## debug route its own indexable copy would change it by adding a duplicate.
   let css = siteCss()
-  "<!doctype html>\n" & renderToString(proc(): string =
+  # The `@` of an address-shaped run goes out as `&#64;`: see `emailshield`.
+  shieldEmailLike "<!doctype html>\n" & renderToString(proc(): string =
     ui:
       html(lang = "en", `data-register` = "debugger"):
         head:

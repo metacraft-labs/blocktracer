@@ -145,6 +145,18 @@
     # that infra's resident follower actually runs (`services/blocktracer-ingest`
     # binds both). The fixtures want it frozen; the follower wants it current.
     #
+    # MOVED 2026-12-19 TO 7022c3d4 (aztec-avm-runtime `agents`, fix/hydration-round-bound), FOR
+    # THE MAINNET RE-DECIDE. The hydration loop's bound goes from 12 to 64 rounds. On mainnet the
+    # bound refused most re-decided rows as HydrationDidNotConverge while they were still
+    # converging (94% of chunk 4, 87% of chunk 5): each round reaches one undeclared callee.
+    # Measured with only the bound raised: 11 of 12 such rows replayed in exactly 22 rounds,
+    # and all 8 older field-modulus rows replayed, in 2-29 rounds. A run still progressing at
+    # 64 is still refused by name. The move is linear (abd5aade is an ancestor).
+    # `replay/package*.json` and `ct-writer/` are byte-identical, so `avmRuntimeNpmDepsHash`
+    # is unchanged. `pins.json` DID change: a comment and a new `npm.aztec_labs_v6` entry,
+    # with no existing pin edited. The writer's build reads `pins.json`, so its derivation is
+    # rebuilt.
+    #
     # MOVED 2026-11-26 TO abd5aade (the merge of aztec-avm-runtime#26), FOR THE
     # FOLLOWER. A transaction that consumes an L1->L2 message reads the L1->L2
     # message tree, which the runtime cannot seed. The read answered "absent", the
@@ -195,7 +207,7 @@
     # `238a3a5b` is an ANCESTOR of 9e9ba381fd, and 9e9ba381fd is an ancestor of
     # 6c28eb93, so both moves are linear.
     aztec-avm-runtime = {
-      url = "github:metacraft-labs/aztec-avm-runtime/abd5aadee533f80e4589f7887b1b10eeb9c6dda3";
+      url = "github:metacraft-labs/aztec-avm-runtime/7022c3d4ef3da62c5bd0492cc4dbe54e31607498";
       flake = false;
     };
     # THE HISTORICAL RUNTIME, AND IT IS PINNED SEPARATELY BECAUSE THE WIRE FORMAT

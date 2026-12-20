@@ -191,11 +191,17 @@ suite "the format token is a gate, and it says which shape it is gating":
   asserted = 0
 
   test "the policy both languages read":
-    ck currentSnapshotFormat() == "blocktracer/chain-snapshot@2"
+    ck currentSnapshotFormat() == "blocktracer/chain-snapshot@3"
     ck isReadableSnapshotFormat("blocktracer/chain-snapshot@1")
     ck isReadableSnapshotFormat("blocktracer/chain-snapshot@2")
-    ck not isReadableSnapshotFormat("blocktracer/chain-snapshot@3")
+    ck isReadableSnapshotFormat("blocktracer/chain-snapshot@3")
+    ck not isReadableSnapshotFormat("blocktracer/chain-snapshot@4")
     ck not isReadableSnapshotFormat("")
+    # CPC-7: `@3` is `@2` plus §5.3's stated facts, and only `@3` PROMISES them.
+    ck snapshotRequiresStatedFacts("blocktracer/chain-snapshot@3")
+    ck not snapshotRequiresStatedFacts("blocktracer/chain-snapshot@2")
+    ck not snapshotRequiresStatedFacts("blocktracer/chain-snapshot@1")
+    ck snapshotRequiresRefusalReason("blocktracer/chain-snapshot@3")
     # THE WHOLE CONTENT OF THE BUMP. ING-3 made `refusalReason` mandatory on
     # every untraced row — `auditRefusals` refuses a snapshot without it, in the
     # write path of every producer — while the token stayed `@1` and this reader
@@ -354,13 +360,13 @@ suite "the format token is a gate, and it says which shape it is gating":
       ck overlay["trace"]["availability"].getStr == "absent"
       ck overlay["trace"]{"refusalReason"}.getStr.len == 0
 
-  expectCount(33)
+  expectCount(38)
 
 # ───────────────────────────────────────────────────────────────────────────
 suite "the committed captures declare the token whose members they carry":
   asserted = 0
 
-  test "every capture under client/fixtures/chain/ is @2 and meets @2":
+  test "every capture under client/fixtures/chain/ is the current token and meets it":
     let chainFixtures = currentSourcePath().parentDir.parentDir /
                         "client" / "fixtures" / "chain"
     var checked = 0
@@ -388,9 +394,24 @@ suite "the committed captures declare the token whose members they carry":
       # `counts.accountedFor` is the figure that has to equal `transactions`:
       # the four outcome lines are not a partition and never were.
       ck snap["counts"]["accountedFor"].getInt == snap["transactions"].len
+      # AND `@3`'s OWN PROMISE (CPC-7): §5.3's four facts, every one present —
+      # the same absence tests the reader refuses on, so a capture stamped `@3`
+      # over a row with no `cost` fails here by count rather than at ingest.
+      ck snapshotRequiresStatedFacts(fmt)
+      var factsMissing = 0
+      let prov = snap{"provenance"}
+      let rec = (if prov == nil: nil else: prov{"recorder"})
+      if rec == nil or rec{"id"}.getStr.len == 0 or rec{"traceSchema"}.getStr.len == 0:
+        inc factsMissing
+      if prov == nil or prov{"prestateStrategy"}.getStr.len == 0: inc factsMissing
+      for t in snap["transactions"]:
+        if t{"cost"} == nil: inc factsMissing
+        let ex = t{"executions"}
+        if ex == nil or ex.kind != JArray or ex.len == 0: inc factsMissing
+      ck factsMissing == 0
     ck checked == 3
 
-  expectCount(16)
+  expectCount(22)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  A REFUSAL NAMES THE RULE IN §5 IT ENFORCES — one snapshot per rule, and the
@@ -466,7 +487,10 @@ proc violate(id, dir: string): string =
     removeFile sp
     wrote = false
   of "S5-FORMAT-UNKNOWN":
-    doc["format"] = %"blocktracer/chain-snapshot@3"
+    # `@4`, the first token this build does NOT read. It was `@3` until CPC-7
+    # made `@3` readable; a planted token that the reader came to accept would
+    # turn this arm into a measurement of nothing.
+    doc["format"] = %"blocktracer/chain-snapshot@4"
   of "S5-CHAIN-NAMED":
     doc["provenance"].delete("chain")
   of "S5-CHAIN-UNIQUE":
@@ -684,13 +708,16 @@ proc violate(id, dir: string): string =
     # order whose version is nothing.
     doc["provenance"]["ordering"] = %"globalVersion"
   of "S5-COST-VECTOR":
-    # MALFORMED RATHER THAN ABSENT, for the same reason: `cost` is required and
-    # taken by an unguarded subscript, so deleting it is refused by the generated
-    # row-member rule. What this rule owns is an ENTRY that names no dimension.
+    # MALFORMED RATHER THAN ABSENT. Since CPC-7 an absent `cost` is ALSO this
+    # rule's (a safe read with the refusal in front, no longer the generated
+    # row-member pass), and the absent shape is driven on its own in the
+    # "§5.3's facts" suite below; this arm keeps the ENTRY that names no
+    # dimension, which is the part of the rule that is not about presence.
     firstOutcome(doc, "replayed")["cost"] = %*[{"used": "0x1", "unit": "u"}]
   of "S5-EXECUTIONS-NAMED":
     # Present and EMPTY: a row that holds no execution at all names none, and the
-    # reader will not supply one. Deleting the member reaches the row-member rule.
+    # reader will not supply one. The ABSENT member reaches this rule too since
+    # CPC-7, and is driven in the "§5.3's facts" suite below.
     firstOutcome(doc, "replayed")["executions"] = newJArray()
   of "S5-EXECUTIONS-ONE-TRACED":
     # Two executions and NEITHER carries a reason of its own, so nothing says
@@ -948,15 +975,18 @@ suite "a refusal names the §5 rule it enforces, and the repaired snapshot inges
 suite "an unknown version is refused by name in both halves, and nothing is read":
   asserted = 0
 
-  test "the producer half: a `@3` token is refused by name and writes NO object":
-    let dir = tempOut("v3-in")
+  test "the producer half: a `@4` token is refused by name and writes NO object":
+    # `@4`, not `@3`: CPC-7 made `@3` readable, so `@3` is now the CONTROL below
+    # and the first unknown token is the next one. (`@4` is a proposed token of
+    # its own — Aztec L6 — and when it lands this arm moves on again.)
+    let dir = tempOut("v4-in")
     defer: removeDir dir
     copyCapture(dir)
     var doc = parseJson(readFile(dir / "snapshot.json"))
-    doc["format"] = %"blocktracer/chain-snapshot@3"
+    doc["format"] = %"blocktracer/chain-snapshot@4"
     writeFile(dir / "snapshot.json", pretty(doc, 1))
 
-    let outDir = tempOut("v3-out")
+    let outDir = tempOut("v4-out")
     defer: removeDir outDir
     var said = ""
     try:
@@ -965,9 +995,10 @@ suite "an unknown version is refused by name in both halves, and nothing is read
     except ValueError as e:
       said = e.msg
     ck said.len > 0
-    ck "blocktracer/chain-snapshot@3" in said            # what it found
+    ck "blocktracer/chain-snapshot@4" in said            # what it found
     ck "blocktracer/chain-snapshot@1" in said            # …and what it accepts
     ck "blocktracer/chain-snapshot@2" in said
+    ck "blocktracer/chain-snapshot@3" in said
     ck cite("S5-FORMAT-UNKNOWN") in said                 # …and the rule
     # NOT ONE OBJECT. "Refused rather than partially read" is a claim about the
     # tree, so it is counted against the tree rather than inferred from the raise.
@@ -977,10 +1008,15 @@ suite "an unknown version is refused by name in both halves, and nothing is read
 
   test "…and the CONTROL: the same capture at a supported token writes its whole generation":
     # Without this the arm above is satisfied by a reader that refuses everything.
-    let dir = tempOut("v2-in")
+    # The capture is committed at `@3` since CPC-7 moved it there, so this is
+    # also the arm that shows `@3` READABLE rather than merely listed — asserted
+    # on the copy, so a capture that drifted back to `@2` cannot pass it.
+    let dir = tempOut("v3-in")
     defer: removeDir dir
     copyCapture(dir)
-    let outDir = tempOut("v2-out")
+    ck parseJson(readFile(dir / "snapshot.json"))["format"].getStr ==
+         "blocktracer/chain-snapshot@3"
+    let outDir = tempOut("v3-out")
     defer: removeDir outDir
     let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
                                           generation: "1", scope: isFull))
@@ -1060,7 +1096,7 @@ suite "an unknown version is refused by name in both halves, and nothing is read
     if otherInGen.len > 0: checkpoint("still walked: " & otherInGen.join(" | "))
     ck otherInGen.len == 0
 
-  expectCount(24)
+  expectCount(26)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  PRODUCER-INTERNAL STATE IS OUTSIDE THE CONTRACT
@@ -2481,3 +2517,182 @@ suite "an Aztec block's parent is a BLOCK HASH, resolved within the capture":
   test "assertion count":
     expectCount(4)
   removeDir outDir
+
+# ───────────────────────────────────────────────────────────────────────────
+# §5.3's STATED FACTS — CPC-7.
+#
+# Data-Contract.md §5.2a: from `blocktracer/chain-snapshot@3` on, the four facts
+# a producer states — `provenance.recorder` (`id`, `traceSchema`),
+# `provenance.prestateStrategy`, `transactions[].cost` and
+# `transactions[].executions` — are MANDATORY members, and a `@3` short of one
+# is refused naming the member and its rule.
+#
+# `@1` AND `@2` SHORT OF ONE ARE REFUSED TOO, and these arms pin that. It is the
+# reader's behaviour since the facts were lifted out of it, kept by the
+# operator's ruling of 2026-12-19 (q-20261219T015711-97a463): the published
+# contract has no "not stated" form for any of the four — a trace address is
+# derived from the recorder and the execution selector, a manifest must carry a
+# `prestateStrategy` from §1.4's closed set, and a transaction's `cost` and
+# `executions` are required published members — so reading an older snapshot
+# without them would mean this reader choosing a value or inventing a published
+# shape. §5.2a's earlier "read, and publishes them as not stated" awaits a
+# separate design; when it lands, the `@1`/`@2` arms below are the ones that change,
+# and they are written to fail loudly when they do.
+#
+# WHAT "NOTHING IS PUBLISHED" MEANS HERE, measured rather than asserted. The two
+# provenance facts are refused before the reader writes anything, so the output
+# tree is EMPTY. The two row facts are refused inside the transaction loop,
+# after block objects have been written into the output directory — so those
+# arms assert what makes a generation visible is absent: no `root.json`, no
+# `current.json`, no summary. A publisher reads neither a tree without a root
+# nor a chain without a pointer.
+#
+# NO MOCKS: the real `ingestSnapshot` over a copy of the committed
+# `aztec-testnet-frames` capture, with exactly one member removed per arm.
+
+type FactDrop = object
+  member: string      ## what the refusal must name
+  rule: string        ## the rule id it must cite
+  rowFact: bool       ## refused inside the row loop (true) or before any write
+
+const FactDrops = [
+  FactDrop(member: "provenance.recorder", rule: "S5-RECORDER-STATED"),
+  FactDrop(member: "provenance.recorder.id", rule: "S5-RECORDER-STATED"),
+  FactDrop(member: "provenance.recorder.traceSchema", rule: "S5-RECORDER-STATED"),
+  FactDrop(member: "provenance.prestateStrategy", rule: "S5-PRESTATE-STATED"),
+  FactDrop(member: "transactions[].cost", rule: "S5-COST-VECTOR", rowFact: true),
+  FactDrop(member: "transactions[].executions", rule: "S5-EXECUTIONS-NAMED",
+           rowFact: true),
+  # THE UNTRACED HALF OF THE ROW FACTS. A row with no container still names its
+  # executions — its trace-selection row is keyed by the selector — so the
+  # refusal is not a property of traced rows only.
+  FactDrop(member: "transactions[].executions (chain-absent row)",
+           rule: "S5-EXECUTIONS-NAMED", rowFact: true)]
+
+proc dropFact(doc: JsonNode, d: FactDrop): string =
+  ## Remove exactly one fact; return the text the refusal must contain to have
+  ## NAMED it (the member as the reader's sentence spells it).
+  case d.member
+  of "provenance.recorder":
+    doc["provenance"].delete("recorder")
+    "no `provenance.recorder` at all"
+  of "provenance.recorder.id":
+    doc["provenance"]["recorder"].delete("id")
+    "a `provenance.recorder` with no `id`"
+  of "provenance.recorder.traceSchema":
+    doc["provenance"]["recorder"].delete("traceSchema")
+    "a `provenance.recorder` with no `traceSchema`"
+  of "provenance.prestateStrategy":
+    doc["provenance"].delete("prestateStrategy")
+    "states no `provenance.prestateStrategy`"
+  of "transactions[].cost":
+    firstOutcome(doc, "replayed").delete("cost")
+    "states no `cost`"
+  of "transactions[].executions":
+    firstOutcome(doc, "replayed").delete("executions")
+    "states no `executions`"
+  else:
+    firstOutcome(doc, "private-only").delete("executions")
+    "states no `executions`"
+
+proc ingestFacts(tag, format: string, d: FactDrop, drop: bool):
+    tuple[said, outDir: string, ing: IngestResult] =
+  let dir = tempOut("facts-in-" & tag)
+  copyCapture(dir)
+  var doc = parseJson(readFile(dir / "snapshot.json"))
+  doc["format"] = %format
+  let named = (if drop: dropFact(doc, d) else: "")
+  writeFile(dir / "snapshot.json", pretty(doc, 1))
+  result.outDir = tempOut("facts-out-" & tag)
+  try:
+    result.ing = ingestSnapshot(IngestConfig(outDir: result.outDir, snapshotDir: dir,
+                                             generation: "1", scope: isFull))
+  except ValueError as e:
+    result.said = e.msg
+  if drop and named notin result.said:
+    checkpoint(d.member & " on " & format & ": the refusal does not name the member (" &
+               named & "); got: " & result.said)
+    result.said = ""                   # so the arm's `named` check below fails
+  removeDir dir
+
+proc sealed(outDir: string): bool =
+  ## Did the run make a generation VISIBLE — the chain's pointer, a generation
+  ## root or its summary? Matched by PATH, not by file name: a source bundle has
+  ## a `current.json` of its own (`sources/<codeHash>/current.json`), written as
+  ## each bundle is, and it makes no generation visible.
+  for rel in walkDirRec(outDir, relative = true):
+    let parts = rel.split(DirSep)
+    if parts.len == 3 and parts[0] == "d" and parts[2] == "current.json": return true
+    if parts.len == 5 and parts[0] == "d" and parts[2] == "g" and
+       parts[4] in ["root.json", "summary.json"]: return true
+  false
+
+proc objectCount(outDir: string): int =
+  for _ in walkDirRec(outDir): inc result
+
+suite "§5.3's facts: required by name on @3, and @1/@2 short of one is refused too (CPC-7)":
+  asserted = 0
+
+  # `@1` too, and not only `@2`: §5.2a's held-out `@1` subjects are read with
+  # `refusalReason` optional, and that relaxation must not reach the facts.
+  for format in ["blocktracer/chain-snapshot@3", "blocktracer/chain-snapshot@2",
+                 "blocktracer/chain-snapshot@1"]:
+    let promised = format.endsWith("@3")
+    for d in FactDrops:
+      test format & " missing " & d.member & " is refused naming it and " & d.rule:
+        let tag = $format[^1] & "-" & d.member.multiReplace(("[]", ""), (".", "-"),
+                                                            (" ", "-"), ("(", ""), (")", ""))
+        let r = ingestFacts(tag, format, d, drop = true)
+        defer: removeDir r.outDir
+        ck r.said.len > 0                              # refused, and named the member
+        ck ruleIdsIn(r.said) == @[d.rule]              # …citing its own rule, only
+        # …and saying which kind of refusal it is. `@3` broke a promise its own
+        # token made; `@2` never made one and is refused because nothing could be
+        # published in the fact's place without this reader choosing it.
+        if promised:
+          ck (format & " requires it (Data-Contract.md §5.2a)") in r.said
+        else:
+          ck (format & ", which does not require it") in r.said
+        # NOTHING VISIBLE, measured — see the suite header for why the row facts
+        # are held to "no root, no pointer, no summary" rather than to zero files.
+        ck not sealed(r.outDir)
+        if not d.rowFact: ck objectCount(r.outDir) == 0
+
+    test format & " CONTROL: the same capture with every fact present is read whole":
+      let r = ingestFacts($format[^1] & "-control", format, FactDrops[0], drop = false)
+      defer: removeDir r.outDir
+      ck r.said.len == 0
+      ck r.ing.transactions == 8
+      ck r.ing.withTrace == 6
+      ck sealed(r.outDir)
+      # AND IT PUBLISHES THE FACTS IT STATES, verbatim — the producer's values,
+      # not ones this reader holds. Read back from the published objects.
+      let snap = parseJson(readFile(framesCapture / "snapshot.json"))
+      let reg = parseJson(readFile(r.outDir / "registry" / "chains.v1.json"))
+      let row = reg["chains"]["aztec-testnet-frames"]
+      ck row["recorder"]["id"].getStr == snap["provenance"]["recorder"]["id"].getStr
+      ck row["traceSchema"].getStr == snap["provenance"]["recorder"]["traceSchema"].getStr
+      var manifests, stated = 0
+      var costs, selectors = 0
+      for path in walkDirRec(r.outDir):
+        if path.extractFilename == "manifest.json":
+          inc manifests
+          if parseJson(readFile(path))["prestateStrategy"].getStr ==
+             snap["provenance"]["prestateStrategy"].getStr: inc stated
+        elif "/tx/" in path and path.endsWith(".json"):
+          let f = parseJson(readFile(path))
+          let h = f["id"]["hash"].getStr
+          for t in snap["transactions"]:
+            if t["txHash"].getStr != h: continue
+            if f["cost"] == t["cost"]: inc costs
+            if f["executions"].len == t["executions"].len and
+               f["executions"][0]["selector"] == t["executions"][0]["selector"]:
+              inc selectors
+      ck manifests == 6
+      ck stated == manifests
+      ck costs == 8
+      ck selectors == 8
+
+  # 3 formats × (7 drops × 5 checks, minus the 3 row drops' zero-object check)
+  # + 3 controls × 10.
+  expectCount(3 * (7 * 5 - 3) + 3 * 10)

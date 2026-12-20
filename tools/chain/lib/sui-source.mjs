@@ -1,0 +1,784 @@
+// sui-source.mjs — where the source of a Sui package that ran is published, and the one
+// path through which it is fetched.
+//
+// ── WHAT IT ANSWERS ───────────────────────────────────────────────────────────────────
+//
+// A Sui fullnode serves a package's module BYTES and never its source, so the bytes come
+// from the chain (`sui-packages.mjs` decodes them out of the capture's transcript) and the
+// source from one of two keyless origins, chosen by the package:
+//
+//   system packages   0x1, 0x2, 0x3, 0xb, 0xdee9 are upgraded in place by the protocol, so
+//                     the framework that ran is the one the transaction's EPOCH ran. Sui
+//                     records, per protocol version, the git revision of its own repository
+//                     the framework was built from and each package's path in it, in
+//                     `crates/sui-framework-snapshot/manifest.json`
+//                     (https://github.com/MystenLabs/sui/blob/main/crates/sui-framework-snapshot/manifest.json).
+//                     The same directory holds the compiled framework per protocol
+//                     (`bytecode_snapshot/<protocol>/<package id>`, a BCS `SystemPackage { id,
+//                     bytes: Vec<Vec<u8>>, dependencies }`, crates/sui-framework/src/lib.rs),
+//                     so the revision is tied to the chain's bytes BEFORE any compile: the
+//                     module bytes the chain held for the package must equal the snapshot's
+//                     for that protocol, or the protocol does not name this version.
+//
+//   other packages    the Move Registry (MVR, https://mainnet.mvr.mystenlabs.com). Its
+//                     `POST /v1/reverse-resolution/bulk` names a package's registered name
+//                     from a storage id (it matches the id itself or any version sharing its
+//                     original id), and `GET /v1/names/<name>/<version>` answers that
+//                     version's `package_address` and `git_info { repository_url, path, tag }`
+//                     (routes and SQL: github.com/MystenLabs/mvr, crates/mvr-api/src/route.rs,
+//                     handlers/reverse_resolution.rs, data/package_by_name_loader.rs). The
+//                     version asked for is the version that RAN (S1's identity), never the
+//                     latest, and the answer's `package_address` must be the storage id that
+//                     ran, or the registry is describing another package.
+//
+// Every outcome is one of `OUTCOMES`, closed. `located` is the only one that names a source;
+// it is a claim, not a verification: the source is shown only when it compiles to the
+// chain's bytes (a later step compiles it and compares the bytes).
+//
+// ── THE FETCH PATH, AND WHY IT IS THE ONLY ONE ────────────────────────────────────────
+//
+// What MVR answers is chosen by whoever registered the name, and the repository it names is
+// attacker-directed input: a URL, a path and a revision picked for free. So nothing here
+// requests a URL taken from an answer. The rules:
+//
+//   - Only GitHub-hosted repositories are fetched: `https://github.com/<owner>/<repo>`,
+//     with owner and repo matched against GitHub's own name grammar. Any other host is the
+//     outcome `host-not-supported`. That is a limit, stated: a package published from
+//     GitLab, a self-hosted forge or a tarball resolves to no source here.
+//   - A repository path or file path with `..`, a leading `/`, a backslash, a control
+//     character or an empty segment is refused, as is a revision that is not a plain
+//     ref name or a 40-hex commit.
+//   - Bytes are fetched by `fetchLimited` alone: `https:` only, a fixed host allow-list
+//     (`FETCH_HOSTS`), the host resolved once and every address it resolves to checked
+//     public, the connection made to the checked address and no other (the name stays the
+//     Host header, the TLS server name and the name the certificate is verified for), no
+//     proxy, redirects refused rather than followed, and a byte cap and a deadline enforced
+//     WHILE the body streams, so a response that never ends or is larger than declared is
+//     cut off.
+//   - The tree a revision holds is read with git over https from github.com — trees only
+//     (`--depth 1 --filter=blob:none`, lazy fetching disabled with `GIT_NO_LAZY_FETCH`),
+//     with no user or system git configuration, no credential helper, no proxy, certificate
+//     verification on and redirects off. github.com is resolved and checked the same way,
+//     and git is handed the checked address (`http.curloptResolve`, git 2.37 or later), so
+//     its transfers connect only to it.
+//     The tree's blob ids then bind each fetched file: a file whose git blob id is not the one
+//     the tree names at that commit is refused. Listing first also means the file-count
+//     limit is applied before any file is fetched.
+//   - A tag is resolved to its commit once (`git ls-remote`), and the commit is what is
+//     recorded and fetched, so a tag moved later does not change what was read.
+//   - A registry name is interpolated into an MVR request path, so it must match MVR's own
+//     name grammar (`@org/app` or `org.sui/app`, lowercase alphanumerics and hyphens) before
+//     it is used; any other name is `unsafe-location` and is never requested.
+//
+// A 40-hex revision is fetched by commit id, and GitHub serves any commit of a repository's
+// fork network under the parent's URL, so the repository a `located` row names is the
+// registry's claim; only the compile step's byte comparison makes it more than that.
+
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { request as httpsRequest } from 'node:https';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { promisify } from 'node:util';
+
+import { Bcs } from './aptos-source.mjs';
+import { isSystemPackage, moduleSelfId, normalizeId } from './sui-packages.mjs';
+
+const run = promisify(execFile);
+const sha256 = (b) => createHash('sha256').update(b).digest('hex');
+
+/** The resolution plan's own format tag. */
+export const SOURCE_PLAN_FORMAT = 'blocktracer/sui-source-plan@1';
+
+/** Sui's own repository, where the framework snapshot and the framework source live. */
+export const SUI_REPOSITORY = Object.freeze({ owner: 'MystenLabs', repo: 'sui' });
+export const SNAPSHOT_DIR = 'crates/sui-framework-snapshot';
+export const SNAPSHOT_MANIFEST = `${SNAPSHOT_DIR}/manifest.json`;
+export const MVR_ENDPOINT = 'https://mainnet.mvr.mystenlabs.com';
+
+/** The only hosts `fetchLimited` requests. */
+export const FETCH_HOSTS = Object.freeze(['raw.githubusercontent.com', 'mainnet.mvr.mystenlabs.com']);
+
+/** The fetch limits: size, count, duration. */
+export const LIMITS = Object.freeze({
+  maxFileBytes: 1 << 20, // one source file, or one snapshot package
+  maxPackageBytes: 8 << 20, // every file of one package together
+  maxFiles: 400, // files of one package
+  maxApiBytes: 2 << 20, // one answer from MVR, or the snapshot manifest
+  maxTreeEntries: 200_000, // entries one `git ls-tree` may list
+  timeoutMs: 30_000,
+});
+
+/**
+ * Every outcome a package can have, closed. `located` is the only one that names a source.
+ * The reasons are what a page says about a package that has none.
+ */
+export const OUTCOMES = Object.freeze({
+  located: { found: true, reason: 'source located at a recorded revision; shown only if it compiles to the chain\'s bytes' },
+  'no-manifest-entry': { found: false, reason: 'not found: the framework snapshot manifest names no revision for the protocol version the transaction executed under' },
+  'not-in-manifest': { found: false, reason: 'not found: the manifest entry for the protocol version lists no package with this id' },
+  'snapshot-bytes-differ': { found: false, reason: 'not found: the chain\'s module bytes for this version are not the framework snapshot\'s for the protocol version, so the protocol does not name this version' },
+  'not-registered': { found: false, reason: 'not found: not registered in the Move Registry' },
+  'registry-version-mismatch': { found: false, reason: 'not found: the Move Registry\'s answer for the version that ran names another package address' },
+  'no-git-info': { found: false, reason: 'not found: registered in the Move Registry, with no source repository for the version that ran' },
+  'host-not-supported': { found: false, reason: 'not found: repository host not supported (only GitHub-hosted repositories are fetched)' },
+  'unsafe-location': { found: false, reason: 'not found: the registry name, the repository path or the revision is not in its plain form' },
+  'revision-not-found': { found: false, reason: 'not found: the repository has no such revision' },
+  'not-a-move-package': { found: false, reason: 'not found: the path holds no Move.toml at that revision' },
+  'limits-exceeded': { found: false, reason: 'not found: the source exceeds the fetch limits (file count or size)' },
+});
+
+/** An outcome record: `{ outcome, found, reason, ...extra }`. */
+export function outcome(name, extra = {}) {
+  const o = OUTCOMES[name];
+  if (o === undefined) throw new Error(`'${name}' is not a source outcome`);
+  return { outcome: name, found: o.found, reason: o.reason, ...extra };
+}
+
+// ── LOCATIONS: WHAT AN ANSWER MAY NAME ────────────────────────────────────────────────
+
+/**
+ * A repository URL MVR names, as `{ host, owner, repo, url }`, or `null` when its host is
+ * not GitHub. Throws on a GitHub URL that is not a plain `owner/repo` (traversal, extra
+ * segments, a query): that is not "another host", it is a malformed location.
+ * Owner names: GitHub's 1–39 alphanumerics and single inner hyphens; repository names:
+ * `[A-Za-z0-9._-]`, at most 100, never `.` or `..`.
+ */
+export function parseRepository(url) {
+  let u;
+  try { u = new URL(String(url)); } catch { return null; }
+  if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== 'github.com'
+      || u.port !== '' || u.username !== '' || u.password !== '') return null;
+  if (u.search !== '' || u.hash !== '') throw new Error(`repository URL '${url}' carries a query or fragment`);
+  const m = /^\/([A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38})\/([A-Za-z0-9._-]{1,100}?)(?:\.git)?\/?$/
+    .exec(u.pathname);
+  if (m === null || m[2] === '.' || m[2] === '..') {
+    throw new Error(`repository URL '${url}' is not https://github.com/<owner>/<repo>`);
+  }
+  return { host: 'github.com', owner: m[1], repo: m[2], url: `https://github.com/${m[1]}/${m[2]}` };
+}
+
+/** A path inside a repository: relative, `/`-separated, no `.`/`..`/empty segment. */
+export function safeRepoPath(p, { allowEmpty = false } = {}) {
+  const s = String(p ?? '').replace(/\/+$/, '');
+  if (s === '' && allowEmpty) return '';
+  if (s === '' || s.startsWith('/') || /[\\\u0000-\u001f\u007f]/.test(s)
+      || s.split('/').some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    throw new Error(`'${p}' is not a plain relative repository path`);
+  }
+  return s;
+}
+
+/** A revision: a 40-hex commit, or a plain ref name (git check-ref-format's core rules). */
+export function safeRevision(r) {
+  const s = String(r ?? '');
+  if (/^[0-9a-f]{40}$/.test(s)) return s;
+  if (!/^[A-Za-z0-9._/+-]{1,200}$/.test(s) || s.startsWith('-') || s.startsWith('/')
+      || s.endsWith('/') || s.endsWith('.lock') || s.includes('..') || s.includes('//')
+      || s.includes('@{')) {
+    throw new Error(`'${r}' is not a plain revision name`);
+  }
+  return s;
+}
+
+/** A Move Registry name in MVR's grammar: `@org/app` or `org.sui/app`. Throws otherwise. */
+export function safeMvrName(n) {
+  const s = String(n ?? '');
+  if (!/^(?:@[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?|[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\.sui)\/[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(s)) {
+    throw new Error(`'${n}' is not a Move Registry name`);
+  }
+  return s;
+}
+
+/** Git's blob id of `bytes`: SHA-1 over `blob <length>\0<bytes>`. */
+export const gitBlobId = (bytes) => createHash('sha1')
+  .update(Buffer.concat([Buffer.from(`blob ${bytes.length}\0`), bytes])).digest('hex');
+
+// ── THE TRANSACTION'S PROTOCOL VERSION, FROM THE TRANSCRIPT ───────────────────────────
+
+/**
+ * Per transaction digest, the checkpoint, epoch and protocol version it executed under, read
+ * from a capture transcript's checkpoint reads (`checkpoint { epoch { epochId protocolConfigs
+ * { protocolVersion } } transactions { nodes { digest } } }`). A transaction executes in the
+ * epoch of the checkpoint that includes it. Where the transcript also read the transaction
+ * itself (`Query.transaction … effects { checkpoint { sequenceNumber } }`), the two must name
+ * the same checkpoint, or the transcript is refused.
+ */
+export function transactionProtocols(transcriptDir) {
+  const dir = join(transcriptDir, 'calls');
+  const out = new Map();
+  const fromTx = new Map();
+  for (const f of readdirSync(dir).filter((n) => n.endsWith('.json')).sort()) {
+    const call = JSON.parse(readFileSync(join(dir, f), 'utf8'));
+    const cp = call.response?.data?.checkpoint;
+    if (cp?.transactions?.nodes && cp.epoch?.protocolConfigs) {
+      for (const n of cp.transactions.nodes) {
+        const at = { checkpoint: Number(cp.sequenceNumber), epoch: Number(cp.epoch.epochId),
+                     protocolVersion: Number(cp.epoch.protocolConfigs.protocolVersion) };
+        const prior = out.get(n.digest);
+        if (prior && JSON.stringify(prior) !== JSON.stringify(at)) {
+          throw new Error(`${n.digest} is listed by two checkpoints (${prior.checkpoint}, ${at.checkpoint})`);
+        }
+        out.set(n.digest, at);
+      }
+    }
+    const tx = call.response?.data?.transaction;
+    const seq = tx?.effects?.checkpoint?.sequenceNumber;
+    if (seq != null && call.request?.variables?.digest) {
+      fromTx.set(call.request.variables.digest, Number(seq));
+    }
+  }
+  for (const [digest, seq] of fromTx) {
+    const at = out.get(digest);
+    if (at !== undefined && at.checkpoint !== seq) {
+      throw new Error(`${digest}: its effects name checkpoint ${seq}, the checkpoint read lists it in ${at.checkpoint}`);
+    }
+  }
+  return out;
+}
+
+// ── PROVIDER 1: THE FRAMEWORK SNAPSHOT ────────────────────────────────────────────────
+
+/**
+ * Where a system package's source is, for the protocol version its transaction ran:
+ * `manifest` is the parsed `manifest.json` (protocol → `{ git_revision, packages: [{ name,
+ * path, id }] }`). The entry must be the protocol's OWN: Sui's loader falls back to the
+ * nearest lower snapshot when a protocol has none (`snapshot_path_for_version`), but the
+ * manifest's revision is a claim about one protocol, so a missing entry is reported as such,
+ * with the nearest lower protocol named for whoever decides next.
+ */
+export function systemSourcePlan(pkg, protocolVersion, manifest) {
+  if (!isSystemPackage(pkg.storageId)) throw new Error(`${pkg.storageId} is not a system package`);
+  const entry = manifest[String(protocolVersion)];
+  if (entry === undefined) {
+    const below = Object.keys(manifest).map(Number).filter((p) => p < protocolVersion);
+    return outcome('no-manifest-entry', { protocolVersion,
+      nearestLowerProtocol: below.length ? Math.max(...below) : null });
+  }
+  const listed = entry.packages.find((p) => normalizeId(p.id) === pkg.storageId);
+  if (listed === undefined) return outcome('not-in-manifest', { protocolVersion });
+  return outcome('located', {
+    protocolVersion,
+    source: { repository: `https://github.com/${SUI_REPOSITORY.owner}/${SUI_REPOSITORY.repo}`,
+              revision: safeRevision(entry.git_revision), path: safeRepoPath(listed.path),
+              name: listed.name },
+  });
+}
+
+/** A `bytecode_snapshot/<protocol>/<id>` file: `SystemPackage { id, bytes, dependencies }`. */
+export function decodeSnapshotPackage(buf) {
+  const r = new Bcs(Buffer.from(buf));
+  const id = normalizeId(r.bytes(32).toString('hex'));
+  const modules = r.vec((x) => Buffer.from(x.vecBytes())).map((bytes) => {
+    const self = moduleSelfId(bytes);
+    if (self.address !== id) throw new Error(`snapshot ${id}: module ${self.name} names ${self.address}`);
+    return { name: self.name, sha256: sha256(bytes) };
+  });
+  const dependencies = r.vec((x) => normalizeId(x.bytes(32).toString('hex')));
+  r.end();
+  return { id, modules, dependencies };
+}
+
+/**
+ * The chain's modules for a package against a snapshot's, by module name and SHA-256. Empty
+ * means every module is present in both with equal bytes.
+ */
+export function snapshotDifferences(chainModules, snapshotModules) {
+  const snap = new Map(snapshotModules.map((m) => [m.name, m.sha256]));
+  const chain = new Map(chainModules.map((m) => [m.name, m.sha256]));
+  const out = [];
+  for (const [name, h] of chain) {
+    if (!snap.has(name)) out.push(`module ${name}: not in the snapshot`);
+    else if (snap.get(name) !== h) out.push(`module ${name}: bytes differ`);
+  }
+  for (const name of snap.keys()) if (!chain.has(name)) out.push(`module ${name}: only in the snapshot`);
+  return out;
+}
+
+/** The system plan with the snapshot pre-check applied: a difference is the outcome. */
+export function checkedSystemPlan(pkg, protocolVersion, manifest, snapshotModules) {
+  const plan = systemSourcePlan(pkg, protocolVersion, manifest);
+  if (!plan.found) return plan;
+  const differences = snapshotDifferences(pkg.modules, snapshotModules);
+  if (differences.length) {
+    return outcome('snapshot-bytes-differ', { protocolVersion, differences,
+                                              claimed: plan.source });
+  }
+  return { ...plan, snapshotCheck: { modules: pkg.modules.length, equal: true } };
+}
+
+// ── PROVIDER 2: THE MOVE REGISTRY ─────────────────────────────────────────────────────
+
+/**
+ * Where a non-system package's source is, from MVR's answers: `name` is the reverse
+ * resolution for the storage id (null when MVR lists none), `atVersion` the answer of
+ * `/v1/names/<name>/<version that ran>`.
+ */
+export function mvrSourcePlan(pkg, { name, atVersion }) {
+  if (isSystemPackage(pkg.storageId)) throw new Error(`${pkg.storageId} is a system package`);
+  if (name == null) return outcome('not-registered');
+  try { safeMvrName(name); } catch (e) {
+    return outcome('unsafe-location', { detail: e.message });
+  }
+  if (atVersion == null || Number(atVersion.version) !== pkg.version
+      || normalizeId(atVersion.package_address) !== pkg.storageId) {
+    return outcome('registry-version-mismatch', { registryName: name,
+      answered: atVersion == null ? null
+        : { version: atVersion.version, packageAddress: atVersion.package_address } });
+  }
+  const g = atVersion.git_info;
+  if (g == null || !g.repository_url) return outcome('no-git-info', { registryName: name });
+  let repo;
+  try { repo = parseRepository(g.repository_url); } catch (e) {
+    return outcome('unsafe-location', { registryName: name, detail: e.message });
+  }
+  if (repo === null) {
+    return outcome('host-not-supported', { registryName: name, repository: String(g.repository_url) });
+  }
+  let path; let revision;
+  try {
+    path = safeRepoPath(g.path, { allowEmpty: true });
+    revision = safeRevision(g.tag);
+  } catch (e) {
+    return outcome('unsafe-location', { registryName: name, detail: e.message });
+  }
+  return outcome('located', { registryName: name,
+                              source: { repository: repo.url, revision, path } });
+}
+
+// ── THE ONE FETCH PATH ────────────────────────────────────────────────────────────────
+
+// The IPv4 ranges that are not globally reachable unicast, as `[base, prefix length]`: the
+// IANA IPv4 Special-Purpose Address Registry's entries that are not globally reachable
+// (https://www.iana.org/assignments/iana-ipv4-special-registry/), 6to4 relay anycast
+// 192.88.99.0/24 (deprecated by RFC 7526), multicast 224.0.0.0/4 and 240.0.0.0/4, which
+// together are 224.0.0.0/3 and hold the limited broadcast 255.255.255.255.
+const V4_NON_PUBLIC = [
+  [0x00000000, 8],   // 0.0.0.0/8       "this network"
+  [0x0a000000, 8],   // 10.0.0.0/8      private
+  [0x64400000, 10],  // 100.64.0.0/10   shared address space (CGN)
+  [0x7f000000, 8],   // 127.0.0.0/8     loopback
+  [0xa9fe0000, 16],  // 169.254.0.0/16  link-local
+  [0xac100000, 12],  // 172.16.0.0/12   private
+  [0xc0000000, 24],  // 192.0.0.0/24    IETF protocol assignments
+  [0xc0000200, 24],  // 192.0.2.0/24    documentation (TEST-NET-1)
+  [0xc0586300, 24],  // 192.88.99.0/24  6to4 relay anycast
+  [0xc0a80000, 16],  // 192.168.0.0/16  private
+  [0xc6120000, 15],  // 198.18.0.0/15   benchmarking
+  [0xc6336400, 24],  // 198.51.100.0/24 documentation (TEST-NET-2)
+  [0xcb007100, 24],  // 203.0.113.0/24  documentation (TEST-NET-3)
+  [0xe0000000, 3],   // 224.0.0.0/3     multicast, reserved, limited broadcast
+];
+
+const v4NonPublic = (n) => V4_NON_PUBLIC.some(([base, bits]) =>
+  Math.floor(n / 2 ** (32 - bits)) === Math.floor(base / 2 ** (32 - bits)));
+
+/**
+ * The eight 16-bit groups of an IPv6 address in any RFC 4291 §2.2 spelling
+ * (https://www.rfc-editor.org/rfc/rfc4291#section-2.2): `::` compression, leading zeros, a
+ * dotted IPv4 tail. The caller has checked `isIP(addr) === 6` and removed any zone id.
+ */
+function v6Groups(addr) {
+  let text = addr.toLowerCase();
+  const tail = /(\d+\.\d+\.\d+\.\d+)$/.exec(text);
+  if (tail) {
+    const [a, b, c, d] = tail[1].split('.').map(Number);
+    text = `${text.slice(0, tail.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const [head, rest] = text.split('::');
+  const part = (t) => (t ? t.split(':').map((g) => parseInt(g, 16)) : []);
+  const hi = part(head);
+  const lo = rest === undefined ? [] : part(rest);
+  return [...hi, ...Array(8 - hi.length - lo.length).fill(0), ...lo];
+}
+
+/**
+ * Whether `addr` must not be connected to: anything that is not an IP address, and every
+ * address that is not globally reachable unicast. IPv4 is judged by `V4_NON_PUBLIC`. IPv6
+ * refuses ::/96 (the unspecified address, loopback and the deprecated IPv4-compatible
+ * form), 100::/64 (discard), 2001::/23 (IETF protocol assignments), 2001:db8::/32
+ * (documentation), fc00::/7 (unique local), fe80::/10 (link-local) and ff00::/8 (multicast),
+ * per the IANA IPv6 Special-Purpose Address Registry
+ * (https://www.iana.org/assignments/iana-ipv6-special-registry/). The forms that carry an
+ * IPv4 address are judged by that address: ::ffff:0:0/96 (IPv4-mapped), 64:ff9b::/96
+ * (NAT64, RFC 6052) and 2002::/16 (6to4, RFC 3056, the address in bits 16-47).
+ */
+export function isNonPublicAddress(addr) {
+  const a = String(addr).replace(/%.*$/, '');
+  const kind = isIP(a);
+  if (kind === 4) return v4NonPublic(a.split('.').reduce((n, o) => n * 256 + Number(o), 0));
+  if (kind !== 6) return true;
+  const g = v6Groups(a);
+  const v4At = (i) => g[i] * 65536 + g[i + 1];
+  const zero = (from, to) => g.slice(from, to).every((x) => x === 0);
+  if (zero(0, 6)) return true;
+  if (zero(0, 5) && g[5] === 0xffff) return v4NonPublic(v4At(6));
+  if (g[0] === 0x64 && g[1] === 0xff9b && zero(2, 6)) return v4NonPublic(v4At(6));
+  if (g[0] === 0x2002) return v4NonPublic(v4At(1));
+  if (g[0] === 0x100 && zero(1, 4)) return true;
+  if (g[0] === 0x2001 && (g[1] < 0x200 || g[1] === 0xdb8)) return true;
+  return (g[0] & 0xfe00) === 0xfc00 || (g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xff00) === 0xff00;
+}
+
+/**
+ * The one address `name` may be connected to: `resolve(name)` is asked ONCE, every address it
+ * answers must pass `addressAllowed`, and the first is returned as `{ address, family }`.
+ * Every connection this module makes goes to the address this returns and to no other, so a
+ * name whose answer changes after the check cannot redirect the connection.
+ */
+export async function validatedAddress(name, {
+  resolve = (h) => lookup(h, { all: true }), addressAllowed = (a) => !isNonPublicAddress(a),
+} = {}) {
+  const addrs = await resolve(name);
+  if (!Array.isArray(addrs) || !addrs.length
+      || addrs.some((a) => isIP(String(a?.address)) === 0 || !addressAllowed(a.address))) {
+    throw new Error(`fetch refused: ${name} resolves to a non-public address`);
+  }
+  const { address } = addrs[0];
+  return { address, family: isIP(address) };
+}
+
+/**
+ * The HTTP transport `fetchLimited` uses: one request on a fresh connection to the address it
+ * is given, never to whatever the name resolves to at connect time. The URL's host stays the
+ * request's name: it is the `Host` header, the TLS SNI and the name the server certificate is
+ * verified against (Node's default verification, left on). The socket's `lookup` answers the
+ * pinned address for any name (https://nodejs.org/api/net.html#socketconnectoptions-connectlistener),
+ * and `agent: false` keeps a pooled connection made elsewhere from being reused.
+ * `request` and `port` select the client and port; production uses `https.request` on 443.
+ * Returns a standard `Response` whose body is the socket's stream.
+ */
+export const pinnedTransport = ({ request = httpsRequest, port } = {}) => (u, {
+  address, family, method = 'GET', headers = {}, body, signal,
+}) => new Promise((resolvePromise, reject) => {
+  const pinned = (_name, opts, cb) => {
+    if (typeof opts === 'function') { cb = opts; opts = {}; }
+    if (opts?.all) cb(null, [{ address, family }]);
+    else cb(null, address, family);
+  };
+  const req = request({
+    host: u.hostname, servername: u.hostname, port: port ?? (u.port || 443),
+    path: `${u.pathname}${u.search}`, method, headers, signal, lookup: pinned, agent: false,
+  }, (res) => {
+    // A header or status `Response` will not hold rejects the request instead of throwing
+    // out of this callback.
+    try {
+      const h = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        for (const x of Array.isArray(v) ? v : [v]) h.append(k, String(x));
+      }
+      const noBody = [204, 205, 304].includes(res.statusCode) || method === 'HEAD';
+      if (noBody) res.resume();
+      resolvePromise(new Response(noBody ? null : Readable.toWeb(res),
+                                  { status: res.statusCode, headers: h }));
+    } catch (e) {
+      res.destroy();
+      reject(e);
+    }
+  });
+  req.on('error', reject);
+  req.end(body);
+});
+
+/**
+ * Fetch `url` and return its body as a Buffer. `https:` to an allow-listed host only; the host
+ * is resolved once, every address it resolves to must be public, and the connection goes to
+ * the address that was checked (`validatedAddress`, `pinnedTransport`); no redirect is
+ * followed; the body is read as a stream and refused the moment it passes `maxBytes` or
+ * `timeoutMs`. `resolve` is the DNS seam, `transport` the HTTP one (called with the URL and
+ * the validated `{ address, family }`), and `addressAllowed` the address rule; the selftest
+ * replaces them.
+ */
+export async function fetchLimited(url, {
+  maxBytes = LIMITS.maxFileBytes, timeoutMs = LIMITS.timeoutMs, method = 'GET', body,
+  headers = {}, transport = pinnedTransport(), resolve = (h) => lookup(h, { all: true }),
+  addressAllowed,
+} = {}) {
+  const u = new URL(url);
+  if (u.protocol !== 'https:') throw new Error(`fetch refused: '${u.protocol}' is not https`);
+  if (!FETCH_HOSTS.includes(u.hostname) || u.port !== '' || u.username !== '') {
+    throw new Error(`fetch refused: host '${u.host}' is not on the allow-list`);
+  }
+  const { address, family } = await validatedAddress(u.hostname,
+    { resolve, ...(addressAllowed ? { addressAllowed } : {}) });
+  const signal = AbortSignal.timeout(timeoutMs);
+  const res = await transport(u, { address, family, method, body, signal,
+    headers: { 'accept-encoding': 'identity', ...headers } });
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`fetch refused: ${u.href} redirects (HTTP ${res.status}); redirects are not followed`);
+  }
+  const declared = Number(res.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error(`fetch refused: ${u.href} declares ${declared} bytes, over ${maxBytes}`);
+  }
+  const chunks = [];
+  let n = 0;
+  if (res.body) {
+    const reader = res.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      n += value.length;
+      if (n > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`fetch refused: ${u.href} passed ${maxBytes} bytes while streaming`);
+      }
+      chunks.push(Buffer.from(value));
+    }
+  }
+  const out = Buffer.concat(chunks);
+  if (!res.ok) {
+    const e = new Error(`HTTP ${res.status} from ${u.href}`);
+    e.status = res.status;
+    e.body = out;
+    throw e;
+  }
+  return out;
+}
+
+/** A file of a GitHub repository at a commit, through `fetchLimited`. */
+export const rawUrl = (owner, repo, commit, path) => `https://raw.githubusercontent.com/${owner}/${repo}/${
+  safeRevision(commit)}/${safeRepoPath(path).split('/').map(encodeURIComponent).join('/')}`;
+
+// git, run with no inherited configuration and no way to prompt, fetch blobs, follow a
+// redirect, go through a proxy or skip certificate verification. The environment variables
+// that would inject configuration (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG`),
+// select another repository and so its configuration (`GIT_DIR`, `GIT_COMMON_DIR`,
+// `GIT_WORK_TREE`), disable verification (`GIT_SSL_NO_VERIFY`) or route through a proxy
+// (curl's `*_proxy`) are dropped.
+const GIT_ENV = (() => {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_NOSYSTEM: '1',
+                GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_LAZY_FETCH: '1', GIT_ASKPASS: '/bin/false' };
+  for (const k of Object.keys(env)) {
+    if (/^(GIT_CONFIG(_(PARAMETERS|COUNT|KEY_\d+|VALUE_\d+))?|GIT_DIR|GIT_COMMON_DIR|GIT_WORK_TREE|GIT_SSL_NO_VERIFY|GIT_PROXY_COMMAND)$/.test(k)
+        || /^(https?|all|no)_proxy$/i.test(k)) delete env[k];
+  }
+  return env;
+})();
+const GIT_SAFE = ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
+                  '-c', 'credential.helper=', '-c', 'http.followRedirects=false',
+                  '-c', 'http.sslVerify=true', '-c', 'http.proxy='];
+
+/** The host every git transfer here talks to, and the port it is reached on. */
+export const GIT_HOST = 'github.com';
+/**
+ * The oldest git that pins a connection's address: `http.curloptResolve` (git 2.37,
+ * https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpcurloptResolve) hands
+ * curl a `host:port:address` entry (CURLOPT_RESOLVE, https://curl.se/libcurl/c/CURLOPT_RESOLVE.html),
+ * so the transfer connects to that address while TLS still verifies the certificate for the
+ * host name.
+ */
+export const MIN_GIT_VERSION = Object.freeze([2, 37, 0]);
+
+/** The `-c` arguments that pin `GIT_HOST:443` to `address` for one git invocation. */
+export const gitPinArgs = (address) => {
+  if (isIP(address) === 0) throw new Error(`'${address}' is not an IP address`);
+  return ['-c', `http.curloptResolve=${GIT_HOST}:443:${isIP(address) === 6 ? `[${address}]` : address}`];
+};
+
+/** `[major, minor, patch]` from `git --version`'s output, or null. */
+export const parseGitVersion = (out) => {
+  const m = /git version (\d+)\.(\d+)(?:\.(\d+))?/.exec(String(out));
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3] ?? 0)] : null;
+};
+
+const defaultGitRun = (args, opts = {}) => run('git', args,
+  { env: GIT_ENV, timeout: LIMITS.timeoutMs * 4, maxBuffer: 64 << 20, ...opts });
+
+/**
+ * A git runner for `gitTree`: every invocation carries `GIT_SAFE`, and every invocation that
+ * reaches the network (`network: true`) also carries the pin for an address of `GIT_HOST`
+ * resolved once and validated like `fetchLimited`'s, so git connects only to the address
+ * that was checked. Refuses a git older than `MIN_GIT_VERSION`, which would ignore the pin.
+ * `runImpl(args, opts)` is the process seam, `resolve` and `addressAllowed` the DNS ones.
+ */
+export function pinnedGit({ runImpl = defaultGitRun, resolve, addressAllowed } = {}) {
+  let pin = null;
+  let checked = null;
+  const ensureVersion = () => (checked ??= (async () => {
+    const { stdout } = await runImpl(['--version']);
+    const v = parseGitVersion(stdout);
+    const ok = v !== null && (v[0] - MIN_GIT_VERSION[0] || v[1] - MIN_GIT_VERSION[1]
+                              || v[2] - MIN_GIT_VERSION[2]) >= 0;
+    if (!ok) {
+      throw new Error(`git refused: '${String(stdout).trim()}' is older than `
+        + `${MIN_GIT_VERSION.join('.')}, which cannot pin the address it connects to (http.curloptResolve)`);
+    }
+  })());
+  const ensurePin = () => (pin ??= validatedAddress(GIT_HOST, {
+    ...(resolve ? { resolve } : {}), ...(addressAllowed ? { addressAllowed } : {}),
+  }).then(({ address }) => gitPinArgs(address)));
+  return async (args, { network = false, ...opts } = {}) => {
+    await ensureVersion();
+    const extra = network ? await ensurePin() : [];
+    return runImpl([...GIT_SAFE, ...extra, ...args], opts);
+  };
+}
+
+/**
+ * The commit `revision` names in `https://github.com/<owner>/<repo>` and the tree under
+ * `path` at it (plus the repository root's top level, where a LICENSE is), read with git
+ * into a bare cache under `cacheDir`. Trees only: no blob is fetched. git runs through
+ * `pinnedGit`, so the transfers connect only to a validated address of github.com; `runImpl`,
+ * `resolve` and `addressAllowed` are its seams.
+ * Returns `{ commit, entries: [{ path, blobId }], root: [{ path, blobId }] }`, or null when
+ * the revision does not exist.
+ */
+export async function gitTree({ owner, repo, revision, path, cacheDir, runImpl, resolve, addressAllowed }) {
+  const git = pinnedGit({ runImpl, resolve, addressAllowed });
+  const parsed = parseRepository(`https://github.com/${owner}/${repo}`);
+  const url = parsed.url;
+  const rev = safeRevision(revision);
+  const sub = safeRepoPath(path, { allowEmpty: true });
+  const bare = join(cacheDir, 'git', `${parsed.owner}__${parsed.repo}.git`);
+  mkdirSync(bare, { recursive: true });
+  await git(['init', '-q', '--bare', bare]);
+  let commit = /^[0-9a-f]{40}$/.test(rev) ? rev : null;
+  if (commit === null) {
+    // Inside the bare cache, so the only repository configuration git reads is the one
+    // `init` just wrote, not that of whatever repository the caller's directory is in.
+    const { stdout } = await git(['-C', bare, 'ls-remote', url, `refs/tags/${rev}`,
+                                  `refs/tags/${rev}^{}`, `refs/heads/${rev}`], { network: true });
+    const refs = new Map(stdout.trim().split('\n').filter(Boolean)
+      .map((l) => l.split('\t')).map(([sha, ref]) => [ref, sha]));
+    commit = refs.get(`refs/tags/${rev}^{}`) ?? refs.get(`refs/tags/${rev}`)
+      ?? refs.get(`refs/heads/${rev}`) ?? null;
+    if (commit === null) return null;
+  }
+  try {
+    await git(['-C', bare, 'cat-file', '-e', `${commit}^{commit}`]);
+  } catch {
+    try {
+      await git(['-C', bare, '-c', 'remote.origin.promisor=true', 'fetch', '-q', '--depth', '1',
+                 '--filter=blob:none', '--no-tags', url, commit], { network: true });
+    } catch (e) {
+      if (/not our ref|couldn't find remote ref|unadvertised object/i.test(e.stderr ?? '')) return null;
+      throw e;
+    }
+  }
+  const list = async (args) => {
+    const { stdout } = await git(['-C', bare, 'ls-tree', '-z', ...args]);
+    const rows = stdout.split('\0').filter(Boolean).map((l) => {
+      const [meta, p] = l.split('\t');
+      const [mode, type, blobId] = meta.split(' ');
+      return { mode, type, blobId, path: p };
+    });
+    if (rows.length > LIMITS.maxTreeEntries) throw new Error(`${url}@${commit}: tree too large`);
+    return rows.filter((r) => r.type === 'blob').map(({ path: p, blobId, mode }) => ({ path: p, blobId, mode }));
+  };
+  const entries = await list(['-r', commit, '--', ...(sub === '' ? [] : [`${sub}/`])]);
+  const root = await list([commit]);
+  return { commit, entries, root };
+}
+
+/**
+ * The files of a Move package at `path`, chosen from a tree listing: its `Move.toml` and
+ * every `.move` file under `sources/`. Null when there is no `Move.toml`. Symlinks and
+ * submodules are not followed (only regular files, modes 100644/100755, are taken).
+ */
+export function selectPackageFiles(entries, path) {
+  const base = path === '' ? '' : `${path}/`;
+  const regular = entries.filter((e) => e.mode === '100644' || e.mode === '100755');
+  const toml = regular.find((e) => e.path === `${base}Move.toml`);
+  if (toml === undefined) return null;
+  const sources = regular.filter((e) => e.path.startsWith(`${base}sources/`) && e.path.endsWith('.move'))
+    .sort((a, b) => (a.path < b.path ? -1 : 1));
+  for (const e of [toml, ...sources]) safeRepoPath(e.path);
+  return [toml, ...sources];
+}
+
+/** The repository's licence file at the root, by GitHub's usual names. */
+export const licenceFile = (root) => root.find((e) => /^(LICEN[CS]E|COPYING)(\.(md|txt))?$/i.test(e.path)) ?? null;
+
+/**
+ * The SPDX id a licence text is, for the licences this corpus meets, and whether it lets us
+ * republish the files. `null` when the text is not recognised: then
+ * nobody has decided, and the plan says so rather than guessing.
+ */
+export function classifyLicence(text) {
+  const t = String(text);
+  const known = [
+    [/Apache License[\s\S]{0,80}Version 2\.0/i, 'Apache-2.0', true],
+    [/Permission is hereby granted, free of charge/i, 'MIT', true],
+    [/Business Source License/i, 'BUSL-1.1', false],
+    [/GNU AFFERO GENERAL PUBLIC LICENSE/i, 'AGPL-3.0', true],
+    [/GNU GENERAL PUBLIC LICENSE/i, 'GPL', true],
+    [/Redistribution and use in source and binary forms/i, 'BSD', true],
+  ];
+  for (const [re, spdx, permits] of known) if (re.test(t)) return { spdx, permitsRepublishing: permits };
+  return { spdx: null, permitsRepublishing: null };
+}
+
+/**
+ * The republication rule, stated where the plan records it. Source the pipeline proves by a
+ * build of a public repository (the compiled modules equal the chain's) is republished
+ * licence notwithstanding, with the SPDX id shown beside it: an operator decision of
+ * 2026-10-22, recorded in the BlockTracer source-resolution design's "Privacy and Licensing"
+ * section. Until that proof exists, a repository whose licence does not permit republishing,
+ * or has no licence file at all (all rights reserved by default), is NOT republished.
+ */
+export const REPUBLICATION_RULE = 'build-proved source of a public repository is republished licence '
+  + 'notwithstanding, SPDX shown beside it (operator decision 2026-10-22); otherwise only what its licence permits';
+
+/**
+ * Whether a repository's files may be republished, from its classified licence:
+ * `licence-permits`, or `only-if-proved-by-build` (no licence file, an unrecognised one, or one
+ * that reserves distribution — republished only once the compile step proves the bytes).
+ */
+export const republicationFor = (licence) => (licence?.permitsRepublishing === true
+  ? 'licence-permits' : 'only-if-proved-by-build');
+
+/**
+ * The `[dependencies]` of a Move.toml, minimally: per name, the keys of its inline table
+ * (`git`, `subdir`, `rev`, `local`, `override`). Informational, for the compile step that
+ * rewrites them; nothing here decides on it.
+ */
+export function moveTomlDependencies(text) {
+  const out = {};
+  let inDeps = false;
+  for (const raw of String(text).split('\n')) {
+    const line = raw.replace(/#.*$/, '').trim();
+    if (/^\[.*\]$/.test(line)) { inDeps = line === '[dependencies]'; continue; }
+    if (!inDeps || line === '') continue;
+    const m = /^([A-Za-z0-9_-]+)\s*=\s*\{(.*)\}\s*$/.exec(line);
+    if (m === null) continue;
+    const fields = {};
+    for (const f of m[2].matchAll(/([A-Za-z_]+)\s*=\s*("([^"]*)"|true|false)/g)) {
+      fields[f[1]] = f[3] ?? (f[2] === 'true');
+    }
+    out[m[1]] = fields;
+  }
+  return out;
+}
+
+/**
+ * Fetch every file of a located package through `fetchLimited`, check each against the git
+ * blob id its tree names, and return the file list (`path` relative to the package, `size`,
+ * `sha256`) and the bytes. Refuses on the limits; null when the path is not a Move package.
+ */
+export async function fetchPackageFiles({ owner, repo, commit, path, entries, transport, resolve,
+                                         pace = () => Promise.resolve() }) {
+  const chosen = selectPackageFiles(entries, path);
+  if (chosen === null) return null;
+  if (chosen.length > LIMITS.maxFiles) return { limits: `${chosen.length} files, over ${LIMITS.maxFiles}` };
+  const files = [];
+  let total = 0;
+  for (const e of chosen) {
+    const bytes = await fetchLimited(rawUrl(owner, repo, commit, e.path),
+                                     { maxBytes: LIMITS.maxFileBytes,
+                                       ...(transport ? { transport } : {}),
+                                       ...(resolve ? { resolve } : {}) });
+    await pace();
+    if (gitBlobId(bytes) !== e.blobId) {
+      throw new Error(`${e.path}@${commit}: the bytes served are not the blob ${e.blobId} the tree names`);
+    }
+    total += bytes.length;
+    if (total > LIMITS.maxPackageBytes) return { limits: `over ${LIMITS.maxPackageBytes} bytes` };
+    files.push({ path: path === '' ? e.path : e.path.slice(path.length + 1), size: bytes.length,
+                 sha256: sha256(bytes), bytes });
+  }
+  return { files, bytes: total };
+}
