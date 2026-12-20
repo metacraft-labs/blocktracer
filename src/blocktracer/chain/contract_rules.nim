@@ -243,6 +243,7 @@ const
   RuleSidecarFormatUnknown* = cite("S5-SIDECAR-FORMAT-UNKNOWN")
   RuleSidecarChain* = cite("S5-SIDECAR-CHAIN")
   RuleSidecarDecidedClass* = cite("S5-SIDECAR-DECIDED-CLASS")
+  RuleClassDecisionsDisagree* = cite("S5-CLASS-DECISIONS-DISAGREE")
   RuleRecorderStated* = cite("S5-RECORDER-STATED")
   RulePrestateStated* = cite("S5-PRESTATE-STATED")
   RulePrestateClosed* = cite("S5-PRESTATE-CLOSED")

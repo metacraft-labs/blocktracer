@@ -365,6 +365,13 @@ type
       ## whether the deciding transaction's binding was itself supplied by the
       ## sidecar, so its bundle says `measuredPostHoc`
 
+  ClassVerdict = object
+    ## What one transaction with entries of its own decided for a class: whether it
+    ## shows the class at source level, and the binding its records state.
+    txHash: string
+    shown: bool
+    stated: ClassBinding
+
   SideValues = object
     ## What one sidecar entry of a sidecar-only transaction states.
     cls, artifactHash, debugDigest: string
@@ -2212,12 +2219,6 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   byHeight.clear()
   for b in blockRows: byHeight[b.height] = b.hash
 
-  for b in blockRows:
-    let bd = BlockDetail(chain: chain, hash: b.hash, height: b.height,
-                         parentHash: b.parent, transactions: b.txs,
-                         systemTransactions: b.sys)
-    cfg.writeJson(blockPath(chain, b.hash, identifierEncoding), bd.toJson)
-
   # ---- transactions --------------------------------------------------------
   var txCount, withTrace, divergentCount, prunedCount, totalContainerBytes = 0
   # HOW MANY OF THE TRACED ROWS STEP AT SOURCE LEVEL — §1.2's T2 — counted from
@@ -2271,6 +2272,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # loop below reads the result.
   var txRecords = initTable[string, TxClassRecords]()
   var ownDecision = initTable[string, OwnDecision]()
+  # Every judged transaction's decision for each class it has records of, the first
+  # one seen per class; any later one that differs refuses the capture.
+  var classVerdict = initTable[string, ClassVerdict]()
   var sideOnlyValues = initTable[string, seq[SideValues]]()
   for t in snap["transactions"]:
     let txHash = t["txHash"].getStr
@@ -2495,6 +2499,45 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
             bb.origin = bundleBindings[cls].origin
             bb.resolved = bundleBindings[cls].resolved
             bundleBindings[cls] = bb
+    # ── ONE DECISION PER CLASS PER CAPTURE, FROM THE CAPTURE'S OWN ENTRIES ──
+    #
+    # Source-Resolution.md §4.4. A class's source pointer is one per class and enters
+    # the trace address of every transaction that executed it, so two transactions
+    # that decide a class differently (one shows it and another withholds it, or they
+    # state different bindings or pins) cannot both be published. The capture is
+    # refused by name, whichever transaction comes first; the ingest never picks one.
+    # The classes judged are those of the transaction's artifact entries and of its
+    # source bundles. Records that withhold a class for the same stated binding are
+    # one decision. `origin` is descriptive and is not compared. A binding the sidecar
+    # filled into one of this transaction's own entries (above) is its own decision
+    # and is compared here; a transaction known only through the sidecar makes none
+    # (`capturedArtifacts` is nil) and inherits in pass 2.
+    if txInScope and capturedArtifacts != nil:
+      var judged: seq[string]
+      for cls in artifactBindings.keys: judged.add cls
+      for cls in bundleBindings.keys:
+        if cls notin artifactBindings: judged.add cls
+      for cls in judged:
+        let entries = artifactBindings.getOrDefault(cls)
+        let v = ClassVerdict(
+          txHash: txHash,
+          shown: classDecision(true, entries, bundleBindings.getOrDefault(cls),
+                               cls in bundleBindings),
+          stated: (if entries.len > 0: entries[0] else: bundleBindings[cls]))
+        if cls notin classVerdict:
+          classVerdict[cls] = v
+          continue
+        let first = classVerdict[cls]
+        if first.shown != v.shown or not sameBindingWords(first.stated, v.stated):
+          proc says(x: ClassVerdict): string =
+            "transaction " & x.txHash &
+              (if x.shown: " shows it at source level" else: " withholds it") &
+              " with " & describe(x.stated)
+          raise newException(ValueError,
+            RuleClassDecisionsDisagree &
+            "two transactions of the snapshot at " & snapPath & " decide class " &
+            cls & " differently: " & says(first) & ", and " & says(v) & ". " &
+            ruleStatement("S5-CLASS-DECISIONS-DISAGREE"))
     # THE CAPTURE'S OWN DECISION FOR EACH CLASS, from transactions with entries of
     # their own: the first that shows a class decides it, with the artifact hash and
     # debug digest of its bundle (or of its entry, where it carries no bundle).
@@ -2577,6 +2620,15 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         bb.resolved = rec.bundleBindings[cls].resolved
         rec.bundleBindings[cls] = bb
     txRecords[txHash] = rec
+
+  # THE BLOCKS ARE WRITTEN ONLY NOW, after both passes above, so a capture they
+  # refuse (its records disagree, or its transactions decide a class differently)
+  # publishes nothing at all.
+  for b in blockRows:
+    let bd = BlockDetail(chain: chain, hash: b.hash, height: b.height,
+                         parentHash: b.parent, transactions: b.txs,
+                         systemTransactions: b.sys)
+    cfg.writeJson(blockPath(chain, b.hash, identifierEncoding), bd.toJson)
 
   for t in snap["transactions"]:
     let txHash = t["txHash"].getStr

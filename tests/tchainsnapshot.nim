@@ -878,6 +878,22 @@ proc violate(id, dir: string): string =
     for b in doc["blocks"]: lowest = min(lowest, b["number"].getInt)
     doc["addressHistory"] = %*[{"address": "0x" & "ab".repeat(20), "entries": [
       {"txHash": "0x" & "91".repeat(32), "blockNumber": lowest}]}]
+  of "S5-CLASS-DECISIONS-DISAGREE":
+    # The positioned transaction shows FeeJuice from its own entries; a transaction
+    # without a trace lists FeeJuice with the committed entry, which states no
+    # binding and so withholds it.
+    var unbound = newJNull()
+    for t in doc["transactions"]:
+      if t{"txHash"}.getStr == PositionedTx:
+        for a in t["artifacts"]:
+          if a{"contractClassId"}.getStr == ShownClass: unbound = a.copy
+    writeFile(dir / "snapshot.json", pretty(doc, 1))
+    bindPinned(dir)
+    doc = parseJson(readFile(dir / "snapshot.json"))
+    for t in doc["transactions"]:
+      if t{"outcome"}.getStr notin ["replayed", "divergent"]:
+        t["artifacts"] = %*[unbound]
+        break
   of "S5-SOURCE-RECORDER-KNOWN":
     # A recorder tools/chain/source-display.json does not list, on a chain it judges.
     doc["provenance"]["recorder"]["id"] = %"another-recorder"
@@ -946,6 +962,7 @@ const RuleCases = [
   "S5-CALLTRACE-AGREE", "S5-CALLTRACE-FRAMES", "S5-CALLTRACE-FOLD-NONEMPTY",
   "S5-CALLTRACE-FOLD-TALLY", "S5-CALLTRACE-FOLD-BOUND",
   "S5-SIDECAR-FORMAT-UNKNOWN", "S5-SIDECAR-CHAIN", "S5-SIDECAR-DECIDED-CLASS",
+  "S5-CLASS-DECISIONS-DISAGREE",
   "S5-RECORDER-STATED", "S5-PRESTATE-STATED", "S5-PRESTATE-CLOSED",
   "S5-ORDERING-CLOSED", "S5-VERSION-STATED", "S5-IDENTITY-DECLARED",
   "S5-COST-VECTOR", "S5-EXECUTIONS-NAMED", "S5-EXECUTIONS-ONE-TRACED",
@@ -1100,7 +1117,8 @@ suite "a refusal names the §5 rule it enforces, and the repaired snapshot inges
   # 199 → 211: THREE rules added (S5-SOURCE-RECORDER-KNOWN, S5-SOURCE-BINDING-AGREE,
   # S5-REBUILD-ARTIFACTS-AGREE, 2026-12-19, SEC-962), 3 × 4 = 12.
   # 211 → 215: ONE rule added (S5-SIDECAR-DECIDED-CLASS, 2026-12-20, SEC-962), 1 × 4 = 4.
-  expectCount(215)
+  # 215 → 219: ONE rule added (S5-CLASS-DECISIONS-DISAGREE, 2026-12-20, SEC-962), 1 × 4 = 4.
+  expectCount(219)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  THE VERSION REFUSAL IS THE SAME STATEMENT IN BOTH HALVES OF THE CONTRACT
@@ -4699,10 +4717,10 @@ suite "a class withheld only in transactions without a trace is withdrawn too":
     ck pointerFiles(outDir, ShownClass) == @["current.json"]
     expectWithdrawnUntraced(outDir)
 
-  test "a class a traced transaction admits keeps its pointer where an untraced one withholds it":
+  test "a traced transaction that admits the class and an untraced one that withholds it refuse the capture":
     # The traced transaction admits the class; a later transaction without a trace
-    # lists it with no binding. The class's one pointer is the admitting one, and the
-    # trace's address agrees with it (the run is not refused).
+    # lists it with no binding. The two decide the class differently, so the capture
+    # is refused by name and nothing is published (Source-Resolution.md §4.4).
     let capture = boundCaptureAt("wu-mixed-in")
     let outDir = tempOut("wu-mixed-out")
     defer:
@@ -4710,17 +4728,154 @@ suite "a class withheld only in transactions without a trace is withdrawn too":
       removeDir outDir
     let unbound = shownEntryOf(parseJson(readFile(framesCapture / "snapshot.json")))
     addToUntraced(capture, unbound)
+    var said = ""
+    try:
+      discard ingestInto(capture, outDir, "", "1")
+    except CatchableError as e:
+      said = e.msg
+    ck cite("S5-CLASS-DECISIONS-DISAGREE") in said
+    ck PositionedTx in said and untracedTxHash() in said and ShownClass in said
+    var written = 0
+    for _ in walkDirRec(outDir): inc written
+    ck written == 0
+
+  test "assertion count":
+    expectCount(2 + (1 + 5) + (2 + 5) + (1 + 5) + 3)
+
+# ───────────────────────────────────────────────────────────────────────────
+# TWO TRANSACTIONS OF ONE CAPTURE THAT DECIDE A CLASS DIFFERENTLY REFUSE IT (SEC-962).
+#
+# Source-Resolution.md §4.4, "One decision per class per capture". A class's source
+# pointer is one per class and enters the trace address of every transaction that
+# executed it, so two transactions whose own records decide the class differently
+# (one shows it and another withholds it, or they state different bindings or pins)
+# refuse the capture by name, in either order, before anything is published. The
+# ingest never picks one. The cases below give the capture's first transaction
+# without a trace an artifact entry for the class, beside the traced transaction's.
+#
+# NO MOCKS: the real ingest over an edited copy of the committed capture.
+
+proc untracedEntry(binding: string, pin: JsonNode, origin: string): JsonNode =
+  ## The traced transaction's committed FeeJuice entry, with the given binding.
+  result = shownEntryOf(parseJson(readFile(framesCapture / "snapshot.json")))
+  setRecord(result, binding, pin, origin)
+  result["bindingRefusal"] = newJNull()
+
+proc decisionsRun(tag: string, traced: proc (d: string),
+                  untraced: JsonNode): tuple[said: string, written: int] =
+  ## Ingest the capture with `traced` applied to its traced transaction's records and
+  ## `untraced` added to its first transaction without a trace. Returns the refusal
+  ## ("" when it ingests) and how many files the run wrote.
+  let capture = tempOut(tag & "-in")
+  let outDir = tempOut(tag & "-out")
+  defer:
+    removeDir capture
+    removeDir outDir
+  copyCapture(capture)
+  traced(capture)
+  addToUntraced(capture, untraced)
+  try:
     discard ingestInto(capture, outDir, "", "1")
+  except CatchableError as e:
+    result.said = e.msg
+  for _ in walkDirRec(outDir): inc result.written
+
+template expectRefused(run: tuple[said: string, written: int],
+                       firstShown, secondShown: bool) =
+  ## The capture is refused by the rule's name, naming the class and both
+  ## transactions in snapshot order, and wrote nothing. A template, so that each
+  ## check fails the test that calls it.
+  let r = run
+  if cite("S5-CLASS-DECISIONS-DISAGREE") notin r.said:
+    checkpoint("expected a refusal, got: " & (if r.said.len == 0: "(none)" else: r.said))
+  ck cite("S5-CLASS-DECISIONS-DISAGREE") in r.said
+  ck ShownClass in r.said
+  let first = "transaction " & PositionedTx &
+              (if firstShown: " shows it" else: " withholds it")
+  let second = "transaction " & untracedTxHash() &
+               (if secondShown: " shows it" else: " withholds it")
+  let i = r.said.find(first)
+  let j = r.said.find(second)
+  ck i >= 0 and j > i
+  ck r.written == 0
+
+suite "two transactions that decide a class differently refuse the capture":
+  asserted = 0
+
+  test "CONTROL: the traced transaction comes before the untraced one in the capture":
+    let snap = parseJson(readFile(framesCapture / "snapshot.json"))
+    var order: seq[string]
+    for t in snap["transactions"]: order.add t{"txHash"}.getStr
+    ck order.find(PositionedTx) >= 0 and order.find(PositionedTx) < order.find(untracedTxHash())
+
+  test "admits, then withholds: refused":
+    expectRefused(decisionsRun("cd-admit-withhold", bindPinned,
+                               untracedEntry("", nil, Origin53)), true, false)
+
+  test "withholds, then admits: refused":
+    expectRefused(decisionsRun("cd-withhold-admit", proc (d: string) = discard,
+                               untracedEntry("pinned-package", Pin53, Origin53)),
+                  false, true)
+
+  test "two withholding transactions that state different bindings: refused":
+    expectRefused(decisionsRun("cd-bindings",
+                               proc (d: string) = bindBoth(d, "unbound", nil, Origin53),
+                               untracedEntry("rebuilt", nil, Origin53)), false, false)
+
+  test "two admitting transactions that state different pins: refused":
+    expectRefused(decisionsRun("cd-pins", bindPinned,
+                               untracedEntry("pinned-package", Pin60, Origin60)), true, true)
+
+  # A SIDECAR-FILLED ENTRY IS ONE OF THE CAPTURE'S OWN DECISIONS (Source-Resolution.md
+  # §4.4): the untraced transaction's own entry states no binding, and the sidecar
+  # fills it. The traced transaction states the 5.3.0-nightly pin.
+  proc filledUntraced(pin: JsonNode, origin: string): proc (d: string) =
+    result = proc (d: string) =
+      bindPinned(d)
+      let e = sidecarEntry(d)
+      e["pin"] = pin.copy
+      e["origin"] = %origin
+      writeFile(d / "artifact-resolution.json", pretty(%*{
+        "format": "blocktracer/artifact-resolution@1", "chain": ShownChain,
+        "measuredAt": "2026-12-19T00:00:00.000Z",
+        "measuredBy": {"runtimeCommit": PinnedRuntime},
+        "transactions": [{"txHash": untracedTxHash(), "artifacts": [e]}]}, 1))
+
+  test "a stated pin and a sidecar-filled different pin in another transaction's own entry: refused":
+    expectRefused(decisionsRun("cd-filled-pin", filledUntraced(Pin60, Origin60),
+                               untracedEntry("", nil, Origin60)), true, true)
+
+  test "CONTROL: the sidecar fills the same pin in another transaction's own entry: ingests, shown":
+    # Without the fill the untraced entry would withhold the class and be refused, so
+    # this ingesting is the fill counting as that transaction's own decision.
+    let r = decisionsRun("cd-filled-same", filledUntraced(Pin53, Origin53),
+                         untracedEntry("", nil, Origin53))
+    if r.said.len > 0: checkpoint("refused: " & r.said)
+    ck r.said.len == 0
+
+  test "CONTROL: the same decision in two transactions ingests, with one admitting pointer":
+    let capture = boundCaptureAt("cd-same-in")
+    let outDir = tempOut("cd-same-out")
+    defer:
+      removeDir capture
+      removeDir outDir
+    addToUntraced(capture, untracedEntry("pinned-package", Pin53, Origin53))
+    var said = ""
+    try:
+      discard ingestInto(capture, outDir, "", "1")
+    except CatchableError as e:
+      said = e.msg
+    if said.len > 0: checkpoint("refused: " & said)
+    ck said.len == 0
     let cur = servedPointer(outDir)
     ck cur{"withheld"} == nil and cur{"sourceBundleId"}.getStr.len > 0
-    ck pointerFiles(outDir, ShownClass).len == 2
     ck servedShowsSource(outDir)
     let found = validateTree(outDir)
     if found.len > 0: checkpoint(found.join("\n"))
     ck found.len == 0
 
   test "assertion count":
-    expectCount(2 + (1 + 5) + (2 + 5) + (1 + 5) + 4)
+    expectCount(1 + 5 * 4 + 1 + 4)
 
 # ───────────────────────────────────────────────────────────────────────────
 # A POINTER ADMITS ONLY WHEN IT NAMES ONE BUNDLE BY BOTH ITS ID AND ITS PATH

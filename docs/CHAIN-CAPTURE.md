@@ -553,6 +553,17 @@ differs, the capture is refused (`S5-SIDECAR-DECIDED-CLASS`). If the capture has
 no decision of its own for the class, nothing is filled and the class stays at
 the bytecode level.
 
+**Transactions with entries of their own must decide a class the same way.** Two
+transactions of one capture whose own records decide the same class differently
+(one shows it at source level and another withholds it, or they state different
+bindings or pins) refuse the capture (`S5-CLASS-DECISIONS-DISAGREE`). The order of
+the two transactions does not matter, and nothing is published. The ingest never
+picks one of the two decisions. Transactions that withhold a class while stating
+the same binding make one decision, and `origin` is not compared. A binding the
+sidecar fills into an artifact entry the capture itself recorded is that
+transaction's own decision and is compared like any other; a transaction known
+only through the sidecar makes no decision of its own (it inherits, above).
+
 `--write` copies the runtime's `admitted` and `verifiedWith` (the stdlib release
 that verified the artifact) into each entry, verifies candidates with the
 runtime's per-major `artifactLoaders` where it exports them, and names every

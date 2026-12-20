@@ -360,7 +360,7 @@ proc statesNoBinding*(b: ClassBinding): bool =
   ## `bindingRefusal` and no `pin`. A refusal or a pin on its own is a statement.
   b.malformed.len == 0 and b.binding.len == 0 and b.refusal.len == 0 and not b.hasPin
 
-proc sameBindingWords(a, b: ClassBinding): bool =
+proc sameBindingWords*(a, b: ClassBinding): bool =
   ## The binding a record states, without its descriptive `origin`.
   a.binding == b.binding and a.refusal == b.refusal and a.hasPin == b.hasPin and
     a.pin == b.pin

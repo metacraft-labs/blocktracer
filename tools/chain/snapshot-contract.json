@@ -202,6 +202,10 @@
       "section": "§5.4",
       "statement": "A transaction known only through the artifact-resolution sidecar takes, for a class the capture decided from its own entries elsewhere, that decision: its sidecar entry must state the decided bundle's artifact hash and debug digest, the runtime's `admitted: true` and the decided binding, or the capture is refused, because a class's source pointer enters every transaction's trace address and one transaction cannot withhold a class the capture shows elsewhere."
     },
+    "S5-CLASS-DECISIONS-DISAGREE": {
+      "section": "§5.4",
+      "statement": "Two transactions of one judged capture that decide the same contract class differently from their own records — one shows it at source level and another withholds it, or they state different bindings or pins — refuse the capture by name, in either order and before anything is published; the ingest never picks one, because a class's source pointer is one per class and enters the trace address of every transaction that executed it."
+    },
     "S5-RECORDER-STATED": {
       "section": "§5.3",
       "statement": "`provenance.recorder` states the recorder's id and the trace schema it writes; a snapshot that states neither is refused, because a recorder identity supplied by the reader is the reader deciding which chain produced the capture."
