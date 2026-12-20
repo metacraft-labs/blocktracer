@@ -111,6 +111,10 @@ if (!ctWriter) die('--ct-writer <aztec_ct_writer.wasm> (or $CT_WRITER_WASM_PATH)
   const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
   if (problems.length) die(new ReplayNodeNotDeclared(problems).message);
 }
+const REPLAY_NODE = (() => {
+  try { return replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }); }
+  catch (e) { die(e.message); }
+})();
 
 // §1e's ceiling in RAW bytes. 0 is never compact and is the default, so a run
 // that does not ask for it writes exactly the containers it wrote before this
@@ -463,8 +467,10 @@ for (const c of candidates) {
 // ---- the snapshot ------------------------------------------------------------------------------
 const transactions = rows.map((r) => {
   const rep = replays.get(r.txHash);
-  if (rep?.replayed) return { ...r, outcome: rep.kind, ...rep };
-  if (rep) return { ...r, outcome: 'refused', ...rep };
+  // PER ROW (§4.9): a row this capture replayed names the node it read state from, as
+  // {kind, label}, never a URL.
+  if (rep?.replayed) return { ...r, outcome: rep.kind, ...rep, replayNode: REPLAY_NODE };
+  if (rep) return { ...r, outcome: 'refused', ...rep, replayNode: REPLAY_NODE };
   if (!r.bodyRetained) {
     // The clause that names THIS capture's measured finalized tip is what this producer
     // knows and the other two do not; the claim about the chain is `lib/refusal.mjs`'s.
@@ -508,7 +514,7 @@ const snapshot = {
     kind: 'live-capture',
     chain,
     label,
-    endpoint: url,
+    // NO `endpoint`: the node URL is never published (§4.9).
     // §4.9: the node this capture's replays read state from, and why it is acceptable.
     replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }),
     capturedAt,

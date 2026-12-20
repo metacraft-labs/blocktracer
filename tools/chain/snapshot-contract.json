@@ -456,8 +456,6 @@
                   "holds": "the display name a banner shows; the reader supplies a neutral one when absent"},
         "runtimeCommit": {"required": false, "access": "optional",
                           "holds": "the chain's DEFAULT recorder commit, for rows that name none of their own"},
-        "endpoint": {"required": false, "access": "optional",
-                     "holds": "the node this capture was taken against, republished verbatim"},
         "capturedAt": {"required": false, "access": "optional",
                        "holds": "the instant the capture stopped, republished verbatim"},
         "nodeVersion": {"required": false, "access": "optional",

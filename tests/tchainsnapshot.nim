@@ -181,7 +181,9 @@ suite "the live mainnet capture the reader used to raise KeyError on":
     ck prov["l1ChainId"].kind == JNull
     # …and the three beside it, which the capture DID record, travel through.
     ck prov["nodeVersion"].getStr == "5.2.0"
-    ck prov["endpoint"].getStr == "https://aztec.drpc.org"
+    # The capture carries an endpoint; the published summary must NOT (§4.9: no node URL is
+    # ever published).
+    ck not prov.hasKey("endpoint")
     ck prov["capturedAt"].getStr.len > 0
 
   expectCount(18)

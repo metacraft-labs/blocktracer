@@ -119,8 +119,8 @@
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, statSync,
          linkSync, copyFileSync } from 'node:fs';
-import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
-  from './lib/node-trust.mjs';
+import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
+  publishableProvenance } from './lib/node-trust.mjs';
 import { join, resolve, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -698,7 +698,7 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
     format: SNAPSHOT_FORMAT,
     provenance: {
       kind: 'live-capture',
-      chain, label, endpoint: url,
+      chain, label,
       // §4.9: the node this run's replays read state from, and why it is acceptable.
       ...(doReplay ? { replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) } : {}),
       capturedAt: new Date().toISOString(),
@@ -1018,6 +1018,9 @@ async function decideRow(t, ctx) {
   // more than one runtime build, and `ingest.nim` derives `recorderVersion` from
   // this field first. Same reason `follow-chain.mjs` stamps it.
   Object.assign(t, { bodyRetained: true, recordedBy: ctx.runtimeCommit,
+                     // PER ROW (§4.9): rows replayed against a declared node stay distinguishable
+                     // from earlier rows, whose node nobody declared. {kind, label}, never a URL.
+                     replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }),
                      replayedAt: new Date().toISOString(), replayMs: ms }, decided);
   // A traced row must carry NO refusal reason — `auditRefusals` refuses the two
   // statements folded together — and `decided` does not clear a key it does not
@@ -1178,7 +1181,7 @@ function mergeSnapshots(keys) {
     (a, b) => a.blockNumber - b.blockNumber || a.txIndexInBlock - b.txIndexInBlock);
   const merged = {
     format: SNAPSHOT_FORMAT,
-    provenance: { ...provenance, tool: 'tools/chain/ingest-range.mjs (merged)',
+    provenance: { ...publishableProvenance(provenance), tool: 'tools/chain/ingest-range.mjs (merged)',
                   range: undefined, mergedRanges: keys.slice().sort() },
     captures, window, counts: {}, blocks, transactions,
   };

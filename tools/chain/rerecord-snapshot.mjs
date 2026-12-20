@@ -242,7 +242,8 @@ async function main() {
   // THE URL IS THE DECLARED NODE OR NOTHING (Chain-Data-Ingestion §4.9). A re-record replays
   // against `url`, which may come from the snapshot's own provenance: a recorded endpoint is
   // history, not a declaration, so it is used only when it IS the node declared now.
-  if (!dryRun) {
+  {
+    // --dry-run is gated too: it replays against the same URL, it only does not install.
     const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
     if (problems.length) die(new ReplayNodeNotDeclared(problems).message);
   }
@@ -364,6 +365,8 @@ async function main() {
   // container against `capturedAt` would otherwise conclude the producer wrote
   // it then, which is the sentence this entry exists to prevent.
   snapshot.provenance = snapshot.provenance ?? {};
+  // The node URL is never published: an `endpoint` the capture recorded is dropped here.
+  delete snapshot.provenance.endpoint;
   // §4.9: the node THIS re-record's replays read state from, and why it is acceptable.
   snapshot.provenance.replayNode = replayNodeProvenance({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
 
@@ -407,6 +410,8 @@ async function main() {
   for (const r of results) {
     if (!r.ok) continue;            // `ok`, not `wrote` — see `results.push`
     r.row.recordedBy = runtimeCommit;
+    // PER ROW (§4.9): the node THIS re-record replayed it against, as {kind, label}.
+    r.row.replayNode = replayNodeProvenance({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
   }
 
   snapshot.provenance.rerecordings = snapshot.provenance.rerecordings ?? [];

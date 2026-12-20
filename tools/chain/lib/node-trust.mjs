@@ -14,6 +14,19 @@
 export const NODE_TRUST_KINDS = Object.freeze(['operator-run', 'trusted']);
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
+/** dRPC, the public aggregator the deployment module ships as its default, by PARSED,
+ *  lower-cased host: `drpc.org` itself or any subdomain, whatever the port, path or case.
+ *  A public default is never a replay node (Deployment-And-Operations §6c.5). */
+export function isPublicDefaultHost(u) {
+  let host;
+  try { host = new URL(String(u)).hostname.toLowerCase().replace(/\.+$/, ''); } catch { return false; }
+  return host === 'drpc.org' || host.endsWith('.drpc.org');
+}
+
+/** The DEFAULT public label for a node of each kind. A label is published; a URL never is. */
+const DEFAULT_LABEL = Object.freeze({ 'operator-run': 'operator-run node', trusted: 'operator-trusted node' });
+const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9 ()_-]{0,59}$/;
+
 export class ReplayNodeNotDeclared extends Error {
   constructor(problems) {
     super('refusing to replay: the node a replay reads state from must be declared operator-run '
@@ -45,6 +58,11 @@ export function replayNodeProblems({ url, trustedNode, nodeTrust }) {
     problems.push(`--node-trust is ${nodeTrust === undefined ? 'not set' : JSON.stringify(nodeTrust)}, `
       + `not one of ${NODE_TRUST_KINDS.join(', ')}`);
   }
+  for (const [what, u] of [['--trusted-node', trustedNode], ['the replay endpoint', url]]) {
+    if (u && isPublicDefaultHost(u)) {
+      problems.push(`${what} ${u} is a dRPC host, a public default, which is never a replay node (Deployment-And-Operations §6c.5)`);
+    }
+  }
   if (trustedNode) {
     const want = normaliseNodeUrl(trustedNode);
     const have = normaliseNodeUrl(url);
@@ -62,14 +80,29 @@ export function assertReplayNodeDeclared(decl) {
   return { node: normaliseNodeUrl(decl.url), kind: decl.nodeTrust };
 }
 
-/** What a snapshot's provenance records about the node its replays read from (§4.9). */
+/** What PUBLISHED data records about the node a replay read from (§4.9): its kind and a public
+ *  label, NEVER its URL or host, because published snapshots, summaries and observation records
+ *  are public and the node may be a private one. `nodeLabel` (from --node-label) is checked to
+ *  be a plain label: no dots, colons or slashes, so a hostname cannot be passed off as one. */
 export function replayNodeProvenance(decl) {
   const d = assertReplayNodeDeclared(decl);
-  return { url: d.node, kind: d.kind };
+  const label = decl.nodeLabel ?? DEFAULT_LABEL[d.kind];
+  if (!LABEL_RE.test(label)) {
+    throw new ReplayNodeNotDeclared([`--node-label ${JSON.stringify(label)} is not a plain label `
+      + '(letters, digits, spaces, ( ) _ -; at most 60; no dots, colons or slashes, so never a host)']);
+  }
+  return { kind: d.kind, label };
+}
+
+/** Provenance as it may be PUBLISHED: the node URL removed (it rode along as `endpoint`). */
+export function publishableProvenance(p) {
+  const out = { ...(p ?? {}) };
+  delete out.endpoint;
+  return out;
 }
 
 /** The declaration as given on a command line. */
 export function nodeDeclarationFromArgv(argv) {
   const at = (name) => { const i = argv.indexOf(`--${name}`); return i >= 0 && i + 1 < argv.length ? argv[i + 1] : undefined; };
-  return { trustedNode: at('trusted-node'), nodeTrust: at('node-trust') };
+  return { trustedNode: at('trusted-node'), nodeTrust: at('node-trust'), nodeLabel: at('node-label') };
 }

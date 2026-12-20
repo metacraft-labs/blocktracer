@@ -28,7 +28,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   NODE_TRUST_KINDS, ReplayNodeNotDeclared, assertReplayNodeDeclared, replayNodeProblems,
-  normaliseNodeUrl, nodeDeclarationFromArgv, replayNodeProvenance,
+  normaliseNodeUrl, nodeDeclarationFromArgv, replayNodeProvenance, publishableProvenance, isPublicDefaultHost,
 } from './lib/node-trust.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -128,6 +128,7 @@ ok(/if \(nodeProblems\.length\)[\s\S]{0,120}return \{ ok: false/.test(session), 
       '--state', join(dir, 'state'), ...common]],
     ['capture-chain.mjs', 'capture-chain.mjs', ['--url', nodeUrl, '--out', join(dir, 'out'), ...common]],
     ['rerecord-snapshot.mjs (URL from the snapshot)', 'rerecord-snapshot.mjs', ['--dir', dir, ...common]],
+    ['rerecord-snapshot.mjs --dry-run', 'rerecord-snapshot.mjs', ['--dir', dir, '--dry-run', ...common]],
   ];
   for (const [what, file, args] of cases) {
     const before = hits;
@@ -155,9 +156,43 @@ ok(replayNodeProblems({ url: 'http://node.example.org', trustedNode: 'http://nod
 ok(replayNodeProblems({ url: 'http://127.0.0.1:8080', trustedNode: 'http://127.0.0.1:8080', nodeTrust: 'operator-run' }).length === 0,
   'F1 control: plain http on loopback is admitted');
 const prov = replayNodeProvenance({ url: `${N}/`, trustedNode: N, nodeTrust: 'operator-run' });
-ok(prov.url === N && prov.kind === 'operator-run', 'F2 the provenance record is the normalised node and its kind');
+ok(prov.kind === 'operator-run' && prov.label === 'operator-run node' && Object.keys(prov).sort().join() === 'kind,label',
+  'F2 the published record is {kind, label} only: no URL, no host');
 for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'rerecord-snapshot.mjs']) {
   ok(/replayNode(: | = )replayNodeProvenance\(/.test(readFileSync(join(HERE, f), 'utf8')), `F3 ${f} records the replay node in its provenance`);
+}
+
+// ── G. dRPC by parsed host, every bypass fr-1 named ──────────────────────────────────────────
+for (const u of ['https://aztec.drpc.org', 'https://drpc.org', 'https://AZTEC.DRPC.ORG', 'https://aztec.drpc.org:8443/x',
+  'https://aztec.drpc.org//', 'https://a.b.drpc.org/rpc', 'https://aztec.drpc.org./']) {
+  ok(isPublicDefaultHost(u), `G1 ${u} is a dRPC host`);
+  ok(replayNodeProblems({ url: u, trustedNode: u, nodeTrust: 'trusted' }).some((x) => x.includes('dRPC host')),
+    `G1 …and a declared ${u} is refused`);
+}
+for (const u of ['https://notdrpc.org', 'https://drpc.org.example.com', 'https://aztec-node.example.org']) {
+  ok(!isPublicDefaultHost(u), `G2 control: ${u} is not a dRPC host`);
+}
+
+// ── H. privacy: no node URL or host is published ────────────────────────────────────────────
+ok(Object.keys(publishableProvenance({ chain: 'c', endpoint: N, label: 'x' })).join() === 'chain,label', 'H1 publishable provenance drops endpoint');
+let badLabel = null;
+try { replayNodeProvenance({ url: N, trustedNode: N, nodeTrust: 'operator-run', nodeLabel: 'node.example.org' }); } catch (e) { badLabel = e; }
+ok(badLabel instanceof ReplayNodeNotDeclared, 'H2 a label that is a hostname is refused');
+ok(replayNodeProvenance({ url: N, trustedNode: N, nodeTrust: 'operator-run', nodeLabel: 'ING-5 node (mainnet)' }).label === 'ING-5 node (mainnet)',
+  'H2 control: a plain label is published as given');
+for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs']) {
+  const src = readFileSync(join(HERE, f), 'utf8');
+  // every provenance literal the producer writes (`provenance: {`, `provenance = {`)
+  const blocks = [...src.matchAll(/provenance(: | = )\{[\s\S]{0,3000}?\n\s*\}/g)].map((m) => m[0]);
+  ok(blocks.length > 0 && blocks.every((b) => !/\bendpoint:/.test(b)),
+    `H3 ${f} writes no endpoint into any of its ${blocks.length} provenance literal(s)`);
+}
+ok(/delete snapshot\.provenance\.endpoint/.test(readFileSync(join(HERE, 'rerecord-snapshot.mjs'), 'utf8')), 'H3 rerecord-snapshot drops an inherited endpoint');
+ok(/\.\.\.publishableProvenance\(snap\.provenance\)/.test(readFileSync(join(HERE, 'follow-chain.mjs'), 'utf8')), 'H3 follow-chain\'s grow path drops an inherited endpoint');
+const nim = readFileSync(join(HERE, '../../src/blocktracer/chain/ingest.nim'), 'utf8');
+ok(!/"endpoint": provOrNull/.test(nim), 'H4 the summary writer does not publish provenance.endpoint');
+for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'rerecord-snapshot.mjs']) {
+  ok(/replayNode(: | = )(replayNodeProvenance\(|REPLAY_NODE)/.test(readFileSync(join(HERE, f), 'utf8')), `H5 ${f} records the node PER ROW`);
 }
 
 console.log(`\n${n - failed}/${n} passed`);

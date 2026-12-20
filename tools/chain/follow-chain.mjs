@@ -122,7 +122,8 @@ import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat, assertStatedFacts,
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { reconcileFinalized, windowCandidates } from './lib/finality.mjs';
-import { assertReplayNodeDeclared, nodeDeclarationFromArgv, replayNodeProvenance } from './lib/node-trust.mjs';
+import { assertReplayNodeDeclared, nodeDeclarationFromArgv, replayNodeProvenance, publishableProvenance }
+  from './lib/node-trust.mjs';
 import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
   from './lib/aztec-network-config.mjs';
 
@@ -330,7 +331,9 @@ async function loadSnapshot() {
     // §5.3: who recorded this and in what schema, and how the prestate was obtained.
     // These were `const`s in the READER until they moved here, which is where they were
     // always facts — every published trace address is derived from the first two.
-    provenance: { kind: 'live-capture', chain, label, endpoint: url,
+    // NO `endpoint`: the node URL is never published (it rode into snapshot.json, the chain
+    // summary and the R2 observation record). The replay node is published as {kind, label}.
+    provenance: { kind: 'live-capture', chain, label,
                   // §4.9: the node replays read state from, and why it is acceptable.
                   ...(dryRun ? {} : { replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) }),
                   recorder: { ...RECORDER }, prestateStrategy: PRESTATE_STRATEGY },
@@ -747,6 +750,8 @@ async function main() {
         // `recorderVersion` from this field first for exactly that reason — grep
         // `recordedBy` there for the full fallback chain.
         recordedBy: runtimeCommit,
+        // PER ROW (§4.9): the node this row was replayed against, as {kind, label}, never a URL.
+        replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }),
         ...decided,
       };
       snap.transactions.push(row);
@@ -766,10 +771,13 @@ async function main() {
       // captured by the one-shot scan, whose `capturedAt` is the earliest moment this
       // chain was looked at and is the honest lower bound for "captured over".
       const priorCapturedAt = snap.provenance?.capturedAt;
+      // The grown snapshot's provenance is PUBLISHABLE: an `endpoint` an earlier build wrote
+      // is dropped here, and this run's replay node is stated as {kind, label}.
       snap.provenance = {
-        ...snap.provenance,
+        ...publishableProvenance(snap.provenance),
         kind: 'live-capture',
-        chain, label, endpoint: url,
+        chain, label,
+        ...(dryRun ? {} : { replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) }),
         capturedAt,
         firstCapturedAt: snap.provenance?.firstCapturedAt ?? priorCapturedAt ?? capturedAt,
         // §5.3's two, RESTATED ON THE GROW PATH and not only on the start path.
