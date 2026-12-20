@@ -590,6 +590,33 @@ console.log('a container is judged whatever chain its manifest names (SEC-962)')
     `its manifest names chain '${UNLISTED}'`),
      'a clean container of an unregistered chain fails too: it cannot be judged');
 
+  // A REGISTERED CHAIN THE RULE DOES NOT JUDGE: its containers are not skipped. Each is
+  // decoded in full and every text it carries is matched against the private-path
+  // patterns, in the single-chain form and in the registry form alike.
+  const UNJUDGED = 'evm-testnet';
+  const registryUnjudged = (dir) => {
+    const reg = JSON.parse(readFileSync(join(dir, 'registry/chains.v1.json'), 'utf8'));
+    reg.chains[UNJUDGED] = { ...reg.chains[CHAIN], recorder: { ...reg.chains[CHAIN].recorder, id: 'evm' },
+      vm: { instructionSet: 'evm' } };
+    put(dir, 'registry/chains.v1.json', reg);
+  };
+  const planted = { ...bytecodeOnly, body: bytecodeOnly.body.map((b, i) => (i === 3
+    ? { ...b, values: [{ name: 'opcode', value: { string: '/home/example-user/x.sol' } }] } : b)) };
+  for (const [form, extra] of [['--chain C', single], ['the registry form', []]]) {
+    ok((await run(scenario((t) => { servedMarked(t); registryUnjudged(t.site); otherTrace(t.origin, UNJUDGED, bytecodeOnly); otherTrace(t.live, UNJUDGED, bytecodeOnly); }),
+      extra)).code === 0,
+       `CONTROL (${form}): a clean container of a registered chain the rule does not judge passes`);
+    const leak = await run(scenario((t) => { servedMarked(t); registryUnjudged(t.site); otherTrace(t.origin, UNJUDGED, bytecodeOnly); otherTrace(t.live, UNJUDGED, planted); }),
+      extra);
+    ok(failsWith(leak, `${UNJUDGED}: [private-path] ${TRACE2}/trace.ct: values:`) && leak.text.includes('(pattern home-linux)')
+       && !leak.text.includes('example-user'),
+       `${form}: a container of a registered chain the rule does not judge is matched against the private-path patterns`);
+    ok(failsWith(await run(scenario((t) => { servedMarked(t); registryUnjudged(t.site); otherTrace(t.origin, UNJUDGED, bytecodeOnly);
+      otherTrace(t.live, UNJUDGED, { ...bytecodeOnly, truncate: 40 }); }), extra),
+    `${UNJUDGED}: [container] ${TRACE2}/trace.ct: undecodable`),
+       `${form}: an undecodable container of a registered chain the rule does not judge fails`);
+  }
+
   // THE ADDRESS MAP IS PART OF THE VERDICT'S KEY: a transaction whose address-to-class
   // map changed, with the same classes, is never answered from the cache.
   const cache = join(WORK, 'cache-address-map');
@@ -638,6 +665,12 @@ console.log('the private-path patterns are data, read from their one file (SEC-9
     'build-dir': 'cd /build/source',
     'nix-var': '/nix/var/nix/profiles/per-user/example-user',
   };
+  // A dot segment hides nothing: a path that reaches a home directory through one is
+  // private-path-shaped too.
+  for (const [value, name] of [['../home/example-user/x', 'home-linux'], ['./root/x', 'home-root']]) {
+    ok(failsWith(await run(valueCase(v({ string: value }))), `(pattern ${name})`),
+       `a value reaching ${name} through a dot segment is found`);
+  }
   ok(names.every((name) => name in planted) && Object.keys(planted).every((name) => names.includes(name)),
      'every committed pattern has a planted value here, and every planted value a pattern');
   for (const p of doc.patterns) {
@@ -734,7 +767,7 @@ mkdir -p "$dest" && echo x > "$dest/one-\${prefix}.json"
 
 console.log(`\nassertion count: ${n}`);
 assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 6 + 2 + 4 + 2 + 4) + 11 + 5 + 3
-  + 5 + 7 + (3 + 8 + 2 + 11 + 1) + 2 + 4
+  + 5 + (7 + 6) + (3 + 8 + 2 + 2 + 11 + 1) + 2 + 4
   + 6);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

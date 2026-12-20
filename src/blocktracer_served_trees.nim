@@ -39,6 +39,9 @@
 ##   displayDecisionId, checker version with the patterns file's sha256, digest of
 ##   those bundle references, digest of the transaction's address-to-class map) and
 ##   reused only when all five are equal;
+## * CONTAINERS OF A CHAIN THE RULE DOES NOT JUDGE: every such container is still
+##   decoded in full (an undecodable one fails) and every text it carries is
+##   matched against the private-path patterns;
 ## * CONTAINERS OF A CHAIN IT WAS NOT GIVEN: a container whose manifest names a
 ##   registered chain outside `--chain` is judged by that chain's own rule and
 ##   decision, and one whose manifest names a chain the site's registry lacks fails,
@@ -62,7 +65,7 @@ import blocktracer/contract/[sha256, identifier_encoding, shards, container_enco
 import blocktracer/publish/[objectstore, publisher, encoding]
 import blocktracer/verify/[container_scan, private_paths]
 
-const ServedTreesVersion* = "served-trees/5"
+const ServedTreesVersion* = "served-trees/6"
 const TraceFormatSrc {.strdefine.} = ""
   ## The pinned library's source path the build was handed (its store path names
   ## its content), part of the checker version.
@@ -276,6 +279,51 @@ proc main(): int =
   var perContainer = newJArray()
   var refsOfClass = initTable[string, ValueReferences]()
 
+  # ── EVERY CONTAINER OF A CHAIN THE SOURCE-DISPLAY RULE DOES NOT JUDGE (Source-
+  # Resolution §4.4, "every served container is judged"). No class of such a chain is
+  # withheld, so no debug data is; but the container is still decoded in full (one
+  # that does not decode fails) and every text it carries is matched against the
+  # private-path patterns (`privatePathFindings`), fail-closed.
+  proc scanUnjudgedChain(chain: string) =
+    for d, _ in traceDirs:
+      let m = readJsonAt(roots, d / "manifest.json")
+      if m == nil:
+        fail("container", chain, d / "manifest.json", "cannot be read")
+        continue
+      if m{"chain"}.getStr != chain: continue
+      stats["traces"] = %(stats["traces"].getInt + 1)
+      let c = m{"container"}
+      if c == nil or c.kind != JObject: continue
+      let crel = d / c{"file"}.getStr("trace.ct")
+      var holder = ""
+      for r in roots:
+        if fileExists(r / crel):
+          holder = r
+          break
+      if holder.len == 0:
+        fail("container", chain, crel, "the manifest names a container that neither tree holds")
+        continue
+      stats["containers"] = %(stats["containers"].getInt + 1)
+      var raw = readFile(holder / crel)
+      stats["containerBytes"] = %(stats["containerBytes"].getInt + raw.len)
+      let parsed = parseContainerEncoding(c{"encoding"}.getStr(""))
+      if not parsed.ok:
+        fail("container", chain, crel, "undecodable: " & parsed.why)
+        continue
+      if parsed.enc != ceIdentity:
+        let dec = decodeContainer(raw, parsed.enc)
+        if not dec.ok:
+          fail("container", chain, crel, "undecodable: " & dec.why)
+          continue
+        raw = dec.data
+      let facts = decodeContainerFacts(raw)
+      stats["scanned"] = %(stats["scanned"].getInt + 1)
+      if facts.isErr:
+        fail("container", chain, crel, "undecodable: " & facts.error)
+        continue
+      for sf in privatePathFindings(facts.get, privatePaths):
+        fail("private-path", chain, crel, sf.member & ": " & sf.what)
+
   # ── EVERY CONTAINER OF ONE CHAIN, in either tree: decoded in full and judged against
   # the current decision for its transaction's classes (see the module comment).
   proc scanChain(chain: string, synthetic: bool, enc: ChainIdentifierEncoding,
@@ -425,7 +473,9 @@ proc main(): int =
       discard checkServedPointers(store, site, chain)
     except CatchableError as e:
       fail("served-pointers", chain, "src/" & chain, e.msg)
-    if not judged: continue
+    if not judged:
+      scanUnjudgedChain(chain)
+      continue
     # Registry row (the site's: the client being shipped reads it).
     let regRel = treeRegistryRel(site)
     let reg = (if regRel.len > 0: readJsonAt([site], regRel) else: nil)
@@ -471,8 +521,9 @@ proc main(): int =
   #
   # * a chain the site's registry carries is judged by its own rule, decision and
   #   registry row, exactly as if it had been given (a chain the source-display rule
-  #   does not judge is passed over, as it is when given); a row that cannot be read,
-  #   or a decision that cannot be formed, fails naming the chain;
+  #   does not judge has every container decoded and matched against the
+  #   private-path patterns, `scanUnjudgedChain`); a row that cannot be read, or a
+  #   decision that cannot be formed, fails naming the chain;
   # * a chain the registry does not carry cannot be judged at all: each of its
   #   containers fails, naming the chain, and is still decoded and judged as a
   #   transaction that shows no class, so the finding says what it carries.
@@ -491,7 +542,9 @@ proc main(): int =
     let row = (if siteReg != nil and siteReg.kind == JObject and siteReg{"chains"} != nil and
                   siteReg{"chains"}.kind == JObject: siteReg{"chains"}{x} else: nil)
     if row != nil:
-      if not chainJudgedBySourceDisplay(site, x): continue
+      if not chainJudgedBySourceDisplay(site, x):
+        scanUnjudgedChain(x)
+        continue
       var enc: ChainIdentifierEncoding
       try: enc = parseChainIdentifierEncoding(row)
       except ValueError as e:

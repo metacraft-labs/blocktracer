@@ -60,7 +60,7 @@ import codetracer_trace_writer/[new_trace_reader, step_map_builder, call_stream,
 import ../chain/source_display
 import ./private_paths
 
-const ContainerScanVersion* = "container-scan/5"
+const ContainerScanVersion* = "container-scan/6"
   ## Part of every cache key a caller derives from this module's verdict: a change
   ## to what is decoded or how it is judged changes this, so no verdict reached by
   ## an older rule is reused. `/2`: variable values are decoded and judged. `/3`:
@@ -443,6 +443,49 @@ proc sourceLinesOf*(text: string): seq[string] =
   for line in text.splitLines:
     let t = line.strip
     if t.len >= MinSourceLineChars: result.add t
+
+proc privatePathFindings*(f: ContainerFacts, patterns: PrivatePathPatterns): seq[ScanFinding] =
+  ## EVERY TEXT A CONTAINER CARRIES, AGAINST THE PRIVATE-PATH PATTERNS (SEC-962;
+  ## Source-Resolution §4.4, "every served container is judged"): the judgement a
+  ## container of a chain the source-display rule does not judge receives, where no
+  ## class is withheld and so nothing else is. Every member a decoded text sits in is
+  ## matched: the function, path, variable-name and type tables, the I/O events, the
+  ## source views and every variable value (`valueTexts`). One finding per member,
+  ## counting its texts and naming the first by where it is and the pattern, never by
+  ## the text, which may be a real path.
+  proc judge(member: string, texts: openArray[tuple[at, text: string]],
+             acc: var seq[ScanFinding]) =
+    var count = 0
+    var first = ""
+    for t in texts:
+      let shape = privatePathShape(t.text, patterns)
+      if shape.len > 0:
+        inc count
+        if first.len == 0: first = t.at & " (" & shape & ")"
+    if count > 0:
+      acc.add ScanFinding(member: member, what: $count &
+        " private-path-shaped text(s), first: " & first)
+  var t: seq[tuple[at, text: string]]
+  for i, x in f.functions: t.add ("function " & $i, x)
+  judge("funcs", t, result)
+  t.setLen 0
+  for i, x in f.paths: t.add ("path " & $i, x)
+  judge("paths", t, result)
+  t.setLen 0
+  for i, x in f.varnames: t.add ("variable name " & $i, x)
+  judge("varnames", t, result)
+  t.setLen 0
+  for i, x in f.types: t.add ("type " & $i, x)
+  judge("types", t, result)
+  t.setLen 0
+  for i, x in f.events: t.add ("I/O event " & $i, x)
+  judge("events", t, result)
+  t.setLen 0
+  for x in f.sourceViewTexts: t.add ("the source view of path " & $x.pathId, x.text)
+  judge("source-views", t, result)
+  t.setLen 0
+  for x in f.valueTexts: t.add (x.at, x.text)
+  judge("values", t, result)
 
 proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding] =
   ## Every piece of debug data the container carries for a class the current
