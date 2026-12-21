@@ -78,12 +78,17 @@ jobs:
     # Environment, so it runs only on a GARM guest that exists for this one job (`ephemeral`),
     # never on a persistent host that pull-request jobs also use.
     runs-on: [self-hosted, linux, x64, ephemeral]
-    # Records a GitHub deployment per branch (live/staging/dev) or `preview` for
-    # PRs. It is also where the Cloudflare credential comes from: only `live`
-    # holds it, and `live` admits only refs/heads/live; `preview` holds nothing.
+    # Records a GitHub deployment, and it is where the Cloudflare credential comes from: only
+    # `live` holds it, and `live` admits only refs/heads/live; `preview` holds nothing.
     # Protection rules are declared in metacraft-labs/infra, not set by hand.
+    #
+    # THE NAME IS SPELLED OUT, NOT TAKEN FROM THE REF. It used to be `github.ref_name` for
+    # anything but a pull request, which names an Environment after whatever branch or TAG
+    # the run is on (a tag `live` has ref_name `live` too). The branch rule still refused such
+    # a run, but which Environment a job asks for should not depend on a name someone can
+    # push: a push to refs/heads/live is `live`, and everything else is `preview`.
     environment:
-      name: ${{ github.event_name == 'pull_request' && 'preview' || github.ref_name }}
+      name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/live' && 'live' || 'preview' }}
       url: ${{ steps.deploy.outputs.url }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
