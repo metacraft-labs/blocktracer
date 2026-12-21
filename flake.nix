@@ -832,6 +832,16 @@
             "@aztec-foundation/bb.js/build/amd64-linux"
             "@aztec/bb.js/build/amd64-linux"
           ];
+          # THE 5.x ARTIFACT LOADER (SEC-962): `orchestration/`'s install, which the runtime's
+          # `artifactLoaders` reads the 5.x stdlib from. The hash of the fetcher run over the pinned
+          # `orchestration/package{,-lock}.json` (`nix build .#chain-runtime.orchestrationNpmDeps`,
+          # "got:"); it moves with that lock.
+          avmRuntimeOrchestrationNpmDepsHash = "sha256-CNO2yDUBg1XNmfWHdv0UIWRUkFGPUXD2il2v1UfkLO0=";
+          # The releases the runtime pins as fixed-output fetches, built from the pinned source
+          # by the runtime's own `nix/pinned-release-fetches.nix` (its flake exposes the same
+          # derivation as `packages.<system>.pinned-release-fetches`).
+          avmRuntimePinnedReleaseFetches =
+            pkgs.callPackage "${aztec-avm-runtime}/nix/pinned-release-fetches.nix" { };
           traceFormatSrc = codetracer-trace-format;
           traceFormatRev = codetracer-trace-format.rev;
           traceFormatNimSrc = aztec-trace-format-nim;
@@ -871,6 +881,10 @@
           # `build/amd64-linux/{bb,nodejs_module.node,aztec-wsdb}` — three
           # skylake binaries that SIGILL on an x86-64-v2 runner if they survive.
           avmRuntimeBbNativeDirs = [ "@aztec/bb.js/build/amd64-linux" ];
+          # Only `.avmRuntime` is used from this instantiation, to replay committed transcripts,
+          # never to verify artifacts: no 5.x loader install and no pinned release fetches.
+          avmRuntimeOrchestrationNpmDepsHash = null;
+          avmRuntimePinnedReleaseFetches = null;
           traceFormatSrc = codetracer-trace-format;
           traceFormatRev = codetracer-trace-format.rev;
           traceFormatNimSrc = aztec-trace-format-nim;
