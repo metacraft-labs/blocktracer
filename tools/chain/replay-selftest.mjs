@@ -1640,9 +1640,10 @@ async function main() {
       stdout: JSON.stringify({ format: 'aztec-avm-runtime/recomputed-class@1', ok: false, executedClassId: A,
                                reason: 'none \x1b[2J\u202e here' }) + '\n' }).get(A).refused;
     const quoted = await recomputedClassProblem(A, { classSource: { classId: '0x\x1b]0;x\x07\u2066' } }, null);
-    ck('…and so does a refused class\'s reason and a class-id refusal that quotes the answer\'s fields',
+    ck('…and so does a refused class\'s reason and a class-id refusal that quotes the answer\'s fields, each control escaped once',
        !controls.test(refusedReason) && refusedReason.includes('\\x1b[2J\\u{202e}')
-       && typeof quoted === 'string' && !controls.test(quoted) && quoted.includes('\\u{2066}'));
+       && typeof quoted === 'string' && !controls.test(quoted)
+       && quoted.includes('"0x\\x1b]0;x\\x07\\u{2066}"') && !quoted.includes('\\\\'));
     const slow = await standIn('slow', '');
     const t0 = Date.now();
     const { e: slowE } = await tryRun({ socketPath: slow.path, timeoutSeconds: 1 }, out({ executedClassId: A }));

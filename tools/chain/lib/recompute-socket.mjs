@@ -29,6 +29,15 @@ export function printable(text) {
 }
 
 /**
+ * `value` quoted for a message that is made printable afterwards: a string between double quotes
+ * as it is, so `printable` escapes each control in it once (JSON.stringify would escape some
+ * first, and those would then show with a doubled backslash), anything else as JSON.
+ */
+export function quoted(value) {
+  return typeof value === 'string' ? `"${value}"` : String(JSON.stringify(value));
+}
+
+/**
  * The recomputation failed as a whole: nothing it answered may be used. Its message is made
  * printable here, once, because every message may carry text the unit chose.
  */
@@ -57,7 +66,7 @@ export function readReply(reply, nonce) {
   const m = STATUS_LINE.exec(line);
   if (m === null) {
     throw new RecomputeFailed(`the recomputation unit's reply has no status line: its last line is not a status line `
-      + `(${JSON.stringify(line.slice(0, 80))}), so whatever came after the status is not accepted either`);
+      + `(${quoted(line.slice(0, 80))}), so whatever came after the status is not accepted either`);
   }
   const status = { nonce: m[1], exit: Number(m[2]), bytes: Number(m[3]), sha256: m[4], reason: m[5] };
   if (status.nonce !== nonce) {
