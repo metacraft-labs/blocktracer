@@ -72,10 +72,13 @@ doAssert captureDirs.len > 0, "no chain captures under " & chainFixtures
 # justifies the edit). The committed captures state no binding, so as committed every
 # class is shown at the bytecode level, and the suites below grade the pane where
 # source IS allowed beside the listing as well as where it is not. Suite 10 keeps the
-# arm over the captures as committed.
+# arm over the captures as committed. The committed `artifact-resolution.json`
+# sidecars are SYNTHETIC fixtures (client/fixtures/chain/README.md), so the ingest is
+# asked to read them (`syntheticSidecars`), which only a test build can be.
 for d in captureDirs:
   let bound = boundCopy(d, "instr")
-  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: workDir, snapshotDir: bound))
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: workDir, snapshotDir: bound,
+                                      syntheticSidecars: true))
   removeDir bound
 let root = newDataRoot(workDir)
 # EVERY chain in the tree, real and synthetic. The synthetic one is not

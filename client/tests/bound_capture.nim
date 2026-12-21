@@ -23,17 +23,16 @@
 ## Every suite that uses it also keeps an arm over the capture AS COMMITTED, which is
 ## shown at the bytecode level, so the copy cannot hide what the committed tree does.
 ##
-## THE SIDECAR IS RESTAMPED TOO (SEC-962), AND THAT IS THE SECOND STAND-IN. The
-## committed `artifact-resolution.json` sidecars were written by a runtime revision
-## that `tools/chain/sidecar-runtimes.json` no longer lists, so the ingest ignores
-## them for every transaction the source-display rule judges. A runtime that writes
-## the binding is a pinned one, so the copy's sidecar names the pinned sidecar-writing
-## revision (`restampSidecar`); its answers are otherwise the committed ones, until
-## the sidecars are re-resolved with that runtime. `pinnedSidecarCopy` makes a copy
-## with only this edit, for suites that grade what the sidecar fills while the
-## capture's records stay as committed.
+## THE SIDECAR IS NOT RESTAMPED (SEC-962). The committed `artifact-resolution.json`
+## sidecars are marked SYNTHETIC (`measuredBy.synthetic: true`,
+## client/fixtures/chain/README.md): a production ingest reads nothing from them, and
+## a suite that wants their answers asks its ingest to read them
+## (`IngestConfig.syntheticSidecars`, honoured only in the test builds). The copy
+## keeps the sidecar's writer as committed; `bindCapture` edits its entries' binding
+## like every other record's, and states on each entry the `executedClassFrom` a
+## pinned writer states (`node-at-block`), which the committed entries predate.
 ##
-## THE BOUND BUNDLES CARRY THEIR DEBUG INFORMATION, AND THAT IS THE THIRD STAND-IN
+## THE BOUND BUNDLES CARRY THEIR DEBUG INFORMATION, AND THAT IS THE SECOND STAND-IN
 ## (SEC-962). The ingest shows a bundle the capture offers only when its debug
 ## digest, recomputed by the shared rule from the debug symbols and file map the
 ## bundle carries, equals every recorded digest (`tools/chain/debug-digest.mjs`,
@@ -99,60 +98,10 @@ proc bindRecord*(n: JsonNode) =
     n["binding"] = %"pinned-package"
     n["pin"] = boundPin()
 
-proc pinnedSidecarRuntime*(): string =
-  ## The revision `tools/chain/sidecar-runtimes.json` pins for the sidecar-writing
-  ## runtime input.
-  for e in SidecarRuntimes:
-    if e.pinned and e.flakeInput == "aztec-avm-runtime": return e.rev
-  raise newException(ValueError, "tools/chain/sidecar-runtimes.json pins no " &
-                     "aztec-avm-runtime revision")
-
-proc restampSidecar*(dir: string): bool =
-  ## Name the pinned sidecar-writing revision as the writer of the capture's sidecar
-  ## at `dir`, in place, when the revision it names is not one the trust table
-  ## lists, and state on each entry that states none the `executedClassFrom` that
-  ## revision writes for a class it took from a query pinned to the row's block
-  ## (`node-at-block`, Source-Resolution §4.4). The committed sidecars predate the
-  ## member, and the binder doubts a row without a record of its own whose entries
-  ## state none; a test that needs the sidecar's answer read makes the copy say what
-  ## the pinned writer would. Whether it changed anything.
-  let side = dir / "artifact-resolution.json"
-  if not fileExists(side): return false
-  var sd = parseJson(readFile(side))
-  var changed = false
-  let by = sd{"measuredBy"}
-  if by != nil and by.kind == JObject and
-     not sidecarRuntimeAccepted(by{"runtimeCommit"}.getStr):
-    by["runtimeCommit"] = %pinnedSidecarRuntime()
-    changed = true
-  let txs = sd{"transactions"}
-  if txs != nil and txs.kind == JArray:
-    for t in txs:
-      let arts = t{"artifacts"}
-      if arts == nil or arts.kind != JArray: continue
-      for a in arts:
-        if a.kind == JObject and a{"executedClassFrom"}.getStr.len == 0:
-          a["executedClassFrom"] = %"node-at-block"
-          changed = true
-  if changed: writeFile(side, $sd)
-  changed
-
-proc pinnedSidecarCopy*(src, tag: string): string =
-  ## A copy of the capture at `src` whose sidecar names the pinned runtime
-  ## (`restampSidecar`) and which is otherwise as committed, in a fresh temporary
-  ## directory the caller removes.
-  result = getTempDir() / ("bt-pinside-" & tag & "-" & src.extractFilename & "-" &
-                           $getCurrentProcessId())
-  removeDir result
-  copyDir(src, result)
-  discard restampSidecar(result)
-
 proc bindCapture*(dir: string) =
   ## Bind, in place, every record of the capture at `dir` whose origin names the
   ## bound release: the snapshot's artifact entries, the post-hoc sidecar's, and the
-  ## source bundles; and name the pinned runtime as the sidecar's writer
-  ## (`restampSidecar`).
-  discard restampSidecar(dir)
+  ## source bundles. The sidecar's writer is left as committed.
   # The bound bundles first: each carries its release's debug information, and the
   # digest the shared rule gives over it is what every record of the class states.
   var digestOf: seq[(string, string)]
@@ -190,6 +139,12 @@ proc bindCapture*(dir: string) =
         if e{"artifacts"} != nil and e["artifacts"].kind == JArray:
           for a in e["artifacts"]:
             bindRecord(a)
+            # The source a pinned writer states for a class it took from a query
+            # pinned to the row's block (`node-at-block`, Source-Resolution §4.4). The
+            # committed entries predate the member, and the binder doubts a row without
+            # a record of its own whose entries state none.
+            if a.kind == JObject and a{"executedClassFrom"}.getStr.len == 0:
+              a["executedClassFrom"] = %"node-at-block"
             if a.kind == JObject and a{"binding"}.getStr == "pinned-package":
               a["admitted"] = %true
               for (cls, digest) in digestOf:

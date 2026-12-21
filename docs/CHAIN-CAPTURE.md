@@ -510,7 +510,7 @@ guarantee above and is unchanged. It carries `measuredAt`, the resolver's own
 `runtimeCommit`, and the capture's — the gap between those two commits is the
 entire subject of §6 — and one record per transaction the run opened.
 
-`ingest.nim` reads it under three restrictions, each of which is the difference
+`ingest.nim` reads it under these restrictions, each of which is the difference
 between reporting a measurement and inventing one:
 
 * **only where the capture recorded nothing.** A real `ct.source-provenance` is
@@ -532,11 +532,19 @@ between reporting a measurement and inventing one:
   under. `allowListed` stays empty until the repository's CODEOWNERS names the
   security reviewers who own the file. `tools/chain/frozen-bundles-selftest.mjs`
   checks the table against `flake.lock`. Any other sidecar is ignored and
-  reported. That includes the committed sidecars of `client/fixtures/chain/aztec`
-  and `aztec-testnet`, which were written by a revision the table does not list:
-  they are published as if they had none until they are re-resolved with the
-  pinned runtime. `--write` refuses a dirty runtime checkout, or one that cannot
+  reported. `--write` refuses a dirty runtime checkout, or one that cannot
   name its commit.
+* **never a synthetic one in production.** A sidecar whose `measuredBy` carries
+  `synthetic`, whatever its value, is a test fixture and not a resolver's answer:
+  a production ingest reads nothing from it, for any transaction, and reports it.
+  Only a test build (one that defines `btSyntheticSidecars`, which only
+  `tests/config.nims` and `client/tests/config.nims` do) whose caller sets
+  `IngestConfig.syntheticSidecars` reads one marked `true`, in place of the
+  trust-table check. The committed sidecars of `client/fixtures/chain/aztec` and
+  `aztec-testnet` carry that mark: they were written by a revision the table does
+  not list, and re-resolving them needs a live node, so they are kept as
+  synthetic fixtures (`client/fixtures/chain/README.md`) and are not evidence of
+  any real chain capture.
 
 **A binding, too, is filled and never replaced.** A sidecar entry may supply the
 `binding` and `pin` of a class whose capture entry states none. It does so only

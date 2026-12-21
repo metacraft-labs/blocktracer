@@ -203,11 +203,14 @@ doAssert captureDirs.len > 0, "no chain captures under " & chainFixtures
 # Each capture is ingested from a bound COPY (`bound_capture.boundCopy`, whose header
 # justifies the edit): the suites in this file are about how a page shows source it
 # IS allowed to show. Suites 20 and 21 keep the arms over the capture as committed,
-# which is shown at the bytecode level.
+# which is shown at the bytecode level. The committed `artifact-resolution.json`
+# sidecars are SYNTHETIC fixtures (client/fixtures/chain/README.md), so the ingest is
+# asked to read them (`syntheticSidecars`), which only a test build can be.
 var ingests: seq[IngestResult]
 for d in captureDirs:
   let bound = boundCopy(d, "chainprov")
-  ingests.add ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: workDir, snapshotDir: bound))
+  ingests.add ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: workDir, snapshotDir: bound,
+                                          syntheticSidecars: true))
   removeDir bound
 var ing: IngestResult
 for r in ingests:
@@ -3228,14 +3231,20 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
     let md = getTempDir() / ("bt-pos-mut-" & $getCurrentProcessId())
     removeDir(md); createDir(md)
     copyDir(snapshotDir, md / "cap")
-    # The committed sidecar's runtime revision is not one the trust table lists, so
-    # the copy names the pinned one (`bound_capture.restampSidecar`); otherwise the
-    # ingest would ignore the sidecar and never read the column under test.
-    ck restampSidecar(md / "cap")
+    # The committed sidecar is a SYNTHETIC fixture, so the ingest below is asked to
+    # read it (`syntheticSidecars`); otherwise it would ignore the sidecar, as
+    # production does, and never read the column under test.
     let side = md / "cap" / "artifact-resolution.json"
+    ck parseJson(readFile(side))["measuredBy"]{"synthetic"} == %true
     var doc = parseJson(readFile(side))
     var mutated = 0
     for e in doc["transactions"]:
+      # Its entries predate `executedClassFrom`; the source a pinned writer states
+      # (`node-at-block`) is stated, so the binder does not doubt the row and the
+      # positions column is read (as `bound_capture.bindCapture` does).
+      if e{"artifacts"} != nil and e["artifacts"].kind == JArray:
+        for a in e["artifacts"]:
+          if a{"executedClassFrom"}.getStr.len == 0: a["executedClassFrom"] = %"node-at-block"
       let p = e{"positions"}
       if p == nil or p.kind != JObject: continue
       # Drop one entry from a single column — the smallest lie the file can tell.
@@ -3247,7 +3256,7 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
     var msg = ""
     try:
       discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: md / "tree",
-                                          snapshotDir: md / "cap"))
+                                          snapshotDir: md / "cap", syntheticSidecars: true))
     except ValueError as e:
       raised = true
       msg = e.msg

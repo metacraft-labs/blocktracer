@@ -172,10 +172,15 @@ ends of the contract. Between them every member you **may leave out** appears pr
 and absent in the other — which is how you learn, without reading §5.2b line by line,
 which those are. The **56** members the contract requires of every container appear in
 both, because a tree short of one of them is not a conforming tree and could not be
-shipped here as an example of one. (The census is 204 members: 56 required
+shipped here as an example of one. (The census is 205 members: 56 required
 everywhere, 7 required on some rows and not others — `container` on a traced row,
 `refusalReason` on an untraced one, `version` on a version-ordered snapshot's — and
-141 optional. The 148 that are not required everywhere are the ones shown both ways.)
+142 optional. The 149 that are not required everywhere are the ones shown both ways.)
+
+One optional member is never yours to set to a value: the artifact-resolution
+sidecar's `measuredBy.synthetic`. `complete/` shows it as `null`, which is what a
+resolver's answer states, the same as leaving it out. Any other value marks the
+sidecar as a synthetic test fixture, and a production ingest reads nothing from it.
 
 **`minimal/`** is the floor: one block, one untraced transaction, every member the
 contract requires and not one more. No sidecars, no `captures`, no
