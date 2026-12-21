@@ -9,7 +9,9 @@
 ## SPEC: `{out, paths: [{path, lineCount?}], lineCountTable, functions: [name],
 ## body: [{call, address, args?} | {step, line, values?} | {return} | {event}],
 ## sourceViews: [{path, text}], varnames: [name], types: [name], extraMember,
-## truncate}`. `varnames` and `types` are interned and used by nothing. `call` and `step` index `functions` and
+## pathsDatSuffix, truncate}`. `pathsDatSuffix` appends those bytes to the
+## `paths.dat` member after its last record, outside every entry `paths.off`
+## delimits. `varnames` and `types` are interned and used by nothing. `call` and `step` index `functions` and
 ## `paths`; `event` is a trace-log event's text, recorded at the current step.
 ## A step's `values` and a call's `args` are `[{name, value}]`: the variable's
 ## name, and a value as
@@ -135,6 +137,14 @@ proc main(): int =
   var full = newSeq[byte](fullStr.len)
   for i, c in fullStr: full[i] = byte(c)
   var members = compactMembersOf(full).get
+  let suffix = spec{"pathsDatSuffix"}.getStr
+  if suffix.len > 0:
+    var found = false
+    for m in members.mitems:
+      if m.name == "paths.dat":
+        for c in suffix: m.payload.add byte(c)
+        found = true
+    doAssert found, "the container has no paths.dat member"
   let extra = spec{"extraMember"}.getStr
   if extra.len > 0:
     members.add CompactMember(name: extra, encodedName: base40Encode(extra),

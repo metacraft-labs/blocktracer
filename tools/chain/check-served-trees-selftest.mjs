@@ -8,15 +8,29 @@
 // host stop answering on demand; the check's code path past `fetch` is the one a
 // real outage takes.
 //
+// The private-path values planted below ("/home/example-user/…" and the like) are
+// synthetic: they are shaped like private paths on purpose and name no real host.
+// The one exception is the upstream release build paths the allow-list names, which
+// are public: they are read from the pinned npm artifact, and the allow-list section
+// reads that artifact to prove it (from $BT_UPSTREAM_ARTIFACT_TGZ, else a cache, else
+// a fetch verified against the cited integrity; it fails, never skips, without one).
+//
+// THE MUTATIONS. A rule's arm must stop finding what it plants when that rule is
+// taken out, or the arm does not test the rule. Each mutant is a copy of the helper's
+// sources with one decision changed, written to this run's scratch directory and built
+// there, never beside the sources; it is handed the committed data files by path. The
+// sources and data files are checked byte for byte (sha256) after every mutant.
+//
 // Needs the dev shell (`$CT_TRACE_FORMAT_NIM_SRC`, `nim`). Run: `just sec962-selftest`.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { main, resolveHelper, generationsReadBy, SOURCE_DECISION_RULE } from './check-served-trees.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -25,6 +39,11 @@ const WORK = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'served-trees-self
 const CACHE = join(WORK, 'cache');
 // The private-path patterns' one data file, which the helper reads at run time.
 const PATTERNS = join(HERE, 'private-path-patterns.json');
+// The upstream allow-list's one data file, which the helper reads at run time too.
+const ALLOWLIST = join(HERE, 'private-path-allowlist.json');
+// Both data files are handed to the helper by path, so a mutant built elsewhere reads
+// the committed ones.
+const DATA_ARGS = ['--private-path-patterns', PATTERNS, '--private-path-allowlist', ALLOWLIST];
 let n = 0;
 const ok = (cond, what) => { assert.ok(cond, what); n += 1; console.log(`  ok      ${what}`); };
 
@@ -141,7 +160,8 @@ async function run({ site, live, origin }, extra = [], opts = {}) {
   let code;
   try {
     code = await main(['--site', site, '--origin', opts.originUrl ?? origin,
-      ...(live ? ['--pointer-targets', live] : []), '--cache', CACHE, '--helper', HELPER, ...extra],
+      ...(live ? ['--pointer-targets', live] : []), '--cache', opts.cache ?? CACHE, '--helper', opts.helper ?? HELPER,
+      ...DATA_ARGS, ...extra],
     { fetchImpl: opts.fetchImpl });
   } finally { console.error = orig; }
   const text = lines.join('\n');
@@ -309,9 +329,12 @@ console.log('variable values: decoded in full; names unscanned, values judged (S
      'CONTROL: a clean value of a withheld class passes');
   ok((await run(valueCase(v({ string: `at ${SECRET_PATH}:5` }), { shown: true }))).code === 0,
      'CONTROL: a shown class\'s value may name its own path');
-  ok((await run(valueCase([{ name: SECRET_PATH, value: { int: 1 } }, { name: PRIVATE, value: { int: 2 } }],
-    { shown: true }))).code === 0,
-     'CONTROL: a shown class\'s variable NAMED like a withheld path or a private path passes (names are not matched)');
+  ok((await run(valueCase([{ name: SECRET_PATH, value: { int: 1 } }], { shown: true }))).code === 0,
+     'CONTROL: a shown class\'s variable NAMED like a withheld path passes (names are not matched against references)');
+  const named = await run(valueCase([{ name: PRIVATE, value: { int: 2 } }], { shown: true }));
+  ok(failsWith(named, '[private-path]') && named.text.includes('varnames: 1 private-path-shaped text(s)')
+     && !named.text.includes('example-user'),
+     'a variable NAMED like a private path fails, shown class or not: every text of every container is matched');
   for (const [what, value, needle] of [
     ['a withheld class\'s path', { string: `at ${SECRET_PATH}:5` }, `names the path '${SECRET_PATH}'`],
     ['a withheld class\'s path, nested', { struct: [{ int: 1 }, { seq: [{ string: SECRET_PATH }] }], fields: ['a', 'b'] },
@@ -369,7 +392,7 @@ console.log('variable values: decoded in full; names unscanned, values judged (S
   const helperRun = () => {
     const r = spawnSync(HELPER, ['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
       '--cache', cache, '--drops', join(HERE, 'source-display-drops.json'),
-      '--private-path-patterns', PATTERNS], { encoding: 'utf8' });
+      ...DATA_ARGS], { encoding: 'utf8' });
     return { code: r.status, out: JSON.parse(r.stdout) };
   };
   const first = helperRun();
@@ -457,7 +480,7 @@ console.log('the verdict cache: reused only for the same container, decision and
   const helperRun = () => {
     const r = spawnSync(HELPER, ['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
       '--cache', cache, '--drops', join(HERE, 'source-display-drops.json'),
-      '--private-path-patterns', PATTERNS], { encoding: 'utf8' });
+      ...DATA_ARGS], { encoding: 'utf8' });
     return { code: r.status, out: JSON.parse(r.stdout) };
   };
   const first = helperRun();
@@ -624,7 +647,7 @@ console.log('a container is judged whatever chain its manifest names (SEC-962)')
   const helperRun = () => {
     const r = spawnSync(HELPER, ['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
       '--cache', cache, '--drops', join(HERE, 'source-display-drops.json'),
-      '--private-path-patterns', PATTERNS], { encoding: 'utf8' });
+      ...DATA_ARGS], { encoding: 'utf8' });
     return { code: r.status, out: JSON.parse(r.stdout) };
   };
   ok(helperRun().out.stats.scanned === 1 && helperRun().out.stats.cacheHits === 1,
@@ -692,7 +715,8 @@ console.log('the private-path patterns are data, read from their one file (SEC-9
   // A missing or malformed file refuses the run, by name, with exit 2.
   const t = valueCase(v({ string: 'transfer ok' }));
   const helperWith = (file) => spawnSync(HELPER, ['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
-    '--drops', join(HERE, 'source-display-drops.json'), ...(file ? ['--private-path-patterns', file] : [])],
+    '--drops', join(HERE, 'source-display-drops.json'), '--private-path-allowlist', ALLOWLIST,
+    ...(file ? ['--private-path-patterns', file] : [])],
   { encoding: 'utf8' });
   const variant = (name, text) => { const f = join(WORK, name); writeFileSync(f, text); return f; };
   const one = (p) => JSON.stringify({ ...doc, patterns: [{ ...doc.patterns[0], ...p }] });
@@ -765,9 +789,671 @@ mkdir -p "$dest" && echo x > "$dest/one-\${prefix}.json"
      'a stage without a credential is refused');
 }
 
+// ══ SEC-962, the rules the served-tree check gained beyond the class decision ══
+//
+// Every arm below plants one defect in otherwise clean trees and requires the check
+// to FAIL naming it, beside controls required to PASS. Each mutant afterwards takes one
+// decision out of a copy of the helper and requires its arms' findings to disappear.
+
+// ── The mutants: a copy of the helper's sources with one decision changed ────────
+// The sources and the data files the helper reads, by sha256, before any mutant.
+function sourcesDigest() {
+  const h = createHash('sha256');
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else { h.update(p); h.update('\0'); h.update(readFileSync(p)); h.update('\0'); }
+    }
+  };
+  walk(join(REPO, 'src'));
+  for (const f of readdirSync(HERE).sort()) {
+    if (f.endsWith('.json') || f === 'check-served-trees.mjs') { h.update(f); h.update(readFileSync(join(HERE, f))); }
+  }
+  return h.digest('hex');
+}
+const SOURCES_DIGEST = sourcesDigest();
+let mutantN = 0;
+/** Build a helper from a copy of the sources with `edits` ([file, from, to]) applied; its path. */
+function buildMutant(name, edits) {
+  const root = join(WORK, 'mutants', `m${mutantN++}`);
+  cpSync(join(REPO, 'src'), join(root, 'src'), { recursive: true });
+  // The data files the sources read at compile time, read-only copies beside them.
+  for (const dir of ['tools/chain', 'tools/verify']) {
+    mkdirSync(join(root, dir), { recursive: true });
+    for (const f of readdirSync(join(REPO, dir))) {
+      if (f.endsWith('.json')) cpSync(join(REPO, dir, f), join(root, dir, f));
+    }
+  }
+  for (const [file, from, to] of edits) {
+    const p = join(root, file);
+    const src = readFileSync(p, 'utf8');
+    ok(src.split(from).length === 2, `mutation "${name}": its target occurs once in ${file}`);
+    writeFileSync(p, src.replace(from, to));
+  }
+  const lib = process.env.CT_TRACE_FORMAT_NIM_SRC;
+  const bin = join(root, 'blocktracer-served-trees');
+  const paths = [`-p:${lib}/src`, ...(process.env.CT_NIM_EXTRA_PATHS ?? '').split(':').filter(Boolean).map((p) => `-p:${p}`)];
+  const r = spawnSync('nim', ['c', '--hints:off', '--warnings:off', '-d:release', ...paths, `-d:TraceFormatSrc=${lib}`,
+    `--nimcache:${join(root, 'nimcache')}`, `-o:${bin}`, join(root, 'src', 'blocktracer_served_trees.nim')],
+  { cwd: root, stdio: ['ignore', 'inherit', 'inherit'] });
+  assert.equal(r.status, 0, `mutation "${name}": the mutant builds`);
+  return bin;
+}
+/**
+ * Each arm of `armNames` (from `arms`) run under the mutant: its planted defect's own
+ * finding must be gone. The sources are then checked to be the committed ones.
+ */
+async function mutantLoses(m, arms) {
+  const bin = buildMutant(m.name, m.edits);
+  for (const armName of m.arms) {
+    const a = arms.find((x) => x.name === armName);
+    assert.ok(a, `mutation ${m.name}: no arm ${armName}`);
+    const r = await run(scenario(a.build), a.extra ?? [], { helper: bin, cache: join(WORK, 'cache-mutant') });
+    if (r.text.includes(a.needle)) console.log(r.text);
+    ok(!r.text.includes(a.needle), `mutation "${m.name}": ${armName}: its finding is gone (the arm goes red)`);
+  }
+  ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${m.name}": the sources and data files are unchanged (sha256)`);
+}
+async function arms(list) {
+  for (const a of list) {
+    const r = await run(scenario(a.build), a.extra ?? []);
+    if (!failsWith(r, a.needle)) console.log(r.text);
+    ok(failsWith(r, a.needle), `${a.name}: FAILS naming ${a.needle}`);
+  }
+}
+const passes = async (what, build, check = () => true) => {
+  const r = await run(scenario(build));
+  if (r.code !== 0) console.log(r.text);
+  ok(r.code === 0 && check(r), `CONTROL: ${what} PASSES`);
+};
+const excusedOf = (r) => Number((/(\d+) upstream path finding\(s\) excused/.exec(r.text) ?? [0, -1])[1]);
+const HS = 'src/blocktracer_served_trees.nim';
+const CS = 'src/blocktracer/verify/container_scan.nim';
+const UP = 'src/blocktracer/verify/upstream_paths.nim';
+
+// ── The upstream allow-list (S1): exact paths, the path table only, served facts ──
+const ALLOW = JSON.parse(readFileSync(ALLOWLIST, 'utf8'));
+const PINNED = ALLOW.entries[0];
+const UP_A = PINNED.paths.find((p) => p.endsWith('/fee_juice_contract/src/main.nr'));
+const UP_B = PINNED.paths.find((p) => p.includes('/nargo/'));
+assert.ok(UP_A && UP_B, 'the allow-list lists the FeeJuice main.nr and a nargo path');
+const UP_DIR_PREFIX = UP_A.slice(0, UP_A.indexOf('/noir-projects/') + 1);
+const P_CLS = PINNED.class.contractClassId;
+const P_ADDR = `0x${'0'.repeat(63)}3`;
+const OTHER_CLS = `0x${'cd'.repeat(32)}`;
+const OTHER_ADDR = `0x${hex('address-other')}`;
+const UP_FACTS = `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`;
+// Synthetic host paths of OUR machines, one per pattern a build or fleet host would
+// leave: none of them is excused, even in the path table.
+const HOST_PATHS = {
+  'home-linux': '/home/example-fleet-user/work/src/main.nr',
+  'home-macos': '/Users/example-fleet-user/work/src/main.nr',
+  'build-dir': '/build/example-build-dir/src/main.nr',
+  'nix-var': '/nix/var/nix/profiles/per-user/example-fleet-user/profile/src/main.nr',
+};
+// Texts that come close to a listed path and are not one: each a spelling a prefix
+// or a normalising comparison would have excused. Every one is a finding.
+const NEAR = {
+  contains: `file://${UP_A}`,
+  'extends the user segment of': UP_A.replace('/aztec-dev/', '/aztec-dev-x/'),
+  'extends the last segment of': UP_A.replace('/aztec-packages/', '/aztec-packagesx/'),
+  'continues with a private path after': `${UP_DIR_PREFIX}/root/example-dir/src/lib.nr`,
+};
+const ESCAPES = {
+  'climbs out with ..': `${UP_DIR_PREFIX}../../example-fleet-user/key.nr`,
+  'goes through a ./ segment': UP_A.replace('/noir-projects/', '/./noir-projects/'),
+  'has an empty // segment': UP_A.replace('/noir-projects/', '//noir-projects/'),
+  'climbs out with backslashes': `${UP_DIR_PREFIX}..\\..\\example-fleet-user\\key.nr`,
+  'climbs out with %2e%2e': `${UP_DIR_PREFIX}%2e%2e/%2e%2e/example-fleet-user/key.nr`,
+  'is a listed path with a suffix appended': `${UP_A}/../../../../../example-fleet-user/key.nr`,
+  'is a listed path with an extension appended': `${UP_A}.bak`,
+  'is only a prefix of listed paths': UP_DIR_PREFIX,
+};
+// The FeeJuice class, shown by the current decision, ran at P_ADDR; the trace's path
+// table carries two of its release's build paths and a relative stdlib path. The
+// served facts resolve the class to the pinned release; the other contract they list
+// positioned nothing.
+const upReplay = (over = {}) => ({
+  sourceLevel: false,
+  contractRungs: [{ address: P_ADDR, rung: 2, positioned: 4 }, { address: OTHER_ADDR, rung: 3, positioned: 0 }],
+  artifacts: [{ address: P_ADDR, contractClassId: P_CLS, resolved: true, origin: PINNED.class.origin },
+    { address: OTHER_ADDR, contractClassId: OTHER_CLS, resolved: false, origin: null }],
+  ...over,
+});
+const upFacts = (over = {}) => ({ chain: CHAIN, codeEdges: [{ address: P_ADDR, codeHash: P_CLS }], native: { replay: upReplay(over) } });
+const upSpec = (over = {}) => ({
+  paths: [{ path: OWN }, { path: UP_A }, { path: 'std/cmp.nr' }, { path: UP_B }],
+  functions: ['<toplevel>', 'enqueued-call-0'],
+  body: [{ call: 0 }, { step: 0, line: 1 }, { call: 1, address: P_ADDR }, { step: 1, line: 3 }, { step: 3, line: 4 },
+    { return: true }, { return: true }],
+  ...over,
+});
+const withPath2 = (p) => upSpec({ paths: [{ path: OWN }, { path: UP_A }, { path: p }, { path: UP_B }] });
+const upServed = ({ spec = upSpec(), facts = upFacts(), withheld = false } = {}) => (t) => {
+  generation(t.origin, '1');
+  generation(t.live, '1');
+  put(t.live, UP_FACTS, facts);
+  if (withheld) withdraw(t.live, P_CLS); else admit(t.live, P_CLS);
+  trace(t.live, spec);
+};
+const NOT_EXCUSED = 'is not excused here';
+const ORPHAN_UP = 't/zz/zz/zzzzupstream00000000000000';
+
+console.log('the upstream allow-list: the pinned release\'s own build paths, and nothing else (SEC-962)');
+{
+  // The committed file, read as the helper reads it.
+  ok(ALLOW.format === 'blocktracer/private-path-allowlist@2', 'the allow-list states format blocktracer/private-path-allowlist@2');
+  const comment = Array.isArray(ALLOW._comment) ? ALLOW._comment.join(' ') : '';
+  ok(comment.includes('REVIEWED DATA FILE') && comment.includes('native.replay.artifacts[]')
+    && comment.includes('contractClassId') && comment.includes('native.replay.contractRungs[]'),
+  'the allow-list says every change to it is reviewed, and names the served fields it rests on');
+  ok(createHash('sha256').update(readFileSync(ALLOWLIST)).digest('hex')
+    === '7bdcb73fd84c77c022cb4660286c3d39dff2090a9bbf11e208869c79a9026a6f',
+  'the allow-list is the reviewed bytes (sha256 7bdcb73f…6a9f)');
+}
+// THE LIST IS EXACTLY THE PINNED ARTIFACT'S ABSOLUTE file_map PATHS. The tarball comes
+// from $BT_UPSTREAM_ARTIFACT_TGZ, else a cache, else a fetch under a hard timeout;
+// whichever it is, its sha512 must equal the integrity the list cites, so no unverified
+// byte is read. Without any of them this FAILS: the proof is never skipped.
+function tarMember(tar, want) {
+  let paxPath = null;
+  for (let off = 0; off + 512 <= tar.length;) {
+    const h = tar.subarray(off, off + 512);
+    if (h.every((b) => b === 0)) break;
+    const field = (a, b) => h.subarray(a, b).toString('latin1').replace(/\0.*$/s, '');
+    const size = parseInt(field(124, 136).trim() || '0', 8);
+    const type = String.fromCharCode(h[156] || 48);
+    const body = tar.subarray(off + 512, off + 512 + size);
+    off += 512 + Math.ceil(size / 512) * 512;
+    if (type === 'x') {
+      const m = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(body.toString('utf8'));
+      paxPath = m ? m[1] : null;
+      continue;
+    }
+    const prefix = field(345, 500);
+    const name = paxPath ?? (prefix ? `${prefix}/${field(0, 100)}` : field(0, 100));
+    paxPath = null;
+    if (name === want) return body;
+  }
+  return null;
+}
+async function pinnedTarball(entry) {
+  const want = entry.release.integrity;
+  const verify = (b) => `sha512-${createHash('sha512').update(b).digest('base64')}` === want;
+  const env = process.env.BT_UPSTREAM_ARTIFACT_TGZ;
+  if (env) {
+    const b = readFileSync(env);
+    assert.ok(verify(b), `$BT_UPSTREAM_ARTIFACT_TGZ (${env}) does not match the cited integrity`);
+    return { bytes: b, from: '$BT_UPSTREAM_ARTIFACT_TGZ' };
+  }
+  const cached = join(process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? '.', '.cache'), 'blocktracer', 'upstream',
+    `${createHash('sha256').update(want).digest('hex').slice(0, 32)}.tgz`);
+  if (existsSync(cached) && verify(readFileSync(cached))) return { bytes: readFileSync(cached), from: 'the cache' };
+  let res;
+  try {
+    res = await fetch(entry.release.tarball, { signal: AbortSignal.timeout(60000), headers: { 'user-agent': 'artifact-check/1' } });
+  } catch (e) {
+    throw new Error(`the pinned release cannot be read: set $BT_UPSTREAM_ARTIFACT_TGZ to ${entry.release.tarball} (${e.message})`);
+  }
+  assert.ok(res.ok, `fetching ${entry.release.tarball}: HTTP ${res.status}`);
+  const b = Buffer.from(await res.arrayBuffer());
+  assert.ok(verify(b), `${entry.release.tarball} does not match the cited integrity`);
+  mkdirSync(dirname(cached), { recursive: true });
+  writeFileSync(cached, b);
+  return { bytes: b, from: entry.release.tarball };
+}
+const listedVersusArtifact = (artifact, listed) => {
+  const abs = new Set(Object.values(artifact.file_map ?? {}).map((f) => f?.path)
+    .filter((p) => typeof p === 'string' && p.startsWith('/')));
+  return { extra: listed.filter((p) => !abs.has(p)), missing: [...abs].filter((p) => !listed.includes(p)), abs };
+};
+for (const e of ALLOW.entries) {
+  const tgz = await pinnedTarball(e);
+  const member = tarMember(gunzipSync(tgz.bytes), e.artifact);
+  ok(member !== null, `${e.name}: the pinned release (read from ${tgz.from}, sha512 verified) holds ${e.artifact}`);
+  const artifact = JSON.parse(member.toString('utf8'));
+  const d = listedVersusArtifact(artifact, e.paths);
+  ok(d.extra.length === 0, `${e.name}: every one of the ${e.paths.length} listed paths is a file_map path of the pinned artifact`);
+  ok(d.missing.length === 0 && d.abs.size === e.paths.length,
+    `${e.name}: the list is exactly the artifact's ${d.abs.size} absolute file_map paths (none missing, none extra)`);
+  const withExtra = listedVersusArtifact(artifact, [...e.paths, `${UP_A}.bak`]);
+  const withOneOut = listedVersusArtifact(artifact, e.paths.slice(1));
+  ok(withExtra.extra.length === 1 && withOneOut.missing.length === 1,
+    `${e.name}: CONTROL: an extra path and a left-out path are each reported`);
+}
+{
+  // A missing or malformed list refuses the run, by name, with exit 2, as the pattern
+  // file does: the helper, and the check through it.
+  const t = scenario((x) => servedMarked(x));
+  const bad = join(WORK, 'allowlists');
+  mkdirSync(bad, { recursive: true });
+  const variant = (name, body) => { const f = join(bad, name); writeFileSync(f, typeof body === 'string' ? body : JSON.stringify(body)); return f; };
+  const withEntry = (over) => ({ ...ALLOW, entries: [{ ...PINNED, ...over }] });
+  const helperWith = (file) => spawnSync(HELPER, ['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
+    '--drops', join(HERE, 'source-display-drops.json'), '--private-path-patterns', PATTERNS,
+    ...(file ? ['--private-path-allowlist', file] : [])], { encoding: 'utf8' });
+  const cases = [
+    ['without --private-path-allowlist', null, '--private-path-allowlist FILE is required'],
+    ['a missing file', join(bad, 'absent.json'), 'cannot be read'],
+    ['a file that is not JSON', variant('broken.json', '{"format": '), 'does not parse as JSON'],
+    ['another format', variant('format.json', { ...ALLOW, format: 'x@1' }), 'states format'],
+    ['the prefix format (@1)', variant('v1.json', { ...ALLOW, format: 'blocktracer/private-path-allowlist@1' }), 'states format'],
+    ['no entries', variant('empty.json', { ...ALLOW, entries: [] }), 'lists no entries'],
+    ['an entry listing prefixes', variant('prefixes.json', withEntry({ prefixes: [UP_DIR_PREFIX] })), 'exact paths only'],
+    ['an entry with no paths', variant('nopaths.json', withEntry({ paths: [] })), 'lists no paths'],
+    ...[['a relative path', 'home/aztec-dev/x.nr', 'is not absolute'],
+      ['a directory', UP_DIR_PREFIX, 'ends in /'],
+      ['a .. segment', `${UP_DIR_PREFIX}../x.nr`, '. or .. segment'],
+      ['a . segment', `${UP_DIR_PREFIX}./x.nr`, '. or .. segment'],
+      ['an empty segment', UP_A.replace('/noir-projects/', '//noir-projects/'), 'empty segment'],
+      ['a backslash', `${UP_DIR_PREFIX}x\\y.nr`, 'backslash'],
+      ['a percent sign', `${UP_DIR_PREFIX}%2e%2e/x.nr`, 'percent sign'],
+      ['a control character', `${UP_DIR_PREFIX}x\ny.nr`, 'control character'],
+    ].map(([what, path, needle]) => [`${what} listed`, variant(`bad-${what.replace(/\W+/g, '-')}.json`,
+      withEntry({ paths: [...PINNED.paths, path] })), needle]),
+    ['a repeated path', variant('repeat.json', withEntry({ paths: [...PINNED.paths, UP_A] })), 'repeats the path'],
+    ['a release without a sha512 integrity', variant('nointegrity.json',
+      withEntry({ release: { ...PINNED.release, integrity: 'sha1-abc' } })), 'sha512 integrity'],
+    ['a class id that is not 0x and 64 lower-case hex digits', variant('noclass.json',
+      withEntry({ class: { ...PINNED.class, contractClassId: P_CLS.toUpperCase() } })), 'contractClassId'],
+  ];
+  for (const [what, file, needle] of cases) {
+    const r = helperWith(file);
+    ok(r.status === 2 && r.stderr.includes(needle) && (file === null || r.stderr.includes('the run is refused')),
+      `the helper refuses ${what}, by name, with exit 2`);
+  }
+  ok(helperWith(ALLOWLIST).status === 0, 'CONTROL: the helper runs over the committed list');
+  ok((await run(t, ['--private-path-allowlist', join(bad, 'absent.json')])).code === 2,
+    'the check refuses to run, with exit 2, when the allow-list is missing');
+}
+
+console.log('the upstream allow-list over real containers and served facts (SEC-962)');
+const UP_ARMS = [
+  { name: 'an upstream path in a value', build: upServed({ spec: upSpec({ body: [{ call: 0 }, { call: 1, address: P_ADDR },
+    { step: 1, line: 3, values: [{ name: 'opcode', value: { string: UP_A } }] }, { return: true }, { return: true }] }) }),
+  needle: `[private-path] ${TRACE}/trace.ct: values: 1 private-path-shaped text(s), first: record` },
+  { name: 'an upstream path in an I/O event', build: upServed({ spec: upSpec({ body: [{ call: 0 }, { call: 1, address: P_ADDR },
+    { step: 1, line: 3 }, { event: `opened ${UP_B}` }, { return: true }, { return: true }] }) }),
+  needle: `[private-path] ${TRACE}/trace.ct: events: 1 private-path-shaped text(s)` },
+  { name: 'an upstream path in a call argument', build: upServed({ spec: upSpec({ body: [{ call: 0 },
+    { call: 1, address: P_ADDR, args: [{ name: 'src', value: { string: UP_A } }] }, { step: 1, line: 3 }, { return: true },
+    { return: true }] }) }),
+  needle: `[private-path] ${TRACE}/trace.ct: values: 1 private-path-shaped text(s), first: call 1, argument` },
+  ...Object.keys(HOST_PATHS).map((p) => ({ name: `a host path (${p}) in the path table`, build: upServed({ spec: withPath2(HOST_PATHS[p]) }),
+    needle: `[private-path] ${TRACE}/trace.ct: paths: 1 private-path-shaped text(s), first: path 2 (pattern ${p})` })),
+  ...Object.entries(NEAR).map(([k, p]) => ({ name: `a path that ${k} a listed path, in the path table`, build: upServed({ spec: withPath2(p) }),
+    needle: `[private-path] ${TRACE}/trace.ct: paths: 1 private-path-shaped text(s), first: path 2` })),
+  ...Object.entries(ESCAPES).map(([k, p]) => ({ name: `a path that ${k}, in the path table`, build: upServed({ spec: withPath2(p) }),
+    needle: `[private-path] ${TRACE}/trace.ct: paths: 1 private-path-shaped text(s), first: path 2` })),
+  // native.replay.artifacts[] and contractRungs[] are judged whole (every rung, no duplicates: X2).
+  { name: 'a contract missing from artifacts[] positioned steps', build: upServed({ facts: upFacts({ contractRungs: [
+    { address: P_ADDR, positioned: 4 }, { address: OTHER_ADDR, positioned: 0 }, { address: '0x77', positioned: 3 }] }) }),
+  needle: 'does not state positioned: 0 for a contract that is not in native.replay.artifacts[]' },
+  { name: 'two artifacts[] entries for one address', build: upServed({ facts: upFacts({
+    artifacts: [{ address: P_ADDR, contractClassId: OTHER_CLS, resolved: false, origin: null },
+      { address: P_ADDR, contractClassId: P_CLS, resolved: true, origin: PINNED.class.origin }],
+    contractRungs: [{ address: P_ADDR, positioned: 4 }] }) }),
+  needle: 'native.replay.artifacts[0] and [1] name one address' },
+  { name: 'two artifacts[] entries for one class', build: upServed({ facts: upFacts({
+    artifacts: [{ address: P_ADDR, contractClassId: P_CLS, resolved: true, origin: PINNED.class.origin },
+      { address: '0x04', contractClassId: P_CLS, resolved: true, origin: PINNED.class.origin }],
+    contractRungs: [{ address: P_ADDR, positioned: 4 }, { address: '0x04', positioned: 4 }] }) }),
+  needle: 'native.replay.artifacts[0] and [1] name one contractClassId' },
+  { name: 'two contractRungs[] entries for one address', build: upServed({ facts: upFacts({ contractRungs: [
+    { address: P_ADDR, positioned: 4 }, { address: P_ADDR, positioned: 4 }, { address: OTHER_ADDR, positioned: 0 }] }) }),
+  needle: 'native.replay.contractRungs[0] and [1] name one address' },
+  { name: 'the facts field absent (no native.replay.artifacts)', build: upServed({ facts: upFacts({ artifacts: undefined }) }), needle: NOT_EXCUSED },
+  { name: 'the facts name a different class', build: upServed({ facts: upFacts({ artifacts: [
+    { address: P_ADDR, contractClassId: OTHER_CLS, resolved: true, origin: PINNED.class.origin }] }) }), needle: NOT_EXCUSED },
+  { name: 'the facts name the class unresolved', build: upServed({ facts: upFacts({ artifacts: [
+    { address: P_ADDR, contractClassId: P_CLS, resolved: false, origin: null }] }) }), needle: NOT_EXCUSED },
+  { name: 'the facts resolve the class to another origin', build: upServed({ facts: upFacts({ artifacts: [
+    { address: P_ADDR, contractClassId: P_CLS, resolved: true, origin: 'npm:example-user-package@1.0.0 Example' }] }) }),
+  needle: NOT_EXCUSED },
+  { name: 'the class id upper-cased in the facts', build: upServed({ facts: upFacts({ artifacts: [
+    { address: P_ADDR, contractClassId: P_CLS.toUpperCase(), resolved: true, origin: PINNED.class.origin }] }) }), needle: NOT_EXCUSED },
+  { name: 'a user class beside it positioned steps', build: upServed({ facts: upFacts({ contractRungs: [
+    { address: P_ADDR, positioned: 4 }, { address: OTHER_ADDR, positioned: 7 }] }) }), needle: NOT_EXCUSED },
+  { name: 'a user class beside it with no contractRungs', build: upServed({ facts: upFacts({ contractRungs: undefined }) }), needle: NOT_EXCUSED },
+  // The series' own condition: an allow-listed path never overrides a withheld decision.
+  { name: 'the current decision withholds the pinned class', build: upServed({ withheld: true }),
+    needle: `the current decision withholds class ${P_CLS}` },
+  { name: 'no served facts for the trace', build: (t) => { upServed()(t); rmSync(join(t.live, UP_FACTS)); },
+    needle: 'cannot be read, so its classes cannot be judged' },
+  { name: 'facts that do not parse', build: (t) => { upServed()(t); put(t.live, UP_FACTS, '{"native": '); },
+    needle: 'cannot be read, so its classes cannot be judged' },
+  { name: 'a listed path with a suffix in the path table\'s bytes, outside every entry',
+    build: upServed({ spec: upSpec({ pathsDatSuffix: `${UP_A}/../../example-fleet-user/x` }) }),
+    needle: `[private-path] ${TRACE}/trace.ct: paths.dat: stored bytes hold a private-path-shaped text (pattern home-linux)` },
+  { name: 'the upstream container where no manifest names it',
+    build: (t) => { upServed()(t); writeContainer(join(t.live, ORPHAN_UP, 'trace.ct'), upSpec()); },
+    needle: `[private-path] ${ORPHAN_UP}/trace.ct: paths: path 1 is an allow-listed upstream path (pattern home-linux); `
+      + 'the allow-listed upstream path (aztec-protocol-contracts-fee-juice) is not excused here: no manifest names this container' },
+];
+await arms(UP_ARMS);
+await passes('the pinned class shown, its facts resolving it, its two build paths in the path table',
+  upServed(), (r) => excusedOf(r) >= 2);
+await passes('every listed path, in a resolved FeeJuice path table',
+  upServed({ spec: upSpec({ paths: [{ path: OWN }, ...PINNED.paths.map((p) => ({ path: p }))] }) }),
+  (r) => excusedOf(r) >= PINNED.paths.length);
+await passes('a contract absent from artifacts[] with positioned: 0', upServed({ facts: upFacts({ contractRungs: [
+  { address: P_ADDR, positioned: 4 }, { address: OTHER_ADDR, positioned: 0 }, { address: '0x77', positioned: 0 }] }) }));
+{
+  // The excuse is PER PATH: in one path table, the listed paths are excused and the
+  // host path beside them is still the finding, the only one.
+  const r = await run(scenario(upServed({ spec: withPath2(HOST_PATHS['home-linux']) })));
+  ok(failsWith(r, 'paths: 1 private-path-shaped text(s), first: path 2 (pattern home-linux)')
+    && !r.text.includes('path 1 is an allow-listed') && !r.text.includes('path 3 is an allow-listed')
+    && !r.text.includes('example-fleet-user'),
+  'a listed path and a host path in one path table: only the host path fails, and the finding does not repeat it');
+}
+const UP_MUTANTS = [
+  { name: 'the allow-list applied everywhere, not only in the path table',
+    edits: [[CS, '    for t in texts:\n      let shape = privatePathShape(t.text, patterns)',
+      '    for t in texts:\n      let shape = (if allow.allowEntryFor(t.text).len > 0: "" else: privatePathShape(t.text, patterns))']],
+    arms: ['an upstream path in a value', 'an upstream path in a call argument'] },
+  { name: 'prefix matching restored',
+    edits: [[UP, '    if text in e.paths: return e.name',
+      '    if text.startsWith("/home/aztec-dev/aztec-packages/") or text.startsWith("/home/aztec-dev/nargo/"): return e.name']],
+    arms: Object.keys(ESCAPES).map((k) => `a path that ${k}, in the path table`) },
+  { name: 'the served-facts condition dropped',
+    edits: [[HS, 'let why = (if unkeyedWhy.len > 0: unkeyedWhy else: excuseWhyNot(chain, manifest, names))',
+      'let why = (if unkeyedWhy.len > 0: unkeyedWhy else: "")']],
+    arms: ['the facts name a different class', 'the facts name the class unresolved', 'the facts field absent (no native.replay.artifacts)',
+      'a user class beside it positioned steps', 'the current decision withholds the pinned class'] },
+  { name: 'only artifacts[] rungs judged',
+    edits: [[UP, '    if pos == nil or pos.kind != JInt or pos.getInt != 0:', '    if i >= 0 and (pos == nil or pos.kind != JInt or pos.getInt != 0):']],
+    arms: ['a contract missing from artifacts[] positioned steps'] },
+  { name: 'every copy of an excusable text removed from the path table\'s bytes',
+    edits: [[CS, "          for k in a ..< b: rest[k] = '\\0'", '          rest = rest.replace(run[a ..< b], "\\0")']],
+    arms: ['a listed path with a suffix in the path table\'s bytes, outside every entry'] },
+  { name: 'duplicates not refused',
+    edits: [[UP, '    if ak in byAddr:', '    if false:'], [UP, '      if ck in byClass:', '      if false:'], [UP, '    if rk in rungAt:', '    if false:']],
+    arms: ['two artifacts[] entries for one address', 'two artifacts[] entries for one class', 'two contractRungs[] entries for one address'] },
+  { name: 'the current decision not consulted',
+    edits: [[HS, '    if a.admitted: return ""', '    if true: return ""']],
+    arms: ['the current decision withholds the pinned class'] },
+];
+for (const m of UP_MUTANTS) await mutantLoses(m, UP_ARMS);
+
+// ── A withheld execution shows no source (S2, X3, X4, L1, N2, N3) ────────────────
+console.log('a transaction whose facts withhold its source shows none (SEC-962)');
+const W_TX = `0x${'ef'.repeat(32)}`;
+const W_AVM = `/aztec/${W_TX}.avm`;
+const W_ADDR = `0x${hex('address-w')}`;
+const W_CLS = `0x${'56'.repeat(32)}`;
+const W_DIR = `t/wh/ld/whld${hex('withheld-trace', 22)}`;
+const W_FACTS = `d/${CHAIN}/tx/${W_TX.slice(2, 6)}/${W_TX}.json`;
+const W_PTR = `src/${CHAIN}/${W_CLS}/current.json`;
+const W_BUNDLE_HASH = '0123456789abcdef0123456789abcdef01234567';
+const W_BUNDLE_ID = `sha1:${W_BUNDLE_HASH}`;
+const W_BUNDLE = `src/${CHAIN}/${W_CLS}/${W_BUNDLE_HASH}.json`;
+const wFacts = (replayOver = {}, artOver = {}) => ({ chain: CHAIN, codeEdges: [{ address: W_ADDR, codeHash: W_CLS }],
+  native: { replay: {
+    sourceWithheld: true,
+    sourceLevel: false,
+    contractRungs: [{ address: W_ADDR, rung: 3, positioned: 0 }],
+    artifacts: [{ address: W_ADDR, contractClassId: W_CLS, resolved: true, origin: 'npm:example-package@1.0.0 Example',
+      bindingRefusal: 'debug-conflict', ...artOver }],
+    ...replayOver,
+  } } });
+const wManifest = (over = {}) => ({ schema: 1, chain: CHAIN, tx: W_TX, container: { file: 'trace.ct' },
+  sourceBundles: {}, execution: { steps: 3, sourceLevel: false }, ...over });
+const wSpec = (over = {}) => ({
+  paths: [{ path: W_AVM }], functions: ['<toplevel>', 'enqueued-call-0', 'context2'],
+  body: [{ call: 0 }, { call: 1, address: W_ADDR }, { step: 0, line: 0 }, { call: 2, address: W_ADDR }, { step: 0, line: 0 },
+    { return: true }, { return: true }, { return: true }],
+  ...over,
+});
+const wFrame = (over = {}) => ({ name: 'enqueued-call-0', depth: 1, step: 0, path: null, line: null, args: [],
+  contractAddress: W_ADDR, ...over });
+const wCalltrace = (frames = [wFrame()]) => ({ schema: 'avm-call-frames/3', tx: W_TX, callsOpened: 1, frames: frames.length + 1,
+  steps: 2, foldRules: [], frame: [{ name: '<toplevel>', depth: 0, step: 0, path: null, line: null, args: [], contractAddress: null },
+    ...frames] });
+const wInstructions = (over = {}) => ({ schema: 'avm-instructions/2', tx: W_TX, isa: 'aztec-avm', path: W_AVM, steps: 2,
+  counters: 2, pc: [0, 5], op: [1, 2], ...over });
+/**
+ * The trees with, beside the ordinary served trace, a transaction whose facts
+ * withhold its source, served with nothing that shows source: its trace's manifest
+ * names no bundle and claims no source level, its positions position nothing, its
+ * call trace and listing place nothing in source, and the refused class is withdrawn.
+ * `over` replaces one object (by name) or adds others; `tree` is where they are put.
+ */
+const wServed = (over = {}, tree = 'site') => (t) => {
+  servedMarked(t);
+  const dir = t[tree];
+  const objs = {
+    facts: [W_FACTS, wFacts()], manifest: [`${W_DIR}/manifest.json`, wManifest()],
+    positions: [`${W_DIR}/positions.json`, { schema: 'avm-source-positions/1', tx: W_TX, steps: 3, positioned: 0, paths: [] }],
+    calltrace: [`${W_DIR}/calltrace.json`, wCalltrace()], instructions: [`${W_DIR}/instructions.json`, wInstructions()],
+    pointer: [W_PTR, { chain: CHAIN, codeHash: W_CLS, withheld: true }],
+  };
+  for (const [k, [rel, body]] of Object.entries(objs)) {
+    const b = k in over ? over[k] : body;
+    if (b !== null) put(dir, rel, b);
+  }
+  if (over.spec !== null) writeContainer(join(dir, W_DIR, 'trace.ct'), over.spec ?? wSpec());
+  for (const [rel, body] of over.extra ?? []) {
+    if (typeof body === 'object' && body && body.container) writeContainer(join(dir, rel), body.container);
+    else put(dir, rel, body);
+  }
+};
+const W_ARMS = [
+  { name: 'the trace manifest names a source bundle', build: wServed({ manifest: wManifest({ sourceBundles: { [W_CLS]: W_BUNDLE_ID } }) }),
+    needle: `[executed-class] ${W_DIR}/manifest.json: names 1 source bundle(s)` },
+  { name: 'positions served', build: wServed({ positions: { schema: 'avm-source-positions/1', tx: W_TX, steps: 3, positioned: 2,
+    paths: ['contracts/example/src/main.nr'] } }), needle: `[executed-class] ${W_DIR}/positions.json: serves source positions` },
+  { name: 'a positions.json that does not parse', build: wServed({ positions: '{"positioned": ' }),
+    needle: `[executed-class] ${W_DIR}/positions.json: serves source positions` },
+  { name: 'the manifest claims source level', build: wServed({ manifest: wManifest({ execution: { steps: 3, sourceLevel: true } }) }),
+    needle: `[executed-class] ${W_DIR}/manifest.json: claims execution.sourceLevel` },
+  { name: 'the facts claim source level', build: wServed({ facts: wFacts({ sourceLevel: true }) }),
+    needle: `[executed-class] ${W_FACTS}: claims native.replay.sourceLevel` },
+  { name: 'a named bundle carries debug_symbols', build: wServed({ manifest: wManifest({ sourceBundles: { [W_CLS]: W_BUNDLE_ID } }),
+    extra: [[W_BUNDLE, { schema: 1, codeHash: W_CLS, sources: [], debug: { debug_symbols: 'x' } }]] }),
+  needle: `[executed-class] ${W_BUNDLE}: carries debug.debug_symbols` },
+  { name: 'the manifest carries file_map', build: wServed({ manifest: wManifest({ debug: { file_map: { 0: { path: 'src/main.nr' } } } }) }),
+    needle: `[executed-class] ${W_DIR}/manifest.json: carries debug.file_map` },
+  { name: 'the refused class\'s pointer names a bundle', build: wServed({ pointer: { chain: CHAIN, codeHash: W_CLS,
+    sourceBundleId: W_BUNDLE_ID, bundle: W_BUNDLE } }),
+  needle: `[executed-class] ${W_PTR}: names a source bundle for a class whose binding the transaction refuses` },
+  { name: 'a bindingRefusal without sourceWithheld', build: wServed({ facts: wFacts({ sourceWithheld: undefined }) }),
+    needle: 'bindingRefusal is set and native.replay.sourceWithheld is not' },
+  { name: 'sourceWithheld alone, with a bundle named', build: wServed({ facts: wFacts({}, { bindingRefusal: null }),
+    manifest: wManifest({ sourceBundles: { [W_CLS]: W_BUNDLE_ID } }) }),
+  needle: 'names 1 source bundle(s) for a transaction whose facts withhold source (native.replay.sourceWithheld is set)' },
+  { name: 'facts that do not parse', build: wServed({ facts: '{"native": {"replay": ' }),
+    needle: `[executed-class] ${W_FACTS}: does not parse as a JSON object` },
+  { name: 'the same in the LIVE copy', build: wServed({ manifest: wManifest({ sourceBundles: { [W_CLS]: W_BUNDLE_ID } }) }, 'live'),
+    needle: `[executed-class] ${W_DIR}/manifest.json: names 1 source bundle(s)` },
+  // The trace's OWN container, as decoded, and its call trace and instruction listing.
+  ...[[wSpec({ paths: [{ path: W_AVM }, { path: 'contracts/example/src/main.nr' }] }), 'a source path in the path table',
+    'its path table holds 1 source path(s)'],
+  [wSpec({ paths: [{ path: `/aztec/0x${'12'.repeat(32)}.avm` }] }), 'another transaction\'s instruction path in the path table',
+    'its path table holds 1 source path(s)'],
+  [wSpec({ functions: ['<toplevel>', 'enqueued-call-0', 'Example::transfer'] }), 'a source-level function name',
+    'its function table holds 1 source-level function name(s)'],
+  [wSpec({ sourceViews: [{ path: 0, text: 'fn transfer(to: Field) { }' }] }), 'a source view', 'it carries 1 source view(s)'],
+  ].map(([spec, what, needle]) => ({ name: `the trace's container carries ${what}`, build: wServed({ spec }),
+    needle: `[executed-class] ${W_DIR}/trace.ct: ${needle}` })),
+  { name: 'a call-trace frame placed in source', build: wServed({ calltrace: wCalltrace([wFrame({ path: 'contracts/example/src/main.nr', line: 7 })]) }),
+    needle: `[executed-class] ${W_DIR}/calltrace.json: places 2 item(s) in source` },
+  { name: 'a call-trace frame with a source-level name', build: wServed({ calltrace: wCalltrace([wFrame({ name: 'Example::transfer' })]) }),
+    needle: `[executed-class] ${W_DIR}/calltrace.json: holds 1 frame(s) with a source-level function name` },
+  { name: 'a call trace that does not parse', build: wServed({ calltrace: '{"frame": [' }),
+    needle: `[executed-class] ${W_DIR}/calltrace.json: does not parse as a JSON object` },
+  { name: 'an instruction listing naming a source path', build: wServed({ instructions: wInstructions({ path: 'contracts/example/src/main.nr' }) }),
+    needle: `[executed-class] ${W_DIR}/instructions.json: names a path other than the transaction's own instruction path` },
+  { name: 'an instruction listing carrying source lines', build: wServed({ instructions: wInstructions({ line: [3, 4] }) }),
+    needle: `[executed-class] ${W_DIR}/instructions.json: places 1 item(s) in source (line)` },
+  { name: 'a trace manifest spelling the tx in upper case', build: wServed({ manifest: wManifest({
+    tx: `0x${W_TX.slice(2).toUpperCase()}`, sourceBundles: { [W_CLS]: W_BUNDLE_ID } }) }),
+  needle: `[executed-class] ${W_DIR}/manifest.json: names 1 source bundle(s)` },
+  // The facts name no source path, and every container in the trace directory is judged.
+  { name: 'the withheld facts name a relative source path', build: wServed({ facts: wFacts({}, { sources: ['contracts/secret/src/main.nr'] }) }),
+    needle: `[executed-class] ${W_FACTS}: names 1 source path(s) in native.replay.artifacts[0].sources` },
+  { name: 'a container the manifest does not name shows source', build: wServed({ extra: [[`${W_DIR}/extra.ct`,
+    { container: wSpec({ paths: [{ path: W_AVM }, { path: 'contracts/example/src/main.nr' }] }) }]] }),
+  needle: `[executed-class] ${W_DIR}/extra.ct: its path table holds 1 source path(s)` },
+  { name: 'a container in a subdirectory of the trace shows source', build: wServed({ extra: [[`${W_DIR}/sub/x.ct`,
+    { container: wSpec({ functions: ['<toplevel>', 'enqueued-call-0', 'Example::transfer'] }) }]] }),
+  needle: `[executed-class] ${W_DIR}/sub/x.ct: its function table holds 1 source-level function name(s)` },
+  { name: 'a container the manifest does not name does not decode', build: wServed({ extra: [[`${W_DIR}/extra.ct`, 'not a container']] }),
+    needle: `[executed-class] ${W_DIR}/extra.ct: was not decoded` },
+];
+await arms(W_ARMS);
+await passes('the withheld transaction serving no source', wServed(), (r) => !r.text.includes('[executed-class]'));
+await passes('empty sources in the withheld facts', wServed({ facts: wFacts({}, { sources: [] }) }));
+for (const [what, replay, art] of [
+  ['absent', { sourceWithheld: undefined, sourceLevel: true }, { bindingRefusal: undefined }],
+  ['false / null', { sourceWithheld: false, sourceLevel: true }, { bindingRefusal: null }],
+]) {
+  // The same objects served for a transaction whose facts do NOT withhold, with its
+  // class admitted: the arms above fail on the fields, not on the objects.
+  await passes(`the withholding fields ${what}, with source shown`, (t) => {
+    wServed({ facts: wFacts(replay, art), pointer: null })(t);
+    const id = admit(t.site, W_CLS);
+    put(t.site, `${W_DIR}/manifest.json`, wManifest({ sourceBundles: { [W_CLS]: id }, execution: { steps: 3, sourceLevel: true } }));
+    put(t.site, `${W_DIR}/positions.json`, { schema: 'avm-source-positions/1', tx: W_TX, steps: 3, positioned: 2, paths: ['src/main.nr'] });
+  }, (r) => !r.text.includes('[executed-class]'));
+}
+const W_ALL = W_ARMS.map((a) => a.name);
+const W_MUTANTS = [
+  { name: 'the withheld-execution check removed', edits: [[HS, '  executedClassFindings()\n', '  discard\n']], arms: W_ALL },
+  { name: 'agreement rule removed', edits: [[HS, '      if not withheld:\n        fail("executed-class"', '      if false:\n        fail("executed-class"']],
+    arms: ['a bindingRefusal without sourceWithheld'] },
+  { name: 'the withheld trace\'s own container and sidecars not judged',
+    edits: [[HS, '            judgeContainer(named, c{"encoding"}.getStr(""))', '            discard'],
+      [HS, '        for side in ["calltrace.json", "instructions.json"]:', '        for side in newSeq[string]():']],
+    arms: W_ARMS.filter((a) => /trace's container carries|call-trace|call trace|instruction listing/.test(a.name)).map((a) => a.name) },
+  { name: 'the tx compared as spelled',
+    edits: [[HS, 'tracesOf.mgetOrPut(chain & "\\0" & (if k.ok: k.key else: m{"tx"}.getStr), @[])', 'tracesOf.mgetOrPut(chain & "\\0" & m{"tx"}.getStr, @[])']],
+    arms: ['a trace manifest spelling the tx in upper case'] },
+  { name: 'the withheld facts\' sources not judged',
+    edits: [[HS, '          if n > 0:\n            fail("executed-class", chain, rel, "names "', '          if false:\n            fail("executed-class", chain, rel, "names "']],
+    arms: ['the withheld facts name a relative source path'] },
+  { name: 'only the named container judged',
+    edits: [[HS, '        for crel in containersOfDir.getOrDefault(dir):', '        for crel in newSeq[string]():']],
+    arms: ['a container the manifest does not name shows source', 'a container in a subdirectory of the trace shows source',
+      'a container the manifest does not name does not decode'] },
+];
+for (const m of W_MUTANTS) await mutantLoses(m, W_ARMS);
+
+// ── Every trace is tied to a chain and a tx; every facts object is where it is keyed ──
+console.log('every trace names its chain, tx and container; facts sit where their tx is keyed (SEC-962)');
+const L_ARMS = [
+  { name: 'a trace manifest that states no tx', build: wServed({ manifest: wManifest({ tx: undefined }) }),
+    needle: `[trace-manifest] ${W_DIR}/manifest.json: states no tx` },
+  { name: 'a trace manifest that states no chain', build: wServed({ manifest: wManifest({ chain: undefined }) }),
+    needle: `[trace-manifest] ${W_DIR}/manifest.json: states no chain` },
+  { name: 'a trace directory with no manifest', build: wServed({ manifest: null }),
+    needle: `[trace-manifest] ${W_DIR}/manifest.json: is missing` },
+  { name: 'a trace manifest whose tx is malformed', build: wServed({ manifest: wManifest({ tx: '0xnot-a-hex-id' }) }),
+    needle: `[trace-manifest] ${W_DIR}/manifest.json: its chain and tx cannot be keyed` },
+  { name: 'a trace manifest naming a chain no registry lists', build: wServed({ manifest: wManifest({ chain: 'chain-zz' }) }),
+    needle: `[trace-manifest] ${W_DIR}/manifest.json: its chain and tx cannot be keyed (no client registry lists the chain` },
+  { name: 'a trace manifest whose tx holds a path separator', build: wServed({ manifest: wManifest({ tx: `${W_TX.slice(0, 10)}/${W_TX.slice(10)}` }) }),
+    needle: `[trace-manifest] ${W_DIR}/manifest.json: its chain and tx cannot be keyed` },
+  { name: 'a trace manifest that names no container', build: wServed({ manifest: wManifest({ container: undefined }) }),
+    needle: `[trace-manifest] ${W_DIR}/manifest.json: names no container object` },
+  // A manifest naming a container its directory lacks fails for EVERY trace, not only
+  // a withheld one: the deploy would serve a trace whose bytes are not there.
+  { name: 'a trace manifest naming a container its directory lacks', build: (t) => {
+    servedMarked(t);
+    put(t.live, `${TRACE}/manifest.json`, { schema: 1, chain: CHAIN, tx: TX, sourceBundles: {}, container: { file: 'missing.ct' } });
+  }, needle: `[trace-manifest] ${TRACE}/manifest.json: names the container missing.ct, which the trace directory does not hold` },
+  { name: 'a trace manifest whose trace.ct is gone from the LIVE copy', build: (t) => { servedMarked(t); rmSync(join(t.live, TRACE, 'trace.ct')); },
+    needle: `[trace-manifest] ${TRACE}/manifest.json: names the container trace.ct, which the trace directory does not hold` },
+  { name: 'a trace manifest of another, unregistered chain naming a container its directory lacks', build: (t) => {
+    servedMarked(t);
+    put(t.live, `${W_DIR}/manifest.json`, wManifest({ chain: 'chain-zz', container: { file: 'missing.ct' } }));
+  }, needle: `[trace-manifest] ${W_DIR}/manifest.json: names the container missing.ct, which the trace directory does not hold` },
+  { name: 'transaction facts in the wrong shard', build: wServed({ facts: null, extra: [[`d/${CHAIN}/tx/0000/${W_TX}.json`, wFacts()]] }),
+    needle: `[tx-facts] d/${CHAIN}/tx/0000/${W_TX}.json: sits in shard 0000, and its tx derives shard ${W_TX.slice(2, 6)}` },
+  { name: 'transaction facts not named by the key form', build: wServed({ facts: null,
+    extra: [[`d/${CHAIN}/tx/${W_TX.slice(2, 6)}/0x${W_TX.slice(2).toUpperCase()}.json`, wFacts()]] }),
+  needle: 'is not named by the tx\'s key form' },
+  { name: 'transaction facts of a chain no registry lists', build: wServed({ extra: [[`d/chain-zz/tx/${W_TX.slice(2, 6)}/${W_TX}.json`, wFacts()]] }),
+    needle: `[tx-facts] d/chain-zz/tx/${W_TX.slice(2, 6)}/${W_TX}.json: where it belongs cannot be derived` },
+];
+await arms(L_ARMS);
+await mutantLoses({ name: 'trace manifests not judged', edits: [[HS, '  traceManifestFindings()\n', '  discard\n']],
+  arms: ['a trace manifest that states no tx', 'a trace directory with no manifest', 'a trace manifest that names no container',
+    'a trace manifest whose tx is malformed'] }, L_ARMS);
+await mutantLoses({ name: 'trace keys not required', edits: [[HS,
+  '      if not k.ok:\n        fail("trace-manifest", chain, at, "its chain and tx cannot be keyed (" & k.why &',
+  '      if false:\n        fail("trace-manifest", chain, at, "its chain and tx cannot be keyed (" & k.why &']],
+arms: ['a trace manifest whose tx is malformed', 'a trace manifest naming a chain no registry lists',
+  'a trace manifest whose tx holds a path separator'] }, L_ARMS);
+await mutantLoses({ name: 'a missing named container not required', edits: [[HS,
+  '          if not held:\n            fail("trace-manifest"', '          if false:\n            fail("trace-manifest"']],
+arms: ['a trace manifest naming a container its directory lacks', 'a trace manifest whose trace.ct is gone from the LIVE copy',
+  'a trace manifest of another, unregistered chain naming a container its directory lacks'] }, L_ARMS);
+await mutantLoses({ name: 'facts layout not judged', edits: [[HS, '  txFactsLayoutFindings()\n', '  discard\n']],
+  arms: ['transaction facts in the wrong shard', 'transaction facts not named by the key form',
+    'transaction facts of a chain no registry lists'] }, L_ARMS);
+
+// ── No private path in the served facts (X4) ──────────────────────────────────
+console.log('every string of every served facts object is matched against the patterns (SEC-962)');
+const F_ARMS = [
+  { name: 'a host path in a facts field', build: upServed({ facts: upFacts({ note: HOST_PATHS['home-linux'] }) }),
+    needle: `[private-path] ${UP_FACTS}: native.replay.note holds a private-path-shaped text (pattern home-linux)` },
+  { name: 'a host path in a facts key', build: upServed({ facts: { ...upFacts(), [HOST_PATHS['home-macos']]: 1 } }),
+    needle: `[private-path] ${UP_FACTS}: the key ${HOST_PATHS['home-macos']}` },
+  { name: 'a host path in the pinned class\'s sources', build: upServed({ facts: upFacts({ artifacts: [
+    { address: P_ADDR, contractClassId: P_CLS, resolved: true, origin: PINNED.class.origin, sources: [UP_A, HOST_PATHS['build-dir']] },
+    { address: OTHER_ADDR, contractClassId: OTHER_CLS, resolved: false, origin: null }] }) }),
+  needle: `[private-path] ${UP_FACTS}: native.replay.artifacts[0].sources[1] holds a private-path-shaped text (pattern build-dir)` },
+  { name: 'a listed path in an unresolved class\'s sources', build: upServed({ facts: upFacts({ artifacts: [
+    { address: P_ADDR, contractClassId: P_CLS, resolved: true, origin: PINNED.class.origin },
+    { address: OTHER_ADDR, contractClassId: OTHER_CLS, resolved: false, origin: null, sources: [UP_A] }] }) }),
+  needle: `[private-path] ${UP_FACTS}: native.replay.artifacts[1].sources[0] holds a private-path-shaped text` },
+  { name: 'a listed path outside sources', build: upServed({ facts: upFacts({ note: UP_A }) }),
+    needle: `[private-path] ${UP_FACTS}: native.replay.note holds a private-path-shaped text` },
+  { name: 'a listed path in the pinned class\'s sources while the decision withholds it', build: upServed({ withheld: true,
+    facts: upFacts({ artifacts: [
+      { address: P_ADDR, contractClassId: P_CLS, resolved: true, origin: PINNED.class.origin, sources: [UP_A] },
+      { address: OTHER_ADDR, contractClassId: OTHER_CLS, resolved: false, origin: null }] }) }),
+  needle: `[private-path] ${UP_FACTS}: native.replay.artifacts[0].sources[0] holds a private-path-shaped text` },
+  { name: 'a host path in the withheld facts, in the LIVE copy', build: wServed({ facts: wFacts({ nixProfile: HOST_PATHS['nix-var'] }) }, 'live'),
+    needle: `[private-path] ${W_FACTS}: native.replay.nixProfile holds a private-path-shaped text (pattern nix-var)` },
+];
+await arms(F_ARMS);
+{
+  const r = await run(scenario(upServed({ facts: upFacts({ artifacts: [
+    { address: P_ADDR, contractClassId: P_CLS, resolved: true, origin: PINNED.class.origin, sources: [UP_A, UP_B] },
+    { address: OTHER_ADDR, contractClassId: OTHER_CLS, resolved: false, origin: null }] }) })));
+  if (r.code !== 0) console.log(r.text);
+  ok(r.code === 0 && !r.text.includes('example'), 'CONTROL: listed paths in the pinned, resolved, shown class\'s sources PASS');
+}
+await mutantLoses({ name: 'facts not judged', edits: [[HS, '  factsPrivatePathFindings()\n', '  discard\n']],
+  arms: F_ARMS.map((a) => a.name) }, F_ARMS);
+await mutantLoses({ name: 'the facts excuse not confined to sources', edits: [[HS,
+  '          if under >= 0 and excusing(under, text):', '          if excusing(max(under, 0), text):']],
+arms: ['a listed path outside sources'] }, F_ARMS);
+await mutantLoses({ name: 'the current decision not consulted for the facts', edits: [[HS, '    if a.admitted: return ""', '    if true: return ""']],
+  arms: ['a listed path in the pinned class\'s sources while the decision withholds it'] }, F_ARMS);
+
+// ── The pieces no tree reaches (tests/tservedtrees.nim) ───────────────────────────
+console.log('the decoder\'s, the loader\'s and the key derivation\'s own contract (tests/tservedtrees.nim)');
+{
+  const lib = process.env.CT_TRACE_FORMAT_NIM_SRC;
+  const paths = [`-p:${lib}/src`, ...(process.env.CT_NIM_EXTRA_PATHS ?? '').split(':').filter(Boolean).map((p) => `-p:${p}`)];
+  const r = spawnSync('nim', ['c', '-r', '--hints:off', '--warnings:off', ...paths, `--nimcache:${join(WORK, 'nimcache-unit')}`,
+    `-o:${join(WORK, 'tservedtrees')}`, join(REPO, 'tests', 'tservedtrees.nim')], { encoding: 'utf8', maxBuffer: 1 << 26 });
+  if (r.status !== 0) console.log(r.stdout, r.stderr);
+  const oks = (r.stdout.match(/\[OK\]/g) ?? []).length;
+  ok(r.status === 0 && oks === 21 && !/\[FAILED\]/.test(r.stdout), `tests/tservedtrees.nim: all ${oks} of 21 cases pass`);
+}
+
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 6 + 2 + 4 + 2 + 4) + 11 + 5 + 3
+assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4) + 11 + 5 + 3
   + 5 + (7 + 6) + (3 + 8 + 2 + 2 + 11 + 1) + 2 + 4
-  + 6);
+  + 6
+  // SEC-962's later rules: the allow-list file and its proof, its arms over real
+  // trees, the withheld execution, the trace and facts layout, the facts' strings,
+  // and the Nim suite.
+  + 28 + 76 + 84 + 34 + 23 + 1);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

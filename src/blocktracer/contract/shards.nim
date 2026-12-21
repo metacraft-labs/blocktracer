@@ -144,6 +144,30 @@ func shardKeyFor*(enc: ChainIdentifierEncoding, kind, identifier: string): strin
   ## path that can be recomputed.
   shardKeyFor(enc.encodingFor(kind), identifier)
 
+func identifierKeyRefusal*(enc: ChainIdentifierEncoding,
+                           kind, identifier: string): string =
+  ## Why `identifier` is not a well-formed `kind` of a chain declaring `enc`, or
+  ## `""` when it is: its payload (`identifierPayload`, the part `shardKeyFor`
+  ## slices) must be non-empty and every character of it in the encoding's declared
+  ## alphabet.
+  ##
+  ## `shardKeyFor` keys whatever it is handed — `0xnot-hex` gets the shard `not-`,
+  ## `ab/cd` a path with a segment more — because a producer only ever hands it an
+  ## id the chain itself issued. A READER that judges ids a published tree states
+  ## (the served-trees check, SEC-962) asks here first, so a malformed id is
+  ## refused rather than keyed where no object can be. It raises where
+  ## `encodingFor` does.
+  let token = enc.encodingFor(kind)
+  let payload = identifierPayload(token, identifier)
+  if payload.len == 0:
+    return "it has no payload in its chain's " & token & " encoding"
+  let alphabet = identifierEncodingRule(token).alphabet
+  for c in payload:
+    if c notin alphabet:
+      return "it is not well formed in its chain's " & token &
+        " encoding (a character outside its alphabet)"
+  ""
+
 # ── THE PATHS WHOSE TWO SEGMENTS HAVE TO AGREE ──────────────────────────────
 #
 # THEY ARE HERE, IN THE CONTRACT, AND NOT ONLY IN THE CLIENT SDK — and the reason

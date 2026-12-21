@@ -10,7 +10,7 @@
 //
 //   node tools/chain/check-served-trees.mjs --site DIR --origin URL|DIR \
 //        --pointer-targets DIR [--cache DIR] [--drops FILE] [--helper BIN]
-//        [--private-path-patterns FILE]
+//        [--private-path-patterns FILE] [--private-path-allowlist FILE]
 //   node tools/chain/check-served-trees.mjs --origin URL|DIR --chain C \
 //        --generation G --upload-tree DIR --pointer-targets DIR …
 //
@@ -51,10 +51,27 @@
 //     address both trees hold. A value text is private-path-shaped when a pattern of
 //     `tools/chain/private-path-patterns.json` (or `--private-path-patterns FILE`)
 //     matches it; the helper reads that file at run time and refuses the run, with
-//     exit 2, when it is missing or malformed.
+//     exit 2, when it is missing or malformed. Every text of every container is
+//     matched, and so is every string of every served transaction-facts object.
+//     The one exception is the upstream allow-list's,
+//     `tools/chain/private-path-allowlist.json` (or `--private-path-allowlist
+//     FILE`): the exact paths a pinned third-party release carries in its own debug
+//     information, excused per path, only in a container's path table (or a facts
+//     object's `native.replay.artifacts[i].sources`), only when the served facts
+//     resolve the class to that release with no other contract positioned, and
+//     never for a class the current decision withholds. The helper reads that file
+//     too, and refuses the run when it is missing or malformed.
+//  4. THE TRACES AND THE FACTS (the same helper): every trace directory holds a
+//     manifest stating a chain and a tx that derive a key and naming a container the
+//     directory holds; every facts object sits at the path its tx derives
+//     (`shards.txFactsPath`); and a transaction whose facts withhold its source
+//     (`native.replay.sourceWithheld`, or any `artifacts[].bindingRefusal`) shows
+//     none anywhere: no bundle, position, source-level claim or source path, no
+//     debug data in its own containers, call trace or listing, and no refused
+//     class's pointer naming a bundle.
 //
 // Exit 0 when every check passes, 1 on a finding, 2 on a usage error, a refused
-// `--pointer-targets` or a refused pattern file.
+// `--pointer-targets`, a refused pattern file or a refused allow-list.
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -215,7 +232,7 @@ function helperSources() {
   };
   walk(join(REPO, 'src', 'blocktracer'));
   out.push(join(REPO, 'src', 'blocktracer_served_trees.nim'));
-  for (const f of ['source-display.json', 'sidecar-runtimes.json']) out.push(join(HERE, f));
+  for (const f of ['source-display.json', 'sidecar-runtimes.json', 'identifier-encodings.json']) out.push(join(HERE, f));
   return out;
 }
 
@@ -263,6 +280,7 @@ function parseArgs(argv) {
       case '--drops': o.drops = take(i); i++; break;
       case '--helper': o.helper = take(i); i++; break;
       case '--private-path-patterns': o.patterns = take(i); i++; break;
+      case '--private-path-allowlist': o.allowlist = take(i); i++; break;
       case '--timeout-ms': o.timeoutMs = Number(take(i)); i++; break;
       default: throw new Error(`unknown argument ${a}`);
     }
@@ -314,12 +332,14 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
   let stats = null;
   if (helper && chains.length) {
     const args = ['--site', o.site, '--cache', join(cacheDir, 'verdicts'), '--drops', drops,
-      '--private-path-patterns', o.patterns ?? join(HERE, 'private-path-patterns.json')];
+      '--private-path-patterns', o.patterns ?? join(HERE, 'private-path-patterns.json'),
+      '--private-path-allowlist', o.allowlist ?? join(HERE, 'private-path-allowlist.json')];
     args.push('--pointer-targets', o.live);
     for (const c of chains) args.push('--chain', c);
     const r = spawnSync(helper, args, { encoding: 'utf8', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'inherit'] });
     // Exit 2 is the helper refusing to run (its reason is on stderr, inherited): a
-    // refused pattern file refuses the whole check, as a refused live copy does.
+    // refused pattern file or allow-list refuses the whole check, as a refused live
+    // copy does.
     if (r.status === 2) {
       console.error('check-served-trees: REFUSED: the tree check refused to run (see above)');
       return 2;
@@ -337,7 +357,8 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
   if (stats) {
     console.error(`check-served-trees: ${stats.objects} objects, ${stats.containers} containers `
       + `(${stats.scanned} decoded, ${stats.cacheHits} from cache), ${stats.containerBytes} container bytes, `
-      + `${Math.round(stats.scanMicros / 1000)} ms decoding, peak ${stats.peakRssKiB} KiB, checker ${stats.checkerVersion}`);
+      + `${Math.round(stats.scanMicros / 1000)} ms decoding, ${stats.excused ?? 0} upstream path finding(s) excused, `
+      + `peak ${stats.peakRssKiB} KiB, checker ${stats.checkerVersion}`);
   }
   if (findings.length) {
     console.error(`check-served-trees: FAIL, ${findings.length} finding(s):`);
