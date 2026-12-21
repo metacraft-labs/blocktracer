@@ -131,9 +131,9 @@ jobs:
       code: ${{ steps.gate.outputs.code }}
       reason: ${{ steps.gate.outputs.reason }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           # 22, matching flake.nix's `nodejs_22`. Same reasoning as the
           # GitHub-hosted jobs in ci.yml: this must not need the Nix runner.
