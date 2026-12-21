@@ -22,7 +22,7 @@
 // of its checks is shown to find a copy of the table broken in the way it names.
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
-import { artifactEntryOf, bindingFieldsOf, bundlesOf, resolvedFieldsOf,
+import { artifactEntryOf, bindingFieldsOf, bundlesOf, debugInfoOf, resolvedFieldsOf,
          sidecarRuntimeCommitOf, sourceFilesOf, sourceLevelOf, verifierFor }
   from './lib/frozen-bundles.mjs';
 import { RUNTIME_INPUTS_WRITING_NO_SIDECAR, SIDECAR_WRITING_INPUTS, isIsoDate, runtimeInputsOf,
@@ -292,6 +292,23 @@ console.log('a release the runtime cannot verify is named, never resolved silent
   ok(true, 'a runtime with neither is refused');
 }
 
+console.log('a source-level bundle carries the debug information its digest is recomputed from');
+{
+  const raw = { debugSymbols: { public_dispatch: 'AA==' }, fileMap: { 0: { path: '/src/main.nr', source: 'fn main() {}\n' } } };
+  const res = resolution({ artifact: { ...resolution({}).artifact, rawDebugSymbols: raw.debugSymbols,
+    rawFileMap: raw.fileMap } });
+  const info = debugInfoOf(res, true);
+  ok(info.debugSymbols === raw.debugSymbols && info.fileMap === raw.fileMap,
+     'a source-level resolution\'s debug symbols and file map, as stored');
+  ok(debugInfoOf(res, false).debugSymbols === null && debugInfoOf(resolution({}), true).fileMap === null,
+     'none for a class that is not source level, or a runtime that carries none');
+  const b = bundlesOf([{ ...rowOf(res, runtimeIsSourceLevel), ...info }], 'noir');
+  ok(b.length === 1 && b[0].debugSymbols === raw.debugSymbols && b[0].fileMap === raw.fileMap,
+     'the bundle carries them');
+  ok(!('debugSymbols' in bundlesOf([rowOf(resolution({}), runtimeIsSourceLevel)], 'noir')[0]),
+     'a row without them writes a bundle without them (which the ingest withholds)');
+}
+
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 19 + 8 + 3 + 5 + 37 + 10 + 4);
+assert.equal(n, 19 + 8 + 3 + 5 + 37 + 10 + 4 + 4);
 console.log('PASS');

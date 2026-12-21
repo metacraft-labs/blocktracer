@@ -1239,20 +1239,34 @@ proc listedRelease(): JsonNode =
                      "source-display.json"))["releases"][0]
 
 proc seedServedClass(store: ObjectStore, codeHash: string, pin: JsonNode): string =
-  ## Serve a pointer and a bundle for `codeHash`; returns the pointer key.
-  let id = "sha1:" & repeat(codeHash[2 .. 3], 20)
-  let bundleRel = sourceBundleObjectPath(DemoChain, codeHash, id)
-  store.put(bundleRel, pretty(%*{
+  ## Serve a pointer and a bundle for `codeHash`; returns the pointer key. The id is
+  ## the sha1 of the bundle's bytes, as every producer derives it.
+  let bytes = pretty(%*{
     "schema": 1, "codeHash": codeHash, "chain": DemoChain,
     "provider": "npm:" & pin["name"].getStr & "@" & pin["version"].getStr,
     "language": "noir", "sources": {},
-    "debug": {"binding": "pinned-package", "pin": pin}}) & "\n")
+    "debug": {"binding": "pinned-package", "pin": pin}}) & "\n"
+  let id = "sha1:" & toLowerAscii($secureHash(bytes))
+  let bundleRel = sourceBundleObjectPath(DemoChain, codeHash, id)
+  store.put(bundleRel, bytes)
   result = sourcePointerPath(DemoChain, codeHash)
   store.put(result, pretty(%*{"chain": DemoChain, "codeHash": codeHash,
                               "sourceBundleId": id, "bundle": bundleRel}) & "\n")
 
+proc allowListFor(dir: string, classes: openArray[string]): string =
+  ## A reviewed drops allow-list naming `classes` of the demo chain, written to `dir`.
+  var drops = newJArray()
+  for c in classes:
+    drops.add %*{"chain": DemoChain, "codeHash": c, "reason": "a test drop",
+                 "review": {"by": "security review",
+                            "record": [{"id": "test record", "date": "2026-12-20"}]}}
+  result = dir / "drops.json"
+  writeFile(result, $(%*{"format": DropsFormat, "drops": drops}))
+
 suite "§2.1a — the publish withdraws an unjudged class the current list no longer admits":
-  # Only behind `withdrawUnadmittedUnjudged`, which is off by default.
+  # Only behind `withdrawUnadmittedUnjudged` (off by default), and a class the served
+  # tree showed is a drop the reviewed allow-list must name, or the publish refuses
+  # before the switch.
   let rel = listedRelease()
   let admittedPin = %*{"name": rel["name"], "version": rel["version"],
                        "integrity": rel["integrity"]}
@@ -1276,6 +1290,7 @@ suite "§2.1a — the publish withdraws an unjudged class the current list no lo
     check not fileExists(tree / droppedKey) and not fileExists(tree / keptKey)
     var opts = defaultOptions()
     opts.withdrawUnadmittedUnjudged = true
+    opts.dropsAllowList = allowListFor(tmp("b1-allow"), [dropped])
     let res = publishTree(store, tree, opts)
     check res.len == 1 and res[0].pointerFlipped
     check res[0].pointersWithdrawn == @[droppedKey]
@@ -1307,6 +1322,7 @@ suite "§2.1a — the publish withdraws an unjudged class the current list no lo
     store.del(parseJson(store.get(key).data)["bundle"].getStr)
     var opts = defaultOptions()
     opts.withdrawUnadmittedUnjudged = true
+    opts.dropsAllowList = allowListFor(tmp("b1-missing-allow"), [missing])
     let res = publishTree(store, tree, opts)
     check key in res[0].pointersWithdrawn
     check parseJson(store.get(key).data) == withdrawalPointer(DemoChain, missing)
@@ -1315,16 +1331,19 @@ suite "§2.1a — the publish withdraws an unjudged class the current list no lo
     # Fail-closed: without the option nothing is withdrawn, so the served pointer still
     # names a bundle the current list does not admit, and the deploy-time check
     # (`checkServedPointers`) refuses it: the chain is not switched, and the class is
-    # never served as admitted.
+    # never served as admitted. (With the allow-list the drop check passes, so the
+    # refusal below is the served-pointer check's.)
     let tree = tmp("b1-off-tree")
     genGen1(tree, seed)
     let store = newLocalObjectStore(tmp("b1-off-store"))
     let droppedKey = seedServedClass(store, dropped, droppedPin)
     let before = store.get(droppedKey).data
     check not defaultOptions().withdrawUnadmittedUnjudged
+    var opts = defaultOptions()
+    opts.dropsAllowList = allowListFor(tmp("b1-off-allow"), [dropped])
     var said = ""
     try:
-      discard publishTree(store, tree, defaultOptions())
+      discard publishTree(store, tree, opts)
     except PublishError as e:
       said = e.msg
     check "fail the deploy-time check" in said and droppedKey in said and
@@ -1337,6 +1356,156 @@ suite "§2.1a — the publish withdraws an unjudged class the current list no lo
     except PublishError as e:
       direct = e.msg
     check droppedKey in direct
+
+  test "OFF BY DEFAULT, and no allow-list: the drop check refuses first, by name":
+    let tree = tmp("b1-off2-tree")
+    genGen1(tree, seed)
+    let store = newLocalObjectStore(tmp("b1-off2-store"))
+    let droppedKey = seedServedClass(store, dropped, droppedPin)
+    var said = ""
+    try:
+      discard publishTree(store, tree, defaultOptions())
+    except PublishError as e:
+      said = e.msg
+    check "fails the deploy-time gate" in said and droppedKey in said and
+          "was shown at source level" in said
+    check not store.exists("d" / DemoChain / "current.json")
+
+# ---------------------------------------------------------------------------
+# THE SERVED-TREE GATES RUN INSIDE THE PUBLISH, BEFORE THE SWITCH (SEC-962;
+# Static-Site-Architecture.md §2.1a).
+#
+# `tools/chain/check-served-trees.mjs` runs the generation gate and the drop check
+# before an upload; the publisher runs them too, against the store, so a publish
+# cannot switch a chain without them. Each case publishes generation 1 of the demo
+# chain (judged through its recorder), then a generation 2 broken in one way, into
+# the real local store, and asserts that `current.json` still names generation 1.
+# ---------------------------------------------------------------------------
+
+proc genAtGen(dir, generation: string, extra: seq[int]) =
+  discard generate(DemoConfig(outDir: dir, seed: seed, traceFixturePath: fixture,
+    traceSourcesDir: sourcesDir, generation: generation, extraBlocks: extra))
+
+proc publishRefusal(store: ObjectStore, tree: string, opts: PublishOptions): string =
+  try:
+    discard publishTree(store, tree, opts)
+  except PublishError as e:
+    return e.msg
+  ""
+
+proc firstShownClass(tree: string): string =
+  for p in walkDirRec(tree / "src" / DemoChain):
+    if p.endsWith("/current.json"): return p.parentDir.extractFilename
+  ""
+
+suite "§2.1a — the publish runs the generation gate and the drop check before the switch":
+  var noLease = defaultOptions()
+  noLease.takeLease = false
+
+  test "CONTROL: the demo generation states the marker and switches":
+    let tree = tmp("gate-ctl")
+    genAtGen(tree, "1", @[])
+    check parseJson(readFile(tree / "d" / DemoChain / "g" / "1" / "summary.json")){
+      "sourceDecision"}.getStr == SourceDecisionRule
+    let store = newLocalObjectStore(tmp("gate-ctl-store"))
+    check publishTree(store, tree, noLease)[0].pointerFlipped
+
+  test "an unmarked generation refuses, by name, before the switch":
+    let first = tmp("gate-n2-first")
+    genAtGen(first, "1", @[])
+    let store = newLocalObjectStore(tmp("gate-n2-store"))
+    discard publishTree(store, first, noLease)
+    let tree = tmp("gate-n2-tree")
+    genAtGen(tree, "2", @[103])
+    let sp = tree / "d" / DemoChain / "g" / "2" / "summary.json"
+    var summary = parseJson(readFile(sp))
+    summary.delete("sourceDecision")
+    writeFile(sp, pretty(summary) & "\n")
+    let said = publishRefusal(store, tree, noLease)
+    check "fails the deploy-time gate" in said and "generation 2 of demo is unmarked" in said
+    check readSyncState(store, DemoChain).generation == "1"
+
+  test "a generation that reads an unmarked served generation refuses":
+    let first = tmp("gate-n2b-first")
+    genAtGen(first, "1", @[])
+    let dir = tmp("gate-n2b-store")
+    let store = newLocalObjectStore(dir)
+    discard publishTree(store, first, noLease)
+    # The served generation 1 loses its marker; generation 2's root reads a shard of it.
+    let served = dir / "d" / DemoChain / "g" / "1" / "summary.json"
+    var s1 = parseJson(readFile(served))
+    s1.delete("sourceDecision")
+    writeFile(served, pretty(s1) & "\n")
+    let tree = tmp("gate-n2b-tree")
+    genAtGen(tree, "2", @[103])
+    let rp = tree / "d" / DemoChain / "g" / "2" / "root.json"
+    var root = parseJson(readFile(rp))
+    root["readsFrom"] = %[("d/" & DemoChain & "/g/1/summary.json")]
+    writeFile(rp, pretty(root) & "\n")
+    let said = publishRefusal(store, tree, noLease)
+    check "which reads generation 1" in said and "is unmarked" in said
+    check readSyncState(store, DemoChain).generation == "1"
+
+  test "a publish that would drop a shown class refuses before the switch; the allow-list admits it":
+    let first = tmp("gate-n6-first")
+    genAtGen(first, "1", @[])
+    let dir = tmp("gate-n6-store")
+    let store = newLocalObjectStore(dir)
+    discard publishTree(store, first, noLease)
+    let tree = tmp("gate-n6-tree")
+    genAtGen(tree, "2", @[103])
+    let cls = firstShownClass(first)
+    check cls.len > 0 and fileExists(tree / sourcePointerPath(DemoChain, cls))
+    # The class was shown by generation 1; generation 2 withdraws it.
+    check readSourcePointer(parseJson(store.get(sourcePointerPath(DemoChain, cls)).data),
+                            DemoChain, cls).kind == pkNames
+    writeFile(tree / sourcePointerPath(DemoChain, cls),
+              pretty(withdrawalPointer(DemoChain, cls)) & "\n")
+    let said = publishRefusal(store, tree, noLease)
+    check "fails the deploy-time gate" in said and ("class '" & cls & "' was shown") in said and
+          "source-display-drops.json" in said
+    check readSyncState(store, DemoChain).generation == "1"
+    # The same drop, reviewed: the allow-list names it and the publish switches.
+    var allowed = noLease
+    allowed.dropsAllowList = allowListFor(tmp("gate-n6-allow"), [cls])
+    check publishTree(store, tree, allowed)[0].pointerFlipped
+    check readSyncState(store, DemoChain).generation == "2"
+
+  test "a malformed allow-list refuses the publish":
+    let tree = tmp("gate-bad-allow-tree")
+    genAtGen(tree, "1", @[])
+    let store = newLocalObjectStore(tmp("gate-bad-allow-store"))
+    var opts = noLease
+    let bad = tmp("gate-bad-allow") / "drops.json"
+    writeFile(bad, $(%*{"format": DropsFormat, "drops": [{"chain": DemoChain}]}))
+    opts.dropsAllowList = bad
+    check "the drops allow-list" in publishRefusal(store, tree, opts)
+
+  test "a served bundle whose bytes do not hash to its id is not admitted, by name":
+    let first = tmp("gate-n5-first")
+    genAtGen(first, "1", @[])
+    let dir = tmp("gate-n5-store")
+    let store = newLocalObjectStore(dir)
+    discard publishTree(store, first, noLease)
+    let cls = firstShownClass(first)
+    let p = readSourcePointer(parseJson(store.get(sourcePointerPath(DemoChain, cls)).data),
+                              DemoChain, cls)
+    check p.kind == pkNames
+    # The bundle at the path is replaced; the pointer still names the old id.
+    store.put(p.bundle, store.get(p.bundle).data & " ")
+    let a = admissionOf(DemoChain, cls, true, true, proc (rel: string):
+        tuple[found: bool, node: JsonNode, error: string, data: string] =
+      let (d, ok) = store.get(rel)
+      if not ok: return (false, nil, "", "")
+      (true, parseJson(d), "", d))
+    check not a.admitted and
+          ("not to its sourceBundleId " & p.sourceBundleId) in a.why
+    var said = ""
+    try:
+      discard checkServedPointers(store, first, DemoChain)
+    except PublishError as e:
+      said = e.msg
+    check ("not to its sourceBundleId " & p.sourceBundleId) in said
 
 # ---------------------------------------------------------------------------
 # THE SERVED POINTERS ARE CHECKED LAST AND THE SWITCH IS CONDITIONAL
@@ -1497,9 +1666,13 @@ suite "§2.1a — the switch is a compare-and-swap on what the served-pointer ch
     halted.haltBeforePointer = true
     store.afterSwitch = proc () =
       discard publishTree(newLocalObjectStore(dir), theirs, halted)
+    # Mine withdraws a class generation 1 showed: a drop, which the reviewed
+    # allow-list has to name for the switch to happen at all.
+    var mineOpts = noLease
+    mineOpts.dropsAllowList = allowListFor(tmp("rw-allow"), [cls])
     var said = ""
     try:
-      discard publishTree(store, mine, noLease)
+      discard publishTree(store, mine, mineOpts)
     except PublishRaceError as e:
       said = e.msg
     check ("class " & cls) in said and "the withdrawal was written again" in said

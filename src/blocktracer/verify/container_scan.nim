@@ -40,7 +40,8 @@
 ## a register's included, is judged for a withheld class like any other member: it
 ## fails when it names one of that class's paths, function names or source lines
 ## (`ValueReferences`), or when it is shaped like a private path
-## (`privatePathShape`). No class of values is excluded; the spec names none.
+## (`privatePathShape`, by the patterns of `tools/chain/private-path-patterns.json`
+## the caller loaded). No class of values is excluded; the spec names none.
 ##
 ## This module needs the pinned library on the Nim path, so it is compiled only by
 ## the tools that run it (`tools/chain/check-served-trees.mjs` builds
@@ -57,8 +58,9 @@ import codetracer_trace_writer/[new_trace_reader, step_map_builder, call_stream,
   io_event_stream, full_document_json, cbor, value_stream, step_encoding]
 
 import ../chain/source_display
+import ./private_paths
 
-const ContainerScanVersion* = "container-scan/4"
+const ContainerScanVersion* = "container-scan/6"
   ## Part of every cache key a caller derives from this module's verdict: a change
   ## to what is decoded or how it is judged changes this, so no verdict reached by
   ## an older rule is reused. `/2`: variable values are decoded and judged. `/3`:
@@ -156,6 +158,10 @@ type
       ## What the caller knows of the withheld classes from outside the container
       ## (their source bundles); the container's own unjustified paths, function
       ## names and source-view lines are added to it when values are judged.
+    privatePaths*: PrivatePathPatterns
+      ## The private-path patterns every value text is matched against
+      ## (`privatePathShape`); with none loaded, no text is private-path-shaped, so
+      ## the caller refuses to scan without them.
 
   ValueReferences* = object
     ## A withheld class's debug data, as variable values are matched against it.
@@ -406,55 +412,16 @@ proc recorderOwnPath*(recorderId, txHash: string): string =
   ## container is judged as debug data.
   if recorderId == "aztec-avm": "/aztec/" & txHash.toLowerAscii & ".avm" else: ""
 
-const
-  PathNameChars = {'A'..'Z', 'a'..'z', '0'..'9', '.', '_', '-', '~'}
-    ## A character that may precede `/home` inside a RELATIVE path
-    ## (`a/home/x`, `./home/x`); such a text is not an absolute path.
-  SegmentStop = {'/', '\\', '"', '\'', '`', '\0'} + Whitespace
-    ## Characters that end a path segment.
-  NixBase32 = {'0'..'9', 'a'..'d', 'f'..'n', 'p'..'s', 'v'..'z'}
-    ## The alphabet of a store path's 32-character hash.
-
-proc privatePathShape*(text: string): string =
-  ## THE ONE DEFINITION of a private-path-shaped value (SEC-962). `""` when `text`
-  ## holds none; otherwise the shape it holds (never the text itself, which may be
-  ## a real path or credential). A text holds one when, at the start of the text or
-  ## after a character that cannot continue a relative path (`PathNameChars`), it
-  ## holds an absolute path of one of these shapes, each followed by a non-empty
-  ## segment (a run of characters up to `SegmentStop`):
-  ##
-  ## * `/home/<user>` — a Linux home directory;
-  ## * `/Users/<user>` — a macOS home directory;
-  ## * `<drive>:\Users\<user>` or `<drive>:/Users/<user>`, any letter case — a
-  ##   Windows profile directory;
-  ## * `/root/<name>` — the superuser's home directory;
-  ## * `/nix/store/<32 base-32 characters>-<name>` and the same under
-  ##   `/gnu/store/` — a build store path, which names the host's build inputs.
-  ##
-  ## Each shape names a host's account or build layout, which a published trace
-  ## must never carry (Source-Resolution §4.4).
-  proc segmentAt(t: string, j: int): bool = j < t.len and t[j] notin SegmentStop
-  proc boundary(t: string, i: int): bool = i == 0 or t[i - 1] notin PathNameChars
-  for i in 0 ..< text.len:
-    if not boundary(text, i): continue
-    let c = text[i]
-    if c == '/':
-      for (prefix, shape) in [("/home/", "/home/<user>"), ("/Users/", "/Users/<user>"),
-                              ("/root/", "/root/<name>")]:
-        if text.continuesWith(prefix, i) and segmentAt(text, i + prefix.len):
-          return shape
-      for (prefix, shape) in [("/nix/store/", "/nix/store/<hash>-<name>"),
-                              ("/gnu/store/", "/gnu/store/<hash>-<name>")]:
-        if text.continuesWith(prefix, i):
-          let h = i + prefix.len
-          if h + 33 <= text.len and text[h ..< h + 32].allCharsInSet(NixBase32) and
-             text[h + 32] == '-' and segmentAt(text, h + 33):
-            return shape
-    elif c in {'A'..'Z', 'a'..'z'} and i + 9 < text.len and text[i + 1] == ':' and
-         text[i + 2] in {'\\', '/'} and text[i + 3 .. i + 7].toLowerAscii == "users" and
-         text[i + 8] in {'\\', '/'} and segmentAt(text, i + 9):
-      return "<drive>:\\Users\\<user>"
-  ""
+proc privatePathShape*(text: string, patterns: PrivatePathPatterns): string =
+  ## THE PRIVATE-PATH JUDGEMENT of one text (SEC-962): `""` when `text` holds none,
+  ## otherwise `pattern <name>` for the first pattern of
+  ## `tools/chain/private-path-patterns.json` it holds (never the text itself,
+  ## which may be a real path or credential). The patterns are data, read from that
+  ## one file at run time (`private_paths.loadPrivatePathPatterns`); no shape is
+  ## written here. Each names a host's account or build layout, which a published
+  ## trace must never carry (Source-Resolution §4.4).
+  let name = patterns.firstMatching(text)
+  if name.len > 0: "pattern " & name else: ""
 
 proc containsToken*(text, name: string): bool =
   ## Whether `name` occurs in `text` with no identifier character (letter, digit
@@ -476,6 +443,49 @@ proc sourceLinesOf*(text: string): seq[string] =
   for line in text.splitLines:
     let t = line.strip
     if t.len >= MinSourceLineChars: result.add t
+
+proc privatePathFindings*(f: ContainerFacts, patterns: PrivatePathPatterns): seq[ScanFinding] =
+  ## EVERY TEXT A CONTAINER CARRIES, AGAINST THE PRIVATE-PATH PATTERNS (SEC-962;
+  ## Source-Resolution §4.4, "every served container is judged"): the judgement a
+  ## container of a chain the source-display rule does not judge receives, where no
+  ## class is withheld and so nothing else is. Every member a decoded text sits in is
+  ## matched: the function, path, variable-name and type tables, the I/O events, the
+  ## source views and every variable value (`valueTexts`). One finding per member,
+  ## counting its texts and naming the first by where it is and the pattern, never by
+  ## the text, which may be a real path.
+  proc judge(member: string, texts: openArray[tuple[at, text: string]],
+             acc: var seq[ScanFinding]) =
+    var count = 0
+    var first = ""
+    for t in texts:
+      let shape = privatePathShape(t.text, patterns)
+      if shape.len > 0:
+        inc count
+        if first.len == 0: first = t.at & " (" & shape & ")"
+    if count > 0:
+      acc.add ScanFinding(member: member, what: $count &
+        " private-path-shaped text(s), first: " & first)
+  var t: seq[tuple[at, text: string]]
+  for i, x in f.functions: t.add ("function " & $i, x)
+  judge("funcs", t, result)
+  t.setLen 0
+  for i, x in f.paths: t.add ("path " & $i, x)
+  judge("paths", t, result)
+  t.setLen 0
+  for i, x in f.varnames: t.add ("variable name " & $i, x)
+  judge("varnames", t, result)
+  t.setLen 0
+  for i, x in f.types: t.add ("type " & $i, x)
+  judge("types", t, result)
+  t.setLen 0
+  for i, x in f.events: t.add ("I/O event " & $i, x)
+  judge("events", t, result)
+  t.setLen 0
+  for x in f.sourceViewTexts: t.add ("the source view of path " & $x.pathId, x.text)
+  judge("source-views", t, result)
+  t.setLen 0
+  for x in f.valueTexts: t.add (x.at, x.text)
+  judge("values", t, result)
 
 proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding] =
   ## Every piece of debug data the container carries for a class the current
@@ -631,7 +641,7 @@ proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding]
     if firsts[kind].len == 0: firsts[kind] = what
   for vt in f.valueTexts:
     if classShown(ownerClass(vt.record, vt.call)): continue
-    let shape = privatePathShape(vt.text)
+    let shape = privatePathShape(vt.text, s.privatePaths)
     if shape.len > 0:
       note(0, vt.at & " holds a private-path-shaped text (" & shape & ")")
     for p in refPaths:

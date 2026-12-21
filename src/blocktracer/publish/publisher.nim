@@ -284,6 +284,9 @@ type
       ## publish may withdraw a class it did not judge. Off, such a pointer is left
       ## in place and the deploy-time check fails on it (`checkServedPointers`), so
       ## the chain is not switched: fail-closed, never served.
+    dropsAllowList*: string
+      ## The reviewed allow-list of drops (`tools/chain/source-display-drops.json`'s
+      ## shape) the deploy-time drop check reads; "" is the committed list, compiled in.
 
   ## ── `refreshContent`, and why "present ⇒ skip" is not enough on its own ────
   ##
@@ -968,14 +971,15 @@ proc treeGenerationIsSynthetic(treeDir, chain: string): bool =
 
 proc storeReader(store: ObjectStore): PublishedRead =
   ## `source_display.PublishedRead` over an object store.
-  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string] =
+  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string,
+                                     data: string] =
     let (data, outcome) = store.fetch(rel)
     case outcome
-    of foAbsent: (false, nil, "")
-    of foUnreadable: (true, nil, rel & " could not be read from the origin")
+    of foAbsent: (false, nil, "", "")
+    of foUnreadable: (true, nil, rel & " could not be read from the origin", "")
     of foFound:
-      try: (true, parseJson(data), "")
-      except CatchableError: (true, nil, rel & " is not JSON")
+      try: (true, parseJson(data), "", data)
+      except CatchableError: (true, nil, rel & " is not JSON", data)
 
 type ServedCheck* = object
   present*: bool   ## whether the origin serves `d/{chain}/current.json`
@@ -1035,6 +1039,157 @@ proc checkServedPointers*(store: ObjectStore, treeDir, chain: string): ServedChe
       "' fail the deploy-time check, so the chain is not switched: " &
       findings.join("; "))
 
+# ---------------------------------------------------------------------------
+# THE SERVED-TREE GATES THE PUBLISH RUNS BEFORE THE SWITCH (SEC-962; Static-Site-
+# Architecture.md §2.1a). `tools/chain/check-served-trees.mjs` runs the same two rules
+# over a staged copy of the origin before an upload; these run inside the publish,
+# against the store itself, so a publish cannot switch a chain without them.
+#
+#  * THE GENERATION GATE: where the source-display rule judges the chain, the
+#    generation the switch makes current states `sourceDecision: "class-decision@1"`
+#    in its `summary.json`, and so does every generation its root reads shards from.
+#    A delta inherits the marker only from a marked base.
+#  * THE DROP CHECK: a class whose served pointer named a bundle when the publish
+#    began (it was shown at source level) and that the store, as the switch would
+#    leave it, no longer admits through the one admission function is a drop; it
+#    fails unless the reviewed allow-list names it. The pointer is the published
+#    decision (every reader decides from it alone), so it is what "was shown" means.
+# ---------------------------------------------------------------------------
+
+const DropsFormat* = "blocktracer/source-display-drops@1"
+const committedDropsJson = staticRead("../../../tools/chain/source-display-drops.json")
+
+proc dropsFindings*(doc: JsonNode): seq[string] =
+  ## The shape of `tools/chain/source-display-drops.json`: the format, and a
+  ## `drops` list whose every entry names a `chain`, a `codeHash`, a non-empty
+  ## `reason` and a `review` with a non-empty `by` and one or more `{id, date}`
+  ## records, each with its own ISO date (the trust table's review shape).
+  if doc == nil or doc.kind != JObject:
+    return @["the allow-list is not a JSON object"]
+  if doc{"format"}.getStr != DropsFormat:
+    result.add "the allow-list states format '" & doc{"format"}.getStr & "', not " & DropsFormat
+  let drops = doc{"drops"}
+  if drops == nil or drops.kind != JArray:
+    result.add "`drops` is not a list"
+    return
+  for i, e in drops.getElems:
+    let at = "drops[" & $i & "]"
+    if e.kind != JObject:
+      result.add at & " is not an object"
+      continue
+    for k in ["chain", "codeHash", "reason"]:
+      if e{k}.getStr.strip.len == 0: result.add at & " states no `" & k & "`"
+    let r = e{"review"}
+    if r == nil or r.kind != JObject or r{"by"}.getStr.strip.len == 0:
+      result.add at & " carries no `review` stating `by`"
+      continue
+    let recs = r{"record"}
+    var ok = recs != nil and recs.kind == JArray and recs.len > 0
+    if ok:
+      for x in recs:
+        if x.kind != JObject or x{"id"}.getStr.strip.len == 0 or
+           x{"date"} == nil or x{"date"}.kind != JString or not isIsoDate(x{"date"}.getStr):
+          ok = false
+    if not ok:
+      result.add at & " carries no `record` list of `{id, date}` records with ISO dates"
+
+proc allowedDrops*(doc: JsonNode): HashSet[string] =
+  ## The `chain/codeHash` keys an allow-list of the right shape names.
+  result = initHashSet[string]()
+  if doc != nil and doc.kind == JObject and doc{"drops"} != nil and doc{"drops"}.kind == JArray:
+    for e in doc{"drops"}.getElems:
+      if e.kind == JObject: result.incl e{"chain"}.getStr & "/" & e{"codeHash"}.getStr
+
+proc droppedClassFindings*(chain: string, before: OrderedTable[string, string],
+                           synthetic: bool, read: PublishedRead,
+                           allowed: HashSet[string]): seq[tuple[cls, where, what: string]] =
+  ## THE DROP RULE, the one implementation the publish and the served-trees check
+  ## share: every class of `before` (class -> where it was shown) that the tree read
+  ## through `read` no longer admits, and that `allowed` does not list.
+  for cls, where in before:
+    let a = admissionOf(chain, cls, true, synthetic, read)
+    if a.admitted: continue
+    if (chain & "/" & cls) in allowed: continue
+    result.add (cls, where, "class '" & cls & "' was shown at source level and " &
+      "the current decision shows it at the bytecode level (" &
+      (if a.error.len > 0: a.error else: a.why) & "); it is not in " &
+      "tools/chain/source-display-drops.json")
+
+proc servedShownClasses*(store: ObjectStore, chain: string): OrderedTable[string, string] =
+  ## The classes of `chain` whose served pointer names a bundle (not absent, not a
+  ## withdrawal, not malformed), each with its pointer key: what the origin shows at
+  ## source level now.
+  result = initOrderedTable[string, string]()
+  var served = store.list("src/" & chain & "/")
+  served.sort()
+  for key in served:
+    let parts = key.split('/')
+    if parts.len != 4 or parts[3] != "current.json": continue
+    let (data, outcome) = store.fetch(key)
+    if outcome != foFound: continue
+    var node: JsonNode
+    try: node = parseJson(data)
+    except CatchableError: continue
+    if readSourcePointer(node, chain, parts[2]).kind == pkNames:
+      result[parts[2]] = key
+
+proc generationsReadByRoot*(root: JsonNode, chain: string): seq[string] =
+  ## The generations a generation root reads shards from, by the `d/{chain}/g/{gen}/`
+  ## paths it lists (`check-served-trees.mjs` `generationsReadBy`).
+  let prefix = "d/" & chain & "/g/"
+  var gens = initHashSet[string]()
+  proc walk(v: JsonNode) =
+    case v.kind
+    of JString:
+      let s = v.getStr
+      let i = s.find(prefix)
+      if i >= 0:
+        let g = s[i + prefix.len .. ^1].split('/')[0]
+        if g.len > 0: gens.incl g
+    of JArray:
+      for x in v: walk(x)
+    of JObject:
+      for _, x in v: walk(x)
+    else: discard
+  if root != nil: walk(root)
+  for g in gens: result.add g
+  result.sort()
+
+proc generationGateFindings*(store: ObjectStore, treeDir, chain: string): seq[string] =
+  ## THE GENERATION GATE (see above): where the rule judges `chain`, the tree's
+  ## generation and every generation its root reads state the marker. A generation
+  ## the tree carries is read from the tree, any other from the store.
+  if not chainJudgedBySourceDisplay(treeDir, chain): return
+  var gen = ""
+  try: gen = parseJson(readFile(treeDir / "d" / chain / "current.json")){"generation"}.getStr
+  except CatchableError: discard
+  if gen.len == 0:
+    return @["the tree names no generation of " & chain & " in d/" & chain & "/current.json"]
+  proc summaryOf(g: string): tuple[found: bool, node: JsonNode] =
+    let rel = "d" / chain / "g" / g / "summary.json"
+    if fileExists(treeDir / rel):
+      try: return (true, parseJson(readFile(treeDir / rel)))
+      except CatchableError: return (true, nil)
+    let (data, outcome) = store.fetch(rel)
+    if outcome != foFound: return (false, nil)
+    try: (true, parseJson(data)) except CatchableError: (true, nil)
+  var root: JsonNode = nil
+  try: root = parseJson(readFile(treeDir / "d" / chain / "g" / gen / "root.json"))
+  except CatchableError:
+    result.add "d/" & chain & "/g/" & gen & "/root.json cannot be read from the tree"
+  var gens = @[gen]
+  for g in generationsReadByRoot(root, chain):
+    if g notin gens: gens.add g
+  for g in gens:
+    let (found, s) = summaryOf(g)
+    if not found or s == nil:
+      result.add "d/" & chain & "/g/" & g & "/summary.json cannot be read"
+    elif s.kind != JObject or s{"sourceDecision"}.getStr != SourceDecisionRule:
+      result.add "generation " & gen & " of " & chain &
+        (if g == gen: "" else: ", which reads generation " & g & ",") &
+        " is unmarked: d/" & chain & "/g/" & g & "/summary.json does not state " &
+        "sourceDecision \"" & SourceDecisionRule & "\""
+
 proc withdrawDroppedClasses*(store: ObjectStore, treeDir, chain: string): seq[string] =
   ## Write a withdrawal for every class whose pointer the store serves, that this
   ## tree does not write a pointer for (the generation does not judge it), and whose
@@ -1069,6 +1224,12 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
       ") cannot switch d/" & chain & "/current.json conditionally; refusing to " &
       "publish rather than switch it unconditionally")
   result.resumedFrom = readSyncState(store, chain)
+  # WHAT THE ORIGIN SHOWS AT SOURCE LEVEL BEFORE THIS PUBLISH WRITES ANYTHING, for
+  # the drop check before the switch: this cycle uploads its own pointers ahead of
+  # the switch, so "before" has to be read now.
+  let judgedChain = chainJudgedBySourceDisplay(treeDir, chain)
+  let shownBefore = (if judgedChain: servedShownClasses(store, chain)
+                     else: initOrderedTable[string, string]())
 
   # ── THE POINTER IS A COMPARE-AND-SET (Publishing-And-Caching §2.5) ────────
   #
@@ -1468,6 +1629,27 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   # (`supportsConditionalSwitch`).
   if currentKey.len > 0:
     let bytes = readFile(treeDir / currentKey)
+    # THE SERVED-TREE GATES, before the served-pointer check reads the ETag the
+    # switch compares against: the generation gate and the drop check (see
+    # `generationGateFindings`), over the store as this cycle has left it.
+    if judgedChain:
+      var gate = generationGateFindings(store, treeDir, chain)
+      var dropsDoc: JsonNode = nil
+      let dropsText = (if opts.dropsAllowList.len == 0: committedDropsJson
+                       else: (try: readFile(opts.dropsAllowList) except CatchableError: ""))
+      try: dropsDoc = parseJson(dropsText)
+      except CatchableError: dropsDoc = nil
+      let shape = dropsFindings(dropsDoc)
+      for w in shape: gate.add "the drops allow-list: " & w
+      let allowed = (if shape.len == 0: allowedDrops(dropsDoc) else: initHashSet[string]())
+      for d in droppedClassFindings(chain, shownBefore,
+                                    treeGenerationIsSynthetic(treeDir, chain),
+                                    storeReader(store), allowed):
+        gate.add d.where & ": " & d.what
+      if gate.len > 0:
+        raise newException(PublishError, "the served tree of chain '" & chain &
+          "' fails the deploy-time gate, so the chain is not switched: " &
+          gate.join("; "))
     let checked = checkServedPointers(store, treeDir, chain)
     if opts.pointerCas and checked.etag != casEtag:
       raise newException(PublishError, "pointer-cas: " & currentKey & " changed " &

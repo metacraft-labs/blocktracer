@@ -1206,9 +1206,16 @@ proc generate*(cfg: DemoConfig): int =
   # depend on which template rendered the page or on what the chain is called.
   # So both producers publish a provenance block and every page renders it: the
   # marker is on the page a reader is on, not on a marketing page elsewhere.
+  #
+  # AND IT STATES THE RULE ITS SOURCE POINTERS WERE WRITTEN UNDER
+  # (Static-Site-Architecture.md §2.1a): every class this full generation publishes
+  # gets its own pointer, and every trace is addressed by the decision read back from
+  # those pointers (`decisionFromPointers` above), which is the class-decision rule.
+  # A deploy refuses to switch a judged chain whose generation does not say so.
   cfg.writeJson(summaryRel, %*{"chain": chain, "generation": gen,
     "counters": {"blocks": blocks.len, "transactions": txs.len},
     "coverageMode": "selective", "stale": false,
+    "sourceDecision": SourceDecisionRule,
     "provenance": {
       "kind": "synthetic",
       "label": "Synthetic demo data",

@@ -1066,7 +1066,9 @@ suite "SEC-962 — the SDK shows a class's source only from its pointer and bund
                "provider": provider, "language": "noir",
                "sources": {"src/main.nr": {"content": "fn main() {}"}}, "debug": debug}
     if compiler != nil: b["compiler"] = compiler
-    let h = toLowerAscii($secureHash($b))
+    # The id is the sha1 of the bytes written, as every producer derives it: a reader
+    # admits a bundle only when they hash to it (SEC-962).
+    let h = toLowerAscii($secureHash(b.pretty & "\n"))
     writeJsonNl(dir / sourceBundlePath(JudgedChain, cls, h), b)
     if pointer:
       writeJsonNl(dir / sourceBundlePointerPath(JudgedChain, cls),
@@ -1086,6 +1088,15 @@ suite "SEC-962 — the SDK shows a class's source only from its pointer and bund
                                          judged = true, syntheticGeneration = false)
     ck r.origin == bsPointer
     ck fetchSourceBundle(store, r).outcome == boLoaded
+
+  test "a bundle whose bytes do not hash to the id its pointer names is not shown":
+    let id = publish(%*{"binding": "pinned-package", "pin": pin})
+    let path = dir / sourceBundlePath(JudgedChain, cls, id[5 .. ^1])
+    writeFile(path, readFile(path) & " ")
+    ck ("not to its sourceBundleId " & id) in classSourceWhyNot(store, JudgedChain, cls, false)
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, noManifest, false, cls,
+                                         judged = true, syntheticGeneration = false)
+    ck r.origin == bsNone
 
   test "an older bundle, which states no binding, is at the bytecode level":
     let id = publish(newJObject())
@@ -1183,4 +1194,4 @@ suite "SEC-962 — the SDK shows a class's source only from its pointer and bund
        @[(codeHash: cls, sourceBundleId: id)]
 
   test "assertion count":
-    check asserted == 3 + 3 + 1 + 2 + 1 + 3 + 1 + 4 + 3 * 5 + 5 * 4 + 2
+    check asserted == 3 + 3 + 1 + 2 + 1 + 3 + 1 + 4 + 3 * 5 + 5 * 4 + 2 + 2

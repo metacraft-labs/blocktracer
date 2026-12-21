@@ -22,6 +22,7 @@
 
 import std/[json, strutils, tables]
 import ../contract/sha256
+import std/sha1
 
 const sourceDisplayJson = staticRead("../../../tools/chain/source-display.json")
 
@@ -769,10 +770,11 @@ proc isSyntheticFixtureBundle*(bundle: JsonNode): bool =
 
 type
   PublishedRead* = proc (rel: string): tuple[found: bool, node: JsonNode,
-                                              error: string] {.closure.}
+                                              error: string, data: string] {.closure.}
     ## Reads one published object by its tree-relative path. `found` false means
     ## the tree does not hold it; `error` names an object that is there and
-    ## cannot be read.
+    ## cannot be read; `data` is the stored bytes, which a bundle is checked
+    ## against its id with (`bundleBytesWhyNot`).
 
   PointerKind* = enum
     pkAbsent     ## no pointer is published for the class
@@ -871,6 +873,29 @@ proc readSourcePointer*(pointer: JsonNode, chain, codeHash: string): SourcePoint
            " is " & expected & ", and `bundle` is " & pathNode.getStr)
   SourcePointer(kind: pkNames, sourceBundleId: id, bundle: expected)
 
+proc bundleBytesWhyNot*(sourceBundleId, data, at: string): string =
+  ## THE BUNDLE IS THE BYTES ITS ID NAMES (SEC-962): `""` when `data`, the bytes
+  ## stored at `at`, hash to `sourceBundleId` (`<algorithm>:<lowercase hex>`, with
+  ## `sha1` and `sha256` known), otherwise why not. A pointer names a bundle by its
+  ## id and its path; reading the path and trusting the id would let a bundle be
+  ## replaced at the path while every pointer and manifest still names the old id.
+  let c = sourceBundleId.find(':')
+  if c <= 0: return "the sourceBundleId '" & sourceBundleId & "' names no algorithm"
+  let alg = sourceBundleId[0 ..< c]
+  let want = sourceBundleId[c + 1 .. ^1]
+  let got =
+    case alg
+    of "sha1": toLowerAscii($secureHash(data))
+    of "sha256": sha256Hex(data)
+    else: ""
+  if got.len == 0:
+    return "the sourceBundleId '" & sourceBundleId & "' names an algorithm this " &
+      "reader cannot check ('" & alg & "')"
+  if got != want:
+    return "the bytes at " & at & " hash to " & alg & ":" & got & ", not to its " &
+      "sourceBundleId " & sourceBundleId
+  ""
+
 proc bundleWhyNot(bundle: JsonNode, codeHash: string, syntheticGeneration: bool): string =
   ## Where the rule judges the chain, why the bundle a valid pointer names may not be
   ## shown, or `""`. Only `admissionOf` asks.
@@ -911,6 +936,9 @@ proc admissionOf*(chain, codeHash: string, judged, syntheticGeneration: bool,
   if judged:
     let br = read(p.bundle)
     if br.found and br.error.len > 0: return Admission(error: br.error)
+    if br.found:
+      let bytesWhy = bundleBytesWhyNot(p.sourceBundleId, br.data, p.bundle)
+      if bytesWhy.len > 0: return Admission(why: bytesWhy)
     let why = bundleWhyNot((if br.found: br.node else: nil), codeHash,
                            syntheticGeneration)
     if why.len > 0: return Admission(why: why)
