@@ -307,14 +307,18 @@ arm("the repository's ci.yml MUTATED BACK to `eph-linux-x64` is REFUSED", () => 
   return f.every((x) => /RETIRED/.test(x.problems[0])) || "not every refusal cites the retirement";
 });
 
-arm("the deploy workflow's input default AS IT STANDS resolves to a servable set", () => {
-  const r = resolveInputDefault(deployNow, "runner");
-  if (!r.ok) return r.reason;
-  return checkLabelSet(r.labels).length === 0 || `refused: ${checkLabelSet(r.labels)}`;
+// The deploy workflow's job holds the Cloudflare credential, so its label set is a literal in the
+// file now, not the default of a caller-settable `runner` input (the `fromJSON(inputs.X)` arms above
+// keep that mechanism covered on synthetic files).
+arm("the deploy workflow's runs-on AS IT STANDS is a literal, servable set", () => {
+  const sites = extractRunsOn(deployNow, "deploy-cloudflare-pages.yml");
+  if (sites.length !== 1 || sites[0].kind !== "array") return `expected one literal array site, got ${JSON.stringify(sites)}`;
+  const f = checkSites(sites, new Map([["deploy-cloudflare-pages.yml", deployNow]]));
+  return f.length === 0 || `refused: ${JSON.stringify(f)}`;
 });
 
-arm("the deploy workflow MUTATED BACK to the bare-string default is REFUSED", () => {
-  const pre = deployNow.replace(/default: '\["self-hosted", "linux", "x64"\]'/, 'default: "eph-linux-x64"');
+arm("the deploy workflow MUTATED BACK to `eph-linux-x64` is REFUSED", () => {
+  const pre = deployNow.replace(/runs-on: \[self-hosted, linux, x64, ephemeral\]/, "runs-on: eph-linux-x64");
   if (pre === deployNow) return "the mutation changed nothing";
   const sites = extractRunsOn(pre, "d.yml");
   const f = checkSites(sites, new Map([["d.yml", pre]]));
