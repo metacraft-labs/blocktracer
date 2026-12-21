@@ -60,6 +60,7 @@
 import std/[json, os, parseopt]
 import blocktracer/chain/ingest
 import blocktracer/contract/container_encoding
+import blocktracer/publish/chain_host
 
 proc usage() =
   stderr.writeLine """usage:
@@ -86,6 +87,11 @@ proc usage() =
   every recorded one is withheld. Without it every such bundle is withheld."""
 
 proc main() =
+  # CHAIN DATA IS INGESTED BY LINUX BUILDS ONLY (SEC-962): the re-derivation's pinned
+  # releases and the capture runtime do not exist elsewhere; refuse, never ingest without.
+  when not chainDataHost:
+    stderr.writeLine chainDataRefusal("blocktracer-chain-ingest")
+    quit ExitChainDataUnsupported
   var
     snapshotDir = ""
     outDir = ""

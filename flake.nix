@@ -1152,19 +1152,40 @@
             # (`--rederive-releases`, the directory the follower exports as
             # AZTEC_PINNED_RELEASE_FETCHES), never from the registry: a release that set does
             # not hold is not re-derived, so the class is withdrawn. `node` runs the tool.
+            # LINUX ONLY: chain data is ingested and published by Linux builds, the only ones
+            # with the capture runtime and its release set. Elsewhere the ingest and the
+            # publisher refuse chain data (`publish/chain_host.nim`), so neither the tool nor
+            # the set is referenced and the closure holds no capture runtime.
             makeWrapper $out/bin/.blocktracer-chain-ingest-unwrapped $out/bin/blocktracer-chain-ingest \
-              --prefix PATH : ${pkgs.brotli}/bin:${followerNodejs}/bin \
+              --prefix PATH : ${pkgs.brotli}/bin${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux '':${followerNodejs}/bin \
               --add-flags "--rederive-tool ${chain.chainTools}/tools/chain/rederive-class.mjs" \
-              --add-flags "--rederive-releases ${chain.avmRuntime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES}"
+              --add-flags "--rederive-releases ${chain.avmRuntime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES}"''}
             install -m 0755 bin/static-export $out/bin/.static-export-unwrapped
             makeWrapper $out/bin/.static-export-unwrapped $out/bin/static-export \
               --set DESIGN_SYSTEM_SRC ${codetracer-design-system}
           '';
           # The ingest's re-derivation, checked in the sandbox (no network): the wrapper carries
           # both flags, and the packaged tool re-derives a class from the pinned-release set it
-          # names. Dropping either flag, the tool or the set turns the build red.
+          # names. Dropping either flag, the tool or the set turns the build red. On a build
+          # that is not Linux the check is the opposite one: both entry points refuse chain data.
           doInstallCheck = true;
-          installCheckPhase = ''
+          installCheckPhase = if !pkgs.stdenv.hostPlatform.isLinux then ''
+            runHook preInstallCheck
+            mkdir -p chain-tree/d/demo store
+            set +e
+            $out/bin/blocktracer-chain-ingest --snapshot chain-tree --out out > ingest.txt 2>&1
+            ingestRc=$?
+            $out/bin/blocktracer-publish --tree chain-tree --backend local --dest store > publish.txt 2>&1
+            publishRc=$?
+            set -e
+            # Explicit failures: a `[ … ] && …` list does not stop the phase under `set -e`.
+            test "$ingestRc" = 2 || { cat ingest.txt; echo "ingest exit $ingestRc, not a refusal"; exit 1; }
+            grep -q 'only by Linux builds' ingest.txt || { cat ingest.txt; exit 1; }
+            test "$publishRc" = 2 || { cat publish.txt; echo "publish exit $publishRc, not a refusal"; exit 1; }
+            grep -q 'only by Linux builds' publish.txt || { cat publish.txt; exit 1; }
+            test -z "$(ls -A store)" || { echo "the refusing publish wrote to the store"; exit 1; }
+            runHook postInstallCheck
+          '' else ''
             runHook preInstallCheck
             w=$out/bin/blocktracer-chain-ingest
             grep -qF -- '--rederive-tool ${chain.chainTools}/tools/chain/rederive-class.mjs' "$w"

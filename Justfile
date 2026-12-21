@@ -582,6 +582,7 @@ sec962-selftest:
     node tools/chain/check-served-trees-selftest.mjs
     node tools/chain/scratch-attestation-guard-selftest.mjs
     node tools/chain/publish-invocations-selftest.mjs
+    node tools/chain/chain-data-host-selftest.mjs
 
 # The replay-node declaration (Chain-Data-Ingestion §4.9): offline. Also a row of
 # `chain-selftest`; this recipe runs it alone.

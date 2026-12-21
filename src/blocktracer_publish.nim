@@ -58,6 +58,7 @@
 
 import std/[os, parseopt, strutils, posix]
 import blocktracer/publish/objectstore
+import blocktracer/publish/chain_host
 import blocktracer/publish/publisher
 import blocktracer/verify/publish_scan
 
@@ -221,6 +222,13 @@ proc main() =
   if forgetPart.len == 0 and (tree.len == 0 or not dirExists(tree)):
     stderr.writeLine "error: --tree must be an existing directory"
     usage(); quit 2
+
+  # CHAIN DATA IS PUBLISHED BY LINUX BUILDS ONLY (SEC-962): elsewhere the scan's and the
+  # re-derivation's inputs do not exist, so this refuses rather than publish without them.
+  when not chainDataHost:
+    if forgetPart.len == 0 and treeCarriesChainData(tree):
+      stderr.writeLine chainDataRefusal("blocktracer-publish")
+      quit ExitChainDataUnsupported
 
   var store: ObjectStore
   case backend

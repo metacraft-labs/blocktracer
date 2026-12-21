@@ -1816,6 +1816,8 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // Offline and node only, but registering it in `chain-selftest` is a workflow change;
     // until that lands, `just sec962-selftest` runs it.
     ['publish-invocations-selftest.mjs', 'tools/chain/publish-invocations-selftest.mjs'],
+    // The Linux-only rule for chain data builds both entry points with the decoder.
+    ['chain-data-host-selftest.mjs', 'tools/chain/chain-data-host-selftest.mjs'],
   ];
   const terms = [];
   for (const [file, re] of declared) {
