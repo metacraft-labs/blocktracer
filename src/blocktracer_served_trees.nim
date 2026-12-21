@@ -400,13 +400,16 @@ proc main(): int =
     "transaction " & tx & " is withheld by the generation the chain will serve (" &
       withheld & "), and an upstream path never excuses a withheld transaction's content"
 
-  proc excuseWhyNot(chain: string, manifest: JsonNode, names: seq[string]): string =
-    ## Whether the allow-list entries `names` excuse a finding in a container of the
-    ## trace whose manifest is `manifest`: `""` when they do, else why not.
+  proc excuseWhyNot(chain: string, manifest: JsonNode, names: seq[seq[string]]): string =
+    ## Whether the allow-list excuses a finding in a container of the trace whose
+    ## manifest is `manifest`: `""` when it does, else why not. `names` holds, per
+    ## excusable text of the finding, every entry that lists it.
     ## FAIL-CLOSED: the manifest names the container and states `chain` and `tx`; the
-    ## tx derives a key; the served facts at the path it derives parse; their
-    ## `native.replay` holds for every entry (`replayExcuseWhyNot`); and the current
-    ## decision withholds none of the entries' classes (`decisionAllowsExcuse`).
+    ## tx derives a key; the served facts at the path it derives parse; each text has
+    ## an entry whose class those facts resolve (`chooseExcusing`); their
+    ## `native.replay` holds for every chosen entry (`replayExcuseWhyNot`); and the
+    ## current decision withholds none of the chosen entries' classes
+    ## (`decisionAllowsExcuse`).
     if manifest == nil or manifest.kind != JObject:
       return "no manifest names this container"
     if manifest{"chain"}.getStr != chain or manifest{"tx"}.getStr.len == 0:
@@ -423,11 +426,8 @@ proc main(): int =
     let f = readJsonAt([holder], k.factsPath)
     if f == nil or f.kind != JObject:
       return k.factsPath & " does not parse as a JSON object"
-    var es: seq[UpstreamEntry]
-    for n in names:
-      let (found, e) = allow.entryNamed(n)
-      if not found: return "the allow-list has no entry " & n
-      es.add e
+    let (es, notChosen) = allow.chooseExcusing(f{"native"}{"replay"}, names)
+    if notChosen.len > 0: return k.factsPath & ": " & notChosen
     let why = replayExcuseWhyNot(f{"native"}{"replay"}, k.factsPath, es)
     if why.len > 0: return why
     let withheld = txWithheldWhy(chain, manifest{"tx"}.getStr, f)
@@ -442,7 +442,7 @@ proc main(): int =
     ## excusable one carries the entries that could excuse it.
     for sf in privatePathFindings(facts, privatePaths, allow):
       var v = %*{"check": "private-path", "member": sf.member, "what": sf.what}
-      if sf.excuse.len > 0: v["excuse"] = %sf.excuse
+      if sf.excuseGroups.len > 0: v["excuse"] = %sf.excuseGroups
       result.add v
 
   proc reportPrivate(chain, crel: string, v: JsonNode, manifest: JsonNode,
@@ -450,8 +450,14 @@ proc main(): int =
     ## One private-path verdict entry of the container `crel`: excused (counted) when
     ## its allow-list entries excuse it here (`excuseWhyNot`), else a finding.
     let what = v{"member"}.getStr & ": " & v{"what"}.getStr
-    var names: seq[string]
-    for n in v{"excuse"}.getElems: names.add n.getStr
+    var names: seq[seq[string]]
+    var listed: seq[string]
+    for g in v{"excuse"}.getElems:
+      var group: seq[string]
+      for n in g.getElems:
+        group.add n.getStr
+        if n.getStr notin listed: listed.add n.getStr
+      if group.len > 0: names.add group
     if names.len == 0:
       fail("private-path", chain, crel, what)
       return
@@ -460,7 +466,7 @@ proc main(): int =
       inc excused
       return
     fail("private-path", chain, crel, what & "; the allow-listed upstream path (" &
-      names.join(", ") & ") is not excused here: " & why)
+      listed.join(", ") & ") is not excused here: " & why)
 
   # ── EVERY CONTAINER OF A CHAIN THE SOURCE-DISPLAY RULE DOES NOT JUDGE (Source-
   # Resolution §4.4, "every served container is judged"). No class of such a chain is

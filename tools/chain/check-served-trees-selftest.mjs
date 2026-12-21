@@ -1085,12 +1085,12 @@ console.log('the upstream allow-list: the pinned release\'s own build paths, and
     && comment.includes('contractClassId') && comment.includes('native.replay.contractRungs[]'),
   'the allow-list says every change to it is reviewed, and names the served fields it rests on');
   ok(createHash('sha256').update(readFileSync(ALLOWLIST)).digest('hex')
-    === '7bdcb73fd84c77c022cb4660286c3d39dff2090a9bbf11e208869c79a9026a6f',
-  'the allow-list is the reviewed bytes (sha256 7bdcb73f…6a9f)');
+    === '6d0f36e60fcf19ba450cdf17570e287b51933f30102911b5068a935f3fb9237d',
+  'the allow-list is the reviewed bytes (sha256 6d0f36e6…237d)');
 }
-// THE LIST IS EXACTLY THE PINNED ARTIFACT'S ABSOLUTE file_map PATHS. The tarball comes
-// from $BT_PROTOCOL_CONTRACTS_53_TGZ (the flake's fixed-output fetch, which `nix develop`
-// exports) and nowhere else: no cache, no registry, so this proof never touches the
+// THE LIST IS EXACTLY THE PINNED ARTIFACT'S ABSOLUTE file_map PATHS, for every entry. Each
+// release's tarball comes from its variable (RELEASE_TGZ_VARS: the flake's fixed-output
+// fetch, which `nix develop` exports) and nowhere else: no cache, no registry, so this proof never touches the
 // network. Its sha512 must equal the integrity the list cites, so no unverified byte is
 // read. Without it this FAILS: the proof is never skipped.
 function tarMember(tar, want) {
@@ -1115,13 +1115,23 @@ function tarMember(tar, want) {
   }
   return null;
 }
+// Which variable names each cited release's tarball. The flake fetches each by a
+// fixed-output derivation and `nix develop` exports it; a release with no variable here
+// fails the proof rather than skipping it.
+const RELEASE_TGZ_VARS = {
+  // The older name is still read, second, so a caller that sets only it keeps working.
+  '@aztec/protocol-contracts@5.3.0-nightly.20260819': ['BT_PROTOCOL_CONTRACTS_53_TGZ', 'BT_UPSTREAM_ARTIFACT_TGZ'],
+  '@aztec-labs/protocol-contracts@6.0.0': ['BT_AZTEC_LABS_PROTOCOL_CONTRACTS_600_TGZ'],
+};
 async function pinnedTarball(entry) {
   const want = entry.release.integrity;
   const verify = (b) => `sha512-${createHash('sha512').update(b).digest('base64')}` === want;
-  // The older name is still read, second, so a caller that sets only it keeps working.
-  const name = ['BT_PROTOCOL_CONTRACTS_53_TGZ', 'BT_UPSTREAM_ARTIFACT_TGZ'].find((v) => process.env[v]);
+  const release = `${entry.release.package}@${entry.release.version}`;
+  const vars = RELEASE_TGZ_VARS[release];
+  if (!vars) throw new Error(`${entry.name}: no tarball variable is known for ${release}; add it to RELEASE_TGZ_VARS and the flake`);
+  const name = vars.find((v) => process.env[v]);
   if (!name) {
-    throw new Error('$BT_PROTOCOL_CONTRACTS_53_TGZ is not set: it names the pinned release '
+    throw new Error(`$${vars[0]} is not set: it names the pinned release `
       + 'tarball, which the flake fetches by a fixed-output derivation and `nix develop` '
       + 'exports. Run this selftest inside `nix develop`.');
   }
@@ -1282,8 +1292,8 @@ const UP_MUTANTS = [
       '    for t in texts:\n      let shape = (if allow.allowEntryFor(t.text).len > 0: "" else: privatePathShape(t.text, patterns))']],
     arms: ['an upstream path in a value', 'an upstream path in a call argument'] },
   { name: 'prefix matching restored',
-    edits: [[UP, '    if text in e.paths: return e.name',
-      '    if text.startsWith("/home/aztec-dev/aztec-packages/") or text.startsWith("/home/aztec-dev/nargo/"): return e.name']],
+    edits: [[UP, '    if text in e.paths: result.add e.name',
+      '    if text.startsWith("/home/aztec-dev/aztec-packages/") or text.startsWith("/home/aztec-dev/nargo/"): result.add e.name']],
     arms: Object.keys(ESCAPES).map((k) => `a path that ${k}, in the path table`) },
   { name: 'the served-facts condition dropped',
     edits: [[HS, 'let why = (if unkeyedWhy.len > 0: unkeyedWhy else: excuseWhyNot(chain, manifest, names))',
@@ -1304,6 +1314,65 @@ const UP_MUTANTS = [
     arms: ['the current decision withholds the pinned class'] },
 ];
 for (const m of UP_MUTANTS) await mutantLoses(m, UP_ARMS);
+
+// ── SHARED PATHS: two artifacts of one release, one path, either entry ─────────────
+// The 6.0.0 FeeJuice and ContractInstanceRegistry artifacts share build paths. A text
+// both entries list is excused by EITHER, in a container whose facts resolve THAT
+// entry's class; a text only an unresolved class's entry lists stays a finding.
+console.log('shared upstream paths: any listing entry whose class the facts resolve, and no other');
+const E600 = ALLOW.entries.filter((e) => e.release.package === '@aztec-labs/protocol-contracts' && e.release.version === '6.0.0');
+const FJ6 = E600.find((e) => e.artifact.endsWith('/FeeJuice.json'));
+const CIR6 = E600.find((e) => e.artifact.endsWith('/ContractInstanceRegistry.json'));
+assert.ok(FJ6 && CIR6, 'the allow-list lists the 6.0.0 FeeJuice and ContractInstanceRegistry artifacts');
+const SHARED = FJ6.paths.find((x) => CIR6.paths.includes(x) && x.includes('/noir-projects/'));
+const FJ6_ONLY = FJ6.paths.find((x) => !CIR6.paths.includes(x) && x.endsWith('/fee_juice_contract/src/main.nr'));
+const CIR6_ONLY = CIR6.paths.find((x) => !FJ6.paths.includes(x) && x.endsWith('/contract_instance_registry_contract/src/main.nr'));
+assert.ok(SHARED && FJ6_ONLY && CIR6_ONLY, 'the two 6.0.0 entries share a path and each lists one of its own');
+ok(ALLOW.entries.indexOf(FJ6) < ALLOW.entries.indexOf(CIR6),
+  'the FeeJuice entry comes first, so a first-match lookup would name it for the shared path');
+const S_ADDR = `0x${'0'.repeat(63)}2`;
+const s6Facts = (cls, origin) => ({ chain: CHAIN, codeEdges: [{ address: S_ADDR, codeHash: cls }], native: { replay: {
+  sourceLevel: false,
+  contractRungs: [{ address: S_ADDR, rung: 2, positioned: 4 }, { address: OTHER_ADDR, rung: 3, positioned: 0 }],
+  artifacts: [{ address: S_ADDR, contractClassId: cls, resolved: true, origin },
+    { address: OTHER_ADDR, contractClassId: OTHER_CLS, resolved: false, origin: null }] } } });
+const s6Served = (cls, origin, a, b) => (t) => {
+  generation(t.origin, '1');
+  generation(t.live, '1');
+  put(t.live, UP_FACTS, s6Facts(cls, origin));
+  admit(t.live, cls);
+  trace(t.live, upSpec({ paths: [{ path: OWN }, { path: a }, { path: 'std/cmp.nr' }, { path: b }],
+    body: [{ call: 0 }, { step: 0, line: 1 }, { call: 1, address: S_ADDR }, { step: 1, line: 3 }, { step: 3, line: 4 },
+      { return: true }, { return: true }] }));
+};
+const VIA_SECOND = s6Served(CIR6.class.contractClassId, CIR6.class.origin, SHARED, CIR6_ONLY);
+await passes('a path both 6.0.0 entries list, excused through the SECOND (its class resolved), beside that entry\'s own path',
+  VIA_SECOND, (r) => excusedOf(r) >= 2);
+await passes('the same shared path excused through the FIRST, in a FeeJuice transaction',
+  s6Served(FJ6.class.contractClassId, FJ6.class.origin, SHARED, FJ6_ONLY), (r) => excusedOf(r) >= 2);
+await arms([
+  { name: 'a path ONLY the FeeJuice entry lists, in a ContractInstanceRegistry transaction',
+    build: s6Served(CIR6.class.contractClassId, CIR6.class.origin, SHARED, FJ6_ONLY),
+    needle: `paths: path 3 is an allow-listed upstream path (pattern home-linux); the allow-listed upstream path (${FJ6.name}) ${NOT_EXCUSED}` },
+]);
+{
+  // A transaction whose facts resolve NEITHER class: every listed path is a finding.
+  const r = await run(scenario(s6Served(OTHER_CLS, 'npm:example-user-package@1.0.0 Example', SHARED, CIR6_ONLY)));
+  const notExcused = (r.text.match(/is an allow-listed upstream path \(pattern home-linux\); the allow-listed upstream path \([^)]*\) is not excused here/g) ?? []).length;
+  ok(r.code === 1 && notExcused === 2 && excusedOf(r) === 0,
+    'a transaction whose facts resolve neither 6.0.0 class: both listed paths FAIL, none is excused');
+}
+{
+  // MUTANT: only the FIRST listing entry is considered. The shared path then rests on
+  // the FeeJuice entry, whose class this ContractInstanceRegistry transaction does not
+  // resolve, so the control above goes red.
+  const bin = buildMutant('first listing entry only', [[UP, '    if text in e.paths: result.add e.name',
+    '    if text in e.paths and result.len == 0: result.add e.name']]);
+  const r = await run(scenario(VIA_SECOND), [], { helper: bin, cache: join(WORK, 'cache-mutant') });
+  ok(r.code === 1 && r.text.includes(`(${FJ6.name}) ${NOT_EXCUSED}`),
+    'mutation "first listing entry only": the shared path through the second entry is NOT excused (the control goes red)');
+  ok(sourcesDigest() === SOURCES_DIGEST, 'mutation "first listing entry only": the sources and data files are unchanged (sha256)');
+}
 
 // ── A withheld execution shows no source (S2, X3, X4, L1, N2, N3) ────────────────
 console.log('a transaction whose facts withhold its source shows none (SEC-962)');
@@ -2460,7 +2529,7 @@ console.log('the decoder\'s, the loader\'s and the key derivation\'s own contrac
     `-o:${join(WORK, 'tservedtrees')}`, join(REPO, 'tests', 'tservedtrees.nim')], { encoding: 'utf8', maxBuffer: 1 << 26 });
   if (r.status !== 0) console.log(r.stdout, r.stderr);
   const oks = (r.stdout.match(/\[OK\]/g) ?? []).length;
-  ok(r.status === 0 && oks === 21 && !/\[FAILED\]/.test(r.stdout), `tests/tservedtrees.nim: all ${oks} of 21 cases pass`);
+  ok(r.status === 0 && oks === 22 && !/\[FAILED\]/.test(r.stdout), `tests/tservedtrees.nim: all ${oks} of 22 cases pass`);
 }
 
 console.log(`\nassertion count: ${n}`);
@@ -2471,6 +2540,10 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // trees, the withheld execution, the trace and facts layout, the facts' strings,
   // and the Nim suite.
   + 28 + 76 + 84 + 34 + 23 + 1
+  // The two 6.0.0 entries' release proofs (four each), and the shared paths: the entry
+  // order, two controls, one arm, the neither-class case, and the first-match mutant's
+  // target found once, its control red, its sources unchanged.
+  + 8 + 8
   // A transaction its served txstate withholds: stated, and not stated; and the
   // withheld-objects lister (five arms and its mutant).
   + 2 + 6

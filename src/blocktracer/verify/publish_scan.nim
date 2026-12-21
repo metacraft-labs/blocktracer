@@ -264,16 +264,13 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
         fail(crel, "[withheld-debug-data] " & sf.member & ": " & sf.what)
     # Every text it carries, against the private-path patterns.
     for sf in privatePathFindings(cf, inputs.patterns, inputs.allow):
-      var excuse = sf.excuse.len > 0
+      var excuse = sf.excuseGroups.len > 0
       var whyNot = ""
       if excuse:
-        var es: seq[UpstreamEntry]
-        for n in sf.excuse:
-          let (ok, e) = inputs.allow.entryNamed(n)
-          if not ok:
-            whyNot = "the allow-list has no entry " & n
-            break
-          es.add e
+        # Per excusable text, any entry listing it whose class these facts resolve
+        # (`chooseExcusing`); every other condition holds for all chosen entries.
+        let (es, notChosen) = inputs.allow.chooseExcusing(facts{"native"}{"replay"}, sf.excuseGroups)
+        if notChosen.len > 0: whyNot = factsRel & ": " & notChosen
         if whyNot.len == 0: whyNot = replayExcuseWhyNot(facts{"native"}{"replay"}, factsRel, es)
         if whyNot.len == 0 and txWithheld.len > 0:
           whyNot = "transaction " & tx & " is withheld by the generation the chain will " &
