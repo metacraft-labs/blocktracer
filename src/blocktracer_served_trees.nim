@@ -102,7 +102,8 @@ import results
 import blocktracer/chain/[source_display, display_decision]
 import blocktracer/contract/[sha256, identifier_encoding, shards, container_encoding]
 import blocktracer/publish/[objectstore, publisher, encoding]
-import blocktracer/verify/[checker_version, container_scan, private_paths, upstream_paths, served_trace_rules]
+import blocktracer/verify/[checker_version, container_scan, private_paths, upstream_paths, served_trace_rules,
+                           served_facts_rules]
 
 const ProgressEvery = 50_000
 const UnchangedTraceFiles = ["positions.json", "calltrace.json", "instructions.json"]
@@ -350,21 +351,11 @@ proc main(): int =
   proc recorderOf(chain: string): string =
     let row = rowOf(chain)
     if row != nil and row.kind == JObject: row{"recorder"}{"id"}.getStr else: ""
-  proc keyOf(chain, tx: string): tuple[ok: bool, key, factsPath, why: string] =
+  proc keyOf(chain, tx: string): TxKey =
     ## Where the producers key one transaction id of `chain`: its key form and its
     ## facts path, or why it has none (a chain the registry lacks, an encoding the
     ## shared derivation refuses, an id that is not an id of its chain).
-    let row = rowOf(chain)
-    if row == nil:
-      return (false, "", "", "no client registry lists the chain, so its transaction encoding is unknown")
-    try:
-      let enc = parseChainIdentifierEncoding(row)
-      let refusal = identifierKeyRefusal(enc, KindTransaction, tx)
-      if refusal.len > 0: return (false, "", "", "the tx cannot be keyed: " & refusal)
-      let path = txFactsPath(chain, tx, enc)
-      (true, path.extractFilename.changeFileExt(""), path, "")
-    except CatchableError as e:
-      (false, "", "", e.msg)
+    txKeyOf(rowOf(chain), chain, tx)
   var judgedOf = initTable[string, bool]()
   var syntheticOf = initTable[string, bool]()
   proc judgedChain(chain: string): bool =
@@ -839,49 +830,18 @@ proc main(): int =
   # there. A trace that states neither, or whose tx cannot be keyed, would escape every
   # per-transaction judgement.
   proc traceManifestFindings() =
+    # The rule is `served_facts_rules.traceManifestFindings`, shared with the publisher.
     var dirs = initOrderedSet[string]()
     for d, _ in traceDirs: dirs.incl d
     for d in traceCtDirs: dirs.incl d
-    for d in dirs:
-      let at = d / "manifest.json"
-      var present = false
+    proc held(rel: string): bool =
       for r in roots:
-        if fileExists(r / at): present = true
-      if not present:
-        fail("trace-manifest", "", at, "is missing, so the trace is tied to no chain and transaction")
-        continue
-      let m = readJsonAt(roots, at)
-      if m == nil or m.kind != JObject:
-        fail("trace-manifest", "", at, "does not parse as a JSON object, so the trace is " &
-          "tied to no chain and transaction")
-        continue
-      var stated = true
-      for k in ["chain", "tx"]:
-        if m{k} == nil or m{k}.kind != JString or m{k}.getStr.len == 0:
-          fail("trace-manifest", m{"chain"}.getStr, at, "states no " & k &
-            ", so no served facts can be judged against the trace")
-          stated = false
-      let chain = m{"chain"}.getStr
-      let c = m{"container"}
-      if c == nil or c.kind != JObject:
-        fail("trace-manifest", chain, at, "names no container object")
-      else:
-        let cf = c{"file"}
-        let cfile = (if cf == nil: "trace.ct" elif cf.kind == JString: cf.getStr else: "")
-        if cfile.len == 0 or '/' in cfile or '\\' in cfile or cfile == "." or cfile == "..":
-          fail("trace-manifest", chain, at, "names a container outside its trace directory")
-        else:
-          var held = false
-          for r in roots:
-            if fileExists(r / d / cfile): held = true
-          if not held:
-            fail("trace-manifest", chain, at, "names the container " & cfile &
-              ", which the trace directory does not hold in either tree")
-      if not stated: continue
-      let k = keyOf(chain, m{"tx"}.getStr)
-      if not k.ok:
-        fail("trace-manifest", chain, at, "its chain and tx cannot be keyed (" & k.why &
-          "), so no served facts can be judged against the trace")
+        if fileExists(r / rel): return true
+      false
+    proc readAt(rel: string): JsonNode = readJsonAt(roots, rel)
+    for d in dirs:
+      for x in served_facts_rules.traceManifestFindings(d, held, readAt, keyOf):
+        fail("trace-manifest", x.chain, x.obj, x.what)
   traceManifestFindings()
 
   # ── EVERY FACTS OBJECT IS WHERE IT IS KEYED (`txFactsLayoutFindings`). A served
@@ -890,18 +850,10 @@ proc main(): int =
   # derived from the tx and the name its key form. One elsewhere is an object no
   # reader looks up, and one the per-transaction checks would key wrongly.
   proc txFactsLayoutFindings() =
+    # The rule is `served_facts_rules.txFactsLayoutFindings`, shared with the publisher.
     for rel, _ in factsFiles:
-      let parts = rel.split('/')
-      let chain = parts[1]
-      let k = keyOf(chain, parts[4].changeFileExt(""))
-      if not k.ok:
-        fail("tx-facts", chain, rel, "where it belongs cannot be derived: " & k.why)
-      elif k.factsPath != rel:
-        let want = k.factsPath.split('/')
-        fail("tx-facts", chain, rel,
-          (if want.len == 5 and want[4] != parts[4]: "is not named by the tx's key form (" & want[4] & ")"
-           else: "sits in shard " & parts[3] & ", and its tx derives shard " &
-             (if want.len == 5: want[3] else: k.factsPath)))
+      for x in served_facts_rules.txFactsLayoutFindings(rel, keyOf):
+        fail("tx-facts", x.chain, x.obj, x.what)
   txFactsLayoutFindings()
 
   # Every trace by the (chain, tx in key form) its manifest states, for the two
@@ -1035,44 +987,16 @@ proc main(): int =
   # the pattern and the field, never the text. Facts that do not parse are the
   # previous check's finding.
   proc factsPrivatePathFindings() =
+    # The rule is `served_facts_rules.factsPrivatePathFindings`, shared with the publisher.
     for rel, holder in factsFiles:
       let chain = rel.split('/')[1]
       let f = readJsonAt([holder], rel)
       if f == nil or f.kind != JObject: continue
-      let arts = f{"native"}{"replay"}{"artifacts"}
       # The facts' name is the transaction's key form (`txFactsPath`).
       let withheld = txWithheldWhy(chain, rel.extractFilename.changeFileExt(""), f)
-      proc excusing(i: int, text: string): bool =
-        if withheld.len > 0: return false
-        if arts == nil or arts.kind != JArray or i < 0 or i >= arts.len: return false
-        for e in allow.entries:
-          if text in e.paths and resolvesTo(arts[i], e) and
-             decisionAllowsExcuse(chain, e.contractClassId).len == 0:
-            return true
-        false
-      proc visit(n: JsonNode, at: string, under: int) =
-        proc judge(text, where: string) =
-          let shape = privatePathShape(text, privatePaths)
-          if shape.len == 0: return
-          if under >= 0 and excusing(under, text):
-            inc excused
-            return
-          fail("private-path", chain, rel, where & " holds a private-path-shaped text (" & shape & ")")
-        case n.kind
-        of JString: judge(n.getStr, (if at.len > 0: at else: "(the document)"))
-        of JObject:
-          for k, v in n:
-            let here = (if at.len > 0: at & "." & k else: k)
-            judge(k, "the key " & here)
-            var u = under
-            if here.startsWith("native.replay.artifacts[") and here.endsWith("].sources"):
-              let inner = here["native.replay.artifacts[".len ..< here.len - "].sources".len]
-              if inner.len > 0 and inner.allCharsInSet(Digits): u = parseInt(inner)
-            visit(v, here, u)
-        of JArray:
-          for i, v in n.getElems: visit(v, at & "[" & $i & "]", under)
-        else: discard
-      visit(f, "", -1)
+      for x in served_facts_rules.factsPrivatePathFindings(rel, f, privatePaths, allow, withheld,
+                                                          decisionAllowsExcuse, excused):
+        fail("private-path", x.chain, x.obj, x.what)
   factsPrivatePathFindings()
 
   stats["excused"] = %excused

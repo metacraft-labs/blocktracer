@@ -971,6 +971,7 @@ const passes = async (what, build, check = () => true) => {
 const excusedOf = (r) => Number((/(\d+) upstream path finding\(s\) excused/.exec(r.text) ?? [0, -1])[1]);
 const HS = 'src/blocktracer_served_trees.nim';
 const STR = 'src/blocktracer/verify/served_trace_rules.nim';
+const SFR = 'src/blocktracer/verify/served_facts_rules.nim';
 const CS = 'src/blocktracer/verify/container_scan.nim';
 const UP = 'src/blocktracer/verify/upstream_paths.nim';
 
@@ -1481,13 +1482,13 @@ await arms(L_ARMS);
 await mutantLoses({ name: 'trace manifests not judged', edits: [[HS, '  traceManifestFindings()\n', '  discard\n']],
   arms: ['a trace manifest that states no tx', 'a trace directory with no manifest', 'a trace manifest that names no container',
     'a trace manifest whose tx is malformed'] }, L_ARMS);
-await mutantLoses({ name: 'trace keys not required', edits: [[HS,
-  '      if not k.ok:\n        fail("trace-manifest", chain, at, "its chain and tx cannot be keyed (" & k.why &',
-  '      if false:\n        fail("trace-manifest", chain, at, "its chain and tx cannot be keyed (" & k.why &']],
+await mutantLoses({ name: 'trace keys not required', edits: [[SFR,
+  '  if not k.ok:\n    result.add (chain, at, "its chain and tx cannot be keyed (" & k.why &',
+  '  if false:\n    result.add (chain, at, "its chain and tx cannot be keyed (" & k.why &']],
 arms: ['a trace manifest whose tx is malformed', 'a trace manifest naming a chain no registry lists',
   'a trace manifest whose tx holds a path separator'] }, L_ARMS);
-await mutantLoses({ name: 'a missing named container not required', edits: [[HS,
-  '          if not held:\n            fail("trace-manifest"', '          if false:\n            fail("trace-manifest"']],
+await mutantLoses({ name: 'a missing named container not required', edits: [[SFR,
+  '    elif not held(dir / cfile):\n', '    elif false:\n']],
 arms: ['a trace manifest naming a container its directory lacks', 'a trace manifest whose trace.ct is gone from the LIVE copy',
   'a trace manifest of another, unregistered chain naming a container its directory lacks'] }, L_ARMS);
 await mutantLoses({ name: 'facts layout not judged', edits: [[HS, '  txFactsLayoutFindings()\n', '  discard\n']],
@@ -1529,8 +1530,8 @@ await arms(F_ARMS);
 }
 await mutantLoses({ name: 'facts not judged', edits: [[HS, '  factsPrivatePathFindings()\n', '  discard\n']],
   arms: F_ARMS.map((a) => a.name) }, F_ARMS);
-await mutantLoses({ name: 'the facts excuse not confined to sources', edits: [[HS,
-  '          if under >= 0 and excusing(under, text):', '          if excusing(max(under, 0), text):']],
+await mutantLoses({ name: 'the facts excuse not confined to sources', edits: [[SFR,
+  '      if under >= 0 and excusing(under, text):', '      if excusing(max(under, 0), text):']],
 arms: ['a listed path outside sources'] }, F_ARMS);
 await mutantLoses({ name: 'the current decision not consulted for the facts', edits: [[HS, '    if a.admitted: return ""', '    if true: return ""']],
   arms: ['a listed path in the pinned class\'s sources while the decision withholds it'] }, F_ARMS);
@@ -2114,6 +2115,53 @@ console.log('the publisher scans the containers it serves in process, with no ve
     }
   }
 
+  // ── THE MANIFESTS AND FACTS THE RUN SERVES, BY THE SERVED-TREE CHECK'S RULES ─────
+  // The publisher's scan runs the served-tree check's trace-manifest, facts-layout and
+  // facts private-path rules itself (`verify/served_facts_rules`, shared by both). Each
+  // arm plants one object only those rules judge, beside a clean container.
+  {
+    const D2 = `t/ee/ff/eeff${hex('side-trace', 22)}`;
+    const FACTS_AT = `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`;
+    const ruleArms = [
+      ['a trace manifest naming a container its directory lacks', (t) => put(t.site, `${D2}/manifest.json`,
+        { schema: 1, chain: CHAIN, tx: TX, sourceBundles: {}, container: { file: 'missing.ct' } }),
+      `${D2}/manifest.json: [trace-manifest] names the container missing.ct, which the trace directory does not hold`],
+      ['transaction facts in the wrong shard', (t) => put(t.site, `d/${CHAIN}/tx/0000/${TX}.json`, { chain: CHAIN, codeEdges: [] }),
+        `d/${CHAIN}/tx/0000/${TX}.json: [tx-facts] sits in shard 0000, and its tx derives shard ${TX.slice(2, 6)}`],
+      ['a host path in a served facts field', (t) => {
+        rmSync(join(t.live, FACTS_AT));
+        put(t.site, FACTS_AT, { chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }], note: '/home/example-user/project/x.nr' });
+      }, `${FACTS_AT}: [private-path] note holds a private-path-shaped text`],
+    ];
+    const planted = (plant) => {
+      const t = rebuild(bytecodeOnly);
+      plant(t);
+      return t;
+    };
+    for (const [what, plant, needle] of ruleArms) {
+      const t = planted(plant);
+      const r = bare(t);
+      ok(r.status !== 0 && r.stderr.includes('the container scan has not passed') && r.stderr.includes(needle)
+         && servedGen(t.live) === '1',
+        `${what}: the publisher's own scan refuses it, by the served-tree check's rule`, r.stderr);
+    }
+    const RULE_MUTANTS = [
+      ['trace manifests not judged by the publisher',
+        '    for x in served_facts_rules.traceManifestFindings(d, held, readAt, keyOf):\n'],
+      ['facts layout not judged by the publisher', '    for x in served_facts_rules.txFactsLayoutFindings(k, keyOf):\n'],
+      ['facts strings not judged by the publisher',
+        '    for x in served_facts_rules.factsPrivatePathFindings(k, f, inputs.patterns, inputs.allow,\n'
+        + '                                                        withheld, allowsExcuse, excused):\n'],
+    ];
+    RULE_MUTANTS.forEach(([name, from], i) => {
+      const bin = mutantPublisher(name, 'src/blocktracer/verify/publish_scan.nim', from, '    for x in newSeq[FactsFinding]():\n');
+      const t = planted(ruleArms[i][1]);
+      const r = bare(t, bin);
+      ok(r.status === 0 && servedGen(t.live) === '2',
+        `MUTANT (${name}): ${ruleArms[i][0]} is published (the arm goes red)`, r.stderr);
+    });
+  }
+
   // ── --recover-own-lease RUNS ONLY AFTER THE SCAN HAS PASSED ─────────────────────
   // Deleting a lease is a write, so a run the scan refuses must not delete even the
   // writer's own dead lease. The lease here is provably the writer's and dead (same unit
@@ -2366,6 +2414,9 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   + 7
   // --recover-own-lease and --break-stale-leases after the scan only: for each, the
   // refused run, its control and the mutant.
+  + 3 + 3
+  // The publisher's own trace-manifest, facts-layout and facts private-path rules: three
+  // arms, and a mutant each.
   + 3 + 3);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

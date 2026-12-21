@@ -42,7 +42,7 @@ import results
 import ../chain/[source_display, display_decision]
 import ../contract/[identifier_encoding, sha256, shards]
 import ../publish/[objectstore, publisher]
-import ./[container_scan, private_paths, served_trace_rules, upstream_paths]
+import ./[container_scan, private_paths, served_facts_rules, served_trace_rules, upstream_paths]
 
 const committedPatterns = staticRead("../../../tools/chain/private-path-patterns.json")
 const committedAllowlist = staticRead("../../../tools/chain/private-path-allowlist.json")
@@ -377,6 +377,60 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
         finding(x.obj, "[executed-class] " & x.what)
       for x in executedClassPointerFindings(chain, factsRel, facts, w, served):
         finding(x.obj, "[executed-class] " & x.what)
+
+  # ── THE MANIFESTS AND FACTS OBJECTS THE RUN SERVES, by the served-tree check's own
+  # rules (`verify/served_facts_rules`), over the origin as this publish leaves it ─────
+  #
+  # Every trace directory the run writes into is tied to a chain and a tx and names a
+  # container it holds (`traceManifestFindings`); every transaction-facts object the run
+  # serves sits where its tx is keyed (`txFactsLayoutFindings`), parses, and carries no
+  # private-path-shaped string outside an allow-listed upstream path its resolved,
+  # admitted class names, in a transaction the served generation does not withhold
+  # (`factsPrivatePathFindings`).
+  let keyOf = proc (chain, tx: string): TxKey = txKeyOf(rowOf(chain), chain, tx)
+  proc held(rel: string): bool = v.fetchRel(rel).found
+  proc readAt(rel: string): JsonNode = v.jsonAt(rel)
+  var traceDirs = initOrderedSet[string]()
+  for k in servedKeys:
+    if k.startsWith("t/") and (k.endsWith("/manifest.json") or k.endsWith("/trace.ct")):
+      traceDirs.incl k.parentDir
+  for d in traceDirs:
+    for x in served_facts_rules.traceManifestFindings(d, held, readAt, keyOf):
+      finding(x.obj, "[trace-manifest] " & x.what)
+  var syntheticOf = initTable[string, bool]()
+  proc syntheticChain(chain: string): bool =
+    if chain notin syntheticOf:
+      var s = false
+      let cur = v.jsonAt("d" / chain / "current.json")
+      if cur != nil:
+        let sm = v.jsonAt("d" / chain / "g" / cur{"generation"}.getStr / "summary.json")
+        s = sm != nil and sm{"provenance"}{"kind"}.getStr == "synthetic"
+      syntheticOf[chain] = s
+    syntheticOf[chain]
+  let allowsExcuse = proc (chain, cls: string): string =
+    decisionWithholds(chain, cls, chainJudgedBySourceDisplay(treeDir, chain), syntheticChain(chain))
+  var excused = 0
+  for k in servedKeys:
+    if not isTxFactsKey(k): continue
+    for x in served_facts_rules.txFactsLayoutFindings(k, keyOf):
+      finding(x.obj, "[tx-facts] " & x.what)
+    let f = v.jsonAt(k)
+    if f == nil or f.kind != JObject:
+      finding(k, "[tx-facts] does not parse as a JSON object, so what it serves cannot be judged")
+      continue
+    let chain = k.split('/')[1]
+    let tx = k.extractFilename.changeFileExt("")
+    var withheld = ""
+    let row = rowOf(chain)
+    if row != nil and chainJudgedBySourceDisplay(treeDir, chain):
+      try:
+        withheld = servedSourceWithheld(read, chain, tx, f{"order"}{"height"}.getInt(-1),
+                                        parseChainIdentifierEncoding(row))
+      except CatchableError as e:
+        withheld = "the chain's identifier encoding cannot be read: " & e.msg
+    for x in served_facts_rules.factsPrivatePathFindings(k, f, inputs.patterns, inputs.allow,
+                                                        withheld, allowsExcuse, excused):
+      finding(x.obj, "[private-path] " & x.what)
 
 proc publishContainerScanner*(inputs: PublishScanInputs): ContainerScanner =
   ## The scanner `blocktracer-publish` hands `publisher.publishChain`
