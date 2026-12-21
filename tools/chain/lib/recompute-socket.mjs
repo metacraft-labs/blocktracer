@@ -12,7 +12,7 @@ import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 // Characters a terminal acts on rather than shows: every C0 control, DEL, every C1 control, and the
 // bidirectional controls (U+061C, U+200E/F, U+202A-202E, U+2066-2069, see Unicode UAX #9,
 // https://www.unicode.org/reports/tr9/), plus the backslash, so that an escape cannot be typed.
-const UNPRINTABLE = /[\\\x00-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]/gu;
+const UNPRINTABLE = /[\\\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 /**
  * `text` with every character a terminal would act on shown instead: `\xNN` up to U+00FF,
