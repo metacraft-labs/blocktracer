@@ -2162,6 +2162,57 @@ console.log('the publisher scans the containers it serves in process, with no ve
     });
   }
 
+  // ── THE SAME SCAN OVER A WHOLE BUILT SITE (blocktracer-scan-site) ────────────────
+  // A deploy that uploads a built site as a whole runs no publish, so
+  // `src/blocktracer_scan_site.nim` runs the publisher's scan over every key of the site,
+  // with an empty store (the site is the whole origin). Its arms: a clean site passes; a
+  // withheld class's debug data, and a host path in a facts object, each fail by name;
+  // an option naming a scan input is refused. The mutant reads the site's containers only,
+  // so the facts arm passes.
+  {
+    const buildScanSite = (root, out) => {
+      const r = spawnSync('nim', ['c', '--hints:off', '--warnings:off', ...nimPaths, `-p:${join(root, 'src')}`,
+        `--nimcache:${out}.nimcache`, `-o:${out}`, join(root, 'src', 'blocktracer_scan_site.nim')],
+      { cwd: root, encoding: 'utf8', maxBuffer: 1 << 26 });
+      if (r.status !== 0) console.log(r.stdout, r.stderr);
+      assert.equal(r.status, 0, `blocktracer-scan-site builds from ${root}`);
+      return out;
+    };
+    const scanBin = buildScanSite(REPO, join(WORK, 'scan-site'));
+    const FACTS_AT = `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`;
+    const wholeSite = (spec, plant = () => {}) => scenario((t) => {
+      generation(t.site, '2');
+      txObject(t.site);
+      withdraw(t.site);
+      trace(t.site, spec);
+      plant(t);
+    }).site;
+    const hostFacts = (t) => put(t.site, FACTS_AT,
+      { chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }], note: '/home/example-user/project/x.nr' });
+    const scanOf = (site, bin = scanBin, extra = []) => spawnSync(bin, ['--tree', site, ...extra], { encoding: 'utf8' });
+    const c = scanOf(wholeSite(bytecodeOnly));
+    ok(c.status === 0 && c.stdout.includes('site scan passed: 1 container(s)'),
+      'blocktracer-scan-site: CONTROL: a clean site passes', `${c.stdout}\n${c.stderr}`);
+    const d = scanOf(wholeSite(withDebug()));
+    ok(d.status === 1 && d.stderr.includes(`${TRACE}/trace.ct: [withheld-debug-data]`),
+      'blocktracer-scan-site: a withheld class\'s debug data in a container fails, by name', d.stderr);
+    const f = scanOf(wholeSite(bytecodeOnly, hostFacts));
+    ok(f.status === 1 && f.stderr.includes(`${FACTS_AT}: [private-path] note holds a private-path-shaped text`),
+      'blocktracer-scan-site: a host path in a facts object fails, by name', f.stderr);
+    const o = scanOf(wholeSite(bytecodeOnly), scanBin, ['--private-path-patterns', 'x.json']);
+    ok(o.status === 2, 'blocktracer-scan-site: an option naming a scan input is refused (exit 2)', o.stderr);
+    const root = join(WORK, 'scan-site-mutant');
+    cpSync(join(REPO, 'src'), join(root, 'src'), { recursive: true });
+    cpSync(HERE, join(root, 'tools', 'chain'), { recursive: true, filter: (q) => !q.startsWith(join(HERE, 'fixtures')) });
+    const target = join(root, 'src', 'blocktracer_scan_site.nim');
+    const before = readFileSync(target, 'utf8');
+    const from = '    result.add f.replace(\'\\\\\', \'/\')\n';
+    assert.equal(before.split(from).length, 2, 'the scan-site mutation has one target');
+    writeFileSync(target, before.replace(from, '    if f.endsWith(".ct"): result.add f.replace(\'\\\\\', \'/\')\n'));
+    const m = scanOf(wholeSite(bytecodeOnly, hostFacts), buildScanSite(root, join(root, 'scan-site')));
+    ok(m.status === 0, 'MUTANT (blocktracer-scan-site reads the containers only): the host path in the facts passes (the arm goes red)', m.stderr);
+  }
+
   // ── --recover-own-lease RUNS ONLY AFTER THE SCAN HAS PASSED ─────────────────────
   // Deleting a lease is a write, so a run the scan refuses must not delete even the
   // writer's own dead lease. The lease here is provably the writer's and dead (same unit
@@ -2417,6 +2468,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   + 3 + 3
   // The publisher's own trace-manifest, facts-layout and facts private-path rules: three
   // arms, and a mutant each.
-  + 3 + 3);
+  + 3 + 3
+  // blocktracer-scan-site: its control, three refusals, and its mutant.
+  + 5);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');
