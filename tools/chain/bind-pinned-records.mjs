@@ -44,6 +44,7 @@ import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bundleDebugDigestOf, rederiveFromRelease } from './lib/release-rederive.mjs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SOURCE_DISPLAY = join(HERE, 'source-display.json');
@@ -178,12 +179,16 @@ export async function main(argv, log = (m) => console.error(m)) {
       for (const [p] of changed) log(`bind-pinned-records: ${p} would change`);
       return changed.length ? 1 : 0;
     }
+    // §4.9, the write-time gate every snapshot writer runs: the provenance it writes back
+    // must be publishable (this tool never changes it, and refuses one that is not).
+    assertPublishableProvenance(out.snapshot, 'tools/chain/bind-pinned-records.mjs');
     for (const [p, , text] of changed) writeWhole(p, text);
     log(`bind-pinned-records: ${txHash} ${address}: bound to the pinned release, digest ${expectDigest}`
       + ` (${changed.length} file(s) written)`);
     return 0;
   } catch (e) {
     if (e instanceof Refused) { log(`bind-pinned-records: REFUSED: ${e.message}`); return 1; }
+    if (e?.name === 'ProvenanceNotPublishable') { log(`bind-pinned-records: REFUSED: ${e.message}`); return 1; }
     throw e;
   }
 }

@@ -10,7 +10,8 @@
 //
 // Refusals, each with nothing written: a different expected digest; a bundle whose source
 // text differs from the release by one character; a release the source-display list does not
-// name; a record carrying a binding refusal; a tarball that is not the pinned one (integrity).
+// name; a record carrying a binding refusal; a tarball that is not the pinned one (integrity);
+// a snapshot whose provenance is not publishable (the write-time gate every snapshot writer runs).
 //
 // Mutant: the tool with its expected-digest comparison removed writes the copy under a wrong
 // `--expect-digest` (the arm goes red).
@@ -115,6 +116,9 @@ try {
     refuses('binding-refusal', (d) => rewrite(join(d, srcRel), (s) => {
       s.bundles.find((x) => x.address === b.address).bindingRefusal = 'debug-conflict';
     }), (d) => args(d), 'a record carrying a binding refusal', /binding refusal/);
+    refuses('unpublishable-provenance', (d) => rewrite(join(d, 'snapshot.json'), (sn) => {
+      sn.provenance.replayNode = 'http://10.0.0.5:8080/rpc';
+    }), (d) => args(d), 'a snapshot whose provenance names a node (the §4.9 write-time gate)', /not publishable/);
     refuses('foreign-tarball', (d) => writeFileSync(join(d, 'other.tgz'), Buffer.from('not the release')),
       (d) => [...args(d).slice(0, 7), join(d, 'other.tgz'), '--expect-digest', b.digest],
       'a tarball that does not match the pin\'s integrity', /integrity/);
@@ -139,5 +143,5 @@ try {
   rmSync(work, { recursive: true, force: true });
 }
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 1 + BOUND.length * 10);
+assert.equal(n, 1 + BOUND.length * 11);
 console.log('PASS');
