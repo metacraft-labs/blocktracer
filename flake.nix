@@ -1120,6 +1120,12 @@
           version = "0";
           src = ./.;
           nativeBuildInputs = [ pkgs.nim pkgs.makeWrapper ];
+          # The shared container decoder (SEC-962): the publisher scans every container it
+          # serves in process with the pinned trace-format library, which links libzstd
+          # (config.nims reads the two variables). The ingest is built under the same path.
+          buildInputs = [ pkgs.zstd ];
+          CT_TRACE_FORMAT_NIM_SRC = codetracer-trace-format-nim;
+          CT_NIM_EXTRA_PATHS = builtins.concatStringsSep ":" [ nim-stew nim-results nim-unittest2 ];
           ISONIM_SRC = isonim;
           NIM_EVERYWHERE_SRC = nim-everywhere;
           ISONIM_TUI_SRC = isonim-tui;
@@ -1328,6 +1334,11 @@
           # it this derivation fails loudly rather than publishing raw bytes
           # with no `Content-Encoding`.
           nativeBuildInputs = [ pkgs.nim pkgs.bash pkgs.brotli ];
+          # The pinned trace-format library on the Nim path of the static export, which
+          # compiles the ingest, as `site-publisher` has it (SEC-962).
+          buildInputs = [ pkgs.zstd ];
+          CT_TRACE_FORMAT_NIM_SRC = codetracer-trace-format-nim;
+          CT_NIM_EXTRA_PATHS = builtins.concatStringsSep ":" [ nim-stew nim-results nim-unittest2 ];
           CODETRACER_SRC = codetracer;
           CODETRACER_REF = codetracerPin.rev;
           ISONIM_SRC = isonim;

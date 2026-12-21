@@ -1511,6 +1511,79 @@ console.log('the publish switches only behind this check\'s verdict for exactly 
      'a check refused for a missing pattern file leaves no verdict (an earlier one is removed), and the publish is refused');
 }
 
+// ── The publisher runs the container scan itself (Static-Site-Architecture §2.1a) ──
+// `blocktracer-publish` scans every container it serves IN PROCESS
+// (`verify/publish_scan`) before the switch, with no verdict file at all: a clean
+// generation switches, and a private-path value, a withheld class's debug data or an
+// undecodable container refuses it. Two mutants of the publisher, built from a copy of
+// the sources in this run's scratch directory, show the arms depend on the scan: one
+// that skips the in-process scan lets the withheld debug data through, and one whose CLI
+// sets no scanner refuses even the clean generation for want of a verdict.
+console.log('the publisher scans the containers it serves in process, with no verdict file (SEC-962)');
+{
+  const pubBin = join(WORK, 'blocktracer-publish');
+  const servedGen = (live) => JSON.parse(readFileSync(join(live, `d/${CHAIN}/current.json`), 'utf8')).generation;
+  const rebuild = (spec, gen = '2') => scenario((t) => {
+    generation(t.live, '1');
+    txObject(t.live);
+    withdraw(t.live);
+    generation(t.site, gen);
+    trace(t.site, spec);
+  });
+  const bare = (t, bin = pubBin) => spawnSync(bin, ['--tree', t.site, '--backend', 'local', '--dest', t.live,
+    '--chain', CHAIN, '--no-lease', '--quiet'], { encoding: 'utf8' });
+  const PRIVATE = '/home/example-user/project/src/x.nr';
+  const dirtySpecs = [
+    ['a private-path value', { ...bytecodeOnly,
+      body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values: [{ name: 'opcode', value: { string: PRIVATE } }] } : b)) },
+    '[private-path]'],
+    ['a withheld class\'s debug data', withDebug(), '[withheld-debug-data]'],
+    ['an undecodable container', { ...withDebug(), truncate: 300 }, 'undecodable'],
+  ];
+  const clean = rebuild(bytecodeOnly);
+  const c = bare(clean);
+  if (c.status !== 0) console.log(c.stdout, c.stderr);
+  ok(c.status === 0 && servedGen(clean.live) === '2',
+    'CONTROL: with no verdict file, the in-process scan passes a clean generation and the chain switches');
+  for (const [what, spec, needle] of dirtySpecs) {
+    const t = rebuild(spec);
+    const r = bare(t);
+    ok(r.status !== 0 && r.stderr.includes('the container scan has not passed for generation 2')
+       && r.stderr.includes(needle) && servedGen(t.live) === '1',
+       `${what} in a served container: the publish is refused by its own scan, naming it; generation 1 stays served`);
+  }
+  // The mutants, built from a copy of the sources (the decoder's paths from the dev shell).
+  const lib = process.env.CT_TRACE_FORMAT_NIM_SRC;
+  const nimPaths = [`-p:${lib}/src`, ...(process.env.CT_NIM_EXTRA_PATHS ?? '').split(':').filter(Boolean).map((q) => `-p:${q}`)];
+  const mutantPublisher = (name, file, from, to) => {
+    const root = join(WORK, `publisher-${name}`);
+    cpSync(join(REPO, 'src'), join(root, 'src'), { recursive: true });
+    cpSync(HERE, join(root, 'tools', 'chain'), { recursive: true, filter: (q) => !q.startsWith(join(HERE, 'fixtures')) });
+    const target = join(root, file);
+    const before = readFileSync(target, 'utf8');
+    assert.equal(before.split(from).length, 2, `the mutation "${name}" has one target in ${file}`);
+    writeFileSync(target, before.replace(from, to));
+    const bin = join(root, 'blocktracer-publish');
+    const r = spawnSync('nim', ['c', '--hints:off', '--warnings:off', ...nimPaths, `-p:${join(root, 'src')}`,
+      `--nimcache:${join(root, 'nimcache')}`, `-o:${bin}`, join(root, 'src', 'blocktracer_publish.nim')],
+    { encoding: 'utf8', maxBuffer: 1 << 26 });
+    if (r.status !== 0) console.log(r.stdout, r.stderr);
+    assert.equal(r.status, 0, `the mutant "${name}" builds`);
+    return bin;
+  };
+  const skipped = mutantPublisher('scan skipped', 'src/blocktracer/publish/publisher.nim',
+    '      scan = opts.containerScanner(store, treeDir, servedContainers)\n', '      scan = @[]\n');
+  const leak = rebuild(withDebug());
+  const m1 = bare(leak, skipped);
+  ok(m1.status === 0 && servedGen(leak.live) === '2',
+    'MUTANT (the in-process scan skipped): the withheld debug data is published and the chain switches (the arm goes red)');
+  const unset = mutantPublisher('no scanner', 'src/blocktracer_publish.nim',
+    '  opts.containerScanner = publishContainerScanner(', '  discard (');
+  const m2 = bare(rebuild(bytecodeOnly), unset);
+  ok(m2.status !== 0 && m2.stderr.includes('no container-scan verdict was given'),
+    'MUTANT (the CLI sets no scanner): even the clean generation is refused for want of a verdict (the control goes red)');
+}
+
 // ── Every caller publishes through the scan (tools/chain/scanned-publish.mjs) ─────
 // The followers (`eth-ingest-range.mjs`, `ingest-range.mjs`), the proofs, go-live.sh and
 // the `publish` recipe run the publisher through scanned-publish.mjs, which scans exactly
@@ -1618,25 +1691,31 @@ console.log('every caller publishes through the container scan of the tree it pu
   ok(f2.status !== 0 && f2.stderr.includes('[withheld-debug-data]') && servedGen(fDirty.live) === '1',
      'the follower refuses to publish a tree whose scan fails; generation 1 stays served');
 
-  // THE MUTATION: scanned-publish.mjs with the verdict NOT passed to the publisher. The
-  // copy lives in this run's scratch directory and imports the committed modules by path.
+  // THE MUTATION: scanned-publish.mjs with the verdict NOT passed to the publisher and its
+  // own check's outcome ignored. The copy lives in this run's scratch directory and imports
+  // the committed modules by path. Since the publisher scans every container it serves
+  // itself (`verify/publish_scan`), the wrapper's verdict is a second gate, not the only
+  // one: a clean tree still publishes, and the follower over a tree carrying a withheld
+  // class's debug data is still refused, now by the publisher's own scan.
   const absImports = (src) => src.replace(/from '\.\/(.+?)'/g, (_, m) => `from '${join(HERE, m)}'`);
   const mutSP = join(WORK, 'scanned-publish-mutant.mjs');
   const spSrc = readFileSync(SP, 'utf8');
-  const dropped = spSrc.replace("[...publishArgv, '--container-scan-verdict', verdictOut]", 'publishArgv');
+  const dropped = spSrc.replace("[...publishArgv, '--container-scan-verdict', verdictOut]", 'publishArgv')
+    .replace('const code = await check(s.args);', 'await check(s.args); const code = 0;');
   assert.notEqual(dropped, spSrc, 'the mutation applies');
   writeFileSync(mutSP, absImports(dropped));
-  const mut1 = wrapped(rebuild(bytecodeOnly), { script: mutSP });
+  const mClean = rebuild(bytecodeOnly);
+  const mut1 = wrapped(mClean, { script: mutSP });
   const mutEIR = join(WORK, 'eth-ingest-range-mutant.mjs');
   writeFileSync(mutEIR, absImports(readFileSync(join(HERE, 'eth-ingest-range.mjs'), 'utf8'))
     .replace(`from '${join(HERE, 'scanned-publish.mjs')}'`, `from '${mutSP}'`)
     .replace('fileURLToPath(import.meta.url)', JSON.stringify(join(HERE, 'eth-ingest-range.mjs'))));
-  const mFol = rebuild(bytecodeOnly);
+  const mFol = rebuild(withDebug());
   const mut2 = follower(mFol, mutEIR);
-  if (mut2.status === 0 || mut1.status === 0) console.log(mut1.stderr, mut2.stdout, mut2.stderr);
-  ok(mut1.status !== 0 && mut1.stderr.includes('no container-scan verdict was given')
-     && mut2.status !== 0 && servedGen(mFol.live) === '1',
-     'MUTANT (the verdict not passed through): the publish and the follower go red');
+  if (mut1.status !== 0 || mut2.status === 0) console.log(mut1.stderr, mut2.stdout, mut2.stderr);
+  ok(mut1.status === 0 && servedGen(mClean.live) === '2'
+     && mut2.status !== 0 && mut2.stderr.includes('[withheld-debug-data]') && servedGen(mFol.live) === '1',
+     'MUTANT (no verdict passed, the check ignored): the publisher\'s own scan still refuses the follower\'s leaking tree');
 }
 
 // ── The pieces no tree reaches (tests/tservedtrees.nim) ───────────────────────────
@@ -1662,6 +1741,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // The publish behind this check's verdict.
   + 8
   // Every caller publishes through the scan (scanned-publish.mjs, the follower).
-  + 9);
+  + 9
+  // The publisher's own in-process scan, and its two mutants.
+  + 6);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

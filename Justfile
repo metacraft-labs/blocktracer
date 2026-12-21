@@ -574,6 +574,7 @@ sec962-selftest:
     node tools/chain/frozen-bundles-selftest.mjs
     node tools/chain/follow-to-tip-raced-selftest.mjs
     node tools/chain/check-served-trees-selftest.mjs
+    node tools/chain/scratch-attestation-guard-selftest.mjs
 
 # The replay-node declaration (Chain-Data-Ingestion §4.9): offline. Also a row of
 # `chain-selftest`; this recipe runs it alone.

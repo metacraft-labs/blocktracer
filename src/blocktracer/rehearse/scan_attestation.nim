@@ -13,10 +13,20 @@
 ## tree holds with its current bytes, under the committed patterns and allow-list.
 ##
 ## IT ASSERTS A SCAN IT DID NOT RUN. It is for stores nothing serves, and for nothing
-## else: a publish to a served origin takes the check's own verdict. The suites that
+## else, and that is structural: the module refuses to compile unless the build
+## defines `btScratchAttestation`, which only the test and rehearsal targets do, and
+## `tools/chain/scratch-attestation-guard-selftest.mjs` walks every production entry
+## point's import graph for it. `blocktracer-publish` itself runs the scan in process
+## (`verify/publish_scan`) and has no path that switches without it. The suites that
 ## test the gate itself (`tests/tpublish.nim`, "the container scan") hand the publisher
 ## verdicts they build arm by arm, and `tools/chain/check-served-trees-selftest.mjs`
 ## runs the real scan into the real publisher.
+
+when not defined(btScratchAttestation):
+  {.error: "rehearse/scan_attestation asserts a container scan it did not run, so it " &
+    "is compiled only into the test and rehearsal targets, which define " &
+    "btScratchAttestation (tests/config.nims, src/blocktracer_rehearse.nims). A " &
+    "production build reached it; see tools/chain/scratch-attestation-guard-selftest.mjs".}
 
 import std/[json, os, strutils]
 import ../publish/publisher

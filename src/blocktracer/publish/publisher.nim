@@ -260,6 +260,13 @@ type
                                     ## does not judge, withdrawn because the current
                                     ## source-display list no longer admits their bundle
 
+  ContainerScanner* = proc (store: ObjectStore, treeDir: string,
+                            containerKeys: seq[string]): seq[string] {.closure.}
+    ## The container scan run IN THIS PROCESS before a switch: every finding over the
+    ## containers `containerKeys` of `treeDir` that a publish into `store` serves, `[]`
+    ## when they pass (`verify/publish_scan.publishContainerScanner`). A type here so
+    ## this module does not import the decoder; `blocktracer-publish` always sets one.
+
   PublishOptions* = object
     chain*: string             ## "" ⇒ discover chains under d/
     writer*: string            ## lease owner id
@@ -288,13 +295,19 @@ type
     dropsAllowList*: string
       ## The reviewed allow-list of drops (`tools/chain/source-display-drops.json`'s
       ## shape) the deploy-time drop check reads; "" is the committed list, compiled in.
+    containerScanner*: ContainerScanner
+      ## The in-process container scan (see `ContainerScanner`). Set, it runs before
+      ## every switch and any finding refuses it; a verdict, when one is given too, is
+      ## checked IN ADDITION and never instead. `blocktracer-publish` always sets it.
+      ## Nil only for a library caller (the publisher's own suites, the rehearsal
+      ## drill over scratch stores), which must then hand a verdict.
     containerScanVerdict*: string
       ## The container scan's verdict document (`tools/chain/check-served-trees.mjs
       ## --verdict-out FILE`). A chain is switched only when it states PASS for exactly
       ## the generation the switch makes current, under the private-path patterns and
       ## upstream allow-list below, and lists every container this cycle serves from
-      ## the tree with the bytes it judged (`containerScanVerdictFindings`). "" (none
-      ## given) refuses every switch: a publish never switches a chain without one.
+      ## the tree with the bytes it judged (`containerScanVerdictFindings`). With no
+      ## in-process scanner, "" (none given) refuses every switch.
     privatePathPatterns*: string
       ## The private-path patterns the verdict must have been reached under; "" is the
       ## committed `tools/chain/private-path-patterns.json`, compiled in.
@@ -1212,9 +1225,10 @@ proc generationGateFindings*(store: ObjectStore, treeDir, chain: string): seq[st
 # generation: every served trace container decoded and judged as the served-tree
 # check judges it (the per-class decision, the private-path patterns and the
 # upstream allow-list, the withheld-execution rules). The decoder is the pinned
-# trace-format library (`verify/container_scan`), which this module's builds do not
-# carry, so the publisher does not run the scan in-process: it refuses to switch
-# without a passing verdict BOUND to the generation it switches to. The verdict is
+# trace-format library (`verify/container_scan`). `blocktracer-publish` runs it IN
+# PROCESS (`PublishOptions.containerScanner`, `verify/publish_scan`), and a verdict
+# it is given is checked in addition. A library caller without a scanner must hand a
+# passing verdict BOUND to the generation it switches to. The verdict is
 # the document `tools/chain/check-served-trees.mjs --verdict-out FILE` writes from
 # the one run of that check (the upload tree laid over a staged copy of the live
 # origin), and it binds in four ways, each checked here before the switch:
@@ -1820,7 +1834,15 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
       raise newException(PublishError, currentKey & " in the tree names no " &
         "generation, so no container-scan verdict can be bound to it; the chain is " &
         "not switched")
-    let scan = containerScanFindings(treeDir, chain, switchedTo, servedContainers, opts)
+    # IN PROCESS when a scanner is set (always, from the CLI); a verdict is then an
+    # additional check, never a substitute.
+    var scan: seq[string]
+    if opts.containerScanner != nil:
+      scan = opts.containerScanner(store, treeDir, servedContainers)
+      if opts.containerScanVerdict.len > 0:
+        scan.add containerScanFindings(treeDir, chain, switchedTo, servedContainers, opts)
+    else:
+      scan = containerScanFindings(treeDir, chain, switchedTo, servedContainers, opts)
     if scan.len > 0:
       raise newException(PublishError, "the container scan has not passed for " &
         "generation " & switchedTo & " of chain '" & chain & "', so the chain is not " &

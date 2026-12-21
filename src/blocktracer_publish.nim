@@ -59,6 +59,7 @@
 import std/[os, parseopt, strutils, posix]
 import blocktracer/publish/objectstore
 import blocktracer/publish/publisher
+import blocktracer/verify/publish_scan
 
 # ── SIGTERM: release held leases, from a signal handler ─────────────────────
 #
@@ -122,13 +123,15 @@ proc usage() =
   --drops FILE               the reviewed drops allow-list the deploy-time drop check
                              reads (default: the committed tools/chain/source-display-drops.json)
   --container-scan-verdict FILE
-                             the container scan's verdict for the generation(s) this
-                             publish switches to (tools/chain/check-served-trees.mjs
-                             --verdict-out). Without a passing verdict for exactly that
-                             generation, over the containers it serves, no chain is switched
+                             a container scan verdict for the generation(s) this publish
+                             switches to (tools/chain/check-served-trees.mjs --verdict-out),
+                             checked IN ADDITION to the scan this publisher always runs
+                             itself over every container it serves (SEC-962): a chain is
+                             switched only when both pass
   --private-path-patterns FILE, --private-path-allowlist FILE
-                             the patterns and upstream allow-list that verdict must have
-                             been reached under (default: the committed files)
+                             the patterns and upstream allow-list the in-process scan
+                             runs under and a verdict must have been reached under
+                             (default: the committed files)
   --withdraw-unadmitted-unjudged
                              withdraw a served pointer of a class the tree does not judge
                              whose bundle the current list no longer admits. Off by
@@ -234,6 +237,11 @@ proc main() =
     except PublishError as e:
       stderr.writeLine "error: ", e.msg; quit 65
     quit 0
+
+  # THE CONTAINER SCAN, IN THIS PROCESS, BEFORE EVERY SWITCH (SEC-962). Unconditional:
+  # no flag turns it off, and a verdict only adds a check.
+  opts.containerScanner = publishContainerScanner(
+    publishScanInputs(opts.privatePathPatterns, opts.privatePathAllowlist))
 
   theStore = store
   leaseHeld = onHeld

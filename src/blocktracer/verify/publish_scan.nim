@@ -1,0 +1,272 @@
+## THE CONTAINER SCAN A PUBLISH RUNS ITSELF (SEC-962; Static-Site-Architecture.md
+## §2.1a, "The publish runs the container scan itself"; Source-Resolution.md §4.4,
+## "Blocktracer's current list decides").
+##
+## `blocktracer-publish` switches a chain only after every trace container the cycle
+## serves from the tree has been decoded in full with the pinned trace-format library
+## (`verify/container_scan`) and judged, in this process, against the CURRENT decision:
+##
+## * a container no manifest beside it names, whose manifest does not parse, or whose
+##   transaction cannot be keyed or has no facts object, fails (its classes cannot be
+##   judged);
+## * a container that does not decode fails;
+## * where the source-display rule judges the chain, the debug data it carries for a
+##   class the current decision withholds fails (`withheldDebugFindings`), with the
+##   classes and addresses read from the transaction's facts and the decision read
+##   through the one admission function (`admissionOf`) over the origin as this publish
+##   leaves it (the tree, then the store);
+## * whatever the chain, every text it carries is matched against the private-path
+##   patterns (`privatePathFindings`); a listed upstream path is excused only as the
+##   served-tree check excuses it (`upstream_paths.replayExcuseWhyNot`, and a decision
+##   that does not withhold the entry's class);
+## * where the transaction's facts withhold its source (`native.replay.sourceWithheld`,
+##   or an artifact's `bindingRefusal`), the container holds no path but the
+##   recorder's own, no function name but the recorder's frames and no source view.
+##
+## This is the container half of `tools/chain/check-served-trees.mjs`'s check,
+## restricted to the containers the publish serves and read through the store rather
+## than a staged copy, so a publish into any origin judges them; the deploy check
+## still runs the whole-tree rules over a staged copy before a client ships.
+##
+## The patterns and the allow-list are the committed files unless the publish names
+## others; a file that cannot be read or parsed refuses every switch.
+
+import std/[algorithm, json, os, sets, strutils, tables]
+import results
+
+import ../chain/[source_display, display_decision]
+import ../contract/[identifier_encoding, shards]
+import ../publish/[objectstore, publisher]
+import ./[container_scan, private_paths, upstream_paths]
+
+const committedPatterns = staticRead("../../../tools/chain/private-path-patterns.json")
+const committedAllowlist = staticRead("../../../tools/chain/private-path-allowlist.json")
+
+type
+  ServedView = object
+    ## The origin as this publish leaves it: the tree first, then the store.
+    tree: string
+    store: ObjectStore
+
+proc fetchRel(v: ServedView, rel: string): tuple[found: bool, data: string, why: string] =
+  if fileExists(v.tree / rel):
+    try: return (true, readFile(v.tree / rel), "")
+    except CatchableError as e: return (true, "", e.msg)
+  let (data, outcome) = v.store.fetch(rel)
+  case outcome
+  of foFound: (true, data, "")
+  of foAbsent: (false, "", "")
+  of foUnreadable: (true, "", rel & " could not be read from the origin")
+
+proc jsonAt(v: ServedView, rel: string): JsonNode =
+  let (found, data, why) = v.fetchRel(rel)
+  if not found or why.len > 0: return nil
+  try: parseJson(data) except CatchableError: nil
+
+proc reader(v: ServedView): PublishedRead =
+  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string,
+                                     data: string] =
+    let (found, data, why) = v.fetchRel(rel)
+    if not found: return (false, nil, "", "")
+    if why.len > 0: return (true, nil, why, "")
+    try: (true, parseJson(data), "", data)
+    except CatchableError: (true, nil, rel & " is not JSON", data)
+
+proc bundleReferences(v: ServedView, chain, cls: string): ValueReferences =
+  ## What the origin knows of a class's debug data from its source bundles: every
+  ## bundle object under `src/<chain>/<class>/` in the tree or the store (the pointer is
+  ## not one). Each bundle's `sources` keys are paths and the lines of their `content`
+  ## are source lines (`sourceLinesOf`), as the served-tree check reads them.
+  let prefix = "src/" & chain & "/" & cls & "/"
+  var keys = initHashSet[string]()
+  if dirExists(v.tree / prefix):
+    for p in walkDirRec(v.tree / prefix, relative = true):
+      keys.incl prefix & p.replace('\\', '/')
+  for k in v.store.list(prefix): keys.incl k
+  var lines = initHashSet[string]()
+  for key in keys:
+    if not key.endsWith(".json") or key.endsWith("/current.json"): continue
+    let b = v.jsonAt(key)
+    let srcs = (if b != nil and b.kind == JObject: b{"sources"} else: nil)
+    if srcs == nil or srcs.kind != JObject: continue
+    for path, entry in srcs:
+      if path.len > 0 and path notin result.paths: result.paths.add path
+      if entry.kind == JObject and entry{"content"} != nil and entry{"content"}.kind == JString:
+        for l in sourceLinesOf(entry{"content"}.getStr): lines.incl l
+  for l in lines: result.sourceLines.add l
+  result.paths.sort()
+  result.sourceLines.sort()
+
+proc isSet(n: JsonNode): bool =
+  n != nil and n.kind != JNull and not (n.kind == JBool and not n.getBool) and
+    not (n.kind == JString and n.getStr.len == 0)
+
+type
+  PublishScanInputs* = object
+    ## The private-path patterns and upstream allow-list a publish scans under.
+    patterns*: PrivatePathPatterns
+    allow*: UpstreamAllowlist
+    why*: string  ## why they cannot be used ("" when they can)
+
+proc publishScanInputs*(patternsPath = "", allowlistPath = ""): PublishScanInputs =
+  ## The patterns and allow-list from the named files, or the committed ones for "".
+  let (p, pWhy) = (if patternsPath.len == 0:
+                     parsePrivatePathPatterns(committedPatterns, "tools/chain/private-path-patterns.json")
+                   else: loadPrivatePathPatterns(patternsPath))
+  let (a, aWhy) = (if allowlistPath.len == 0:
+                     parseUpstreamAllowlist(committedAllowlist, "tools/chain/private-path-allowlist.json")
+                   else: loadUpstreamAllowlist(allowlistPath))
+  result = PublishScanInputs(patterns: p, allow: a)
+  if pWhy.len > 0: result.why = "the private-path patterns cannot be used: " & pWhy
+  elif aWhy.len > 0: result.why = "the upstream allow-list cannot be used: " & aWhy
+
+proc servedContainerFindings*(store: ObjectStore, treeDir: string,
+                              containerKeys: seq[string],
+                              inputs: PublishScanInputs): seq[string] =
+  ## Every finding of the in-process scan (see the module comment) over the containers
+  ## `containerKeys` of `treeDir`, which a publish into `store` serves. `[]` passes.
+  if inputs.why.len > 0: return @[inputs.why]
+  let v = ServedView(tree: treeDir, store: store)
+  let read = v.reader
+  let regRel = treeRegistryRel(treeDir)
+  let reg = (if regRel.len > 0: v.jsonAt(regRel) else: nil)
+  proc rowOf(chain: string): JsonNode =
+    if reg != nil and reg.kind == JObject and reg{"chains"} != nil and
+       reg{"chains"}.kind == JObject: reg{"chains"}{chain} else: nil
+  template fail(crel, what: string) = result.add crel & ": " & what
+  proc decisionWithholds(chain, cls: string, judged, synthetic: bool): string =
+    ## As the served-tree check's `decisionAllowsExcuse`: why the current decision
+    ## forbids excusing a listed path of class `cls`, or "".
+    let a = admissionOf(chain, cls, judged, synthetic, read)
+    if a.error.len > 0: return "the current decision of class " & cls & " cannot be formed: " & a.error
+    if a.admitted: return ""
+    if not judged and not read(sourcePointerPath(chain, cls)).found: return ""
+    "the current decision withholds class " & cls & " (" & a.why & ")"
+  for crel in containerKeys:
+    let dir = crel.parentDir
+    let manifest = v.jsonAt(dir / "manifest.json")
+    if manifest == nil or manifest.kind != JObject:
+      fail(crel, "no readable manifest.json beside it names it, so its transaction and " &
+        "classes cannot be judged")
+      continue
+    let c = manifest{"container"}
+    let named = (if c != nil and c.kind == JObject: dir / c{"file"}.getStr("trace.ct") else: "")
+    if named != crel:
+      fail(crel, "the manifest beside it does not name it, so its transaction and " &
+        "classes cannot be judged")
+      continue
+    let chain = manifest{"chain"}.getStr
+    let tx = manifest{"tx"}.getStr
+    let row = rowOf(chain)
+    if chain.len == 0 or tx.len == 0 or row == nil:
+      fail(crel, "its manifest states no chain and tx of a chain the tree's registry " &
+        "lists, so its classes cannot be judged")
+      continue
+    var factsRel = ""
+    try:
+      let enc = parseChainIdentifierEncoding(row)
+      let refusal = identifierKeyRefusal(enc, KindTransaction, tx)
+      if refusal.len > 0: raise newException(ValueError, refusal)
+      factsRel = txFactsPath(chain, tx, enc)
+    except CatchableError as e:
+      fail(crel, "its transaction cannot be keyed (" & e.msg & "), so its classes " &
+        "cannot be judged")
+      continue
+    let facts = v.jsonAt(factsRel)
+    if facts == nil or facts.kind != JObject:
+      fail(crel, "its transaction object " & factsRel & " cannot be read, so its " &
+        "classes cannot be judged")
+      continue
+    # The container, decoded in full.
+    let (found, stored, why) = v.fetchRel(crel)
+    if not found or why.len > 0:
+      fail(crel, "cannot be read" & (if why.len > 0: " (" & why & ")" else: ""))
+      continue
+    let decoded = decodeStoredContainer(stored, c{"encoding"}.getStr(""))
+    if decoded.isErr:
+      fail(crel, "undecodable: " & decoded.error)
+      continue
+    let cf = decoded.get
+    let judged = chainJudgedBySourceDisplay(treeDir, chain)
+    var synthetic = false
+    let cur = v.jsonAt("d" / chain / "current.json")
+    if cur != nil:
+      let s = v.jsonAt("d" / chain / "g" / cur{"generation"}.getStr / "summary.json")
+      synthetic = s != nil and s{"provenance"}{"kind"}.getStr == "synthetic"
+    let recorderId = row{"recorder"}{"id"}.getStr
+    # The withheld debug data, where the rule judges the chain.
+    if judged:
+      var subject = ScanSubject(txHash: tx, recorderId: recorderId,
+        privatePaths: inputs.patterns, classOfAddress: initTable[string, string](),
+        shown: initHashSet[string](), withheld: initHashSet[string]())
+      var codeHashes: seq[string]
+      let edges = facts{"codeEdges"}
+      if edges != nil and edges.kind == JArray:
+        for e in edges:
+          let ad = e{"address"}.getStr.toLowerAscii
+          let cls = e{"codeHash"}.getStr
+          if ad.len > 0 and cls.len > 0: subject.classOfAddress[ad] = cls
+          if cls.len > 0 and cls notin codeHashes: codeHashes.add cls
+      var decisionError = ""
+      for cls in codeHashes:
+        let a = admissionOf(chain, cls, true, synthetic, read)
+        if a.error.len > 0: decisionError = a.error
+        if a.admitted: subject.shown.incl cls else: subject.withheld.incl cls
+      if decisionError.len > 0:
+        fail(crel, "the current decision for its classes cannot be formed: " & decisionError)
+        continue
+      for cls in codeHashes:
+        if cls notin subject.withheld: continue
+        let r = v.bundleReferences(chain, cls)
+        for p in r.paths:
+          if p notin subject.references.paths: subject.references.paths.add p
+        for l in r.sourceLines: subject.references.sourceLines.add l
+      for sf in withheldDebugFindings(cf, subject):
+        fail(crel, "[withheld-debug-data] " & sf.member & ": " & sf.what)
+    # Every text it carries, against the private-path patterns.
+    for sf in privatePathFindings(cf, inputs.patterns, inputs.allow):
+      var excuse = sf.excuse.len > 0
+      var whyNot = ""
+      if excuse:
+        var es: seq[UpstreamEntry]
+        for n in sf.excuse:
+          let (ok, e) = inputs.allow.entryNamed(n)
+          if not ok:
+            whyNot = "the allow-list has no entry " & n
+            break
+          es.add e
+        if whyNot.len == 0: whyNot = replayExcuseWhyNot(facts{"native"}{"replay"}, factsRel, es)
+        if whyNot.len == 0:
+          for e in es:
+            whyNot = decisionWithholds(chain, e.contractClassId, judged, synthetic)
+            if whyNot.len > 0: break
+        excuse = whyNot.len == 0
+      if not excuse:
+        fail(crel, "[private-path] " & sf.member & ": " & sf.what &
+          (if whyNot.len > 0: "; the allow-listed upstream path is not excused here: " & whyNot
+           else: ""))
+    # A transaction whose facts withhold its source shows none in its container.
+    let replay = facts{"native"}{"replay"}
+    if replay != nil and replay.kind == JObject:
+      var refused = false
+      let arts = replay{"artifacts"}
+      if arts != nil and arts.kind == JArray:
+        for a in arts.getElems:
+          if a.kind == JObject and isSet(a{"bindingRefusal"}): refused = true
+      if isSet(replay{"sourceWithheld"}) or refused:
+        let own = recorderOwnPath(recorderId, tx)
+        var paths, funcs = 0
+        for p in cf.paths:
+          if own.len == 0 or p.toLowerAscii != own: inc paths
+        for n in cf.functions:
+          if not isRecorderFrameName(n): inc funcs
+        if paths > 0 or funcs > 0 or cf.sourceViewTexts.len > 0:
+          fail(crel, "[executed-class] its transaction's facts withhold its source, and it " &
+            "carries " & $paths & " source path(s), " & $funcs & " source-level function " &
+            "name(s) and " & $cf.sourceViewTexts.len & " source view(s)")
+
+proc publishContainerScanner*(inputs: PublishScanInputs): ContainerScanner =
+  ## The scanner `blocktracer-publish` hands `publisher.publishChain`
+  ## (`PublishOptions.containerScanner`).
+  result = proc (store: ObjectStore, treeDir: string, containerKeys: seq[string]): seq[string] =
+    servedContainerFindings(store, treeDir, containerKeys, inputs)
