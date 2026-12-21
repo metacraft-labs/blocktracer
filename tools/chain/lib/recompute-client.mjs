@@ -28,9 +28,10 @@
 // longer serves) never starts node itself: it writes the batch
 // to `<dir>/requests.jsonl`, starts the oneshot unit, which reads that file as its stdin and writes
 // `<dir>/answers.jsonl` as its stdout, and reads the tool's exit status from the unit
-// (`unitRecomputer`). Tests run the same fixed command directly on a built release
+// (`unitRecomputer`). The directory is one per unit and shared by every caller, so a caller holds
+// `flock(1)` on `<dir>/lock` from writing its batch to reading its answers. Tests run the same fixed command directly on a built release
 // (`commandRecomputerForTests`); nothing outside the selftest may call that.
-import { spawnSync } from 'node:child_process';
+import { spawn as spawnAsync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -43,6 +44,8 @@ export const RECOMPUTE_TOOL = 'replay/tools/recompute_executed_classes.mjs';
 /** The files the unit reads as its stdin and writes as its stdout, inside its directory. */
 export const REQUESTS_FILE = 'requests.jsonl';
 export const ANSWERS_FILE = 'answers.jsonl';
+/** The lock every caller holds, inside the unit's directory, from writing a batch to reading its answers. */
+export const LOCK_FILE = 'lock';
 
 const FIELD = /^0x[0-9a-f]{64}$/;
 const SRI = /^sha256-[A-Za-z0-9+/]+=*$/;
@@ -150,29 +153,78 @@ export async function recomputeClasses(ids, runner) {
 }
 
 /**
- * The production runner: the oneshot `unit`, whose stdin is `<dir>/requests.jsonl` and whose
- * stdout is `<dir>/answers.jsonl`. The batch is written, any previous answers removed (so a unit
- * that never ran cannot be read as one that answered), the unit started (`systemctl start` returns
- * when a oneshot has finished), and the tool's own exit status read back from the unit.
+ * Hold an exclusive `flock(1)` on `lockPath` until the returned `release` is called: a child
+ * `flock` takes the lock and then waits on its stdin, so the lock goes when we release it or when
+ * this process dies, never later. Waits at most `waitSeconds`, then rejects with RecomputeFailed.
  */
-export function unitRecomputer({ unit, dir, systemctl = 'systemctl', spawn = spawnSync }) {
+export function holdLock(lockPath, { flock = 'flock', waitSeconds = 900, spawn = spawnAsync } = {}) {
+  return new Promise((resolve, reject) => {
+    // The path is flock's own argument, never part of the fixed shell text.
+    const child = spawn(flock, ['--exclusive', '--wait', String(waitSeconds), lockPath,
+      'sh', '-c', 'echo locked; exec cat >/dev/null'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '', err = '', held = false;
+    const release = () => new Promise((done) => {
+      if (child.exitCode !== null || child.signalCode !== null) return done();
+      child.once('close', () => done());
+      child.stdin.end();
+    });
+    child.stdout.on('data', (d) => {
+      out += d;
+      if (!held && out.startsWith('locked\n')) { held = true; resolve(release); }
+    });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', (e) => { if (!held) reject(new RecomputeFailed(`${flock} ${lockPath}: ${e.message}`)); });
+    child.on('close', (code) => {
+      if (!held) reject(new RecomputeFailed(`${flock} did not take ${lockPath} (exit ${code}): ${err.trim()}`));
+    });
+  });
+}
+
+/**
+ * The production runner: the oneshot `unit`, whose stdin is `<dir>/requests.jsonl` and whose
+ * stdout is `<dir>/answers.jsonl`. Under the directory's lock (`holdLock`, so two callers never
+ * share the two files), the batch is written, any previous answers removed (so a unit that never
+ * ran cannot be read as one that answered), the unit started (`systemctl start` returns when a
+ * oneshot has finished), and the tool's own exit status read back from the unit.
+ *
+ * A `systemctl start` that fails is a failure IN ITS OWN RIGHT, whatever the unit then reports:
+ * when the unit fails before it executes the tool, `ExecMainStatus` is still the PREVIOUS run's,
+ * so reading it would misreport a stale exit status (a stale 3 as "no recomputer") as this run's.
+ * The tool's own refusals end the unit non-zero too, so every one of them is refused here, naming
+ * the status the unit reports only as what it reports.
+ */
+export function unitRecomputer({ unit, dir, systemctl = 'systemctl', spawn = spawnSync,
+                                 flock = 'flock', lockWaitSeconds = 900, lock = holdLock }) {
   if (!/^[A-Za-z0-9:_.@-]+\.service$/.test(unit ?? '')) {
     throw new RecomputeFailed(`${JSON.stringify(unit)} is not a service unit name`);
   }
   return async (text) => {
-    const answers = join(dir, ANSWERS_FILE);
-    rmSync(answers, { force: true });
-    writeFileSync(join(dir, REQUESTS_FILE), text);
-    const started = spawn(systemctl, ['start', unit], { encoding: 'utf8' });
-    if (started.error) throw new RecomputeFailed(`${systemctl} start ${unit}: ${started.error.message}`);
-    const shown = spawn(systemctl, ['show', '--property=ExecMainStatus', '--value', unit], { encoding: 'utf8' });
-    const status = Number.parseInt(String(shown.stdout ?? '').trim(), 10);
-    if (shown.status !== 0 || !Number.isInteger(status)) {
-      throw new RecomputeFailed(`${systemctl} show ${unit} gave no exit status`
-        + ` (start exited ${started.status}: ${String(started.stderr ?? '').trim()})`);
+    const release = await lock(join(dir, LOCK_FILE), { flock, waitSeconds: lockWaitSeconds });
+    try {
+      const answers = join(dir, ANSWERS_FILE);
+      rmSync(answers, { force: true });
+      writeFileSync(join(dir, REQUESTS_FILE), text);
+      const started = spawn(systemctl, ['start', unit], { encoding: 'utf8' });
+      if (started.error) throw new RecomputeFailed(`${systemctl} start ${unit}: ${started.error.message}`);
+      const shown = spawn(systemctl, ['show', '--property=ExecMainStatus', '--value', unit], { encoding: 'utf8' });
+      const reported = String(shown.stdout ?? '').trim();
+      if (started.status !== 0) {
+        // What this run's tool wrote, if anything (the previous answers were removed above), is
+        // quoted only so the refusal says why; it is never read as an answer.
+        const said = existsSync(answers) ? readFileSync(answers, 'utf8').split('\n')[0].slice(0, MAX_LINE_BYTES) : '';
+        throw new RecomputeFailed(`${systemctl} start ${unit} exited ${started.status ?? '(no status)'}`
+          + ` (the unit reports ExecMainStatus ${reported || '(none)'}, which may be a previous run's):`
+          + ` ${String(started.stderr ?? '').trim()}${said ? ` — the tool wrote: ${said}` : ''}`);
+      }
+      const status = Number.parseInt(reported, 10);
+      if (shown.status !== 0 || !Number.isInteger(status)) {
+        throw new RecomputeFailed(`${systemctl} show ${unit} gave no exit status`);
+      }
+      return { status, stdout: existsSync(answers) ? readFileSync(answers, 'utf8') : '',
+               stderr: String(started.stderr ?? '') };
+    } finally {
+      await release();
     }
-    return { status, stdout: existsSync(answers) ? readFileSync(answers, 'utf8') : '',
-             stderr: String(started.stderr ?? '') };
   };
 }
 

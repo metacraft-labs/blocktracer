@@ -23,7 +23,7 @@
 // assertion with no positive twin running through the same code path has nothing to fail).
 
 import { mkdtemp, mkdir, writeFile, readFile, chmod, rm } from 'node:fs/promises';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
@@ -41,7 +41,7 @@ import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericT
   from './lib/replay.mjs';
 import { REDECIDABLE } from './lib/redecided-set.mjs';
 import { requestBatches, readAnswers, unitRecomputer, RecomputeFailed, RECOMPUTED_CLASS_FORMAT,
-         MAX_REQUESTS, REQUESTS_FILE, ANSWERS_FILE } from './lib/recompute-client.mjs';
+         MAX_REQUESTS, REQUESTS_FILE, ANSWERS_FILE, LOCK_FILE } from './lib/recompute-client.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -1514,6 +1514,55 @@ async function main() {
        requestsWritten === out({ executedClassId: A }) && read1.get(A).contractClass.id === A
        && calls.join(';') === 'start bt-recompute.service;show --property=ExecMainStatus --value bt-recompute.service');
     const run2 = await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
+    // A START THAT FAILS IS A FAILURE, whatever the unit reports: a unit that failed before it ran
+    // the tool still shows the PREVIOUS run's ExecMainStatus, here a stale 0 and a stale 3.
+    const failedStart = (stale) => (cmd, argv) => {
+      calls.push(argv.join(' '));
+      return argv[0] === 'show' ? { status: 0, stdout: `${stale}\n` } : { status: 1, stderr: 'Job failed' };
+    };
+    const staleRefusals = [];
+    for (const stale of [0, 3]) {
+      writeFileSync_(join(udir, ANSWERS_FILE), out(good(A)));
+      try {
+        await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: failedStart(stale) })(out({ executedClassId: A }));
+        staleRefusals.push('accepted');
+      } catch (e) { staleRefusals.push(e instanceof RecomputeFailed ? e.message : `threw ${e}`); }
+    }
+    ck('…a `systemctl start` that fails is refused in its own right: neither a stale ExecMainStatus 0 '
+       + 'with a previous run\'s answers, nor a stale 3, is read as this run\'s',
+       staleRefusals.length === 2 && staleRefusals.every((m) => /start bt-recompute\.service exited 1/.test(m)
+         && /may be a previous run's/.test(m) && !/the tool wrote/.test(m)));
+    // ONE CALLER AT A TIME: while another holds the directory's lock, a caller writes nothing and
+    // starts nothing; once it is released, the caller runs. The holder is a real flock(1).
+    const lockCalls = [];
+    const holder = spawn('flock', ['--exclusive', join(udir, LOCK_FILE), 'sh', '-c', 'echo held; exec cat >/dev/null'],
+      { stdio: ['pipe', 'pipe', 'inherit'] });
+    await new Promise((res) => holder.stdout.once('data', res));
+    writeFileSync_(join(udir, REQUESTS_FILE), 'held\n');
+    const waiting = unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: (cmd, argv) => {
+      lockCalls.push(argv[0]);
+      if (argv[0] === 'start') writeFileSync_(join(udir, ANSWERS_FILE), out(good(A)));
+      return argv[0] === 'show' ? { status: 0, stdout: '0\n' } : { status: 0, stderr: '' };
+    } })(out({ executedClassId: A }));
+    await new Promise((res) => setTimeout(res, 400));
+    const whileHeld = { calls: lockCalls.length, requests: _rfs(join(udir, REQUESTS_FILE), 'utf8') };
+    holder.stdin.end();
+    const afterRelease = await waiting;
+    let timedOut = '';
+    const holder2 = spawn('flock', ['--exclusive', join(udir, LOCK_FILE), 'sh', '-c', 'echo held; exec cat >/dev/null'],
+      { stdio: ['pipe', 'pipe', 'inherit'] });
+    await new Promise((res) => holder2.stdout.once('data', res));
+    try {
+      await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, lockWaitSeconds: 1,
+        spawn: () => { lockCalls.push('unexpected'); return { status: 0, stdout: '0\n' }; } })(out({ executedClassId: A }));
+    } catch (e) { timedOut = e instanceof RecomputeFailed ? e.message : ''; }
+    holder2.stdin.end();
+    ck('…two callers never share the unit\'s files: while another holds the directory\'s lock a caller '
+       + 'writes no batch and starts nothing, runs once it is released, and one that cannot take the lock '
+       + 'in time is refused without starting the unit',
+       whileHeld.calls === 0 && whileHeld.requests === 'held\n'
+       && lockCalls.join(',') === 'start,show' && readAnswers([A], afterRelease).get(A).contractClass.id === A
+       && /did not take .*lock/.test(timedOut));
     ck('…a unit that wrote no answers is read as answering nothing, never as the previous run\'s '
        + 'answers, and a name that is not a service unit is refused',
        run2.stdout === '' && failsWith(() => readAnswers([A], run2), /0 line\(s\) for 1/)
@@ -1560,9 +1609,10 @@ async function main() {
     bite('mutation: without the install check a recomputation on no read-only install is read',
        m3 !== null && accepts(m3.m, [A], { status: 0, stdout: out(homeInstall) }));
     await m3?.done();
-    const m4 = await mutantOf('    rmSync(answers, { force: true });\n', '');
+    const m4 = await mutantOf('      rmSync(answers, { force: true });\n', '');
     let staleRead = false;
     if (m4 !== null) {
+      await rm(join(udir, ANSWERS_FILE), { force: true });
       const r = await m4.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
       writeFileSync_(join(udir, ANSWERS_FILE), out(good(A)));
       const r2 = await m4.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
@@ -1571,9 +1621,32 @@ async function main() {
     }
     bite('mutation: without removing the previous answers a unit that wrote nothing is read as answering',
        staleRead);
+    const m5 = await mutantOf('      if (started.status !== 0) {', '      if (false) {');
+    let staleThree = false;
+    if (m5 !== null) {
+      const r = await m5.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: failedStart(3) })(out({ executedClassId: A }));
+      staleThree = r.status === 3;
+      await m5.done();
+    }
+    bite('mutation: without the start check a failed start is read as the stale exit status 3', staleThree);
+    const m6 = await mutantOf('    const release = await lock(join(dir, LOCK_FILE), { flock, waitSeconds: lockWaitSeconds });',
+      '    const release = async () => {};');
+    let ranWhileHeld = false;
+    if (m6 !== null) {
+      const h = spawn('flock', ['--exclusive', join(udir, LOCK_FILE), 'sh', '-c', 'echo held; exec cat >/dev/null'],
+        { stdio: ['pipe', 'pipe', 'inherit'] });
+      await new Promise((res) => h.stdout.once('data', res));
+      let n = 0;
+      await m6.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, lockWaitSeconds: 1,
+        spawn: (cmd, argv) => { n += 1; return argv[0] === 'show' ? { status: 0, stdout: '0\n' } : { status: 0 }; } })(out({ executedClassId: A }));
+      h.stdin.end();
+      ranWhileHeld = n > 0;
+      await m6.done();
+    }
+    bite('mutation: without the lock a caller starts the unit while another holds it', ranWhileHeld);
     await rm(udir, { recursive: true, force: true });
   }
-  expectCount(200);
+  expectCount(204);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;
