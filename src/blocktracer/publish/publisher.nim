@@ -36,7 +36,7 @@
 ##   published `current.json`, so a killed-and-restarted run re-diffs against the
 ##   store and resumes with no gap and no double-upload.
 
-import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, times, random]
+import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, times, random, options]
 
 import ./objectstore
 
@@ -349,8 +349,20 @@ proc releaseLease*(store: ObjectStore, chain, writer: string) =
 #         oneshot with itself;
 #   dead  the holder's boot id is not this boot, or its pid is not alive.
 #
-# Writer ids that do not parse are never "own". Another writer's lease is never
-# deleted by anything in this module.
+# Writer ids that do not parse are never "own"; that includes an id whose boot
+# field is empty. Another writer's lease is never deleted by anything in this
+# module.
+#
+# A boot id this process cannot read (a unit with `ProcSubset=pid`, a restricted
+# /proc) is UNKNOWN, never stale: an unknown boot never makes a lease dead. The
+# one boot-independent proof left is the writer's own id. Its boot field is the
+# boot this process's unit stated when it built the id, at this process's
+# start, so a holder that records the SAME boot claims to have run in the same
+# boot as this process, and its pid can be checked. Deleting on that proof is
+# sound even if the stated boot were wrong: a holder from an older boot is dead
+# whatever its pid says. A holder that records a DIFFERENT boot cannot be judged
+# without reading this boot, so it is treated as live and the refusal is named
+# `boot-id-unknown`.
 
 type WriterId* = object
   unit*, machine*, boot*: string
@@ -368,37 +380,74 @@ proc parseWriterId*(s: string): tuple[id: WriterId, ok: bool] =
   if pid <= 0: return
   (WriterId(unit: w[0 ..< at], machine: f[0], boot: f[1], pid: pid), true)
 
-proc ownDeadLease*(holder, mine: string, currentBoot: string,
+type LeaseVerdict* = enum
+  ## Why a writer may, or may not, delete a lease. The string values are the
+  ## names the CLI reports.
+  lvAbsent = "absent"               ## no lease to recover
+  lvNotOwn = "not-own"              ## another unit's, another host's, or unparseable
+  lvLive = "live"                   ## own, and its process may still be running
+  lvBootUnknown = "boot-id-unknown" ## own, recorded under another boot, and this
+                                    ## boot cannot be read: treated as live
+  lvDead = "dead"                   ## own, and provably dead
+
+proc ownLeaseVerdict*(holder, mine: string, currentBoot: Option[string],
+                      pidAlive: proc (pid: int): bool): LeaseVerdict =
+  ## Pure: judge `holder` (a lease body) against `mine` (this writer's id).
+  ## `currentBoot` is `none` when this process cannot read its boot id.
+  let (h, hok) = parseWriterId(holder)
+  let (m, mok) = parseWriterId(mine)
+  if not (hok and mok): return lvNotOwn
+  if h.unit != m.unit or h.machine != m.machine: return lvNotOwn
+  if currentBoot.isSome:
+    if h.boot != currentBoot.get: return lvDead
+  elif h.boot != m.boot:
+    # Unknown boot, and the holder claims a boot other than the one this
+    # writer's own id states: nothing that does not depend on the unreadable
+    # boot id proves it dead, and a pid from another boot would prove nothing.
+    return lvBootUnknown
+  if h.pid == m.pid: return lvLive        # this very process: not dead
+  if pidAlive(h.pid): lvLive else: lvDead
+
+proc ownDeadLease*(holder, mine: string, currentBoot: Option[string],
                    pidAlive: proc (pid: int): bool): bool =
   ## Pure: is `holder` (a lease body) a lease of `mine`'s unit on `mine`'s host
   ## that provably no longer has a live process behind it?
-  let (h, hok) = parseWriterId(holder)
-  let (m, mok) = parseWriterId(mine)
-  if not (hok and mok): return false
-  if h.unit != m.unit or h.machine != m.machine: return false
-  if h.boot != currentBoot: return true
-  if h.pid == m.pid: return false          # this very process: not dead
-  not pidAlive(h.pid)
+  ownLeaseVerdict(holder, mine, currentBoot, pidAlive) == lvDead
 
 proc pidAliveHere*(pid: int): bool =
   ## `kill(pid, 0)`: alive unless the kernel says there is no such process.
   posix.kill(Pid(pid), 0) == 0 or errno == EPERM
 
-proc currentBootId*(): string =
-  try: readFile("/proc/sys/kernel/random/boot_id").strip() except CatchableError: ""
+const bootIdPath* = "/proc/sys/kernel/random/boot_id"
+
+proc currentBootId*(path = bootIdPath): Option[string] =
+  ## This boot's id, or `none` when it cannot be read (a unit with
+  ## `ProcSubset=pid`, a restricted /proc) or reads empty. `path` exists so a
+  ## test can stand in for an unreadable /proc.
+  let b = try: readFile(path).strip()
+          except CatchableError: ""
+  if b.len > 0: some(b) else: none(string)
+
+proc tryRecoverOwnLease*(store: ObjectStore, name, mine: string,
+                         currentBoot = currentBootId(),
+                         pidAlive: proc (pid: int): bool = pidAliveHere):
+                        tuple[recovered: bool, reason: LeaseVerdict] =
+  ## Delete `_leases/<name>.lock` iff it is `mine`'s own dead lease, and say
+  ## why not otherwise. The read and the delete are not atomic, and need not be:
+  ## the only writer that can create a lease with this unit-and-host prefix is
+  ## this unit, and this unit is the one running.
+  let (data, ok) = store.get(leaseKey(name))
+  if not ok: return (false, lvAbsent)
+  let v = ownLeaseVerdict(data, mine, currentBoot, pidAlive)
+  if v != lvDead: return (false, v)
+  store.del(leaseKey(name))
+  (true, lvDead)
 
 proc recoverOwnLease*(store: ObjectStore, name, mine: string,
                       currentBoot = currentBootId(),
                       pidAlive: proc (pid: int): bool = pidAliveHere): bool =
-  ## Delete `_leases/<name>.lock` iff it is `mine`'s own dead lease. Returns
-  ## whether it did. The read and the delete are not atomic, and need not be: the
-  ## only writer that can create a lease with this unit-and-host prefix is this
-  ## unit, and this unit is the one running.
-  let (data, ok) = store.get(leaseKey(name))
-  if not ok: return false
-  if not ownDeadLease(data, mine, currentBoot, pidAlive): return false
-  store.del(leaseKey(name))
-  true
+  ## `tryRecoverOwnLease`, answering only whether the lease was deleted.
+  tryRecoverOwnLease(store, name, mine, currentBoot, pidAlive).recovered
 
 # ---------------------------------------------------------------------------
 # Tree enumeration.

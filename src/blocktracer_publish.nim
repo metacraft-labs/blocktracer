@@ -221,8 +221,13 @@ proc main() =
   if recoverOwn:
     let chains = if opts.chain.len > 0: @[opts.chain] else: @[]
     for name in chains & @[registryLeaseName]:
-      if recoverOwnLease(store, name, opts.writer):
+      let (recovered, reason) = tryRecoverOwnLease(store, name, opts.writer)
+      if recovered:
         echo "recovered own dead lease ", leaseKey(name)
+      elif reason == lvBootUnknown:
+        stderr.writeLine "lease ", leaseKey(name), " not recovered: ", $reason,
+          " (this process cannot read its boot id, and the lease records another",
+          " boot; it is treated as live)"
 
   var incidents = 0
   try:
