@@ -11,6 +11,7 @@
 // THE SHARED DIGEST RULE (Source-Resolution.md §4.4). A class's debug digest is the runtime's
 // (aztec-avm-runtime `replay/src/artifact_resolution.ts`, `debugDigestOf`):
 //   debugInfo = JSON.parse(inflateRaw(base64(public_dispatch.debug_symbols))).debug_infos[0]
+//               (refused, as `debug-infos-count`, unless `debug_infos` has exactly one entry)
 //   files     = file_map entries sorted by Number(id), each [Number(id), path, source, locs],
 //               locs = (function_locations ?? functionLocations ?? []) as [start, name],
 //               sorted by start, then name in UTF-16 code-unit order
@@ -76,13 +77,43 @@ export function filesOfTgz(tgz) {
 /** UTF-16 code-unit order, which is JavaScript's own `<` on strings. */
 const cmpUnits = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
+/** The name an ambiguous `debug_infos` is refused by, the runtime's own reason word
+ * (aztec-avm-runtime `replay/src/artifact_resolution.ts`, `debug-infos-count`). */
+export const DEBUG_INFOS_COUNT = 'debug-infos-count';
+
+/**
+ * The one debug-information entry of a decoded `{debug_infos}` document, or a throw that
+ * names `debug-infos-count`. The digest, the source map and the recording all read
+ * `debug_infos[0]`, so a second entry would be bytes nothing checks, and none is no debug
+ * information at all: the runtime refuses any count other than exactly one, and so does
+ * everything here that reads a bundle's or an artifact's debug symbols.
+ */
+export function soleDebugInfoOf(decoded) {
+  const infos = decoded?.debug_infos;
+  if (!Array.isArray(infos)) {
+    throw new Error(`${DEBUG_INFOS_COUNT}: the debug symbols carry no debug_infos array`);
+  }
+  if (infos.length !== 1) {
+    throw new Error(`${DEBUG_INFOS_COUNT}: the debug symbols carry ${infos.length} debug_infos `
+      + 'entries, not exactly 1');
+  }
+  return infos[0];
+}
+
+/** The one debug-information entry of base64 raw-DEFLATE debug symbols (`soleDebugInfoOf`). */
+export function decodeSoleDebugInfo(debugSymbols) {
+  return soleDebugInfoOf(
+    JSON.parse(inflateRawSync(Buffer.from(debugSymbols, 'base64')).toString('utf8')));
+}
+
 /**
  * The debug digest of one artifact function, by the shared rule above, with its preimage.
  * `debugSymbols` is the base64 of raw DEFLATE; `fileMap` is the artifact's `file_map`.
+ * Throws, naming `debug-infos-count`, when the symbols carry other than one `debug_infos`
+ * entry (`soleDebugInfoOf`).
  */
 export function debugDigestOf(debugSymbols, fileMap) {
-  const decoded = JSON.parse(inflateRawSync(Buffer.from(debugSymbols, 'base64')).toString('utf8'));
-  const debugInfo = decoded.debug_infos[0];
+  const debugInfo = decodeSoleDebugInfo(debugSymbols);
   const files = Object.entries(fileMap)
     .map(([id, f]) => [Number(id), f.path, f.source,
       (f.function_locations ?? f.functionLocations ?? [])
