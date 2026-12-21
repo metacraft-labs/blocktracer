@@ -66,45 +66,32 @@ on:
         required: false
         default: ""
         type: string
-      runner:
-        # A JSON ARRAY, not a bare label. The fleet is targeted by CAPABILITY
-        # LABELS now (`metacraft-dev-guidelines` §"Capability-label taxonomy"),
-        # and a job asks for the minimum set it needs; the retired
-        # `eph-linux-x64` class maps to `[self-hosted, linux, x64]` by that
-        # document's own migration table.
-        #
-        # It has to travel as a JSON string because `workflow_call` inputs are
-        # scalars — there is no `type: array` — so the label ARRAY is encoded
-        # here and decoded at `runs-on` with `fromJSON`. Passing
-        # `"self-hosted,linux,x64"` as a plain string would NOT work: GitHub
-        # would read the whole comma-joined text as ONE label name, match no
-        # runner, and queue forever without ever going red.
-        description: >-
-          JSON array of capability labels to run on, e.g.
-          '["self-hosted","linux","x64"]'. Decoded with fromJSON at `runs-on`.
-        required: false
-        default: '["self-hosted", "linux", "x64"]'
-        type: string
-    secrets:
-      CLOUDFLARE_API_TOKEN:
-        description: "Cloudflare API token scoped to Pages:Edit for the metacraft-labs account (covers every per-env project on the account)."
-        required: true
-      CLOUDFLARE_ACCOUNT_ID:
-        description: "Cloudflare account id (metacraft-labs: 803741d99690718276ea30950f690c46)."
-        required: true
+    # No `secrets:`. CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are secrets of the `live`
+    # Environment, which `deploy` names below and which admits only the `live` branch
+    # (deploy.yml's header). They are read from there; a caller cannot hand one in.
 
 jobs:
   deploy:
     name: Deploy (${{ inputs.project-name }})
-    runs-on: ${{ fromJSON(inputs.runner) }}
-    # Records a GitHub deployment per branch (live/staging/dev) or `preview` for
-    # PRs. Attach protection rules (e.g. required reviewers on `live`) in the
-    # repo's Settings -> Environments if desired.
+    # A FIXED LABEL SET, NOT AN INPUT (it was `fromJSON(inputs.runner)`, defaulting to
+    # [self-hosted, linux, x64]). This job holds the Cloudflare credential of the `live`
+    # Environment, so it runs only on a GARM guest that exists for this one job (`ephemeral`),
+    # never on a persistent host that pull-request jobs also use.
+    runs-on: [self-hosted, linux, x64, ephemeral]
+    # Records a GitHub deployment, and it is where the Cloudflare credential comes from: only
+    # `live` holds it, and `live` admits only refs/heads/live; `preview` holds nothing.
+    # Protection rules are declared in metacraft-labs/infra, not set by hand.
+    #
+    # THE NAME IS SPELLED OUT, NOT TAKEN FROM THE REF. It used to be `github.ref_name` for
+    # anything but a pull request, which names an Environment after whatever branch or TAG
+    # the run is on (a tag `live` has ref_name `live` too). The branch rule still refused such
+    # a run, but which Environment a job asks for should not depend on a name someone can
+    # push: a push to refs/heads/live is `live`, and everything else is `preview`.
     environment:
-      name: ${{ github.event_name == 'pull_request' && 'preview' || github.ref_name }}
+      name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/live' && 'live' || 'preview' }}
       url: ${{ steps.deploy.outputs.url }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Resolve deploy branch
         # For a PR, use the source branch so the deployment gets its own
@@ -127,7 +114,7 @@ jobs:
           fi
 
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev, 2026-12-11
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
