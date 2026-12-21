@@ -26,22 +26,32 @@
 //
 // HOW THE UNIT IS REACHED: A UNIX SOCKET, AND NOTHING ELSE SHARED. In production a caller
 // (resolve-frozen-artifacts, for a class the node no longer serves) never starts node itself and
-// holds no right over any systemd unit: it CONNECTS to the unit's socket (`socketRecomputer`). The
-// socket is systemd's (`Accept=yes`), mode 0660 for the ingest group, so connecting is the only
-// privilege the caller has, and every connection gets its own sandboxed instance of the unit. No
-// file is shared between the caller and anything privileged, so there is no path a caller could
-// redirect with a link.
+// needs no right over any systemd unit: it CONNECTS to the unit's socket (`socketRecomputer`), one
+// connection per batch, and shares no file with it.
+//
+// WHAT THIS CLIENT REQUIRES OF THE OTHER END, and checks, since it cannot ask a Unix socket who is
+// listening (Node has no SO_PEERCRED):
+//   * the socket path is one only root can have placed (`socketPathProblems`): every directory on
+//     it root's and writable by neither group nor other, no symbolic link on the way, the leaf a
+//     root-owned socket of mode 0660. It is checked before every connection and the leaf looked
+//     at again once connected;
+//   * the reply is framed as the wire protocol below says, with this connection's nonce;
+//   * a recomputed class commits to the executed id: the id derived from its own parts with the
+//     runtime's functions is the executed id (`recomputedClassProblem`).
+// Who sets the socket up, and how the unit behind it is sandboxed, is the deployment's; this file
+// does not assume it, it refuses whatever does not meet the requirements above.
 //
 // THE WIRE PROTOCOL (version 1), one connection per batch:
 //   caller -> unit   `#blocktracer-recompute-request/1 nonce=<64 hex>\n`, then the batch (the
 //                    tool's stdin, one JSON request per line), then end of stream (a half-close).
 //   unit -> caller   the tool's stdout, byte for byte, then exactly one line
-//                    `#blocktracer-recompute-status/1 nonce=<the same> exit=<n> bytes=<n> sha256=<64 hex>\n`
-//                    and end of stream.
-// The unit's fixed wrapper reads the header line itself and hands the tool only what follows, so
-// the tool never sees the nonce; after the tool exits, the wrapper writes the status line: the
-// tool's exit status, and the byte count and sha256 of exactly the bytes before it. The tool's own
-// output contract is unchanged. A status line is accepted only as the LAST line, only with this
+//                    `#blocktracer-recompute-status/1 nonce=<the same> exit=<n> bytes=<n> sha256=<64 hex> reason=<base64>\n`
+//                    and end of stream. `reason` is the base64 of at most the last 512 bytes of the
+//                    tool's stderr (possibly empty), kept so a failure says why.
+// The unit is required to read the header line itself and hand the tool only what follows, so the
+// tool never sees the nonce, and to write the status line after the tool exits: the tool's exit
+// status, and the byte count and sha256 of exactly the bytes before it. The tool's own output
+// contract is unchanged. A status line is accepted only as the LAST line, only with this
 // connection's nonce, and only when the count and the hash match what came before it, so neither
 // a line the tool printed nor a reply cut short can pass as the unit's account.
 //
@@ -62,7 +72,9 @@ export const RECOMPUTE_TOOL = 'replay/tools/recompute_executed_classes.mjs';
 /** The wire protocol's two framing lines (see the header). */
 export const REQUEST_HEADER = '#blocktracer-recompute-request/1';
 export const STATUS_PREFIX = '#blocktracer-recompute-status/1';
-const STATUS_LINE = /^#blocktracer-recompute-status\/1 nonce=([0-9a-f]{64}) exit=(\d{1,3}) bytes=(\d{1,12}) sha256=([0-9a-f]{64})$/;
+/** The tool's stderr kept in the status line: at most this many bytes, base64 (684 characters). */
+export const MAX_REASON_BYTES = 512;
+const STATUS_LINE = /^#blocktracer-recompute-status\/1 nonce=([0-9a-f]{64}) exit=(\d{1,3}) bytes=(\d{1,12}) sha256=([0-9a-f]{64}) reason=([A-Za-z0-9+/]{0,684}={0,2})$/;
 
 const FIELD = /^0x[0-9a-f]{64}$/;
 const SRI = /^sha256-[A-Za-z0-9+/]+=*$/;
@@ -226,7 +238,7 @@ export function readReply(reply, nonce) {
     throw new RecomputeFailed(`the recomputation unit's reply has no status line: its last line is not a status line `
       + `(${JSON.stringify(line.slice(0, 80))}), so whatever came after the status is not accepted either`);
   }
-  const status = { nonce: m[1], exit: Number(m[2]), bytes: Number(m[3]), sha256: m[4] };
+  const status = { nonce: m[1], exit: Number(m[2]), bytes: Number(m[3]), sha256: m[4], reason: m[5] };
   if (status.nonce !== nonce) {
     throw new RecomputeFailed('the recomputation unit\'s status line names another nonce than this connection\'s: '
       + 'it is not the unit\'s account of this batch');
@@ -238,7 +250,7 @@ export function readReply(reply, nonce) {
   if (status.sha256 !== digest) {
     throw new RecomputeFailed('the status line\'s sha256 is not that of the bytes before it');
   }
-  return { status: status.exit, body };
+  return { status: status.exit, body, reason: Buffer.from(status.reason, 'base64').toString('utf8') };
 }
 
 /**
@@ -326,8 +338,8 @@ export function socketRecomputer({ socketPath, timeoutSeconds = 900, maxBytes = 
       settled = true;
       clearTimeout(timer);
       try {
-        const { status, body } = readReply(Buffer.concat(chunks), nonce);
-        resolve({ status, stdout: body.toString('utf8'), stderr: '' });
+        const { status, body, reason } = readReply(Buffer.concat(chunks), nonce);
+        resolve({ status, stdout: body.toString('utf8'), stderr: reason });
       } catch (e) {
         reject(e);
       }

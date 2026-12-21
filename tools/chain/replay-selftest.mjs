@@ -1537,18 +1537,29 @@ async function main() {
           const nonce = (/^#blocktracer-recompute-request\/1 nonce=([0-9a-f]{64})$/.exec(header) ?? [])[1];
           const body = Buffer.from(answers, 'utf8');
           const exit = mode === 'exit3' ? 3 : mode === 'exit2' ? 2 : 0;
-          const status = (n, b, h) => `#blocktracer-recompute-status/1 nonce=${n} exit=${exit} bytes=${b} sha256=${h}\n`;
+          // The tool's stderr travels as `reason=` (base64 of its last 512 bytes); exit2's says why.
+          const why = mode === 'exit2' ? Buffer.from('batch refused: line 1 is over-long').toString('base64')
+            : mode === 'longReason' ? 'A'.repeat(1000) : '';
+          const status = (n, b, h) => `#blocktracer-recompute-status/1 nonce=${n} exit=${exit} bytes=${b} sha256=${h} reason=${why}\n`;
           if (mode === 'slow') return;                       // never answers
           if (mode === 'noStatus') return c.end(body);
           if (mode === 'wrongNonce') return c.end(Buffer.concat([body, Buffer.from(status('0'.repeat(64), body.length, sha(body)))]));
           if (mode === 'wrongBytes') return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length + 1, sha(body)))]));
           if (mode === 'wrongSha') return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length, '0'.repeat(64)))]));
           if (mode === 'trailing') return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length, sha(body))), Buffer.from('{}\n')]));
-          // The tool's own output ends in a status line it made up (it never saw the nonce), and the
-          // wrapper died before its own: the forged line must not be read as the status.
-          if (mode === 'forged') {
-            const fake = Buffer.from(status('f'.repeat(64), body.length, sha(body)));
-            return c.end(Buffer.concat([body, fake]));
+          // GENUINE FORGERIES: the tool's own output ends in a status line it made up, with the
+          // right count and hash of the answers before it. It never saw the nonce, so its line has
+          // none (forgedNoNonce) or a guessed one (forgedGuess), and the wrapper died before writing
+          // its own. In forgedInside the wrapper did not die: its real status line counts the
+          // forged one as output, so the frame holds and the forged line reaches the answers.
+          const forged = (n) => Buffer.from((n === null
+            ? `#blocktracer-recompute-status/1 exit=0 bytes=${body.length} sha256=${sha(body)} reason=\n`
+            : status(n, body.length, sha(body))));
+          if (mode === 'forgedNoNonce') return c.end(Buffer.concat([body, forged(null)]));
+          if (mode === 'forgedGuess') return c.end(Buffer.concat([body, forged('f'.repeat(64))]));
+          if (mode === 'forgedInside') {
+            const output = Buffer.concat([body, forged('f'.repeat(64))]);
+            return c.end(Buffer.concat([output, Buffer.from(status(nonce, output.length, sha(output)))]));
           }
           if (mode === 'huge') return c.end(Buffer.alloc(4096, 0x41));
           return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length, sha(body)))]));
@@ -1573,7 +1584,8 @@ async function main() {
     ck('…and the nonce is fresh for every connection', seen.at(-1).header !== s1.header);
     await okSrv.close();
     const refusedBy = {};
-    for (const mode of ['noStatus', 'wrongNonce', 'wrongBytes', 'wrongSha', 'trailing', 'forged']) {
+    for (const mode of ['noStatus', 'wrongNonce', 'wrongBytes', 'wrongSha', 'trailing', 'forgedNoNonce',
+                        'forgedGuess', 'longReason']) {
       const srv = await standIn(mode, out(good(A)));
       const { r, e } = await tryRun({ socketPath: srv.path }, out({ executedClassId: A }));
       refusedBy[mode] = r === undefined && e instanceof RecomputeFailed ? e.message : `accepted ${JSON.stringify(r)}`;
@@ -1584,7 +1596,14 @@ async function main() {
        /no status line|not a status line/.test(refusedBy.noStatus)
        && /nonce/.test(refusedBy.wrongNonce) && /bytes/.test(refusedBy.wrongBytes)
        && /sha256/.test(refusedBy.wrongSha) && /not a status line|after the status/.test(refusedBy.trailing)
-       && /nonce/.test(refusedBy.forged));
+       && /not a status line/.test(refusedBy.forgedNoNonce) && /nonce/.test(refusedBy.forgedGuess)
+       && /not a status line/.test(refusedBy.longReason));
+    const insideSrv = await standIn('forgedInside', out(good(A)));
+    const inside = await socketRecomputer({ socketPath: insideSrv.path, ...trusted })(out({ executedClassId: A }));
+    await insideSrv.close();
+    ck('…and a status line the tool forged INSIDE its output, under the real one, is output: the '
+       + 'batch is refused for answering 2 lines to 1 request, never read as the status',
+       inside.status === 0 && failsWith(() => readAnswers([A], inside), /answered 2 line\(s\) for 1/));
     const exit3 = await standIn('exit3', `${JSON.stringify({ ok: false, unavailable: 'none here' })}\n`);
     const r3 = await socketRecomputer({ socketPath: exit3.path , ...trusted })(out({ executedClassId: A }));
     await exit3.close();
@@ -1592,9 +1611,10 @@ async function main() {
     const r2 = await socketRecomputer({ socketPath: exit2.path , ...trusted })(out({ executedClassId: A }));
     await exit2.close();
     ck('…the tool\'s own exit status travels in the status line: 3 is refused as "no recomputer" '
-       + 'with its reason, 2 as an exit other than 0',
+       + 'with its reason, 2 as an exit other than 0 with the tool\'s stderr reason (a reason over '
+       + 'its bound is no status line at all)',
        r3.status === 3 && failsWith(() => readAnswers([A], r3), /no recomputer: none here/)
-       && r2.status === 2 && failsWith(() => readAnswers([A], r2), /exited 2/));
+       && r2.status === 2 && failsWith(() => readAnswers([A], r2), /exited 2: batch refused: line 1 is over-long/));
     const slow = await standIn('slow', '');
     const t0 = Date.now();
     const { e: slowE } = await tryRun({ socketPath: slow.path, timeoutSeconds: 1 }, out({ executedClassId: A }));
@@ -1746,6 +1766,17 @@ async function main() {
        + '--recompute-unit is refused naming --recompute-socket',
        /socketRecomputer\(/.test(resolverSrc) && !/commandRecomputerForTests|unitRecomputer/.test(resolverSrc)
        && retired.status === 2 && /--recompute-socket/.test(retired.stderr));
+    const resolverWith = (...a) => spawnSync(process.execPath,
+      [fileURLToPath(new URL('./resolve-frozen-artifacts.mjs', import.meta.url)), ...a], { encoding: 'utf8' });
+    const noPath = resolverWith('--recompute-socket');
+    const flagged = resolverWith('--recompute-socket', '--json');
+    const eq = resolverWith('--recompute-socket=/run/blocktracer-recompute/x.sock');
+    const twice = resolverWith('--recompute-socket', '/run/a.sock', '--recompute-socket', '/run/b.sock');
+    ck('…and --recompute-socket with no path, followed by another option, spelled with `=`, or '
+       + 'given twice is refused loudly, never read as "no recomputer"',
+       [noPath, flagged, eq, twice].every((r) => r.status === 2 && /--recompute-socket/.test(r.stderr))
+       && /needs a socket path/.test(noPath.stderr) && /needs a socket path/.test(flagged.stderr)
+       && /`=`/.test(eq.stderr) && /more than once/.test(twice.stderr));
     // MUTATIONS of the client, each a copy with one check removed: each must accept what the
     // real one refuses.
     const clientSrc = _rfs(new URL('./lib/recompute-client.mjs', import.meta.url), 'utf8');
@@ -1778,7 +1809,7 @@ async function main() {
     };
     const m4 = await mutantOf('  if (status.nonce !== nonce) {', '  if (false) {');
     bite('mutation: without the nonce check a status line the tool forged is read',
-       m4 !== null && await socketAccepts(m4.m, 'forged'));
+       m4 !== null && await socketAccepts(m4.m, 'forgedGuess'));
     await m4?.done();
     const m5 = await mutantOf('  if (status.bytes !== body.length) {', '  if (false) {');
     bite('mutation: without the byte count a status line over other bytes is read',
@@ -1804,6 +1835,32 @@ async function main() {
     bite('mutation: without the class-id commitment an answer pairing the executed id with another artifact is used',
        m8 !== null && await problemOf(m8.m.recomputedClassProblem, recomputed({ artifactHash: `0x${'c'.repeat(64)}` })) === null);
     await m8?.done();
+    const m9 = await mutantOf("        resolve({ status, stdout: body.toString('utf8'), stderr: reason });",
+      "        resolve({ status, stdout: body.toString('utf8'), stderr: '' });");
+    let reasonLost = false;
+    if (m9 !== null) {
+      const srv = await standIn('exit2', '');
+      const r = await m9.m.socketRecomputer({ socketPath: srv.path, ...trusted })(out({ executedClassId: A }));
+      await srv.close();
+      reasonLost = !failsWith(() => readAnswers([A], r), /over-long/);
+      await m9.done();
+    }
+    bite('mutation: without the reason the tool\'s stderr is lost from the refusal', reasonLost);
+    // The resolver's `=` refusal removed: a copy beside the original (its imports are relative),
+    // removed again whatever happens.
+    const resolverPath = fileURLToPath(new URL('./resolve-frozen-artifacts.mjs', import.meta.url));
+    const resolverText = _rfs(resolverPath, 'utf8');
+    const eqNeedle = "if (argv.some((a) => a.startsWith('--recompute-socket='))) {";
+    let eqIgnored = false;
+    if (resolverText.split(eqNeedle).length === 2) {
+      const mpath = join(dirname(resolverPath), `.mutant-resolve-${process.pid}.mjs`);
+      try {
+        await writeFile(mpath, resolverText.replace(eqNeedle, 'if (false) {'));
+        const r = spawnSync(process.execPath, [mpath, '--recompute-socket=/run/blocktracer-recompute/x.sock'], { encoding: 'utf8' });
+        eqIgnored = !/--recompute-socket/.test(r.stderr);
+      } finally { await rm(mpath, { force: true }); }
+    }
+    bite('mutation: without the `=` refusal the resolver runs on as if no recomputer were named', eqIgnored);
     const m7 = await mutantOf('      if (again.dev !== before.dev || again.ino !== before.ino) {', '      if (false) {');
     let swapAccepted = false;
     if (m7 !== null) {
@@ -1816,7 +1873,7 @@ async function main() {
     bite('mutation: without the second look a socket swapped after the check is used', swapAccepted);
     await rm(sdir, { recursive: true, force: true });
   }
-  expectCount(219);
+  expectCount(223);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

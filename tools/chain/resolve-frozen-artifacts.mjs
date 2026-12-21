@@ -129,6 +129,19 @@ for (const retired of ['recompute-unit', 'recompute-dir']) {
       + '--recompute-socket <path>, and no file is shared with it');
   }
 }
+// The option is parsed strictly: a path missing, given as `--recompute-socket=<path>`, or given
+// twice is refused, because the generic parser would read each of those as "no recomputer", and a
+// run meant to recompute would then quietly withhold every class it was meant to answer.
+if (argv.some((a) => a.startsWith('--recompute-socket='))) {
+  die('--recompute-socket takes its path as the next argument; the `=` form is not read');
+}
+if (argv.filter((a) => a === '--recompute-socket').length > 1) die('--recompute-socket is given more than once');
+{
+  const i = argv.indexOf('--recompute-socket');
+  if (i >= 0 && (argv[i + 1] === undefined || argv[i + 1].startsWith('--'))) {
+    die('--recompute-socket needs a socket path');
+  }
+}
 const recomputeSocket = arg('recompute-socket');
 const recomputer = recomputeSocket === undefined ? null
   : socketRecomputer({ socketPath: recomputeSocket });
