@@ -310,12 +310,6 @@ type
       ## patterns and upstream allow-list below, and lists every container the run
       ## serves from the tree with the bytes it judged (`containerScanVerdictFindings`).
       ## With no in-process scanner, "" (none given) refuses every run.
-    privatePathPatterns*: string
-      ## The private-path patterns the verdict must have been reached under; "" is the
-      ## committed `tools/chain/private-path-patterns.json`, compiled in.
-    privatePathAllowlist*: string
-      ## The upstream allow-list the verdict must have been reached under; "" is the
-      ## committed `tools/chain/private-path-allowlist.json`, compiled in.
 
   ## ── `refreshContent`, and why "present ⇒ skip" is not enough on its own ────
   ##
@@ -1358,21 +1352,11 @@ proc containerScanVerdictFindings*(doc: JsonNode, generations: OrderedTable[stri
 
 proc containerScanFindings*(treeDir: string, generations: OrderedTable[string, string],
                             containerKeys: seq[string], opts: PublishOptions): seq[string] =
-  ## THE CONTAINER-SCAN GATE (see above), from the options: the verdict file, the
-  ## patterns and the allow-list are read now, and a missing or unreadable one is a
-  ## finding naming it, so the switch is refused (fail closed).
-  proc input(path, committed, what: string): tuple[sha: string, why: string] =
-    if path.len == 0: return (committed, "")
-    try: (sha256Hex(readFile(path)), "")
-    except CatchableError as e:
-      ("", "the " & what & " file " & path & " cannot be read (" & e.msg & ")")
-  let committed = committedScanInputsSha256()
-  let (patterns, pWhy) = input(opts.privatePathPatterns, committed.patterns,
-                               "private-path patterns")
-  let (allow, aWhy) = input(opts.privatePathAllowlist, committed.allowlist,
-                            "upstream allow-list")
-  for w in [pWhy, aWhy]:
-    if w.len > 0: result.add w
+  ## THE CONTAINER-SCAN GATE (see above), from the options: the verdict file is read
+  ## now, and a missing or unreadable one is a finding naming it, so the run is refused
+  ## (fail closed). The patterns and allow-list a verdict must name are the committed
+  ## ones; no option replaces them.
+  let (patterns, allow) = committedScanInputsSha256()
   if opts.containerScanVerdict.len == 0:
     result.add "no container-scan verdict was given (--container-scan-verdict FILE, " &
       "written by tools/chain/check-served-trees.mjs --verdict-out)"

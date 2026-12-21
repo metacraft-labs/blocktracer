@@ -49,7 +49,10 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { main as checkServedTrees, siteRegistry } from './check-served-trees.mjs';
 
-/** The publisher flags that take a value (`blocktracer_publish.nim` `valueFlags`). */
+/**
+ * The publisher flags that take a value (`blocktracer_publish.nim` `valueFlags`), and the
+ * two removed scan inputs, read only so that `scanArgsFor` can refuse them.
+ */
 const PUBLISH_VALUE_FLAGS = new Set(['tree', 't', 'backend', 'b', 'dest', 'd', 'bucket', 'endpoint',
   'prefix', 'chain', 'c', 'writer', 'w', 'declared-globals', 'base-generation', 'overwrite-pages',
   'parallelism', 'transfer-concurrency', 'forget-sitemap-part', 'reason', 'drops',
@@ -85,6 +88,14 @@ export function readPublishArgs(argv) {
  * why the scan cannot run. `liveCopy` is the staged copy a bucket publish is checked against.
  */
 export function scanArgsFor(p, { liveCopy = '', verdictOut, cache }) {
+  // The publisher's scan reads only the committed patterns and allow-list, and refuses
+  // these options by name; so does this file, before anything runs.
+  for (const [flag, v] of [['--private-path-patterns', p.patterns], ['--private-path-allowlist', p.allowlist]]) {
+    if (v !== undefined) {
+      return { refused: `${flag} was removed: the container scan reads only the committed `
+        + 'tools/chain/private-path-patterns.json and private-path-allowlist.json' };
+    }
+  }
   if (p.verdict) {
     return { refused: 'the publisher arguments already name a --container-scan-verdict; this '
       + 'file produces the verdict for the tree it publishes and passes no other' };
@@ -121,8 +132,6 @@ export function scanArgsFor(p, { liveCopy = '', verdictOut, cache }) {
   for (const c of newChains) args.push('--new-chain', c);
   // The publish judges the verdict against the files it is given; the scan reads the same ones.
   if (p.drops) args.push('--drops', p.drops);
-  if (p.patterns) args.push('--private-path-patterns', p.patterns);
-  if (p.allowlist) args.push('--private-path-allowlist', p.allowlist);
   return { args };
 }
 

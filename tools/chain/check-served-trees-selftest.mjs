@@ -1957,6 +1957,42 @@ console.log('the publisher scans the containers it serves in process, with no ve
         `MUTANT (${name}): ${what} is published (the arm goes red)`, r.stderr);
     }
   }
+
+  // ── THE SCAN'S INPUTS ARE THE COMMITTED FILES, AND NOTHING ELSE ─────────────────
+  // `--private-path-patterns` and `--private-path-allowlist` are refused by name (exit 2,
+  // nothing read or written); a lookalike the CLI does not know changes nothing the scan
+  // reads, so a private path is still refused under the committed patterns; and
+  // scanned-publish.mjs refuses to pass either.
+  {
+    const permissive = join(WORK, 'permissive-patterns.json');
+    writeFileSync(permissive, `${JSON.stringify({ format: 'blocktracer/private-path-patterns@1', patterns: [] })}\n`);
+    const PRIVATE_SPEC = { ...bytecodeOnly,
+      body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values: [{ name: 'opcode', value: { string: '/home/example-user/project/src/x.nr' } }] } : b)) };
+    for (const args of [['--private-path-patterns', permissive], ['--private-path-allowlist', permissive],
+      [`--private-path-patterns=${permissive}`]]) {
+      const t = rebuild(PRIVATE_SPEC);
+      const r = spawnSync(pubBin, ['--tree', t.site, '--backend', 'local', '--dest', t.live, '--chain', CHAIN,
+        '--no-lease', '--quiet', ...args], { encoding: 'utf8' });
+      ok(r.status === 2 && r.stderr.includes(`--${args[0].replace(/^--/, '').split('=')[0]}`) && r.stderr.includes('removed')
+         && servedGen(t.live) === '1',
+        `${args.join(' ').replace(permissive, 'FILE')}: refused by name with exit 2, nothing published`, r.stderr);
+    }
+    const typo = rebuild(PRIVATE_SPEC);
+    const tr = spawnSync(pubBin, ['--tree', typo.site, '--backend', 'local', '--dest', typo.live, '--chain', CHAIN,
+      '--no-lease', '--quiet', '--private-path-pattern', permissive], { encoding: 'utf8' });
+    ok(tr.status !== 0 && tr.stderr.includes('[private-path]') && servedGen(typo.live) === '1',
+      'an option the CLI does not know changes no input: the committed patterns still refuse the private path', tr.stderr);
+    const sp = spawnSync(process.execPath, [join(HERE, 'scanned-publish.mjs'), '--publish-bin', pubBin, '--',
+      '--tree', typo.site, '--backend', 'local', '--dest', typo.live, '--private-path-patterns', permissive], { encoding: 'utf8' });
+    ok(sp.status === 2 && sp.stderr.includes('--private-path-patterns') && servedGen(typo.live) === '1',
+      'scanned-publish.mjs refuses publisher arguments naming a scan input', sp.stderr);
+    const lax = mutantPublisher('override accepted', 'src/blocktracer_publish.nim',
+      '        stderr.writeLine removedScanInput(key)\n        quit 2\n', '        discard\n');
+    const mt = rebuild(PRIVATE_SPEC);
+    const mr = spawnSync(lax, ['--tree', mt.site, '--backend', 'local', '--dest', mt.live, '--chain', CHAIN,
+      '--no-lease', '--quiet', '--private-path-patterns', permissive], { encoding: 'utf8' });
+    ok(mr.status !== 2, 'MUTANT (the removed option accepted): it is no longer refused by name (the arms go red)', mr.stderr);
+  }
 }
 
 // ── Every caller publishes through the scan (tools/chain/scanned-publish.mjs) ─────
@@ -2131,6 +2167,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   + 6
   // The objects beside a withheld transaction's container: four arms and a control per
   // withholding rule (one rule has three), and six mutants.
-  + 5 + 4 + 6);
+  + 5 + 4 + 6
+  // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
+  + 6);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

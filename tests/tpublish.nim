@@ -2171,13 +2171,6 @@ suite "SEC-962 — the container scan: no switch without a passing verdict for e
     check ("the container-scan verdict " & missing & " cannot be read") in said
     check not readSyncState(store, DemoChain).present
 
-  test "MISSING INPUT: no private-path pattern file refuses, naming it":
-    var o = withVerdict(verdictFile("scan-nopat", unscannedVerdictJson(tree)))
-    o.privatePathPatterns = tmp("scan-nopat-file") / "private-path-patterns.json"
-    let (said, store) = attempt(tree, tmp("scan-nopat-store"), o)
-    check ("the private-path patterns file " & o.privatePathPatterns & " cannot be read") in said
-    check not readSyncState(store, DemoChain).present
-
   test "MISSING INPUT: a verdict reached without the patterns, or under other ones, refuses":
     var none = unscannedVerdictJson(tree)
     none.delete("privatePathPatternsSha256")

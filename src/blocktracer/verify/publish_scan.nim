@@ -31,14 +31,16 @@
 ## than a staged copy, so a publish into any origin judges them; the deploy check
 ## still runs the whole-tree rules over a staged copy before a client ships.
 ##
-## The patterns and the allow-list are the committed files unless the publish names
-## others; a file that cannot be read or parsed refuses every switch.
+## The patterns and the allow-list are the committed files, compiled in
+## (`committedPatterns`, `committedAllowlist`) and pinned by digest
+## (`publisher.committedScanInputsSha256`); nothing replaces them at run time. A copy
+## that does not parse refuses every publish.
 
 import std/[algorithm, json, os, sequtils, sets, strutils, tables]
 import results
 
 import ../chain/[source_display, display_decision]
-import ../contract/[identifier_encoding, shards]
+import ../contract/[identifier_encoding, sha256, shards]
 import ../publish/[objectstore, publisher]
 import ./[container_scan, private_paths, served_trace_rules, upstream_paths]
 
@@ -107,14 +109,14 @@ type
     allow*: UpstreamAllowlist
     why*: string  ## why they cannot be used ("" when they can)
 
-proc publishScanInputs*(patternsPath = "", allowlistPath = ""): PublishScanInputs =
-  ## The patterns and allow-list from the named files, or the committed ones for "".
-  let (p, pWhy) = (if patternsPath.len == 0:
-                     parsePrivatePathPatterns(committedPatterns, "tools/chain/private-path-patterns.json")
-                   else: loadPrivatePathPatterns(patternsPath))
-  let (a, aWhy) = (if allowlistPath.len == 0:
-                     parseUpstreamAllowlist(committedAllowlist, "tools/chain/private-path-allowlist.json")
-                   else: loadUpstreamAllowlist(allowlistPath))
+proc publishScanInputs*(): PublishScanInputs =
+  ## The committed patterns and allow-list, as compiled into this build. They are the
+  ## bytes `publisher.committedScanInputsSha256` digests, so a verdict is bound to them.
+  let (p, pWhy) = parsePrivatePathPatterns(committedPatterns, "tools/chain/private-path-patterns.json")
+  let (a, aWhy) = parseUpstreamAllowlist(committedAllowlist, "tools/chain/private-path-allowlist.json")
+  doAssert sha256Hex(committedPatterns) == committedScanInputsSha256().patterns and
+    sha256Hex(committedAllowlist) == committedScanInputsSha256().allowlist,
+    "the scan's compiled-in inputs differ from the ones a verdict is bound to"
   result = PublishScanInputs(patterns: p, allow: a)
   if pWhy.len > 0: result.why = "the private-path patterns cannot be used: " & pWhy
   elif aWhy.len > 0: result.why = "the upstream allow-list cannot be used: " & aWhy
