@@ -26,15 +26,31 @@
 // suite until someone decides which it is. FORBIDDEN flags relax the scan or a
 // deploy-time gate beside it, and no workflow or script may pass one.
 //
-// Not covered here: the Node launchers (`ingest-range.mjs`, `eth-ingest-range.mjs`,
-// `follow-eth-chain.mjs`) receive their binary through `--publish-bin`, which the shell
-// lines above are checked for, and their default (`blocktracer-publish` on PATH) is the
-// packaged publisher on the hosts that run them. Test files are not covered either: they
-// build or stub the binary on purpose.
+// THE NODE DRIVERS. Every `.mjs` under `tools/` that is not a test is read too
+// (`mjsFindings`): a `--publish-bin` default (`arg('publish-bin', X)`, or a `publishBin:`
+// default) must be `defaultPublishBin()` (`tools/chain/lib/publish-bin.mjs`, the in-repo
+// build), never a literal such as the bare name `blocktracer-publish`, which is a PATH
+// lookup, and no code spawns a publisher named by a literal. The four drivers (`ingest-range.mjs`, `eth-ingest-range.mjs`,
+// `follow-eth-chain.mjs`, `scanned-publish.mjs`) must each state that default.
+//
+// THE R2 UPLOAD PATHS, BY NAME. `publish-r2-site.yml` (which `deploy.yml`'s `deploy-r2`
+// job calls for dev and the previews), `r2-staging.yml` and `publish-r2.yml` must each
+// exist and build the in-repo publisher and run it against `--backend s3`; one renamed or
+// removed fails here by name rather than dropping out of the check.
+//
+// NO OTHER BUCKET WRITER. Every `aws s3` / `aws s3api` / `rclone` / `wrangler r2|pages`
+// command in the files above is classified (`bucketCommandClass`): read, lease-delete,
+// bucket-config, pages-deploy or content-upload. A content upload outside the publisher
+// is always a finding. Every other one must be listed, exactly (file and command text),
+// in BUCKET_COMMANDS with its class, and a listed one that is gone is a finding too, so
+// the exceptions are an inventory and never a pattern.
+//
+// Test files are not covered: they build or stub the binary on purpose.
 //
 // Mutants (in memory): a forbidden flag appended to an R2 workflow's invocation, that
-// workflow's build line removed, and a new unclassified flag added to the CLI each turn
-// the suite red. Offline, node only.
+// workflow's build line removed, a new unclassified flag added to the CLI, a driver's
+// default put back to a PATH lookup, a direct `aws s3 cp site/ s3://…` step, and
+// publish-r2-site.yml renamed each turn the suite red. Offline, node only.
 
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -76,6 +92,196 @@ export const FORBIDDEN = {
   'private-path-allowlist': 'replaces the upstream allow-list the scan excuses paths by',
   drops: 'replaces the reviewed drops allow-list of the deploy-time drop check',
 };
+
+/**
+ * Every bucket command a workflow or script may run outside the publisher, by file and
+ * exact command text (from the tool's name to the end of its logical line, whitespace
+ * collapsed), with its class, once per occurrence. Content uploads are never listed:
+ * they are findings. `pages-deploy` is the Cloudflare Pages upload of a built site,
+ * which deploy-cloudflare-pages.yml runs behind the served-tree check.
+ */
+export const BUCKET_COMMANDS = [
+  [".github/workflows/deploy-cloudflare-pages.yml","wrangler pages deploy site --project-name=\"$PROJECT_NAME\" --branch=\"$DEPLOY_BRANCH\" --commit-dirty=true | tee wrangler-deploy.log","pages-deploy"],
+  [".github/workflows/publish-r2-site.yml","aws s3 ls \"s3://$BUCKET/_leases/\" --endpoint-url \"$ENDPOINT\" 2>/dev/null | awk '{print $4}'); do","read"],
+  [".github/workflows/publish-r2-site.yml","aws s3 rm \"s3://$BUCKET/_leases/$k\" --endpoint-url \"$ENDPOINT\"","lease-delete"],
+  [".github/workflows/publish-r2.yml","aws s3 ls \"s3://$BUCKET/_leases/\" --endpoint-url \"$ENDPOINT\" 2>/dev/null || true)","read"],
+  [".github/workflows/publish-r2.yml","aws s3 cp \"s3://$BUCKET/_leases/$k\" - --endpoint-url \"$ENDPOINT\" 2>/dev/null | tr -d \"\\n\" || true)","read"],
+  [".github/workflows/publish-r2.yml","aws s3 sync \"s3://$LIVE_BUCKET/$prefix\" \"$LIVE_ORIGIN/$prefix\" --endpoint-url \"$R2_ENDPOINT\" --only-show-errors; do","read"],
+  [".github/workflows/publish-r2.yml","aws s3 ls \"s3://$BUCKET/_leases/\" --endpoint-url \"$ENDPOINT\" 2>/dev/null || true)","read"],
+  [".github/workflows/publish-r2.yml","aws s3 cp \"s3://$BUCKET/_leases/$k\" - --endpoint-url \"$ENDPOINT\" 2>/dev/null | tr -d \"\\n\" || true)","read"],
+  [".github/workflows/publish-r2.yml","aws s3 rm \"s3://$BUCKET/_leases/$k\" --endpoint-url \"$ENDPOINT\"","lease-delete"],
+  [".github/workflows/publish-r2.yml","aws s3 cp \"s3://$BUCKET/registry/chains.v1.json\" - --endpoint-url \"$ENDPOINT\" 2>/dev/null || true)","read"],
+  [".github/workflows/publish-r2.yml","aws s3api head-bucket --bucket \"$BUCKET\" --endpoint-url \"$ENDPOINT\" 2>&1); then","read"],
+  [".github/workflows/publish-r2.yml","aws s3 ls \"s3://$BUCKET/$prefix/\" --recursive --endpoint-url \"$ENDPOINT\" 2>/dev/null | awk \"{print \\$4}\" | sort || true)","read"],
+  [".github/workflows/publish-r2.yml","aws s3 ls \"s3://$LIVE_BUCKET/$prefix/\" --recursive --endpoint-url \"$ENDPOINT\" 2>/dev/null | awk \"{print \\$4}\" | sort || true)","read"],
+  [".github/workflows/publish-r2.yml","aws s3api head-object --bucket \"$LIVE_BUCKET\" --key \"$k\" --endpoint-url \"$ENDPOINT\" --query \"[ContentLength,ETag,ContentType,LastModified]\" --output text 2>/dev/null || true)","read"],
+  [".github/workflows/publish-r2.yml","aws s3api head-object --bucket \"$b\" --key assets/hydrate.js --endpoint-url \"$ENDPOINT\" --query ContentLength --output text 2>/dev/null || echo \"unreadable\")","read"],
+  [".github/workflows/r2-staging.yml","aws s3 ls \"s3://$STAGING_BUCKET/_leases/\" --endpoint-url \"$ENDPOINT\" 2>/dev/null | awk '{print $4}'); do","read"],
+  [".github/workflows/r2-staging.yml","aws s3 rm \"s3://$STAGING_BUCKET/_leases/$k\" --endpoint-url \"$ENDPOINT\"","lease-delete"],
+  ["scripts/go-live.sh","aws s3api put-bucket-cors --bucket \"$BUCKET\" --endpoint-url \"$ENDPOINT\" --cors-configuration \"file://$cors_json\" || { no \"could not set CORS on $BUCKET\"; exit 1; }","bucket-config"],
+  ["scripts/go-live.sh","aws s3api get-bucket-cors --bucket \"$BUCKET\" --endpoint-url \"$ENDPOINT\" | grep -q 'Range' || { no \"CORS read-back does not mention Range — the policy did not take\"; exit 1; }","read"],
+  ["tools/chain/stage-live-data-plane.sh","aws s3 sync \"s3://$bucket/$prefix\" \"$dest/$prefix\" --endpoint-url \"$endpoint\" --only-show-errors; do","read"],
+];
+
+const AWS_S3_VERBS = new Set(['ls', 'cp', 'mv', 'rm', 'sync', 'mb', 'rb', 'presign', 'website']);
+
+/**
+ * The class of one bucket command (`frag` starts at the tool's name): `read` (lists or
+ * copies OUT of a bucket), `lease-delete` (`aws s3 rm` of a `_leases/` key),
+ * `bucket-config`, `pages-deploy`, or `content-upload` (anything that writes objects:
+ * `aws s3 cp|sync|mv` into `s3://`, `aws s3 rm` of content, `aws s3api put-object|
+ * copy-object|upload-part|…`, `rclone copy|sync|…`, `wrangler r2 object put`). Null for
+ * prose that only mentions a tool.
+ */
+export function bucketCommandClass(frag) {
+  const s3 = (x) => /^["']?s3:\/\//.test(x ?? '');
+  let m = /^wrangler\s+(\w+)\s*(\w*)\s*(\w*)/.exec(frag);
+  if (m) {
+    if (m[1] === 'pages') return m[2] === 'deploy' ? 'pages-deploy' : null;
+    if (m[1] === 'r2') return m[2] === 'object' && m[3] === 'get' ? 'read' : 'content-upload';
+    return null;
+  }
+  m = /^rclone\s+(\w+)/.exec(frag);
+  if (m) return ['ls', 'lsf', 'lsd', 'lsl', 'cat', 'size', 'check', 'version'].includes(m[1]) ? 'read' : 'content-upload';
+  m = /^aws\s+s3api\s+([\w-]+)/.exec(frag);
+  if (m) {
+    if (/^(head|get|list)-/.test(m[1])) return 'read';
+    if (m[1] === 'put-bucket-cors') return 'bucket-config';
+    return 'content-upload';
+  }
+  m = /^aws\s+s3\s+(\S+)(?:\s+(\S+))?(?:\s+(\S+))?/.exec(frag);
+  if (m) {
+    const [, verb, a, b] = m;
+    if (!AWS_S3_VERBS.has(verb)) return null;
+    if (verb === 'ls' || verb === 'presign') return 'read';
+    if ((verb === 'cp' || verb === 'sync') && s3(a) && !s3(b)) return 'read';
+    if (verb === 'rm' && s3(a) && /\/_leases\//.test(a)) return 'lease-delete';
+    return 'content-upload';
+  }
+  return null;
+}
+
+/** Every bucket command in one shell-like file: `{line, text, cls}`. */
+export function bucketCommands(text) {
+  const out = [];
+  for (const { line, text: l } of logicalLines(text)) {
+    const starts = [...l.matchAll(/\b(?:aws\s+s3api|aws\s+s3|rclone|wrangler)\s/g)].map((m) => m.index);
+    starts.forEach((at, i) => {
+      const frag = l.slice(at, starts[i + 1] ?? l.length).replace(/\s+/g, ' ').trim();
+      const cls = bucketCommandClass(frag);
+      if (cls) out.push({ line, text: frag, cls });
+    });
+  }
+  return out;
+}
+
+/**
+ * Bucket-writer findings over the shell-like files `texts` (rel -> text): a content
+ * upload anywhere; any other bucket command not listed, exactly, in `inventory`, or
+ * listed under another class; and a listed command that is gone.
+ */
+export function bucketFindings(texts, inventory = BUCKET_COMMANDS) {
+  const findings = [];
+  const norm = (t) => t.replace(/\s+/g, ' ').trim();
+  const listed = new Map();
+  for (const [f, t, c] of inventory) {
+    const key = `${f}\0${norm(t)}`;
+    const e = listed.get(key) ?? { cls: c, count: 0, seen: 0 };
+    e.count += 1;
+    listed.set(key, e);
+  }
+  for (const [rel, text] of Object.entries(texts)) {
+    for (const c of bucketCommands(text)) {
+      const key = `${rel}\0${c.text}`;
+      if (c.cls === 'content-upload') {
+        findings.push(`${rel}:${c.line}: writes to a bucket directly (${c.text}); only blocktracer-publish uploads content, behind its scan`);
+        continue;
+      }
+      const e = listed.get(key);
+      if (!e || e.seen >= e.count) findings.push(`${rel}:${c.line}: an unlisted bucket command (${c.cls}): ${c.text}`);
+      else if (e.cls !== c.cls) findings.push(`${rel}:${c.line}: listed as ${e.cls}, classified ${c.cls}: ${c.text}`);
+      if (e) e.seen += 1;
+    }
+  }
+  for (const [key, e] of listed) {
+    if (e.seen < e.count) findings.push(`BUCKET_COMMANDS lists a ${e.cls} command that is gone: ${key.replace('\0', ': ')}`);
+  }
+  return findings;
+}
+
+/** The `.mjs` files read for the drivers' publisher: every non-test module under `tools/`. */
+export function scopeMjs(root = REPO) {
+  const out = [];
+  const walk = (d) => {
+    if (!existsSync(d)) return;
+    for (const e of readdirSync(d)) {
+      const p = join(d, e);
+      if (['node_modules', 'fixtures', '.git', 'tests', 'journeys'].includes(e)) continue;
+      if (statSync(p).isDirectory()) walk(p);
+      else if (e.endsWith('.mjs') && !/selftest|\.journey\.|-test\.mjs$/.test(e)) out.push(relative(root, p));
+    }
+  };
+  walk(join(root, 'tools'));
+  return out.sort();
+}
+
+/** The four drivers that run the publisher and take `--publish-bin`. */
+export const DRIVERS = ['tools/chain/ingest-range.mjs', 'tools/chain/eth-ingest-range.mjs',
+  'tools/chain/follow-eth-chain.mjs', 'tools/chain/scanned-publish.mjs'];
+
+/** Code without its comment lines and trailing `//` comments. */
+const codeOf = (text) => text.split('\n').map((l) => (/^\s*(\/\/|\*|\/\*)/.test(l) ? '' : l.replace(/(^|\s)\/\/.*$/, '$1')));
+
+/** One `.mjs` file: its `--publish-bin` defaults, and its findings. */
+export function mjsFindings(rel, text) {
+  const findings = [];
+  let defaults = 0;
+  codeOf(text).forEach((l, i) => {
+    const at = `${rel}:${i + 1}`;
+    for (const m of l.matchAll(/\barg\(\s*['"]publish-bin['"]\s*,\s*((?:[^()]|\([^()]*\))*)\)/g)) {
+      defaults += 1;
+      if (m[1].trim() !== 'defaultPublishBin()') {
+        findings.push(`${at}: --publish-bin defaults to ${m[1].trim()}, not defaultPublishBin() (the in-repo build)`);
+      }
+    }
+    for (const m of l.matchAll(/\bpublishBin:\s*([^,}]+)/g)) {
+      const v = m[1].trim();
+      if (v === 'defaultPublishBin()') defaults += 1;
+      else if (/^['"`]/.test(v)) findings.push(`${at}: publishBin defaults to the literal ${v}, not defaultPublishBin()`);
+    }
+    if (/\b(?:spawn|spawnSync|execFile|execFileSync|exec|execSync)\(\s*['"`][^'"`]*blocktracer-publish/.test(l)) {
+      findings.push(`${at}: spawns a publisher named by a literal`);
+    }
+  });
+  return { defaults, findings };
+}
+
+/** The R2 upload paths, by name, and the call that runs the site one for dev and previews. */
+export const R2_PATHS = ['.github/workflows/publish-r2-site.yml', '.github/workflows/r2-staging.yml',
+  '.github/workflows/publish-r2.yml'];
+
+/** Findings over the R2 paths in `files` (rel -> text), with `perFile` invocation counts. */
+export function r2PathFindings(files, perFile) {
+  const findings = [];
+  for (const f of R2_PATHS) {
+    const t = files[f];
+    if (t === undefined) { findings.push(`${f}: this R2 upload path is missing (renamed or removed)`); continue; }
+    if (!(perFile[f] > 0)) findings.push(`${f}: runs no blocktracer-publish`);
+    if (!logicalLines(t).some(({ text: l }) => /\bnim\s+c\b/.test(l) && l.includes(CLI) && /-o:\S*blocktracer-publish\b/.test(l))) {
+      findings.push(`${f}: does not build blocktracer-publish from ${CLI}`);
+    }
+    if (!logicalLines(t).some(({ text: l }) => /blocktracer-publish\s/.test(l) && /--backend\s+s3\b/.test(l))) {
+      findings.push(`${f}: runs no blocktracer-publish --backend s3`);
+    }
+  }
+  const deploy = files['.github/workflows/deploy.yml'];
+  const job = deploy === undefined ? '' : (/\n {2}deploy-r2:\n((?: {4,}.*\n|\s*\n)*)/.exec(deploy)?.[1] ?? '');
+  if (!/\buses:\s*\.\/\.github\/workflows\/publish-r2-site\.yml\b/.test(job)
+      || !/github\.ref_name == 'dev'/.test(job) || !/pull_request/.test(job)) {
+    findings.push('.github/workflows/deploy.yml: its deploy-r2 job does not call publish-r2-site.yml for dev and the previews');
+  }
+  return findings;
+}
 
 /** The flags `src/blocktracer_publish.nim` reads: every `of "flag"` in its `main`. */
 export function cliFlags(src) {
@@ -195,8 +401,11 @@ export function fileFindings(rel, text) {
   return { invocations, findings };
 }
 
-/** Every finding over the repository (or `files`, a map of rel -> text, in place of it). */
-export function repoFindings({ files = null, cliSrc = null } = {}) {
+/**
+ * Every finding over the repository (or `files`, a map of rel -> text of the shell-like
+ * files, and `mjs`, of the `.mjs` ones, in place of it).
+ */
+export function repoFindings({ files = null, cliSrc = null, mjs = null } = {}) {
   const findings = [];
   let invocations = 0;
   const perFile = {};
@@ -207,20 +416,39 @@ export function repoFindings({ files = null, cliSrc = null } = {}) {
     perFile[rel] = r.invocations;
     findings.push(...r.findings);
   }
+  findings.push(...r2PathFindings(texts, perFile));
+  findings.push(...bucketFindings(texts));
+  const modules = mjs ?? Object.fromEntries(scopeMjs().map((f) => [f, readFileSync(join(REPO, f), 'utf8')]));
+  const defaults = {};
+  for (const [rel, text] of Object.entries(modules)) {
+    const r = mjsFindings(rel, text);
+    defaults[rel] = r.defaults;
+    findings.push(...r.findings);
+  }
+  for (const d of DRIVERS) {
+    if (!(defaults[d] > 0)) findings.push(`${d}: states no --publish-bin default of defaultPublishBin()`);
+  }
   for (const f of cliFlags(cliSrc ?? readFileSync(join(REPO, CLI), 'utf8'))) {
     const classes = (f in ALLOWED ? 1 : 0) + (f in FORBIDDEN ? 1 : 0);
     if (classes !== 1) findings.push(`${CLI}: the flag --${f} is ${classes ? 'classified twice' : 'not classified'} (ALLOWED or FORBIDDEN, with the reason)`);
   }
-  return { findings, invocations, perFile };
+  return { findings, invocations, perFile, defaults };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   console.log('every blocktracer-publish a workflow or script runs is the in-repo build, with no flag that relaxes the scan');
   const files = Object.fromEntries(scopeFiles().map((f) => [f, readFileSync(join(REPO, f), 'utf8')]));
   const cliSrc = readFileSync(join(REPO, CLI), 'utf8');
-  const real = repoFindings({ files, cliSrc });
-  ok(real.findings.length === 0, 'no workflow or script runs another publisher or passes a forbidden flag',
+  const mjs = Object.fromEntries(scopeMjs().map((f) => [f, readFileSync(join(REPO, f), 'utf8')]));
+  const real = repoFindings({ files, cliSrc, mjs });
+  ok(real.findings.length === 0, 'no workflow, script or driver runs another publisher, passes a forbidden flag or writes a bucket around it',
     real.findings.join('\n'));
+  ok(DRIVERS.every((d) => real.defaults[d] > 0) && Object.keys(mjs).length >= 20,
+    `vacuity: each of the four drivers states its --publish-bin default (${Object.keys(mjs).length} .mjs files read)`,
+    JSON.stringify(real.defaults));
+  const inventory = Object.entries(files).flatMap(([f, t]) => bucketCommands(t).map((c) => `${f}:${c.line} ${c.cls}`));
+  ok(inventory.length === BUCKET_COMMANDS.length,
+    `vacuity: every listed bucket command is found, and nothing else (${inventory.length})`, inventory.join('\n'));
   const R2 = ['.github/workflows/publish-r2.yml', '.github/workflows/publish-r2-site.yml', '.github/workflows/r2-staging.yml'];
   ok(R2.every((f) => (real.perFile[f] ?? 0) > 0) && real.invocations >= 10,
     `vacuity: the three R2 workflows' invocations are found (${real.invocations} invocation(s) in ${Object.keys(files).length} files)`,
@@ -250,7 +478,42 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   ok(m3.findings.some((f) => f.includes('--skip-scan is not classified')),
     'MUTANT: a CLI flag nobody classified is refused');
 
+  // MUTANT: a driver's default put back to a PATH lookup, in each of the four.
+  for (const d of DRIVERS) {
+    const swapped = mjs[d].replace('defaultPublishBin()', '\'blocktracer-publish\'');
+    assert.notEqual(swapped, mjs[d], `the mutation has a target in ${d}`);
+    const m4 = repoFindings({ files, cliSrc, mjs: { ...mjs, [d]: swapped } });
+    ok(m4.findings.some((f) => f.startsWith(d) && /not defaultPublishBin/.test(f)),
+      `MUTANT: ${d}'s --publish-bin default back to a PATH lookup is refused`);
+  }
+  // MUTANT: a workflow that uploads the site to the bucket directly.
+  const direct = files[staging].replace('      - name: Read it back over HTTPS\n',
+    '      - name: Upload directly\n        run: aws s3 cp site/ s3://$BUCKET/ --recursive --endpoint-url "$ENDPOINT"\n'
+    + '      - name: Read it back over HTTPS\n');
+  assert.notEqual(direct, files[staging], 'the mutation has a target');
+  const m5 = repoFindings({ files: { ...files, '.github/workflows/r2-staging-copy.yml': direct }, cliSrc, mjs });
+  ok(m5.findings.some((f) => f.startsWith('.github/workflows/r2-staging-copy.yml') && f.includes('writes to a bucket directly')),
+    'MUTANT: a copy of a workflow with a direct `aws s3 cp site/ s3://$BUCKET/ --recursive` step is refused');
+  // MUTANT: the site R2 path renamed, so it would drop out of the check.
+  const renamed = { ...files };
+  renamed['.github/workflows/publish-r2-site-renamed.yml'] = renamed[site];
+  delete renamed[site];
+  const dy = '.github/workflows/deploy.yml';
+  renamed[dy] = renamed[dy].replace('uses: ./.github/workflows/publish-r2-site.yml', 'uses: ./.github/workflows/publish-r2-site-renamed.yml');
+  assert.notEqual(renamed[dy], files[dy], 'the mutation has a target in deploy.yml');
+  const m6 = repoFindings({ files: renamed, cliSrc, mjs });
+  ok(m6.findings.some((f) => f.startsWith(`${site}: this R2 upload path is missing`))
+     && m6.findings.some((f) => f.includes('deploy-r2 job does not call publish-r2-site.yml')),
+    `MUTANT: ${site} renamed is refused by name, and so is deploy.yml's call to it`);
+  // MUTANT: a listed read turned into a write (its listing is then stale, too).
+  const r2 = '.github/workflows/publish-r2.yml';
+  const moved = files[r2].replace('aws s3api head-bucket --bucket "$BUCKET"', 'aws s3api put-object --bucket "$BUCKET"');
+  assert.notEqual(moved, files[r2], 'the mutation has a target');
+  const m7 = repoFindings({ files: { ...files, [r2]: moved }, cliSrc, mjs });
+  ok(m7.findings.some((f) => f.startsWith(r2) && f.includes('writes to a bucket directly')) && m7.findings.some((f) => f.includes('is gone')),
+    'MUTANT: a listed read turned into an object write is refused, and its stale listing is named');
+
   console.log(`\nassertion count: ${n}`);
-  assert.equal(n, 3 + Object.keys(FORBIDDEN).length + 2);
+  assert.equal(n, 3 + 2 + Object.keys(FORBIDDEN).length + 2 + DRIVERS.length + 3);
   console.log('PASS');
 }

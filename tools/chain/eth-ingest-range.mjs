@@ -160,7 +160,7 @@
 //
 //   node tools/chain/eth-ingest-range.mjs --snapshot <capture tree> \
 //     [--state .eth-chain-state] [--chain ethereum-mainnet] \
-//     [--ingest-bin blocktracer-chain-ingest] [--publish-bin blocktracer-publish] \
+//     [--ingest-bin blocktracer-chain-ingest] [--publish-bin BIN (default: the in-repo build)] \
 //     [--backend local|s3] [--dest DIR | --bucket B --endpoint U --prefix P \
 //      --live-copy DIR] \
 //     [--expect-from N --expect-to M] [--generation G] [--pad 9] \
@@ -200,6 +200,7 @@ import { spawnSync } from 'node:child_process';
 import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
 import { scannedPublishArgv } from './scanned-publish.mjs';
+import { defaultPublishBin } from './lib/publish-bin.mjs';
 
 const HERE = 'tools/chain/eth-ingest-range.mjs';
 
@@ -280,7 +281,7 @@ export function main() {
   const chain = arg('chain', DEFAULT_CHAIN);
   const pad = intArg('pad', 9);
   const ingestBin = arg('ingest-bin', 'blocktracer-chain-ingest');
-  const publishBin = arg('publish-bin', 'blocktracer-publish');
+  const publishBin = arg('publish-bin', defaultPublishBin());
   const backend = arg('backend', 'local');
   const dest = arg('dest', join(stateDir, 'store'));
   const bucket = arg('bucket', '');

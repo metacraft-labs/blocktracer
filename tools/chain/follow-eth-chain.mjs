@@ -188,6 +188,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync,
          rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { defaultPublishBin } from './lib/publish-bin.mjs';
 
 const HERE = 'tools/chain/follow-eth-chain.mjs';
 
@@ -515,7 +516,7 @@ export async function main() {
     // row is one writer per chain.
     writer: arg('writer', `follow-eth-chain/${arg('chain', DEFAULT_CHAIN)}`),
     ingestBin: arg('ingest-bin', 'blocktracer-chain-ingest'),
-    publishBin: arg('publish-bin', 'blocktracer-publish'),
+    publishBin: arg('publish-bin', defaultPublishBin()),
     interval: intArg('interval', 60),
     capacity: intArg('tick-capacity', 3),
     max: intArg('max', 6),
