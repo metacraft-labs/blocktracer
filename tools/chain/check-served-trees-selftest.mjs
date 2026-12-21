@@ -1511,6 +1511,134 @@ console.log('the publish switches only behind this check\'s verdict for exactly 
      'a check refused for a missing pattern file leaves no verdict (an earlier one is removed), and the publish is refused');
 }
 
+// ── Every caller publishes through the scan (tools/chain/scanned-publish.mjs) ─────
+// The followers (`eth-ingest-range.mjs`, `ingest-range.mjs`), the proofs, go-live.sh and
+// the `publish` recipe run the publisher through scanned-publish.mjs, which scans exactly
+// the tree it publishes over the store's live copy and passes the verdict. Real scan, real
+// publisher, real containers. One stand-in: a publisher that only records that it ran
+// (`stubPublisher`), where the arm's claim is that the publisher was NOT run. The
+// follower arms run `eth-ingest-range.mjs` end to end with an ingest stand-in that writes
+// the case's tree (`stubIngest`): the follower's filing and ledger are its own, and the
+// ingest's output is what the arm is about, so a fixed tree is the honest input.
+console.log('every caller publishes through the container scan of the tree it publishes (SEC-962)');
+{
+  const pubBin = join(WORK, 'blocktracer-publish');
+  const SP = join(HERE, 'scanned-publish.mjs');
+  const servedGen = (live) => JSON.parse(readFileSync(join(live, `d/${CHAIN}/current.json`), 'utf8')).generation;
+  const rebuild = (spec, gen = '2') => scenario((t) => {
+    generation(t.live, '1');
+    txObject(t.live);
+    withdraw(t.live);
+    generation(t.site, gen);
+    trace(t.site, spec);
+  });
+  const wrapped = (t, { script = SP, bin = pubBin, extra = [], own = [] } = {}) => spawnSync(process.execPath,
+    [script, '--publish-bin', bin, '--scan-cache', CACHE, ...own, '--', '--tree', t.site, '--backend', 'local',
+      '--dest', t.live, '--chain', CHAIN, '--no-lease', '--quiet', ...extra], { encoding: 'utf8' });
+  const stubPublisher = () => {
+    const bin = join(WORK, `stub-publish-${caseN}`);
+    const marker = `${bin}.ran`;
+    writeFileSync(bin, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+    return { bin, marker };
+  };
+
+  const clean = rebuild(bytecodeOnly);
+  const w1 = wrapped(clean);
+  if (w1.status !== 0) console.log(w1.stdout, w1.stderr);
+  ok(w1.status === 0 && servedGen(clean.live) === '2',
+     'CONTROL: scanned-publish scans a clean rebuilt generation and the publisher switches it');
+
+  const dirty = rebuild(withDebug());
+  const stub = stubPublisher();
+  const w2 = wrapped(dirty, { bin: stub.bin });
+  ok(w2.status === 1 && w2.stderr.includes('[withheld-debug-data]') && !existsSync(stub.marker)
+     && servedGen(dirty.live) === '1',
+     'a tree whose container carries a withheld class\'s debug data is refused by the scan; the publisher never runs');
+
+  const s3 = rebuild(bytecodeOnly);
+  const stub3 = stubPublisher();
+  const w3 = spawnSync(process.execPath, [SP, '--publish-bin', stub3.bin, '--scan-cache', CACHE, '--',
+    '--tree', s3.site, '--backend', 's3', '--bucket', 'b', '--chain', CHAIN], { encoding: 'utf8' });
+  ok(w3.status === 2 && w3.stderr.includes('none was given') && !existsSync(stub3.marker),
+     'a bucket publish with no staged live copy is REFUSED before anything runs, never published unscanned');
+
+  // The first publish of a chain into an empty local store: the store is the origin, it
+  // serves no pointer for the chain, and the upload builds it.
+  const fresh = rebuild(bytecodeOnly);
+  rmSync(fresh.live, { recursive: true, force: true });
+  txObject(fresh.site);
+  withdraw(fresh.site);
+  const w4 = wrapped(fresh);
+  if (w4.status !== 0) console.log(w4.stdout, w4.stderr);
+  ok(w4.status === 0 && servedGen(fresh.live) === '2',
+     'CONTROL: the first publish into an empty local store passes as a new chain and switches');
+  const w5 = spawnSync(process.execPath, [SP, '--publish-bin', stubPublisher().bin, '--scan-cache', CACHE,
+    '--live-copy', join(WORK, 'empty-live'), '--', '--tree', fresh.site, '--backend', 's3', '--bucket', 'b',
+    '--chain', CHAIN], { encoding: 'utf8' });
+  mkdirSync(join(WORK, 'empty-live'), { recursive: true });
+  const w5b = spawnSync(process.execPath, [SP, '--publish-bin', stubPublisher().bin, '--scan-cache', CACHE,
+    '--live-copy', join(WORK, 'empty-live'), '--', '--tree', fresh.site, '--backend', 's3', '--bucket', 'b',
+    '--chain', CHAIN], { encoding: 'utf8' });
+  ok(w5.status === 2 && w5b.status === 2 && w5b.stderr.includes('is not a staged live copy'),
+     'a staged copy that lacks the chain is refused unless the publish names it new (--allow-new-chain)');
+  const servesIt = rebuild(bytecodeOnly);
+  const w6 = await run({ site: servesIt.site, live: join(WORK, 'empty-live'), origin: servesIt.live },
+    ['--chain', CHAIN, '--new-chain', CHAIN]);
+  ok(failsWith(w6, 'is named new, and the origin\'s d/aztec-testnet/current.json is served'),
+     'a chain named new that the origin serves fails: a copy without its pointer is not a copy of the origin');
+
+  // THE FOLLOWER, end to end: eth-ingest-range.mjs files a snapshot, ingests, and publishes.
+  const stubIngest = (tree) => {
+    const bin = join(WORK, `stub-ingest-${caseN}`);
+    writeFileSync(bin, `#!${process.execPath}\nconst fs = require('node:fs');\nconst a = process.argv;\n`
+      + `fs.cpSync(${JSON.stringify(tree)}, a[a.indexOf('--out') + 1], { recursive: true });\n`
+      + 'console.log(JSON.stringify({ ok: true }));\n', { mode: 0o755 });
+    return bin;
+  };
+  const snapshot = join(WORK, 'follower-snapshot');
+  put(snapshot, 'snapshot.json', { format: JSON.parse(readFileSync(join(HERE, 'snapshot-format.json'), 'utf8')).current,
+    provenance: { chain: CHAIN, tool: 'selftest' }, blocks: [{ number: 7, hash: `0x${hex('block-7')}` }],
+    transactions: [] });
+  const follower = (t, script = join(HERE, 'eth-ingest-range.mjs')) => spawnSync(process.execPath,
+    [script, '--snapshot', snapshot, '--state', join(t.site, '..', 'state'), '--chain', CHAIN,
+      '--ingest-bin', stubIngest(t.site), '--publish-bin', pubBin, '--backend', 'local', '--dest', t.live,
+      '--writer', 'selftest', '--json'], { encoding: 'utf8', env: { ...process.env, XDG_CACHE_HOME: join(WORK, 'xdg') } });
+  mkdirSync(join(WORK, 'xdg', 'blocktracer'), { recursive: true });
+  cpSync(CACHE, join(WORK, 'xdg', 'blocktracer', 'served-trees'), { recursive: true });
+  const fClean = rebuild(bytecodeOnly);
+  const f1 = follower(fClean);
+  if (f1.status !== 0) console.log(f1.stdout, f1.stderr);
+  // The publisher switches only behind a passing verdict, so generation 2 served is the scan
+  // having passed for it.
+  ok(f1.status === 0 && servedGen(fClean.live) === '2',
+     'CONTROL: the follower (eth-ingest-range.mjs) publishes its tree behind a passing scan');
+  const fDirty = rebuild(withDebug());
+  const f2 = follower(fDirty);
+  if (f2.status === 0) console.log(f2.stdout, f2.stderr);
+  ok(f2.status !== 0 && f2.stderr.includes('[withheld-debug-data]') && servedGen(fDirty.live) === '1',
+     'the follower refuses to publish a tree whose scan fails; generation 1 stays served');
+
+  // THE MUTATION: scanned-publish.mjs with the verdict NOT passed to the publisher. The
+  // copy lives in this run's scratch directory and imports the committed modules by path.
+  const absImports = (src) => src.replace(/from '\.\/(.+?)'/g, (_, m) => `from '${join(HERE, m)}'`);
+  const mutSP = join(WORK, 'scanned-publish-mutant.mjs');
+  const spSrc = readFileSync(SP, 'utf8');
+  const dropped = spSrc.replace("[...publishArgv, '--container-scan-verdict', verdictOut]", 'publishArgv');
+  assert.notEqual(dropped, spSrc, 'the mutation applies');
+  writeFileSync(mutSP, absImports(dropped));
+  const mut1 = wrapped(rebuild(bytecodeOnly), { script: mutSP });
+  const mutEIR = join(WORK, 'eth-ingest-range-mutant.mjs');
+  writeFileSync(mutEIR, absImports(readFileSync(join(HERE, 'eth-ingest-range.mjs'), 'utf8'))
+    .replace(`from '${join(HERE, 'scanned-publish.mjs')}'`, `from '${mutSP}'`)
+    .replace('fileURLToPath(import.meta.url)', JSON.stringify(join(HERE, 'eth-ingest-range.mjs'))));
+  const mFol = rebuild(bytecodeOnly);
+  const mut2 = follower(mFol, mutEIR);
+  if (mut2.status === 0 || mut1.status === 0) console.log(mut1.stderr, mut2.stdout, mut2.stderr);
+  ok(mut1.status !== 0 && mut1.stderr.includes('no container-scan verdict was given')
+     && mut2.status !== 0 && servedGen(mFol.live) === '1',
+     'MUTANT (the verdict not passed through): the publish and the follower go red');
+}
+
 // ── The pieces no tree reaches (tests/tservedtrees.nim) ───────────────────────────
 console.log('the decoder\'s, the loader\'s and the key derivation\'s own contract (tests/tservedtrees.nim)');
 {
@@ -1532,6 +1660,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // and the Nim suite.
   + 28 + 76 + 84 + 34 + 23 + 1
   // The publish behind this check's verdict.
-  + 8);
+  + 8
+  // Every caller publishes through the scan (scanned-publish.mjs, the follower).
+  + 9);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

@@ -11,7 +11,7 @@
 //   node tools/chain/check-served-trees.mjs --site DIR --origin URL|DIR \
 //        --pointer-targets DIR [--cache DIR] [--drops FILE] [--helper BIN]
 //        [--private-path-patterns FILE] [--private-path-allowlist FILE]
-//        [--verdict-out FILE]
+//        [--verdict-out FILE] [--new-chain C]...
 //   node tools/chain/check-served-trees.mjs --origin URL|DIR --chain C \
 //        --generation G --upload-tree DIR --pointer-targets DIR …
 //
@@ -28,6 +28,13 @@
 // and when it lacks `d/{chain}/current.json` for any chain in the client's registry,
 // because a directory without the pointers the origin serves is not a staged live copy
 // and every rule that reads it would pass against absence.
+//
+// `--new-chain C` (repeatable) is the one exception, for the first publish of a chain:
+// the live copy need not hold `d/C/current.json`, and in exchange the origin must answer
+// that it does not serve C (a finding otherwise: an origin that serves C has a pointer a
+// live copy without it lost) and the upload must build C's generation (rule 1 below).
+// `tools/chain/scanned-publish.mjs` passes it for a chain the local store a publish writes
+// into does not serve, and for a bucket publish's `--chain C --allow-new-chain`.
 //
 // For each chain:
 //
@@ -157,11 +164,12 @@ const readLocal = (dir, rel) => {
  * Why `live` is not a staged live copy for `chains`, or `[]`: it must be a directory, and hold
  * `d/{chain}/current.json` for every chain the client being deployed reads.
  */
-export function liveCopyRefusals(live, chains) {
+export function liveCopyRefusals(live, chains, newChains = []) {
   if (!existsSync(live) || !statSync(live).isDirectory()) {
     return [`--pointer-targets ${live} does not exist; stage the live data plane first`];
   }
-  const missing = chains.filter((c) => !existsSync(join(live, 'd', c, 'current.json')));
+  const missing = chains.filter((c) => !newChains.includes(c)
+    && !existsSync(join(live, 'd', c, 'current.json')));
   return missing.length === 0 ? [] : [`--pointer-targets ${live} is not a staged live copy: it holds `
     + `no d/{chain}/current.json for ${missing.join(', ')}`];
 }
@@ -281,7 +289,7 @@ export function resolveHelper({ helper, cacheDir }) {
 }
 
 function parseArgs(argv) {
-  const o = { chains: [] };
+  const o = { chains: [], newChains: [] };
   const take = (i) => { if (i + 1 >= argv.length) throw new Error(`${argv[i]} needs a value`); return argv[i + 1]; };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -298,6 +306,7 @@ function parseArgs(argv) {
       case '--private-path-allowlist': o.allowlist = take(i); i++; break;
       case '--timeout-ms': o.timeoutMs = Number(take(i)); i++; break;
       case '--verdict-out': o.verdictOut = take(i); i++; break;
+      case '--new-chain': o.newChains.push(take(i)); i++; break;
       default: throw new Error(`unknown argument ${a}`);
     }
   }
@@ -327,18 +336,31 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
   if (!registered) fail('', `the upload carries no readable registry/chains.v*.json, so the client's chains are unknown`);
   const chains = o.chains.length ? o.chains : (registered ?? []);
   // Every chain the client reads, not only the ones this run checks: the client serves them all.
-  const refused = liveCopyRefusals(o.live, [...new Set([...(registered ?? []), ...o.chains])].sort());
+  const refused = liveCopyRefusals(o.live, [...new Set([...(registered ?? []), ...o.chains])].sort(),
+    o.newChains);
   if (refused.length) {
     for (const r of refused) console.error(`check-served-trees: REFUSED: ${r}`);
     return 2;
   }
   for (const c of o.chains) if (registered && !registered.includes(c)) fail(c, 'is not in the client registry');
+  for (const c of o.newChains) if (registered && !registered.includes(c)) fail(c, 'is named new and is not in the client registry');
   // The allow-list's shape is checked by the helper, which is what reads it.
   const drops = o.drops ?? join(HERE, 'source-display-drops.json');
   const read = originReader(o.origin, { timeoutMs: o.timeoutMs ?? 30000, fetchImpl });
+  // A NEW CHAIN: the live copy may lack its pointer only because the origin serves none (and,
+  // for a chain this run checks, because this upload builds it, below). An origin that
+  // serves it fails: a live copy without that pointer is not a copy of the origin.
+  for (const c of [...new Set(o.newChains)].sort()) {
+    const cur = await read(`d/${c}/current.json`);
+    if (cur.state !== 'absent') {
+      fail(c, `is named new, and the origin's d/${c}/current.json is ${cur.state === 'found'
+        ? 'served' : `unreadable (${cur.why})`}: a live copy without that pointer is not a copy of the origin`);
+    }
+  }
   for (const chain of chains) {
     const r = await servedGenerationFindings({ chain, site: o.site, read, generation: o.generation ?? null });
     for (const f of r.findings) fail(chain, f);
+    if (o.newChains.includes(chain) && !r.rebuilt) fail(chain, 'is named new, and this upload builds no generation of it');
     if (r.generation) generations[chain] = r.generation;
     console.error(`check-served-trees: ${chain}: serves generation ${r.generation ?? '(none)'}`
       + `${r.rebuilt ? ', rebuilt by this upload' : ''}`);

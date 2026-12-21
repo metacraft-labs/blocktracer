@@ -30,6 +30,14 @@
 #   scripts/go-live.sh --tree DIR --rehearse OUT  # the SAME sequence, local store
 #   scripts/go-live.sh --tree DIR --yes --refresh # supersede objects fixed since
 #
+# --live-copy DIR is REQUIRED with --yes: a staged copy of the bucket's data plane
+# (tools/chain/stage-live-data-plane.sh BUCKET ENDPOINT DIR). The publish runs
+# behind a container scan of the tree over what the bucket serves now, and the
+# publisher switches no chain without that scan's passing verdict for exactly the
+# generation it switches to (tools/chain/scanned-publish.mjs, SEC-962). Without a
+# live copy the apply REFUSES at step 3; the scan is never skipped. A rehearsal's
+# local store is its own live copy.
+#
 # REFRESH exists because the publisher's default is "present => skip", and that
 # default cannot correct anything. `d/{chain}/block/{hash}.json` is keyed by the
 # BLOCK's hash while its bytes are this producer's RENDERING of that block, so
@@ -60,7 +68,7 @@ ENDPOINT="${R2_ENDPOINT:-https://${ACCOUNT_ID}.r2.cloudflarestorage.com}"
 ZONE_ID="${CF_ZONE_ID:-3e380c5c250ae708bfaf2b38ceed750a}"
 DOMAIN="${BLOCKTRACER_DOMAIN:-blocktracer.org}"
 
-TREE="" ; APPLY=0 ; BIND=0 ; MISSING=0 ; REHEARSE="" ; REFRESH=0 ; LEDGER_DIR="${LEDGER_DIR:-.chain-state}"
+TREE="" ; APPLY=0 ; BIND=0 ; MISSING=0 ; REHEARSE="" ; REFRESH=0 ; LIVE_COPY="" ; LEDGER_DIR="${LEDGER_DIR:-.chain-state}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -69,6 +77,7 @@ while [[ $# -gt 0 ]]; do
     --yes)     APPLY=1; shift ;;
     --rehearse) REHEARSE="${2:?--rehearse needs an output directory}"; APPLY=1; shift 2 ;;
     --refresh) REFRESH=1; shift ;;
+    --live-copy) LIVE_COPY="${2:?--live-copy needs a directory}"; shift 2 ;;
     --bind)    BIND=1; shift ;;
     -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -166,19 +175,25 @@ if [[ ! -x "$publisher" ]]; then
   if [[ "$APPLY" -eq 1 ]]; then no "blocktracer-publish not found; build it first"; exit 1
   else plan "MISSING: blocktracer-publish (build before --yes)"; MISSING=$((MISSING+1)); fi
 fi
+# Every publish runs behind the container scan of this tree (SEC-962): the publisher
+# switches no chain without a passing verdict for exactly its generation.
+scanned=(node "$(dirname "$0")/../tools/chain/scanned-publish.mjs" --publish-bin "$publisher")
 if [[ -n "$REHEARSE" ]]; then
   mkdir -p "$REHEARSE"
-  "$publisher" --tree "$TREE" --backend local --dest "$REHEARSE" \
+  "${scanned[@]}" -- --tree "$TREE" --backend local --dest "$REHEARSE" \
     || { no "rehearsal publish failed — this is the apply path, and it is broken"; exit 1; }
   ok "rehearsal publish completed into $REHEARSE"
 elif [[ "$APPLY" -eq 1 ]]; then
+  [[ -n "$LIVE_COPY" ]] \
+    || { no "--live-copy DIR is required: stage the bucket's data plane with tools/chain/stage-live-data-plane.sh; the container scan is never skipped"; exit 1; }
   pub_args=(--tree "$TREE" --backend s3 --bucket "$BUCKET" --endpoint "$ENDPOINT")
   [[ "$REFRESH" -eq 1 ]] && pub_args+=(--refresh)
-  "$publisher" "${pub_args[@]}" \
+  "${scanned[@]}" --live-copy "$LIVE_COPY" -- "${pub_args[@]}" \
     || { no "publish failed — NOT binding the apex; the live site is untouched"; exit 1; }
   ok "publish completed"
 else
-  plan "$publisher --tree $TREE --backend s3 --bucket $BUCKET --endpoint $ENDPOINT"
+  [[ -n "$LIVE_COPY" ]] || { plan "MISSING: --live-copy DIR (stage it before --yes)"; MISSING=$((MISSING+1)); }
+  plan "scanned-publish.mjs --publish-bin $publisher --live-copy ${LIVE_COPY:-DIR} -- --tree $TREE --backend s3 --bucket $BUCKET --endpoint $ENDPOINT"
 fi
 
 # ── Step 4. Verify, per chain, BEFORE the apex moves ────────────────────────

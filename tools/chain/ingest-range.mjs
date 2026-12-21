@@ -66,9 +66,17 @@
 //     [--url https://aztec-testnet.drpc.org] [--chain aztec-testnet] \
 //     [--state .chain-state/<chain>] [--ingest-bin ./blocktracer-chain-ingest] \
 //     [--publish-bin ./blocktracer-publish] \
-//     [--backend local|s3] [--dest DIR | --bucket B --endpoint U --prefix P] \
+//     [--backend local|s3] [--dest DIR | --bucket B --endpoint U --prefix P \
+//      --live-copy DIR] \
 //     [--no-publish] [--no-merge] [--refetch] [--pad 9] [--json] \
 //     [--registry-seed <chains.vN.json>]
+//
+//   --live-copy   a staged copy of the bucket's data plane
+//                 (tools/chain/stage-live-data-plane.sh). The publish runs behind a
+//                 container scan of the tree it publishes over what the origin serves
+//                 (tools/chain/scanned-publish.mjs, SEC-962): a local store is its own
+//                 live copy, and an s3 publish without this flag is REFUSED before the
+//                 store is touched, never published unscanned.
 //
 //   --registry-seed  a registry object copied into the fresh tree BEFORE the
 //                    ingest, so `ingest.nim` adds this chain to the store's
@@ -138,6 +146,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, statSync,
          linkSync, copyFileSync } from 'node:fs';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
+import { scannedPublishArgv } from './scanned-publish.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
   publishableProvenance } from './lib/node-trust.mjs';
@@ -211,6 +220,7 @@ const dest = arg('dest', join(stateDir, 'store'));
 const bucket = arg('bucket', '');
 const endpoint = arg('endpoint', '');
 const prefix = arg('prefix', '');
+const liveCopy = arg('live-copy', '');
 // "" ⇒ derive it from the covered set; see `generationFor`.
 const generation = arg('generation', '');
 // Pacing and patience, both operator-set, because the sustainable rate is a
@@ -1970,9 +1980,14 @@ if (!noPublish) {
     if (endpoint) pargs.push('--endpoint', endpoint);
     if (prefix) pargs.push('--prefix', prefix);
   }
-  say(`publishing ${report.tree.files} objects via ${backend}…`);
+  say(`publishing ${report.tree.files} objects via ${backend}, behind a container scan of the tree…`);
   const tPub = Date.now();
-  const pub = runCapture(publishBin, pargs);
+  // THE PUBLISH RUNS BEHIND THE CONTAINER SCAN OF THIS TREE (SEC-962): the publisher switches
+  // no chain without a passing verdict bound to the generation, and scanned-publish.mjs
+  // produces exactly that verdict over this tree and the store's live copy, then passes it.
+  // A failed scan exits 1 and a refused one 2, so neither reads as the publisher's 4.
+  const pub = runCapture(process.execPath,
+    scannedPublishArgv({ publishBin, liveCopy, publishArgv: pargs }));
   report.publish = { ms: Date.now() - tPub, status: pub.status, backend,
                      dest: backend === 'local' ? dest : `${bucket}@${endpoint || 'aws'}`,
                      summary: parsePublish(pub.stdout) };

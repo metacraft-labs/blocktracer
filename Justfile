@@ -2206,8 +2206,12 @@ test-publish-sigterm:
     nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
     tests/publish-sigterm-selftest.sh "$w/blocktracer-publish" "$w/tree"
 
+# Behind the container scan of the tree over the store (`tools/chain/scanned-publish.mjs`,
+# SEC-962): the publisher switches no chain without that scan's passing verdict.
 publish tree="demo-site" dest="published":
-    nim c -r --hints:off src/blocktracer_publish.nim --tree {{tree}} --backend local --dest {{dest}}
+    nim c --hints:off -o:blocktracer-publish src/blocktracer_publish.nim
+    node tools/chain/scanned-publish.mjs --publish-bin ./blocktracer-publish -- \
+      --tree {{tree}} --backend local --dest {{dest}}
 
 # ── does the Ethereum range capture reach an object store, and do the four ──
 #    properties a deployed follower rests on hold for it?

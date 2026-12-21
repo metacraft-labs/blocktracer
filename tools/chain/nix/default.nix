@@ -275,6 +275,8 @@ let
       # The runtime pin the publish gate checks a --runtime against (lib/body-recheck.mjs).
       test -f "$out/tools/chain/lib/runtime-pin.json"
       test -f "$out/tools/chain/check-served-trees.mjs"
+      # Every publish in the tooling runs through it (the container scan before the switch).
+      test -f "$out/tools/chain/scanned-publish.mjs"
       test -f "$out/tools/chain/source-display-drops.json"
       runHook postInstall
     '';
