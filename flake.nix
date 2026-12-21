@@ -1143,7 +1143,12 @@
           '';
           installPhase = ''
             mkdir -p $out/bin
-            install -m 0755 bin/blocktracer-publish $out/bin/
+            # THE PUBLISHER CARRIES ITS OWN `brotli` (SEC-962): its container scan decodes a
+            # brotli-stored container by running `brotli`, and fails closed when it is not on
+            # PATH. Wrapped like the ingest, so the host's PATH is not what decides.
+            install -m 0755 bin/blocktracer-publish $out/bin/.blocktracer-publish-unwrapped
+            makeWrapper $out/bin/.blocktracer-publish-unwrapped $out/bin/blocktracer-publish \
+              --prefix PATH : ${pkgs.brotli}/bin
             install -m 0755 bin/blocktracer-chain-ingest $out/bin/.blocktracer-chain-ingest-unwrapped
             # THE RE-DERIVATION, OFFLINE, FROM THE PINNED RELEASES (SEC-962). A delta re-derives a
             # shown class whose capture offers no bundle only when given `--rederive-tool`, and
@@ -1184,6 +1189,10 @@
             test "$publishRc" = 2 || { cat publish.txt; echo "publish exit $publishRc, not a refusal"; exit 1; }
             grep -q 'only by Linux builds' publish.txt || { cat publish.txt; exit 1; }
             test -z "$(ls -A store)" || { echo "the refusing publish wrote to the store"; exit 1; }
+            # The publisher finds `brotli` through its wrapper on every platform.
+            grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-publish \
+              || { echo "blocktracer-publish is not wrapped with brotli on PATH"; exit 1; }
+            test -x ${pkgs.brotli}/bin/brotli
             runHook postInstallCheck
           '' else ''
             runHook preInstallCheck
@@ -1197,6 +1206,10 @@
               --integrity "$(${pkgs.jq}/bin/jq -r .integrity "$rel/pin.json")" \
               --contract FeeJuice --tarball "$rel/release.tgz" > rederived.json
             ${pkgs.jq}/bin/jq -e '.ok == true and (.debugDigest | length > 0)' rederived.json > /dev/null
+            # The publisher finds `brotli` through its wrapper on every platform.
+            grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-publish \
+              || { echo "blocktracer-publish is not wrapped with brotli on PATH"; exit 1; }
+            test -x ${pkgs.brotli}/bin/brotli
             runHook postInstallCheck
           '';
         };
