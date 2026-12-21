@@ -2352,3 +2352,80 @@ suite "SEC-962 — the container scan runs once per run, before anything is writ
     discard publisher.publishTree(newLocalObjectStore(storeDir), firstNoPtr, o)
     check storeSnapshot(storeDir) != before
     check readSyncState(newLocalObjectStore(storeDir), DemoChain).generation == "1"
+
+# ───────────────────────────────────────────────────────────────────────────
+# SEC-962: a trace directory is judged as one unit, and the bytes judged are the bytes put.
+# ───────────────────────────────────────────────────────────────────────────
+
+proc storeBytesOf(dir: string): seq[(string, string)] =
+  ## Every object of a local store with its bytes, sorted: "the store is unchanged".
+  if not dirExists(dir): return
+  for p in walkDirRec(dir, relative = true):
+    result.add (p.replace('\\', '/'), readFile(dir / p))
+  result.sort()
+
+proc firstTraceManifest(dir: string): string =
+  for p in walkDirRec(dir / "t", relative = true):
+    if p.endsWith("manifest.json"): return "t" / p
+  ""
+
+suite "SEC-962 — a stored trace object that differs from the tree's refuses the run":
+  let tree = tmp("unit-tree")
+  genGen1(tree, seed)
+  let m = firstTraceManifest(tree)
+
+  proc storeWithStaleManifest(name: string): string =
+    ## The tree published, then its trace manifest's stored copy changed in a field the
+    ## container hash does not cover (the hash, which the old skip compared, is kept).
+    result = tmp(name)
+    discard publishTree(newLocalObjectStore(result), tree, defaultOptions())
+    var j = parseJson(readFile(result / m))
+    j["staleField"] = %"written by another producer"
+    writeFile(result / m, $j)
+
+  test "vacuity: the tree serves a trace manifest":
+    check m.len > 0
+
+  for refresh in [false, true]:
+    test "a stored manifest with different bytes (same container hash) is refused" &
+         (if refresh: ", under --refresh too" else: ""):
+      let dest = storeWithStaleManifest("unit-store-" & $refresh)
+      let before = storeBytesOf(dest)
+      var o = defaultOptions()
+      o.refreshContent = refresh
+      var said = ""
+      try: discard publishTree(newLocalObjectStore(dest), tree, o)
+      except PublishError as e: said = e.msg
+      check ("trace object " & m & ": the origin already holds different bytes") in said
+      let unchanged = storeBytesOf(dest) == before
+      check unchanged
+
+  test "CONTROL: the same manifest stored with the tree's bytes publishes":
+    let dest = tmp("unit-store-same")
+    discard publishTree(newLocalObjectStore(dest), tree, defaultOptions())
+    let res = publishTree(newLocalObjectStore(dest), tree, defaultOptions())
+    check m in res[0].contentSkipped
+
+suite "SEC-962 — the bytes judged are the bytes put":
+  test "a tree container and facts object rewritten after the scan are not what is uploaded":
+    let tree = tmp("snap-tree")
+    genGen1(tree, seed)
+    let dest = tmp("snap-store")
+    var ct, facts = ""
+    for p in walkDirRec(tree, relative = true):
+      if ct.len == 0 and p.endsWith("trace.ct"): ct = p
+      if facts.len == 0 and p.startsWith("d/" & DemoChain & "/tx/") and p.endsWith(".json"): facts = p
+    check ct.len > 0 and facts.len > 0
+    let judgedCt = readFile(tree / ct)
+    let judgedFacts = readFile(tree / facts)
+    var o = defaultOptions()
+    var swapped = false
+    o.afterScan = proc () =
+      # Between the scan and the first write: another process rewrites the tree.
+      writeFile(tree / ct, "SWAPPED-AFTER-THE-SCAN")
+      writeFile(tree / facts, "{\"swapped\": true}")
+      swapped = true
+    discard publishTree(newLocalObjectStore(dest), tree, o)
+    check swapped
+    check readFile(dest / ct) == judgedCt
+    check readFile(dest / facts) == judgedFacts

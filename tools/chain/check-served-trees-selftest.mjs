@@ -2061,7 +2061,10 @@ console.log('the publisher scans the containers it serves in process, with no ve
     const STALE_MANIFEST = { schema: 1, chain: CHAIN, tx: TX, sourceBundles: {}, container: { file: 'other.ct' } };
     const arms = [
       ['facts mapping its address to a withheld class', { facts: STALE_FACTS }, '[withheld-debug-data]'],
-      ['a manifest that does not name the container', { manifest: STALE_MANIFEST }, 'the manifest beside it does not name it'],
+      // A stored trace object is judged as one unit with its container: one that differs
+      // from the tree's is refused by the read-back itself (`storedTraceConflicts`).
+      ['a manifest that does not name the container', { manifest: STALE_MANIFEST },
+        `trace object ${TRACE}/manifest.json: the origin already holds different bytes`],
     ];
     for (const [what, over, needle] of arms) {
       const t = kept(over);
@@ -2093,11 +2096,21 @@ console.log('the publisher scans the containers it serves in process, with no ve
       'stored facts the origin holds and cannot return: refused, naming the object', rl.stderr);
     const treeOnly = mutantPublisher('kept copies judged from the tree', 'src/blocktracer/publish/publisher.nim',
       '    let fromStore = storedCopiesKept(store, served, opts)\n', '    let fromStore = initHashSet[string]()\n');
-    for (const [what, over] of arms) {
+    {
+      const [what, over] = arms[0];
       const t = kept(over);
       const r = bare(t, treeOnly);
       ok(r.status === 0 && servedGen(t.live) === '2',
         `MUTANT (the kept copies judged from the tree): the chain switches over stored ${what} (the arm goes red)`, r.stderr);
+    }
+    const unitless = mutantPublisher('trace objects not read back', 'src/blocktracer/publish/publisher.nim',
+      'served.filterIt(it.startsWith("t/") or it.endsWith(".ct"))', 'served.filterIt(it.endsWith(".ct"))');
+    {
+      const [what, over] = arms[1];
+      const t = kept(over);
+      const r = bare(t, unitless);
+      ok(r.status === 0 && servedGen(t.live) === '2',
+        `MUTANT (only containers read back): the chain switches over stored ${what} (the arm goes red)`, r.stderr);
     }
   }
 
