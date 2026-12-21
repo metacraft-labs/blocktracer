@@ -40,6 +40,7 @@ import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericT
          DEFAULT_BLOCK_BUDGET_S }
   from './lib/replay.mjs';
 import { REDECIDABLE } from './lib/redecided-set.mjs';
+import { socketRecomputerForTests, socketPathProblemsForTests } from './test-support/recompute-socket.mjs';
 import { requestBatches, readAnswers, socketRecomputer, socketPathProblems, recomputedClassProblem, RecomputeFailed,
          RECOMPUTED_CLASS_FORMAT, MAX_REQUESTS } from './lib/recompute-client.mjs';
 
@@ -1570,17 +1571,17 @@ async function main() {
       return new Promise((res) => server.listen(path, async () => { await chmod(path, 0o660); res({ path, close }); }));
     };
     const tryRun = async (opts, text) => {
-      try { return { r: await socketRecomputer({ ...trusted, ...opts })(text) }; } catch (e) { return { e }; }
+      try { return { r: await socketRecomputerForTests({ ...trusted, ...opts })(text) }; } catch (e) { return { e }; }
     };
     const okSrv = await standIn('good', out(good(A)));
-    const run1 = await socketRecomputer({ socketPath: okSrv.path , ...trusted })(out({ executedClassId: A }));
+    const run1 = await socketRecomputerForTests({ socketPath: okSrv.path , ...trusted })(out({ executedClassId: A }));
     const s1 = seen.at(-1);
     ck('the socket runner sends a request header with a fresh 32-byte nonce, then the batch, and '
        + 'reads the answers back under a status line that names that nonce',
        /^#blocktracer-recompute-request\/1 nonce=[0-9a-f]{64}$/.test(s1.header)
        && s1.batch === out({ executedClassId: A }) && run1.status === 0
        && readAnswers([A], run1).get(A).contractClass.id === A);
-    await socketRecomputer({ socketPath: okSrv.path , ...trusted })(out({ executedClassId: A }));
+    await socketRecomputerForTests({ socketPath: okSrv.path , ...trusted })(out({ executedClassId: A }));
     ck('…and the nonce is fresh for every connection', seen.at(-1).header !== s1.header);
     await okSrv.close();
     const refusedBy = {};
@@ -1599,16 +1600,16 @@ async function main() {
        && /not a status line/.test(refusedBy.forgedNoNonce) && /nonce/.test(refusedBy.forgedGuess)
        && /not a status line/.test(refusedBy.longReason));
     const insideSrv = await standIn('forgedInside', out(good(A)));
-    const inside = await socketRecomputer({ socketPath: insideSrv.path, ...trusted })(out({ executedClassId: A }));
+    const inside = await socketRecomputerForTests({ socketPath: insideSrv.path, ...trusted })(out({ executedClassId: A }));
     await insideSrv.close();
     ck('…and a status line the tool forged INSIDE its output, under the real one, is output: the '
        + 'batch is refused for answering 2 lines to 1 request, never read as the status',
        inside.status === 0 && failsWith(() => readAnswers([A], inside), /answered 2 line\(s\) for 1/));
     const exit3 = await standIn('exit3', `${JSON.stringify({ ok: false, unavailable: 'none here' })}\n`);
-    const r3 = await socketRecomputer({ socketPath: exit3.path , ...trusted })(out({ executedClassId: A }));
+    const r3 = await socketRecomputerForTests({ socketPath: exit3.path , ...trusted })(out({ executedClassId: A }));
     await exit3.close();
     const exit2 = await standIn('exit2', '');
-    const r2 = await socketRecomputer({ socketPath: exit2.path , ...trusted })(out({ executedClassId: A }));
+    const r2 = await socketRecomputerForTests({ socketPath: exit2.path , ...trusted })(out({ executedClassId: A }));
     await exit2.close();
     ck('…the tool\'s own exit status travels in the status line: 3 is refused as "no recomputer" '
        + 'with its reason, 2 as an exit other than 0 with the tool\'s stderr reason (a reason over '
@@ -1671,6 +1672,8 @@ async function main() {
       userSocket: (t) => { t['/run/brc/x.sock'] = node('sock', 1000, 0o660); },
       openSocket: (t) => { t['/run/brc/x.sock'] = node('sock', 0, 0o666); },
     };
+    // The table arms run the client's check with only `lstat` replaced: root stays the one owner.
+    const pathForTests = (p, o) => socketPathProblemsForTests(p, { trustedUid: 0, ...o });
     const tableProblems = (check, defect) => {
       const t = goodTable(); if (defect) defects[defect](t);
       return check('/run/brc/x.sock', { lstat: onTable(t) }).problems;
@@ -1678,10 +1681,10 @@ async function main() {
     ck('…and on a table where it is the only defect: a root-owned 0755 path to a root-owned 0660 '
        + 'socket passes, and each single defect (also another\'s socket, or a mode that opens it to '
        + 'others) is refused with exactly one problem',
-       tableProblems(socketPathProblems, null).length === 0
-       && Object.keys(defects).every((d) => tableProblems(socketPathProblems, d).length === 1));
+       tableProblems(pathForTests, null).length === 0
+       && Object.keys(defects).every((d) => tableProblems(pathForTests, d).length === 1));
     ck('…and a path that is not normalised is refused (a `..` could leave the checked directories)',
-       socketPathProblems('/run/brc/../x.sock', { lstat: onTable(goodTable()) }).problems.length === 1);
+       pathForTests('/run/brc/../x.sock', { lstat: onTable(goodTable()) }).problems.length === 1);
     // THE SAME SOCKET AFTER CONNECTING: a path swapped between the check and the connection is
     // refused. Here the second look at the leaf reports another inode.
     let looks = 0;
@@ -1778,38 +1781,61 @@ async function main() {
        && /needs a socket path/.test(noPath.stderr) && /needs a socket path/.test(flagged.stderr)
        && /`=`/.test(eq.stderr) && /more than once/.test(twice.stderr));
     // THE TEST-ONLY INPUTS ARE UNREACHABLE IN PRODUCTION. `trustedUid` and `lstat` loosen the
-    // path check for the selftest; nothing a caller of the resolver controls (its arguments, its
-    // environment) may reach them. Checked over the code, comments removed: the resolver is the one
-    // production caller and passes `socketPath` alone; no other code than the client and this
-    // selftest names `trustedUid`; and the client reads neither the environment nor argv.
+    // path check for the selftest. They are parameters of the socket core only; the client binds
+    // them to root and the real `lstat`, and only the test-support module passes anything else.
+    // Checked over the code, comments removed:
+    //   * the resolver calls `socketRecomputer` exactly once, with exactly `{ socketPath }`;
+    //   * the socket core is imported by the client and the test-support module alone, and the
+    //     test-support module by this selftest alone;
+    //   * none of the three reads the environment or argv;
+    //   * and `socketRecomputer` itself refuses any option but a path and its two bounds.
     const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
     const codeOf = (text) => text.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
-    const unreachable = (resolverCode, clientCode, namers) =>
-      [...resolverCode.matchAll(/socketRecomputer\(([^)]*)\)/g)].map((m) => m[1].trim()).join('|') === '{ socketPath: recomputeSocket }'
-      && !/trustedUid|lstat/.test(resolverCode)
-      && !/process\.(env|argv)/.test(clientCode)
-      && JSON.stringify(namers) === JSON.stringify(['tools/chain/lib/recompute-client.mjs', 'tools/chain/replay-selftest.mjs']);
-    const namers = spawnSync('git', ['grep', '-l', 'trustedUid', '--', 'tools', 'src'], { encoding: 'utf8', cwd: repoRoot })
-      .stdout.trim().split('\n').filter((p) => p && codeOf(_rfs(join(repoRoot, p), 'utf8')).includes('trustedUid')).sort();
+    const importers = (name) => spawnSync('git', ['grep', '-l', name, '--', 'tools', 'src'], { encoding: 'utf8', cwd: repoRoot })
+      .stdout.trim().split('\n').filter((f) => f && new RegExp(`from '[^']*${name.replace(/[.]/g, '\\.')}'`).test(codeOf(_rfs(join(repoRoot, f), 'utf8')))).sort();
     const resolverCode = codeOf(_rfs(new URL('./resolve-frozen-artifacts.mjs', import.meta.url), 'utf8'));
-    const clientCode = codeOf(_rfs(new URL('./lib/recompute-client.mjs', import.meta.url), 'utf8'));
-    ck('the path check\'s test-only inputs are unreachable from the resolver\'s arguments or environment',
-       unreachable(resolverCode, clientCode, namers));
-    bite('mutation: a resolver that takes trustedUid from its environment fails that check',
+    const inputsCode = ['./lib/recompute-client.mjs', './lib/recompute-socket.mjs', './test-support/recompute-socket.mjs']
+      .map((rel) => codeOf(_rfs(new URL(rel, import.meta.url), 'utf8'))).join('\n');
+    const unreachable = (resolver, inputs, coreBy, supportBy) =>
+      [...resolver.matchAll(/socketRecomputer\(([^)]*)\)/g)].map((m) => m[1].trim()).join('|') === '{ socketPath: recomputeSocket }'
+      && !/trustedUid|lstat|recompute-socket\.mjs|test-support/.test(resolver)
+      && !/process\.(env|argv)/.test(inputs)
+      && JSON.stringify(coreBy) === JSON.stringify(['tools/chain/lib/recompute-client.mjs', 'tools/chain/test-support/recompute-socket.mjs'])
+      && JSON.stringify(supportBy) === JSON.stringify(['tools/chain/replay-selftest.mjs']);
+    const coreBy = importers('lib/recompute-socket.mjs').concat(importers('./recompute-socket.mjs')).filter((f, i, a) => a.indexOf(f) === i).sort();
+    const supportBy = importers('test-support/recompute-socket.mjs');
+    let extraRefused = '';
+    try { socketRecomputer({ socketPath: '/run/x.sock', trustedUid: process.getuid() }); } catch (e) { extraRefused = e.message; }
+    ck('the path check\'s test-only inputs are unreachable in production: the resolver passes a path '
+       + 'alone, only the client and the test-support module import the socket core, only this '
+       + 'selftest imports the test-support module, none reads the environment or argv, and '
+       + 'socketRecomputer refuses a trustedUid',
+       unreachable(resolverCode, inputsCode, coreBy, supportBy) && /refusing trustedUid/.test(extraRefused));
+    bite('mutation: a resolver that takes trustedUid from its environment, or imports the test-support '
+       + 'module, or a client that reads the environment, each fails that check',
        !unreachable(resolverCode.replace('socketRecomputer({ socketPath: recomputeSocket })',
-         'socketRecomputer({ socketPath: recomputeSocket, trustedUid: Number(process.env.BT_UID) })'), clientCode, namers)
-       && !unreachable(resolverCode, `${clientCode}\nconst u = process.env.BT_UID;`, namers));
-    // MUTATIONS of the client, each a copy with one check removed: each must accept what the
-    // real one refuses.
-    const clientSrc = _rfs(new URL('./lib/recompute-client.mjs', import.meta.url), 'utf8');
+         'socketRecomputer({ socketPath: recomputeSocket, trustedUid: Number(process.env.BT_UID) })'), inputsCode, coreBy, supportBy)
+       && !unreachable(resolverCode, inputsCode, coreBy, [...supportBy, 'tools/chain/resolve-frozen-artifacts.mjs'].sort())
+       && !unreachable(resolverCode, `${inputsCode}\nconst u = process.env.BT_UID;`, coreBy, supportBy));
+    // A mutant is a copy of the ONE module that holds the needle (the client, or the socket core
+    // it imports), written beside the original so its relative imports resolve, and removed after.
+    const mutable = ['./lib/recompute-client.mjs', './lib/recompute-socket.mjs']
+      .map((rel) => ({ path: fileURLToPath(new URL(rel, import.meta.url)) }))
+      .map((f) => ({ ...f, src: _rfs(f.path, 'utf8') }));
+    let mutants = 0;
     const mutantOf = async (needle, replacement) => {
-      if (clientSrc.split(needle).length !== 2) return null;
-      const md = await mkdtemp(join(tmpdir(), 'recompute-mutant-'));
-      const mp = join(md, 'client.mjs');
-      await writeFile(mp, clientSrc.replace(needle, replacement));
-      const m = await import(new URL(`file://${mp}`).href);
-      return { m, done: () => rm(md, { recursive: true, force: true }) };
+      const holders = mutable.filter((f) => f.src.split(needle).length === 2);
+      if (holders.length !== 1 || mutable.some((f) => f !== holders[0] && f.src.includes(needle))) return null;
+      const mp = join(dirname(holders[0].path), `.mutant-${process.pid}-${++mutants}.mjs`);
+      await writeFile(mp, holders[0].src.replace(needle, replacement));
+      try {
+        const m = await import(new URL(`file://${mp}`).href);
+        return { m, done: () => rm(mp, { force: true }) };
+      } catch (e) { await rm(mp, { force: true }); throw e; }
     };
+    // A mutated socket core, run as the client runs it but with the test inputs.
+    const runWith = (m, opts) => m.socketRunnerWith({ timeoutSeconds: 900, maxBytes: 256 << 20,
+      connect: net.createConnection, lstat: lstatSync, trustedUid: 0, ...opts });
     const accepts = (m, ids, r) => { try { m.readAnswers(ids, r); return true; } catch { return false; } };
     const m1 = await mutantOf('  if (lines.length !== ids.length) {', '  if (false) {');
     bite('mutation: without the line count a batch answering 1 of 2 requests is read',
@@ -1826,7 +1852,7 @@ async function main() {
     // The socket runner's three checks of the status line, each removed in turn.
     const socketAccepts = async (m, mode) => {
       const srv = await standIn(mode, out(good(A)));
-      try { await m.socketRecomputer({ socketPath: srv.path, ...trusted })(out({ executedClassId: A })); return true; }
+      try { await runWith(m, { socketPath: srv.path, ...trusted })(out({ executedClassId: A })); return true; }
       catch { return false; } finally { await srv.close(); }
     };
     const m4 = await mutantOf('  if (status.nonce !== nonce) {', '  if (false) {');
@@ -1850,7 +1876,7 @@ async function main() {
     ]) {
       const mp = await mutantOf(needle, `${needle.replace(/\S.*$/, '')}if (false) problems.push(`);
       bite(`mutation: without the check, ${what} is accepted`,
-        mp !== null && tableProblems(mp.m.socketPathProblems, defect).length === 0);
+        mp !== null && tableProblems((p, o) => mp.m.pathProblemsWith(p, { trustedUid: 0, ...o }), defect).length === 0);
       await mp?.done();
     }
     const m8 = await mutantOf('  if (String(derived).toLowerCase() !== id) {', '  if (false) {');
@@ -1862,7 +1888,7 @@ async function main() {
     let reasonLost = false;
     if (m9 !== null) {
       const srv = await standIn('exit2', '');
-      const r = await m9.m.socketRecomputer({ socketPath: srv.path, ...trusted })(out({ executedClassId: A }));
+      const r = await runWith(m9.m, { socketPath: srv.path, ...trusted })(out({ executedClassId: A }));
       await srv.close();
       reasonLost = !failsWith(() => readAnswers([A], r), /over-long/);
       await m9.done();
@@ -1883,19 +1909,26 @@ async function main() {
       } finally { await rm(mpath, { force: true }); }
     }
     bite('mutation: without the `=` refusal the resolver runs on as if no recomputer were named', eqIgnored);
+    const m10 = await mutantOf('  if (extra.length > 0) {', '  if (false) {');
+    let extraTaken = false;
+    if (m10 !== null) {
+      try { m10.m.socketRecomputer({ socketPath: '/run/x.sock', trustedUid: process.getuid() }); extraTaken = true; } catch { /* refused */ }
+      await m10.done();
+    }
+    bite('mutation: without the option check socketRecomputer takes a trustedUid', extraTaken);
     const m7 = await mutantOf('      if (again.dev !== before.dev || again.ino !== before.ino) {', '      if (false) {');
     let swapAccepted = false;
     if (m7 !== null) {
       looks = 0;
       const srv = await standIn('good', out(good(A)));
-      try { await m7.m.socketRecomputer({ socketPath: srv.path, ...swapped })(out({ executedClassId: A })); swapAccepted = true; } catch { /* refused */ }
+      try { await runWith(m7.m, { socketPath: srv.path, ...swapped })(out({ executedClassId: A })); swapAccepted = true; } catch { /* refused */ }
       await srv.close();
       await m7.done();
     }
     bite('mutation: without the second look a socket swapped after the check is used', swapAccepted);
     await rm(sdir, { recursive: true, force: true });
   }
-  expectCount(225);
+  expectCount(226);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;
