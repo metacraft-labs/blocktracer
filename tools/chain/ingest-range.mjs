@@ -346,11 +346,6 @@ const allowStoreHosts = allowStoreHostsFromArgv(argv);
 // reports `oldestHistoricBlockNumber: 1` — but that is a fact about the chain
 // and belongs in the caller's range, not in an argument check that cannot say
 // why it refused.
-// THE PUBLISHER, after every argument has been read and checked (so a bad argument is still
-// refused with its own sentence) and before anything runs: a missing or non-executable
-// publisher is refused now, not after the fetch, the replay and the ingest
-// (lib/publish-bin.mjs).
-{ const why = publishBinRefusal(publishBin, { publishes: !noPublish }); if (why) die(why); }
 const redecideMode = flag('redecide');
 // THE REPLAY NODE IS DECLARED BEFORE ANYTHING IS FETCHED (Chain-Data-Ingestion §4.9): a run
 // that will replay refuses here, exit 2, with zero requests to the node, rather than after
@@ -416,6 +411,12 @@ if (registrySeed) {
     process.exit(1);
   }
 }
+
+// THE PUBLISHER, after every argument has been read and checked (a bad argument, a missing
+// range and a re-decide left pending each keep their own answer) and before anything is
+// fetched, replayed or written: a missing or non-executable publisher is refused now, not
+// after the fetch, the replay and the ingest (lib/publish-bin.mjs).
+{ const why = publishBinRefusal(publishBin, { publishes: !noPublish }); if (why) die(why); }
 
 const say = (m) => { if (!jsonOnly) console.error(`ingest-range: ${m}`); };
 const padN = (n) => String(n).padStart(pad, '0');
