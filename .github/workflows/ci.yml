@@ -4047,6 +4047,73 @@ jobs:
 
           { echo "probe-a-rc=${a_rc}"; echo "probe-b-rc=${b_rc}"; } >> "${REPORT_DIR}/platform.txt"
 
+      # ── The served-tree check's selftest, with the allow-list's artifact proof ──
+      #
+      # SEC-962. `just check-served-trees-selftest` runs the decoder's Nim suite and
+      # then the selftest, which plants one defect per arm in real trees whose
+      # containers the pinned trace-format library writes, and proves that the
+      # upstream allow-list's paths equal, as a set, the absolute file_map paths of
+      # the one pinned release it cites. It needs `nim` and $CT_TRACE_FORMAT_NIM_SRC,
+      # which `nix develop .#ci` provides, so it runs here, in a job that already
+      # stands on Linux with Nix, and not in `deploy-gates`, which has no Nix.
+      #
+      # FAIL-CLOSED. The release is fetched by the exact URL the allow-list cites
+      # (https only, a hard 120 s limit, `--fail` on any HTTP error), and its bytes
+      # are checked against the cited sha512 integrity BEFORE anything reads them;
+      # only then is the verified file exported as $BT_UPSTREAM_ARTIFACT_TGZ. The
+      # selftest re-verifies that integrity itself and never touches the network
+      # when it is given the file. A failed fetch, a mismatch, a second allow-list
+      # entry (this step fetches exactly one) or a missing field fails the step;
+      # nothing here skips. The URL and integrity are read from the allow-list, so
+      # the step cannot verify against a different pin than the check uses.
+      #
+      # THE TOOLS COME FROM THE FLAKE'S OWN NIXPKGS. The ci shell carries curl,
+      # openssl and GNU coreutils but not jq, so the fetch and the check run in
+      # `nix shell --inputs-from .` over jq, openssl, coreutils and curl: every one
+      # resolved through this flake's locked nixpkgs, none from the runner image.
+      # The body is single-quoted, so it holds no apostrophe; the package list is
+      # a quoted array so that tools/deploy/check-workflow-shell.mjs reads the
+      # `-c` that follows as the shell body it is (a bare `jq` word before it reads
+      # as `jq -c`, compact output, and the body would go unchecked).
+      - name: Served-trees selftest, with the allow-list's artifact proof (SEC-962)
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          tgz="${RUNNER_TEMP}/served-trees-upstream-artifact.tgz"
+          rm -f "$tgz"
+          tools=("nixpkgs#jq" "nixpkgs#openssl" "nixpkgs#coreutils" "nixpkgs#curl")
+          nix shell --inputs-from . "${tools[@]}" --command bash -euo pipefail -c '
+              allow=tools/chain/private-path-allowlist.json
+              tgz="$1"
+              n="$(jq -e ".entries | length" "$allow")"
+              if [ "$n" != 1 ]; then
+                echo "::error::$allow lists $n entries; this step fetches exactly one" >&2
+                exit 1
+              fi
+              url="$(jq -er ".entries[0].release.tarball" "$allow")"
+              integrity="$(jq -er ".entries[0].release.integrity" "$allow")"
+              case "$url" in
+                https://registry.npmjs.org/*) ;;
+                *) echo "::error::unexpected tarball host: $url" >&2; exit 1 ;;
+              esac
+              case "$integrity" in
+                sha512-*) ;;
+                *) echo "::error::the cited integrity is not sha512" >&2; exit 1 ;;
+              esac
+              curl --fail --silent --show-error --location --proto =https --proto-redir =https \
+                --max-time 120 --output "$tgz" "$url"
+              got="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"
+              if [ "$got" != "$integrity" ]; then
+                rm -f "$tgz"
+                echo "::error::$url does not match the cited integrity" >&2
+                exit 1
+              fi
+              echo "verified $url ($integrity)"
+            ' fetch-upstream-artifact "$tgz"
+          export BT_UPSTREAM_ARTIFACT_TGZ="$tgz"
+          export XDG_CACHE_HOME="${RUNNER_TEMP}/served-trees-xdg"
+          nix develop .#ci --command just check-served-trees-selftest
+
       # ── What this run measured ──────────────────────────────────────────────
       - name: Write the report
         if: always()
