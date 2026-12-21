@@ -20,6 +20,15 @@ import ./store
 import ./paths
 import ./decode
 import ./session
+# The rule's scope table, read at compile time (no I/O); the same module the SDK's
+# `sources.nim` and the producers judge with.
+import ../blocktracer/chain/source_display
+
+proc sourceDisplayJudges*(s: ChainSession): bool =
+  ## Whether the source-display rule judges this chain: its slug, the instruction set
+  ## its registry row declares, or the recorder it pins (`sourceDisplayInScope`).
+  sourceDisplayInScope(s.chain, (if s.hasPin: s.pin.recorder.id else: ""),
+                       (if s.profile.vm.stated: @[s.profile.vm.instructionSet] else: @[]))
 
 # ---------------------------------------------------------------------------
 # Generation-scoped objects a root LISTS, possibly under an earlier generation
@@ -89,6 +98,12 @@ type
     hasState*: bool
     canonical*: bool
     finality*: string
+    sourceWithheld*: string
+      ## Why this generation shows none of the transaction's classes at source level,
+      ## from its txstate (Source-Resolution §4.4), or "" when it may show them. Where
+      ## the rule judges the chain a missing statement is a doubt, and reads as
+      ## `SourceWithheldUnstated`. It is display state and changes per generation, so
+      ## it is never read from the immutable facts.
     hasSelection*: bool
     selection*: TraceSelection
 
@@ -341,6 +356,10 @@ proc transaction*(store: ObjectStore, session: ChainSession,
     v.hasState = true
     v.canonical = st.node{"canonical"}.getBool
     v.finality = st.node{"finality"}.getStr
+  # WHETHER ANY CLASS OF THIS TRANSACTION MAY BE SHOWN AT SOURCE LEVEL: only where the
+  # txstate says null. A reason, an absent member or an absent state withholds them all.
+  if sourceDisplayJudges(session):
+    v.sourceWithheld = sourceWithheldMember(if v.hasState: st.node else: nil)
 
   let ov = store.getJson(
     traceSelectionPath(session.chain, session.traceSelectionVersion, txHash,

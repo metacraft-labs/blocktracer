@@ -265,7 +265,12 @@ check "$guard_one_rc" "…and admits a count of one, so it is not refusing every
   "returned $guard_one_rc"
 
 say "building the four binaries this drives, from this working tree"
-for pair in "chain_ingest:blocktracer-chain-ingest" "publish:blocktracer-publish" \
+# The publisher is built by name, so tools/chain/publish-invocations-selftest.mjs can see that
+# every publish below runs the in-repo build (SEC-962).
+nim c --hints:off -d:release --path:src -o:"$BIN/blocktracer-publish" src/blocktracer_publish.nim \
+  > "$WORK/build-publish.log" 2>&1 \
+  || { echo "blocktracer-publish build failed, see $WORK/build-publish.log" >&2; exit 2; }
+for pair in "chain_ingest:blocktracer-chain-ingest" \
             "verify_published:blocktracer-verify-published" \
             "follower_state:blocktracer-follower-state"; do
   src="${pair%%:*}"; out="${pair##*:}"

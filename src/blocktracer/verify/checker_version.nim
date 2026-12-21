@@ -1,0 +1,45 @@
+## The version of the container-scan checker, shared by the checker and the publisher
+## that accepts its verdict (SEC-962).
+##
+## `tools/chain/check-served-trees.mjs` writes a verdict stating the version of the
+## served-trees helper (`blocktracer_served_trees`) that reached it, and
+## `blocktracer-publish` accepts a verdict only from the EXACT checker it was built
+## with: the same served-trees rules (`ServedTreesVersion`), the same container rules
+## (`ContainerScanVersion`), the same pinned trace-format library (`TraceFormatSrc`,
+## the store path both builds are handed; `config.nims` defines it from
+## `$CT_TRACE_FORMAT_NIM_SRC`), under the committed private-path patterns and upstream
+## allow-list (`checkerVersionUnder`). A verdict from an older or newer checker, or from
+## a checker built against another decoder, is refused by name.
+##
+## Decoder-free, so the publisher can import it without the trace-format library.
+
+import std/os
+
+const ContainerScanVersion* = "container-scan/7"
+  ## Part of every cache key a caller derives from this module's verdict: a change
+  ## to what is decoded or how it is judged changes this, so no verdict reached by
+  ## an older rule is reused (`verify/container_scan`'s rules). `/2`: variable values are decoded and judged. `/3`:
+  ## every variable and call argument that is not a recorder register, the
+  ## variable-name and type tables, calls at an address that maps to no class,
+  ## and withheld function names in events are judged too. `/7`: `meta.dat`'s
+  ## strings and every member's stored bytes are matched against the private-path
+  ## patterns, and a path-table entry an upstream allow-list entry lists is marked
+  ## excusable rather than reported outright.
+
+const ServedTreesVersion* = "served-trees/8"
+  ## /8: above both lines it joins, so no verdict cached by either is reused: the
+  ## private-path checks (/7) and the per-transaction withholding (/4 on its own line).
+  ## A transaction the served generation withholds is judged with every class
+  ## withheld, and no allow-listed upstream path excuses anything in its containers.
+const TraceFormatSrc* {.strdefine.} = ""
+  ## The pinned library's source path the build was handed (its store path names
+  ## its content), part of the checker version.
+const CheckerVersion* = ServedTreesVersion & "+" & ContainerScanVersion & "+" &
+  TraceFormatSrc.extractFilename
+
+proc checkerVersionUnder*(patternsSha256, allowlistSha256: string): string =
+  ## The full version a verdict states: `CheckerVersion` under the patterns and the
+  ## allow-list it ran with (their sha256, first 16 hex digits each). The served-trees
+  ## helper states it, and keys its verdict cache by it.
+  CheckerVersion & "+patterns:" & patternsSha256[0 ..< min(16, patternsSha256.len)] &
+    "+allow:" & allowlistSha256[0 ..< min(16, allowlistSha256.len)]

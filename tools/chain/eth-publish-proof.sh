@@ -190,10 +190,26 @@ field() { # field <label> <publisher-output-file>
 renamed_keys() { # renamed_keys <strace-log> <store-root> — the keys written, sorted
   grep 'rename(' "$1" | awk -F'"' '{print $4}' | sed "s|^$2/||" | sort -u
 }
+# THE CONTAINER SCAN BEFORE EVERY PUBLISH (SEC-962). The publisher switches no chain without
+# a passing verdict for exactly the generation it switches to, written by the container scan
+# of the tree over what the store serves. `scanned-publish.mjs --scan-only` is that scan, for
+# the same publisher arguments, and writes the verdict without running the publisher, so the
+# arms below still trace the PUBLISHER's renames and nothing else. A scan that does not pass
+# fails the arm and its publish is not run.
+SCANNED="$(cd "$(dirname "$0")" && pwd)/scanned-publish.mjs"
+scan() { # scan <verdict> <dest> [publisher flags…]
+  local verdict="$1" dest="$2"; shift 2
+  node "$SCANNED" --scan-cache "$WORK/scan-cache" --scan-only "$verdict" -- \
+    --tree "$TREE" --backend local --dest "$dest" "$@" >> "$WORK/scan.log" 2>&1
+  local rc=$?
+  [ $rc -eq 0 ] || echo "      the container scan for $dest did not pass (rc=$rc); see $WORK/scan.log"
+  return $rc
+}
 publish() { # publish <log> [extra flags…]
   local log="$1"; shift
+  scan "$WORK/verdict.json" "$STORE" "$@" || return 1
   "$BIN/blocktracer-publish" --tree "$TREE" --backend local --dest "$STORE" "$@" \
-    > "$log" 2>&1
+    --container-scan-verdict "$WORK/verdict.json" > "$log" 2>&1
   return $?
 }
 
@@ -226,9 +242,10 @@ manifest "$STORE" "$WORK/m-after-1.txt"
 
 # ── ARM 2: IDEMPOTENT ──────────────────────────────────────────────────────────────────
 say "ARM 2 — the same tree again uploads ZERO and changes no byte (§2.3)"
+scan "$WORK/verdict.json" "$STORE" --writer proof-2
 strace -f -qq -e trace=rename -o "$WORK/trace-2.log" \
   "$BIN/blocktracer-publish" --tree "$TREE" --backend local --dest "$STORE" \
-  --writer proof-2 > "$WORK/p2.log" 2>&1
+  --writer proof-2 --container-scan-verdict "$WORK/verdict.json" > "$WORK/p2.log" 2>&1
 rc=$?
 check "$rc" "the second cycle exits 0" "rc=$rc"
 UP2=$(field "content uploaded" "$WORK/p2.log")
@@ -263,9 +280,10 @@ if [ -z "$VICTIM" ]; then
 fi
 check "$([ -n "$VICTIM" ] && echo 0 || echo 1)" "a content object was found to remove" "$VICTIM"
 rm -f "$STORE/$VICTIM"
+scan "$WORK/verdict.json" "$STORE" --writer proof-3
 strace -f -qq -e trace=rename -o "$WORK/trace-3.log" \
   "$BIN/blocktracer-publish" --tree "$TREE" --backend local --dest "$STORE" \
-  --writer proof-3 > "$WORK/p3.log" 2>&1
+  --writer proof-3 --container-scan-verdict "$WORK/verdict.json" > "$WORK/p3.log" 2>&1
 rc=$?
 check "$rc" "the delta cycle exits 0" "rc=$rc"
 UP3=$(field "content uploaded" "$WORK/p3.log")
@@ -301,9 +319,10 @@ check "$([ "$UP4" = "0" ] && [ "$RF4" = "0" ] && echo 0 || echo 1)" \
 check "$([ "$STORE_SHA" != "$TREE_SHA" ] && echo 0 || echo 1)" \
   "CONTROL: so the store still holds the OLD bytes" \
   "store $STORE_SHA, tree $TREE_SHA"
+scan "$WORK/verdict.json" "$STORE" --writer proof-5 --refresh
 strace -f -qq -e trace=rename -o "$WORK/trace-5.log" \
   "$BIN/blocktracer-publish" --tree "$TREE" --backend local --dest "$STORE" \
-  --writer proof-5 --refresh > "$WORK/p5.log" 2>&1
+  --writer proof-5 --refresh --container-scan-verdict "$WORK/verdict.json" > "$WORK/p5.log" 2>&1
 rc=$?
 check "$rc" "the --refresh cycle exits 0" "rc=$rc"
 UP5=$(field "content uploaded" "$WORK/p5.log")
@@ -332,9 +351,10 @@ check "$([ "$(sha256sum "$STORE/$MUT" | cut -c1-16)" = "$(sha256sum "$TREE/$MUT"
 # ── ARM 5: ORDER, from the kernel ──────────────────────────────────────────────────────
 say "ARM 5 — §2.2's write order, and the pointer flip last, read from the kernel"
 STORE_ORD="$WORK/store-order"
+scan "$WORK/verdict-order.json" "$STORE_ORD" --writer proof-order
 strace -f -qq -e trace=rename -o "$WORK/trace-order.log" \
   "$BIN/blocktracer-publish" --tree "$TREE" --backend local --dest "$STORE_ORD" \
-  --writer proof-order > "$WORK/p-order.log" 2>&1
+  --writer proof-order --container-scan-verdict "$WORK/verdict-order.json" > "$WORK/p-order.log" 2>&1
 rc=$?
 check "$rc" "a fresh traced publish exits 0" "rc=$rc"
 UPO=$(field "content uploaded" "$WORK/p-order.log")
@@ -403,8 +423,9 @@ echo "      has no per-object metadata to hold the header."
 say "ARM 7 — one writer per chain, under genuine concurrency (§2.3)"
 STORE_LEASE="$WORK/store-lease"
 LOCK="$STORE_LEASE/_leases/$CHAIN.lock"
+scan "$WORK/verdict-A.json" "$STORE_LEASE" --writer writer-A
 "$BIN/blocktracer-publish" --tree "$TREE" --backend local --dest "$STORE_LEASE" \
-  --writer writer-A > "$WORK/lease-A.log" 2>&1 &
+  --writer writer-A --container-scan-verdict "$WORK/verdict-A.json" > "$WORK/lease-A.log" 2>&1 &
 APID=$!
 # Busy-wait on A's own lease object: no sleep, and no assumption about how long a cycle
 # takes. B is started while A demonstrably holds it.
@@ -417,8 +438,9 @@ HOLDER=$(cat "$LOCK" 2>/dev/null | tr -d '\n')
 check "$([ "$HOLDER" = "writer-A" ] && echo 0 || echo 1)" \
   "writer A's lease is visible in the store while it publishes" \
   "holder='${HOLDER:-<none>}' after $SPINS spin(s)"
+scan "$WORK/verdict-B.json" "$STORE_LEASE" --writer writer-B
 "$BIN/blocktracer-publish" --tree "$TREE" --backend local --dest "$STORE_LEASE" \
-  --writer writer-B > "$WORK/lease-B.log" 2>&1
+  --writer writer-B --container-scan-verdict "$WORK/verdict-B.json" > "$WORK/lease-B.log" 2>&1
 rcB=$?
 check "$([ "$rcB" = "1" ] && echo 0 || echo 1)" "writer B is refused while the lease is held" \
   "rc=$rcB (want 1)"
@@ -428,8 +450,9 @@ wait "$APID"; rcA=$?
 check "$rcA" "writer A completes" "rc=$rcA"
 check "$([ ! -f "$LOCK" ] && echo 0 || echo 1)" "the lease is released when A finishes" \
   "$( [ -f "$LOCK" ] && echo "still held by $(cat "$LOCK")" || echo "lock object absent" )"
+scan "$WORK/verdict-B2.json" "$STORE_LEASE" --writer writer-B
 "$BIN/blocktracer-publish" --tree "$TREE" --backend local --dest "$STORE_LEASE" \
-  --writer writer-B > "$WORK/lease-B2.log" 2>&1
+  --writer writer-B --container-scan-verdict "$WORK/verdict-B2.json" > "$WORK/lease-B2.log" 2>&1
 rcB2=$?
 check "$rcB2" "writer B then proceeds, and its cycle uploads zero" \
   "rc=$rcB2, uploaded=$(field "content uploaded" "$WORK/lease-B2.log")"

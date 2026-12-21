@@ -69,3 +69,60 @@ export function classAnswerIsTheClass(answer, classId, block) {
   if (Number.isInteger(block) && Number.isInteger(registered) && registered > block) return false;
   return true;
 }
+
+// ── THE BINDING RULE FOR A ROW WHOSE EXECUTED CLASSES ARE NOT RECORDED ─────────────────────────
+//
+// Source-Resolution §4.4 ("A row whose executed classes are not recorded binds nothing at source
+// level") and Chain-Data-Ingestion §2: such a row's classes are bound `unbound`, bytecode level
+// only, with this reason shown, whatever their candidates would otherwise earn; and since a doubt gates display
+// the source and debug display for them is WITHHELD. The row and its trace still ingest.
+export const EXECUTED_CLASS_UNPINNED = 'executed-class-unpinned';
+/** The executed-class sources §4.4 accepts, as `executedClassIdFor` names them. */
+export const PINNED_EXECUTED_CLASS_SOURCES = Object.freeze(['capture', 'node-at-block']);
+
+/**
+ * Why no class of traced row `row` may be bound at source level, or `null`. `entries` are the
+ * per-contract resolutions about to be bound (a sidecar's, each naming `executedClassFrom`), and
+ * `positions` says whether positions are offered beside them.
+ *
+ * The same rule as `executedClassDoubt` in src/blocktracer/chain/source_display.nim, for a row in
+ * the source-display rule's scope (this tool resolves only such rows). A missing statement is a
+ * doubt:
+ *
+ *   - the producer flagged the row `executedClassUnpinned`;
+ *   - the row carries its own `artifacts` record and that record does not pin the executed classes
+ *     to the row's block (`contractReferenceBlock` absent or not its block, the list empty, or an
+ *     entry naming no class) — caught even when the producer did not flag it;
+ *   - the row carries its own pinned record and an entry names another class than that record
+ *     names for the entry's address, whatever source it states (an entry repeating the record
+ *     needs no source of its own: the record is its source);
+ *   - the row carries no record of its own and there is no entry either;
+ *   - positions are offered and there is no entry stating which classes they are in;
+ *   - the row carries no record of its own and an entry names no class, or does not name one of
+ *     the accepted sources of its executed class (a resolution measured by a resolver that used
+ *     the contract's CURRENT class names none).
+ */
+export function executedClassDoubt(row, entries = [], positions = false) {
+  if (row === null || typeof row !== 'object') return EXECUTED_CLASS_UNPINNED;
+  if (row.executedClassUnpinned === true) return EXECUTED_CLASS_UNPINNED;
+  const list = Array.isArray(entries) ? entries : [];
+  if (positions && list.length === 0) return EXECUTED_CLASS_UNPINNED;
+  const lower = (v) => (typeof v === 'string' ? v.toLowerCase() : '');
+  if (Object.hasOwn(row, 'artifacts')) {
+    const block = row.blockNumber;
+    const recorded = Array.isArray(row.artifacts) && row.artifacts.length > 0
+      && Number.isInteger(block) && row.contractReferenceBlock === block
+      && row.artifacts.every((a) => typeof a?.contractClassId === 'string' && a.contractClassId !== '');
+    if (!recorded) return EXECUTED_CLASS_UNPINNED;
+    // An entry must repeat the record for its address: the record is its source.
+    const agrees = (e) => row.artifacts.some((a) => lower(a?.address) !== ''
+      && lower(a.address) === lower(e?.address) && lower(a.contractClassId) === lower(e?.contractClassId));
+    return list.every(agrees) ? null : EXECUTED_CLASS_UNPINNED;
+  }
+  if (list.length === 0) return EXECUTED_CLASS_UNPINNED;
+  for (const e of list) {
+    if (typeof e?.contractClassId !== 'string' || e.contractClassId === ''
+        || !PINNED_EXECUTED_CLASS_SOURCES.includes(e?.executedClassFrom)) return EXECUTED_CLASS_UNPINNED;
+  }
+  return null;
+}

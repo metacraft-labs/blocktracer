@@ -60,14 +60,38 @@
 import std/[json, os, parseopt]
 import blocktracer/chain/ingest
 import blocktracer/contract/container_encoding
+import blocktracer/publish/chain_host
 
 proc usage() =
   stderr.writeLine """usage:
   blocktracer-chain-ingest --snapshot DIR --out DIR [--generation G]
                            [--scope full|curated|curatedIfWhole|delta] [--base DIR]
-                           [--container-encoding br|identity]"""
+                           [--container-encoding br|identity]
+                           [--rederive-tool tools/chain/rederive-class.mjs
+                            [--rederive-releases DIR]]
+                           [--debug-digest-tool tools/chain/debug-digest.mjs]
+
+  --rederive-tool lets a delta name a served bundle in its own pointer for a shown
+  class whose capture offers no bundle, after re-deriving that bundle from the
+  release tools/chain/source-display.json pins (fetched from the npm registry).
+  Without it every such class is withdrawn (Static-Site-Architecture.md §2.1a).
+
+  --rederive-releases reads each release from a pinned-release set instead of the
+  registry: a directory holding, per release, `release.tgz` and the `pin.json` that
+  names it (the set the capture runtime is packaged with, which its wrapper exports).
+  A release the set does not hold is not re-derived, and its class is withdrawn.
+
+  --debug-digest-tool recomputes, by the shared digest rule, the debug digest of every
+  source bundle the capture or its sidecar offers for a class the source-display rule
+  judges, from the debug information the bundle carries; a bundle whose digest is not
+  every recorded one is withheld. Without it every such bundle is withheld."""
 
 proc main() =
+  # CHAIN DATA IS INGESTED BY LINUX BUILDS ONLY (SEC-962): the re-derivation's pinned
+  # releases and the capture runtime do not exist elsewhere; refuse, never ingest without.
+  when not chainDataHost:
+    stderr.writeLine chainDataRefusal("blocktracer-chain-ingest")
+    quit ExitChainDataUnsupported
   var
     snapshotDir = ""
     outDir = ""
@@ -77,6 +101,9 @@ proc main() =
     wantDelta = false
     encoding = ceBrotli
     pending = ""
+    rederiveTool = ""
+    rederiveReleases = ""
+    debugDigestTool = ""
 
   proc assign(k, v: string) =
     case k
@@ -100,10 +127,14 @@ proc main() =
           "'curatedIfWhole', got '" & v & "'"
         quit 2
     of "base": baseDir = v
+    of "rederive-tool": rederiveTool = v
+    of "rederive-releases": rederiveReleases = v
+    of "debug-digest-tool": debugDigestTool = v
     else: discard
 
   const valueFlags = ["snapshot", "s", "out", "o", "generation", "g", "scope",
-                      "container-encoding", "base"]
+                      "container-encoding", "base", "rederive-tool",
+                      "rederive-releases", "debug-digest-tool"]
   var p = initOptParser()
   for kind, key, val in p.getopt():
     case kind
@@ -131,13 +162,20 @@ proc main() =
     stderr.writeLine "error: --scope delta needs --base DIR, the tree this chain " &
       "has already published"
     quit 2
+  if rederiveReleases.len > 0 and (rederiveTool.len == 0 or not dirExists(rederiveReleases)):
+    stderr.writeLine "error: --rederive-releases needs --rederive-tool and an existing " &
+      "directory, got '" & rederiveReleases & "'"
+    quit 2
   createDir outDir
   var ing: IngestResult
   try:
     ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: snapshotDir,
                                       generation: generation, scope: scope,
                                       containerEncoding: encoding,
-                                      baseDir: baseDir))
+                                      baseDir: baseDir,
+                                      rederive: ingestRederiver(rederiveTool, rederiveReleases),
+                                      debugDigest: (if debugDigestTool.len == 0: nil
+                                                    else: nodeDebugDigester(debugDigestTool))))
   except CatchableError as e:
     # THE REFUSAL IS THE PRODUCT, not an error to swallow: `ingest.nim` raises
     # rather than publishing a half-ingested chain, and a range operation has to
@@ -167,6 +205,8 @@ proc main() =
     "observedTransactions": ing.observedTransactions,
     "windowFrom": ing.windowFrom,
     "windowTo": ing.windowTo,
+    # What the capture's artifact-resolution sidecar did not supply, and why.
+    "sidecarNotices": ing.sidecarNotices,
   }).pretty
 
 main()

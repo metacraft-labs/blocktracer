@@ -15,14 +15,45 @@
 ##   * §2.1 determinism incident — an input-addressed key present with different
 ##     bytes is reported and never silently overwritten.
 ##
+##   * SEC-962 the container-scan gate — a chain is switched only behind a passing
+##     container-scan verdict bound to the generation it switches to, to the bytes of
+##     every container it serves and to the patterns and allow-list it holds.
+##
 ## Each block also carries a MUTATION-BITE check: a deliberate perturbation that
 ## makes the very assertion above fail, proving the assertion is not vacuous.
+##
+## THE ONE STAND-IN: `publishTree` and `publishChain` below hand the publisher a
+## container-scan verdict written by `rehearse/scan_attestation` (PASS for the tree
+## as it is, no scan run). This suite is built without the pinned trace-format
+## library the scan decodes with, its stores are scratch directories, and every suite
+## except "the container scan" is about the publisher's delta, ordering, lease and
+## pointer mechanics, not what a container carries. "The container scan" suite calls
+## `publisher.publishTree` itself with the verdict each arm builds, and
+## `tools/chain/check-served-trees-selftest.mjs` runs the real scan over real
+## containers into the real publisher.
 
-import std/[unittest, os, strutils, sha1, sequtils, sets, json, options]
+import std/[unittest, os, strutils, sha1, sequtils, sets, json, algorithm, options]
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
 import ../src/blocktracer/publish/objectstore
-import ../src/blocktracer/publish/publisher
+import ../src/blocktracer/publish/publisher except publishTree, publishChain
+from ../src/blocktracer/publish/publisher import nil
+import ../src/blocktracer/rehearse/scan_attestation
+import ../src/blocktracer/verify/checker_version
+
+proc publishTree(store: ObjectStore, treeDir: string,
+                 opts = defaultOptions()): seq[PublishResult] =
+  ## `publisher.publishTree` behind the stand-in verdict (see the header).
+  var o = opts
+  if o.containerScanVerdict.len == 0: o.containerScanVerdict = unscannedVerdictFor(treeDir)
+  publisher.publishTree(store, treeDir, o)
+
+proc publishChain(store: ObjectStore, treeDir, chain: string,
+                  opts: PublishOptions): PublishResult =
+  ## `publisher.publishChain` behind the stand-in verdict (see the header).
+  var o = opts
+  if o.containerScanVerdict.len == 0: o.containerScanVerdict = unscannedVerdictFor(treeDir)
+  publisher.publishChain(store, treeDir, chain, o)
 
 # The synthetic demo tree's slug. It is no longer `aztec`: that slug is the Aztec
 # MAINNET's, served at blocktracer.org/aztec, and the fixture moved off it.
@@ -297,17 +328,25 @@ suite "M8 — determinism incident on input-addressed objects":
   let store = newLocalObjectStore(dest)
   discard publishTree(store, tree1, defaultOptions())
 
-  test "a stored trace container with different bytes is an incident, never overwritten":
+  test "a stored trace container with different bytes refuses the run, and is never overwritten":
+    # SEC-962: the stored copy is what the origin would serve, and the scan judged the
+    # tree's, so the run is refused before it writes anything (the incident is still
+    # never overwritten).
     let ct = findTraceCt(dest)
     check ct.len > 0
     writeFile(ct, "TAMPERED-BYTES-not-the-real-container")   # nondeterministic producer
-    let res = publishTree(store, tree1, defaultOptions())[0]
-    # The path exists (input-addressed identity matches) but the bytes differ.
-    check res.determinismIncidents.len >= 1
-    check res.determinismIncidents.anyIt(it.endsWith("/trace.ct"))
-    # NOT overwritten — the publisher refuses to serve whichever bytes arrived first.
+    var before: seq[(string, string)]
+    for p in walkDirRec(dest, relative = true): before.add (p, readFile(dest / p))
+    var said = ""
+    try: discard publishTree(store, tree1, defaultOptions())
+    except PublishError as e: said = e.msg
+    check "the origin already holds different bytes at this key" in said
+    check "/trace.ct" in said
+    var after: seq[(string, string)]
+    for p in walkDirRec(dest, relative = true): after.add (p, readFile(dest / p))
+    let unchanged = after == before
+    check unchanged
     check readFile(ct) == "TAMPERED-BYTES-not-the-real-container"
-    check not res.contentUploaded.anyIt(it.endsWith("/trace.ct"))
 
   test "MUTATION BITE: identical bytes are NOT an incident (skip, not alarm)":
     # Re-publish over a clean store: the same container bytes must skip silently.
@@ -392,9 +431,11 @@ suite "M8 — refresh: a corrected content object supersedes the published one":
       if p.endsWith("trace.ct"): writeFile(p, "TAMPERED-BY-A-NONDETERMINISTIC-RECORDER")
     var opts = defaultOptions()
     opts.refreshContent = true
-    let res = publishTree(store, tree1, opts)[0]
-    check res.determinismIncidents.anyIt(it.endsWith("/trace.ct"))
-    check not res.contentRefreshed.anyIt(it.endsWith("/trace.ct"))
+    var said = ""
+    try: discard publishTree(store, tree1, opts)
+    except PublishError as e: said = e.msg
+    # The run is refused before any write (SEC-962): the stored container is kept.
+    check "the origin already holds different bytes at this key" in said
     check readFile(ct) == published
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -1283,6 +1324,537 @@ suite "throughput — the bulk transfer's concurrency is set, never imposed":
   if saved.len > 0: putEnv("AWS_CONFIG_FILE", saved) else: delEnv("AWS_CONFIG_FILE")
   if savedProfile.len > 0: putEnv("AWS_PROFILE", savedProfile) else: delEnv("AWS_PROFILE")
 
+# ---------------------------------------------------------------------------
+# THE TRACE OBJECTS GO UP BEFORE THE SOURCE POINTERS (Trace-Artifacts.md §2.1a).
+#
+# A reader derives a trace's address from the `/src` pointers of the classes the
+# transaction ran, so a pointer must never name a display decision whose `/t/`
+# objects are not yet in the store. The publisher's rank order is what makes that
+# true: every `/t/` object ranks below every `/src/**/current.json`. The store
+# below is the real local backend with the order of its writes recorded; nothing
+# about the publish is stood in for.
+# ---------------------------------------------------------------------------
+
+type OrderStore = ref object of LocalObjectStore
+  writes: seq[string]   ## every key written, in the order it was written
+
+method put(s: OrderStore, key, data: string) =
+  s.writes.add key
+  procCall put(LocalObjectStore(s), key, data)
+
+suite "§2.1a — a generation uploads its trace objects before it moves a source pointer":
+  test "by rank: every /t/ object class sorts before a source pointer":
+    let pointer = rankOf(classOf("src/demo/0x01/current.json"))
+    for k in ["t/ab/cd/abcd/trace.ct", "t/ab/cd/abcd/manifest.json",
+              "t/ab/cd/abcd/positions.json", "t/ab/cd/abcd/calltrace.json",
+              "t/ab/cd/abcd/instructions.json"]:
+      check rankOf(classOf(k)) < pointer
+
+  test "in a real publish, no source pointer is written before the last /t/ object":
+    let tree = tmp("order-tree")
+    genGen1(tree, seed)
+    let store = OrderStore(root: tmp("order-store"))
+    discard publishTree(store, tree, defaultOptions())
+    var lastTrace = -1
+    var firstPointer = high(int)
+    for i, k in store.writes:
+      if k.startsWith("t/"): lastTrace = i
+      if k.startsWith("src/") and k.endsWith("/current.json"):
+        firstPointer = min(firstPointer, i)
+    check lastTrace >= 0
+    check firstPointer < high(int)
+    check lastTrace < firstPointer
+
+# ---------------------------------------------------------------------------
+# A CLASS THE GENERATION DOES NOT JUDGE, WHOSE SERVED BUNDLE THE CURRENT LIST NO
+# LONGER ADMITS, IS WITHDRAWN BY THE PUBLISH (Static-Site-Architecture.md §2.1a;
+# SEC-962).
+#
+# The demo chain is judged by the source-display rule through the recorder it pins.
+# The store already serves pointers for two classes the demo tree does not judge:
+# one names a bundle whose pin the list does not hold (dropped), the other a bundle
+# stating a release the list does hold (still admitting). The publish withdraws the
+# first, before the flip, and leaves the second byte for byte.
+# ---------------------------------------------------------------------------
+
+import ../src/blocktracer/chain/source_display
+
+proc listedRelease(): JsonNode =
+  parseJson(readFile(currentSourcePath().parentDir.parentDir / "tools" / "chain" /
+                     "source-display.json"))["releases"][0]
+
+proc seedServedClass(store: ObjectStore, codeHash: string, pin: JsonNode): string =
+  ## Serve a pointer and a bundle for `codeHash`; returns the pointer key. The id is
+  ## the sha1 of the bundle's bytes, as every producer derives it.
+  let bytes = pretty(%*{
+    "schema": 1, "codeHash": codeHash, "chain": DemoChain,
+    "provider": "npm:" & pin["name"].getStr & "@" & pin["version"].getStr,
+    "language": "noir", "sources": {},
+    "debug": {"binding": "pinned-package", "pin": pin}}) & "\n"
+  let id = "sha1:" & toLowerAscii($secureHash(bytes))
+  let bundleRel = sourceBundleObjectPath(DemoChain, codeHash, id)
+  store.put(bundleRel, bytes)
+  result = sourcePointerPath(DemoChain, codeHash)
+  store.put(result, pretty(%*{"chain": DemoChain, "codeHash": codeHash,
+                              "sourceBundleId": id, "bundle": bundleRel}) & "\n")
+
+proc allowListFor(dir: string, classes: openArray[string]): string =
+  ## A reviewed drops allow-list naming `classes` of the demo chain, written to `dir`.
+  var drops = newJArray()
+  for c in classes:
+    drops.add %*{"chain": DemoChain, "codeHash": c, "reason": "a test drop",
+                 "review": {"by": "security review",
+                            "record": [{"id": "test record", "date": "2026-12-20"}]}}
+  result = dir / "drops.json"
+  writeFile(result, $(%*{"format": DropsFormat, "drops": drops}))
+
+suite "§2.1a — the publish withdraws an unjudged class the current list no longer admits":
+  # Only behind `withdrawUnadmittedUnjudged` (off by default), and a class the served
+  # tree showed is a drop the reviewed allow-list must name, or the publish refuses
+  # before the switch.
+  let rel = listedRelease()
+  let admittedPin = %*{"name": rel["name"], "version": rel["version"],
+                       "integrity": rel["integrity"]}
+  let droppedPin = %*{"name": rel["name"], "version": "0.0.1-dropped",
+                      "integrity": "sha512-" & repeat("A", 86) & "=="}
+  let dropped = "0x" & repeat("d1", 32)
+  let kept = "0x" & repeat("a2", 32)
+
+  test "the demo chain is judged, so the rule applies":
+    let tree = tmp("b1-judged-tree")
+    genGen1(tree, seed)
+    check chainJudgedBySourceDisplay(tree, DemoChain)
+
+  test "dropped: withdrawn before the flip; still admitting: untouched":
+    let tree = tmp("b1-tree")
+    genGen1(tree, seed)
+    let store = newLocalObjectStore(tmp("b1-store"))
+    let droppedKey = seedServedClass(store, dropped, droppedPin)
+    let keptKey = seedServedClass(store, kept, admittedPin)
+    let keptBefore = store.get(keptKey).data
+    check not fileExists(tree / droppedKey) and not fileExists(tree / keptKey)
+    var opts = defaultOptions()
+    opts.withdrawUnadmittedUnjudged = true
+    opts.dropsAllowList = allowListFor(tmp("b1-allow"), [dropped])
+    let res = publishTree(store, tree, opts)
+    check res.len == 1 and res[0].pointerFlipped
+    check res[0].pointersWithdrawn == @[droppedKey]
+    check parseJson(store.get(droppedKey).data) == withdrawalPointer(DemoChain, dropped)
+    check store.get(keptKey).data == keptBefore
+
+  test "a class the generation judges keeps the pointer the generation wrote":
+    let tree = tmp("b1-own-tree")
+    genGen1(tree, seed)
+    var own = ""
+    for p in walkDirRec(tree / "src" / DemoChain):
+      if p.endsWith("/current.json"): own = p.relativePath(tree); break
+    check own.len > 0
+    let store = newLocalObjectStore(tmp("b1-own-store"))
+    var opts = defaultOptions()
+    opts.withdrawUnadmittedUnjudged = true
+    let res = publishTree(store, tree, opts)
+    check own notin res[0].pointersWithdrawn
+    check store.get(own).data == readFile(tree / own)
+
+  test "the whole admission verdict: an unjudged pointer whose bundle is missing is withdrawn":
+    let tree = tmp("b1-missing-tree")
+    genGen1(tree, seed)
+    let store = newLocalObjectStore(tmp("b1-missing-store"))
+    let missing = "0x" & repeat("b3", 32)
+    let key = seedServedClass(store, missing, admittedPin)
+    # The pointer names a bundle the origin does not hold: the list would admit its
+    # pin, and the admission function does not admit it.
+    store.del(parseJson(store.get(key).data)["bundle"].getStr)
+    var opts = defaultOptions()
+    opts.withdrawUnadmittedUnjudged = true
+    opts.dropsAllowList = allowListFor(tmp("b1-missing-allow"), [missing])
+    let res = publishTree(store, tree, opts)
+    check key in res[0].pointersWithdrawn
+    check parseJson(store.get(key).data) == withdrawalPointer(DemoChain, missing)
+
+  test "OFF BY DEFAULT: the unjudged unadmitted pointer is left in place and the deploy check fails":
+    # Fail-closed: without the option nothing is withdrawn, so the served pointer still
+    # names a bundle the current list does not admit, and the deploy-time check
+    # (`checkServedPointers`) refuses it: the chain is not switched, and the class is
+    # never served as admitted. (With the allow-list the drop check passes, so the
+    # refusal below is the served-pointer check's.)
+    let tree = tmp("b1-off-tree")
+    genGen1(tree, seed)
+    let store = newLocalObjectStore(tmp("b1-off-store"))
+    let droppedKey = seedServedClass(store, dropped, droppedPin)
+    let before = store.get(droppedKey).data
+    check not defaultOptions().withdrawUnadmittedUnjudged
+    var opts = defaultOptions()
+    opts.dropsAllowList = allowListFor(tmp("b1-off-allow"), [dropped])
+    var said = ""
+    try:
+      discard publishTree(store, tree, opts)
+    except PublishError as e:
+      said = e.msg
+    check "fail the deploy-time check" in said and droppedKey in said and
+          "the admitted pointer's bundle is not admitted" in said
+    check store.get(droppedKey).data == before
+    check not store.exists("d" / DemoChain / "current.json")
+    var direct = ""
+    try:
+      discard checkServedPointers(store, tree, DemoChain)
+    except PublishError as e:
+      direct = e.msg
+    check droppedKey in direct
+
+  test "OFF BY DEFAULT, and no allow-list: the drop check refuses first, by name":
+    let tree = tmp("b1-off2-tree")
+    genGen1(tree, seed)
+    let store = newLocalObjectStore(tmp("b1-off2-store"))
+    let droppedKey = seedServedClass(store, dropped, droppedPin)
+    var said = ""
+    try:
+      discard publishTree(store, tree, defaultOptions())
+    except PublishError as e:
+      said = e.msg
+    check "fails the deploy-time gate" in said and droppedKey in said and
+          "was shown at source level" in said
+    check not store.exists("d" / DemoChain / "current.json")
+
+# ---------------------------------------------------------------------------
+# THE SERVED-TREE GATES RUN INSIDE THE PUBLISH, BEFORE THE SWITCH (SEC-962;
+# Static-Site-Architecture.md §2.1a).
+#
+# `tools/chain/check-served-trees.mjs` runs the generation gate and the drop check
+# before an upload; the publisher runs them too, against the store, so a publish
+# cannot switch a chain without them. Each case publishes generation 1 of the demo
+# chain (judged through its recorder), then a generation 2 broken in one way, into
+# the real local store, and asserts that `current.json` still names generation 1.
+# ---------------------------------------------------------------------------
+
+proc genAtGen(dir, generation: string, extra: seq[int]) =
+  discard generate(DemoConfig(outDir: dir, seed: seed, traceFixturePath: fixture,
+    traceSourcesDir: sourcesDir, generation: generation, extraBlocks: extra))
+
+proc publishRefusal(store: ObjectStore, tree: string, opts: PublishOptions): string =
+  try:
+    discard publishTree(store, tree, opts)
+  except PublishError as e:
+    return e.msg
+  ""
+
+proc firstShownClass(tree: string): string =
+  for p in walkDirRec(tree / "src" / DemoChain):
+    if p.endsWith("/current.json"): return p.parentDir.extractFilename
+  ""
+
+suite "§2.1a — the publish runs the generation gate and the drop check before the switch":
+  var noLease = defaultOptions()
+  noLease.takeLease = false
+
+  test "CONTROL: the demo generation states the marker and switches":
+    let tree = tmp("gate-ctl")
+    genAtGen(tree, "1", @[])
+    check parseJson(readFile(tree / "d" / DemoChain / "g" / "1" / "summary.json")){
+      "sourceDecision"}.getStr == SourceDecisionRule
+    let store = newLocalObjectStore(tmp("gate-ctl-store"))
+    check publishTree(store, tree, noLease)[0].pointerFlipped
+
+  test "an unmarked generation refuses, by name, before the switch":
+    let first = tmp("gate-n2-first")
+    genAtGen(first, "1", @[])
+    let store = newLocalObjectStore(tmp("gate-n2-store"))
+    discard publishTree(store, first, noLease)
+    let tree = tmp("gate-n2-tree")
+    genAtGen(tree, "2", @[103])
+    let sp = tree / "d" / DemoChain / "g" / "2" / "summary.json"
+    var summary = parseJson(readFile(sp))
+    summary.delete("sourceDecision")
+    writeFile(sp, pretty(summary) & "\n")
+    let said = publishRefusal(store, tree, noLease)
+    check "fails the deploy-time gate" in said and "generation 2 of demo is unmarked" in said
+    check readSyncState(store, DemoChain).generation == "1"
+
+  test "a generation that reads an unmarked served generation refuses":
+    let first = tmp("gate-n2b-first")
+    genAtGen(first, "1", @[])
+    let dir = tmp("gate-n2b-store")
+    let store = newLocalObjectStore(dir)
+    discard publishTree(store, first, noLease)
+    # The served generation 1 loses its marker; generation 2's root reads a shard of it.
+    let served = dir / "d" / DemoChain / "g" / "1" / "summary.json"
+    var s1 = parseJson(readFile(served))
+    s1.delete("sourceDecision")
+    writeFile(served, pretty(s1) & "\n")
+    let tree = tmp("gate-n2b-tree")
+    genAtGen(tree, "2", @[103])
+    let rp = tree / "d" / DemoChain / "g" / "2" / "root.json"
+    var root = parseJson(readFile(rp))
+    root["readsFrom"] = %[("d/" & DemoChain & "/g/1/summary.json")]
+    writeFile(rp, pretty(root) & "\n")
+    let said = publishRefusal(store, tree, noLease)
+    check "which reads generation 1" in said and "is unmarked" in said
+    check readSyncState(store, DemoChain).generation == "1"
+
+  test "a publish that would drop a shown class refuses before the switch; the allow-list admits it":
+    let first = tmp("gate-n6-first")
+    genAtGen(first, "1", @[])
+    let dir = tmp("gate-n6-store")
+    let store = newLocalObjectStore(dir)
+    discard publishTree(store, first, noLease)
+    let tree = tmp("gate-n6-tree")
+    genAtGen(tree, "2", @[103])
+    let cls = firstShownClass(first)
+    check cls.len > 0 and fileExists(tree / sourcePointerPath(DemoChain, cls))
+    # The class was shown by generation 1; generation 2 withdraws it.
+    check readSourcePointer(parseJson(store.get(sourcePointerPath(DemoChain, cls)).data),
+                            DemoChain, cls).kind == pkNames
+    writeFile(tree / sourcePointerPath(DemoChain, cls),
+              pretty(withdrawalPointer(DemoChain, cls)) & "\n")
+    let said = publishRefusal(store, tree, noLease)
+    check "fails the deploy-time gate" in said and ("class '" & cls & "' was shown") in said and
+          "source-display-drops.json" in said
+    check readSyncState(store, DemoChain).generation == "1"
+    # The same drop, reviewed: the allow-list names it and the publish switches.
+    var allowed = noLease
+    allowed.dropsAllowList = allowListFor(tmp("gate-n6-allow"), [cls])
+    check publishTree(store, tree, allowed)[0].pointerFlipped
+    check readSyncState(store, DemoChain).generation == "2"
+
+  test "a malformed allow-list refuses the publish":
+    let tree = tmp("gate-bad-allow-tree")
+    genAtGen(tree, "1", @[])
+    let store = newLocalObjectStore(tmp("gate-bad-allow-store"))
+    var opts = noLease
+    let bad = tmp("gate-bad-allow") / "drops.json"
+    writeFile(bad, $(%*{"format": DropsFormat, "drops": [{"chain": DemoChain}]}))
+    opts.dropsAllowList = bad
+    check "the drops allow-list" in publishRefusal(store, tree, opts)
+
+  test "a served bundle whose bytes do not hash to its id is not admitted, by name":
+    let first = tmp("gate-n5-first")
+    genAtGen(first, "1", @[])
+    let dir = tmp("gate-n5-store")
+    let store = newLocalObjectStore(dir)
+    discard publishTree(store, first, noLease)
+    let cls = firstShownClass(first)
+    let p = readSourcePointer(parseJson(store.get(sourcePointerPath(DemoChain, cls)).data),
+                              DemoChain, cls)
+    check p.kind == pkNames
+    # The bundle at the path is replaced; the pointer still names the old id.
+    store.put(p.bundle, store.get(p.bundle).data & " ")
+    let a = admissionOf(DemoChain, cls, true, true, proc (rel: string):
+        tuple[found: bool, node: JsonNode, error: string, data: string] =
+      let (d, ok) = store.get(rel)
+      if not ok: return (false, nil, "", "")
+      (true, parseJson(d), "", d))
+    check not a.admitted and
+          ("not to its sourceBundleId " & p.sourceBundleId) in a.why
+    var said = ""
+    try:
+      discard checkServedPointers(store, first, DemoChain)
+    except PublishError as e:
+      said = e.msg
+    check ("not to its sourceBundleId " & p.sourceBundleId) in said
+
+# ---------------------------------------------------------------------------
+# THE SERVED POINTERS ARE CHECKED LAST AND THE SWITCH IS CONDITIONAL
+# (Static-Site-Architecture.md §2.1a; SEC-962).
+#
+# WHY STUB ORIGINS, AND WHY THEY ARE JUSTIFIED. The origins the publisher writes
+# are a local directory and an S3-compatible object store (R2 in production). The
+# S3 backend's conditional writes cannot be exercised here without network and a
+# credential, and no S3-compatible server is in the development shell, so the
+# contract it relies on is the one its API documents (S3:
+# https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html; R2:
+# https://developers.cloudflare.com/r2/api/s3/api/): a PutObject with If-Match
+# succeeds only while the stored ETag is the one given, and one with
+# If-None-Match: * only while the key is absent, evaluated atomically. The local
+# directory implements exactly that (`putIfMatch` / `putIfAbsent`), so these cases
+# run on it. Two stubs derive from it and change one thing each:
+#   * `InterleavingStore` runs a second, complete publish on the same origin at the
+#     moment the first one switches, which is the race the conditional write exists
+#     for; every write still goes through the real directory store.
+#   * `NoCasStore` declares that it cannot switch conditionally, which is the one
+#     property the publisher must refuse on.
+# ---------------------------------------------------------------------------
+
+type InterleavingStore = ref object of LocalObjectStore
+  interleave: proc ()    ## runs just before this store's switch
+  afterSwitch: proc ()   ## runs just after this store's switch succeeded
+
+proc around(s: InterleavingStore, key: string, write: proc (): bool): bool =
+  let isSwitch = key.endsWith("d/" & DemoChain & "/current.json")
+  if isSwitch and s.interleave != nil:
+    let other = s.interleave
+    s.interleave = nil
+    other()
+  result = write()
+  if isSwitch and result and s.afterSwitch != nil:
+    let other = s.afterSwitch
+    s.afterSwitch = nil
+    other()
+
+method putIfMatch(s: InterleavingStore, key, data, etag: string): bool =
+  s.around(key, proc (): bool = procCall putIfMatch(LocalObjectStore(s), key, data, etag))
+
+method putIfAbsent(s: InterleavingStore, key, data: string): bool =
+  s.around(key, proc (): bool = procCall putIfAbsent(LocalObjectStore(s), key, data))
+
+type NoCasStore = ref object of LocalObjectStore
+
+method supportsConditionalSwitch(s: NoCasStore): bool = false
+
+suite "§2.1a — the switch is a compare-and-swap on what the served-pointer check read":
+  var noLease = defaultOptions()
+  noLease.takeLease = false
+
+  proc genAt(dir, generation: string, extra: seq[int]) =
+    discard generate(DemoConfig(outDir: dir, seed: seed, traceFixturePath: fixture,
+      traceSourcesDir: sourcesDir, generation: generation, extraBlocks: extra))
+
+  test "two interleaved publishes on one origin: the second switch fails":
+    let first = tmp("cas-first")
+    genAt(first, "1", @[])
+    let mine = tmp("cas-mine")
+    genAt(mine, "2", @[103])
+    let theirs = tmp("cas-theirs")
+    genAt(theirs, "3", @[103, 104])
+    let dir = tmp("cas-store")
+    let store = InterleavingStore(root: dir)
+    discard publishTree(store, first, noLease)
+    store.interleave = proc () =
+      discard publishTree(newLocalObjectStore(dir), theirs, noLease)
+    var said = ""
+    try:
+      discard publishTree(store, mine, noLease)
+    except PublishError as e:
+      said = e.msg
+    check "conditional switch lost" in said
+    # The publish that switched first is the one served; it was not overwritten.
+    check readSyncState(store, DemoChain).generation == "3"
+
+  test "CONTROL: the same publish with no interleaving switches":
+    let first = tmp("cas-ctl-first")
+    genAt(first, "1", @[])
+    let mine = tmp("cas-ctl-mine")
+    genAt(mine, "2", @[103])
+    let store = InterleavingStore(root: tmp("cas-ctl-store"))
+    discard publishTree(store, first, noLease)
+    let res = publishTree(store, mine, noLease)
+    check res[0].pointerFlipped
+    check readSyncState(store, DemoChain).generation == "2"
+
+  test "a concurrent publish that rewrites a source pointer after the switch fails the re-verify":
+    # Theirs is the same generation with one class's pointer turned into a
+    # withdrawal: a conflicting decision about one served pointer. It writes its
+    # objects after ours switched, and stops before its own switch.
+    let first = tmp("rv-first")
+    genAt(first, "1", @[])
+    let mine = tmp("rv-mine")
+    genAt(mine, "2", @[103])
+    let theirs = tmp("rv-theirs")
+    copyDir(mine, theirs)
+    var cls = ""
+    for p in walkDirRec(theirs / "src" / DemoChain):
+      if p.endsWith("/current.json"):
+        cls = p.parentDir.extractFilename
+        writeFile(p, pretty(withdrawalPointer(DemoChain, cls)) & "\n")
+        break
+    check cls.len > 0
+    let dir = tmp("rv-store")
+    let store = InterleavingStore(root: dir)
+    discard publishTree(store, first, noLease)
+    var halted = noLease
+    halted.haltBeforePointer = true
+    store.afterSwitch = proc () =
+      discard publishTree(newLocalObjectStore(dir), theirs, halted)
+    var said = ""
+    var rerun = false
+    try:
+      discard publishTree(store, mine, noLease)
+    except PublishRaceError as e:
+      said = e.msg
+      rerun = true
+    except PublishError as e:
+      said = e.msg
+    # By name, with what it wrote and what it found, and as the re-run status.
+    check rerun and ExitPublishRaced == 4
+    check "concurrent publish changed source pointer" in said and ("class " & cls) in said and
+          "this publish wrote" in said and "the origin serves" in said
+    # Theirs did not switch, and its own switch would now fail: it read nothing
+    # newer than generation 1 and the origin serves 2.
+    check readSyncState(store, DemoChain).generation == "2"
+    var lost = ""
+    try:
+      discard publishTree(newLocalObjectStore(dir), theirs, noLease)
+    except PublishError as e:
+      lost = e.msg
+    check lost.len == 0 or "conditional switch lost" in lost or
+          "concurrent publish" in lost
+
+  test "a concurrent publish that re-admits a class this one withdrew: the withdrawal is served again":
+    # Mine withdraws one class; theirs (the same generation as written) admits it,
+    # and writes its objects after mine switched.
+    let first = tmp("rw-first")
+    genAt(first, "1", @[])
+    let theirs = tmp("rw-theirs")
+    genAt(theirs, "2", @[103])
+    let mine = tmp("rw-mine")
+    copyDir(theirs, mine)
+    var cls = ""
+    for p in walkDirRec(mine / "src" / DemoChain):
+      if p.endsWith("/current.json"):
+        cls = p.parentDir.extractFilename
+        writeFile(p, pretty(withdrawalPointer(DemoChain, cls)) & "\n")
+        break
+    check cls.len > 0
+    let dir = tmp("rw-store")
+    let store = InterleavingStore(root: dir)
+    discard publishTree(store, first, noLease)
+    var halted = noLease
+    halted.haltBeforePointer = true
+    store.afterSwitch = proc () =
+      discard publishTree(newLocalObjectStore(dir), theirs, halted)
+    # Mine withdraws a class generation 1 showed: a drop, which the reviewed
+    # allow-list has to name for the switch to happen at all.
+    var mineOpts = noLease
+    mineOpts.dropsAllowList = allowListFor(tmp("rw-allow"), [cls])
+    var said = ""
+    try:
+      discard publishTree(store, mine, mineOpts)
+    except PublishRaceError as e:
+      said = e.msg
+    check ("class " & cls) in said and "the withdrawal was written again" in said
+    let served = parseJson(store.get(sourcePointerPath(DemoChain, cls)).data)
+    check served == withdrawalPointer(DemoChain, cls)
+
+  test "an origin that cannot switch conditionally is refused, and nothing is written":
+    let tree = tmp("nocas-tree")
+    genGen1(tree, seed)
+    let dir = tmp("nocas-store")
+    let store = NoCasStore(root: dir)
+    var said = ""
+    try:
+      discard publishTree(store, tree, noLease)
+    except PublishError as e:
+      said = e.msg
+    check "cannot switch" in said and "refusing to publish" in said
+    var written = 0
+    for _ in walkDirRec(dir): inc written
+    check written == 0
+
+  test "a malformed served pointer fails the check, and the chain is not switched":
+    let tree = tmp("check-tree")
+    genGen1(tree, seed)
+    let store = newLocalObjectStore(tmp("check-store"))
+    let cls = "0x" & repeat("c4", 32)
+    let key = sourcePointerPath(DemoChain, cls)
+    store.put(key, $(%*{"chain": DemoChain, "codeHash": cls,
+                        "sourceBundleId": "sha1:" & repeat("ab", 20)}))
+    var said = ""
+    try:
+      discard publishTree(store, tree, noLease)
+    except PublishError as e:
+      said = e.msg
+    check key in said and "deploy-time check" in said
+    check not readSyncState(store, DemoChain).present
+
 suite "§2.5 R6 — a tree addressing its traces under another traceSchema is refused":
   test "the pure check: same, missing on either side, and different (naming both)":
     let a = %*{"chains": {"x": {"traceSchema": "ctfs/v6"}}}
@@ -1596,3 +2168,290 @@ suite "after the merge, cacheControlFor keeps BOTH rules":
     check cacheControlFor("sitemap/aztec/e0.xml") == sitemapCacheControl
     check "immutable" notin sitemapCacheControl
     check immutableCacheProblem("sitemap/aztec/e0.xml", cacheControlFor("sitemap/aztec/e0.xml")) == ""
+
+suite "SEC-962 — the container scan: no switch without a passing verdict for exactly this generation":
+  # Every arm calls `publisher.publishTree` itself (not the stand-in above) with the
+  # verdict it builds: `unscannedVerdictJson` gives the well-formed passing document
+  # for the tree as it is, and each arm changes the one thing it is about.
+  proc verdictFile(name: string, doc: JsonNode): string =
+    result = tmp(name) / "verdict.json"
+    writeFile(result, pretty(doc) & "\n")
+
+  proc attempt(tree, storeDir: string, opts: PublishOptions):
+      tuple[said: string, store: ObjectStore] =
+    let store = newLocalObjectStore(storeDir)
+    var o = opts
+    o.takeLease = false
+    try:
+      discard publisher.publishTree(store, tree, o)
+    except PublishError as e:
+      result.said = e.msg
+    result.store = store
+
+  proc withVerdict(path: string): PublishOptions =
+    result = defaultOptions()
+    result.containerScanVerdict = path
+
+  let tree = tmp("scan-tree")
+  genGen1(tree, seed)
+  var ctKeys: seq[string]
+  for p in walkDirRec(tree, relative = true):
+    if p.endsWith(".ct"): ctKeys.add p
+  let ct = (if ctKeys.len > 0: ctKeys[0] else: "")
+
+  test "vacuity: the generation serves a container, and names generation 1":
+    check ctKeys.len > 0
+    check parseJson(readFile(tree / "d" / DemoChain / "current.json")){"generation"}.getStr == "1"
+
+  proc failing(name, finding: string): tuple[said: string, store: ObjectStore] =
+    var doc = unscannedVerdictJson(tree)
+    doc["verdict"] = %"fail"
+    doc["findings"] = %*[finding]
+    attempt(tree, tmp(name & "-store"), withVerdict(verdictFile(name, doc)))
+
+  test "a container carrying a private-path value (the scan fails it): refused, not switched":
+    let finding = DemoChain & ": [private-path] " & ct &
+      ": values: a value text matches pattern home-directory"
+    let (said, store) = failing("scan-private", finding)
+    check "container scan has not passed for generation 1" in said
+    check finding in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a withheld class's debug data in a container (the scan fails it): refused, not switched":
+    let finding = DemoChain & ": [withheld-debug-data] " & ct &
+      ": paths: a source path of withheld class 0xab"
+    let (said, store) = failing("scan-withheld", finding)
+    check finding in said and "did not pass" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "an undecodable container (the scan fails it): refused, not switched":
+    let finding = DemoChain & ": [container] " & ct & ": container: undecodable: bad magic"
+    let (said, store) = failing("scan-undecodable", finding)
+    check finding in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a private-path value planted in a container AFTER the scan passed: refused, not switched":
+    let t = tmp("scan-planted-tree")
+    copyDir(tree, t)
+    let path = verdictFile("scan-planted", unscannedVerdictJson(t))
+    let f = open(t / ct, fmAppend)
+    f.write "/home/example-user/project/src/main.nr"
+    f.close()
+    let (said, store) = attempt(t, tmp("scan-planted-store"), withVerdict(path))
+    check ("container " & ct & " differs from the bytes the scan judged") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a container the scan did not judge: refused, not switched":
+    var doc = unscannedVerdictJson(tree)
+    doc["containers"].delete(ct)
+    let (said, store) = attempt(tree, tmp("scan-unjudged-store"),
+                                withVerdict(verdictFile("scan-unjudged", doc)))
+    check ("container " & ct & ", which this generation serves, was not judged") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a verdict for ANOTHER generation id: refused, not switched":
+    var doc = unscannedVerdictJson(tree)
+    doc["generations"][DemoChain] = %"0"
+    let (said, store) = attempt(tree, tmp("scan-othergen-store"),
+                                withVerdict(verdictFile("scan-othergen", doc)))
+    check "reached for generation 0 of chain 'demo', not generation 1" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a recent pass is not one: generation 1's verdict does not switch generation 2":
+    let storeDir = tmp("scan-recent-store")
+    let v1 = verdictFile("scan-recent-v1", unscannedVerdictJson(tree))
+    check attempt(tree, storeDir, withVerdict(v1)).said == ""
+    let tree2 = tmp("scan-recent-tree2")
+    genGen2(tree2, seed)
+    let (said, store) = attempt(tree2, storeDir, withVerdict(v1))
+    check "reached for generation 1 of chain 'demo', not generation 2" in said
+    check readSyncState(store, DemoChain).generation == "1"
+
+  test "a verdict that names no generation of this chain: refused":
+    var doc = unscannedVerdictJson(tree)
+    doc["generations"] = newJObject()
+    let (said, store) = attempt(tree, tmp("scan-nogen-store"),
+                                withVerdict(verdictFile("scan-nogen", doc)))
+    check "names no generation of chain 'demo'" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "MISSING INPUT: no verdict at all refuses, naming the flag":
+    let (said, store) = attempt(tree, tmp("scan-none-store"), withVerdict(""))
+    check "no container-scan verdict was given (--container-scan-verdict FILE" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "MISSING INPUT: an unreadable verdict file refuses, naming it":
+    let missing = tmp("scan-gone") / "verdict.json"
+    let (said, store) = attempt(tree, tmp("scan-gone-store"), withVerdict(missing))
+    check ("the container-scan verdict " & missing & " cannot be read") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "MISSING INPUT: a verdict reached without the patterns, or under other ones, refuses":
+    var none = unscannedVerdictJson(tree)
+    none.delete("privatePathPatternsSha256")
+    let a = attempt(tree, tmp("scan-patnone-store"), withVerdict(verdictFile("scan-patnone", none)))
+    check "states no private-path patterns" in a.said
+    check not readSyncState(a.store, DemoChain).present
+    var other = unscannedVerdictJson(tree)
+    other["privatePathAllowlistSha256"] = %repeat("0", 64)
+    let b = attempt(tree, tmp("scan-allowother-store"),
+                    withVerdict(verdictFile("scan-allowother", other)))
+    check ("reached under upstream allow-list sha256 " & repeat("0", 64)) in b.said
+    check not readSyncState(b.store, DemoChain).present
+
+  test "a verdict from another checker version is refused, naming both":
+    var doc = unscannedVerdictJson(tree)
+    let mine = doc["checkerVersion"].getStr
+    doc["checkerVersion"] = %mine.replace("served-trees/", "served-trees/0")
+    let (said, store) = attempt(tree, tmp("scan-otherchecker-store"),
+                                withVerdict(verdictFile("scan-otherchecker", doc)))
+    check ("the verdict was reached by checker '" & doc["checkerVersion"].getStr & "'") in said
+    check ("this publisher accepts only the checker it was built with ('" & mine & "')") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "CONTROL: a verdict names exactly the checker this publisher was built with":
+    let (patterns, allowlist) = committedScanInputsSha256()
+    let want = checkerVersionUnder(patterns, allowlist)
+    check unscannedVerdictJson(tree)["checkerVersion"].getStr == want
+    check want.startsWith(ServedTreesVersion & "+" & ContainerScanVersion & "+")
+    check want.endsWith("+patterns:" & patterns[0 ..< 16] & "+allow:" & allowlist[0 ..< 16])
+
+  test "a verdict stating pass beside a finding is refused":
+    var doc = unscannedVerdictJson(tree)
+    doc["findings"] = %*["something"]
+    let (said, store) = attempt(tree, tmp("scan-passfind-store"),
+                                withVerdict(verdictFile("scan-passfind", doc)))
+    check "states pass but does not state an empty `findings` list" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "CONTROL: a passing verdict for exactly this generation switches the chain":
+    let (said, store) = attempt(tree, tmp("scan-clean-store"),
+      withVerdict(verdictFile("scan-clean", unscannedVerdictJson(tree))))
+    check said == ""
+    check readSyncState(store, DemoChain).generation == "1"
+
+suite "SEC-962 — the container scan runs once per run, before anything is written":
+  # The run's scan (`publisher.assertRunScanned`) judges every key the run serves
+  # before the first lease, upload, pointer, registry merge or withdrawal. Each arm
+  # hands the publisher a FAILING verdict and shows the store is byte-identical
+  # afterwards, leases included. The one stand-in beside the header's: a scanner that
+  # records what it was asked and what the store held at that moment (`recording`),
+  # because the claim is about WHEN and OVER WHAT the publisher calls the scan, not
+  # about the scan's rules, which `tools/chain/check-served-trees-selftest.mjs`
+  # drives with the real scanner over real containers.
+  proc storeSnapshot(dir: string): seq[(string, string)] =
+    if not dirExists(dir): return
+    for p in walkDirRec(dir, relative = true):
+      result.add (p.replace('\\', '/'), readFile(dir / p))
+    result.sort()
+
+  proc seededStore(name: string): string =
+    ## A store holding one unrelated object, so "unchanged" is not "still empty".
+    result = tmp(name)
+    createDir result / "keep"
+    writeFile(result / "keep" / "me.json", "{\"kept\": true}\n")
+
+  proc failingVerdict(tree, name: string): string =
+    var doc = unscannedVerdictJson(tree)
+    doc["verdict"] = %"fail"
+    doc["findings"] = %*["a planted finding"]
+    result = tmp(name) / "verdict.json"
+    writeFile(result, pretty(doc) & "\n")
+
+  proc refusedUnchanged(tree, storeDir: string, opts: PublishOptions,
+                        one = ""): tuple[said: string, unchanged: bool] =
+    let before = storeSnapshot(storeDir)
+    let store = newLocalObjectStore(storeDir)
+    try:
+      if one.len > 0: discard publisher.publishChain(store, tree, one, opts)
+      else: discard publisher.publishTree(store, tree, opts)
+    except PublishError as e:
+      result.said = e.msg
+    result.unchanged = storeSnapshot(storeDir) == before
+
+  # A tree whose first chain (by name) switches nothing: `aaa` carries the demo
+  # chain's objects and no `current.json`, so its cycle settles every site-level
+  # object (`t/**` among them) before `demo`'s cycle reaches its switch.
+  let firstNoPtr = tmp("runscan-first-noptr")
+  genGen1(firstNoPtr, seed)
+  copyDir(firstNoPtr / "d" / DemoChain, firstNoPtr / "d" / "aaa")
+  removeFile(firstNoPtr / "d" / "aaa" / "current.json")
+  var allCt: seq[string]
+  for p in walkDirRec(firstNoPtr, relative = true):
+    if p.endsWith(".ct"): allCt.add p.replace('\\', '/')
+  allCt.sort()
+
+  test "vacuity: the tree serves containers, and `aaa` sorts first and switches nothing":
+    check allCt.len > 0
+    check not fileExists(firstNoPtr / "d" / "aaa" / "current.json")
+    check "aaa" < DemoChain
+
+  test "a first chain with no current.json: refused, and the store is unchanged, leases included":
+    var o = defaultOptions()           # takeLease: a lease would be a write too
+    o.containerScanVerdict = failingVerdict(firstNoPtr, "runscan-v1")
+    let (said, unchanged) = refusedUnchanged(firstNoPtr, seededStore("runscan-s1"), o)
+    check "container scan has not passed for chain 'aaa' (whose tree switches no generation), generation 1 of chain 'demo'" in said
+    check "a planted finding" in said
+    check unchanged
+
+  test "a run halted before the pointer: refused, and the store is unchanged":
+    let tree = tmp("runscan-halt-tree")
+    genGen1(tree, seed)
+    var o = defaultOptions()
+    o.haltBeforePointer = true
+    o.containerScanVerdict = failingVerdict(tree, "runscan-v2")
+    let (said, unchanged) = refusedUnchanged(tree, seededStore("runscan-s2"), o)
+    check "container scan has not passed for generation 1 of chain 'demo'" in said
+    check unchanged
+
+  test "a tree whose only chain switches nothing: refused, and the store is unchanged":
+    let tree = tmp("runscan-noptr-tree")
+    genGen1(tree, seed)
+    removeFile(tree / "d" / DemoChain / "current.json")
+    var o = defaultOptions()
+    o.containerScanVerdict = failingVerdict(tree, "runscan-v3")
+    let (said, unchanged) = refusedUnchanged(tree, seededStore("runscan-s3"), o)
+    check "container scan has not passed for chain 'demo' (whose tree switches no generation)" in said
+    check unchanged
+
+  test "the one-chain publishChain: refused before its cycle writes":
+    let tree = tmp("runscan-one-tree")
+    genGen1(tree, seed)
+    var o = defaultOptions()
+    o.haltBeforePointer = true
+    o.containerScanVerdict = failingVerdict(tree, "runscan-v4")
+    let (said, unchanged) = refusedUnchanged(tree, seededStore("runscan-s4"), o, one = DemoChain)
+    check "container scan has not passed for generation 1 of chain 'demo'" in said
+    check unchanged
+
+  test "the scanner is called once, over every container the run serves, before any write":
+    let storeDir = seededStore("runscan-s5")
+    let before = storeSnapshot(storeDir)
+    var calls = 0
+    var asked: seq[string]
+    var storeAtCall: seq[(string, string)]
+    let recording: ContainerScanner = proc (s: ObjectStore, t: string,
+                                            keys: seq[string]): seq[string] =
+      inc calls
+      asked = keys
+      storeAtCall = storeSnapshot(storeDir)
+    var o = defaultOptions()
+    o.containerScanner = recording
+    discard publisher.publishTree(newLocalObjectStore(storeDir), firstNoPtr, o)
+    check calls == 1
+    # Every key the run serves; its containers are every container of the tree.
+    let sameKeys = asked.filterIt(it.endsWith(".ct")).sorted == allCt and
+      asked.anyIt(it.startsWith("t/") and it.endsWith("/manifest.json"))
+    check sameKeys
+    let untouched = storeAtCall == before
+    check untouched
+    check readSyncState(newLocalObjectStore(storeDir), DemoChain).generation == "1"
+
+  test "CONTROL: a passing verdict publishes the same tree, and the store changes":
+    let storeDir = seededStore("runscan-s6")
+    let before = storeSnapshot(storeDir)
+    var o = defaultOptions()
+    o.containerScanVerdict = unscannedVerdictFor(firstNoPtr)
+    discard publisher.publishTree(newLocalObjectStore(storeDir), firstNoPtr, o)
+    check storeSnapshot(storeDir) != before
+    check readSyncState(newLocalObjectStore(storeDir), DemoChain).generation == "1"

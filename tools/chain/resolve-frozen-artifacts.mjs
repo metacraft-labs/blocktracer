@@ -52,6 +52,15 @@
 // capture recorded no answer of its own and marks every entry `measuredPostHoc`. The
 // read-only guarantee above is unchanged, because the freeze is a different file.
 //
+// A BINDING IS FILLED, NEVER REPLACED. Where a capture's artifact entry states no binding,
+// `ingest.nim` may take this sidecar's binding and pin for the class, and only when the
+// entry's class id, artifact hash and debug digest equal the capture's, the entry carries
+// the runtime's own `admitted: true`, and the current `source-display.json` admits the pin.
+// So each entry carries `debugDigest`, `admitted` and `verifiedWith` as the runtime recorded
+// them, and `measuredBy.runtimeCommit` names the exact, clean runtime revision: the ingest
+// reads a sidecar only from a revision `tools/chain/sidecar-runtimes.json` lists, and
+// `--write` refuses a dirty runtime.
+//
 // ── USAGE ─────────────────────────────────────────────────────────────────────────────
 //
 //   node --experimental-strip-types tools/chain/resolve-frozen-artifacts.mjs \
@@ -66,9 +75,15 @@ import { join, resolve as resolvePath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 // §5.3's facts this producer states: a bundle's language, a stream's schema token.
 import { POSITION_LANGUAGE, POSITION_STREAM_SCHEMA } from './lib/producer-facts.mjs';
+// The binding rule for what this tool writes: bundles and positions only for a class the
+// runtime calls source level, every record carrying the runtime's binding and pin.
+import { artifactEntryOf, bindingFieldsOf, bundlesOf, debugInfoOf, resolvedFieldsOf,
+         sidecarRuntimeCommitOf, sourceFilesOf, sourceLevelOf, verifierFor }
+  from './lib/frozen-bundles.mjs';
 // The executed class of each address, never the current one (Source-Resolution §4.4).
-import { executedClassIdFor, classAnswerIsTheClass } from './lib/executed-class.mjs';
+import { executedClassIdFor, classAnswerIsTheClass, executedClassDoubt } from './lib/executed-class.mjs';
 import { runtimeCommitAt } from './lib/runtime-commit.mjs';
+import { recomputeClasses, socketRecomputer, recomputedClassProblem, RecomputeFailed } from './lib/recompute-client.mjs';
 
 const argv = process.argv.slice(2);
 // --endpoint <chain>=<url>, repeatable: the node to re-ask for each chain (§4.9: a snapshot no
@@ -102,6 +117,52 @@ const asJson = argv.includes('--json');
 const asWrite = argv.includes('--write');
 const die = (m) => { console.error(`resolve-frozen-artifacts: ${m}`); process.exit(2); };
 
+// --recompute-socket <path>: THE CLASS RECOMPUTATION, for a class the node no longer serves
+// (Source-Resolution §4.4, "where the class comes from"). The class is asked of the recomputation
+// unit over its socket (`lib/recompute-client.mjs`, `socketRecomputer`); the unit runs the
+// runtime's release recomputer with fixed arguments, and this process never starts it itself.
+// Without the option a class the node does not serve stays unanswered, as before, and its
+// transaction is written `artifacts: null`: until a host runs the unit, such a class is withheld.
+for (const retired of ['recompute-unit', 'recompute-dir']) {
+  if (argv.includes(`--${retired}`)) {
+    die(`--${retired} is retired: the recomputation unit is reached over its socket, `
+      + '--recompute-socket <path>, and no file is shared with it');
+  }
+}
+// The option is parsed strictly: a path missing, given as `--recompute-socket=<path>`, or given
+// twice is refused, because the generic parser would read each of those as "no recomputer", and a
+// run meant to recompute would then quietly withhold every class it was meant to answer.
+if (argv.some((a) => a.startsWith('--recompute-socket='))) {
+  die('--recompute-socket takes its path as the next argument; the `=` form is not read');
+}
+if (argv.filter((a) => a === '--recompute-socket').length > 1) die('--recompute-socket is given more than once');
+{
+  const i = argv.indexOf('--recompute-socket');
+  if (i >= 0 && (argv[i + 1] === undefined || argv[i + 1].startsWith('--'))) {
+    die('--recompute-socket needs a socket path');
+  }
+}
+const recomputeSocket = arg('recompute-socket');
+const recomputer = recomputeSocket === undefined ? null
+  : socketRecomputer({ socketPath: recomputeSocket });
+/** executed class id -> the unit's answer, so each class is recomputed once per run. */
+const recomputed = new Map();
+async function recomputedClass(classId) {
+  const id = classId.toLowerCase();
+  if (!recomputed.has(id)) {
+    try {
+      recomputed.set(id, (await recomputeClasses([id], recomputer)).get(id));
+    } catch (e) {
+      // THE RUN STOPS. A recomputation that failed as a whole (no recomputer, a wrong exit, a
+      // malformed answer) has not answered, and writing on would publish its classes as ones the
+      // node does not serve, which is a different fact.
+      if (e instanceof RecomputeFailed) die(`recomputing ${id}: ${e.message}`);
+      throw e;
+    }
+  }
+  return recomputed.get(id);
+}
+
 const runtime = arg('runtime', process.env.AZTEC_RUNTIME);
 if (!runtime) die('--runtime <path-to-aztec-avm-runtime> is required. This repository carries '
   + 'no resolver and will not restate one: a second spelling of the proof would be a rule that '
@@ -115,10 +176,25 @@ for (const f of ['replay/src/artifact_resolution.ts', 'replay/tools/artifact_sou
   }
 }
 
-const { resolveContractArtifact } =
+// `isSourceLevel` is the runtime's own answer to "may this class's debug information be used";
+// a runtime that predates the binding has none, and every class is then bytecode-level
+// (`lib/frozen-bundles.mjs` `sourceLevelOf`).
+const { resolveContractArtifact, isSourceLevel } =
   await import(pathToFileURL(join(runtime, 'replay/src/artifact_resolution.ts')).href);
-const { artifactCrypto, liveChainProviders } =
+const runtimeSources =
   await import(pathToFileURL(join(runtime, 'replay/tools/artifact_sources.mjs')).href);
+const { liveChainProviders } = runtimeSources;
+// WHAT VERIFIES A CANDIDATE: the runtime's per-major loaders where it exports them, and its one
+// `artifactCrypto` otherwise. A release on blocktracer's source-display list that it cannot verify
+// is reported by name, here and in `--json`, because its classes then come back unresolved and
+// that must not read as "nothing resolved" (`lib/frozen-bundles.mjs` `verifierFor`).
+const sourceDisplay = JSON.parse(readFileSync(
+  new URL('./source-display.json', import.meta.url), 'utf8'));
+const { verifier, unverifiable } = await verifierFor(runtimeSources, sourceDisplay.releases);
+for (const u of unverifiable) {
+  console.error(`resolve-frozen-artifacts: this runtime cannot verify release ${u.release}: `
+    + `${u.why}. Its classes are reported unresolved.`);
+}
 // THE POSITIONING HALF, AND IT IS THE SAME CLASS THE RECORDER USES.
 //
 // `recording.ts:429` positions a step with `source.map.positionFor(step.pc)` and nothing else.
@@ -172,7 +248,7 @@ if (snapshotDirs.length === 0) {
 }
 if (snapshotDirs.length === 0) die('no snapshot directories to read');
 
-/** The resolver checkout's own commit, recorded into the sidecar.
+/** The resolver checkout's own commit, recorded into the sidecar (without `--write`).
  *
  * `provenance.runtimeCommit` already says which runtime CAPTURED a snapshot; a post-hoc
  * answer needs the same fact about the runtime that ANSWERED, because the two differ by
@@ -185,7 +261,30 @@ function runtimeCommitOf(dir) {
   // resolver merely sits inside (`lib/runtime-commit.mjs`).
   return runtimeCommitAt(dir) || null;
 }
-const resolverCommit = runtimeCommitOf(runtime);
+// WITH `--write`, THE SIDECAR MUST NAME ONE EXACT RUNTIME REVISION. `ingest.nim` reads it only
+// from a revision `tools/chain/sidecar-runtimes.json` lists, so a dirty runtime, or one that
+// cannot name its commit, is refused here before anything is resolved. The runtime's own
+// `runtime_identity.mjs` answers where it has one (a packaged runtime states its commit in
+// `AZTEC_AVM_RUNTIME_COMMIT`); otherwise git is asked the same two questions.
+async function runtimeIdentityOf(dir) {
+  const own = join(dir, 'replay/tools/runtime_identity.mjs');
+  if (existsSync(own)) {
+    const { runtimeIdentity } = await import(pathToFileURL(own).href);
+    if (typeof runtimeIdentity === 'function') return runtimeIdentity();
+  }
+  const commit = runtimeCommitOf(dir);
+  if (commit === null) return { commit: null, dirty: null };
+  try {
+    const status = execFileSync('git', ['-C', dir, 'status', '--porcelain'],
+                                { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    return { commit, dirty: status.trim() !== '' };
+  } catch { return { commit, dirty: null }; }
+}
+let resolverCommit = runtimeCommitOf(runtime);
+if (asWrite) {
+  try { resolverCommit = sidecarRuntimeCommitOf(await runtimeIdentityOf(runtime)); }
+  catch (e) { die(`refusing to write a sidecar: ${e.message}`); }
+}
 
 const rows = [];
 let transactions = 0, contracts = 0, resolved = 0;
@@ -221,7 +320,7 @@ for (const dir of snapshotDirs) {
     }
     transactions++;
     const addresses = addressesIn(ct, t.txHash);
-    considered.push({ txHash: t.txHash, blockNumber: t.blockNumber, addresses });
+    considered.push({ txHash: t.txHash, blockNumber: t.blockNumber, addresses, row: t });
     // The published step stream for this transaction, if the capture derived one. It carries the
     // AVM byte offset per step — the exact key `brillig_locations` uses — which is what makes the
     // positioning below a join over published data rather than a re-execution.
@@ -241,14 +340,41 @@ for (const dir of snapshotDirs) {
         continue;
       }
       const classId = executed.classId;
-      const cc = await rpc(url, 'node_getContractClass', [classId]);
+      let cc = await rpc(url, 'node_getContractClass', [classId]);
+      // Where the class came from, when the node did not serve it: the recomputation's own
+      // record (release, artifact, tarball hashes, the read-only install). Null for a node answer.
+      let classSource = null;
+      if (!cc && recomputer !== null) {
+        const got = await recomputedClass(classId);
+        if ('refused' in got) {
+          rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
+                      executedClassFrom: executed.from,
+                      note: 'the node serves no class for this instance, and recomputing it from a '
+                        + `pinned artifact was refused: ${got.refused}` });
+          continue;
+        }
+        // THE CLASS-ID COMMITMENT, before the class is used at all: the id is derived from the
+        // answer's own parts with this runtime's functions and must be the executed id, so an
+        // answer cannot pair that id with an artifact of its choosing. (The node-answer check
+        // below reads the node's registration block, which a recomputed class has none of.)
+        const problem = await recomputedClassProblem(classId, got, verifier);
+        if (problem !== null) {
+          rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
+                      executedClassFrom: executed.from,
+                      note: 'the node serves no class for this instance, and the recomputed class was '
+                        + `refused: ${problem}` });
+          continue;
+        }
+        cc = got.contractClass;
+        classSource = got.classSource;
+      }
       if (!cc) {
         rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
                     executedClassFrom: executed.from,
                     note: 'the node serves no class for this instance' });
         continue;
       }
-      if (!classAnswerIsTheClass(cc, classId, t.blockNumber)) {
+      if (classSource === null && !classAnswerIsTheClass(cc, classId, t.blockNumber)) {
         rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
                     executedClassFrom: executed.from,
                     note: `the node answered getContractClass(${classId}) with class ${cc.id}, `
@@ -266,9 +392,12 @@ for (const dir of snapshotDirs) {
         privateFunctionsRoot: String(cc.privateFunctionsRoot),
         packedBytecode,
       };
-      const res = await resolveContractArtifact(address, like, providers, artifactCrypto);
+      const res = await resolveContractArtifact(address, like, providers, verifier);
       contracts++;
       if (res.resolved) resolved++;
+      // WHETHER THIS CLASS'S DEBUG INFORMATION MAY BE USED AT ALL, as the runtime says. A
+      // class that is not source level is positioned against nothing and publishes no text.
+      const sourceLevel = sourceLevelOf(res, isSourceLevel);
 
       // ── THE POSITIONING JOIN ─────────────────────────────────────────────────────────────
       //
@@ -285,7 +414,7 @@ for (const dir of snapshotDirs) {
       // one. Every transaction in this corpus enters exactly one contract; a future one that
       // does not gets `positions: null` and the reason, rather than a guess.
       let positions = null;
-      if (res.resolved && listing !== null) {
+      if (sourceLevel && listing !== null) {
         if (addresses.length !== 1) {
           positions = { unavailable: `this transaction entered ${addresses.length} contracts and `
             + 'the published step stream does not say which contract executed each step, so a pc '
@@ -326,6 +455,7 @@ for (const dir of snapshotDirs) {
         // Where the executed class id came from: the capture's own block-pinned record, or a
         // node query pinned to this block (lib/executed-class.mjs).
         executedClassFrom: executed.from,
+        classSource,
         artifactHash: like.artifactHash,
         packedBytecodeBytes: Buffer.from(packedBytecode, 'base64').length,
         // WHAT THE CAPTURE RECORDED, beside what the resolver now says. Both, always: the
@@ -337,19 +467,23 @@ for (const dir of snapshotDirs) {
         resolved: res.resolved === true,
         candidatesConsidered: res.candidatesConsidered ?? null,
         rejected: res.rejected.map((r) => ({ origin: r.origin, fault: r.fault })),
-        origin: res.resolved ? res.artifact.origin : null,
+        // Read optionally: a resolution that is not source level carries no file set
+        // (`lib/frozen-bundles.mjs` `resolvedFieldsOf`).
+        origin: resolvedFieldsOf(res).origin,
         corroboration: res.resolved ? res.corroboration : null,
         agreeingDistributors: res.resolved ? res.agreeingDistributors : null,
-        sourceFiles: res.resolved ? res.artifact.files.size : 0,
+        sourceFiles: resolvedFieldsOf(res).sourceFiles,
         reason: res.reason,
         positions,
         // The TEXT, carried on the row so `--write` can emit a bundle without resolving twice.
         // Not printed by the human report and not put in `--json`: it is ~270 KB per artifact.
-        files: res.resolved
-          ? [...res.artifact.files.values()].map((f) => ({ path: f.path, source: f.source }))
-          : null,
-        shape: res.resolved ? res.artifact.shape : null,
-        debugDigest: res.resolved ? (res.artifact.debugDigest ?? null) : null,
+        files: sourceFilesOf(res, sourceLevel),
+        // And the debug information the bundle's digest is recomputed from (same reason).
+        ...debugInfoOf(res, sourceLevel),
+        sourceLevel,
+        ...bindingFieldsOf(res),
+        shape: resolvedFieldsOf(res).shape,
+        debugDigest: resolvedFieldsOf(res).debugDigest,
       });
     }
   }
@@ -376,7 +510,7 @@ for (const dir of snapshotDirs) {
     byTx.get(r.txHash).push(r);
   }
   const txOut = [];
-  let wrote = 0, withheld = 0, sourcesWritten = 0;
+  let wrote = 0, withheld = 0, sourcesWritten = 0, sourceWithheld = 0;
   for (const c of considered) {
     const got = byTx.get(c.txHash) ?? [];
     const answered = got.filter((r) => !r.note);
@@ -393,6 +527,10 @@ for (const dir of snapshotDirs) {
       continue;
     }
     wrote++;
+    // A ROW WHOSE EXECUTED CLASSES ARE NOT RECORDED BINDS NOTHING AT SOURCE LEVEL (§4.4): every
+    // entry says so, and no source bundle and no positions are written for it (withheld: a doubt gates display).
+    const doubt = executedClassDoubt(c.row, answered);
+    if (doubt !== null) sourceWithheld++;
     // ── THE SOURCE BUNDLE, WRITTEN ONLY WHERE A STEP ACTUALLY LANDS IN IT ──────────────────
     //
     // `sources/<txHash>.json` is the shape `ingest.nim` already reads. It is emitted only when
@@ -405,26 +543,16 @@ for (const dir of snapshotDirs) {
     // that. The field stays honest and `ingest.nim` keeps its own refusal keyed to it; what
     // this file adds is a bundle for a recording that is PARTLY positioned, which is a state
     // the corpus had no way to express before.
-    const positioning = answered.map((r) => r.positions).filter((p) => p && p.positioned > 0);
+    // A ROW WHOSE EXECUTED CLASSES ARE NOT RECORDED binds nothing at source level (§4.4), so no
+    // positions are written for it, whatever its classes' sources would otherwise allow.
+    const positioning = doubt !== null ? []
+      : answered.map((r) => r.positions).filter((p) => p && p.positioned > 0);
+    // Positions exist only for a source-level class (`sourceLevel` above), so a
+    // transaction with positions has a bundle to put behind them.
     if (asWrite && positioning.length > 0) {
-      const bundles = answered
-        .filter((r) => r.resolved && r.files && r.files.length > 0)
-        .map((r) => ({
-          address: r.address,
-          codeHash: r.contractClassId,
-          artifactHash: r.artifactHash,
-          origin: r.origin,
-          shape: r.shape,
-          corroboration: r.corroboration,
-          agreeingDistributors: r.agreeingDistributors ?? [],
-          debugDigest: r.debugDigest,
-          // §5.3: the language THIS bundle's positions are written in. It travels with
-          // the bundle rather than being named by the reader, which is what makes a
-          // bundle and its language unable to disagree — there used to be only one of
-          // the two, a `const` in `ingest.nim`, so nothing could be checked against it.
-          language: POSITION_LANGUAGE,
-          files: Object.fromEntries(r.files.map((f) => [f.path, f.source])),
-        }));
+      // ONLY SOURCE-LEVEL CLASSES, each with its binding and pin (`lib/frozen-bundles.mjs`).
+      // §5.3: each bundle states the language its positions are written in.
+      const bundles = bundlesOf(answered, POSITION_LANGUAGE);
       const srcDir = join(dir, 'sources');
       mkdirSync(srcDir, { recursive: true });
       writeFileSync(join(srcDir, `${c.txHash}.json`),
@@ -444,21 +572,11 @@ for (const dir of snapshotDirs) {
         : (positioning.length === 0 ? null
            : { unavailable: 'more than one contract positioned steps and the published step '
                + 'stream does not say which executed each one' }),
-      artifacts: answered.map((r) => ({
-        address: r.address,
-        contractClassId: r.contractClassId,
-        artifactHash: r.artifactHash,
-        resolved: r.resolved,
-        origin: r.origin,
-        corroboration: r.corroboration,
-        // Kept because §6.2's reading of the corpus turns on it: `candidatesConsidered: 0`
-        // with an empty `rejected` means both providers were asked and neither offered a
-        // candidate, which is a measurement — a provider that threw would appear as a
-        // rejection. Without these two a reader cannot tell that from a swallowed outage.
-        candidatesConsidered: r.candidatesConsidered,
-        rejected: r.rejected,
-        reason: r.reason,
-      })),
+      // Each entry carries the runtime's binding and pin (`lib/frozen-bundles.mjs`), and
+      // keeps `candidatesConsidered` and `rejected`: `candidatesConsidered: 0` with an empty
+      // `rejected` means both providers were asked and neither offered a candidate, which is
+      // a measurement — a provider that threw would appear as a rejection.
+      artifacts: answered.map(artifactEntryOf),
     });
   }
   const out = {
@@ -486,6 +604,7 @@ for (const dir of snapshotDirs) {
     counts: {
       transactionsConsidered: considered.length,
       transactionsWithSourceBundle: sourcesWritten,
+      transactionsSourceWithheld: sourceWithheld,
       stepsPositioned: txOut.reduce((n, t) => n + (t.positions?.positioned ?? 0), 0),
       stepsTotal: txOut.reduce((n, t) => n + (t.positions?.steps ?? 0), 0),
       transactionsAnswered: wrote,
@@ -506,7 +625,9 @@ for (const dir of snapshotDirs) {
 
 if (asJson) {
   console.log(JSON.stringify({ transactions, contracts, resolved,
-                               unresolved: contracts - resolved, rows }, null, 1));
+                               unresolved: contracts - resolved, unverifiable,
+                               // The debug information is carried for --write only.
+                               rows: rows.map(({ debugSymbols, fileMap, ...r }) => r) }, null, 1));
 } else {
   for (const r of rows) {
     if (r.note) { console.log(`  ${r.chain} ${r.txHash} ${r.address} — ${r.note}`); continue; }

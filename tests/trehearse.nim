@@ -90,8 +90,13 @@ proc buildTree(dir, chain: string, gens: seq[string],
   w(dir, "idx/hash/1/01.bin", "\x00shard-one")
   w(dir, "idx/" & chain & "/names/meta.json", $(%*{"version": 1}) & "\n")
   # source bundle + its moving pointer
-  w(dir, "src/" & chain & "/0xcode/0xbundle.json", $(%*{"files": []}) & "\n")
-  w(dir, "src/" & chain & "/0xcode/current.json", $(%*{"bundle": "0xbundle"}) & "\n")
+  # The pointer names its bundle by both its id and its path, and the two are one
+  # bundle: the shape every reader of a pointer admits (SEC-962).
+  const bundleHex = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+  w(dir, "src/" & chain & "/0xcode/" & bundleHex & ".json", $(%*{"files": []}) & "\n")
+  w(dir, "src/" & chain & "/0xcode/current.json",
+    $(%*{"chain": chain, "codeHash": "0xcode", "sourceBundleId": "sha1:" & bundleHex,
+         "bundle": "src/" & chain & "/0xcode/" & bundleHex & ".json"}) & "\n")
   # labels — a chain-scoped pointer, outside generations
   w(dir, "d/" & chain & "/labels/0.json", $(%*{"labels": {}}) & "\n")
   # generations

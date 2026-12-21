@@ -646,12 +646,6 @@ proc buildEvmTree(dir: string): tuple[chain, tx, blk, codeHash, bundleId: string
       validation: ValidationSummary(status: vsMatch, strength: 2)))
   writeJsonNl(dir / "d" / chain / "ts" / "1" / shardKeyFor("hex", tx) / tx & ".json", ov.toJson)
 
-  let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema)
-  let sh = traceShards(tid)
-  let adir = dir / "t" / sh.a / sh.b / tid
-  createDir adir
-  let bytes = readFile(Fixture)
-  writeFile(adir / "trace.ct", bytes)
   # This producer publishes its source bundle too (Source-Resolution.md §5), so
   # the second tree exercises the same manifest -> bundle edge the demo tree does.
   let evmBundle = %*{
@@ -670,6 +664,16 @@ proc buildEvmTree(dir: string): tuple[chain, tx, blk, codeHash, bundleId: string
   writeJsonNl(dir / "src" / chain / codeHash / "current.json",
     %*{"chain": chain, "codeHash": codeHash, "sourceBundleId": bundleId,
        "bundle": bundleRel})
+  # The display decision (Trace-Artifacts.md §2.1a): the one class this
+  # transaction ran has the pointer written above, and `eth` is not judged by the
+  # source-display rule, so that pointer admits it.
+  let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema,
+    deriveDisplayDecisionId([(codeHash: codeHash, sourceBundleId: bundleId)]))
+  let sh = traceShards(tid)
+  let adir = dir / "t" / sh.a / sh.b / tid
+  createDir adir
+  let bytes = readFile(Fixture)
+  writeFile(adir / "trace.ct", bytes)
   let manifest = contractModel.TraceManifest(schema: ContractVersion,
     traceArtifactId: tid, executionInputId: execId, chain: chain, tx: tx,
     recorder: RecorderRef(id: recId, build: recBuild, version: recVer),
@@ -939,7 +943,8 @@ suite "M12a — source-bundle resolution per code hash":
     "provider": "guess", "language": "solidity",
     "sources": {"src/Vault.sol": {"content": "// partial"}}})
   writeJsonNl(dir / sourceBundlePointerPath(ev.chain, ev.codeHash),
-    %*{"sourceBundleId": "sha1:" & olderHash})
+    %*{"sourceBundleId": "sha1:" & olderHash,
+       "bundle": sourceBundlePath(ev.chain, ev.codeHash, olderHash)})
 
   test "the transaction's executed code hashes come from its code edges":
     check codeHashes(tr.view.facts) == @[ev.codeHash]
@@ -979,7 +984,7 @@ suite "M12a — source-bundle resolution per code hash":
       "schema": 1, "codeHash": ev.codeHash, "chain": ev.chain, "match": "full",
       "sources": {}})
     writeJsonNl(dir / sourceBundlePointerPath(ev.chain, wrong),
-      %*{"sourceBundleId": "sha1:" & h})
+      %*{"sourceBundleId": "sha1:" & h, "bundle": sourceBundlePath(ev.chain, wrong, h)})
     let r = resolveFromPointer(store, ev.chain, wrong)
     check r.origin == bsPointer
     let b = fetchSourceBundle(store, r)
@@ -1029,3 +1034,164 @@ suite "M12a — source-bundle resolution per code hash":
     let b = fetchSourceBundle(demoStore, r)
     check b.outcome == boNotPublished
     check b.reason.len > 0
+
+# ===========================================================================
+# The source-display rule, in the SDK (Static-Site-Architecture.md §2.1a)
+#
+# Where `tools/chain/source-display.json` judges a chain, an SDK consumer reaches
+# a class's source only through `resolveDisplayedSourceBundle`, which decides from
+# the class's `/src` pointer and the bundle it names: the bundle must state an
+# admissible binding and pin. A manifest's recommendation is not a way in, and an
+# older bundle with no binding is shown at the bytecode level. No mocks: the
+# objects are written in the shape `chain/ingest.nim` publishes, into a real
+# directory read through the SDK's own `localTree` store. The pin is the release
+# the table lists for the 5.3.0-nightly protocol contracts package.
+# ===========================================================================
+
+suite "SEC-962 — the SDK shows a class's source only from its pointer and bundle":
+  var asserted = 0
+  template ck(c: untyped) =
+    inc asserted
+    check c
+  let dir = tmp("source-display")
+  let store = localTree(dir)
+  const JudgedChain = "aztec-sdk-test"
+  let cls = "0x" & repeat("1f", 32)
+  let pin = %*{"name": "@aztec/protocol-contracts", "version": "5.3.0-nightly.20260819",
+               "integrity": "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg=="}
+  proc publish(debug: JsonNode, provider = "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice",
+               pointer = true, compiler: JsonNode = nil): string =
+    ## Publish one bundle for `cls` (and, by default, its pointer); return its id.
+    var b = %*{"schema": 1, "codeHash": cls, "chain": JudgedChain, "match": "full",
+               "provider": provider, "language": "noir",
+               "sources": {"src/main.nr": {"content": "fn main() {}"}}, "debug": debug}
+    if compiler != nil: b["compiler"] = compiler
+    # The id is the sha1 of the bytes written, as every producer derives it: a reader
+    # admits a bundle only when they hash to it (SEC-962).
+    let h = toLowerAscii($secureHash(b.pretty & "\n"))
+    writeJsonNl(dir / sourceBundlePath(JudgedChain, cls, h), b)
+    if pointer:
+      writeJsonNl(dir / sourceBundlePointerPath(JudgedChain, cls),
+        %*{"chain": JudgedChain, "codeHash": cls, "sourceBundleId": "sha1:" & h,
+           "bundle": sourceBundlePath(JudgedChain, cls, h)})
+    else:
+      removeFile(dir / sourceBundlePointerPath(JudgedChain, cls))
+    "sha1:" & h
+  var noManifest: TraceManifest
+  proc recommending(id: string): TraceManifest =
+    result.sourceBundles = %*{cls: id}
+
+  test "a bundle that states the listed pin is shown, through the pointer":
+    discard publish(%*{"binding": "pinned-package", "pin": pin})
+    ck classSourceWhyNot(store, JudgedChain, cls, false) == ""
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, noManifest, false, cls,
+                                         judged = true, syntheticGeneration = false)
+    ck r.origin == bsPointer
+    ck fetchSourceBundle(store, r).outcome == boLoaded
+
+  test "a bundle whose bytes do not hash to the id its pointer names is not shown":
+    let id = publish(%*{"binding": "pinned-package", "pin": pin})
+    let path = dir / sourceBundlePath(JudgedChain, cls, id[5 .. ^1])
+    writeFile(path, readFile(path) & " ")
+    ck ("not to its sourceBundleId " & id) in classSourceWhyNot(store, JudgedChain, cls, false)
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, noManifest, false, cls,
+                                         judged = true, syntheticGeneration = false)
+    ck r.origin == bsNone
+
+  test "an older bundle, which states no binding, is at the bytecode level":
+    let id = publish(newJObject())
+    ck classSourceWhyNot(store, JudgedChain, cls, false).len > 0
+    # …and a manifest recommending exactly that bundle does not let it in.
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, recommending(id), true, cls,
+                                         judged = true, syntheticGeneration = false)
+    ck r.origin == bsNone
+    ck r.reason == BytecodeLevelReason
+
+  test "a recommended bundle with no pointer is at the bytecode level":
+    let id = publish(%*{"binding": "pinned-package", "pin": pin}, pointer = false)
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, recommending(id), true, cls,
+                                         judged = true, syntheticGeneration = false)
+    ck r.origin == bsNone
+
+  test "an admitted class shows the pointer's bundle, not another one a manifest recommends":
+    let older = publish(newJObject(), pointer = false)
+    let current = publish(%*{"binding": "pinned-package", "pin": pin})
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, recommending(older), true, cls,
+                                         judged = true, syntheticGeneration = false)
+    ck r.origin == bsPointer
+    ck r.sourceBundleId == current
+
+  test "CONTROL: outside the rule's scope the manifest's recommendation still wins":
+    let id = publish(newJObject(), pointer = false)
+    let r = resolveDisplayedSourceBundle(store, JudgedChain, recommending(id), true, cls,
+                                         judged = false, syntheticGeneration = false)
+    ck r.origin == bsManifest
+
+  test "the demo fixture's exact shape is exempt only on a synthetic generation":
+    discard publish(newJObject(), provider = "demo-vendored",
+                    compiler = %*{"name": "nargo", "version": "1.0.0"})
+    ck classSourceWhyNot(store, JudgedChain, cls, true) == ""
+    ck classSourceWhyNot(store, JudgedChain, cls, false).len > 0
+    # The provider's name alone exempts nothing.
+    discard publish(%*{"abi": []}, provider = "demo-vendored",
+                    compiler = %*{"name": "nargo", "version": "1.0.0"})
+    ck classSourceWhyNot(store, JudgedChain, cls, true).len > 0
+
+  test "the demo chain is judged, through the recorder it pins":
+    ck sourceDisplayJudges(openDemo())
+
+  proc rewritePointer(edit: proc (cur: JsonNode)) =
+    let p = dir / sourceBundlePointerPath(JudgedChain, cls)
+    var cur = parseFile(p)
+    edit(cur)
+    writeJsonNl(p, cur)
+
+  test "a pointer that withdraws the class reaches no bundle, and the decision admits nothing":
+    discard publish(%*{"binding": "pinned-package", "pin": pin})
+    writeJsonNl(dir / sourceBundlePointerPath(JudgedChain, cls),
+      %*{"chain": JudgedChain, "codeHash": cls, "withheld": true})
+    ck classSourceWhyNot(store, JudgedChain, cls, false).len > 0
+    ck resolveDisplayedSourceBundle(store, JudgedChain, noManifest, false, cls,
+         judged = true, syntheticGeneration = false).origin == bsNone
+    ck resolveFromPointer(store, JudgedChain, cls).origin == bsNone
+    let d = displayDecisionFor(store, JudgedChain, [cls], true, false)
+    ck d.error.len == 0 and d.pairs.len == 0
+
+  test "a pointer that does not name one bundle by both its id and its path reaches none":
+    for edit in [proc (cur: JsonNode) = cur.delete("sourceBundleId"),
+                 proc (cur: JsonNode) = cur.delete("bundle"),
+                 proc (cur: JsonNode) =
+                   cur["bundle"] = %sourceBundlePath(JudgedChain, cls, repeat("0", 40))]:
+      discard publish(%*{"binding": "pinned-package", "pin": pin})
+      rewritePointer(edit)
+      ck classSourceWhyNot(store, JudgedChain, cls, false).len > 0
+      ck resolveDisplayedSourceBundle(store, JudgedChain, noManifest, false, cls,
+           judged = true, syntheticGeneration = false).origin == bsNone
+      # …outside the rule's scope as well: no reader follows such a pointer.
+      ck resolveFromPointer(store, JudgedChain, cls).origin == bsNone
+      # The decision is refused rather than guessed.
+      ck displayDecisionFor(store, JudgedChain, [cls], true, false).error.len > 0
+      ck displayDecisionFor(store, JudgedChain, [cls], false, false).error.len > 0
+
+  test "a withdrawal whose `withheld` is not exactly true admits nothing and is refused":
+    # `"true"`, `1`, `{}`, `false` and `null` are not JSON `true`: the class is shown at
+    # the bytecode level and the decision is refused rather than guessed.
+    for w in [%"true", %1, newJObject(), %false, newJNull()]:
+      discard publish(%*{"binding": "pinned-package", "pin": pin})
+      writeJsonNl(dir / sourceBundlePointerPath(JudgedChain, cls),
+        %*{"chain": JudgedChain, "codeHash": cls, "withheld": w})
+      ck classSourceWhyNot(store, JudgedChain, cls, false).len > 0
+      ck resolveDisplayedSourceBundle(store, JudgedChain, noManifest, false, cls,
+           judged = true, syntheticGeneration = false).origin == bsNone
+      ck resolveFromPointer(store, JudgedChain, cls).origin == bsNone
+      ck displayDecisionFor(store, JudgedChain, [cls], true, false).error.len > 0
+
+  test "CONTROL: outside the rule's scope a pointer naming one bundle by both is followed":
+    let id = publish(newJObject())
+    let r = resolveFromPointer(store, JudgedChain, cls)
+    ck r.origin == bsPointer and r.sourceBundleId == id
+    ck displayDecisionFor(store, JudgedChain, [cls], false, false).pairs ==
+       @[(codeHash: cls, sourceBundleId: id)]
+
+  test "assertion count":
+    check asserted == 3 + 3 + 1 + 2 + 1 + 3 + 1 + 4 + 3 * 5 + 5 * 4 + 2 + 2

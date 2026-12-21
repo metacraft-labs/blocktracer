@@ -127,6 +127,8 @@ proc debugSessionFor*(r: DataRoot, info: ChainInfo, hash: string): DebugSessionV
   ## straddle a generation flip.
   let chain = info.slug
   let v = txView(r, info, hash)
+  # `traceView` has already put the bundles, the positions and the call frames
+  # through the source-display rule (`reader.gateTraceView`).
   let t = traceView(r, info, hash)
   result = demoSession(chain, v, info,
     containerPath = t.containerPath,
@@ -664,7 +666,11 @@ proc renderBlock*(r: DataRoot, chain, hash: string): string =
 proc addressCode(r: DataRoot, info: ChainInfo, address: string,
                  rows: seq[TxRow]): seq[SourceBundleView] =
   for h in codeHashesAt(r, info, address, rows):
-    result.add sourceBundleAt(r, info.slug, h)
+    # THE CODE PAGE READS THE SAME DECISION THE SOURCE PANE DOES: `sourceBundleAt`
+    # resolves through `resolveDisplayedSourceBundle`, the class's pointer and the
+    # bundle it names.
+    let b = sourceBundleAt(r, info, h)
+    result.add b
 
 proc renderAddress*(r: DataRoot, info: ChainInfo, address, segmentId: string): string =
   ## §9. One block-range segment of an address's history, with Debug on every

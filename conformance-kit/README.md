@@ -172,10 +172,10 @@ ends of the contract. Between them every member you **may leave out** appears pr
 and absent in the other — which is how you learn, without reading §5.2b line by line,
 which those are. The **56** members the contract requires of every container appear in
 both, because a tree short of one of them is not a conforming tree and could not be
-shipped here as an example of one. (The census is 163 members: 56 required
+shipped here as an example of one. (The census is 204 members: 56 required
 everywhere, 7 required on some rows and not others — `container` on a traced row,
 `refusalReason` on an untraced one, `version` on a version-ordered snapshot's — and
-100 optional. The 107 that are not required everywhere are the ones shown both ways.)
+141 optional. The 148 that are not required everywhere are the ones shown both ways.)
 
 **`minimal/`** is the floor: one block, one untraced transaction, every member the
 contract requires and not one more. No sidecars, no `captures`, no
@@ -218,6 +218,16 @@ A few shapes look odd on purpose:
 - the second source bundle, the second cost entry and the second `artifacts` entry
   each carry a **different** subset of their container's optional members, so no
   member is shown only one way;
+- the `artifacts` entries and the source bundles come in threes: the first states a
+  `binding` and a full `pin`, the second a `pin` of `{}`, and the third no pin at all,
+  because a `pin`'s own three members have to be shown absent too. The pin is an
+  example value: `example-chain` is not a chain the source-display rule
+  (`tools/chain/source-display.json`) judges, so it decides nothing here;
+- `rebuildRecords` names one intact record, with its source map under `sourcemaps/`,
+  and two entries that each lack members. Those two count as no record, which is what
+  a record the reader cannot check means. Because the capture carries records, every
+  source file and every position is judged against them, so the record states the
+  digest of each source file;
 - the three trees use different chain slugs, because a slug another
   producer already published is refused rather than resolved (`S5-CHAIN-UNIQUE`).
   **That rule cannot fire inside this kit, and saying so is part of teaching it.**

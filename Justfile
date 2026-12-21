@@ -147,6 +147,10 @@ test: recordings-test prepare-recordings
     just test-publish-sigterm
     {{rq}} nim c -r --hints:off tests/tclientsdk.nim
     {{rq}} nim c -r --hints:off tests/tchainsnapshot.nim
+    # The mutations that must turn tchainsnapshot's executed-class suite red
+    # (Source-Resolution §4.4): the binding rule, its display gate in the ingest, the
+    # client and the validator.
+    {{rq}} tools/chain/executed-class-gate-mutation-test.sh
     {{rq}} nim c -r --hints:off tests/tidentifierencoding.nim
     {{rq}} nim c -r --hints:off tests/tchainprofile.nim
     # Epoch shards carried forward by path, and the SDK reading through the listing
@@ -558,6 +562,27 @@ check-chain-compat *ARGS:
 # chain would be switched off and then the silence returns with it nominally in place.
 check-chain-compat-selftest:
     node tools/chain/check-chain-compat-selftest.mjs
+
+# ── SEC-962's selftests, outside `chain-selftest` ──────────────────────────
+#
+# Re-deriving a class from its pinned release (the shared digest rule against the
+# runtime's vector, the integrity check, the tar reader; its arm over the real
+# release runs when BT_PROTOCOL_CONTRACTS_53_TGZ names the tarball), the sidecar
+# runtime trust table, the follower re-running a raced publish, and the check of
+# the trees a new client will serve (check-served-trees.mjs builds its helper and
+# its fixture writer against $CT_TRACE_FORMAT_NIM_SRC, so it needs the dev shell).
+# Every workflow and script running `blocktracer-publish` runs the in-repo build with no
+# flag that relaxes the scan (offline, node only).
+# They are kept out of `chain-selftest` because that recipe's membership and
+# counts are mirrored in the CI workflow, which this change does not edit.
+sec962-selftest:
+    node tools/chain/release-rederive-selftest.mjs
+    node tools/chain/frozen-bundles-selftest.mjs
+    node tools/chain/follow-to-tip-raced-selftest.mjs
+    node tools/chain/check-served-trees-selftest.mjs
+    node tools/chain/scratch-attestation-guard-selftest.mjs
+    node tools/chain/publish-invocations-selftest.mjs
+    node tools/chain/chain-data-host-selftest.mjs
 
 # The replay-node declaration (Chain-Data-Ingestion §4.9): offline. Also a row of
 # `chain-selftest`; this recipe runs it alone.
@@ -1274,6 +1299,15 @@ body-proxy-selftest runtime:
 #       "$(nix build .#chain-runtime-historical --no-link --print-out-paths)"
 body-recheck-selftest runtime stale:
     node tools/chain/body-recheck-selftest.mjs --runtime {{runtime}} --stale-runtime {{stale}}
+
+# The class recomputation for real: build the release runtime this repository pins
+# (`packages.aztec-recomputer-runtime`) and recompute FeeJuice's executed class through the
+# recomputation client, with the unit's fixed command (tools/chain/recompute-client-real.mjs).
+recompute-client-real:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rel="$(nix build .#aztec-recomputer-runtime --no-link --print-out-paths)"
+    node tools/chain/recompute-client-real.mjs "$rel"
 
 # After moving the aztec-avm-runtime pin in flake.nix/flake.lock: rewrite lib/runtime-pin.json from
 # the runtime the flake now builds, then commit it WITH the pin move (body-recheck-selftest fails
@@ -2190,8 +2224,12 @@ test-publish-sigterm:
     nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
     tests/publish-sigterm-selftest.sh "$w/blocktracer-publish" "$w/tree"
 
+# Behind the container scan of the tree over the store (`tools/chain/scanned-publish.mjs`,
+# SEC-962): the publisher switches no chain without that scan's passing verdict.
 publish tree="demo-site" dest="published":
-    nim c -r --hints:off src/blocktracer_publish.nim --tree {{tree}} --backend local --dest {{dest}}
+    nim c --hints:off -o:blocktracer-publish src/blocktracer_publish.nim
+    node tools/chain/scanned-publish.mjs --publish-bin ./blocktracer-publish -- \
+      --tree {{tree}} --backend local --dest {{dest}}
 
 # ── does the Ethereum range capture reach an object store, and do the four ──
 #    properties a deployed follower rests on hold for it?
