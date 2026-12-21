@@ -31,6 +31,15 @@
 // check substituted the expressions itself, and its dry-run anchor was the expression
 // form; after the move that anchor matched nothing, and this check refused every tree.)
 //
+// The same holds for every other step of every workflow that can reach a publishing
+// credential, so this also refuses a `${{` in ANY `run:` value of the workflows in
+// CREDENTIAL_WORKFLOWS, whichever step it is in and whatever the expression reads: a
+// `run:` script receives values through `env:`, never by substitution. A credential
+// workflow that is missing is a refusal too. What this does NOT see: a workflow written
+// in YAML flow style, a `run:` value that is not indented below its key, and an
+// expression reaching code through an action's `with:` input (no credential workflow
+// uses one that evaluates its input as a script).
+//
 // The fragment is bounded by anchors rather than line numbers, and a missing anchor is a
 // REFUSAL rather than a skip: the step being restructured is exactly when this must speak
 // up, and a check that silently matched nothing would go quiet at that moment.
@@ -46,6 +55,58 @@ import { spawnSync } from "node:child_process";
 const WORKFLOW = process.argv.includes("--workflow")
   ? process.argv[process.argv.indexOf("--workflow") + 1]
   : ".github/workflows/publish-r2.yml";
+
+// `--workflows-dir <dir>` aims the every-step scan at a copy, for the same reason.
+const WORKFLOWS_DIR = process.argv.includes("--workflows-dir")
+  ? process.argv[process.argv.indexOf("--workflows-dir") + 1]
+  : ".github/workflows";
+
+/** The workflows that can reach a publishing credential: those that name one, and the
+ *  deploy workflow that hands its secrets to them. */
+export const CREDENTIAL_WORKFLOWS = [
+  "publish-r2.yml",
+  "publish-r2-site.yml",
+  "deploy-cloudflare-pages.yml",
+  "r2-staging.yml",
+  "deploy.yml",
+];
+
+/** Every `${{` inside a `run:` value: the key's own line, and every following line
+ *  indented deeper than the key (a block scalar's body or a plain scalar's
+ *  continuation). Returns `{ line, text }` with 1-based line numbers. */
+export function runExpressions(text) {
+  const lines = text.split("\n");
+  const found = [];
+  for (let k = 0; k < lines.length; k++) {
+    const m = lines[k].match(/^(\s*)(- )?run:(.*)$/);
+    if (!m) continue;
+    const col = m[1].length + (m[2] ? 2 : 0);
+    if (m[3].includes("${{")) found.push({ line: k + 1, text: lines[k].trim() });
+    for (let j = k + 1; j < lines.length; j++) {
+      const l = lines[j];
+      if (l.trim() === "") continue;
+      if (l.match(/^\s*/)[0].length <= col) break;
+      if (l.includes("${{")) found.push({ line: j + 1, text: l.trim() });
+      k = j;
+    }
+  }
+  return found;
+}
+
+/** Refusals for every credential workflow under `dir`: unreadable, or an expression in a
+ *  `run:` value. */
+export function credentialRunProblems(dir, read = (p) => readFileSync(p, "utf8")) {
+  const problems = [];
+  for (const name of CREDENTIAL_WORKFLOWS) {
+    const path = join(dir, name);
+    let text;
+    try { text = read(path); } catch (e) { problems.push(`${path} is unreadable: ${e.message}`); continue; }
+    for (const f of runExpressions(text)) {
+      problems.push(`${path}:${f.line} writes an expression into a run: script; pass it through env: — ${f.text}`);
+    }
+  }
+  return problems;
+}
 
 /** The step's whole `run:` body, dedented, without parsing YAML — the block scalar's
  *  indentation is uniform and `js-yaml` is not a dependency of this repository's gates. */
@@ -187,6 +248,12 @@ const CASES = [
 ];
 
 export function main() {
+  const credentialRuns = credentialRunProblems(WORKFLOWS_DIR);
+  if (credentialRuns.length) {
+    for (const p of credentialRuns) console.log(`::error::${p}`);
+    return 1;
+  }
+  console.log(`  ok    no run: script in the ${CREDENTIAL_WORKFLOWS.length} credential workflows holds an expression`);
   let text;
   try { text = readFileSync(WORKFLOW, "utf8"); }
   catch (e) { console.log(`::error::${WORKFLOW} is unreadable: ${e.message}`); return 1; }
