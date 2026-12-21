@@ -158,6 +158,47 @@ export function readAnswers(ids, { status, stdout, stderr = '' }) {
 }
 
 /**
+ * WHY A RECOMPUTED CLASS DOES NOT COMMIT TO THE EXECUTED CLASS ID, or null. An answer is checked to
+ * NAME the id asked for (`readAnswers`), but naming it proves nothing: whoever answers could pair
+ * the executed id with an artifact hash and bytecode of its choosing, and every later check (the
+ * artifact against the class) would then bind the source display to that artifact. So the id is
+ * derived here from the answer's own parts, with the runtime's own functions for the release the
+ * class was recomputed from (`verifier` as `verifierFor` returns it, its per-major loaders):
+ * `computeContractClassId({artifactHash, privateFunctionsRoot,
+ * computePublicBytecodeCommitment(packedBytecode)})` must be the executed id. A release this runtime
+ * has no loader for is refused, never checked with another major's functions.
+ */
+export async function recomputedClassProblem(executedId, answer, verifier) {
+  const id = String(executedId ?? '').toLowerCase();
+  const c = answer?.contractClass;
+  const s = answer?.classSource;
+  if (String(s?.classId ?? '').toLowerCase() !== id) {
+    return `its record names class ${JSON.stringify(s?.classId)}, not the executed ${id}`;
+  }
+  const release = String(s?.artifactRelease ?? '');
+  const at = release.lastIndexOf('@');
+  const major = at > 0 ? /^(\d+)\.\d+\.\d+(?:[-+].*)?$/.exec(release.slice(at + 1))?.[1] : undefined;
+  if (major === undefined) return `its record names no release version (${JSON.stringify(release)})`;
+  const k = verifier?.byMajor instanceof Map ? verifier.byMajor.get(Number(major))?.crypto : undefined;
+  if (!k) return `this runtime has no loader for major version ${major} to derive its id with`;
+  let derived;
+  try {
+    const publicBytecodeCommitment = await k.computePublicBytecodeCommitment(Buffer.from(String(c.packedBytecode), 'base64'));
+    derived = String(await k.computeContractClassId({
+      artifactHash: k.frFromHexString(String(c.artifactHash)),
+      privateFunctionsRoot: k.frFromHexString(String(c.privateFunctionsRoot)),
+      publicBytecodeCommitment,
+    }));
+  } catch (e) {
+    return `its parts could not be hashed: ${String(e?.message ?? e).slice(0, 200)}`;
+  }
+  if (String(derived).toLowerCase() !== id) {
+    return `its parts hash to class ${derived}, not the executed ${id}`;
+  }
+  return null;
+}
+
+/**
  * Recompute every class in `ids` through `runner` (one of the two below), batch by batch.
  * Resolves to the Map `readAnswers` gives, over all of them; rejects with RecomputeFailed.
  */

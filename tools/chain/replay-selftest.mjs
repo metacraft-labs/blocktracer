@@ -40,7 +40,7 @@ import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericT
          DEFAULT_BLOCK_BUDGET_S }
   from './lib/replay.mjs';
 import { REDECIDABLE } from './lib/redecided-set.mjs';
-import { requestBatches, readAnswers, socketRecomputer, socketPathProblems, RecomputeFailed,
+import { requestBatches, readAnswers, socketRecomputer, socketPathProblems, recomputedClassProblem, RecomputeFailed,
          RECOMPUTED_CLASS_FORMAT, MAX_REQUESTS } from './lib/recompute-client.mjs';
 
 let asserted = 0;
@@ -1684,6 +1684,50 @@ async function main() {
        && seen.length === sentBefore);
     ck('…and a socket path that is not absolute is refused before connecting',
        failsWith(() => socketRecomputer({ socketPath: 'relative.sock' }), /absolute/));
+    // THE CLASS ID IS RECOMPUTED FROM THE ANSWER'S OWN PARTS before a recomputed class is used:
+    // a reply that names the executed id over parts of its choosing would otherwise pair that id
+    // with any artifact. The check takes the runtime's per-major loaders (`verifierFor`); here they
+    // are a stand-in whose class id is a sha256 over the parts, because what is under test is that
+    // the client derives the id and refuses a mismatch, not upstream's hash, which the runtime's
+    // own resolution tests and the real resolver run with.
+    const standInCrypto = {
+      frFromHexString: (h) => h.toLowerCase(),
+      computePublicBytecodeCommitment: async (bytes) => ({ toString: () => `0x${sha(bytes)}` }),
+      computeContractClassId: async ({ artifactHash, privateFunctionsRoot, publicBytecodeCommitment }) =>
+        ({ toString: () => `0x${sha(`${artifactHash}|${privateFunctionsRoot}|${publicBytecodeCommitment}`)}` }),
+    };
+    const verifier = { byMajor: new Map([[5, { crypto: standInCrypto }]]) };
+    const parts = { artifactHash: `0x${'a'.repeat(64)}`, privateFunctionsRoot: `0x${'b'.repeat(64)}`, packedBytecode: 'AAEC' };
+    const commits = `0x${sha(`${parts.artifactHash}|${parts.privateFunctionsRoot}|0x${sha(Buffer.from('AAEC', 'base64'))}`)}`;
+    const recomputed = (over = {}, source = {}) => ({
+      contractClass: { id: commits, ...parts, ...over },
+      classSource: { kind: 'recomputed', classId: commits, artifactRelease: '@aztec/protocol-contracts@5.3.0-nightly.20260819',
+                     artifact: 'FeeJuice', install: { storePath: '/nix/store/x', narHash: 'sha256-AAAA=' }, ...source },
+    });
+    const problemOf = (f, ans, v = verifier) => f(commits, ans, v);
+    const verdicts = {
+      honest: await problemOf(recomputedClassProblem, recomputed()),
+      otherArtifact: await problemOf(recomputedClassProblem, recomputed({ artifactHash: `0x${'c'.repeat(64)}` })),
+      otherBytecode: await problemOf(recomputedClassProblem, recomputed({ packedBytecode: 'AAED' })),
+      otherRecord: await problemOf(recomputedClassProblem, recomputed({}, { classId: `0x${'d'.repeat(64)}` })),
+      noLoader: await problemOf(recomputedClassProblem, recomputed({}, { artifactRelease: '@aztec/protocol-contracts@7.0.0' })),
+      noVersion: await problemOf(recomputedClassProblem, recomputed({}, { artifactRelease: 'protocol-contracts' })),
+    };
+    ck('a recomputed class is used only when its own parts hash to the executed class id: an '
+       + 'answer pairing that id with another artifact hash or other bytecode is refused',
+       verdicts.honest === null && /hash to class 0x[0-9a-f]{64}, not the executed/.test(verdicts.otherArtifact ?? '')
+       && /not the executed/.test(verdicts.otherBytecode ?? ''));
+    ck('…and so is one whose record names another class, one recomputed under a release this runtime '
+       + 'has no loader for, and one whose record names no release version',
+       /record names class/.test(verdicts.otherRecord ?? '') && /no loader for major version 7/.test(verdicts.noLoader ?? '')
+       && /names no release version/.test(verdicts.noVersion ?? ''));
+    // THE RESOLVER asks the commitment of every recomputed class, with the runtime's verifier, and
+    // its row for a refused one says so.
+    const resolverSrcAll = _rfs(new URL('./resolve-frozen-artifacts.mjs', import.meta.url), 'utf8')
+      .split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    ck('the resolver checks every recomputed class\'s commitment with the runtime\'s verifier before using it',
+       /await recomputedClassProblem\(classId, got, verifier\)/.test(resolverSrcAll)
+       && resolverSrcAll.indexOf('recomputedClassProblem(classId') < resolverSrcAll.indexOf('cc = got.contractClass;'));
     // ONLY THE DEFINITION AND THE REAL CHECK NAME THE DIRECT RUNNER: production asks the unit.
     const codeLines = (p) => _rfs(new URL(p, import.meta.url), 'utf8').split('\n')
       .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l));
@@ -1756,6 +1800,10 @@ async function main() {
         mp !== null && tableProblems(mp.m.socketPathProblems, defect).length === 0);
       await mp?.done();
     }
+    const m8 = await mutantOf('  if (String(derived).toLowerCase() !== id) {', '  if (false) {');
+    bite('mutation: without the class-id commitment an answer pairing the executed id with another artifact is used',
+       m8 !== null && await problemOf(m8.m.recomputedClassProblem, recomputed({ artifactHash: `0x${'c'.repeat(64)}` })) === null);
+    await m8?.done();
     const m7 = await mutantOf('      if (again.dev !== before.dev || again.ino !== before.ino) {', '      if (false) {');
     let swapAccepted = false;
     if (m7 !== null) {
@@ -1768,7 +1816,7 @@ async function main() {
     bite('mutation: without the second look a socket swapped after the check is used', swapAccepted);
     await rm(sdir, { recursive: true, force: true });
   }
-  expectCount(215);
+  expectCount(219);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

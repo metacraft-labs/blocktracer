@@ -83,7 +83,7 @@ import { artifactEntryOf, bindingFieldsOf, bundlesOf, debugInfoOf, resolvedField
 // The executed class of each address, never the current one (Source-Resolution §4.4).
 import { executedClassIdFor, classAnswerIsTheClass, executedClassDoubt } from './lib/executed-class.mjs';
 import { runtimeCommitAt } from './lib/runtime-commit.mjs';
-import { recomputeClasses, socketRecomputer, RecomputeFailed } from './lib/recompute-client.mjs';
+import { recomputeClasses, socketRecomputer, recomputedClassProblem, RecomputeFailed } from './lib/recompute-client.mjs';
 
 const argv = process.argv.slice(2);
 // --endpoint <chain>=<url>, repeatable: the node to re-ask for each chain (§4.9: a snapshot no
@@ -340,8 +340,18 @@ for (const dir of snapshotDirs) {
                         + `pinned artifact was refused: ${got.refused}` });
           continue;
         }
-        // The client checked that the recomputed id IS the executed id, so the node-answer check
-        // below (which reads the node's registration block) does not apply to it.
+        // THE CLASS-ID COMMITMENT, before the class is used at all: the id is derived from the
+        // answer's own parts with this runtime's functions and must be the executed id, so an
+        // answer cannot pair that id with an artifact of its choosing. (The node-answer check
+        // below reads the node's registration block, which a recomputed class has none of.)
+        const problem = await recomputedClassProblem(classId, got, verifier);
+        if (problem !== null) {
+          rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
+                      executedClassFrom: executed.from,
+                      note: 'the node serves no class for this instance, and the recomputed class was '
+                        + `refused: ${problem}` });
+          continue;
+        }
         cc = got.contractClass;
         classSource = got.classSource;
       }
