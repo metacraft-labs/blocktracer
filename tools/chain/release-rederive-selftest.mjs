@@ -15,9 +15,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
-import { gzipSync } from 'node:zlib';
+import { deflateRawSync, gzipSync, inflateRawSync } from 'node:zlib';
 import { bundleDebugDigestOf, debugDigestOf, filesOfTgz, integrityMatches, rederiveFromRelease }
   from './lib/release-rederive.mjs';
+
+/** The FeeJuice debug digest of @aztec/protocol-contracts@5.3.0-nightly.20260819, by the shared
+ * rule over the verified release, written out so a vector edit cannot move it silently. */
+const FEEJUICE_53_DIGEST = '9c4f1c54b0c47d7223369d093bd8971107a4947d9e7f0c5b2cb262426eb6ab35';
 
 let n = 0;
 const ok = (cond, what) => { assert.ok(cond, what); n += 1; console.log(`  ok      ${what}`); };
@@ -133,6 +137,31 @@ console.log('a bundle\'s debug digest, recomputed from the debug information it 
      'a bundle that carries no debug symbols is refused');
 }
 
+console.log('debug symbols with other than exactly one debug_infos entry are refused by name');
+{
+  // The runtime refuses such an artifact as `debug-infos-count`; the digest reads entry 0
+  // only, so a second entry would be bytes no digest covers, and none is no debug info.
+  const c = vector.cases[0];
+  const files = Object.fromEntries(Object.values(c.fileMap).map((f) => [f.path, f.source]));
+  const decoded = JSON.parse(inflateRawSync(Buffer.from(c.debugSymbols.public_dispatch, 'base64')).toString('utf8'));
+  const withInfos = (infos) => deflateRawSync(Buffer.from(JSON.stringify({ ...decoded, debug_infos: infos }), 'utf8')).toString('base64');
+  const two = withInfos([decoded.debug_infos[0], decoded.debug_infos[0]]);
+  const none = withInfos([]);
+  const throwsCount = (sym) => { try { debugDigestOf(sym, c.fileMap); return false; } catch (e) { return e.message.includes('debug-infos-count'); } };
+  ok(throwsCount(two), 'the digest refuses two debug_infos entries, naming debug-infos-count');
+  ok(throwsCount(none), 'the digest refuses zero debug_infos entries, naming debug-infos-count');
+  const b2 = bundleDebugDigestOf({ debugSymbols: { public_dispatch: two }, fileMap: c.fileMap, files });
+  ok(!b2.ok && b2.why.includes('debug-infos-count'), 'a bundle with two debug_infos entries is refused by name');
+  const b0 = bundleDebugDigestOf({ debugSymbols: { public_dispatch: none }, fileMap: c.fileMap, files });
+  ok(!b0.ok && b0.why.includes('debug-infos-count'), 'a bundle with no debug_infos entry is refused by name');
+  const artifact = { name: 'Synthetic', file_map: c.fileMap,
+                     functions: [{ name: 'public_dispatch', debug_symbols: two }] };
+  const bytes = tgz([['package/artifacts/Synthetic.json', Buffer.from(JSON.stringify(artifact))]]);
+  const release = { name: '@example/synthetic', version: '1.0.0', integrity: integrityOf(bytes) };
+  const r = await rederiveFromRelease(release, 'Synthetic', async () => bytes);
+  ok(!r.ok && r.why.includes('debug-infos-count'), 'a release whose artifact carries two debug_infos entries is refused by name');
+}
+
 console.log('the real release, by the vector\'s numbers');
 {
   const argi = process.argv.indexOf('--release-tarball');
@@ -142,13 +171,14 @@ console.log('the real release, by the vector\'s numbers');
       integrity: 'sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg==' };
     const r = await rederiveFromRelease(release, 'FeeJuice', async () => readFileSync(path));
     const want = vector.realReleases[`${release.name}@${release.version}`].debugDigest;
-    ok(r.ok && r.debugDigest === want, `FeeJuice in ${release.version} recomputes to the vector's digest`);
+    ok(want === FEEJUICE_53_DIGEST && r.ok && r.debugDigest === want,
+       `FeeJuice in ${release.version} recomputes to the vector's digest, ${FEEJUICE_53_DIGEST}`);
   } else {
     console.log('  NOT RUN  no release tarball given (--release-tarball or BT_PROTOCOL_CONTRACTS_53_TGZ)');
   }
 }
 
 console.log(`\nassertion count: ${n}`);
-const base = vector.cases.length * 2 + 3 + 3 + 8 + 5;
+const base = vector.cases.length * 2 + 3 + 3 + 8 + 5 + 5;
 assert.ok(n === base || n === base + 1, `assertion count ${n}`);
 console.log('PASS');

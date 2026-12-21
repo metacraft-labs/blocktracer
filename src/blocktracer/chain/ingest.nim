@@ -313,7 +313,11 @@ type
       ## The source bundles a capture or its sidecar offered for a class the rule
       ## judges that were withheld because their debug digest, recomputed by the
       ## shared rule from the debug information they carry, is not every recorded
-      ## one (`bundleDigestWhyNot`), each with why.
+      ## one (`bundleDigestWhyNot`), each with why. A bundle that states no debug
+      ## digest is among them ("the bundle records none"), whatever the capture's
+      ## artifact entries or the sidecar state, and so is one whose debug symbols
+      ## carry other than exactly one `debug_infos` entry, its why naming
+      ## `debug-infos-count`.
     sidecarNotices*: seq[string]
       ## What the ingest did NOT take from the capture's `artifact-resolution.json`
       ## sidecar, one line each: a sidecar from a runtime revision
@@ -596,7 +600,11 @@ proc bundleDigestWhyNot(cfg: IngestConfig, bundle: JsonNode,
   ## digest the capture and the sidecar record for the class (`recorded`, each with
   ## where it is recorded); otherwise why the bundle is withheld. No stored digest is
   ## trusted: a bundle whose files or debug symbols were altered after the runtime
-  ## digested them recomputes to another value.
+  ## digested them recomputes to another value, and a digest recorded over other
+  ## inputs is a mismatch. A record that states no digest (`digest` empty) never
+  ## matches, so a bundle with no digest of its own is withheld. Debug symbols that
+  ## carry other than exactly one `debug_infos` entry do not recompute: the tool
+  ## refuses them as `debug-infos-count`, as the runtime does.
   if cfg.debugDigest == nil:
     return "its debug digest cannot be recomputed here (no digest tool is configured)"
   let d = cfg.debugDigest(bundle)
@@ -3719,6 +3727,12 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           # where the sidecar supplied the class's binding, the sidecar's entries record.
           # Otherwise it is withheld like a bundle whose files no record admits, and its
           # class is withdrawn below.
+          #
+          # THE BUNDLE'S OWN DIGEST IS ALWAYS ONE OF THE RECORDS. An absent or `null`
+          # `debugDigest` on the bundle compares as "" and so never matches: the class is
+          # withheld, and the reason says the bundle records none. A digest that only the
+          # capture's artifact entries or only the sidecar state does not stand in for it,
+          # so neither can show a class on its own, even where it matches the recomputation.
           if txInScope:
             var recorded = @[(where: "the bundle", digest: b{"debugDigest"}.getStr)]
             if artifactsOf != nil:

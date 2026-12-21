@@ -58,7 +58,7 @@
 ## evidence that `blocktracer/chain-snapshot@1` is still READ rather than merely
 ## listed, and that the reader's `@2` enforcement does not reach back over it.
 
-import std/[unittest, os, json, strutils, sequtils, algorithm, sha1, tables]
+import std/[unittest, os, osproc, json, strutils, sequtils, algorithm, sha1, tables]
 
 import ../src/blocktracer/chain/ingest
 import ../src/blocktracer/chain/snapshot_format
@@ -3760,9 +3760,113 @@ suite "a bundle is shown only when its debug digest recomputes to every recorded
     expectShown(r, false)
     ck withheldFor(r, "no digest tool is configured")
 
+  # MORE THAN ONE, OR NO, `debug_infos` ENTRY IS REFUSED BY NAME. The runtime refuses such
+  # debug symbols as `debug-infos-count`: the digest reads entry 0, so a second entry is
+  # bytes no digest covers. Re-encoded here with node's raw DEFLATE, as the runtime stores
+  # them, keeping entry 0 exactly, so only the count differs from the shown control.
+  proc withDebugInfoCount(sym: string, count: int): string =
+    const script = "import {inflateRawSync, deflateRawSync} from 'node:zlib';" &
+      "let s='';process.stdin.on('data',c=>s+=c).on('end',()=>{" &
+      "const d=JSON.parse(inflateRawSync(Buffer.from(s.trim(),'base64')).toString('utf8'));" &
+      "d.debug_infos=Array(Number(process.argv[1])).fill(d.debug_infos[0]);" &
+      "process.stdout.write(deflateRawSync(Buffer.from(JSON.stringify(d),'utf8')).toString('base64'));});"
+    let (output, code) = execCmdEx("node --input-type=module -e " & quoteShell(script) &
+                                   " " & $count, input = sym)
+    doAssert code == 0, "re-encoding the debug symbols failed: " & output
+    output
+
+  for (count, tag) in [(2, "dd3-two"), (0, "dd3-zero")]:
+    let n = count
+    test "debug symbols carrying " & $n & " debug_infos entries are withheld as debug-infos-count":
+      let r = ingestWith(tag, proc (d: string) =
+        bindPinned(d)
+        editBundle(d, proc (b: JsonNode) =
+          b["debugSymbols"]["public_dispatch"] =
+            %withDebugInfoCount(b["debugSymbols"]["public_dispatch"].getStr, n)))
+      defer: removeDir r.outDir
+      expectShown(r, false)
+      ck withheldFor(r, "debug-infos-count")
+
+  # A BUNDLE THAT STATES NO DEBUG DIGEST IS WITHHELD, WHATEVER ELSE STATES ONE. The
+  # bundle's own digest is always one of the records, and an absent or `null` one
+  # compares as "" and never matches, so the reason names the bundle. A digest only the
+  # capture's artifact entry states, or only the sidecar states, does not stand in for
+  # it: each arm below states the digest the recomputation gives, and is withheld.
+  const BundleNone = "and the bundle records none"
+
+  proc sidecarOnlyRun(tag: string, sideDigest: string): ShownRun =
+    ingestWith(tag, proc (d: string) =
+      bindPinned(d)
+      let e = sidecarEntry(d)
+      if sideDigest.len > 0: e["debugDigest"] = %sideDigest
+      doAssert e["debugDigest"].getStr ==
+        (if sideDigest.len > 0: sideDigest else: feeJuice53.debugDigest)
+      editArtifact(d, proc (a: JsonNode) = a.delete("debugDigest"))
+      editBundle(d, proc (b: JsonNode) = b.delete("debugDigest"))
+      writeSidecar(d, e))
+
+  test "a digest only the sidecar states, matching the recomputation, is withheld":
+    let r = sidecarOnlyRun("dd3-side", "")
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, BundleNone)
+
+  test "a digest only the sidecar states, differing from the recomputation, is withheld":
+    let r = sidecarOnlyRun("dd3-side-bad", "0".repeat(64))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, BundleNone)
+
+  proc captureOnlyRun(tag: string, bundleDigest: proc (b: JsonNode)): ShownRun =
+    ingestWith(tag, proc (d: string) =
+      bindPinned(d)
+      doAssert capturedEntry(d)["debugDigest"].getStr == feeJuice53.debugDigest
+      editBundle(d, bundleDigest))
+
+  test "no bundle digest, the capture's artifact entry stating the matching one, is withheld":
+    let r = captureOnlyRun("dd3-capture", proc (b: JsonNode) = b.delete("debugDigest"))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, BundleNone)
+
+  test "a null bundle digest, the capture's artifact entry stating the matching one, is withheld":
+    let r = captureOnlyRun("dd3-capture-null",
+                           proc (b: JsonNode) = b["debugDigest"] = newJNull())
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, BundleNone)
+
+  test "a class no record states a debug digest for is withheld":
+    let r = ingestWith("dd3-nodigest", proc (d: string) =
+      bindPinned(d)
+      editArtifact(d, proc (a: JsonNode) = a.delete("debugDigest"))
+      editBundle(d, proc (b: JsonNode) = b.delete("debugDigest")))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, BundleNone)
+
+  test "a digest over other inputs is a mismatch even where the sidecar states the right one":
+    # The capture states the 6.0.0 FeeJuice digest, computed over other debug information;
+    # the sidecar states the one these symbols give. The capture's statement is compared,
+    # so the class is withheld.
+    const OtherInputs = "1a8cf8dfa8476a71f975be6cab069543f240b23d2edee7d9c29c533724d587b7"
+    let r = ingestWith("dd3-other", proc (d: string) =
+      bindPinned(d)
+      let e = sidecarEntry(d)
+      editArtifact(d, proc (a: JsonNode) = a["debugDigest"] = %OtherInputs)
+      editBundle(d, proc (b: JsonNode) = b["debugDigest"] = %OtherInputs)
+      writeSidecar(d, e))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, "records " & OtherInputs)
+
+  test "the real 5.3.0 FeeJuice release recomputes to the shared rule's digest":
+    ck feeJuice53.debugDigest ==
+      "9c4f1c54b0c47d7223369d093bd8971107a4947d9e7f0c5b2cb262426eb6ab35"
+
   test "assertion count":
-    # Seven cases, each expectShown (9) and one more.
-    expectCount(7 * 10)
+    # Fifteen cases, each expectShown (9) and one more; the release digest, one.
+    expectCount(15 * 10 + 1)
 
 suite "the class decision is one decision: scope, agreement, positions, frames, manifest":
   asserted = 0

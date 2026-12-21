@@ -551,6 +551,28 @@ binding, it is kept, and a sidecar entry that disagrees is ignored and reported:
 the capture is the answer recorded at execution, and a later answer that could
 override it could also take a correct page down.
 
+**A bundle is shown only when its debug digest recomputes.** The ingest recomputes
+each offered bundle's debug digest by the shared rule over the `debugSymbols` and
+`fileMap` it carries (`tools/chain/debug-digest.mjs`), and compares it with every
+digest a record states: the bundle's own, the capture's artifact entries' and, where
+the sidecar filled the binding, the sidecar entry's. A digest recorded over other
+inputs is a mismatch and withholds the class, whatever the sidecar says. Debug
+symbols with other than exactly one `debug_infos` entry are refused as
+`debug-infos-count`, as the runtime refuses them: the digest, the source map and the
+recording all read entry 0, so a second entry would be bytes no digest covers.
+
+The bundle's own digest is always compared. A bundle that states none (the member
+is absent or `null`) is withheld, and the reason says the bundle records none. A
+digest that only the capture's artifact entries state, or only the sidecar states,
+does not stand in for it: neither shows a class, even where it matches the
+recomputation.
+
+The shared rule is pinned by a real release: FeeJuice in
+`@aztec/protocol-contracts@5.3.0-nightly.20260819` recomputes to
+`9c4f1c54b0c47d7223369d093bd8971107a4947d9e7f0c5b2cb262426eb6ab35`, a literal that
+`tools/chain/release-rederive-selftest.mjs` and `tests/tchainsnapshot.nim` both
+assert.
+
 **A transaction known only through the sidecar inherits the capture's decision.**
 A class's source pointer is published once and enters every trace address that
 executed the class, so there is one decision per class per capture. A
