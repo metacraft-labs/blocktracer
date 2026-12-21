@@ -75,7 +75,7 @@ doAssert captureDirs.len > 0, "no chain captures under " & chainFixtures
 # arm over the captures as committed.
 for d in captureDirs:
   let bound = boundCopy(d, "instr")
-  discard ingestSnapshot(IngestConfig(outDir: workDir, snapshotDir: bound))
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: workDir, snapshotDir: bound))
   removeDir bound
 let root = newDataRoot(workDir)
 # EVERY chain in the tree, real and synthetic. The synthetic one is not
@@ -928,7 +928,7 @@ suite "5 — source and instructions coexist; neither is hard-coded":
     createDir(outDir)
     var refused = false
     try:
-      discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: mutDir))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: mutDir))
     except ValueError as e:
       refused = e.msg.contains("refusing to publish a listing")
     ck refused
@@ -939,7 +939,7 @@ suite "5 — source and instructions coexist; neither is hard-coded":
     createDir(okDir)
     var published = false
     try:
-      discard ingestSnapshot(IngestConfig(outDir: okDir, snapshotDir: src))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: okDir, snapshotDir: src))
       published = true
     except CatchableError:
       published = false
@@ -1806,7 +1806,7 @@ suite "10 — source beside the listing only where the rule shows the class":
   removeDir(committedDir)
   createDir(committedDir)
   for d in captureDirs:
-    discard ingestSnapshot(IngestConfig(outDir: committedDir, snapshotDir: d))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: committedDir, snapshotDir: d))
   let committed = newDataRoot(committedDir)
 
   test "POSITIVE: the bound tree renders source for its positioned recordings":

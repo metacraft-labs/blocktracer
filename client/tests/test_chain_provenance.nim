@@ -27,7 +27,7 @@
 ## `ingestSnapshot` — over the committed capture, so what is graded is the
 ## shipping path and not a lookalike.
 
-import std/[unittest, os, osproc, json, strutils, algorithm, options, sequtils, tables]
+import std/[unittest, os, osproc, json, strutils, algorithm, options, sequtils, tables, sha1]
 
 import ../src/ssr
 import ../src/reader
@@ -207,7 +207,7 @@ doAssert captureDirs.len > 0, "no chain captures under " & chainFixtures
 var ingests: seq[IngestResult]
 for d in captureDirs:
   let bound = boundCopy(d, "chainprov")
-  ingests.add ingestSnapshot(IngestConfig(outDir: workDir, snapshotDir: bound))
+  ingests.add ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: workDir, snapshotDir: bound))
   removeDir bound
 var ing: IngestResult
 for r in ingests:
@@ -1288,7 +1288,7 @@ suite "6 — a watched snapshot says something true about both ends":
   proc detailOf(snapDir: string): string =
     let tree = snapDir / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir))
     chainInfo(newDataRoot(tree), "watched").provenanceDetail
 
   let wd = getTempDir() / ("bt-watched-" & $getCurrentProcessId())
@@ -1449,7 +1449,7 @@ suite "7 — a slug belongs to one producer":
     ## A tree with the committed mainnet-shaped capture ingested under its own slug.
     let tree = dir / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree,
                                         snapshotDir: chainFixtures / "aztec-testnet"))
     tree
 
@@ -1622,7 +1622,7 @@ suite "8 — a curated chain publishes only transactions that open, or say why t
   var curatedIngests: seq[IngestResult]
   for d in captureDirs:
     curatedIngests.add ingestSnapshot(
-      IngestConfig(outDir: cd, snapshotDir: d, scope: isCurated))
+      IngestConfig(debugDigest: testDigester, outDir: cd, snapshotDir: d, scope: isCurated))
   let curatedRoot = newDataRoot(cd)
 
   test "the SAME captures under isFull publish transactions that do not open":
@@ -1813,7 +1813,7 @@ suite "8 — a curated chain publishes only transactions that open, or say why t
     removeDir(rd); createDir(rd)
     let tree = rd / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree,
                                         snapshotDir: mixedSnapshot(rd),
                                         scope: isCurated))
     let d = chainInfo(newDataRoot(tree), "mixed").provenanceDetail
@@ -1875,7 +1875,7 @@ suite "8 — a curated chain publishes only transactions that open, or say why t
     removeDir(sd); createDir(sd)
     let tree = sd / "tree"
     createDir(tree)
-    let ing = ingestSnapshot(IngestConfig(outDir: tree,
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree,
                                           snapshotDir: silentSnapshot(sd),
                                           scope: isCurated))
     ck ing.transactions == 0                    # not vacuous: it really is empty
@@ -1999,7 +1999,7 @@ suite "8 — a curated chain publishes only transactions that open, or say why t
     createDir(tree)
     var raised = false
     try:
-      discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir,
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir,
                                           scope: isCurated))
     except ValueError as e:
       raised = true
@@ -2010,7 +2010,7 @@ suite "8 — a curated chain publishes only transactions that open, or say why t
     # refusal above is a scoping decision, not a claim that the data is bad.
     let fullTree = rd / "full"
     createDir(fullTree)
-    let ing = ingestSnapshot(IngestConfig(outDir: fullTree, snapshotDir: snapDir))
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: fullTree, snapshotDir: snapDir))
     ck ing.transactions == 1
     ck ing.withTrace == 0
 
@@ -2188,7 +2188,7 @@ suite "9 — the home page features a session that can actually be shown":
 
     proc ingestOutcome(label: string): string =
       try:
-        discard ingestSnapshot(IngestConfig(outDir: bite / ("out-" & label),
+        discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: bite / ("out-" & label),
                                             snapshotDir: snapDir))
         "accepted"
       except ValueError as e:
@@ -2372,7 +2372,7 @@ suite "9 — the home page features a session that can actually be shown":
     let rd = getTempDir() / ("bt-nofeature-" & $getCurrentProcessId())
     removeDir(rd); createDir(rd)
     for d in captureDirs:
-      discard ingestSnapshot(IngestConfig(outDir: rd, snapshotDir: d))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: rd, snapshotDir: d))
     let realOnly = newDataRoot(rd)
     # Not vacuous: the tree HAS openable sessions, it simply has none to
     # headline. Without this the test would pass over an empty tree.
@@ -2701,7 +2701,7 @@ suite "11 — the banner states what a reader needs and not how it was captured"
     discard generate(DemoConfig(outDir: mutOut, seed: "chain-prov-unfrozen",
                                 traceFixturePath: fixture,
                                 traceSourcesDir: fixtureSources))
-    let mutIng = ingestSnapshot(IngestConfig(outDir: mutOut, snapshotDir: mutDir))
+    let mutIng = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: mutOut, snapshotDir: mutDir))
     let mutDetail = chainInfo(newDataRoot(mutOut), mutIng.chain).provenanceDetail
     let frozenDetail = chainInfo(root, RealChain).provenanceDetail
     # Non-vacuity first: both really did produce the dated sentence, and the
@@ -2885,7 +2885,7 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
   proc treeOf(snapDir: string): string =
     let tree = snapDir / "tree"
     removeDir(tree); createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir))
     tree
 
   proc theManifest(tree: string): JsonNode =
@@ -3246,7 +3246,7 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
     var raised = false
     var msg = ""
     try:
-      discard ingestSnapshot(IngestConfig(outDir: md / "tree",
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: md / "tree",
                                           snapshotDir: md / "cap"))
     except ValueError as e:
       raised = true
@@ -3413,7 +3413,7 @@ suite "13 — a transaction list says which transactions can be debugged fully":
       "transactions": [row]}))
     let tree = dest / "tree"
     removeDir(tree); createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: dest))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: dest))
     tree
 
   proc publishedNative(tree: string): JsonNode =
@@ -4161,7 +4161,7 @@ suite "14 — one chain carries containers from two recorders, each filed as its
       "something to normalise away; cleared " & $cleared
   let oneTree = rd / "one"
   createDir(oneTree)
-  discard ingestSnapshot(IngestConfig(outDir: oneTree, snapshotDir: baseCap))
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: oneTree, snapshotDir: baseCap))
   let oneManifests = manifestsByTx(oneTree)
   # Captured NOW: the last test re-ingests the mixed capture into `oneTree` and
   # rewrites this file, so a later read would not be the control's inventory.
@@ -4240,7 +4240,7 @@ suite "14 — one chain carries containers from two recorders, each filed as its
 
   let mixedTree = rd / "mixed"
   createDir(mixedTree)
-  discard ingestSnapshot(IngestConfig(outDir: mixedTree, snapshotDir: mixedCap))
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: mixedTree, snapshotDir: mixedCap))
   let mixedManifests = manifestsByTx(mixedTree)
 
   let framesBuild = recorderBuildHash("aztec-avm", "l3-" & FramesCommit[0 .. 9] & "…")
@@ -4382,7 +4382,7 @@ suite "14 — one chain carries containers from two recorders, each filed as its
     var msg = ""
     try:
       # `oneTree` already carries the incumbent pin and its 25 containers.
-      discard ingestSnapshot(IngestConfig(outDir: oneTree, snapshotDir: repinCap))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: oneTree, snapshotDir: repinCap))
     except ValueError as e:
       raised = true
       msg = e.msg
@@ -4400,12 +4400,12 @@ suite "14 — one chain carries containers from two recorders, each filed as its
     # guard that refused a re-ingest of the same snapshot would make the
     # determinism check impossible to run. This is the arm that proves the
     # refusal keys on the recorder rather than on the slug being occupied.
-    discard ingestSnapshot(IngestConfig(outDir: oneTree, snapshotDir: snapshotDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: oneTree, snapshotDir: snapshotDir))
     ck true
     # …and it stays green over the MIXED capture too, whose snapshot-wide
     # provenance is still the incumbent and whose second recorder is stated per
     # container — which is the shape this whole change exists to make publishable.
-    discard ingestSnapshot(IngestConfig(outDir: oneTree, snapshotDir: mixedCap))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: oneTree, snapshotDir: mixedCap))
     ck true
     let reg = parseJson(readFile(oneTree / "registry" / "chains.v1.json"))
     var builds: seq[string]
@@ -4488,7 +4488,7 @@ suite "ING-3 — a refusal is not an absence":
     let src = ing3Snapshot(name, txs)
     let tree = src / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: src))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: src))
     tree
 
   # The two statements that share the word `absent`.
@@ -4631,7 +4631,7 @@ suite "ING-3 — a refusal is not an absence":
     var raised = false
     var message = ""
     try:
-      discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: src))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: src))
     except ValueError as e:
       raised = true
       message = e.msg
@@ -4653,7 +4653,7 @@ suite "ING-3 — a refusal is not an absence":
     createDir(okTree)
     var okRaised = false
     try:
-      discard ingestSnapshot(IngestConfig(outDir: okTree, snapshotDir: okSrc))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: okTree, snapshotDir: okSrc))
     except ValueError:
       okRaised = true
     ck not okRaised
@@ -4722,7 +4722,7 @@ suite "ING-3 — a refusal is not an absence":
                 "recorded for it."}])
     let classTree = refusedSrc / "tree"
     createDir(classTree)
-    discard ingestSnapshot(IngestConfig(outDir: classTree, snapshotDir: refusedSrc))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: classTree, snapshotDir: refusedSrc))
     let classSummary = parseJson(readFile(
       classTree / "d" / "classes" / "g" / "1" / "summary.json"))
     ck "AvmToolchainRegression" in $classSummary["refusals"]["runtimeClassesSeen"]
@@ -4902,7 +4902,7 @@ suite "the chain states its own history boundary, and both verdicts come from on
     ck not doc["window"].hasKey("replayableFrom")
     writeFile(ctlSnapshot / "snapshot.json", $doc)
     createDir(ctlTree)
-    discard ingestSnapshot(IngestConfig(outDir: ctlTree, snapshotDir: ctlSnapshot))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: ctlTree, snapshotDir: ctlSnapshot))
     let ctlRow = parseJson(readFile(
       ctlTree / "registry" / ("chains.v" & $ContractVersion & ".json")))[
         "chains"][RealChain]
@@ -5138,7 +5138,7 @@ suite "17 — \"At tip\" is a measurement, not a badge colour":
   proc staleOf(snapDir: string): bool =
     let tree = snapDir / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir))
     chainInfo(newDataRoot(tree), "freshness").stale
 
   let fd = getTempDir() / ("bt-freshness-" & $getCurrentProcessId())
@@ -5226,7 +5226,7 @@ suite "18 — who called what, from the snapshot to the row":
   proc rowOf(snapDir: string): TxRow =
     let tree = snapDir / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir))
     let r = newDataRoot(tree)
     txRow(r, chainInfo(r, "roles"), "0x" & repeat('c', 40))
 
@@ -5370,7 +5370,7 @@ suite "19 — a block's system transactions are listed beside its transactions, 
   proc blockBody(snapDir: string): string =
     let tree = snapDir / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir))
     markup(renderRoute(newDataRoot(tree), blockUrl("system", BlockHash)).body)
 
   let sdir = getTempDir() / ("bt-system-" & $getCurrentProcessId())
@@ -5686,7 +5686,7 @@ proc gateTree(tag: string, bound: bool): string =
   removeDir result
   copyDir(src, inDir)
   if bound: bindCapture(inDir)
-  discard ingestSnapshot(IngestConfig(outDir: result, snapshotDir: inDir))
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result, snapshotDir: inDir))
   removeDir inDir
 
 proc noirDocuments(outDir: string): int =
@@ -5712,12 +5712,23 @@ proc gateBadge(outDir: string): string =
 
 proc unbindPublishedBundle(outDir: string) =
   ## Make the published bundle look like one written before the rule: no binding.
-  for f in walkDirRec(outDir / "src" / GateChain / GateClass):
-    if f.extractFilename == "current.json": continue
+  ## It is published as a producer publishes one, under the id of its own bytes,
+  ## and the pointer names it by that id and path, so the bundle is judged for its
+  ## binding and not refused because its bytes no longer hash to its id (SEC-962).
+  let dir = outDir / "src" / GateChain / GateClass
+  var bundles: seq[string]
+  for f in walkDirRec(dir):
+    if f.extractFilename != "current.json": bundles.add f
+  for f in bundles:
     var b = parseJson(readFile(f))
     b["debug"].delete("binding")
     b["debug"].delete("pin")
-    writeFile(f, b.pretty & "\n")
+    let bytes = b.pretty & "\n"
+    let id = toLowerAscii($secureHash(bytes))
+    writeFile(dir / (id & ".json"), bytes)
+    writeFile(dir / "current.json", pretty(%*{"chain": GateChain, "codeHash": GateClass,
+      "sourceBundleId": "sha1:" & id,
+      "bundle": "src/" & GateChain & "/" & GateClass & "/" & id & ".json"}) & "\n")
 
 proc readdressTrace(outDir: string) =
   ## Copy the transaction's published trace objects, unchanged, to the address the
@@ -5822,7 +5833,7 @@ suite "21 — the source pane reads the class decision":
     let outDir = gateTree("full-withdraw", bound = true)
     defer: removeDir outDir
     ck noirDocuments(outDir) > 0
-    discard ingestSnapshot(IngestConfig(outDir: outDir, generation: "2",
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, generation: "2",
                                         snapshotDir: chainFixtures / GateChain))
     ck noirDocuments(outDir) == 0
     ck "FeeJuice::public_dispatch" notin gateFrameNames(outDir)
@@ -5835,7 +5846,7 @@ suite "21 — the source pane reads the class decision":
     defer:
       removeDir served
       removeDir delta
-    discard ingestSnapshot(IngestConfig(outDir: delta, baseDir: served, generation: "2",
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: delta, baseDir: served, generation: "2",
                                         snapshotDir: chainFixtures / GateChain))
     # The delta published over its base, as the caller merges them.
     for p in walkDirRec(delta):

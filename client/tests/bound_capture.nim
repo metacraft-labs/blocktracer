@@ -32,9 +32,23 @@
 ## the sidecars are re-resolved with that runtime. `pinnedSidecarCopy` makes a copy
 ## with only this edit, for suites that grade what the sidecar fills while the
 ## capture's records stay as committed.
+##
+## THE BOUND BUNDLES CARRY THEIR DEBUG INFORMATION, AND THAT IS THE THIRD STAND-IN
+## (SEC-962). The ingest shows a bundle the capture offers only when its debug
+## digest, recomputed by the shared rule from the debug symbols and file map the
+## bundle carries, equals every recorded digest (`tools/chain/debug-digest.mjs`,
+## which production ingests run). A runtime that writes the binding writes that
+## debug information into each bundle (aztec-avm-runtime `SourceBundle.debugSymbols`
+## / `fileMap`); the committed bundles predate it, and their recorded digests were
+## computed by an earlier rule. So each bound bundle is given the debug information
+## of the release it names, re-derived from that release by
+## `tools/chain/rederive-class.mjs` (the files the committed bundles carry are that
+## release's file map, byte for byte), and every record of the class states the
+## digest the shared rule gives over it. `testDigester` is the digest tool every
+## suite's ingest is given, as production's is.
 
-import std/[json, os, strutils]
-import blocktracer/chain/source_display
+import std/[json, os, strutils, tables]
+import blocktracer/chain/[source_display, rederive]
 
 const
   BoundOrigin* = "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819"
@@ -46,6 +60,36 @@ proc boundPin*(): JsonNode =
   ## The lockfile pin the bound records carry.
   %*{"name": "@aztec/protocol-contracts", "version": "5.3.0-nightly.20260819",
      "integrity": BoundIntegrity}
+
+let toolsDir = currentSourcePath().parentDir.parentDir.parentDir / "tools" / "chain"
+
+let testDigester* = nodeDebugDigester(toolsDir / "debug-digest.mjs")
+  ## The debug digest tool production ingests run (`ingest-range.mjs` passes it).
+
+proc boundReleaseTarball(r: AllowedRelease): string =
+  ## The bound release's tarball on this host, or "" (then the registry is asked).
+  result = getEnv("BT_PROTOCOL_CONTRACTS_53_TGZ")
+  if result.len > 0 and fileExists(result): return
+  result = ""
+  if r.version != "5.3.0-nightly.20260819": return
+  for kind, p in walkDir("/nix/store"):
+    if kind == pcFile and p.endsWith("-protocol-contracts-5.3.0-nightly.20260819.tgz"):
+      return p
+
+var rederived = initTable[string, Rederived]()
+
+proc boundContract(contract: string): Rederived =
+  ## The bound release's `contract`, re-derived (once per run). The suite REFUSES
+  ## rather than skips when the release cannot be read.
+  if contract notin rederived:
+    let release = AllowedRelease(name: "@aztec/protocol-contracts",
+      version: "5.3.0-nightly.20260819", integrity: BoundIntegrity)
+    let r = nodeRederiver(toolsDir / "rederive-class.mjs", boundReleaseTarball)(release, contract)
+    doAssert r.ok, "the 5.3.0-nightly protocol contracts release could not be " &
+      "re-derived for " & contract & " (" & r.why & "): set BT_PROTOCOL_CONTRACTS_53_TGZ " &
+      "to its tarball or allow the registry fetch"
+    rederived[contract] = r
+  rederived[contract]
 
 proc bindRecord*(n: JsonNode) =
   ## State the binding on one record (an artifact entry or a source bundle) whose
@@ -92,20 +136,34 @@ proc bindCapture*(dir: string) =
   ## source bundles; and name the pinned runtime as the sidecar's writer
   ## (`restampSidecar`).
   discard restampSidecar(dir)
-  # The debug digest each class's source bundles state, for the sidecar entries.
+  # The bound bundles first: each carries its release's debug information, and the
+  # digest the shared rule gives over it is what every record of the class states.
   var digestOf: seq[(string, string)]
   if dirExists(dir / "sources"):
     for f in walkDir(dir / "sources"):
       if not f.path.endsWith(".json"): continue
-      let doc = parseJson(readFile(f.path))
+      var doc = parseJson(readFile(f.path))
       if doc{"bundles"} != nil and doc["bundles"].kind == JArray:
         for b in doc["bundles"]:
+          bindRecord(b)
+          if b.kind == JObject and b{"binding"}.getStr == "pinned-package":
+            let contract = b{"origin"}.getStr[BoundOrigin.len .. ^1].strip
+            let r = boundContract(contract)
+            b["debugSymbols"] = r.debugSymbols.copy
+            b["fileMap"] = r.fileMap.copy
+            b["debugDigest"] = %r.debugDigest
           if b{"debugDigest"}.getStr.len > 0:
             digestOf.add (b{"codeHash"}.getStr, b{"debugDigest"}.getStr)
+      writeFile(f.path, $doc)
   var snap = parseJson(readFile(dir / "snapshot.json"))
   for t in snap["transactions"]:
     if t{"artifacts"} != nil and t["artifacts"].kind == JArray:
-      for a in t["artifacts"]: bindRecord(a)
+      for a in t["artifacts"]:
+        bindRecord(a)
+        if a.kind == JObject and a{"binding"}.getStr == "pinned-package" and
+           a.hasKey("debugDigest"):
+          for (cls, digest) in digestOf:
+            if cls == a{"contractClassId"}.getStr: a["debugDigest"] = %digest
   writeFile(dir / "snapshot.json", $snap)
   let side = dir / "artifact-resolution.json"
   if fileExists(side):
@@ -120,13 +178,6 @@ proc bindCapture*(dir: string) =
               for (cls, digest) in digestOf:
                 if cls == a{"contractClassId"}.getStr: a["debugDigest"] = %digest
     writeFile(side, $sd)
-  if dirExists(dir / "sources"):
-    for f in walkDir(dir / "sources"):
-      if not f.path.endsWith(".json"): continue
-      var doc = parseJson(readFile(f.path))
-      if doc{"bundles"} != nil and doc["bundles"].kind == JArray:
-        for b in doc["bundles"]: bindRecord(b)
-      writeFile(f.path, $doc)
 
 proc boundCopy*(src, tag: string): string =
   ## A bound copy of the capture at `src`, in a fresh temporary directory the caller
