@@ -6,7 +6,7 @@
 // verification/fixtures/debug-digest-vector.json at 5fca321): every synthetic case's preimage
 // and digest must come out exactly. The vector also states the digest of FeeJuice in each real
 // release; that arm runs when the release tarball is given (`--release-tarball PATH`, or the
-// BT_PROTOCOL_CONTRACTS_53_TGZ variable) and says NOT RUN otherwise.
+// BT_PROTOCOL_CONTRACTS_53_TGZ variable) and FAILS otherwise (it is never skipped).
 //
 // STAND-IN RELEASES, AND WHY. A release is fetched from the npm registry, which no test may
 // reach. The cases build a tarball here from the vector's synthetic artifact and compute its
@@ -174,11 +174,13 @@ console.log('the real release, by the vector\'s numbers');
     ok(want === FEEJUICE_53_DIGEST && r.ok && r.debugDigest === want,
        `FeeJuice in ${release.version} recomputes to the vector's digest, ${FEEJUICE_53_DIGEST}`);
   } else {
-    console.log('  NOT RUN  no release tarball given (--release-tarball or BT_PROTOCOL_CONTRACTS_53_TGZ)');
+    ok(false, '$BT_PROTOCOL_CONTRACTS_53_TGZ is not set or names no file: it names the pinned '
+      + 'release tarball, which the flake fetches by a fixed-output derivation and `nix develop` '
+      + 'exports; run this selftest inside `nix develop` (it is never skipped)');
   }
 }
 
 console.log(`\nassertion count: ${n}`);
 const base = vector.cases.length * 2 + 3 + 3 + 8 + 5 + 5;
-assert.ok(n === base || n === base + 1, `assertion count ${n}`);
+assert.ok(n === base + 1, `assertion count ${n}`);
 console.log('PASS');

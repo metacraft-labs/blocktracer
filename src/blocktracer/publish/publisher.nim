@@ -38,6 +38,8 @@
 
 import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, times, random]
 import ../chain/source_display
+import ../verify/checker_version
+import ../contract/sha256
 
 import ./objectstore
 
@@ -259,6 +261,15 @@ type
                                     ## does not judge, withdrawn because the current
                                     ## source-display list no longer admits their bundle
 
+  ContainerScanner* = proc (store: ObjectStore, treeDir: string,
+                            servedKeys: seq[string]): seq[string] {.closure.}
+    ## The container scan run IN THIS PROCESS, once per run and before the run writes
+    ## anything (`assertRunScanned`): every finding over the keys `servedKeys` of
+    ## `treeDir` that a publish into `store` serves (its containers, and the trace
+    ## directories it writes into), `[]` when they pass
+    ## (`verify/publish_scan.publishContainerScanner`). A type here so
+    ## this module does not import the decoder; `blocktracer-publish` always sets one.
+
   PublishOptions* = object
     chain*: string             ## "" ⇒ discover chains under d/
     writer*: string            ## lease owner id
@@ -287,6 +298,19 @@ type
     dropsAllowList*: string
       ## The reviewed allow-list of drops (`tools/chain/source-display-drops.json`'s
       ## shape) the deploy-time drop check reads; "" is the committed list, compiled in.
+    containerScanner*: ContainerScanner
+      ## The in-process container scan (see `ContainerScanner`). Set, it runs once per
+      ## run, before anything is written, and any finding refuses the whole run; a verdict, when one is given too, is
+      ## checked IN ADDITION and never instead. `blocktracer-publish` always sets it.
+      ## Nil only for a library caller (the publisher's own suites, the rehearsal
+      ## drill over scratch stores), which must then hand a verdict.
+    containerScanVerdict*: string
+      ## The container scan's verdict document (`tools/chain/check-served-trees.mjs
+      ## --verdict-out FILE`). A run writes anything only when it states PASS for exactly
+      ## the generation each switching chain makes current, under the private-path
+      ## patterns and upstream allow-list below, and lists every container the run
+      ## serves from the tree with the bytes it judged (`containerScanVerdictFindings`).
+      ## With no in-process scanner, "" (none given) refuses every run.
 
   ## ── `refreshContent`, and why "present ⇒ skip" is not enough on its own ────
   ##
@@ -453,6 +477,32 @@ proc discoverChains(treeDir: string): seq[string] {.used.} =
   for entry in walkDir(d):
     if entry.kind == pcDir: result.add extractFilename(entry.path)
   result.sort()
+
+proc keyBelongs(k, chain: string, treeChains: seq[string]): bool =
+  ## Whether a publish of `chain` carries tree key `k`: `d/{chain}/`, `src/{chain}/`,
+  ## the chain's own entry pages, and every site-level key (see `publishChain`, "AN
+  ## ALLOWLIST DROPPED EIGHT OBJECTS SILENTLY").
+  if k.startsWith("d/"): return k.startsWith("d/" & chain & "/")
+  # Source bundles are filed per chain under /src/{chain}/ (Source-Resolution
+  # §5). Without this, a manifest's `sourceBundles` recommendation is published
+  # while the bundle it names never is, and the debugger steps through code it
+  # cannot display.
+  if k.startsWith("src/"): return k.startsWith("src/" & chain & "/")
+  let seg = k.split('/')[0]
+  if seg in treeChains: return seg == chain          # some chain's entry pages
+  return true                                        # site-level: every chain carries it
+
+proc servedKeysOfRun*(treeDir: string, chains: seq[string]): seq[string] =
+  ## Every tree key a publish of `chains` from `treeDir` uploads, skips, compares or
+  ## rewrites: the union of each chain's cycle (`keyBelongs`), less `sitemap.xml`, which
+  ## is merged from the store and never uploaded. Sorted.
+  let treeChains = discoverChains(treeDir)
+  for k in enumerateTree(treeDir):
+    if k == "sitemap.xml": continue
+    for c in chains:
+      if keyBelongs(k, c, treeChains):
+        result.add k
+        break
 
 # ---------------------------------------------------------------------------
 # The registry merge (Publishing-And-Caching §2.5, R1–R5).
@@ -1190,6 +1240,227 @@ proc generationGateFindings*(store: ObjectStore, treeDir, chain: string): seq[st
         " is unmarked: d/" & chain & "/g/" & g & "/summary.json does not state " &
         "sourceDecision \"" & SourceDecisionRule & "\""
 
+# ---------------------------------------------------------------------------
+# THE PUBLISH RUNS ONLY BEHIND THE CONTAINER SCAN OF ITS OWN GENERATION (SEC-962;
+# Static-Site-Architecture.md §2.1a, "The publish runs the container scan itself").
+#
+# A publish writes NOTHING unless the container scan PASSED, once per run and before the
+# first lease, upload, pointer, registry merge or withdrawal (`assertRunScanned`), over
+# every key the run serves (`servedKeysOfRun`), whether or not a chain of the run
+# switches; and for each chain that switches, for exactly the generation it switches
+# to: every served trace container decoded and judged as the served-tree check judges
+# it (the per-class decision, the private-path patterns and the
+# upstream allow-list, the withheld-execution rules). The decoder is the pinned
+# trace-format library (`verify/container_scan`). `blocktracer-publish` runs it IN
+# PROCESS (`PublishOptions.containerScanner`, `verify/publish_scan`), and a verdict
+# it is given is checked in addition. A library caller without a scanner must hand a
+# passing verdict BOUND to the generation it switches to. The verdict is
+# the document `tools/chain/check-served-trees.mjs --verdict-out FILE` writes from
+# the one run of that check (the upload tree laid over a staged copy of the live
+# origin), and it binds in four ways, each checked here before the switch:
+#
+#  * the generation: it names, for this chain, the generation id this publish makes
+#    current. A verdict for another generation, or a "recent pass", is not one;
+#  * the bytes: every container this cycle serves from the tree is listed with the
+#    sha256 of the bytes the scan judged, so a container changed after the scan, or
+#    one the scan never saw, refuses the switch even under the right id;
+#  * the inputs: it states the sha256 of the private-path patterns and of the
+#    upstream allow-list it ran under, and they must be the ones this publish holds
+#    (the committed files unless the options name others); a verdict reached under
+#    weaker patterns or a wider allow-list, or one that names none, is not one;
+#  * the outcome: it states `pass` with no finding. A failing verdict refuses the
+#    switch naming its findings.
+#
+# A workflow step that runs the same check does not replace this: the publish itself
+# refuses. Nothing here is cached: the verdict is read and judged on every switch.
+# ---------------------------------------------------------------------------
+
+const ContainerScanVerdictFormat* = "blocktracer/container-scan-verdict@1"
+const committedPatternsJson = staticRead("../../../tools/chain/private-path-patterns.json")
+const committedAllowlistJson = staticRead("../../../tools/chain/private-path-allowlist.json")
+
+proc committedScanInputsSha256*(): tuple[patterns, allowlist: string] =
+  ## The sha256 of the committed private-path patterns and upstream allow-list, the
+  ## inputs a verdict must name when the options name no others.
+  (sha256Hex(committedPatternsJson), sha256Hex(committedAllowlistJson))
+
+proc containerDigest*(bytes: string): string =
+  ## How a verdict names a container's bytes: `sha256:` and 64 lowercase hex digits.
+  "sha256:" & sha256Hex(bytes)
+
+proc containerScanVerdictFindings*(doc: JsonNode, generations: OrderedTable[string, string],
+                                   served: OrderedTable[string, string],
+                                   patternsSha256, allowlistSha256: string): seq[string] =
+  ## Why `doc` is not a passing container-scan verdict for the run that switches each
+  ## chain of `generations` to its generation, or `[]`. `served` maps every container
+  ## key the run serves from the tree to its `containerDigest`; `patternsSha256` and
+  ## `allowlistSha256` are the sha256 of the private-path patterns and upstream
+  ## allow-list the publish holds.
+  if doc == nil or doc.kind != JObject:
+    return @["the verdict is not a JSON object"]
+  if doc{"format"}.getStr != ContainerScanVerdictFormat:
+    return @["the verdict states format '" & doc{"format"}.getStr & "', not " &
+             ContainerScanVerdictFormat]
+  let gens = doc{"generations"}
+  for chain, generation in generations:
+    let g = (if gens != nil and gens.kind == JObject: gens{chain} else: nil)
+    if g == nil or g.kind != JString or g.getStr.len == 0:
+      result.add "the verdict names no generation of chain '" & chain & "'"
+    elif g.getStr != generation:
+      result.add "the verdict was reached for generation " & g.getStr & " of chain '" &
+        chain & "', not generation " & generation & ", which this publish switches to"
+  let findings = doc{"findings"}
+  let nFindings = (if findings != nil and findings.kind == JArray: findings.len else: 0)
+  if doc{"verdict"}.getStr != "pass":
+    var line = "the container scan did not pass (verdict '" & doc{"verdict"}.getStr & "')"
+    if nFindings > 0:
+      var named: seq[string]
+      for f in findings.getElems:
+        if named.len >= 10: break
+        named.add (if f.kind == JString: f.getStr else: $f)
+      line.add ": " & named.join("; ")
+      if nFindings > named.len: line.add "; and " & $(nFindings - named.len) & " more"
+    result.add line
+  elif findings == nil or findings.kind != JArray or nFindings > 0:
+    result.add "the verdict states pass but does not state an empty `findings` list"
+  # THE CHECKER IS THE ONE THIS PUBLISHER WAS BUILT WITH (`checker_version`): exactly,
+  # under the committed patterns and allow-list. Any other version, older, newer or from
+  # another decoder, is refused by name.
+  let wantChecker = checkerVersionUnder(patternsSha256, allowlistSha256)
+  let gotChecker = doc{"checkerVersion"}.getStr
+  if gotChecker.len == 0:
+    result.add "the verdict names no checker version"
+  elif gotChecker != wantChecker:
+    result.add "the verdict was reached by checker '" & gotChecker & "', and this " &
+      "publisher accepts only the checker it was built with ('" & wantChecker & "')"
+  for (field, what, want) in [("privatePathPatternsSha256", "private-path patterns", patternsSha256),
+                              ("privatePathAllowlistSha256", "upstream allow-list", allowlistSha256)]:
+    let got = doc{field}.getStr
+    if got.len == 0:
+      result.add "the verdict states no " & what & " (`" & field & "`): a scan without them is not one"
+    elif got != want:
+      result.add "the verdict was reached under " & what & " sha256 " & got &
+        ", not the ones this publish holds (sha256 " & want & ")"
+  let judged = doc{"containers"}
+  if judged == nil or judged.kind != JObject:
+    result.add "the verdict lists no `containers` it judged"
+    return
+  var unjudged: seq[string]
+  for key, digest in served:
+    let j = judged{key}
+    if j == nil or j.kind != JString:
+      unjudged.add "container " & key & ", which this generation serves, was not judged by the scan"
+    elif j.getStr != digest:
+      unjudged.add "container " & key & " differs from the bytes the scan judged (judged " &
+        j.getStr & ", serving " & digest & ")"
+  for i, u in unjudged:
+    if i >= 10:
+      result.add "and " & $(unjudged.len - 10) & " more container(s) the scan did not judge as served"
+      break
+    result.add u
+
+proc containerScanFindings*(treeDir: string, generations: OrderedTable[string, string],
+                            containerKeys: seq[string], opts: PublishOptions): seq[string] =
+  ## THE CONTAINER-SCAN GATE (see above), from the options: the verdict file is read
+  ## now, and a missing or unreadable one is a finding naming it, so the run is refused
+  ## (fail closed). The patterns and allow-list a verdict must name are the committed
+  ## ones; no option replaces them.
+  let (patterns, allow) = committedScanInputsSha256()
+  if opts.containerScanVerdict.len == 0:
+    result.add "no container-scan verdict was given (--container-scan-verdict FILE, " &
+      "written by tools/chain/check-served-trees.mjs --verdict-out)"
+    return
+  var doc: JsonNode
+  try: doc = parseJson(readFile(opts.containerScanVerdict))
+  except CatchableError as e:
+    result.add "the container-scan verdict " & opts.containerScanVerdict &
+      " cannot be read (" & e.msg & ")"
+    return
+  if result.len > 0: return
+  var served = initOrderedTable[string, string]()
+  for k in containerKeys:
+    try: served[k] = containerDigest(readFile(treeDir / k))
+    except CatchableError as e:
+      result.add "container " & k & " cannot be read from the tree (" & e.msg & ")"
+  if result.len > 0: return
+  containerScanVerdictFindings(doc, generations, served, patterns, allow)
+
+type StoredBytes* = Table[string, tuple[data: string, ok: bool]]
+  ## Stored objects' bytes, as `ObjectStore.getMany` answers.
+
+proc storedContainerConflicts*(store: ObjectStore, treeDir: string,
+                               containers: seq[string]): tuple[findings: seq[string],
+                                                               stored: StoredBytes] =
+  ## THE BYTES THE ORIGIN WILL SERVE ARE THE BYTES THE SCAN JUDGED (SEC-962). A
+  ## container the origin already holds is never overwritten: under `/t/**` a differing
+  ## copy is a determinism incident (§2.8a), and any other `.ct` key is skipped when
+  ## present. So for every container of `containers` the origin holds, its stored bytes
+  ## must equal the tree's, the bytes the scan reads; one that differs, or that the
+  ## origin lists and cannot return, is a finding and the run is refused. `stored` is
+  ## what was read, handed to the cycle so it does not read the same objects again.
+  if containers.len == 0: return
+  let listed = listScoped(store, listingPrefixes(containers))
+  let present = containers.filterIt(listed.hasKey(it))
+  result.stored = store.getMany(present)
+  for k in present:
+    let (sd, sok) = result.stored[k]
+    if not sok:
+      result.findings.add "container " & k & " is held by the origin and cannot be read " &
+        "back, so the bytes it would serve cannot be compared with the ones the scan judged"
+    elif sd != readFile(treeDir / k):
+      result.findings.add "container " & k & ": the origin already holds different bytes " &
+        "at this key, and a container is never overwritten (a determinism incident), so " &
+        "the origin would serve bytes the scan did not judge"
+
+proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
+                      opts: PublishOptions): tuple[subject: string, findings: seq[string],
+                                                   stored: StoredBytes] =
+  ## THE RUN'S CONTAINER SCAN (see above): every finding over the keys a publish of
+  ## `chains` from `treeDir` serves (`servedKeysOfRun`), from the in-process scanner
+  ## when one is set (a verdict, when given too, is checked in addition) and otherwise
+  ## from the verdict alone. `subject` names what the run switches, for the refusal.
+  ## Reads only: nothing is written to `store`.
+  var generations = initOrderedTable[string, string]()
+  var subjects: seq[string]
+  for chain in chains:
+    let cur = treeDir / "d" / chain / "current.json"
+    if not fileExists(cur):
+      subjects.add "chain '" & chain & "' (whose tree switches no generation)"
+      continue
+    var g = ""
+    try: g = parseJson(readFile(cur)){"generation"}.getStr
+    except CatchableError: discard
+    if g.len == 0:
+      result.findings.add "d/" & chain & "/current.json in the tree names no " &
+        "generation, so no container-scan verdict can be bound to it"
+      subjects.add "chain '" & chain & "'"
+      continue
+    generations[chain] = g
+    subjects.add "generation " & g & " of chain '" & chain & "'"
+  result.subject = subjects.join(", ")
+  if result.findings.len > 0: return
+  let served = servedKeysOfRun(treeDir, chains)
+  let containers = served.filterIt(it.endsWith(".ct"))
+  let conflicts = storedContainerConflicts(store, treeDir, containers)
+  result.findings.add conflicts.findings
+  result.stored = conflicts.stored
+  if opts.containerScanner != nil:
+    result.findings.add opts.containerScanner(store, treeDir, served)
+    if opts.containerScanVerdict.len > 0:
+      result.findings.add containerScanFindings(treeDir, generations, containers, opts)
+  else:
+    result.findings.add containerScanFindings(treeDir, generations, containers, opts)
+
+proc assertRunScanned*(store: ObjectStore, treeDir: string, chains: seq[string],
+                       opts: PublishOptions): StoredBytes {.discardable.} =
+  ## Refuse the run, before it writes anything, unless its container scan passes
+  ## (`runScanFindings`). Returns the stored containers it read, for the cycle.
+  let (subject, findings, stored) = runScanFindings(store, treeDir, chains, opts)
+  result = stored
+  if findings.len > 0:
+    raise newException(PublishError, "the container scan has not passed for " & subject &
+      ", so nothing is published or switched: " & findings.join("; "))
+
 proc withdrawDroppedClasses*(store: ObjectStore, treeDir, chain: string): seq[string] =
   ## Write a withdrawal for every class whose pointer the store serves, that this
   ## tree does not write a pointer for (the generation does not judge it), and whose
@@ -1211,8 +1482,10 @@ proc withdrawDroppedClasses*(store: ObjectStore, treeDir, chain: string): seq[st
       store.put(key, pretty(withdrawalPointer(chain, codeHash)) & "\n")
       result.add key
 
-proc publishChain*(store: ObjectStore, treeDir, chain: string,
-                   opts: PublishOptions, done: var HashSet[string]): PublishResult =
+proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
+                       opts: PublishOptions, done: var HashSet[string],
+                       prefetched: StoredBytes): PublishResult =
+  ## One chain's cycle, after the run's container scan has passed (`assertRunScanned`).
   ## `done`: site-level keys an earlier chain's cycle IN THIS RUN already
   ## uploaded, skipped, refreshed or compared. See `publishTree`.
   result.chain = chain
@@ -1287,17 +1560,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   # is published once (content is skip-if-present, pointers are idempotent) and
   # a new root file or directory is carried by default instead of vanishing.
   let treeChains = discoverChains(treeDir)
-  proc belongs(k: string): bool =
-    if k.startsWith("d/"): return k.startsWith("d/" & chain & "/")
-    # Source bundles are filed per chain under /src/{chain}/ (Source-Resolution
-    # §5). Without this, a manifest's `sourceBundles` recommendation is published
-    # while the bundle it names never is, and the debugger steps through code it
-    # cannot display.
-    if k.startsWith("src/"): return k.startsWith("src/" & chain & "/")
-    let seg = k.split('/')[0]
-    if seg in treeChains: return seg == chain          # some chain's entry pages
-    return true                                        # site-level: every chain carries it
-  keys = keys.filterIt(belongs(it))
+  keys = keys.filterIt(keyBelongs(it, chain, treeChains))
   # ── A SITE-LEVEL KEY IS PUBLISHED ONCE PER RUN, NOT ONCE PER CHAIN ─────────
   #
   # Every chain carries the site-level keys (above), which is right for a
@@ -1450,7 +1713,11 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
       if (opts.refreshContent or supersedableKey(key)) and not (etagsAreMd5 and stored[key].md5Known):
         needBytes.add key
     of stUnconditional: discard
-  let storedBytes = store.getMany(needBytes)
+  # Containers the run's scan already read back (`storedContainerConflicts`) are not
+  # read again.
+  var storedBytes = store.getMany(needBytes.filterIt(it notin prefetched))
+  for k in needBytes:
+    if k in prefetched: storedBytes[k] = prefetched[k]
   if opts.progress:
     stderr.writeLine "  ", chain, ": ", keys.len, " tree keys, ", stored.len,
       " stored under ", result.listedPrefixes.len, " prefixes, ", needBytes.len,
@@ -1650,6 +1917,8 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
         raise newException(PublishError, "the served tree of chain '" & chain &
           "' fails the deploy-time gate, so the chain is not switched: " &
           gate.join("; "))
+    # THE CONTAINER SCAN RAN BEFORE THIS RUN WROTE ANYTHING (`assertRunScanned`, from
+    # `publishTree` and the one-chain `publishChain`), over every key the run serves.
     let checked = checkServedPointers(store, treeDir, chain)
     if opts.pointerCas and checked.etag != casEtag:
       raise newException(PublishError, "pointer-cas: " & currentKey & " changed " &
@@ -1737,8 +2006,11 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
 
 proc publishChain*(store: ObjectStore, treeDir, chain: string,
                    opts: PublishOptions): PublishResult =
+  ## Publish one chain: the container scan over every key the cycle serves, BEFORE
+  ## anything is written (`assertRunScanned`), then the cycle.
+  let prefetched = assertRunScanned(store, treeDir, @[chain], opts)
   var done = initHashSet[string]()
-  publishChain(store, treeDir, chain, opts, done)
+  publishChainCycle(store, treeDir, chain, opts, done, prefetched)
 
 # ---------------------------------------------------------------------------
 # The global-pointer guard (§2.2a), and the bug it exists for.
@@ -1935,6 +2207,12 @@ proc publishTree*(store: ObjectStore, treeDir: string,
   else:
     assertRegistryKeepsKnownChains(store, treeDir)
   assertEveryObjectIsClaimed(treeDir)
+  # THE CONTAINER SCAN, ONCE, OVER EVERY KEY THIS RUN SERVES, BEFORE ANY WRITE: no
+  # lease, upload, pointer, registry merge or withdrawal precedes it (SEC-962). It used
+  # to run inside each chain's cycle just before its switch, so a chain whose tree has
+  # no `current.json`, a `haltBeforePointer` run and every site-level object an earlier
+  # cycle settled went up unscanned.
+  let prefetched = assertRunScanned(store, treeDir, chains, opts)
   var done = initHashSet[string]()
   for chain in chains:
     if opts.takeLease and not acquireLease(store, chain, opts.writer):
@@ -1943,7 +2221,7 @@ proc publishTree*(store: ObjectStore, treeDir: string,
     try:
       let t0 = epochTime()
       if opts.progress: stderr.writeLine "chain ", chain, ": publishing"
-      result.add publishChain(store, treeDir, chain, opts, done)
+      result.add publishChainCycle(store, treeDir, chain, opts, done, prefetched)
       if opts.progress:
         stderr.writeLine "chain ", chain, ": done in ", formatFloat(epochTime() - t0,
           ffDecimal, 1), " s — ", result[^1].contentUploaded.len, " uploaded, ",

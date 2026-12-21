@@ -211,6 +211,24 @@
   # and a path that names the wrong one fails `test -d` SILENTLY — which is
   # exactly how it failed when this file served one revision and was handed two.
   avmRuntimeBbNativeDirs,
+
+  # THE 5.x ARTIFACT LOADER'S INSTALL (SEC-962): the npm-deps hash of THIS revision's
+  # `orchestration/` lock pair, or `null` for a revision that has no 5.x loader to install.
+  #
+  # The runtime verifies a protocol-contracts release with the stdlib of the release's own major
+  # (`replay/tools/artifact_sources.mjs` `artifactLoaders`): 6.x with `replay/`'s install, 5.x with
+  # the 5.0 `@aztec/stdlib` that `orchestration/` installs from ITS lock. Without
+  # `orchestration/node_modules` the 5.x loader is absent and every 5.x candidate is refused as
+  # `no-loader-for-release`. Required, not defaulted, for the same reason as the hash above: a
+  # second pinned revision must state its own value (the historical pin passes `null`).
+  avmRuntimeOrchestrationNpmDepsHash,
+
+  # THE PINNED RELEASES THE CAPTURE RUNTIME READS OFFLINE (SEC-962), or `null` for a revision
+  # without them: the runtime's own `nix/pinned-release-fetches.nix` (its flake's
+  # `packages.<system>.pinned-release-fetches`), one directory per release holding the registry
+  # tarball (`release.tgz`) and `pin.json`. The runtime reads it from
+  # `AZTEC_PINNED_RELEASE_FETCHES`, which the follower below exports.
+  avmRuntimePinnedReleaseFetches,
   traceFormatSrc,
   traceFormatRev,
   traceFormatNimSrc,
@@ -257,6 +275,8 @@ let
       # The runtime pin the publish gate checks a --runtime against (lib/body-recheck.mjs).
       test -f "$out/tools/chain/lib/runtime-pin.json"
       test -f "$out/tools/chain/check-served-trees.mjs"
+      # Every publish in the tooling runs through it (the container scan before the switch).
+      test -f "$out/tools/chain/scanned-publish.mjs"
       test -f "$out/tools/chain/source-display-drops.json"
       runHook postInstall
     '';
@@ -322,11 +342,40 @@ let
     };
     npmRoot = "replay";
 
+    # `orchestration/`'s lock pair, fetched the same way and for the same reason (only the two
+    # files, so an unrelated edit does not refetch). `npmConfigHook` serves ONE cache, `replay/`'s,
+    # so this one is installed by hand in `buildPhase`, from its own copy of this cache.
+    orchestrationNpmDeps =
+      if avmRuntimeOrchestrationNpmDepsHash == null then null
+      else fetchNpmDeps {
+        name = "${finalAttrs.pname}-orchestration-npm-deps";
+        src = stdenvNoCC.mkDerivation {
+          name = "aztec-avm-runtime-orchestration-lock";
+          dontUnpack = true;
+          installPhase = ''
+            mkdir -p "$out"
+            cp ${avmRuntimeSrc}/orchestration/package.json ${avmRuntimeSrc}/orchestration/package-lock.json "$out/"
+          '';
+        };
+        hash = avmRuntimeOrchestrationNpmDepsHash;
+      };
+
     dontConfigure = true;
 
+    # `orchestration/` is installed exactly as `replay/` is: offline, from the fixed-output cache,
+    # `--ignore-scripts`, nothing built. The lockfile is NOT rewritten: the 5.x loader checks npm's
+    # install record (`node_modules/.package-lock.json`) against `orchestration/package-lock.json`
+    # entry by entry, so the lock in the output must be the committed one.
     buildPhase = ''
       runHook preBuild
       ( cd replay && npm ci --omit=dev --offline --no-audit --no-fund --ignore-scripts )
+    '' + lib.optionalString (finalAttrs.orchestrationNpmDeps != null) ''
+      cp -r ${finalAttrs.orchestrationNpmDeps} "$TMPDIR/orchestration-npm-cache"
+      chmod -R u+w "$TMPDIR/orchestration-npm-cache"
+      ( cd orchestration \
+        && npm_config_cache="$TMPDIR/orchestration-npm-cache" \
+           npm ci --omit=dev --offline --no-audit --no-fund --ignore-scripts )
+    '' + ''
       runHook postBuild
     '';
 
@@ -354,6 +403,19 @@ let
           exit 1
         fi
       done
+    '' + lib.optionalString (finalAttrs.orchestrationNpmDeps != null) ''
+      # THE 5.x LOADER'S INSTALL, asserted by what `v5Loader` reads first: the two packages it
+      # imports, and npm's install record it checks them against. That it then VERIFIES and loads
+      # is the follower's check below, which imports the runtime's own `artifactLoaders`.
+      for f in node_modules/@aztec/stdlib/package.json node_modules/@aztec/foundation/package.json \
+               node_modules/.package-lock.json package-lock.json; do
+        if [ ! -f "$out/orchestration/$f" ]; then
+          echo "the runtime at ${avmRuntimeRev} has no orchestration/$f, so its 5.x artifact" \
+               "loader is absent and every 5.x release would be refused (no-loader-for-release)" >&2
+          exit 1
+        fi
+      done
+    '' + ''
 
       # ── PROVENANCE WITHOUT A .git ────────────────────────────────────────────
       #
@@ -448,6 +510,10 @@ let
         esac
         return 1
       }
+      # `orchestration/node_modules` too, where the 5.x loader's install is: its `@aztec/bb.js` 5.0
+      # ships the same skylake binaries, and the loader's stdlib import must not be able to reach one.
+      bbNativeRoots=""
+      if [ -d "$out/orchestration/node_modules" ]; then bbNativeRoots="$out/orchestration/node_modules"; fi
       bbNativePass() {
         local pkg f found=""
         while IFS= read -r -d "" pkg; do
@@ -456,7 +522,7 @@ let
               if [ "$1" = strip ]; then rm -f "$f"; else found="$found $f"; fi
             fi
           done < <(find "$pkg" -type f -print0)
-        done < <(find "$out/replay/node_modules" -type d -name bb.js -print0)
+        done < <(find "$out/replay/node_modules" ''${bbNativeRoots:+"$bbNativeRoots"} -type d -name bb.js -print0)
         if [ "$1" = check ] && [ -n "$found" ]; then
           echo "native code survived in a bb.js package of the runtime at ${avmRuntimeRev}:$found." \
                "On an x86-64-v2 runner it is the empty-stderr SIGILL above." >&2
@@ -469,6 +535,19 @@ let
     '';
 
     dontFixup = true;
+
+    # THE ENVIRONMENT A CAPTURE RUNS THIS RUNTIME UNDER (SEC-962). The runtime reads both names
+    # itself: `replay/tools/runtime_identity.mjs` reports `AZTEC_AVM_RUNTIME_COMMIT` as the commit
+    # that made a resolution (a store path has no `.git`, so without it the identity is `unknown`),
+    # and `replay/tools/artifact_sources.mjs` `pinnedReleaseFetches` reads the fetched releases
+    # from `AZTEC_PINNED_RELEASE_FETCHES` (without it there are none, and a class only a pinned
+    # release proves goes unproved). The follower below exports exactly this set, and any other
+    # consumer that starts the replay driver from this output must export it too.
+    passthru.captureEnv =
+      { AZTEC_AVM_RUNTIME_COMMIT = avmRuntimeRev; }
+      // lib.optionalAttrs (avmRuntimePinnedReleaseFetches != null) {
+        AZTEC_PINNED_RELEASE_FETCHES = "${avmRuntimePinnedReleaseFetches}";
+      };
 
     meta = {
       description = "aztec-avm-runtime's replay driver with its npm dependencies installed offline";
@@ -629,6 +708,26 @@ let
   follower = writeShellApplication {
     name = "blocktracer-follow-chain";
     runtimeInputs = [ nodejs git coreutils ];
+    # The capture runtime's environment (see `avmRuntime.captureEnv`), inherited by every replay
+    # the follower spawns (`lib/replay.mjs` passes its own environment on).
+    runtimeEnv = avmRuntime.captureEnv;
+    # THE RED/GREEN CHECK OF THE CAPTURE RUNTIME (SEC-962), run on the built wrapper. The probe
+    # runs under the `AZTEC_*` assignments this wrapper itself makes, read out of `$target`, and
+    # asks the packaged runtime's own code: its `artifactLoaders()` must hold the 5.x and 6.x
+    # loaders, `runtimeIdentity()` must report the pinned commit from the environment, and
+    # `pinnedReleaseFetches()` must read every reviewed release. Dropping the `orchestration/`
+    # install, or either variable, turns it red.
+    derivationArgs.postCheck = ''
+      (
+        eval "$(grep -E '^(AZTEC_[A-Z0-9_]+=|export AZTEC_[A-Z0-9_]+$)' "$target")"
+        ${nodejs}/bin/node --experimental-strip-types --no-warnings \
+          ${./capture-runtime-probe.mjs} \
+          --runtime ${avmRuntime} \
+          --commit ${lib.escapeShellArg avmRuntimeRev} \
+          --fetches ${lib.escapeShellArg (if avmRuntimePinnedReleaseFetches == null then "" else "${avmRuntimePinnedReleaseFetches}")} \
+          --orchestration ${if avmRuntimeOrchestrationNpmDepsHash == null then "absent" else "required"}
+      )
+    '';
     # `set --` RATHER THAN AN INTERPOLATED CONTINUATION LINE. The first version of
     # this wrapper put `${"\${lib.optionalString …}"}` on its own backslash-continued
     # line; with `avmWasm = null` that line went empty, the continuation swallowed

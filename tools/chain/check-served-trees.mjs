@@ -11,6 +11,7 @@
 //   node tools/chain/check-served-trees.mjs --site DIR --origin URL|DIR \
 //        --pointer-targets DIR [--cache DIR] [--drops FILE] [--helper BIN]
 //        [--private-path-patterns FILE] [--private-path-allowlist FILE]
+//        [--verdict-out FILE] [--new-chain C]...
 //   node tools/chain/check-served-trees.mjs --origin URL|DIR --chain C \
 //        --generation G --upload-tree DIR --pointer-targets DIR …
 //
@@ -27,6 +28,13 @@
 // and when it lacks `d/{chain}/current.json` for any chain in the client's registry,
 // because a directory without the pointers the origin serves is not a staged live copy
 // and every rule that reads it would pass against absence.
+//
+// `--new-chain C` (repeatable) is the one exception, for the first publish of a chain:
+// the live copy need not hold `d/C/current.json`, and in exchange the origin must answer
+// that it does not serve C (a finding otherwise: an origin that serves C has a pointer a
+// live copy without it lost) and the upload must build C's generation (rule 1 below).
+// `tools/chain/scanned-publish.mjs` passes it for a chain the local store a publish writes
+// into does not serve, and for a bucket publish's `--chain C --allow-new-chain`.
 //
 // For each chain:
 //
@@ -70,16 +78,30 @@
 //     debug data in its own containers, call trace or listing, and no refused
 //     class's pointer naming a bundle.
 //
+// THE VERDICT THE PUBLISH IS BOUND TO (`--verdict-out FILE`). Static-Site-Architecture
+// §2.1a, "The publish runs the container scan itself": `blocktracer-publish` switches a
+// chain only behind a passing scan verdict for exactly the generation it switches to
+// (`--container-scan-verdict FILE`, `publisher.containerScanVerdictFindings`). This
+// check writes that document when it completes, whether it passed or not:
+// `{format, verdict: "pass"|"fail", findings, checkerVersion,
+// privatePathPatternsSha256, privatePathAllowlistSha256, generations: {chain: gen},
+// containers: {key: "sha256:…"}}` — the generation each checked chain will serve, and
+// the digest of every container the scan judged. A refused run (exit 2) writes none,
+// and a file already at that path is removed first, so a stale verdict never survives
+// a run that could not judge.
+//
 // Exit 0 when every check passes, 1 on a finding, 2 on a usage error, a refused
 // `--pointer-targets`, a refused pattern file or a refused allow-list.
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const SOURCE_DECISION_RULE = 'class-decision@1';
+/** The verdict document's format, `publisher.ContainerScanVerdictFormat`. */
+export const CONTAINER_SCAN_VERDICT_FORMAT = 'blocktracer/container-scan-verdict@1';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..', '..');
 
@@ -142,11 +164,12 @@ const readLocal = (dir, rel) => {
  * Why `live` is not a staged live copy for `chains`, or `[]`: it must be a directory, and hold
  * `d/{chain}/current.json` for every chain the client being deployed reads.
  */
-export function liveCopyRefusals(live, chains) {
+export function liveCopyRefusals(live, chains, newChains = []) {
   if (!existsSync(live) || !statSync(live).isDirectory()) {
     return [`--pointer-targets ${live} does not exist; stage the live data plane first`];
   }
-  const missing = chains.filter((c) => !existsSync(join(live, 'd', c, 'current.json')));
+  const missing = chains.filter((c) => !newChains.includes(c)
+    && !existsSync(join(live, 'd', c, 'current.json')));
   return missing.length === 0 ? [] : [`--pointer-targets ${live} is not a staged live copy: it holds `
     + `no d/{chain}/current.json for ${missing.join(', ')}`];
 }
@@ -282,7 +305,7 @@ export function helperArgs({ site, live, chains, cacheDir, drops, patterns, allo
 }
 
 function parseArgs(argv) {
-  const o = { chains: [] };
+  const o = { chains: [], newChains: [] };
   const take = (i) => { if (i + 1 >= argv.length) throw new Error(`${argv[i]} needs a value`); return argv[i + 1]; };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -298,6 +321,8 @@ function parseArgs(argv) {
       case '--private-path-patterns': o.patterns = take(i); i++; break;
       case '--private-path-allowlist': o.allowlist = take(i); i++; break;
       case '--timeout-ms': o.timeoutMs = Number(take(i)); i++; break;
+      case '--verdict-out': o.verdictOut = take(i); i++; break;
+      case '--new-chain': o.newChains.push(take(i)); i++; break;
       default: throw new Error(`unknown argument ${a}`);
     }
   }
@@ -317,25 +342,42 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
     console.error(`check-served-trees: ${e.message}`);
     return 2;
   }
+  // A verdict left at the path by an earlier run must not outlive this one.
+  if (o.verdictOut) rmSync(o.verdictOut, { force: true });
   const findings = [];
   const fail = (chain, what) => findings.push(`${chain ? `${chain}: ` : ''}${what}`);
+  const generations = {};
   const reg = siteRegistry(o.site);
   const registered = reg && reg.chains && typeof reg.chains === 'object' ? Object.keys(reg.chains).sort() : null;
   if (!registered) fail('', `the upload carries no readable registry/chains.v*.json, so the client's chains are unknown`);
   const chains = o.chains.length ? o.chains : (registered ?? []);
   // Every chain the client reads, not only the ones this run checks: the client serves them all.
-  const refused = liveCopyRefusals(o.live, [...new Set([...(registered ?? []), ...o.chains])].sort());
+  const refused = liveCopyRefusals(o.live, [...new Set([...(registered ?? []), ...o.chains])].sort(),
+    o.newChains);
   if (refused.length) {
     for (const r of refused) console.error(`check-served-trees: REFUSED: ${r}`);
     return 2;
   }
   for (const c of o.chains) if (registered && !registered.includes(c)) fail(c, 'is not in the client registry');
+  for (const c of o.newChains) if (registered && !registered.includes(c)) fail(c, 'is named new and is not in the client registry');
   // The allow-list's shape is checked by the helper, which is what reads it.
   const drops = o.drops ?? join(HERE, 'source-display-drops.json');
   const read = originReader(o.origin, { timeoutMs: o.timeoutMs ?? 30000, fetchImpl });
+  // A NEW CHAIN: the live copy may lack its pointer only because the origin serves none (and,
+  // for a chain this run checks, because this upload builds it, below). An origin that
+  // serves it fails: a live copy without that pointer is not a copy of the origin.
+  for (const c of [...new Set(o.newChains)].sort()) {
+    const cur = await read(`d/${c}/current.json`);
+    if (cur.state !== 'absent') {
+      fail(c, `is named new, and the origin's d/${c}/current.json is ${cur.state === 'found'
+        ? 'served' : `unreadable (${cur.why})`}: a live copy without that pointer is not a copy of the origin`);
+    }
+  }
   for (const chain of chains) {
     const r = await servedGenerationFindings({ chain, site: o.site, read, generation: o.generation ?? null });
     for (const f of r.findings) fail(chain, f);
+    if (o.newChains.includes(chain) && !r.rebuilt) fail(chain, 'is named new, and this upload builds no generation of it');
+    if (r.generation) generations[chain] = r.generation;
     console.error(`check-served-trees: ${chain}: serves generation ${r.generation ?? '(none)'}`
       + `${r.rebuilt ? ', rebuilt by this upload' : ''}`);
   }
@@ -346,6 +388,7 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
     fail('', `the tree check cannot run: ${e.message}`);
   }
   let stats = null;
+  let judged = null;
   if (helper && chains.length) {
     const args = helperArgs({ site: o.site, live: o.live, chains, cacheDir, drops,
       patterns: o.patterns, allowlist: o.allowlist });
@@ -365,6 +408,7 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
       for (const f of out.findings) fail(f.chain, `[${f.check}] ${f.object}: ${f.what}`);
       if (r.status === 1 && out.findings.length === 0) fail('', 'the tree check failed and named no finding');
       stats = out.stats;
+      judged = out;
     }
   }
   if (stats) {
@@ -372,6 +416,26 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
       + `(${stats.scanned} decoded, ${stats.cacheHits} from cache), ${stats.containerBytes} container bytes, `
       + `${Math.round(stats.scanMicros / 1000)} ms decoding, ${stats.excused ?? 0} upstream path finding(s) excused, `
       + `peak ${stats.peakRssKiB} KiB, checker ${stats.checkerVersion}`);
+  }
+  if (o.verdictOut) {
+    const verdict = {
+      format: CONTAINER_SCAN_VERDICT_FORMAT,
+      verdict: findings.length === 0 ? 'pass' : 'fail',
+      findings,
+      checkerVersion: stats?.checkerVersion ?? '',
+      privatePathPatternsSha256: judged?.privatePathPatternsSha256 ?? '',
+      privatePathAllowlistSha256: judged?.privatePathAllowlistSha256 ?? '',
+      generations,
+      containers: judged?.servedContainers ?? {},
+    };
+    const tmp = `${o.verdictOut}.tmp.${process.pid}`;
+    try {
+      writeFileSync(tmp, `${JSON.stringify(verdict, null, 1)}\n`);
+      renameSync(tmp, o.verdictOut);
+    } catch (e) {
+      console.error(`check-served-trees: the verdict cannot be written to ${o.verdictOut}: ${e.message}`);
+      return 1;
+    }
   }
   if (findings.length) {
     console.error(`check-served-trees: FAIL, ${findings.length} finding(s):`);

@@ -161,10 +161,17 @@
 //   node tools/chain/eth-ingest-range.mjs --snapshot <capture tree> \
 //     [--state .eth-chain-state] [--chain ethereum-mainnet] \
 //     [--ingest-bin blocktracer-chain-ingest] [--publish-bin blocktracer-publish] \
-//     [--backend local|s3] [--dest DIR | --bucket B --endpoint U --prefix P] \
+//     [--backend local|s3] [--dest DIR | --bucket B --endpoint U --prefix P \
+//      --live-copy DIR] \
 //     [--expect-from N --expect-to M] [--generation G] [--pad 9] \
 //     [--no-publish] [--no-merge] [--refile] [--json]
 //
+//   --live-copy   a staged copy of the bucket's data plane
+//                 (tools/chain/stage-live-data-plane.sh). The publish runs behind a
+//                 container scan of the tree it publishes over what the origin serves
+//                 (tools/chain/scanned-publish.mjs, SEC-962): a local store is its own
+//                 live copy, and an s3 publish without this flag is REFUSED before the
+//                 store is touched, never published unscanned.
 //   --no-merge    ingest ONLY this range's snapshot, not the union — THE REPRODUCTION of
 //                 the defect above, kept reachable on purpose. With `--generation 1` it
 //                 reproduces the exact key-existence collision and the POINTER failure
@@ -192,6 +199,7 @@ import { spawnSync } from 'node:child_process';
 
 import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
+import { scannedPublishArgv } from './scanned-publish.mjs';
 
 const HERE = 'tools/chain/eth-ingest-range.mjs';
 
@@ -278,6 +286,7 @@ export function main() {
   const bucket = arg('bucket', '');
   const endpoint = arg('endpoint', '');
   const prefix = arg('prefix', '');
+  const liveCopy = arg('live-copy', '');
   // "" => derived from what the generation CONTAINS. See `generationFor`.
   const generation = arg('generation', '');
   const expectFrom = intArg('expect-from', undefined);
@@ -709,7 +718,12 @@ export function main() {
       if (endpoint) pubArgs.push('--endpoint', endpoint);
       if (prefix) pubArgs.push('--prefix', prefix);
     }
-    const pub = spawnSync(publishBin, pubArgs,
+    // THE PUBLISH RUNS BEHIND THE CONTAINER SCAN OF THIS TREE (SEC-962): the publisher
+    // switches no chain without a passing verdict bound to the generation, and
+    // scanned-publish.mjs produces exactly that verdict over this tree and the store's live
+    // copy, then passes it; a scan that does not pass publishes nothing.
+    const pub = spawnSync(process.execPath,
+      scannedPublishArgv({ publishBin, liveCopy, publishArgv: pubArgs }),
       { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     if (pub.error) {
       throw refuse(ConfigRefusal, `could not run '${publishBin}': ${pub.error.message}`);

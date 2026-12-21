@@ -26,17 +26,41 @@ type
     ## tarball; `nodeRederiver` is the implementation.
 
 
+proc releaseTarballFromEnv*(variable, release: string): string =
+  ## The release tarball the environment variable `variable` names. Tests read a
+  ## pinned release from here and from nowhere else: the flake fetches it by a
+  ## fixed-output derivation and its dev shells export the variable, so a test never
+  ## looks in the Nix store or asks the registry. Unset, empty or naming no file,
+  ## this raises a `ValueError` that names the variable and how to get it, so a
+  ## suite without it FAILS rather than skips or goes to the network.
+  result = getEnv(variable)
+  if result.len == 0:
+    raise newException(ValueError, "$" & variable & " is not set: it names the " &
+      release & " tarball, which the flake fetches by a fixed-output derivation " &
+      "and `nix develop` exports. Run the suite inside `nix develop`.")
+  if not fileExists(result):
+    raise newException(ValueError, "$" & variable & " names " & result &
+      ", which is not a file: it must name the " & release & " tarball that " &
+      "`nix develop` exports.")
+
 proc nodeRederiver*(tool: string,
-                   tarballFor: proc (r: AllowedRelease): string = nil): Rederiver =
+                   tarballFor: proc (r: AllowedRelease): string = nil,
+                   fetch = false): Rederiver =
   ## A `Rederiver` that runs `tools/chain/rederive-class.mjs` (`tool`) under `node`.
-  ## With `tarballFor`, the release is read from the file it names; otherwise it is
-  ## fetched from the npm registry. A run that fails, or answers anything but the
-  ## tool's JSON, is `ok: false`.
+  ## With `tarballFor`, the release is read from the file it names. Without a local
+  ## tarball it is fetched from the npm registry only when `fetch` is true, which the
+  ## ingest's command line asks for; by default a release with no local tarball is
+  ## `ok: false` and the tool is never started, so a test stays off the network
+  ## unless it says otherwise, and none does. A run that fails, or answers anything
+  ## but the tool's JSON, is `ok: false`.
   result = proc (release: AllowedRelease, contract: string): Rederived =
     var args = @[tool, "--name", release.name, "--version", release.version,
                  "--integrity", release.integrity, "--contract", contract]
     let local = (if tarballFor == nil: "" else: tarballFor(release))
     if local.len > 0: args.add @["--tarball", local]
+    elif not fetch:
+      return Rederived(why: "no local tarball of " & release.name & "@" &
+                       release.version & ", and fetching is off")
     else: args.add "--fetch"
     var outp = ""
     var code = -1
@@ -64,6 +88,40 @@ proc nodeRederiver*(tool: string,
       for path, d in j["fileDigests"]: result.fileDigests[path] = d.getStr
     result.debugSymbols = j{"debugSymbols"}
     result.fileMap = j{"fileMap"}
+
+proc pinnedReleaseTarballs*(dir: string): proc (r: AllowedRelease): string =
+  ## The release tarballs of a PINNED-RELEASE SET (SEC-962): a directory laid out as the
+  ## capture runtime's `nix/pinned-release-fetches.nix` writes it, and as the follower
+  ## exports it under `AZTEC_PINNED_RELEASE_FETCHES` — one entry per release (a
+  ## directory, or a link to one) holding the registry tarball `release.tgz` and
+  ## `pin.json` (`{name, version, integrity, resolved}`). A release resolves to its
+  ## `release.tgz` only when its entry's `pin.json` states EXACTLY its name, version and
+  ## integrity; anything else, and a release the set does not hold, resolves to `""`, so
+  ## it is not re-derived and its class is withdrawn. The tool checks the bytes against
+  ## the integrity again, so the set's own word is never trusted for them.
+  var byPin = initTable[string, string]()
+  if dirExists(dir):
+    for kind, entry in walkDir(dir):
+      if kind notin {pcDir, pcLinkToDir}: continue
+      let tgz = entry / "release.tgz"
+      if not fileExists(tgz): continue
+      try:
+        let pin = parseJson(readFile(entry / "pin.json"))
+        byPin[pin{"name"}.getStr & "@" & pin{"version"}.getStr & " " &
+              pin{"integrity"}.getStr] = tgz
+      except CatchableError: discard
+  result = proc (r: AllowedRelease): string =
+    byPin.getOrDefault(r.name & "@" & r.version & " " & r.integrity)
+
+proc ingestRederiver*(tool, releasesDir: string): Rederiver =
+  ## The ingest command line's re-derivation (`blocktracer-chain-ingest --rederive-tool
+  ## TOOL [--rederive-releases DIR]`): none without a tool, so every unbundled shown
+  ## class is withdrawn; with a pinned-release set, each release is read from it and
+  ## never fetched (`pinnedReleaseTarballs`); with a tool and no set, from the registry.
+  if tool.len == 0: return nil
+  if releasesDir.len > 0:
+    return nodeRederiver(tool, pinnedReleaseTarballs(releasesDir), fetch = false)
+  nodeRederiver(tool, fetch = true)
 
 type
   DebugDigest* = object

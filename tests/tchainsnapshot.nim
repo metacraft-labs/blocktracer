@@ -58,7 +58,7 @@
 ## evidence that `blocktracer/chain-snapshot@1` is still READ rather than merely
 ## listed, and that the reader's `@2` enforcement does not reach back over it.
 
-import std/[unittest, os, osproc, json, strutils, sequtils, algorithm, sha1, tables]
+import std/[unittest, os, osproc, json, strutils, sequtils, algorithm, sha1, tables, strtabs, streams]
 
 import ../src/blocktracer/chain/ingest
 import ../src/blocktracer/chain/snapshot_format
@@ -112,24 +112,21 @@ const Release53 = AllowedRelease(name: "@aztec/protocol-contracts",
 let rederiveTool = currentSourcePath().parentDir.parentDir / "tools" / "chain" /
                    "rederive-class.mjs"
 
-proc localRelease53(): string =
-  ## The release tarball on this host, or "" (then the registry is asked).
-  result = getEnv("BT_PROTOCOL_CONTRACTS_53_TGZ")
-  if result.len > 0 and fileExists(result): return
-  result = ""
-  for kind, p in walkDir("/nix/store"):
-    if kind == pcFile and p.endsWith("-protocol-contracts-5.3.0-nightly.20260819.tgz"):
-      return p
+const Release53Var = "BT_PROTOCOL_CONTRACTS_53_TGZ"
+  ## Where the release tarball comes from, and the only place: the flake's fixed-output
+  ## fetch of it, which `nix develop` exports under this name.
 
-let tarball53 = localRelease53()
+let tarball53 = releaseTarballFromEnv(Release53Var, Release53.name & "@" & Release53.version)
 proc realRederiver(): Rederiver =
+  ## Re-derives the pinned release from its local tarball and never fetches: any other
+  ## release is `ok: false` without the tool being started.
   nodeRederiver(rederiveTool, proc (r: AllowedRelease): string =
     (if r.name == Release53.name and r.version == Release53.version: tarball53 else: ""))
 
 let feeJuice53 = realRederiver()(Release53, "FeeJuice")
 doAssert feeJuice53.ok, "the 5.3.0-nightly protocol contracts release could not be " &
-  "re-derived (" & feeJuice53.why & "): set BT_PROTOCOL_CONTRACTS_53_TGZ to its tarball " &
-  "or allow the registry fetch. This suite REFUSES rather than skips."
+  "re-derived from $" & Release53Var & " (" & feeJuice53.why & "). This suite REFUSES " &
+  "rather than skips."
 
 # THE DEBUG DIGEST EVERY BUNDLE A CAPTURE OFFERS IS RECOMPUTED FROM (SEC-962): the shared
 # rule, run by the tool the ingest runs in production. Every ingest below is given it; a
@@ -5718,9 +5715,9 @@ suite "a generation judges exactly the classes whose code ran in its transaction
 #
 # THE RELEASE IS THE REAL ONE. Its integrity is the one tools/chain/source-display.json
 # lists, so no stand-in tarball could pass the integrity check; the cases read it from
-# BT_PROTOCOL_CONTRACTS_53_TGZ, else from the Nix store (where the runtime's fixed-output
-# fetch of it lands), else fetch it from the npm registry through the production path.
-# Without any of the three the suite fails rather than skips.
+# BT_PROTOCOL_CONTRACTS_53_TGZ, which the flake's fixed-output fetch of it sets in every
+# dev shell, and from nowhere else: no store scan, no registry fetch. Without it the
+# suite fails rather than skips, and says to run inside `nix develop`.
 #
 # THE BASE IS RE-STATED IN THE SHARED DIGEST RULE. The committed capture's records carry
 # the debug digest an older runtime computed, so for the case where every guard holds the
@@ -5823,7 +5820,7 @@ suite "a judged class its capture offers no bundle for: re-derived from its rele
     let dir = tempOut("ub-tgz")
     defer: removeDir dir
     let tampered = dir / "tampered.tgz"
-    var bytes = (if tarball53.len > 0: readFile(tarball53) else: "not the release")
+    var bytes = readFile(tarball53)
     bytes[bytes.len div 2] = char(ord(bytes[bytes.len div 2]) xor 1)
     writeFile(tampered, bytes)
     let wrong = nodeRederiver(rederiveTool, proc (r: AllowedRelease): string = tampered)
@@ -5883,8 +5880,119 @@ suite "a judged class its capture offers no bundle for: re-derived from its rele
     defer: cleanup(r)
     expectWithdrawn(r, "not to its sourceBundleId")
 
+  # THE PRODUCTION WIRING (SEC-962): the packaged ingest is run with
+  # `--rederive-tool … --rederive-releases <the runtime's pinned-release set>`
+  # (`ingestRederiver`), so a delta re-derives offline from the set the follower exports
+  # as AZTEC_PINNED_RELEASE_FETCHES; without the tool the class is withdrawn. The set is
+  # laid out here as `nix/pinned-release-fetches.nix` writes it, from the same pinned
+  # tarball this suite reads.
+  proc pinnedSet(tag: string, integrity = Release53.integrity): string =
+    result = tempOut(tag)
+    let entry = result / "@aztec+protocol-contracts@5.3.0-nightly.20260819"
+    createDir entry
+    copyFile(tarball53, entry / "release.tgz")
+    writeFile(entry / "pin.json", $(%*{"integrity": integrity, "name": Release53.name,
+      "resolved": "https://example.invalid/protocol-contracts.tgz", "version": Release53.version}))
+
+  test "the ingest's re-derivation from the pinned-release set: re-derived offline":
+    let dir = pinnedSet("ub-set")
+    defer: removeDir dir
+    ck pinnedReleaseTarballs(dir)(Release53) ==
+       dir / "@aztec+protocol-contracts@5.3.0-nightly.20260819" / "release.tgz"
+    let r = unbundledOver("ub-set-ok", nil, rederive = ingestRederiver(rederiveTool, dir))
+    defer: cleanup(r)
+    if not r.ok: checkpoint("refused: " & r.said)
+    ck r.ok
+    let own = shownBundleDir(r.outDir) / "current.json"
+    ck fileExists(own) and parseJson(readFile(own)) == servedPointer(r.base)
+    ck r.ing.unbundledWithdrawn.len == 0
+
+  test "the ingest given no re-derive tool withdraws, set or no set":
+    let dir = pinnedSet("ub-set-notool")
+    defer: removeDir dir
+    ck ingestRederiver("", dir) == nil
+    let r = unbundledOver("ub-set-notool", nil, rederive = ingestRederiver("", dir))
+    defer: cleanup(r)
+    expectWithdrawn(r, "not available")
+
+  test "a set whose pin.json names other bytes, or that lacks the release, is not used":
+    let wrongPin = pinnedSet("ub-set-wrongpin", integrity = "sha512-" & "A".repeat(86) & "==")
+    let empty = tempOut("ub-set-empty")
+    createDir empty
+    defer:
+      removeDir wrongPin
+      removeDir empty
+    ck pinnedReleaseTarballs(wrongPin)(Release53) == ""
+    ck pinnedReleaseTarballs(empty)(Release53) == ""
+    let r = unbundledOver("ub-set-wrong", nil, rederive = ingestRederiver(rederiveTool, wrongPin))
+    defer: cleanup(r)
+    expectWithdrawn(r, "fetching is off")
+
   test "assertion count":
-    expectCount(4 + 9 * 3 + 3)
+    expectCount(4 + 9 * 3 + 3 + 4 + 4 + 5)
+
+# THE RELEASE TARBALL COMES FROM ITS VARIABLE ALONE (SEC-962). The flake fetches it by a
+# fixed-output derivation and every dev shell exports it as BT_PROTOCOL_CONTRACTS_53_TGZ;
+# a run without it fails, naming the variable and `nix develop`, and nothing here may
+# look in the Nix store or ask the registry instead.
+suite "the pinned release tarball is read from its variable, and from nowhere else":
+  test "a run of this suite without the variable FAILS, naming it (not a skip)":
+    # This binary, started again without the variable. It stops at `tarball53`, before
+    # any test runs, so it cannot recurse.
+    var env = newStringTable(modeCaseSensitive)
+    for k, v in envPairs():
+      if k != Release53Var: env[k] = v
+    let p = startProcess(getAppFilename(), env = env,
+                         options = {poStdErrToStdOut})
+    let said = p.outputStream.readAll()
+    let code = p.waitForExit()
+    p.close()
+    if code == 0: checkpoint(said)
+    check code != 0
+    check ("$" & Release53Var & " is not set") in said
+    check "nix develop" in said
+    check "[OK]" notin said and "[SKIPPED]" notin said
+
+  test "a variable naming no file is refused by name":
+    let saved = getEnv(Release53Var)
+    defer: putEnv(Release53Var, saved)
+    putEnv(Release53Var, tempOut("no-tarball") / "absent.tgz")
+    expect ValueError:
+      discard releaseTarballFromEnv(Release53Var, "the release")
+    try: discard releaseTarballFromEnv(Release53Var, "the release")
+    except ValueError as e:
+      check ("$" & Release53Var) in e.msg and "not a file" in e.msg
+
+  test "with fetching off, a release with no local tarball is refused and nothing is started":
+    # The tool path does not exist: had the rederiver started node on it, the answer
+    # would be that the tool exited non-zero, not that fetching is off.
+    let r = nodeRederiver("/nonexistent/rederive-class.mjs",
+      proc (r: AllowedRelease): string = "")(Release53, "FeeJuice")
+    check not r.ok
+    check "fetching is off" in r.why
+
+  test "no test or selftest walks the Nix store or asks the registry for a release":
+    # The tests read the pinned release from the variable alone. A scan of the store
+    # for the tarball, or the registry URL, in any test or selftest source would bring
+    # back the lookup this suite exists to forbid. The allow-list's own citation (data)
+    # and the production re-derive tool (it fetches only when the ingest asks) are
+    # not test sources and are not scanned.
+    let root = currentSourcePath().parentDir.parentDir
+    var scanned = 0
+    var offenders: seq[string]
+    for dir in [root / "tests", root / "client" / "tests", root / "tools" / "chain"]:
+      for f in walkDirRec(dir):
+        let base = f.extractFilename
+        let isTest = (dir.endsWith("tests") and f.endsWith(".nim")) or
+                     base.endsWith("-selftest.mjs")
+        if not isTest: continue
+        inc scanned
+        let src = readFile(f)
+        if "registry.npm" & "js.org" in src: offenders.add f.relativePath(root) & ": the registry URL"
+        if "walkDir(\"/nix/" & "store\"" in src: offenders.add f.relativePath(root) & ": a store scan"
+    check scanned > 20
+    if offenders.len > 0: checkpoint(offenders.join("\n"))
+    check offenders.len == 0
 
 
 # ── A TRANSACTION WHOSE EXECUTED CLASSES ARE NOT PINNED BINDS NO CLASS ──────────────

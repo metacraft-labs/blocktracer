@@ -144,7 +144,8 @@
 //
 //   node tools/chain/follow-eth-chain.mjs \
 //     --recorder <path to codetracer-evm-recorder> --recorder-commit <sha> \
-//     --dest <store dir> [--backend local|s3 --bucket B --endpoint U --prefix P] \
+//     --dest <store dir> [--backend local|s3 --bucket B --endpoint U --prefix P \
+//                         --live-copy DIR] \
 //     [--url https://eth.drpc.org] [--chain ethereum-mainnet] \
 //     [--state .eth-follower] [--ledger-state .eth-chain-state] \
 //     [--interval 60] [--tick-capacity 3] [--max 6] \
@@ -409,6 +410,9 @@ function fileAndPublish(cfg, snapshotDir, from, to) {
     a.push('--bucket', cfg.bucket);
     if (cfg.endpoint) a.push('--endpoint', cfg.endpoint);
     if (cfg.prefix) a.push('--prefix', cfg.prefix);
+    // The staged copy the publish's container scan reads (eth-ingest-range.mjs --live-copy);
+    // without it a bucket publish is refused, never run unscanned (SEC-962).
+    if (cfg.liveCopy) a.push('--live-copy', cfg.liveCopy);
   }
   const r = spawnSync('node', a, { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024,
                                    cwd: cfg.repoRoot });
@@ -499,6 +503,7 @@ export async function main() {
     bucket: arg('bucket', ''),
     endpoint: arg('endpoint', ''),
     prefix: arg('prefix', ''),
+    liveCopy: arg('live-copy', ''),
     recorder: arg('recorder', ''),
     recorderCommit: arg('recorder-commit', ''),
     stateBin: arg('state-bin', 'blocktracer-follower-state'),

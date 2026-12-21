@@ -46,7 +46,7 @@ const ALLOWLIST = join(HERE, 'private-path-allowlist.json');
 // the committed ones.
 const DATA_ARGS = ['--private-path-patterns', PATTERNS, '--private-path-allowlist', ALLOWLIST];
 let n = 0;
-const ok = (cond, what) => { assert.ok(cond, what); n += 1; console.log(`  ok      ${what}`); };
+const ok = (cond, what, detail = '') => { if (!cond && detail) console.log(detail); assert.ok(cond, what); n += 1; console.log(`  ok      ${what}`); };
 
 // ── The pinned library's writer, built once ───────────────────────────────────
 function buildFixtureWriter() {
@@ -970,6 +970,7 @@ const passes = async (what, build, check = () => true) => {
 };
 const excusedOf = (r) => Number((/(\d+) upstream path finding\(s\) excused/.exec(r.text) ?? [0, -1])[1]);
 const HS = 'src/blocktracer_served_trees.nim';
+const STR = 'src/blocktracer/verify/served_trace_rules.nim';
 const CS = 'src/blocktracer/verify/container_scan.nim';
 const UP = 'src/blocktracer/verify/upstream_paths.nim';
 
@@ -1054,9 +1055,10 @@ console.log('the upstream allow-list: the pinned release\'s own build paths, and
   'the allow-list is the reviewed bytes (sha256 7bdcb73f…6a9f)');
 }
 // THE LIST IS EXACTLY THE PINNED ARTIFACT'S ABSOLUTE file_map PATHS. The tarball comes
-// from $BT_UPSTREAM_ARTIFACT_TGZ, else a cache, else a fetch under a hard timeout;
-// whichever it is, its sha512 must equal the integrity the list cites, so no unverified
-// byte is read. Without any of them this FAILS: the proof is never skipped.
+// from $BT_PROTOCOL_CONTRACTS_53_TGZ (the flake's fixed-output fetch, which `nix develop`
+// exports) and nowhere else: no cache, no registry, so this proof never touches the
+// network. Its sha512 must equal the integrity the list cites, so no unverified byte is
+// read. Without it this FAILS: the proof is never skipped.
 function tarMember(tar, want) {
   let paxPath = null;
   for (let off = 0; off + 512 <= tar.length;) {
@@ -1082,27 +1084,18 @@ function tarMember(tar, want) {
 async function pinnedTarball(entry) {
   const want = entry.release.integrity;
   const verify = (b) => `sha512-${createHash('sha512').update(b).digest('base64')}` === want;
-  const env = process.env.BT_UPSTREAM_ARTIFACT_TGZ;
-  if (env) {
-    const b = readFileSync(env);
-    assert.ok(verify(b), `$BT_UPSTREAM_ARTIFACT_TGZ (${env}) does not match the cited integrity`);
-    return { bytes: b, from: '$BT_UPSTREAM_ARTIFACT_TGZ' };
+  // The older name is still read, second, so a caller that sets only it keeps working.
+  const name = ['BT_PROTOCOL_CONTRACTS_53_TGZ', 'BT_UPSTREAM_ARTIFACT_TGZ'].find((v) => process.env[v]);
+  if (!name) {
+    throw new Error('$BT_PROTOCOL_CONTRACTS_53_TGZ is not set: it names the pinned release '
+      + 'tarball, which the flake fetches by a fixed-output derivation and `nix develop` '
+      + 'exports. Run this selftest inside `nix develop`.');
   }
-  const cached = join(process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? '.', '.cache'), 'blocktracer', 'upstream',
-    `${createHash('sha256').update(want).digest('hex').slice(0, 32)}.tgz`);
-  if (existsSync(cached) && verify(readFileSync(cached))) return { bytes: readFileSync(cached), from: 'the cache' };
-  let res;
-  try {
-    res = await fetch(entry.release.tarball, { signal: AbortSignal.timeout(60000), headers: { 'user-agent': 'artifact-check/1' } });
-  } catch (e) {
-    throw new Error(`the pinned release cannot be read: set $BT_UPSTREAM_ARTIFACT_TGZ to ${entry.release.tarball} (${e.message})`);
-  }
-  assert.ok(res.ok, `fetching ${entry.release.tarball}: HTTP ${res.status}`);
-  const b = Buffer.from(await res.arrayBuffer());
-  assert.ok(verify(b), `${entry.release.tarball} does not match the cited integrity`);
-  mkdirSync(dirname(cached), { recursive: true });
-  writeFileSync(cached, b);
-  return { bytes: b, from: entry.release.tarball };
+  const path = process.env[name];
+  assert.ok(existsSync(path), `$${name} names ${path}, which is not a file`);
+  const b = readFileSync(path);
+  assert.ok(verify(b), `$${name} (${path}) does not match the cited integrity`);
+  return { bytes: b, from: `$${name}` };
 }
 const listedVersusArtifact = (artifact, listed) => {
   const abs = new Set(Object.values(artifact.file_map ?? {}).map((f) => f?.path)
@@ -1428,17 +1421,17 @@ for (const [what, replay, art] of [
 const W_ALL = W_ARMS.map((a) => a.name);
 const W_MUTANTS = [
   { name: 'the withheld-execution check removed', edits: [[HS, '  executedClassFindings()\n', '  discard\n']], arms: W_ALL },
-  { name: 'agreement rule removed', edits: [[HS, '      if not withheld:\n        fail("executed-class"', '      if false:\n        fail("executed-class"']],
+  { name: 'agreement rule removed', edits: [[STR, '  if not w.withheld:\n    result.add (factsRel, "native.replay.artifacts[', '  if false:\n    result.add (factsRel, "native.replay.artifacts[']],
     arms: ['a bindingRefusal without sourceWithheld'] },
   { name: 'the withheld trace\'s own container and sidecars not judged',
     edits: [[HS, '            judgeContainer(named, c{"encoding"}.getStr(""))', '            discard'],
-      [HS, '        for side in ["calltrace.json", "instructions.json"]:', '        for side in newSeq[string]():']],
+      [STR, '  for side in ["calltrace.json", "instructions.json"]:', '  for side in newSeq[string]():']],
     arms: W_ARMS.filter((a) => /trace's container carries|call-trace|call trace|instruction listing/.test(a.name)).map((a) => a.name) },
   { name: 'the tx compared as spelled',
     edits: [[HS, 'tracesOf.mgetOrPut(chain & "\\0" & (if k.ok: k.key else: m{"tx"}.getStr), @[])', 'tracesOf.mgetOrPut(chain & "\\0" & m{"tx"}.getStr, @[])']],
     arms: ['a trace manifest spelling the tx in upper case'] },
   { name: 'the withheld facts\' sources not judged',
-    edits: [[HS, '          if n > 0:\n            fail("executed-class", chain, rel, "names "', '          if false:\n            fail("executed-class", chain, rel, "names "']],
+    edits: [[STR, '      if n > 0:\n        result.add (factsRel, "names "', '      if false:\n        result.add (factsRel, "names "']],
     arms: ['the withheld facts name a relative source path'] },
   { name: 'only the named container judged',
     edits: [[HS, '        for crel in containersOfDir.getOrDefault(dir):', '        for crel in newSeq[string]():']],
@@ -1573,6 +1566,613 @@ await mutantLoses({ name: 'the served txstate not consulted by the excuses', edi
   '    if true: return ""\n    "transaction " & tx & " is withheld']],
 arms: WITHHELD_TX_ARMS.map((a) => a.name) }, WITHHELD_TX_ARMS);
 
+// ── The publish runs behind this check's verdict (Static-Site-Architecture §2.1a) ──
+// The real scan, over containers the pinned writer wrote, into the real publisher
+// (`blocktracer-publish`, built from this checkout): a site that rebuilds generation 2
+// over a served generation 1 is checked with `--verdict-out`, and the publisher is run
+// with that verdict against the live copy as its store. Only a passing verdict for
+// exactly the generation the site makes current switches the chain.
+console.log('the publish switches only behind this check\'s verdict for exactly its generation (SEC-962)');
+{
+  const pubBin = join(WORK, 'blocktracer-publish');
+  {
+    const r = spawnSync('nim', ['c', '--hints:off', '--warnings:off', `--nimcache:${join(WORK, 'nimcache-publish')}`,
+      `-o:${pubBin}`, join(REPO, 'src', 'blocktracer_publish.nim')], { cwd: REPO, encoding: 'utf8', maxBuffer: 1 << 26 });
+    if (r.status !== 0) console.log(r.stdout, r.stderr);
+    assert.equal(r.status, 0, 'the publisher builds');
+  }
+  // Generation 1 served (no container); the site rebuilds the chain as `gen` and
+  // carries the trace whose container is `spec`.
+  const rebuild = (spec, gen = '2') => scenario((t) => {
+    generation(t.origin, '1');
+    generation(t.live, '1');
+    txObject(t.live);
+    withdraw(t.live);
+    generation(t.site, gen);
+    trace(t.site, spec);
+  });
+  const servedGen = (live) => JSON.parse(readFileSync(join(live, `d/${CHAIN}/current.json`), 'utf8')).generation;
+  const publish = (t, verdict) => spawnSync(pubBin, ['--tree', t.site, '--backend', 'local', '--dest', t.live,
+    '--chain', CHAIN, '--no-lease', '--quiet', '--container-scan-verdict', verdict], { encoding: 'utf8' });
+  let vN = 0;
+  const checked = async (t, extra = []) => {
+    const verdict = join(WORK, `verdict-${vN++}.json`);
+    const r = await run(t, ['--verdict-out', verdict, ...extra]);
+    return { r, verdict };
+  };
+
+  const clean = rebuild(bytecodeOnly);
+  const c = await checked(clean);
+  const doc = JSON.parse(readFileSync(c.verdict, 'utf8'));
+  const ctKey = `${TRACE}/trace.ct`;
+  ok(c.r.code === 0 && doc.verdict === 'pass' && doc.findings.length === 0 && doc.generations[CHAIN] === '2',
+     'CONTROL: the check passes a clean rebuilt generation and its verdict names generation 2');
+  ok(doc.containers[ctKey] === `sha256:${createHash('sha256').update(readFileSync(join(clean.site, ctKey))).digest('hex')}`
+     && doc.privatePathPatternsSha256 === createHash('sha256').update(readFileSync(PATTERNS)).digest('hex')
+     && doc.privatePathAllowlistSha256 === createHash('sha256').update(readFileSync(ALLOWLIST)).digest('hex')
+     && doc.checkerVersion.startsWith('served-trees/'),
+     'the verdict binds the bytes of the container it judged, the patterns and the allow-list');
+  const p = publish(clean, c.verdict);
+  if (p.status !== 0) console.log(p.stdout, p.stderr);
+  ok(p.status === 0 && servedGen(clean.live) === '2',
+     'CONTROL: the publisher switches the chain behind that verdict');
+
+  const PRIVATE = '/home/example-user/project/src/x.nr';
+  for (const [what, spec, needle] of [
+    ['a private-path value in a served container', { ...bytecodeOnly,
+      body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values: [{ name: 'opcode', value: { string: PRIVATE } }] } : b)) },
+    '[private-path]'],
+    ['a withheld class\'s debug data in a served container', withDebug(), '[withheld-debug-data]'],
+    ['an undecodable served container', { ...withDebug(), truncate: 300 }, 'undecodable'],
+  ]) {
+    const t = rebuild(spec);
+    const v = await checked(t);
+    const said = publish(t, v.verdict);
+    ok(failsWith(v.r, needle) && JSON.parse(readFileSync(v.verdict, 'utf8')).verdict === 'fail'
+       && said.status !== 0 && said.stderr.includes('the container scan has not passed for generation 2')
+       && said.stderr.includes(needle) && servedGen(t.live) === '1',
+       `${what}: the check fails it, and the publish is refused naming it; generation 1 stays served`);
+  }
+
+  // THE PUBLISHER TAKES A VERDICT ONLY FROM THE CHECKER IT WAS BUILT WITH: the same
+  // verdict, its checker version changed, is refused by name.
+  {
+    const t = rebuild(bytecodeOnly);
+    const v = await checked(t);
+    const vdoc = JSON.parse(readFileSync(v.verdict, 'utf8'));
+    const theirs = vdoc.checkerVersion.replace('served-trees/', 'served-trees/0');
+    const other = join(WORK, 'verdict-other-checker.json');
+    writeFileSync(other, JSON.stringify({ ...vdoc, checkerVersion: theirs }));
+    const r = publish(t, other);
+    ok(v.r.code === 0 && r.status !== 0 && r.stderr.includes(`the verdict was reached by checker '${theirs}'`)
+       && r.stderr.includes(`accepts only the checker it was built with ('${vdoc.checkerVersion}')`)
+       && servedGen(t.live) === '1',
+      'a passing verdict from another checker version is refused, naming both versions', r.stderr);
+  }
+  const gen3 = rebuild(bytecodeOnly, '3');
+  const other = publish(gen3, c.verdict);
+  ok(other.status !== 0 && other.stderr.includes("reached for generation 2 of chain 'aztec-testnet', not generation 3")
+     && servedGen(gen3.live) === '1',
+     'a passing verdict for ANOTHER generation does not switch this one');
+
+  const refused = rebuild(bytecodeOnly);
+  const stale = join(WORK, 'verdict-stale.json');
+  cpSync(c.verdict, stale);
+  const r2 = await run(refused, ['--verdict-out', stale, '--private-path-patterns', join(WORK, 'no-such-patterns.json')]);
+  const after = publish(refused, stale);
+  ok(r2.code === 2 && !existsSync(stale) && after.status !== 0
+     && after.stderr.includes(`the container-scan verdict ${stale} cannot be read`) && servedGen(refused.live) === '1',
+     'a check refused for a missing pattern file leaves no verdict (an earlier one is removed), and the publish is refused');
+}
+
+// ── The publisher runs the container scan itself (Static-Site-Architecture §2.1a) ──
+// `blocktracer-publish` scans every container it serves IN PROCESS
+// (`verify/publish_scan`) before the switch, with no verdict file at all: a clean
+// generation switches, and a private-path value, a withheld class's debug data or an
+// undecodable container refuses it. Two mutants of the publisher, built from a copy of
+// the sources in this run's scratch directory, show the arms depend on the scan: one
+// that skips the in-process scan lets the withheld debug data through, and one whose CLI
+// sets no scanner refuses even the clean generation for want of a verdict.
+console.log('the publisher scans the containers it serves in process, with no verdict file (SEC-962)');
+{
+  const pubBin = join(WORK, 'blocktracer-publish');
+  const servedGen = (live) => JSON.parse(readFileSync(join(live, `d/${CHAIN}/current.json`), 'utf8')).generation;
+  const rebuild = (spec, gen = '2') => scenario((t) => {
+    generation(t.live, '1');
+    txObject(t.live);
+    withdraw(t.live);
+    generation(t.site, gen);
+    trace(t.site, spec);
+  });
+  const bare = (t, bin = pubBin) => spawnSync(bin, ['--tree', t.site, '--backend', 'local', '--dest', t.live,
+    '--chain', CHAIN, '--no-lease', '--quiet'], { encoding: 'utf8' });
+  const PRIVATE = '/home/example-user/project/src/x.nr';
+  const dirtySpecs = [
+    ['a private-path value', { ...bytecodeOnly,
+      body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values: [{ name: 'opcode', value: { string: PRIVATE } }] } : b)) },
+    '[private-path]'],
+    ['a withheld class\'s debug data', withDebug(), '[withheld-debug-data]'],
+    ['an undecodable container', { ...withDebug(), truncate: 300 }, 'undecodable'],
+  ];
+  const clean = rebuild(bytecodeOnly);
+  const c = bare(clean);
+  if (c.status !== 0) console.log(c.stdout, c.stderr);
+  ok(c.status === 0 && servedGen(clean.live) === '2',
+    'CONTROL: with no verdict file, the in-process scan passes a clean generation and the chain switches');
+  for (const [what, spec, needle] of dirtySpecs) {
+    const t = rebuild(spec);
+    const r = bare(t);
+    ok(r.status !== 0 && r.stderr.includes('the container scan has not passed for generation 2')
+       && r.stderr.includes(needle) && servedGen(t.live) === '1',
+       `${what} in a served container: the publish is refused by its own scan, naming it; generation 1 stays served`);
+  }
+  // THE SCAN RUNS BEFORE ANY WRITE, whatever the run switches: a run halted before its
+  // pointer, and a tree whose chain switches nothing, are refused with the store (the
+  // live copy) byte-identical, the lease namespace included.
+  const storeBytes = (dir) => {
+    const out = [];
+    const walk = (d) => {
+      for (const n of readdirSync(d, { withFileTypes: true })) {
+        const p = join(d, n.name);
+        if (n.isDirectory()) walk(p); else out.push(`${p.slice(dir.length)}\0${readFileSync(p).toString('base64')}`);
+      }
+    };
+    walk(dir);
+    return out.sort().join('\n');
+  };
+  {
+    const halted = rebuild(withDebug());
+    const noSwitch = rebuild(withDebug());
+    rmSync(join(noSwitch.site, `d/${CHAIN}/current.json`));
+    const before = [storeBytes(halted.live), storeBytes(noSwitch.live)];
+    const h = spawnSync(pubBin, ['--tree', halted.site, '--backend', 'local', '--dest', halted.live,
+      '--chain', CHAIN, '--quiet', '--halt-before-pointer'], { encoding: 'utf8' });
+    const s = spawnSync(pubBin, ['--tree', noSwitch.site, '--backend', 'local', '--dest', noSwitch.live,
+      '--chain', CHAIN, '--quiet'], { encoding: 'utf8' });
+    ok(h.status !== 0 && h.stderr.includes('[withheld-debug-data]') && storeBytes(halted.live) === before[0]
+       && s.status !== 0 && s.stderr.includes('[withheld-debug-data]') && storeBytes(noSwitch.live) === before[1],
+      'a run halted before its pointer, and a tree that switches nothing, are refused by the scan with the store unchanged');
+  }
+  // The mutants, built from a copy of the sources (the decoder's paths from the dev shell).
+  const lib = process.env.CT_TRACE_FORMAT_NIM_SRC;
+  const nimPaths = [`-p:${lib}/src`, ...(process.env.CT_NIM_EXTRA_PATHS ?? '').split(':').filter(Boolean).map((q) => `-p:${q}`)];
+  const mutantPublisher = (name, file, from, to, more = []) => {
+    const root = join(WORK, `publisher-${name}`);
+    cpSync(join(REPO, 'src'), join(root, 'src'), { recursive: true });
+    cpSync(HERE, join(root, 'tools', 'chain'), { recursive: true, filter: (q) => !q.startsWith(join(HERE, 'fixtures')) });
+    const target = join(root, file);
+    const before = readFileSync(target, 'utf8');
+    assert.equal(before.split(from).length, 2, `the mutation "${name}" has one target in ${file}`);
+    let after = before.replace(from, to);
+    for (const [f2, t2] of more) {
+      assert.equal(after.split(f2).length, 2, `the mutation "${name}" has one target in ${file}`);
+      after = after.replace(f2, t2);
+    }
+    writeFileSync(target, after);
+    const bin = join(root, 'blocktracer-publish');
+    const r = spawnSync('nim', ['c', '--hints:off', '--warnings:off', ...nimPaths, `-p:${join(root, 'src')}`,
+      `--nimcache:${join(root, 'nimcache')}`, `-o:${bin}`, join(root, 'src', 'blocktracer_publish.nim')],
+    { encoding: 'utf8', maxBuffer: 1 << 26 });
+    if (r.status !== 0) console.log(r.stdout, r.stderr);
+    assert.equal(r.status, 0, `the mutant "${name}" builds`);
+    return bin;
+  };
+  const skipped = mutantPublisher('scan skipped', 'src/blocktracer/publish/publisher.nim',
+    '    result.findings.add opts.containerScanner(store, treeDir, served)\n', '    discard\n');
+  const leak = rebuild(withDebug());
+  const m1 = bare(leak, skipped);
+  ok(m1.status === 0 && servedGen(leak.live) === '2',
+    'MUTANT (the in-process scan skipped): the withheld debug data is published and the chain switches (the arm goes red)');
+  const unset = mutantPublisher('no scanner', 'src/blocktracer_publish.nim',
+    '  opts.containerScanner = publishContainerScanner(', '  discard (');
+  const m2 = bare(rebuild(bytecodeOnly), unset);
+  ok(m2.status !== 0 && m2.stderr.includes('no container-scan verdict was given'),
+    'MUTANT (the CLI sets no scanner): even the clean generation is refused for want of a verdict (the control goes red)');
+  // ── --backend s3: A FAILING SCAN MAKES ZERO OBJECT-STORE WRITES ────────────────
+  // The R2 workflows run the publisher with `--backend s3` and no verdict, so the
+  // in-process scan is their gate. The publisher here is the real one and its S3 store
+  // the real one (`S3ObjectStore`, which runs `aws` for every call). THE STAND-IN is
+  // `aws` itself: no S3 endpoint is reachable from this suite, so a shim first on PATH
+  // answers every read as an empty bucket (a listing with no keys, a 404 for an object)
+  // and records every invocation. The claim is about which calls the publisher makes,
+  // which the record shows exactly: no `put-object` (a lease, a pointer), no
+  // `delete-object`, no `cp`/`sync`/`mv`/`rm` into the bucket.
+  {
+    const shimDir = join(WORK, 'aws-shim');
+    mkdirSync(shimDir, { recursive: true });
+    writeFileSync(join(shimDir, 'aws'), [
+      '#!/bin/sh',
+      'printf \'%s\\n\' "$*" >> "$AWS_SHIM_LOG"',
+      'case "$*" in',
+      '  *list-objects-v2*) echo \'{}\'; exit 0 ;;',
+      '  *head-object*|*get-object*) echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2; exit 254 ;;',
+      '  "s3 cp s3://"*) echo "An error occurred (NoSuchKey) when calling the GetObject operation: The specified key does not exist." >&2; exit 1 ;;',
+      'esac',
+      'exit 0', ''].join('\n'), { mode: 0o755 });
+    const writes = (log) => log.split('\n').filter((l) => /put-object|delete-object/.test(l)
+      || /^s3 (sync|mv|rm)\b/.test(l) || (/^s3 cp\b/.test(l) && !/^s3 cp s3:\/\//.test(l)));
+    let sN = 0;
+    const s3Publish = (t, bin = pubBin) => {
+      const log = join(WORK, `aws-${sN++}.log`);
+      writeFileSync(log, '');
+      const r = spawnSync(bin, ['--tree', t.site, '--backend', 's3', '--bucket', 'scan-gate-bucket',
+        '--endpoint', 'http://127.0.0.1:9', '--chain', CHAIN, '--quiet'], { encoding: 'utf8',
+        env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}`, AWS_SHIM_LOG: log } });
+      return { ...r, log: readFileSync(log, 'utf8') };
+    };
+    // The bucket starts empty, so the site carries everything the scan reads: the
+    // generation, the transaction's facts and the class's withdrawal.
+    const s3Tree = (spec) => scenario((t) => {
+      generation(t.site, '2');
+      txObject(t.site);
+      withdraw(t.site);
+      trace(t.site, spec);
+    });
+    const dirty = s3Publish(s3Tree(withDebug()));
+    ok(dirty.status !== 0 && dirty.stderr.includes('[withheld-debug-data]') && dirty.log.trim().length > 0
+       && writes(dirty.log).length === 0,
+      '--backend s3, the scan failing: refused, and the publisher made no write to the bucket (no lease, put or delete)',
+      `${dirty.stderr}\n${dirty.log}`);
+    const clean = s3Publish(s3Tree(bytecodeOnly));
+    ok(writes(clean.log).length > 0,
+      'CONTROL: --backend s3 with a passing scan does write (the record sees writes when there are any)', clean.log);
+    const late = mutantPublisher('scan after the first write', 'src/blocktracer/publish/publisher.nim',
+      '  let prefetched = assertRunScanned(store, treeDir, chains, opts)\n  var done = initHashSet[string]()\n',
+      '  var prefetched: StoredBytes\n  var done = initHashSet[string]()\n',
+      [['        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n',
+        '        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n' +
+        '    prefetched = assertRunScanned(store, treeDir, chains, opts)\n']]);
+    const m3 = s3Publish(s3Tree(withDebug()), late);
+    ok(m3.status !== 0 && writes(m3.log).some((l) => l.includes('_leases/')),
+      'MUTANT (the scan after the lease): the failing scan still refuses, but the lease was already written (the arm goes red)',
+      m3.log);
+  }
+
+  // ── A TRANSACTION THE SERVED GENERATION WITHHOLDS, judged as the served-tree check
+  // judges it (Source-Resolution §4.4): its txstate's `sourceWithheld` in the generation
+  // the chain will serve (`servedSourceWithheld`) withholds every class it ran, though
+  // the class is admitted through other transactions (its pointer names a bundle), and
+  // no allow-listed upstream path excuses anything in its containers.
+  {
+    const doubted = (spec, withheld) => scenario((t) => {
+      generation(t.live, '1');
+      txObject(t.live);
+      admit(t.live);
+      generation(t.site, '2', { withheld });
+      trace(t.site, spec);
+    });
+    const d = doubted(withDebug(), 'executed-class-unpinned');
+    const chk = await run(d);
+    const r = bare(d);
+    ok(failsWith(chk, '[withheld-debug-data]') && r.status !== 0 && r.stderr.includes('[withheld-debug-data]')
+       && servedGen(d.live) === '1',
+      'a doubted transaction whose class is admitted elsewhere: the check fails its debug data, and so does the publisher\'s own scan');
+    const u = doubted(withDebug(), OMIT);
+    const ru = bare(u);
+    ok(ru.status !== 0 && ru.stderr.includes('[withheld-debug-data]') && servedGen(u.live) === '1',
+      'a txstate that states nothing for the transaction withholds it too: refused');
+    const c = doubted(withDebug(), null);
+    const cc = await run(c);
+    const rc = bare(c);
+    ok(cc.code === 0 && rc.status === 0 && servedGen(c.live) === '2',
+      'CONTROL: the same transaction, not withheld, with its class admitted: the check passes and the chain switches',
+      `${cc.text}\n${rc.stderr}`);
+    const upTree = (withheld) => scenario((t) => {
+      generation(t.live, '1');
+      put(t.live, UP_FACTS, upFacts());
+      admit(t.live, P_CLS);
+      generation(t.site, '2', { withheld });
+      trace(t.site, upSpec());
+    });
+    const ue = bare(upTree('executed-class-unpinned'));
+    ok(ue.status !== 0 && ue.stderr.includes(`is not excused here: transaction ${TX} is withheld by the generation the chain will serve (executed-class-unpinned)`),
+      'an allow-listed upstream path in a withheld transaction\'s container is not excused: refused', ue.stderr);
+    const uc = upTree(null);
+    const ucr = bare(uc);
+    ok(ucr.status === 0 && servedGen(uc.live) === '2',
+      'CONTROL: the same upstream paths, the transaction not withheld: excused, and the chain switches', ucr.stderr);
+    const ignores = mutantPublisher('served txstate ignored', 'src/blocktracer/verify/publish_scan.nim',
+      '        if txWithheld.len > 0:\n          subject.withheld.incl cls\n          continue\n', '');
+    const md = doubted(withDebug(), 'executed-class-unpinned');
+    const mr = bare(md, ignores);
+    ok(mr.status === 0 && servedGen(md.live) === '2',
+      'MUTANT (the served txstate not consulted): the doubted transaction\'s debug data is published (the arm goes red)');
+  }
+
+  // ── THE OBJECTS BESIDE A WITHHELD TRANSACTION'S CONTAINER (Source-Resolution §4.4):
+  // the publisher's own scan judges every trace directory it writes into with the
+  // served-tree check's rules (`verify/served_trace_rules`), so a position stream, a call
+  // frame from debug information, a recommended bundle or a source-level claim served
+  // for a withheld transaction refuses the publish, as it fails the check. The container
+  // in each arm carries no debug data, so the object beside it is the only finding.
+  {
+    const FRAME = { name: 'Foo::bar', depth: 1, step: 0, path: '/contracts/foo/src/main.nr', line: 5, args: [] };
+    const withObjects = (b2d, { files = {}, sourceBundles = {}, manifest = {}, facts = null } = {}) => scenario((t) => {
+      generation(t.live, '1');
+      // Facts that refuse the class's binding go with its withdrawal (a pointer naming a
+      // bundle for a refused class is its own finding); otherwise the class is admitted.
+      if (facts) { put(t.live, `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`, facts); withdraw(t.live); } else {
+        txObject(t.live);
+        admit(t.live);
+      }
+      generation(t.site, '2', { withheld: b2d });
+      trace(t.site, bytecodeOnly, { sourceBundles, files });
+      const m = JSON.parse(readFileSync(join(t.site, TRACE, 'manifest.json'), 'utf8'));
+      put(t.site, `${TRACE}/manifest.json`, { ...m, ...manifest });
+    });
+    const B2D_ARMS = [
+      ['a position stream', { files: { 'positions.json': { positioned: 1, paths: ['/contracts/foo/src/main.nr'] } } },
+        'a position stream is published beside its container'],
+      ['a call frame from debug information', { files: { 'calltrace.json': { frame: [FRAME] } } },
+        'call frame(s) carry debug information'],
+      ['a recommended source bundle', { sourceBundles: { [CLS]: 'sha1:0123456789abcdef0123456789abcdef01234567' } },
+        'this manifest recommends 1 source bundle(s)'],
+      ['a source-level claim', { manifest: { execution: { sourceLevel: true } } }, 'this manifest claims sourceLevel'],
+    ];
+    for (const [what, over, needle] of B2D_ARMS) {
+      const t = withObjects('executed-class-unpinned', over);
+      const chk = await run(t);
+      const r = bare(t);
+      ok(failsWith(chk, '[withheld-trace]') && chk.text.includes(needle) && r.status !== 0
+         && r.stderr.includes('[withheld-trace]') && r.stderr.includes(needle) && servedGen(t.live) === '1',
+        `${what} served for a transaction the served txstate withholds: the check fails it and the publisher refuses it`,
+        `${chk.text}\n${r.stderr}`);
+    }
+    const ctl = withObjects('executed-class-unpinned');
+    const ctlR = bare(ctl);
+    ok(ctlR.status === 0 && servedGen(ctl.live) === '2',
+      'CONTROL: the withheld transaction with nothing beside its container but its manifest: the chain switches', ctlR.stderr);
+    const wFactsOf = (replay) => ({ chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }],
+      native: { replay: { sourceWithheld: 'executed-class-unpinned',
+        artifacts: [{ address: A, contractClassId: CLS, bindingRefusal: 'executed-class-unpinned' }], ...replay } } });
+    const EC_ARMS = [
+      ['a position stream that positions something', { files: { 'positions.json': { positioned: 2, paths: ['/x.nr'] } } },
+        'serves source positions for a transaction whose facts withhold source'],
+      ['a call frame with a source-level name', { files: { 'calltrace.json': { frame: [FRAME] } } },
+        'frame(s) with a source-level function name'],
+      ['the facts claiming source level', { facts: wFactsOf({ sourceLevel: true }) },
+        'claims native.replay.sourceLevel while native.replay.sourceWithheld is set'],
+    ];
+    for (const [what, over, needle] of EC_ARMS) {
+      const t = withObjects(null, { facts: wFactsOf({}), ...over });
+      const chk = await run(t);
+      const r = bare(t);
+      ok(failsWith(chk, '[executed-class]') && chk.text.includes(needle) && r.status !== 0
+         && r.stderr.includes('[executed-class]') && r.stderr.includes(needle) && servedGen(t.live) === '1',
+        `${what}, for a transaction whose facts withhold source: the check fails it and the publisher refuses it`,
+        `${chk.text}\n${r.stderr}`);
+    }
+    const ecCtl = withObjects(null, { facts: wFactsOf({}) });
+    const ecR = bare(ecCtl);
+    ok(ecR.status === 0 && servedGen(ecCtl.live) === '2',
+      'CONTROL: the transaction whose facts withhold source, serving none: the chain switches', ecR.stderr);
+    // Mutants: the publisher's trace-directory pass removed, and each shared rule disabled.
+    const MUTANTS = [
+      ['the trace-directory pass removed', 'src/blocktracer/verify/publish_scan.nim',
+        '  for d, bySide in dirs:\n', '  for d, bySide in initOrderedTable[string, bool]():\n', B2D_ARMS[0], 'executed-class-unpinned'],
+      ['the position-stream rule disabled', STR, '  if read(dir & "/positions.json").present:\n', '  if false:\n',
+        B2D_ARMS[0], 'executed-class-unpinned'],
+      ['the debug-frame rule disabled', STR,
+        '      if f.kind == JObject and frameFromDebug(f{"name"}, f{"path"}, f{"line"}, f{"args"}):\n', '      if false:\n',
+        B2D_ARMS[1], 'executed-class-unpinned'],
+      ['the recommended-bundle rule disabled', STR,
+        '  if sb != nil and sb.kind == JObject and sb.len > 0:\n    result.add (dir & "/manifest.json", why & " and this manifest recommends "',
+        '  if false:\n    result.add (dir & "/manifest.json", why & " and this manifest recommends "', B2D_ARMS[2], 'executed-class-unpinned'],
+      ['the source-level-claim rule disabled', STR,
+        '  if manifest != nil and manifest.kind == JObject and manifest{"execution"}{"sourceLevel"}.getBool:\n',
+        '  if false:\n', B2D_ARMS[3], 'executed-class-unpinned'],
+      ['the executed-class positions rule disabled', STR, '    if not none: result.add (posRel,',
+        '    if false: result.add (posRel,', EC_ARMS[0], null],
+    ];
+    for (const [name, file, from, to, [what, over], b2d] of MUTANTS) {
+      const bin = mutantPublisher(name, file, from, to);
+      const t = withObjects(b2d, b2d ? over : { facts: wFactsOf({}), ...over });
+      const r = bare(t, bin);
+      ok(r.status === 0 && servedGen(t.live) === '2',
+        `MUTANT (${name}): ${what} is published (the arm goes red)`, r.stderr);
+    }
+  }
+
+  // ── THE SCAN'S INPUTS ARE THE COMMITTED FILES, AND NOTHING ELSE ─────────────────
+  // `--private-path-patterns` and `--private-path-allowlist` are refused by name (exit 2,
+  // nothing read or written); a lookalike the CLI does not know changes nothing the scan
+  // reads, so a private path is still refused under the committed patterns; and
+  // scanned-publish.mjs refuses to pass either.
+  {
+    const permissive = join(WORK, 'permissive-patterns.json');
+    writeFileSync(permissive, `${JSON.stringify({ format: 'blocktracer/private-path-patterns@1', patterns: [] })}\n`);
+    const PRIVATE_SPEC = { ...bytecodeOnly,
+      body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values: [{ name: 'opcode', value: { string: '/home/example-user/project/src/x.nr' } }] } : b)) };
+    for (const args of [['--private-path-patterns', permissive], ['--private-path-allowlist', permissive],
+      [`--private-path-patterns=${permissive}`]]) {
+      const t = rebuild(PRIVATE_SPEC);
+      const r = spawnSync(pubBin, ['--tree', t.site, '--backend', 'local', '--dest', t.live, '--chain', CHAIN,
+        '--no-lease', '--quiet', ...args], { encoding: 'utf8' });
+      ok(r.status === 2 && r.stderr.includes(`--${args[0].replace(/^--/, '').split('=')[0]}`) && r.stderr.includes('removed')
+         && servedGen(t.live) === '1',
+        `${args.join(' ').replace(permissive, 'FILE')}: refused by name with exit 2, nothing published`, r.stderr);
+    }
+    const typo = rebuild(PRIVATE_SPEC);
+    const tr = spawnSync(pubBin, ['--tree', typo.site, '--backend', 'local', '--dest', typo.live, '--chain', CHAIN,
+      '--no-lease', '--quiet', '--private-path-pattern', permissive], { encoding: 'utf8' });
+    ok(tr.status !== 0 && tr.stderr.includes('[private-path]') && servedGen(typo.live) === '1',
+      'an option the CLI does not know changes no input: the committed patterns still refuse the private path', tr.stderr);
+    const sp = spawnSync(process.execPath, [join(HERE, 'scanned-publish.mjs'), '--publish-bin', pubBin, '--',
+      '--tree', typo.site, '--backend', 'local', '--dest', typo.live, '--private-path-patterns', permissive], { encoding: 'utf8' });
+    ok(sp.status === 2 && sp.stderr.includes('--private-path-patterns') && servedGen(typo.live) === '1',
+      'scanned-publish.mjs refuses publisher arguments naming a scan input', sp.stderr);
+    const lax = mutantPublisher('override accepted', 'src/blocktracer_publish.nim',
+      '        stderr.writeLine removedScanInput(key)\n        quit 2\n', '        discard\n');
+    const mt = rebuild(PRIVATE_SPEC);
+    const mr = spawnSync(lax, ['--tree', mt.site, '--backend', 'local', '--dest', mt.live, '--chain', CHAIN,
+      '--no-lease', '--quiet', '--private-path-patterns', permissive], { encoding: 'utf8' });
+    ok(mr.status !== 2, 'MUTANT (the removed option accepted): it is no longer refused by name (the arms go red)', mr.stderr);
+  }
+
+  // ── THE BYTES THE ORIGIN WILL SERVE ARE THE BYTES THE SCAN JUDGED ───────────────
+  // A container the origin already holds is never overwritten, so a stored copy that
+  // differs from the tree's (here: one carrying a withheld class's debug data, under a
+  // clean tree) would stay served behind a scan of the tree's bytes. The run is refused.
+  {
+    const differing = () => {
+      const t = rebuild(bytecodeOnly);
+      writeContainer(join(t.live, TRACE, 'trace.ct'), withDebug());
+      return t;
+    };
+    const t = differing();
+    const r = bare(t);
+    ok(r.status !== 0 && r.stderr.includes(`container ${TRACE}/trace.ct: the origin already holds different bytes`)
+       && servedGen(t.live) === '1',
+      'a stored container whose bytes differ from the tree\'s: refused, and generation 1 stays served', r.stderr);
+    const same = rebuild(bytecodeOnly);
+    mkdirSync(join(same.live, TRACE), { recursive: true });
+    cpSync(join(same.site, TRACE, 'trace.ct'), join(same.live, TRACE, 'trace.ct'));
+    const rs = bare(same);
+    ok(rs.status === 0 && servedGen(same.live) === '2',
+      'CONTROL: the same container already stored with the tree\'s bytes: the chain switches', rs.stderr);
+    const blind = mutantPublisher('stored bytes not compared', 'src/blocktracer/publish/publisher.nim',
+      '  result.findings.add conflicts.findings\n', '');
+    const m = differing();
+    const mr = bare(m, blind);
+    ok(servedGen(m.live) === '2',
+      'MUTANT (the stored bytes not compared): the chain switches over the stored debug data (the arm goes red)', mr.stderr);
+  }
+}
+
+// ── Every caller publishes through the scan (tools/chain/scanned-publish.mjs) ─────
+// The followers (`eth-ingest-range.mjs`, `ingest-range.mjs`), the proofs, go-live.sh and
+// the `publish` recipe run the publisher through scanned-publish.mjs, which scans exactly
+// the tree it publishes over the store's live copy and passes the verdict. Real scan, real
+// publisher, real containers. One stand-in: a publisher that only records that it ran
+// (`stubPublisher`), where the arm's claim is that the publisher was NOT run. The
+// follower arms run `eth-ingest-range.mjs` end to end with an ingest stand-in that writes
+// the case's tree (`stubIngest`): the follower's filing and ledger are its own, and the
+// ingest's output is what the arm is about, so a fixed tree is the honest input.
+console.log('every caller publishes through the container scan of the tree it publishes (SEC-962)');
+{
+  const pubBin = join(WORK, 'blocktracer-publish');
+  const SP = join(HERE, 'scanned-publish.mjs');
+  const servedGen = (live) => JSON.parse(readFileSync(join(live, `d/${CHAIN}/current.json`), 'utf8')).generation;
+  const rebuild = (spec, gen = '2') => scenario((t) => {
+    generation(t.live, '1');
+    txObject(t.live);
+    withdraw(t.live);
+    generation(t.site, gen);
+    trace(t.site, spec);
+  });
+  const wrapped = (t, { script = SP, bin = pubBin, extra = [], own = [] } = {}) => spawnSync(process.execPath,
+    [script, '--publish-bin', bin, '--scan-cache', CACHE, ...own, '--', '--tree', t.site, '--backend', 'local',
+      '--dest', t.live, '--chain', CHAIN, '--no-lease', '--quiet', ...extra], { encoding: 'utf8' });
+  const stubPublisher = () => {
+    const bin = join(WORK, `stub-publish-${caseN}`);
+    const marker = `${bin}.ran`;
+    writeFileSync(bin, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+    return { bin, marker };
+  };
+
+  const clean = rebuild(bytecodeOnly);
+  const w1 = wrapped(clean);
+  if (w1.status !== 0) console.log(w1.stdout, w1.stderr);
+  ok(w1.status === 0 && servedGen(clean.live) === '2',
+     'CONTROL: scanned-publish scans a clean rebuilt generation and the publisher switches it');
+
+  const dirty = rebuild(withDebug());
+  const stub = stubPublisher();
+  const w2 = wrapped(dirty, { bin: stub.bin });
+  ok(w2.status === 1 && w2.stderr.includes('[withheld-debug-data]') && !existsSync(stub.marker)
+     && servedGen(dirty.live) === '1',
+     'a tree whose container carries a withheld class\'s debug data is refused by the scan; the publisher never runs');
+
+  const s3 = rebuild(bytecodeOnly);
+  const stub3 = stubPublisher();
+  const w3 = spawnSync(process.execPath, [SP, '--publish-bin', stub3.bin, '--scan-cache', CACHE, '--',
+    '--tree', s3.site, '--backend', 's3', '--bucket', 'b', '--chain', CHAIN], { encoding: 'utf8' });
+  ok(w3.status === 2 && w3.stderr.includes('none was given') && !existsSync(stub3.marker),
+     'a bucket publish with no staged live copy is REFUSED before anything runs, never published unscanned');
+
+  // The first publish of a chain into an empty local store: the store is the origin, it
+  // serves no pointer for the chain, and the upload builds it.
+  const fresh = rebuild(bytecodeOnly);
+  rmSync(fresh.live, { recursive: true, force: true });
+  txObject(fresh.site);
+  withdraw(fresh.site);
+  const w4 = wrapped(fresh);
+  if (w4.status !== 0) console.log(w4.stdout, w4.stderr);
+  ok(w4.status === 0 && servedGen(fresh.live) === '2',
+     'CONTROL: the first publish into an empty local store passes as a new chain and switches');
+  const w5 = spawnSync(process.execPath, [SP, '--publish-bin', stubPublisher().bin, '--scan-cache', CACHE,
+    '--live-copy', join(WORK, 'empty-live'), '--', '--tree', fresh.site, '--backend', 's3', '--bucket', 'b',
+    '--chain', CHAIN], { encoding: 'utf8' });
+  mkdirSync(join(WORK, 'empty-live'), { recursive: true });
+  const w5b = spawnSync(process.execPath, [SP, '--publish-bin', stubPublisher().bin, '--scan-cache', CACHE,
+    '--live-copy', join(WORK, 'empty-live'), '--', '--tree', fresh.site, '--backend', 's3', '--bucket', 'b',
+    '--chain', CHAIN], { encoding: 'utf8' });
+  ok(w5.status === 2 && w5b.status === 2 && w5b.stderr.includes('is not a staged live copy'),
+     'a staged copy that lacks the chain is refused unless the publish names it new (--allow-new-chain)');
+  const servesIt = rebuild(bytecodeOnly);
+  const w6 = await run({ site: servesIt.site, live: join(WORK, 'empty-live'), origin: servesIt.live },
+    ['--chain', CHAIN, '--new-chain', CHAIN]);
+  ok(failsWith(w6, 'is named new, and the origin\'s d/aztec-testnet/current.json is served'),
+     'a chain named new that the origin serves fails: a copy without its pointer is not a copy of the origin');
+
+  // THE FOLLOWER, end to end: eth-ingest-range.mjs files a snapshot, ingests, and publishes.
+  const stubIngest = (tree) => {
+    const bin = join(WORK, `stub-ingest-${caseN}`);
+    writeFileSync(bin, `#!${process.execPath}\nconst fs = require('node:fs');\nconst a = process.argv;\n`
+      + `fs.cpSync(${JSON.stringify(tree)}, a[a.indexOf('--out') + 1], { recursive: true });\n`
+      + 'console.log(JSON.stringify({ ok: true }));\n', { mode: 0o755 });
+    return bin;
+  };
+  const snapshot = join(WORK, 'follower-snapshot');
+  put(snapshot, 'snapshot.json', { format: JSON.parse(readFileSync(join(HERE, 'snapshot-format.json'), 'utf8')).current,
+    provenance: { chain: CHAIN, tool: 'selftest' }, blocks: [{ number: 7, hash: `0x${hex('block-7')}` }],
+    transactions: [] });
+  const follower = (t, script = join(HERE, 'eth-ingest-range.mjs')) => spawnSync(process.execPath,
+    [script, '--snapshot', snapshot, '--state', join(t.site, '..', 'state'), '--chain', CHAIN,
+      '--ingest-bin', stubIngest(t.site), '--publish-bin', pubBin, '--backend', 'local', '--dest', t.live,
+      '--writer', 'selftest', '--json'], { encoding: 'utf8', env: { ...process.env, XDG_CACHE_HOME: join(WORK, 'xdg') } });
+  mkdirSync(join(WORK, 'xdg', 'blocktracer'), { recursive: true });
+  cpSync(CACHE, join(WORK, 'xdg', 'blocktracer', 'served-trees'), { recursive: true });
+  const fClean = rebuild(bytecodeOnly);
+  const f1 = follower(fClean);
+  if (f1.status !== 0) console.log(f1.stdout, f1.stderr);
+  // The publisher switches only behind a passing verdict, so generation 2 served is the scan
+  // having passed for it.
+  ok(f1.status === 0 && servedGen(fClean.live) === '2',
+     'CONTROL: the follower (eth-ingest-range.mjs) publishes its tree behind a passing scan');
+  const fDirty = rebuild(withDebug());
+  const f2 = follower(fDirty);
+  if (f2.status === 0) console.log(f2.stdout, f2.stderr);
+  ok(f2.status !== 0 && f2.stderr.includes('[withheld-debug-data]') && servedGen(fDirty.live) === '1',
+     'the follower refuses to publish a tree whose scan fails; generation 1 stays served');
+
+  // THE MUTATION: scanned-publish.mjs with the verdict NOT passed to the publisher and its
+  // own check's outcome ignored. The copy lives in this run's scratch directory and imports
+  // the committed modules by path. Since the publisher scans every container it serves
+  // itself (`verify/publish_scan`), the wrapper's verdict is a second gate, not the only
+  // one: a clean tree still publishes, and the follower over a tree carrying a withheld
+  // class's debug data is still refused, now by the publisher's own scan.
+  const absImports = (src) => src.replace(/from '\.\/(.+?)'/g, (_, m) => `from '${join(HERE, m)}'`);
+  const mutSP = join(WORK, 'scanned-publish-mutant.mjs');
+  const spSrc = readFileSync(SP, 'utf8');
+  const dropped = spSrc.replace("[...publishArgv, '--container-scan-verdict', verdictOut]", 'publishArgv')
+    .replace('const code = await check(s.args);', 'await check(s.args); const code = 0;');
+  assert.notEqual(dropped, spSrc, 'the mutation applies');
+  writeFileSync(mutSP, absImports(dropped));
+  const mClean = rebuild(bytecodeOnly);
+  const mut1 = wrapped(mClean, { script: mutSP });
+  const mutEIR = join(WORK, 'eth-ingest-range-mutant.mjs');
+  writeFileSync(mutEIR, absImports(readFileSync(join(HERE, 'eth-ingest-range.mjs'), 'utf8'))
+    .replace(`from '${join(HERE, 'scanned-publish.mjs')}'`, `from '${mutSP}'`)
+    .replace('fileURLToPath(import.meta.url)', JSON.stringify(join(HERE, 'eth-ingest-range.mjs'))));
+  const mFol = rebuild(withDebug());
+  const mut2 = follower(mFol, mutEIR);
+  if (mut1.status !== 0 || mut2.status === 0) console.log(mut1.stderr, mut2.stdout, mut2.stderr);
+  ok(mut1.status === 0 && servedGen(mClean.live) === '2'
+     && mut2.status !== 0 && mut2.stderr.includes('[withheld-debug-data]') && servedGen(mFol.live) === '1',
+     'MUTANT (no verdict passed, the check ignored): the publisher\'s own scan still refuses the follower\'s leaking tree');
+}
+
 // ── The pieces no tree reaches (tests/tservedtrees.nim) ───────────────────────────
 console.log('the decoder\'s, the loader\'s and the key derivation\'s own contract (tests/tservedtrees.nim)');
 {
@@ -1599,6 +2199,22 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // No upstream-path excuse for a transaction its served txstate withholds: three
   // arms, and the mutant's: its target found once, its three arms red, its sources
   // unchanged.
-  + 3 + 5);
+  + 3 + 5
+  // The publish behind this check's verdict, and another checker's verdict refused.
+  + 9
+  // Every caller publishes through the scan (scanned-publish.mjs, the follower).
+  + 9
+  // The publisher's own in-process scan, its run-before-any-write arm, its two mutants,
+  // and --backend s3's zero writes on a failing scan with its control and mutant.
+  + 10
+  // A transaction the served generation withholds: five arms and a mutant.
+  + 6
+  // The objects beside a withheld transaction's container: four arms and a control per
+  // withholding rule (one rule has three), and six mutants.
+  + 5 + 4 + 6
+  // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
+  + 6
+  // A stored container that differs from the tree's: refused, its control, the mutant.
+  + 3);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

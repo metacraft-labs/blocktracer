@@ -66,15 +66,17 @@ let toolsDir = currentSourcePath().parentDir.parentDir.parentDir / "tools" / "ch
 let testDigester* = nodeDebugDigester(toolsDir / "debug-digest.mjs")
   ## The debug digest tool production ingests run (`ingest-range.mjs` passes it).
 
+const BoundTarballVar = "BT_PROTOCOL_CONTRACTS_53_TGZ"
+  ## The bound release's tarball, and the only place it is read from: the flake's
+  ## fixed-output fetch of it, which `nix develop` exports under this name.
+
 proc boundReleaseTarball(r: AllowedRelease): string =
-  ## The bound release's tarball on this host, or "" (then the registry is asked).
-  result = getEnv("BT_PROTOCOL_CONTRACTS_53_TGZ")
-  if result.len > 0 and fileExists(result): return
-  result = ""
-  if r.version != "5.3.0-nightly.20260819": return
-  for kind, p in walkDir("/nix/store"):
-    if kind == pcFile and p.endsWith("-protocol-contracts-5.3.0-nightly.20260819.tgz"):
-      return p
+  ## The bound release's tarball from `BoundTarballVar`; "" for any other release, which
+  ## the rederiver then refuses (it never fetches). Raises, naming the variable, when it
+  ## is missing.
+  if r.name == "@aztec/protocol-contracts" and r.version == "5.3.0-nightly.20260819":
+    releaseTarballFromEnv(BoundTarballVar, r.name & "@" & r.version)
+  else: ""
 
 var rederived = initTable[string, Rederived]()
 
@@ -86,8 +88,7 @@ proc boundContract(contract: string): Rederived =
       version: "5.3.0-nightly.20260819", integrity: BoundIntegrity)
     let r = nodeRederiver(toolsDir / "rederive-class.mjs", boundReleaseTarball)(release, contract)
     doAssert r.ok, "the 5.3.0-nightly protocol contracts release could not be " &
-      "re-derived for " & contract & " (" & r.why & "): set BT_PROTOCOL_CONTRACTS_53_TGZ " &
-      "to its tarball or allow the registry fetch"
+      "re-derived for " & contract & " from $" & BoundTarballVar & " (" & r.why & ")"
     rederived[contract] = r
   rederived[contract]
 

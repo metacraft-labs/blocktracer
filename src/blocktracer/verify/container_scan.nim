@@ -43,10 +43,10 @@
 ## (`privatePathShape`, by the patterns of `tools/chain/private-path-patterns.json`
 ## the caller loaded). No class of values is excluded; the spec names none.
 ##
-## This module needs the pinned library on the Nim path, so it is compiled only by
-## the tools that run it (`tools/chain/check-served-trees.mjs` builds
-## `src/blocktracer_served_trees.nim` against it); nothing in the default build
-## imports it.
+## This module needs the pinned library on the Nim path, which `config.nims` puts
+## there from `$CT_TRACE_FORMAT_NIM_SRC` (the dev shells and the packages set it).
+## The served-tree check (`src/blocktracer_served_trees.nim`) and the publisher's
+## in-process scan (`verify/publish_scan`) import it.
 
 import std/[json, options, sets, strutils, tables]
 import results
@@ -58,18 +58,10 @@ import codetracer_trace_writer/[new_trace_reader, step_map_builder, call_stream,
   io_event_stream, full_document_json, cbor, value_stream, step_encoding, varint]
 
 import ../chain/source_display
-import ./[private_paths, upstream_paths]
-
-const ContainerScanVersion* = "container-scan/7"
-  ## Part of every cache key a caller derives from this module's verdict: a change
-  ## to what is decoded or how it is judged changes this, so no verdict reached by
-  ## an older rule is reused. `/2`: variable values are decoded and judged. `/3`:
-  ## every variable and call argument that is not a recorder register, the
-  ## variable-name and type tables, calls at an address that maps to no class,
-  ## and withheld function names in events are judged too. `/7`: `meta.dat`'s
-  ## strings and every member's stored bytes are matched against the private-path
-  ## patterns, and a path-table entry an upstream allow-list entry lists is marked
-  ## excusable rather than reported outright.
+import ../contract/container_encoding
+import ../publish/encoding
+import ./[checker_version, private_paths, upstream_paths]
+export ContainerScanVersion
 
 const MinRawStringLen* = 7
   ## The shortest printable run `rawStrings` keeps: `/root/x`, the shortest text
@@ -881,3 +873,17 @@ proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding]
     if uint64(i) notin usedTypes:
       result.add ScanFinding(member: "types", what: "the type table names '" & name &
         "', and no register or value of a shown class uses it")
+
+proc decodeStoredContainer*(stored, encoding: string): Result[ContainerFacts, string] =
+  ## A container as it is stored, under its manifest's `container.encoding`, decoded in
+  ## full (`decodeContainerFacts`). An encoding that cannot be read or undone is an
+  ## error, like any other container that does not decode.
+  let parsed = parseContainerEncoding(encoding)
+  if not parsed.ok: return err(parsed.why)
+  var raw = stored
+  if parsed.enc != ceIdentity:
+    let dec = decodeContainer(stored, parsed.enc)
+    if not dec.ok: return err(dec.why)
+    raw = dec.data
+  decodeContainerFacts(raw)
+

@@ -44,9 +44,20 @@
 import std/[algorithm, json, os, sequtils, strutils, tables]
 
 import ../publish/objectstore
-import ../publish/publisher
+import ../publish/publisher except publishTree
+from ../publish/publisher import nil
 import ./corpus
 import ./coverage
+import ./scan_attestation
+
+proc publishTree(store: ObjectStore, treeDir: string, opts: PublishOptions): seq[PublishResult] =
+  ## `publisher.publishTree` behind a container-scan verdict for the tree as the
+  ## drill materialised it. The drill's stores are scratch directories nothing serves
+  ## and it rehearses the publisher's mechanics, not what a container carries, so the
+  ## verdict is `scan_attestation`'s, written now, after any tampering a scenario did.
+  var o = opts
+  if o.containerScanVerdict.len == 0: o.containerScanVerdict = unscannedVerdictFor(treeDir)
+  publisher.publishTree(store, treeDir, o)
 
 type
   Finding* = object

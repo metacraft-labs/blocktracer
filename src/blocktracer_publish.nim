@@ -58,7 +58,9 @@
 
 import std/[os, parseopt, strutils, posix]
 import blocktracer/publish/objectstore
+import blocktracer/publish/chain_host
 import blocktracer/publish/publisher
+import blocktracer/verify/publish_scan
 
 # ── SIGTERM: release held leases, from a signal handler ─────────────────────
 #
@@ -121,11 +123,26 @@ proc usage() =
   --quiet                    no per-phase progress on stderr
   --drops FILE               the reviewed drops allow-list the deploy-time drop check
                              reads (default: the committed tools/chain/source-display-drops.json)
+  --container-scan-verdict FILE
+                             a container scan verdict for the generation(s) this publish
+                             switches to (tools/chain/check-served-trees.mjs --verdict-out),
+                             checked IN ADDITION to the scan this publisher always runs
+                             itself over every container it serves (SEC-962): a chain is
+                             switched only when both pass
+  The container scan reads only the committed private-path patterns and upstream
+  allow-list, compiled in and pinned by digest; --private-path-patterns and
+  --private-path-allowlist were removed and are refused (exit 2).
   --withdraw-unadmitted-unjudged
                              withdraw a served pointer of a class the tree does not judge
                              whose bundle the current list no longer admits. Off by
                              default: such a pointer is left in place and the deploy-time
                              check fails the publish on it"""
+
+proc removedScanInput(flag: string): string =
+  ## Why a removed scan-input option is refused (SEC-962).
+  "error: --" & flag & " was removed: the container scan reads only the committed " &
+    "tools/chain/private-path-patterns.json and private-path-allowlist.json, compiled " &
+    "into this build and pinned by digest; nothing on the command line replaces them"
 
 proc main() =
   var
@@ -162,6 +179,7 @@ proc main() =
     of "forget-sitemap-part": forgetPart = v
     of "reason": forgetReason = v
     of "drops": opts.dropsAllowList = v
+    of "container-scan-verdict": opts.containerScanVerdict = v
     of "overwrite-pages":
       for ln in readFile(v).splitLines():
         if ln.strip().len > 0: opts.overwritePages.add ln.strip()
@@ -170,7 +188,7 @@ proc main() =
                       "endpoint", "prefix", "chain", "c", "writer", "w",
                       "declared-globals", "base-generation", "overwrite-pages",
                       "parallelism", "transfer-concurrency", "forget-sitemap-part", "reason",
-                      "drops"]
+                      "drops", "container-scan-verdict"]
   var recoverOwn = false
   var p = initOptParser()
   for kind, key, val in p.getopt():
@@ -185,6 +203,11 @@ proc main() =
       of "pointer-cas": opts.pointerCas = true
       of "withdraw-unadmitted-unjudged": opts.withdrawUnadmittedUnjudged = true
       of "recover-own-lease": recoverOwn = true
+      of "private-path-patterns", "private-path-allowlist":
+        # REMOVED, AND REFUSED BY NAME rather than ignored as an unknown flag would be:
+        # a caller passing one expects it to take effect, and it never does.
+        stderr.writeLine removedScanInput(key)
+        quit 2
       of "quiet": opts.progress = false
       of "help", "h": usage(); return
       else:
@@ -199,6 +222,13 @@ proc main() =
   if forgetPart.len == 0 and (tree.len == 0 or not dirExists(tree)):
     stderr.writeLine "error: --tree must be an existing directory"
     usage(); quit 2
+
+  # CHAIN DATA IS PUBLISHED BY LINUX BUILDS ONLY (SEC-962): elsewhere the scan's and the
+  # re-derivation's inputs do not exist, so this refuses rather than publish without them.
+  when not chainDataHost:
+    if forgetPart.len == 0 and treeCarriesChainData(tree):
+      stderr.writeLine chainDataRefusal("blocktracer-publish")
+      quit ExitChainDataUnsupported
 
   var store: ObjectStore
   case backend
@@ -222,6 +252,10 @@ proc main() =
     except PublishError as e:
       stderr.writeLine "error: ", e.msg; quit 65
     quit 0
+
+  # THE CONTAINER SCAN, IN THIS PROCESS, BEFORE EVERY SWITCH (SEC-962). Unconditional:
+  # no flag turns it off, and a verdict only adds a check.
+  opts.containerScanner = publishContainerScanner(publishScanInputs())
 
   theStore = store
   leaseHeld = onHeld

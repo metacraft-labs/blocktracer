@@ -15,14 +15,45 @@
 ##   * §2.1 determinism incident — an input-addressed key present with different
 ##     bytes is reported and never silently overwritten.
 ##
+##   * SEC-962 the container-scan gate — a chain is switched only behind a passing
+##     container-scan verdict bound to the generation it switches to, to the bytes of
+##     every container it serves and to the patterns and allow-list it holds.
+##
 ## Each block also carries a MUTATION-BITE check: a deliberate perturbation that
 ## makes the very assertion above fail, proving the assertion is not vacuous.
+##
+## THE ONE STAND-IN: `publishTree` and `publishChain` below hand the publisher a
+## container-scan verdict written by `rehearse/scan_attestation` (PASS for the tree
+## as it is, no scan run). This suite is built without the pinned trace-format
+## library the scan decodes with, its stores are scratch directories, and every suite
+## except "the container scan" is about the publisher's delta, ordering, lease and
+## pointer mechanics, not what a container carries. "The container scan" suite calls
+## `publisher.publishTree` itself with the verdict each arm builds, and
+## `tools/chain/check-served-trees-selftest.mjs` runs the real scan over real
+## containers into the real publisher.
 
-import std/[unittest, os, strutils, sha1, sequtils, sets, json]
+import std/[unittest, os, strutils, sha1, sequtils, sets, json, algorithm]
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
 import ../src/blocktracer/publish/objectstore
-import ../src/blocktracer/publish/publisher
+import ../src/blocktracer/publish/publisher except publishTree, publishChain
+from ../src/blocktracer/publish/publisher import nil
+import ../src/blocktracer/rehearse/scan_attestation
+import ../src/blocktracer/verify/checker_version
+
+proc publishTree(store: ObjectStore, treeDir: string,
+                 opts = defaultOptions()): seq[PublishResult] =
+  ## `publisher.publishTree` behind the stand-in verdict (see the header).
+  var o = opts
+  if o.containerScanVerdict.len == 0: o.containerScanVerdict = unscannedVerdictFor(treeDir)
+  publisher.publishTree(store, treeDir, o)
+
+proc publishChain(store: ObjectStore, treeDir, chain: string,
+                  opts: PublishOptions): PublishResult =
+  ## `publisher.publishChain` behind the stand-in verdict (see the header).
+  var o = opts
+  if o.containerScanVerdict.len == 0: o.containerScanVerdict = unscannedVerdictFor(treeDir)
+  publisher.publishChain(store, treeDir, chain, o)
 
 # The synthetic demo tree's slug. It is no longer `aztec`: that slug is the Aztec
 # MAINNET's, served at blocktracer.org/aztec, and the fixture moved off it.
@@ -297,17 +328,25 @@ suite "M8 — determinism incident on input-addressed objects":
   let store = newLocalObjectStore(dest)
   discard publishTree(store, tree1, defaultOptions())
 
-  test "a stored trace container with different bytes is an incident, never overwritten":
+  test "a stored trace container with different bytes refuses the run, and is never overwritten":
+    # SEC-962: the stored copy is what the origin would serve, and the scan judged the
+    # tree's, so the run is refused before it writes anything (the incident is still
+    # never overwritten).
     let ct = findTraceCt(dest)
     check ct.len > 0
     writeFile(ct, "TAMPERED-BYTES-not-the-real-container")   # nondeterministic producer
-    let res = publishTree(store, tree1, defaultOptions())[0]
-    # The path exists (input-addressed identity matches) but the bytes differ.
-    check res.determinismIncidents.len >= 1
-    check res.determinismIncidents.anyIt(it.endsWith("/trace.ct"))
-    # NOT overwritten — the publisher refuses to serve whichever bytes arrived first.
+    var before: seq[(string, string)]
+    for p in walkDirRec(dest, relative = true): before.add (p, readFile(dest / p))
+    var said = ""
+    try: discard publishTree(store, tree1, defaultOptions())
+    except PublishError as e: said = e.msg
+    check "the origin already holds different bytes at this key" in said
+    check "/trace.ct" in said
+    var after: seq[(string, string)]
+    for p in walkDirRec(dest, relative = true): after.add (p, readFile(dest / p))
+    let unchanged = after == before
+    check unchanged
     check readFile(ct) == "TAMPERED-BYTES-not-the-real-container"
-    check not res.contentUploaded.anyIt(it.endsWith("/trace.ct"))
 
   test "MUTATION BITE: identical bytes are NOT an incident (skip, not alarm)":
     # Re-publish over a clean store: the same container bytes must skip silently.
@@ -392,9 +431,11 @@ suite "M8 — refresh: a corrected content object supersedes the published one":
       if p.endsWith("trace.ct"): writeFile(p, "TAMPERED-BY-A-NONDETERMINISTIC-RECORDER")
     var opts = defaultOptions()
     opts.refreshContent = true
-    let res = publishTree(store, tree1, opts)[0]
-    check res.determinismIncidents.anyIt(it.endsWith("/trace.ct"))
-    check not res.contentRefreshed.anyIt(it.endsWith("/trace.ct"))
+    var said = ""
+    try: discard publishTree(store, tree1, opts)
+    except PublishError as e: said = e.msg
+    # The run is refused before any write (SEC-962): the stored container is kept.
+    check "the origin already holds different bytes at this key" in said
     check readFile(ct) == published
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -2023,3 +2064,290 @@ suite "after the merge, cacheControlFor keeps BOTH rules":
     check cacheControlFor("sitemap/aztec/e0.xml") == sitemapCacheControl
     check "immutable" notin sitemapCacheControl
     check immutableCacheProblem("sitemap/aztec/e0.xml", cacheControlFor("sitemap/aztec/e0.xml")) == ""
+
+suite "SEC-962 — the container scan: no switch without a passing verdict for exactly this generation":
+  # Every arm calls `publisher.publishTree` itself (not the stand-in above) with the
+  # verdict it builds: `unscannedVerdictJson` gives the well-formed passing document
+  # for the tree as it is, and each arm changes the one thing it is about.
+  proc verdictFile(name: string, doc: JsonNode): string =
+    result = tmp(name) / "verdict.json"
+    writeFile(result, pretty(doc) & "\n")
+
+  proc attempt(tree, storeDir: string, opts: PublishOptions):
+      tuple[said: string, store: ObjectStore] =
+    let store = newLocalObjectStore(storeDir)
+    var o = opts
+    o.takeLease = false
+    try:
+      discard publisher.publishTree(store, tree, o)
+    except PublishError as e:
+      result.said = e.msg
+    result.store = store
+
+  proc withVerdict(path: string): PublishOptions =
+    result = defaultOptions()
+    result.containerScanVerdict = path
+
+  let tree = tmp("scan-tree")
+  genGen1(tree, seed)
+  var ctKeys: seq[string]
+  for p in walkDirRec(tree, relative = true):
+    if p.endsWith(".ct"): ctKeys.add p
+  let ct = (if ctKeys.len > 0: ctKeys[0] else: "")
+
+  test "vacuity: the generation serves a container, and names generation 1":
+    check ctKeys.len > 0
+    check parseJson(readFile(tree / "d" / DemoChain / "current.json")){"generation"}.getStr == "1"
+
+  proc failing(name, finding: string): tuple[said: string, store: ObjectStore] =
+    var doc = unscannedVerdictJson(tree)
+    doc["verdict"] = %"fail"
+    doc["findings"] = %*[finding]
+    attempt(tree, tmp(name & "-store"), withVerdict(verdictFile(name, doc)))
+
+  test "a container carrying a private-path value (the scan fails it): refused, not switched":
+    let finding = DemoChain & ": [private-path] " & ct &
+      ": values: a value text matches pattern home-directory"
+    let (said, store) = failing("scan-private", finding)
+    check "container scan has not passed for generation 1" in said
+    check finding in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a withheld class's debug data in a container (the scan fails it): refused, not switched":
+    let finding = DemoChain & ": [withheld-debug-data] " & ct &
+      ": paths: a source path of withheld class 0xab"
+    let (said, store) = failing("scan-withheld", finding)
+    check finding in said and "did not pass" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "an undecodable container (the scan fails it): refused, not switched":
+    let finding = DemoChain & ": [container] " & ct & ": container: undecodable: bad magic"
+    let (said, store) = failing("scan-undecodable", finding)
+    check finding in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a private-path value planted in a container AFTER the scan passed: refused, not switched":
+    let t = tmp("scan-planted-tree")
+    copyDir(tree, t)
+    let path = verdictFile("scan-planted", unscannedVerdictJson(t))
+    let f = open(t / ct, fmAppend)
+    f.write "/home/example-user/project/src/main.nr"
+    f.close()
+    let (said, store) = attempt(t, tmp("scan-planted-store"), withVerdict(path))
+    check ("container " & ct & " differs from the bytes the scan judged") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a container the scan did not judge: refused, not switched":
+    var doc = unscannedVerdictJson(tree)
+    doc["containers"].delete(ct)
+    let (said, store) = attempt(tree, tmp("scan-unjudged-store"),
+                                withVerdict(verdictFile("scan-unjudged", doc)))
+    check ("container " & ct & ", which this generation serves, was not judged") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a verdict for ANOTHER generation id: refused, not switched":
+    var doc = unscannedVerdictJson(tree)
+    doc["generations"][DemoChain] = %"0"
+    let (said, store) = attempt(tree, tmp("scan-othergen-store"),
+                                withVerdict(verdictFile("scan-othergen", doc)))
+    check "reached for generation 0 of chain 'demo', not generation 1" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a recent pass is not one: generation 1's verdict does not switch generation 2":
+    let storeDir = tmp("scan-recent-store")
+    let v1 = verdictFile("scan-recent-v1", unscannedVerdictJson(tree))
+    check attempt(tree, storeDir, withVerdict(v1)).said == ""
+    let tree2 = tmp("scan-recent-tree2")
+    genGen2(tree2, seed)
+    let (said, store) = attempt(tree2, storeDir, withVerdict(v1))
+    check "reached for generation 1 of chain 'demo', not generation 2" in said
+    check readSyncState(store, DemoChain).generation == "1"
+
+  test "a verdict that names no generation of this chain: refused":
+    var doc = unscannedVerdictJson(tree)
+    doc["generations"] = newJObject()
+    let (said, store) = attempt(tree, tmp("scan-nogen-store"),
+                                withVerdict(verdictFile("scan-nogen", doc)))
+    check "names no generation of chain 'demo'" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "MISSING INPUT: no verdict at all refuses, naming the flag":
+    let (said, store) = attempt(tree, tmp("scan-none-store"), withVerdict(""))
+    check "no container-scan verdict was given (--container-scan-verdict FILE" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "MISSING INPUT: an unreadable verdict file refuses, naming it":
+    let missing = tmp("scan-gone") / "verdict.json"
+    let (said, store) = attempt(tree, tmp("scan-gone-store"), withVerdict(missing))
+    check ("the container-scan verdict " & missing & " cannot be read") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "MISSING INPUT: a verdict reached without the patterns, or under other ones, refuses":
+    var none = unscannedVerdictJson(tree)
+    none.delete("privatePathPatternsSha256")
+    let a = attempt(tree, tmp("scan-patnone-store"), withVerdict(verdictFile("scan-patnone", none)))
+    check "states no private-path patterns" in a.said
+    check not readSyncState(a.store, DemoChain).present
+    var other = unscannedVerdictJson(tree)
+    other["privatePathAllowlistSha256"] = %repeat("0", 64)
+    let b = attempt(tree, tmp("scan-allowother-store"),
+                    withVerdict(verdictFile("scan-allowother", other)))
+    check ("reached under upstream allow-list sha256 " & repeat("0", 64)) in b.said
+    check not readSyncState(b.store, DemoChain).present
+
+  test "a verdict from another checker version is refused, naming both":
+    var doc = unscannedVerdictJson(tree)
+    let mine = doc["checkerVersion"].getStr
+    doc["checkerVersion"] = %mine.replace("served-trees/", "served-trees/0")
+    let (said, store) = attempt(tree, tmp("scan-otherchecker-store"),
+                                withVerdict(verdictFile("scan-otherchecker", doc)))
+    check ("the verdict was reached by checker '" & doc["checkerVersion"].getStr & "'") in said
+    check ("this publisher accepts only the checker it was built with ('" & mine & "')") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "CONTROL: a verdict names exactly the checker this publisher was built with":
+    let (patterns, allowlist) = committedScanInputsSha256()
+    let want = checkerVersionUnder(patterns, allowlist)
+    check unscannedVerdictJson(tree)["checkerVersion"].getStr == want
+    check want.startsWith(ServedTreesVersion & "+" & ContainerScanVersion & "+")
+    check want.endsWith("+patterns:" & patterns[0 ..< 16] & "+allow:" & allowlist[0 ..< 16])
+
+  test "a verdict stating pass beside a finding is refused":
+    var doc = unscannedVerdictJson(tree)
+    doc["findings"] = %*["something"]
+    let (said, store) = attempt(tree, tmp("scan-passfind-store"),
+                                withVerdict(verdictFile("scan-passfind", doc)))
+    check "states pass but does not state an empty `findings` list" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "CONTROL: a passing verdict for exactly this generation switches the chain":
+    let (said, store) = attempt(tree, tmp("scan-clean-store"),
+      withVerdict(verdictFile("scan-clean", unscannedVerdictJson(tree))))
+    check said == ""
+    check readSyncState(store, DemoChain).generation == "1"
+
+suite "SEC-962 — the container scan runs once per run, before anything is written":
+  # The run's scan (`publisher.assertRunScanned`) judges every key the run serves
+  # before the first lease, upload, pointer, registry merge or withdrawal. Each arm
+  # hands the publisher a FAILING verdict and shows the store is byte-identical
+  # afterwards, leases included. The one stand-in beside the header's: a scanner that
+  # records what it was asked and what the store held at that moment (`recording`),
+  # because the claim is about WHEN and OVER WHAT the publisher calls the scan, not
+  # about the scan's rules, which `tools/chain/check-served-trees-selftest.mjs`
+  # drives with the real scanner over real containers.
+  proc storeSnapshot(dir: string): seq[(string, string)] =
+    if not dirExists(dir): return
+    for p in walkDirRec(dir, relative = true):
+      result.add (p.replace('\\', '/'), readFile(dir / p))
+    result.sort()
+
+  proc seededStore(name: string): string =
+    ## A store holding one unrelated object, so "unchanged" is not "still empty".
+    result = tmp(name)
+    createDir result / "keep"
+    writeFile(result / "keep" / "me.json", "{\"kept\": true}\n")
+
+  proc failingVerdict(tree, name: string): string =
+    var doc = unscannedVerdictJson(tree)
+    doc["verdict"] = %"fail"
+    doc["findings"] = %*["a planted finding"]
+    result = tmp(name) / "verdict.json"
+    writeFile(result, pretty(doc) & "\n")
+
+  proc refusedUnchanged(tree, storeDir: string, opts: PublishOptions,
+                        one = ""): tuple[said: string, unchanged: bool] =
+    let before = storeSnapshot(storeDir)
+    let store = newLocalObjectStore(storeDir)
+    try:
+      if one.len > 0: discard publisher.publishChain(store, tree, one, opts)
+      else: discard publisher.publishTree(store, tree, opts)
+    except PublishError as e:
+      result.said = e.msg
+    result.unchanged = storeSnapshot(storeDir) == before
+
+  # A tree whose first chain (by name) switches nothing: `aaa` carries the demo
+  # chain's objects and no `current.json`, so its cycle settles every site-level
+  # object (`t/**` among them) before `demo`'s cycle reaches its switch.
+  let firstNoPtr = tmp("runscan-first-noptr")
+  genGen1(firstNoPtr, seed)
+  copyDir(firstNoPtr / "d" / DemoChain, firstNoPtr / "d" / "aaa")
+  removeFile(firstNoPtr / "d" / "aaa" / "current.json")
+  var allCt: seq[string]
+  for p in walkDirRec(firstNoPtr, relative = true):
+    if p.endsWith(".ct"): allCt.add p.replace('\\', '/')
+  allCt.sort()
+
+  test "vacuity: the tree serves containers, and `aaa` sorts first and switches nothing":
+    check allCt.len > 0
+    check not fileExists(firstNoPtr / "d" / "aaa" / "current.json")
+    check "aaa" < DemoChain
+
+  test "a first chain with no current.json: refused, and the store is unchanged, leases included":
+    var o = defaultOptions()           # takeLease: a lease would be a write too
+    o.containerScanVerdict = failingVerdict(firstNoPtr, "runscan-v1")
+    let (said, unchanged) = refusedUnchanged(firstNoPtr, seededStore("runscan-s1"), o)
+    check "container scan has not passed for chain 'aaa' (whose tree switches no generation), generation 1 of chain 'demo'" in said
+    check "a planted finding" in said
+    check unchanged
+
+  test "a run halted before the pointer: refused, and the store is unchanged":
+    let tree = tmp("runscan-halt-tree")
+    genGen1(tree, seed)
+    var o = defaultOptions()
+    o.haltBeforePointer = true
+    o.containerScanVerdict = failingVerdict(tree, "runscan-v2")
+    let (said, unchanged) = refusedUnchanged(tree, seededStore("runscan-s2"), o)
+    check "container scan has not passed for generation 1 of chain 'demo'" in said
+    check unchanged
+
+  test "a tree whose only chain switches nothing: refused, and the store is unchanged":
+    let tree = tmp("runscan-noptr-tree")
+    genGen1(tree, seed)
+    removeFile(tree / "d" / DemoChain / "current.json")
+    var o = defaultOptions()
+    o.containerScanVerdict = failingVerdict(tree, "runscan-v3")
+    let (said, unchanged) = refusedUnchanged(tree, seededStore("runscan-s3"), o)
+    check "container scan has not passed for chain 'demo' (whose tree switches no generation)" in said
+    check unchanged
+
+  test "the one-chain publishChain: refused before its cycle writes":
+    let tree = tmp("runscan-one-tree")
+    genGen1(tree, seed)
+    var o = defaultOptions()
+    o.haltBeforePointer = true
+    o.containerScanVerdict = failingVerdict(tree, "runscan-v4")
+    let (said, unchanged) = refusedUnchanged(tree, seededStore("runscan-s4"), o, one = DemoChain)
+    check "container scan has not passed for generation 1 of chain 'demo'" in said
+    check unchanged
+
+  test "the scanner is called once, over every container the run serves, before any write":
+    let storeDir = seededStore("runscan-s5")
+    let before = storeSnapshot(storeDir)
+    var calls = 0
+    var asked: seq[string]
+    var storeAtCall: seq[(string, string)]
+    let recording: ContainerScanner = proc (s: ObjectStore, t: string,
+                                            keys: seq[string]): seq[string] =
+      inc calls
+      asked = keys
+      storeAtCall = storeSnapshot(storeDir)
+    var o = defaultOptions()
+    o.containerScanner = recording
+    discard publisher.publishTree(newLocalObjectStore(storeDir), firstNoPtr, o)
+    check calls == 1
+    # Every key the run serves; its containers are every container of the tree.
+    let sameKeys = asked.filterIt(it.endsWith(".ct")).sorted == allCt and
+      asked.anyIt(it.startsWith("t/") and it.endsWith("/manifest.json"))
+    check sameKeys
+    let untouched = storeAtCall == before
+    check untouched
+    check readSyncState(newLocalObjectStore(storeDir), DemoChain).generation == "1"
+
+  test "CONTROL: a passing verdict publishes the same tree, and the store changes":
+    let storeDir = seededStore("runscan-s6")
+    let before = storeSnapshot(storeDir)
+    var o = defaultOptions()
+    o.containerScanVerdict = unscannedVerdictFor(firstNoPtr)
+    discard publisher.publishTree(newLocalObjectStore(storeDir), firstNoPtr, o)
+    check storeSnapshot(storeDir) != before
+    check readSyncState(newLocalObjectStore(storeDir), DemoChain).generation == "1"
