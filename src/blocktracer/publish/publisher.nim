@@ -349,9 +349,8 @@ proc releaseLease*(store: ObjectStore, chain, writer: string) =
 #         oneshot with itself;
 #   dead  the holder's boot id is not this boot, or its pid is not alive.
 #
-# Writer ids that do not parse are never "own"; that includes an id whose boot
-# field is empty. Another writer's lease is never deleted by anything in this
-# module.
+# Writer ids that do not parse are never "own". Another writer's lease is never
+# deleted by anything in this module.
 #
 # A boot id this process cannot read (a unit with `ProcSubset=pid`, a restricted
 # /proc) is UNKNOWN, never stale: an unknown boot never makes a lease dead. The
@@ -363,22 +362,34 @@ proc releaseLease*(store: ObjectStore, chain, writer: string) =
 # whatever its pid says. A holder that records a DIFFERENT boot cannot be judged
 # without reading this boot, so it is treated as live and the refusal is named
 # `boot-id-unknown`.
+#
+# A boot field that is EMPTY, in the lease or in this writer's own id, is unknown
+# in the same way: it is what an id built from an unreadable boot id carries.
+# When the unit and host match, such a lease is never dead and never deleted,
+# and the refusal is named `boot-id-unknown` too; with any other unit or host
+# it stays `not-own`.
 
 type WriterId* = object
   unit*, machine*, boot*: string
   pid*: int
 
-proc parseWriterId*(s: string): tuple[id: WriterId, ok: bool] =
-  ## `<unit>@<machine-id>:<boot-id>:<pid>[:<nonce>]`.
+proc parseWriterIdFields(s: string, allowEmptyBoot: bool):
+                        tuple[id: WriterId, ok: bool] =
   let w = s.strip()
   let at = w.rfind('@')
   if at <= 0: return
   let f = w[at + 1 .. ^1].split(':')
-  if f.len < 3 or f[0].len == 0 or f[1].len == 0: return
+  if f.len < 3 or f[0].len == 0: return
+  if f[1].len == 0 and not allowEmptyBoot: return
   var pid = 0
   try: pid = parseInt(f[2]) except ValueError: return
   if pid <= 0: return
   (WriterId(unit: w[0 ..< at], machine: f[0], boot: f[1], pid: pid), true)
+
+proc parseWriterId*(s: string): tuple[id: WriterId, ok: bool] =
+  ## `<unit>@<machine-id>:<boot-id>:<pid>[:<nonce>]`. Every field but the nonce
+  ## must be present; an empty boot id does not parse.
+  parseWriterIdFields(s, allowEmptyBoot = false)
 
 type LeaseVerdict* = enum
   ## Why a writer may, or may not, delete a lease. The string values are the
@@ -386,18 +397,24 @@ type LeaseVerdict* = enum
   lvAbsent = "absent"               ## no lease to recover
   lvNotOwn = "not-own"              ## another unit's, another host's, or unparseable
   lvLive = "live"                   ## own, and its process may still be running
-  lvBootUnknown = "boot-id-unknown" ## own, recorded under another boot, and this
-                                    ## boot cannot be read: treated as live
+  lvBootUnknown = "boot-id-unknown" ## own unit and host, but a boot id it would
+                                    ## take is unknown: this boot cannot be read
+                                    ## and the lease records another, or the
+                                    ## lease or this writer's id records an
+                                    ## empty one. Treated as live
   lvDead = "dead"                   ## own, and provably dead
 
 proc ownLeaseVerdict*(holder, mine: string, currentBoot: Option[string],
                       pidAlive: proc (pid: int): bool): LeaseVerdict =
   ## Pure: judge `holder` (a lease body) against `mine` (this writer's id).
   ## `currentBoot` is `none` when this process cannot read its boot id.
-  let (h, hok) = parseWriterId(holder)
-  let (m, mok) = parseWriterId(mine)
+  # Parsed allowing an empty boot field, so that a lease of this unit and host
+  # whose boot is unknown is named as such rather than as another writer's.
+  let (h, hok) = parseWriterIdFields(holder, allowEmptyBoot = true)
+  let (m, mok) = parseWriterIdFields(mine, allowEmptyBoot = true)
   if not (hok and mok): return lvNotOwn
   if h.unit != m.unit or h.machine != m.machine: return lvNotOwn
+  if h.boot.len == 0 or m.boot.len == 0: return lvBootUnknown
   if currentBoot.isSome:
     if h.boot != currentBoot.get: return lvDead
   elif h.boot != m.boot:

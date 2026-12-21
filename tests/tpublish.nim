@@ -910,11 +910,31 @@ suite "§2.5 — a writer may recover only its OWN, provably dead lease":
     check not ownDeadLease("blocktracer-ingest-aztec@m2:bootOLD:1:n", me, bootA, alive)
     check not ownDeadLease("publisher-1234", me, bootA, alive)
     check not ownDeadLease("ci-run-77", me, bootA, alive)
-  test "a lease recording an empty boot id is never own":
+  test "an empty boot id, in the lease or in --writer, is unknown: kept and named":
+    # An id built from an unreadable boot id carries an empty boot field.
     check not parseWriterId("blocktracer-ingest-aztec@m1::300:n0").ok
+    let meNoBoot = "blocktracer-ingest-aztec@m1::100:n1"
     for cb in [bootA, unknown]:
-      check ownLeaseVerdict("blocktracer-ingest-aztec@m1::300:n0", me, cb, alive) == lvNotOwn
-      check ownLeaseVerdict("blocktracer-ingest-aztec@m1::200:n0", me, cb, alive) == lvNotOwn
+      # empty boot in the lease, pid dead or alive
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m1::300:n0", me, cb, alive) == lvBootUnknown
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m1::200:n0", me, cb, alive) == lvBootUnknown
+      # empty boot in this writer's own id, against an old, current or empty boot
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m1:bootOLD:300:n0", meNoBoot, cb, alive) == lvBootUnknown
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m1:bootA:300:n0", meNoBoot, cb, alive) == lvBootUnknown
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m1::300:n0", meNoBoot, cb, alive) == lvBootUnknown
+      # another unit or host stays not-own, empty boot or not
+      check ownLeaseVerdict("blocktracer-ingest-aztec-testnet@m1::300:n0", me, cb, alive) == lvNotOwn
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m2::300:n0", me, cb, alive) == lvNotOwn
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m2:bootOLD:300:n0", meNoBoot, cb, alive) == lvNotOwn
+      # and the lease is never deleted, with the reason named
+      for (holder, mine) in [("blocktracer-ingest-aztec@m1::300:n0", me),
+                             ("blocktracer-ingest-aztec@m1:bootOLD:300:n0", meNoBoot)]:
+        let store = newLocalObjectStore(tmp("recover-empty-boot"))
+        check store.putIfAbsent(leaseKey("aztec"), holder & "\n")
+        let r = tryRecoverOwnLease(store, "aztec", mine, cb, alive)
+        check not r.recovered
+        check $r.reason == "boot-id-unknown"
+        check store.exists(leaseKey("aztec"))
   test "recoverOwnLease deletes its own dead lease and leaves CI's alone":
     let store = newLocalObjectStore(tmp("recover-store"))
     check store.putIfAbsent(leaseKey("aztec"), "blocktracer-ingest-aztec@m1:bootOLD:7:n\n")

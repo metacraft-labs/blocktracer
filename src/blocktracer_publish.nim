@@ -226,8 +226,8 @@ proc main() =
         echo "recovered own dead lease ", leaseKey(name)
       elif reason == lvBootUnknown:
         stderr.writeLine "lease ", leaseKey(name), " not recovered: ", $reason,
-          " (this process cannot read its boot id, and the lease records another",
-          " boot; it is treated as live)"
+          " (the boot id is unknown: unreadable here, or empty in the lease or",
+          " in --writer; it is treated as live)"
 
   var incidents = 0
   try:
