@@ -147,7 +147,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdir
          linkSync, copyFileSync } from 'node:fs';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { scannedPublishArgv } from './scanned-publish.mjs';
-import { defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
+import { binDigestFields, defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
   publishableProvenance } from './lib/node-trust.mjs';
@@ -437,9 +437,6 @@ function codeVersion() {
     const r = spawnSync('git', a, { cwd: process.cwd(), encoding: 'utf8' });
     return r.status === 0 ? r.stdout.trim() : '';
   };
-  const digest = (p) => {
-    try { return sha(readFileSync(p)).slice(0, 16); } catch { return ''; }
-  };
   const resolveBin = (b) => {
     if (b.includes('/')) return resolve(b);
     const r = spawnSync('command', ['-v', b], { shell: true, encoding: 'utf8' });
@@ -448,8 +445,10 @@ function codeVersion() {
   return {
     commit: git(['rev-parse', 'HEAD']),
     dirty: git(['status', '--porcelain']).length > 0,
-    ingestBinDigest: digest(resolveBin(ingestBin)),
-    publishBinDigest: digest(resolveBin(publishBin)),
+    // A binary that cannot be read is recorded as absent (`null` and `…Missing: true`),
+    // never as the digest '' (lib/publish-bin.mjs `binDigestFields`).
+    ...binDigestFields('ingestBin', resolveBin(ingestBin)),
+    ...binDigestFields('publishBin', resolveBin(publishBin)),
   };
 }
 
