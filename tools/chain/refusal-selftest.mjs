@@ -1810,6 +1810,9 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     ['follow-to-tip-raced-selftest.mjs', 'tools/chain/follow-to-tip-raced-selftest.mjs'],
     ['frozen-bundles-selftest.mjs', 'tools/chain/frozen-bundles-selftest.mjs'],
     ['release-rederive-selftest.mjs', 'tools/chain/release-rederive-selftest.mjs'],
+    // The scratch attestation's guard compiles every production entry point with the
+    // trace-format library on the path, so it needs the dev shell too.
+    ['scratch-attestation-guard-selftest.mjs', 'tools/chain/scratch-attestation-guard-selftest.mjs'],
   ];
   const terms = [];
   for (const [file, re] of declared) {

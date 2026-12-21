@@ -77,7 +77,7 @@ proc usage() =
 
   --rederive-releases reads each release from a pinned-release set instead of the
   registry: a directory holding, per release, `release.tgz` and the `pin.json` that
-  names it (the capture runtime's pinned-release-fetches, AZTEC_PINNED_RELEASE_FETCHES).
+  names it (the set the capture runtime is packaged with, which its wrapper exports).
   A release the set does not hold is not re-derived, and its class is withdrawn.
 
   --debug-digest-tool recomputes, by the shared digest rule, the debug digest of every
