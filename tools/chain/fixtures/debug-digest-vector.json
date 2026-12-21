@@ -20,16 +20,16 @@
       "debugSymbols": {
         "public_dispatch": "JdBBTsMwEIXhq1izRqpfWtokV2FQ5cQOVESEklgI2ko5Rnfdtgv27LlJxQE4As5j89mKNb+U2YkPVXxYb56brpfybicfYXBSikZrQ2G+L+bn69NoXITMm9/TcUx3n899MlgrN+Lal8dpoB7achqyloJmdE4X9JYu6YrmtKCOVrSmngbaTIJ9sA/2wT7YB/tgH+yDfbAP9sE+2Af7YB/sr5r0U1uVJ9XwPvtfw7QP2cZuCF7FqFauTs9GZ33Xbnzs00Tbc2mZzfI9jyJ9fHVvaz5cx/P+Ol7kcH/4Aw=="
       },
-      "decodedText": "{\"debug_infos\":[{\"zeta\":\"\\u00e9 é 中 \\u4e2d 😀 \\ud83d\\ude00\",\"alpha\":\"ctl:\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\",\"q\\\"k\\\\ey/\\u00e9\":\"\\\"quoted\\\" \\\\back\\\\ \\/solidus\",\"ls\":\"\\u2028|\\u2029\",\"raw_ls\":\" | \"}]}",
+      "decodedText": "{\"debug_infos\":[{\"zeta\":\"\\u00e9 é 中 \\u4e2d 😀 \\ud83d\\ude00\",\"alpha\":\"ctl:\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\",\"q\\\"k\\\\ey/\\u00e9\":\"\\\"quoted\\\" \\\\back\\\\ \\/solidus\",\"ls\":\"\\u2028|\\u2029\",\"raw_ls\":\"\u2028|\u2029\"}]}",
       "fileMap": {
         "0": {
           "path": "C:\\dir\\\"q\".nr",
-          "source": "é😀\u0000\u001f ",
+          "source": "é😀\u0000\u001f\u2028",
           "function_locations": []
         }
       },
       "expected": {
-        "preimage": "{\"debugInfo\":{\"zeta\":\"é é 中 中 😀 😀\",\"alpha\":\"ctl:\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\",\"q\\\"k\\\\ey/é\":\"\\\"quoted\\\" \\\\back\\\\ /solidus\",\"ls\":\" | \",\"raw_ls\":\" | \"},\"files\":[[0,\"C:\\\\dir\\\\\\\"q\\\".nr\",\"é😀\\u0000\\u001f \",[]]]}",
+        "preimage": "{\"debugInfo\":{\"zeta\":\"é é 中 中 😀 😀\",\"alpha\":\"ctl:\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\",\"q\\\"k\\\\ey/é\":\"\\\"quoted\\\" \\\\back\\\\ /solidus\",\"ls\":\"\u2028|\u2029\",\"raw_ls\":\"\u2028|\u2029\"},\"files\":[[0,\"C:\\\\dir\\\\\\\"q\\\".nr\",\"é😀\\u0000\\u001f\u2028\",[]]]}",
         "preimageUtf8Length": 376,
         "preimageSha256": "1a396eb459d2cc77f620354391ec2c2d3bc42050961bd18f5b04fbd91499354e",
         "debugDigest": "1a396eb459d2cc77f620354391ec2c2d3bc42050961bd18f5b04fbd91499354e"

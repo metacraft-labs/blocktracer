@@ -83,7 +83,7 @@ import { artifactEntryOf, bindingFieldsOf, bundlesOf, debugInfoOf, resolvedField
 // The executed class of each address, never the current one (Source-Resolution §4.4).
 import { executedClassIdFor, classAnswerIsTheClass, executedClassDoubt } from './lib/executed-class.mjs';
 import { runtimeCommitAt } from './lib/runtime-commit.mjs';
-import { recomputeClasses, unitRecomputer, RecomputeFailed } from './lib/recompute-client.mjs';
+import { recomputeClasses, socketRecomputer, recomputedClassProblem, RecomputeFailed } from './lib/recompute-client.mjs';
 
 const argv = process.argv.slice(2);
 // --endpoint <chain>=<url>, repeatable: the node to re-ask for each chain (§4.9: a snapshot no
@@ -117,20 +117,34 @@ const asJson = argv.includes('--json');
 const asWrite = argv.includes('--write');
 const die = (m) => { console.error(`resolve-frozen-artifacts: ${m}`); process.exit(2); };
 
-// --recompute-unit <name.service> --recompute-dir <dir>: THE CLASS RECOMPUTATION, for a class the
-// node no longer serves (Source-Resolution §4.4, "where the class comes from"). The class is asked
-// of the oneshot unit that runs the runtime's release recomputer with fixed arguments
-// (`lib/recompute-client.mjs`); this process never starts it itself. Both or neither: without
-// them a class the node does not serve stays unanswered, as before, and its transaction is written
-// `artifacts: null`.
-const recomputeUnit = arg('recompute-unit');
-const recomputeDir = arg('recompute-dir');
-if ((recomputeUnit === undefined) !== (recomputeDir === undefined)) {
-  die('--recompute-unit and --recompute-dir go together: the unit reads its requests from, and '
-    + 'writes its answers to, that directory');
+// --recompute-socket <path>: THE CLASS RECOMPUTATION, for a class the node no longer serves
+// (Source-Resolution §4.4, "where the class comes from"). The class is asked of the recomputation
+// unit over its socket (`lib/recompute-client.mjs`, `socketRecomputer`); the unit runs the
+// runtime's release recomputer with fixed arguments, and this process never starts it itself.
+// Without the option a class the node does not serve stays unanswered, as before, and its
+// transaction is written `artifacts: null`: until a host runs the unit, such a class is withheld.
+for (const retired of ['recompute-unit', 'recompute-dir']) {
+  if (argv.includes(`--${retired}`)) {
+    die(`--${retired} is retired: the recomputation unit is reached over its socket, `
+      + '--recompute-socket <path>, and no file is shared with it');
+  }
 }
-const recomputer = recomputeUnit === undefined ? null
-  : unitRecomputer({ unit: recomputeUnit, dir: recomputeDir });
+// The option is parsed strictly: a path missing, given as `--recompute-socket=<path>`, or given
+// twice is refused, because the generic parser would read each of those as "no recomputer", and a
+// run meant to recompute would then quietly withhold every class it was meant to answer.
+if (argv.some((a) => a.startsWith('--recompute-socket='))) {
+  die('--recompute-socket takes its path as the next argument; the `=` form is not read');
+}
+if (argv.filter((a) => a === '--recompute-socket').length > 1) die('--recompute-socket is given more than once');
+{
+  const i = argv.indexOf('--recompute-socket');
+  if (i >= 0 && (argv[i + 1] === undefined || argv[i + 1].startsWith('--'))) {
+    die('--recompute-socket needs a socket path');
+  }
+}
+const recomputeSocket = arg('recompute-socket');
+const recomputer = recomputeSocket === undefined ? null
+  : socketRecomputer({ socketPath: recomputeSocket });
 /** executed class id -> the unit's answer, so each class is recomputed once per run. */
 const recomputed = new Map();
 async function recomputedClass(classId) {
@@ -339,8 +353,18 @@ for (const dir of snapshotDirs) {
                         + `pinned artifact was refused: ${got.refused}` });
           continue;
         }
-        // The client checked that the recomputed id IS the executed id, so the node-answer check
-        // below (which reads the node's registration block) does not apply to it.
+        // THE CLASS-ID COMMITMENT, before the class is used at all: the id is derived from the
+        // answer's own parts with this runtime's functions and must be the executed id, so an
+        // answer cannot pair that id with an artifact of its choosing. (The node-answer check
+        // below reads the node's registration block, which a recomputed class has none of.)
+        const problem = await recomputedClassProblem(classId, got, verifier);
+        if (problem !== null) {
+          rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
+                      executedClassFrom: executed.from,
+                      note: 'the node serves no class for this instance, and the recomputed class was '
+                        + `refused: ${problem}` });
+          continue;
+        }
         cc = got.contractClass;
         classSource = got.classSource;
       }
