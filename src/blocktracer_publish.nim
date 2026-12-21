@@ -121,6 +121,14 @@ proc usage() =
   --quiet                    no per-phase progress on stderr
   --drops FILE               the reviewed drops allow-list the deploy-time drop check
                              reads (default: the committed tools/chain/source-display-drops.json)
+  --container-scan-verdict FILE
+                             the container scan's verdict for the generation(s) this
+                             publish switches to (tools/chain/check-served-trees.mjs
+                             --verdict-out). Without a passing verdict for exactly that
+                             generation, over the containers it serves, no chain is switched
+  --private-path-patterns FILE, --private-path-allowlist FILE
+                             the patterns and upstream allow-list that verdict must have
+                             been reached under (default: the committed files)
   --withdraw-unadmitted-unjudged
                              withdraw a served pointer of a class the tree does not judge
                              whose bundle the current list no longer admits. Off by
@@ -162,6 +170,9 @@ proc main() =
     of "forget-sitemap-part": forgetPart = v
     of "reason": forgetReason = v
     of "drops": opts.dropsAllowList = v
+    of "container-scan-verdict": opts.containerScanVerdict = v
+    of "private-path-patterns": opts.privatePathPatterns = v
+    of "private-path-allowlist": opts.privatePathAllowlist = v
     of "overwrite-pages":
       for ln in readFile(v).splitLines():
         if ln.strip().len > 0: opts.overwritePages.add ln.strip()
@@ -170,7 +181,8 @@ proc main() =
                       "endpoint", "prefix", "chain", "c", "writer", "w",
                       "declared-globals", "base-generation", "overwrite-pages",
                       "parallelism", "transfer-concurrency", "forget-sitemap-part", "reason",
-                      "drops"]
+                      "drops", "container-scan-verdict", "private-path-patterns",
+                      "private-path-allowlist"]
   var recoverOwn = false
   var p = initOptParser()
   for kind, key, val in p.getopt():

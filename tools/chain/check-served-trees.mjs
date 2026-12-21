@@ -11,6 +11,7 @@
 //   node tools/chain/check-served-trees.mjs --site DIR --origin URL|DIR \
 //        --pointer-targets DIR [--cache DIR] [--drops FILE] [--helper BIN]
 //        [--private-path-patterns FILE] [--private-path-allowlist FILE]
+//        [--verdict-out FILE]
 //   node tools/chain/check-served-trees.mjs --origin URL|DIR --chain C \
 //        --generation G --upload-tree DIR --pointer-targets DIR …
 //
@@ -70,16 +71,30 @@
 //     debug data in its own containers, call trace or listing, and no refused
 //     class's pointer naming a bundle.
 //
+// THE VERDICT THE PUBLISH IS BOUND TO (`--verdict-out FILE`). Static-Site-Architecture
+// §2.1a, "The publish runs the container scan itself": `blocktracer-publish` switches a
+// chain only behind a passing scan verdict for exactly the generation it switches to
+// (`--container-scan-verdict FILE`, `publisher.containerScanVerdictFindings`). This
+// check writes that document when it completes, whether it passed or not:
+// `{format, verdict: "pass"|"fail", findings, checkerVersion,
+// privatePathPatternsSha256, privatePathAllowlistSha256, generations: {chain: gen},
+// containers: {key: "sha256:…"}}` — the generation each checked chain will serve, and
+// the digest of every container the scan judged. A refused run (exit 2) writes none,
+// and a file already at that path is removed first, so a stale verdict never survives
+// a run that could not judge.
+//
 // Exit 0 when every check passes, 1 on a finding, 2 on a usage error, a refused
 // `--pointer-targets`, a refused pattern file or a refused allow-list.
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const SOURCE_DECISION_RULE = 'class-decision@1';
+/** The verdict document's format, `publisher.ContainerScanVerdictFormat`. */
+export const CONTAINER_SCAN_VERDICT_FORMAT = 'blocktracer/container-scan-verdict@1';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..', '..');
 
@@ -282,6 +297,7 @@ function parseArgs(argv) {
       case '--private-path-patterns': o.patterns = take(i); i++; break;
       case '--private-path-allowlist': o.allowlist = take(i); i++; break;
       case '--timeout-ms': o.timeoutMs = Number(take(i)); i++; break;
+      case '--verdict-out': o.verdictOut = take(i); i++; break;
       default: throw new Error(`unknown argument ${a}`);
     }
   }
@@ -301,8 +317,11 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
     console.error(`check-served-trees: ${e.message}`);
     return 2;
   }
+  // A verdict left at the path by an earlier run must not outlive this one.
+  if (o.verdictOut) rmSync(o.verdictOut, { force: true });
   const findings = [];
   const fail = (chain, what) => findings.push(`${chain ? `${chain}: ` : ''}${what}`);
+  const generations = {};
   const reg = siteRegistry(o.site);
   const registered = reg && reg.chains && typeof reg.chains === 'object' ? Object.keys(reg.chains).sort() : null;
   if (!registered) fail('', `the upload carries no readable registry/chains.v*.json, so the client's chains are unknown`);
@@ -320,6 +339,7 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
   for (const chain of chains) {
     const r = await servedGenerationFindings({ chain, site: o.site, read, generation: o.generation ?? null });
     for (const f of r.findings) fail(chain, f);
+    if (r.generation) generations[chain] = r.generation;
     console.error(`check-served-trees: ${chain}: serves generation ${r.generation ?? '(none)'}`
       + `${r.rebuilt ? ', rebuilt by this upload' : ''}`);
   }
@@ -330,6 +350,7 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
     fail('', `the tree check cannot run: ${e.message}`);
   }
   let stats = null;
+  let judged = null;
   if (helper && chains.length) {
     const args = ['--site', o.site, '--cache', join(cacheDir, 'verdicts'), '--drops', drops,
       '--private-path-patterns', o.patterns ?? join(HERE, 'private-path-patterns.json'),
@@ -352,6 +373,7 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
       for (const f of out.findings) fail(f.chain, `[${f.check}] ${f.object}: ${f.what}`);
       if (r.status === 1 && out.findings.length === 0) fail('', 'the tree check failed and named no finding');
       stats = out.stats;
+      judged = out;
     }
   }
   if (stats) {
@@ -359,6 +381,26 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
       + `(${stats.scanned} decoded, ${stats.cacheHits} from cache), ${stats.containerBytes} container bytes, `
       + `${Math.round(stats.scanMicros / 1000)} ms decoding, ${stats.excused ?? 0} upstream path finding(s) excused, `
       + `peak ${stats.peakRssKiB} KiB, checker ${stats.checkerVersion}`);
+  }
+  if (o.verdictOut) {
+    const verdict = {
+      format: CONTAINER_SCAN_VERDICT_FORMAT,
+      verdict: findings.length === 0 ? 'pass' : 'fail',
+      findings,
+      checkerVersion: stats?.checkerVersion ?? '',
+      privatePathPatternsSha256: judged?.privatePathPatternsSha256 ?? '',
+      privatePathAllowlistSha256: judged?.privatePathAllowlistSha256 ?? '',
+      generations,
+      containers: judged?.servedContainers ?? {},
+    };
+    const tmp = `${o.verdictOut}.tmp.${process.pid}`;
+    try {
+      writeFileSync(tmp, `${JSON.stringify(verdict, null, 1)}\n`);
+      renameSync(tmp, o.verdictOut);
+    } catch (e) {
+      console.error(`check-served-trees: the verdict cannot be written to ${o.verdictOut}: ${e.message}`);
+      return 1;
+    }
   }
   if (findings.length) {
     console.error(`check-served-trees: FAIL, ${findings.length} finding(s):`);

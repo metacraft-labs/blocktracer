@@ -1435,6 +1435,90 @@ arms: ['a listed path outside sources'] }, F_ARMS);
 await mutantLoses({ name: 'the current decision not consulted for the facts', edits: [[HS, '    if a.admitted: return ""', '    if true: return ""']],
   arms: ['a listed path in the pinned class\'s sources while the decision withholds it'] }, F_ARMS);
 
+// ── The publish runs behind this check's verdict (Static-Site-Architecture §2.1a) ──
+// The real scan, over containers the pinned writer wrote, into the real publisher
+// (`blocktracer-publish`, built from this checkout): a site that rebuilds generation 2
+// over a served generation 1 is checked with `--verdict-out`, and the publisher is run
+// with that verdict against the live copy as its store. Only a passing verdict for
+// exactly the generation the site makes current switches the chain.
+console.log('the publish switches only behind this check\'s verdict for exactly its generation (SEC-962)');
+{
+  const pubBin = join(WORK, 'blocktracer-publish');
+  {
+    const r = spawnSync('nim', ['c', '--hints:off', '--warnings:off', `--nimcache:${join(WORK, 'nimcache-publish')}`,
+      `-o:${pubBin}`, join(REPO, 'src', 'blocktracer_publish.nim')], { cwd: REPO, encoding: 'utf8', maxBuffer: 1 << 26 });
+    if (r.status !== 0) console.log(r.stdout, r.stderr);
+    assert.equal(r.status, 0, 'the publisher builds');
+  }
+  // Generation 1 served (no container); the site rebuilds the chain as `gen` and
+  // carries the trace whose container is `spec`.
+  const rebuild = (spec, gen = '2') => scenario((t) => {
+    generation(t.origin, '1');
+    generation(t.live, '1');
+    txObject(t.live);
+    withdraw(t.live);
+    generation(t.site, gen);
+    trace(t.site, spec);
+  });
+  const servedGen = (live) => JSON.parse(readFileSync(join(live, `d/${CHAIN}/current.json`), 'utf8')).generation;
+  const publish = (t, verdict) => spawnSync(pubBin, ['--tree', t.site, '--backend', 'local', '--dest', t.live,
+    '--chain', CHAIN, '--no-lease', '--quiet', '--container-scan-verdict', verdict], { encoding: 'utf8' });
+  let vN = 0;
+  const checked = async (t, extra = []) => {
+    const verdict = join(WORK, `verdict-${vN++}.json`);
+    const r = await run(t, ['--verdict-out', verdict, ...extra]);
+    return { r, verdict };
+  };
+
+  const clean = rebuild(bytecodeOnly);
+  const c = await checked(clean);
+  const doc = JSON.parse(readFileSync(c.verdict, 'utf8'));
+  const ctKey = `${TRACE}/trace.ct`;
+  ok(c.r.code === 0 && doc.verdict === 'pass' && doc.findings.length === 0 && doc.generations[CHAIN] === '2',
+     'CONTROL: the check passes a clean rebuilt generation and its verdict names generation 2');
+  ok(doc.containers[ctKey] === `sha256:${createHash('sha256').update(readFileSync(join(clean.site, ctKey))).digest('hex')}`
+     && doc.privatePathPatternsSha256 === createHash('sha256').update(readFileSync(PATTERNS)).digest('hex')
+     && doc.privatePathAllowlistSha256 === createHash('sha256').update(readFileSync(ALLOWLIST)).digest('hex')
+     && doc.checkerVersion.startsWith('served-trees/'),
+     'the verdict binds the bytes of the container it judged, the patterns and the allow-list');
+  const p = publish(clean, c.verdict);
+  if (p.status !== 0) console.log(p.stdout, p.stderr);
+  ok(p.status === 0 && servedGen(clean.live) === '2',
+     'CONTROL: the publisher switches the chain behind that verdict');
+
+  const PRIVATE = '/home/example-user/project/src/x.nr';
+  for (const [what, spec, needle] of [
+    ['a private-path value in a served container', { ...bytecodeOnly,
+      body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values: [{ name: 'opcode', value: { string: PRIVATE } }] } : b)) },
+    '[private-path]'],
+    ['a withheld class\'s debug data in a served container', withDebug(), '[withheld-debug-data]'],
+    ['an undecodable served container', { ...withDebug(), truncate: 300 }, 'undecodable'],
+  ]) {
+    const t = rebuild(spec);
+    const v = await checked(t);
+    const said = publish(t, v.verdict);
+    ok(failsWith(v.r, needle) && JSON.parse(readFileSync(v.verdict, 'utf8')).verdict === 'fail'
+       && said.status !== 0 && said.stderr.includes('the container scan has not passed for generation 2')
+       && said.stderr.includes(needle) && servedGen(t.live) === '1',
+       `${what}: the check fails it, and the publish is refused naming it; generation 1 stays served`);
+  }
+
+  const gen3 = rebuild(bytecodeOnly, '3');
+  const other = publish(gen3, c.verdict);
+  ok(other.status !== 0 && other.stderr.includes("reached for generation 2 of chain 'aztec-testnet', not generation 3")
+     && servedGen(gen3.live) === '1',
+     'a passing verdict for ANOTHER generation does not switch this one');
+
+  const refused = rebuild(bytecodeOnly);
+  const stale = join(WORK, 'verdict-stale.json');
+  cpSync(c.verdict, stale);
+  const r2 = await run(refused, ['--verdict-out', stale, '--private-path-patterns', join(WORK, 'no-such-patterns.json')]);
+  const after = publish(refused, stale);
+  ok(r2.code === 2 && !existsSync(stale) && after.status !== 0
+     && after.stderr.includes(`the container-scan verdict ${stale} cannot be read`) && servedGen(refused.live) === '1',
+     'a check refused for a missing pattern file leaves no verdict (an earlier one is removed), and the publish is refused');
+}
+
 // ── The pieces no tree reaches (tests/tservedtrees.nim) ───────────────────────────
 console.log('the decoder\'s, the loader\'s and the key derivation\'s own contract (tests/tservedtrees.nim)');
 {
@@ -1454,6 +1538,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // SEC-962's later rules: the allow-list file and its proof, its arms over real
   // trees, the withheld execution, the trace and facts layout, the facts' strings,
   // and the Nim suite.
-  + 28 + 76 + 84 + 34 + 23 + 1);
+  + 28 + 76 + 84 + 34 + 23 + 1
+  // The publish behind this check's verdict.
+  + 8);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

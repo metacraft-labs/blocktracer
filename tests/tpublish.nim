@@ -15,14 +15,44 @@
 ##   * §2.1 determinism incident — an input-addressed key present with different
 ##     bytes is reported and never silently overwritten.
 ##
+##   * SEC-962 the container-scan gate — a chain is switched only behind a passing
+##     container-scan verdict bound to the generation it switches to, to the bytes of
+##     every container it serves and to the patterns and allow-list it holds.
+##
 ## Each block also carries a MUTATION-BITE check: a deliberate perturbation that
 ## makes the very assertion above fail, proving the assertion is not vacuous.
+##
+## THE ONE STAND-IN: `publishTree` and `publishChain` below hand the publisher a
+## container-scan verdict written by `rehearse/scan_attestation` (PASS for the tree
+## as it is, no scan run). This suite is built without the pinned trace-format
+## library the scan decodes with, its stores are scratch directories, and every suite
+## except "the container scan" is about the publisher's delta, ordering, lease and
+## pointer mechanics, not what a container carries. "The container scan" suite calls
+## `publisher.publishTree` itself with the verdict each arm builds, and
+## `tools/chain/check-served-trees-selftest.mjs` runs the real scan over real
+## containers into the real publisher.
 
 import std/[unittest, os, strutils, sha1, sequtils, sets, json]
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
 import ../src/blocktracer/publish/objectstore
-import ../src/blocktracer/publish/publisher
+import ../src/blocktracer/publish/publisher except publishTree, publishChain
+from ../src/blocktracer/publish/publisher import nil
+import ../src/blocktracer/rehearse/scan_attestation
+
+proc publishTree(store: ObjectStore, treeDir: string,
+                 opts = defaultOptions()): seq[PublishResult] =
+  ## `publisher.publishTree` behind the stand-in verdict (see the header).
+  var o = opts
+  if o.containerScanVerdict.len == 0: o.containerScanVerdict = unscannedVerdictFor(treeDir)
+  publisher.publishTree(store, treeDir, o)
+
+proc publishChain(store: ObjectStore, treeDir, chain: string,
+                  opts: PublishOptions): PublishResult =
+  ## `publisher.publishChain` behind the stand-in verdict (see the header).
+  var o = opts
+  if o.containerScanVerdict.len == 0: o.containerScanVerdict = unscannedVerdictFor(treeDir)
+  publisher.publishChain(store, treeDir, chain, o)
 
 # The synthetic demo tree's slug. It is no longer `aztec`: that slug is the Aztec
 # MAINNET's, served at blocktracer.org/aztec, and the fixture moved off it.
@@ -2023,3 +2053,154 @@ suite "after the merge, cacheControlFor keeps BOTH rules":
     check cacheControlFor("sitemap/aztec/e0.xml") == sitemapCacheControl
     check "immutable" notin sitemapCacheControl
     check immutableCacheProblem("sitemap/aztec/e0.xml", cacheControlFor("sitemap/aztec/e0.xml")) == ""
+
+suite "SEC-962 — the container scan: no switch without a passing verdict for exactly this generation":
+  # Every arm calls `publisher.publishTree` itself (not the stand-in above) with the
+  # verdict it builds: `unscannedVerdictJson` gives the well-formed passing document
+  # for the tree as it is, and each arm changes the one thing it is about.
+  proc verdictFile(name: string, doc: JsonNode): string =
+    result = tmp(name) / "verdict.json"
+    writeFile(result, pretty(doc) & "\n")
+
+  proc attempt(tree, storeDir: string, opts: PublishOptions):
+      tuple[said: string, store: ObjectStore] =
+    let store = newLocalObjectStore(storeDir)
+    var o = opts
+    o.takeLease = false
+    try:
+      discard publisher.publishTree(store, tree, o)
+    except PublishError as e:
+      result.said = e.msg
+    result.store = store
+
+  proc withVerdict(path: string): PublishOptions =
+    result = defaultOptions()
+    result.containerScanVerdict = path
+
+  let tree = tmp("scan-tree")
+  genGen1(tree, seed)
+  var ctKeys: seq[string]
+  for p in walkDirRec(tree, relative = true):
+    if p.endsWith(".ct"): ctKeys.add p
+  let ct = (if ctKeys.len > 0: ctKeys[0] else: "")
+
+  test "vacuity: the generation serves a container, and names generation 1":
+    check ctKeys.len > 0
+    check parseJson(readFile(tree / "d" / DemoChain / "current.json")){"generation"}.getStr == "1"
+
+  proc failing(name, finding: string): tuple[said: string, store: ObjectStore] =
+    var doc = unscannedVerdictJson(tree)
+    doc["verdict"] = %"fail"
+    doc["findings"] = %*[finding]
+    attempt(tree, tmp(name & "-store"), withVerdict(verdictFile(name, doc)))
+
+  test "a container carrying a private-path value (the scan fails it): refused, not switched":
+    let finding = DemoChain & ": [private-path] " & ct &
+      ": values: a value text matches pattern home-directory"
+    let (said, store) = failing("scan-private", finding)
+    check "container scan has not passed for generation 1" in said
+    check finding in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a withheld class's debug data in a container (the scan fails it): refused, not switched":
+    let finding = DemoChain & ": [withheld-debug-data] " & ct &
+      ": paths: a source path of withheld class 0xab"
+    let (said, store) = failing("scan-withheld", finding)
+    check finding in said and "did not pass" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "an undecodable container (the scan fails it): refused, not switched":
+    let finding = DemoChain & ": [container] " & ct & ": container: undecodable: bad magic"
+    let (said, store) = failing("scan-undecodable", finding)
+    check finding in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a private-path value planted in a container AFTER the scan passed: refused, not switched":
+    let t = tmp("scan-planted-tree")
+    copyDir(tree, t)
+    let path = verdictFile("scan-planted", unscannedVerdictJson(t))
+    let f = open(t / ct, fmAppend)
+    f.write "/home/example-user/project/src/main.nr"
+    f.close()
+    let (said, store) = attempt(t, tmp("scan-planted-store"), withVerdict(path))
+    check ("container " & ct & " differs from the bytes the scan judged") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a container the scan did not judge: refused, not switched":
+    var doc = unscannedVerdictJson(tree)
+    doc["containers"].delete(ct)
+    let (said, store) = attempt(tree, tmp("scan-unjudged-store"),
+                                withVerdict(verdictFile("scan-unjudged", doc)))
+    check ("container " & ct & ", which this generation serves, was not judged") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a verdict for ANOTHER generation id: refused, not switched":
+    var doc = unscannedVerdictJson(tree)
+    doc["generations"][DemoChain] = %"0"
+    let (said, store) = attempt(tree, tmp("scan-othergen-store"),
+                                withVerdict(verdictFile("scan-othergen", doc)))
+    check "reached for generation 0 of chain 'demo', not generation 1" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "a recent pass is not one: generation 1's verdict does not switch generation 2":
+    let storeDir = tmp("scan-recent-store")
+    let v1 = verdictFile("scan-recent-v1", unscannedVerdictJson(tree))
+    check attempt(tree, storeDir, withVerdict(v1)).said == ""
+    let tree2 = tmp("scan-recent-tree2")
+    genGen2(tree2, seed)
+    let (said, store) = attempt(tree2, storeDir, withVerdict(v1))
+    check "reached for generation 1 of chain 'demo', not generation 2" in said
+    check readSyncState(store, DemoChain).generation == "1"
+
+  test "a verdict that names no generation of this chain: refused":
+    var doc = unscannedVerdictJson(tree)
+    doc["generations"] = newJObject()
+    let (said, store) = attempt(tree, tmp("scan-nogen-store"),
+                                withVerdict(verdictFile("scan-nogen", doc)))
+    check "names no generation of chain 'demo'" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "MISSING INPUT: no verdict at all refuses, naming the flag":
+    let (said, store) = attempt(tree, tmp("scan-none-store"), withVerdict(""))
+    check "no container-scan verdict was given (--container-scan-verdict FILE" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "MISSING INPUT: an unreadable verdict file refuses, naming it":
+    let missing = tmp("scan-gone") / "verdict.json"
+    let (said, store) = attempt(tree, tmp("scan-gone-store"), withVerdict(missing))
+    check ("the container-scan verdict " & missing & " cannot be read") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "MISSING INPUT: no private-path pattern file refuses, naming it":
+    var o = withVerdict(verdictFile("scan-nopat", unscannedVerdictJson(tree)))
+    o.privatePathPatterns = tmp("scan-nopat-file") / "private-path-patterns.json"
+    let (said, store) = attempt(tree, tmp("scan-nopat-store"), o)
+    check ("the private-path patterns file " & o.privatePathPatterns & " cannot be read") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "MISSING INPUT: a verdict reached without the patterns, or under other ones, refuses":
+    var none = unscannedVerdictJson(tree)
+    none.delete("privatePathPatternsSha256")
+    let a = attempt(tree, tmp("scan-patnone-store"), withVerdict(verdictFile("scan-patnone", none)))
+    check "states no private-path patterns" in a.said
+    check not readSyncState(a.store, DemoChain).present
+    var other = unscannedVerdictJson(tree)
+    other["privatePathAllowlistSha256"] = %repeat("0", 64)
+    let b = attempt(tree, tmp("scan-allowother-store"),
+                    withVerdict(verdictFile("scan-allowother", other)))
+    check ("reached under upstream allow-list sha256 " & repeat("0", 64)) in b.said
+    check not readSyncState(b.store, DemoChain).present
+
+  test "a verdict stating pass beside a finding is refused":
+    var doc = unscannedVerdictJson(tree)
+    doc["findings"] = %*["something"]
+    let (said, store) = attempt(tree, tmp("scan-passfind-store"),
+                                withVerdict(verdictFile("scan-passfind", doc)))
+    check "states pass but does not state an empty `findings` list" in said
+    check not readSyncState(store, DemoChain).present
+
+  test "CONTROL: a passing verdict for exactly this generation switches the chain":
+    let (said, store) = attempt(tree, tmp("scan-clean-store"),
+      withVerdict(verdictFile("scan-clean", unscannedVerdictJson(tree))))
+    check said == ""
+    check readSyncState(store, DemoChain).generation == "1"

@@ -38,6 +38,7 @@
 
 import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, times, random]
 import ../chain/source_display
+import ../contract/sha256
 
 import ./objectstore
 
@@ -287,6 +288,19 @@ type
     dropsAllowList*: string
       ## The reviewed allow-list of drops (`tools/chain/source-display-drops.json`'s
       ## shape) the deploy-time drop check reads; "" is the committed list, compiled in.
+    containerScanVerdict*: string
+      ## The container scan's verdict document (`tools/chain/check-served-trees.mjs
+      ## --verdict-out FILE`). A chain is switched only when it states PASS for exactly
+      ## the generation the switch makes current, under the private-path patterns and
+      ## upstream allow-list below, and lists every container this cycle serves from
+      ## the tree with the bytes it judged (`containerScanVerdictFindings`). "" (none
+      ## given) refuses every switch: a publish never switches a chain without one.
+    privatePathPatterns*: string
+      ## The private-path patterns the verdict must have been reached under; "" is the
+      ## committed `tools/chain/private-path-patterns.json`, compiled in.
+    privatePathAllowlist*: string
+      ## The upstream allow-list the verdict must have been reached under; "" is the
+      ## committed `tools/chain/private-path-allowlist.json`, compiled in.
 
   ## ── `refreshContent`, and why "present ⇒ skip" is not enough on its own ────
   ##
@@ -1190,6 +1204,147 @@ proc generationGateFindings*(store: ObjectStore, treeDir, chain: string): seq[st
         " is unmarked: d/" & chain & "/g/" & g & "/summary.json does not state " &
         "sourceDecision \"" & SourceDecisionRule & "\""
 
+# ---------------------------------------------------------------------------
+# THE PUBLISH RUNS ONLY BEHIND THE CONTAINER SCAN OF ITS OWN GENERATION (SEC-962;
+# Static-Site-Architecture.md §2.1a, "The publish runs the container scan itself").
+#
+# A generation's publish fails unless the container scan PASSED for exactly that
+# generation: every served trace container decoded and judged as the served-tree
+# check judges it (the per-class decision, the private-path patterns and the
+# upstream allow-list, the withheld-execution rules). The decoder is the pinned
+# trace-format library (`verify/container_scan`), which this module's builds do not
+# carry, so the publisher does not run the scan in-process: it refuses to switch
+# without a passing verdict BOUND to the generation it switches to. The verdict is
+# the document `tools/chain/check-served-trees.mjs --verdict-out FILE` writes from
+# the one run of that check (the upload tree laid over a staged copy of the live
+# origin), and it binds in four ways, each checked here before the switch:
+#
+#  * the generation: it names, for this chain, the generation id this publish makes
+#    current. A verdict for another generation, or a "recent pass", is not one;
+#  * the bytes: every container this cycle serves from the tree is listed with the
+#    sha256 of the bytes the scan judged, so a container changed after the scan, or
+#    one the scan never saw, refuses the switch even under the right id;
+#  * the inputs: it states the sha256 of the private-path patterns and of the
+#    upstream allow-list it ran under, and they must be the ones this publish holds
+#    (the committed files unless the options name others); a verdict reached under
+#    weaker patterns or a wider allow-list, or one that names none, is not one;
+#  * the outcome: it states `pass` with no finding. A failing verdict refuses the
+#    switch naming its findings.
+#
+# A workflow step that runs the same check does not replace this: the publish itself
+# refuses. Nothing here is cached: the verdict is read and judged on every switch.
+# ---------------------------------------------------------------------------
+
+const ContainerScanVerdictFormat* = "blocktracer/container-scan-verdict@1"
+const committedPatternsJson = staticRead("../../../tools/chain/private-path-patterns.json")
+const committedAllowlistJson = staticRead("../../../tools/chain/private-path-allowlist.json")
+
+proc committedScanInputsSha256*(): tuple[patterns, allowlist: string] =
+  ## The sha256 of the committed private-path patterns and upstream allow-list, the
+  ## inputs a verdict must name when the options name no others.
+  (sha256Hex(committedPatternsJson), sha256Hex(committedAllowlistJson))
+
+proc containerDigest*(bytes: string): string =
+  ## How a verdict names a container's bytes: `sha256:` and 64 lowercase hex digits.
+  "sha256:" & sha256Hex(bytes)
+
+proc containerScanVerdictFindings*(doc: JsonNode, chain, generation: string,
+                                   served: OrderedTable[string, string],
+                                   patternsSha256, allowlistSha256: string): seq[string] =
+  ## Why `doc` is not a passing container-scan verdict for `generation` of `chain`,
+  ## or `[]`. `served` maps every container key the switch serves from the tree to its
+  ## `containerDigest`; `patternsSha256` and `allowlistSha256` are the sha256 of the
+  ## private-path patterns and upstream allow-list the publish holds.
+  if doc == nil or doc.kind != JObject:
+    return @["the verdict is not a JSON object"]
+  if doc{"format"}.getStr != ContainerScanVerdictFormat:
+    return @["the verdict states format '" & doc{"format"}.getStr & "', not " &
+             ContainerScanVerdictFormat]
+  let gens = doc{"generations"}
+  let g = (if gens != nil and gens.kind == JObject: gens{chain} else: nil)
+  if g == nil or g.kind != JString or g.getStr.len == 0:
+    result.add "the verdict names no generation of chain '" & chain & "'"
+  elif g.getStr != generation:
+    result.add "the verdict was reached for generation " & g.getStr & " of chain '" &
+      chain & "', not generation " & generation & ", which this publish switches to"
+  let findings = doc{"findings"}
+  let nFindings = (if findings != nil and findings.kind == JArray: findings.len else: 0)
+  if doc{"verdict"}.getStr != "pass":
+    var line = "the container scan did not pass (verdict '" & doc{"verdict"}.getStr & "')"
+    if nFindings > 0:
+      var named: seq[string]
+      for f in findings.getElems:
+        if named.len >= 10: break
+        named.add (if f.kind == JString: f.getStr else: $f)
+      line.add ": " & named.join("; ")
+      if nFindings > named.len: line.add "; and " & $(nFindings - named.len) & " more"
+    result.add line
+  elif findings == nil or findings.kind != JArray or nFindings > 0:
+    result.add "the verdict states pass but does not state an empty `findings` list"
+  if doc{"checkerVersion"}.getStr.len == 0:
+    result.add "the verdict names no checker version"
+  for (field, what, want) in [("privatePathPatternsSha256", "private-path patterns", patternsSha256),
+                              ("privatePathAllowlistSha256", "upstream allow-list", allowlistSha256)]:
+    let got = doc{field}.getStr
+    if got.len == 0:
+      result.add "the verdict states no " & what & " (`" & field & "`): a scan without them is not one"
+    elif got != want:
+      result.add "the verdict was reached under " & what & " sha256 " & got &
+        ", not the ones this publish holds (sha256 " & want & ")"
+  let judged = doc{"containers"}
+  if judged == nil or judged.kind != JObject:
+    result.add "the verdict lists no `containers` it judged"
+    return
+  var unjudged: seq[string]
+  for key, digest in served:
+    let j = judged{key}
+    if j == nil or j.kind != JString:
+      unjudged.add "container " & key & ", which this generation serves, was not judged by the scan"
+    elif j.getStr != digest:
+      unjudged.add "container " & key & " differs from the bytes the scan judged (judged " &
+        j.getStr & ", serving " & digest & ")"
+  for i, u in unjudged:
+    if i >= 10:
+      result.add "and " & $(unjudged.len - 10) & " more container(s) the scan did not judge as served"
+      break
+    result.add u
+
+proc containerScanFindings*(treeDir, chain, generation: string, containerKeys: seq[string],
+                            opts: PublishOptions): seq[string] =
+  ## THE CONTAINER-SCAN GATE (see above), from the options: the verdict file, the
+  ## patterns and the allow-list are read now, and a missing or unreadable one is a
+  ## finding naming it, so the switch is refused (fail closed).
+  proc input(path, committed, what: string): tuple[sha: string, why: string] =
+    if path.len == 0: return (committed, "")
+    try: (sha256Hex(readFile(path)), "")
+    except CatchableError as e:
+      ("", "the " & what & " file " & path & " cannot be read (" & e.msg & ")")
+  let committed = committedScanInputsSha256()
+  let (patterns, pWhy) = input(opts.privatePathPatterns, committed.patterns,
+                               "private-path patterns")
+  let (allow, aWhy) = input(opts.privatePathAllowlist, committed.allowlist,
+                            "upstream allow-list")
+  for w in [pWhy, aWhy]:
+    if w.len > 0: result.add w
+  if opts.containerScanVerdict.len == 0:
+    result.add "no container-scan verdict was given (--container-scan-verdict FILE, " &
+      "written by tools/chain/check-served-trees.mjs --verdict-out)"
+    return
+  var doc: JsonNode
+  try: doc = parseJson(readFile(opts.containerScanVerdict))
+  except CatchableError as e:
+    result.add "the container-scan verdict " & opts.containerScanVerdict &
+      " cannot be read (" & e.msg & ")"
+    return
+  if result.len > 0: return
+  var served = initOrderedTable[string, string]()
+  for k in containerKeys:
+    try: served[k] = containerDigest(readFile(treeDir / k))
+    except CatchableError as e:
+      result.add "container " & k & " cannot be read from the tree (" & e.msg & ")"
+  if result.len > 0: return
+  containerScanVerdictFindings(doc, chain, generation, served, patterns, allow)
+
 proc withdrawDroppedClasses*(store: ObjectStore, treeDir, chain: string): seq[string] =
   ## Write a withdrawal for every class whose pointer the store serves, that this
   ## tree does not write a pointer for (the generation does not judge it), and whose
@@ -1314,6 +1469,9 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   # before anything is written.
   keys = keys.filterIt(it != "sitemap.xml")
   let sitemapParts = keys.filterIt(isSitemapPart(it))
+  # The trace containers this cycle serves from the tree, for the container-scan gate
+  # before the switch: every `.ct` key, wherever it sits, as the scan judges them.
+  let servedContainers = keys.filterIt(it.endsWith(".ct"))
   for k in sitemapParts:
     let bad = sitemapPartProblem(k, readFile(treeDir / k))
     if bad.len > 0: raise newException(PublishError, bad)
@@ -1650,6 +1808,23 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
         raise newException(PublishError, "the served tree of chain '" & chain &
           "' fails the deploy-time gate, so the chain is not switched: " &
           gate.join("; "))
+    # THE CONTAINER-SCAN GATE (see `containerScanVerdictFindings`), for every chain,
+    # judged by the source-display rule or not: the scan's verdict must pass for
+    # exactly the generation this switch makes current, over the bytes it serves.
+    # Before the served-pointer check, so the ETag that check reads is compared by the
+    # switch with nothing slower in between.
+    var switchedTo = ""
+    try: switchedTo = parseJson(bytes){"generation"}.getStr
+    except CatchableError: discard
+    if switchedTo.len == 0:
+      raise newException(PublishError, currentKey & " in the tree names no " &
+        "generation, so no container-scan verdict can be bound to it; the chain is " &
+        "not switched")
+    let scan = containerScanFindings(treeDir, chain, switchedTo, servedContainers, opts)
+    if scan.len > 0:
+      raise newException(PublishError, "the container scan has not passed for " &
+        "generation " & switchedTo & " of chain '" & chain & "', so the chain is not " &
+        "switched: " & scan.join("; "))
     let checked = checkServedPointers(store, treeDir, chain)
     if opts.pointerCas and checked.etag != casEtag:
       raise newException(PublishError, "pointer-cas: " & currentKey & " changed " &

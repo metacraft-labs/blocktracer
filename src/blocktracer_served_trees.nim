@@ -87,7 +87,10 @@
 ##   only a listed path under `native.replay.artifacts[i].sources` of the pinned
 ##   class, resolved and not withheld, is excused.
 ##
-## Output: one JSON document on stdout (`findings`, `stats`, `containers`); a
+## Output: one JSON document on stdout (`findings`, `stats`, `containers`, and for
+## the verdict a publish is bound to, `servedContainers`: every container's
+## `publisher.containerDigest`, with `privatePathPatternsSha256` and
+## `privatePathAllowlistSha256`, the sha256 of the two data files it ran under); a
 ## progress line on stderr every 50,000 objects. Exit 0 when there is no finding,
 ## 1 when there is one, 2 on a usage error.
 
@@ -1154,11 +1157,23 @@ proc main(): int =
   stats["excused"] = %excused
   stats["objects"] = %objects
   stats["peakRssKiB"] = %vmHwmKiB()
+  # THE BYTES THIS RUN JUDGED, for the verdict the publish is bound to
+  # (`publisher.containerScanVerdictFindings`): every container of either tree, as the
+  # origin serves it once the upload lands (the site's copy where both hold one), and
+  # the patterns and allow-list the run used.
+  var served = newJObject()
+  for rel, holder in allContainers:
+    try: served[rel] = %containerDigest(readFile(holder / rel))
+    except CatchableError as e:
+      fail("container", "", rel, "cannot be read to record its digest: " & e.msg)
   var fs = newJArray()
   findings.sort(proc (a, b: Finding): int = cmp(a.chain & a.obj & a.what, b.chain & b.obj & b.what))
   for f in findings:
     fs.add %*{"check": f.check, "chain": f.chain, "object": f.obj, "what": f.what}
-  echo $(%*{"findings": fs, "stats": stats, "containers": perContainer})
+  echo $(%*{"findings": fs, "stats": stats, "containers": perContainer,
+            "servedContainers": served,
+            "privatePathPatternsSha256": privatePaths.digest,
+            "privatePathAllowlistSha256": allow.digest})
   if findings.len > 0: 1 else: 0
 
 when isMainModule:
