@@ -1076,7 +1076,7 @@ proc main(): int =
           debugIn(sRel, j)
           if side == "calltrace.json" and j{"frame"} != nil and j{"frame"}.kind == JArray:
             var named = 0
-            for fr in j{"frame"}:
+            for fr in j{"frame"}.getElems:
               if not (fr.kind == JObject and fr{"name"} != nil and fr{"name"}.kind == JString and
                       isRecorderFrameName(fr{"name"}.getStr)):
                 inc named
