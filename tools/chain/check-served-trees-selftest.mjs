@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { main, resolveHelper, generationsReadBy, SOURCE_DECISION_RULE } from './check-served-trees.mjs';
+import { main as listWithheld } from './list-withheld-served-objects.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..', '..');
@@ -595,8 +596,78 @@ mkdir -p "$dest" && echo x > "$dest/one-\${prefix}.json"
      'a stage without a credential is refused');
 }
 
+console.log('the withheld-objects lister names exactly what the check fails on, and deletes nothing');
+{
+  // The lister runs the same helper over the same trees, so each arm is a tree the check
+  // judges: the transaction's served copy sits in the live copy, and the upload holds none.
+  const listed = (t, txs) => {
+    const out = [];
+    const orig = console.log;
+    console.log = (...a) => { out.push(a.join(' ')); };
+    let code;
+    try {
+      code = listWithheld(['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
+        '--cache', CACHE, '--helper', HELPER, '--json', ...txs.flatMap((x) => ['--tx', x])]);
+    } finally { console.log = orig; }
+    return { code, doc: code === 2 ? null : JSON.parse(out.join('\n')) };
+  };
+  const served = () => scenario((t) => {
+    servedMarked(t, withDebug());
+    const id = admit(t.live);
+    generation(t.live, '1', { withheld: 'executed-class-unpinned' });
+    generation(t.origin, '1', { withheld: 'executed-class-unpinned' });
+    put(t.live, `${TRACE}/manifest.json`, { schema: 1, chain: CHAIN, tx: TX,
+      sourceBundles: { [CLS]: id }, container: { file: 'trace.ct' } });
+    put(t.live, `${TRACE}/positions.json`, { steps: [] });
+  });
+  const keys = [`${TRACE}/manifest.json`, `${TRACE}/positions.json`, `${TRACE}/trace.ct`];
+  const hit = listed(served(), [TX]);
+  ok(hit.code === 0 && JSON.stringify(Object.keys(hit.doc.listed)) === JSON.stringify([TX])
+     && hit.doc.listed[TX].length === 1 && hit.doc.listed[TX][0].dir === TRACE
+     && JSON.stringify(hit.doc.listed[TX][0].keys) === JSON.stringify(keys)
+     && hit.doc.listed[TX][0].findings.some((f) => f.startsWith('[withheld-debug-data]'))
+     && hit.doc.uncovered.length === 0,
+     'a withheld transaction\'s served trace directory is listed, every key in it, and nothing is left uncovered');
+  const shown = listed(scenario((t) => { servedMarked(t, withDebug()); admit(t.live); }), [TX]);
+  ok(shown.code === 0 && shown.doc.listed[TX] === undefined && shown.doc.uncovered.length === 0,
+     'CONTROL: a transaction whose class is shown has nothing listed');
+  const other = `0x${hex('another-tx')}`;
+  const unnamed = listed(served(), [other]);
+  ok(unnamed.code === 1 && Object.keys(unnamed.doc.listed).length === 0
+     && unnamed.doc.uncovered.some((f) => /not one of the named transactions/.test(f.why)),
+     'a withheld trace of a transaction not named is NOT listed, and the run says the check would still fail');
+  const carried = served();
+  mkdirSync(join(carried.site, TRACE), { recursive: true });
+  for (const f of ['manifest.json', 'trace.ct']) {
+    writeFileSync(join(carried.site, TRACE, f), readFileSync(join(carried.live, TRACE, f)));
+  }
+  const own = listed(carried, [TX]);
+  ok(own.code === 1 && Object.keys(own.doc.listed).length === 0
+     && own.doc.uncovered.some((f) => /the upload itself carries/.test(f.why)),
+     'a trace directory the upload itself carries is never listed');
+  // MUTATION: a copy of the lister without the exclusion lists the upload's own directory,
+  // which the arm above refuses, so the arm bites.
+  const lister = readFileSync(join(HERE, 'list-withheld-served-objects.mjs'), 'utf8');
+  const exclusion = 'if (existsSync(join(site, dir))) { // the upload\'s own';
+  const mutantPath = join(WORK, 'list-withheld-mutant.mjs');
+  writeFileSync(mutantPath, lister.replace(exclusion, 'if (false) {')
+    .replace("from './check-served-trees.mjs'", `from '${join(HERE, 'check-served-trees.mjs')}'`));
+  const { listFromFindings: mutant } = await import(mutantPath);
+  const { listFromFindings: real } = await import('./list-withheld-served-objects.mjs');
+  const carriedFinding = [{ chain: CHAIN, check: 'withheld-trace', object: `${TRACE}/manifest.json`, what: 'w' }];
+  const ctx = { site: carried.site, live: carried.live, chain: CHAIN, txs: [TX] };
+  ok(lister.includes(exclusion) && real(carriedFinding, ctx).listed.size === 0
+     && mutant(carriedFinding, ctx).listed.size === 1,
+     'MUTATION: without the upload\'s-own exclusion the lister lists the upload\'s directory, which the arm refuses');
+  const src = lister
+    .split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+  ok(!/\b(rmSync|unlinkSync|rmdirSync|writeFileSync|renameSync|fetch|DELETE|s3)\b/.test(src)
+     && /import \{ resolveHelper, liveCopyRefusals \} from '\.\/check-served-trees\.mjs'/.test(src),
+     'the lister holds no verb that writes or deletes, and reaches the check only through its own helper');
+}
+
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 6 + 2 + 4 + 2 + 4) + 11 + 5 + 3
+assert.equal(n, 6 + 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 6 + 2 + 4 + 2 + 4) + 11 + 5 + 3
   + 5 + 4
   + 6
   + 2); // a transaction its served txstate withholds: stated, and not stated
