@@ -298,9 +298,6 @@ export function main() {
   const jsonOnly = flag('json');
   const writer = arg('writer', HERE);
 
-  // Before anything else runs: a missing in-repo publisher (lib/publish-bin.mjs).
-  const noPublisher = publishBinRefusal(publishBin, { publishes: !noPublish });
-  if (noPublisher) throw refuse(ConfigRefusal, noPublisher);
   if (!snapshotArg) {
     throw refuse(ConfigRefusal,
       '--snapshot <dir> is required: a `blocktracer/chain-snapshot@2` tree that '
@@ -317,6 +314,11 @@ export function main() {
       + `from=${expectFrom} to=${expectTo}). Half a stated range is a range whose other `
       + `end this tool would have to invent, which is the opposite of checking a claim.`);
   }
+
+  // THE PUBLISHER, after the arguments are checked and before anything runs: a missing or
+  // non-executable publisher is refused now (lib/publish-bin.mjs).
+  const noPublisher = publishBinRefusal(publishBin, { publishes: !noPublish });
+  if (noPublisher) throw refuse(ConfigRefusal, noPublisher);
 
   const say = (m) => { if (!jsonOnly) console.error(`eth-ingest-range: ${m}`); };
   const padN = (n) => String(n).padStart(pad, '0');
