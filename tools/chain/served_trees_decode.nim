@@ -29,12 +29,13 @@ import codetracer_ctfs/compact
 from codetracer_ctfs/container import readWholeFileCompression
 import codetracer_trace_types
 import codetracer_trace_writer/[new_trace_reader, step_map_builder, call_stream,
-  io_event_stream, full_document_json, cbor, value_stream, step_encoding]
+  io_event_stream, full_document_json, cbor, value_stream, step_encoding, varint]
 
-const ContainerDecodeVersion* = "served-trees-decode/1"
+const ContainerDecodeVersion* = "served-trees-decode/2"
   ## Part of every cache key the check derives from this module's output: a
   ## change to what is decoded changes this, so no verdict reached from an older
   ## decode is reused.
+  ## /2: `pathTextRanges`, where each path-table text sits in `paths.dat`.
 
 const MinRawStringLen* = 7
   ## The shortest printable run `rawStrings` keeps: `/root/x`, the shortest
@@ -72,6 +73,10 @@ type
     texts*: seq[ContainerText]
     rawMembers*: seq[CompactMember]
       ## Every member's stored payload, as the image holds it.
+    pathTextRanges*: seq[tuple[first, last: int]]
+      ## Per path id, the exact byte range `[first, last)` of its text inside
+      ## the `paths.dat` member's bytes, or `(-1, -1)` where the text is not one
+      ## contiguous run of its own record (`pathTextRangesOf`).
 
 proc toBytes(s: string): seq[byte] =
   result = newSeq[byte](s.len)
@@ -140,6 +145,41 @@ proc addValue(t: var ContainerTexts, at: string, data: openArray[byte]):
   inc t.values
   collectValueTexts(v.get, at, t)
   ok()
+
+proc pathTextRangesOf*(dat, off: openArray[byte], paths: openArray[string]):
+    seq[tuple[first, last: int]] =
+  ## Where each path text sits in `paths.dat`, byte for byte. `paths.off` holds
+  ## `paths.len + 1` little-endian u64 offsets and record `i` is
+  ## `dat[off[i] ..< off[i+1]]` (the library's `VariableRecordTable`). The text is
+  ## either the whole record (the bare layout) or the `len` bytes after the
+  ## record's leading LEB128 `len` (the line-count and column-aware layouts); it
+  ## is located only in those two places, and must equal the decoded text there.
+  ## Anything else answers `(-1, -1)`: no range is claimed for a text that cannot
+  ## be placed exactly, so nothing is ever removed on a guess.
+  result = newSeq[tuple[first, last: int]](paths.len)
+  for i in 0 ..< paths.len: result[i] = (-1, -1)
+  if off.len mod 8 != 0 or off.len div 8 != paths.len + 1: return
+  proc u64At(b: openArray[byte], at: int): uint64 =
+    for k in 0 ..< 8: result = result or (uint64(b[at + k]) shl (8 * k))
+  proc equalAt(b: openArray[byte], at: int, s: string): bool =
+    if at < 0 or at + s.len > b.len: return false
+    for k in 0 ..< s.len:
+      if b[at + k] != byte(s[k]): return false
+    true
+  for i in 0 ..< paths.len:
+    let a = u64At(off, 8 * i)
+    let z = u64At(off, 8 * (i + 1))
+    if z < a or z > uint64(dat.len): continue
+    let (first, last) = (int(a), int(z))
+    let s = paths[i]
+    if last - first == s.len and equalAt(dat, first, s):
+      result[i] = (first, last)
+      continue
+    var pos = 0
+    let n = decodeVarint(dat.toOpenArray(first, last - 1), pos)
+    if n.isOk and n.get == uint64(s.len) and first + pos + s.len <= last and
+       equalAt(dat, first + pos, s):
+      result[i] = (first + pos, first + pos + s.len)
 
 proc decodeContainerTexts*(raw: string): Result[ContainerTexts, string] =
   ## Decode a RAW container (any transport encoding already undone) in full with
@@ -253,6 +293,13 @@ proc decodeContainerTexts*(raw: string): Result[ContainerTexts, string] =
     let e = ? r.ioEvent(k)
     t.addText("events: event #" & $k & ", content", text(e.data))
     t.addText("events: event #" & $k & ", metadata", text(e.metadata))
+  # Where each path text sits in the path table's bytes, so the check removes
+  # exactly an excused entry's bytes from them and judges everything else.
+  var dat, off: seq[byte]
+  for m in t.rawMembers:
+    if m.name == "paths.dat": dat = m.payload
+    elif m.name == "paths.off": off = m.payload
+  t.pathTextRanges = pathTextRangesOf(dat, off, t.paths)
   # The step map: path ids and lines only, decoded so a malformed one refuses.
   if "step-map.ns" in t.members:
     var m = ? openStepMapIn(data)
@@ -262,6 +309,22 @@ proc decodeContainerTexts*(raw: string): Result[ContainerTexts, string] =
         return err("the step map lists path " & $idx.pathId(i) &
                    ", which the path table lacks")
   ok(t)
+
+proc rawRunsAt*(payload: openArray[byte], minLen = MinRawStringLen):
+    seq[tuple[offset: int, text: string]] =
+  ## Every printable run (as `rawStrings`) with the offset of its first byte, one
+  ## per occurrence: the path table's bytes are judged by position, so a run that
+  ## repeats is not folded into its first copy.
+  var cur = ""
+  var start = 0
+  for i, b in payload:
+    if b >= 0x20'u8 and b <= 0x7e'u8:
+      if cur.len == 0: start = i
+      cur.add char(b)
+    else:
+      if cur.len >= minLen: result.add (start, cur)
+      cur.setLen 0
+  if cur.len >= minLen: result.add (start, cur)
 
 proc rawStrings*(payload: openArray[byte], minLen = MinRawStringLen): seq[string] =
   ## The runs of printable ASCII (space to `~`) at least `minLen` bytes long in a

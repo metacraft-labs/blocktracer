@@ -14,7 +14,11 @@
 ##    "texts": [{"at", "text"}],      every distinct decoded text of each section
 ##                                     (the part of `at` before its colon), at its
 ##                                     first place in that section
-##    "raw": [{"member", "text"}]}    every distinct printable run of each member's bytes
+##    "raw": [{"member", "text"}],    every distinct printable run of each member's bytes,
+##                                     except `paths.dat`'s, which are listed once per
+##                                     occurrence with `"offset"`, the run's first byte
+##    "pathTable": [[first, last] | null]}  per path id, the exact byte range of its
+##                                     text in `paths.dat` (`pathTextRangesOf`)
 ##   {"id", "ok": false, "why"}       the container did not decode
 ## and a last line `{"done": N, "peakRssKiB": K}`.
 ##
@@ -33,9 +37,11 @@ import results
 import ./served_trees_decode
 import ../../src/blocktracer/contract/shards
 
-const ScanVersion* = "served-trees-scan/2"
+const ScanVersion* = "served-trees-scan/3"
   ## /2: a text is reported once per SECTION rather than once per container, so
   ## a text the path table carries is still reported where a value repeats it.
+  ## /3: `paths.dat`'s runs carry their offsets and every path text its byte
+  ## range, so the check removes exactly the excused entries' bytes.
 const TraceFormatSrc {.strdefine.} = ""
   ## The pinned library's source path the build was handed. Its store path names
   ## its content, so it is part of the checker version.
@@ -71,20 +77,36 @@ proc scanOne*(id, path: string): JsonNode =
       texts.add %*{"at": x.at, "text": x.text}
   var rawRuns = newJArray()
   for m in t.get.rawMembers:
-    for s in rawStrings(m.payload):
-      rawRuns.add %*{"member": m.name, "text": s}
+    if m.name == "paths.dat":
+      for (offset, s) in rawRunsAt(m.payload):
+        rawRuns.add %*{"member": m.name, "text": s, "offset": offset}
+    else:
+      for s in rawStrings(m.payload):
+        rawRuns.add %*{"member": m.name, "text": s}
+  var pathTable = newJArray()
+  for (first, last) in t.get.pathTextRanges:
+    pathTable.add(if first < 0: newJNull() else: %*[first, last])
   %*{"id": id, "ok": true, "members": t.get.members, "steps": t.get.stepPath.len,
-     "calls": t.get.calls, "values": t.get.values, "texts": texts, "raw": rawRuns}
+     "calls": t.get.calls, "values": t.get.values, "texts": texts, "raw": rawRuns,
+     "pathTable": pathTable}
 
 proc txKeyOne*(id, chain: string, row: JsonNode, tx: string): JsonNode =
   ## Where the producers key one transaction id of `chain`, read through the
   ## chain's registry row: its key form and its facts path. A row that declares an
   ## encoding outside the closed set, or an encoding that cannot be a path segment,
   ## raises in the shared derivation; that is reported, never defaulted.
+  ##
+  ## The shared derivation keys whatever it is handed, so a malformed id is refused
+  ## first through `identifierKeyRefusal` (the same module): an id that is not an
+  ## id of its chain has no key, and the check fails it rather than keying it.
   try:
     let enc = parseChainIdentifierEncoding(row)
+    let refusal = identifierKeyRefusal(enc, KindTransaction, tx)
+    if refusal.len > 0:
+      return %*{"id": id, "ok": false, "why": "the tx cannot be keyed: " & refusal}
     let path = txFactsPath(chain, tx, enc)
-    # The key form is the path's last segment: `txFactsPath` names the object by it.
+    # The key form is the path's last segment: `txFactsPath` names the object by it,
+    # and a well-formed id holds no `/`.
     %*{"id": id, "ok": true, "key": path.extractFilename.changeFileExt(""),
        "factsPath": path}
   except CatchableError as e:

@@ -42,7 +42,9 @@
 //     to that pinned release with no other contract positioned
 //     (`upstreamExcuse`/`replayExcuse` below; the file's `_comment` states every
 //     condition). The excuse is per path: every other text of the same table is
-//     judged. A missing or malformed file refuses the run.
+//     judged. In the table's stored bytes only the exact byte range of an excused
+//     entry is removed; every other byte, a second copy of a listed path among
+//     them, is judged. A missing or malformed file refuses the run.
 //  4. UNCHANGED TRACES (N7). A trace directory both trees hold carries
 //     byte-identical `positions.json`, `calltrace.json` and `instructions.json`:
 //     an unchanged trace address means unchanged objects.
@@ -55,17 +57,23 @@
 //     its facts withhold source — `native.replay.sourceWithheld` set, or any
 //     `native.replay.artifacts[].bindingRefusal` set — then in the same tree no
 //     trace of that tx (its manifest's `chain` and `tx`) names a source bundle,
-//     serves positions or claims source level; its own container holds no source
-//     path, no source-level function name and no source view, and its
+//     serves positions or claims source level; the container its manifest names
+//     (whose absence 6a fails for every trace) and every other container in its
+//     trace directory decode and
+//     hold no source path, no source-level function name and no source view; its
 //     `calltrace.json` and `instructions.json` place nothing in source; the facts
-//     claim no source level, no refused class's `src/<chain>/<class>/current.json`
-//     names a bundle, and none of those objects carries `debug_symbols` or
-//     `file_map`. A `bindingRefusal` without `sourceWithheld` fails on its own: the
-//     two must agree.
+//     claim no source level and name no source path (`native.replay.artifacts[].sources`
+//     is absent or empty, a listed upstream path included), no refused class's
+//     `src/<chain>/<class>/current.json` names a bundle, and none of those objects
+//     carries `debug_symbols` or `file_map`. A `bindingRefusal` without
+//     `sourceWithheld` fails on its own: the two must agree.
 //  6a. EVERY TRACE AND EVERY FACTS OBJECT IS WHERE IT IS KEYED
 //     (`traceManifestCheck`, `txFactsLayoutCheck`). Every trace directory `t/**`
-//     holds a `manifest.json` stating its `chain` and `tx`, so no trace escapes the
-//     per-transaction checks; every facts object is named by its tx's key form and
+//     holds a `manifest.json` stating its `chain` and `tx`, and that pair derives a
+//     key (a chain no registry lists, an encoding outside the closed set or a
+//     malformed tx fails), so no trace escapes the per-transaction checks; the
+//     container it names is in the directory, for every trace; every
+//     facts object is named by its tx's key form and
 //     sits in the shard that tx derives (the chain's declared transaction encoding
 //     over `identifier-encodings.json`, the rule `contract/shards.nim` writes by).
 //     A tx is compared in its key form throughout (hex: case-insensitively).
@@ -315,13 +323,16 @@ export function txKeys({ helper, wanted, rowOf, tmpDir }) {
  * A source-path-table entry an allow-list entry could excuse (`allowEntryFor`) is
  * still a finding, marked `excuse: [entry names]`: whether it is excused depends on
  * the served facts beside the container, which `upstreamExcuse` decides per run.
- * The path-table member's stored bytes are judged with those texts removed; nothing
- * outside the path table is ever marked.
+ * The path-table member's stored bytes are judged with ONLY the exact byte ranges of
+ * excusable entries removed (`decoded.pathTable`, the helper's range of each path
+ * id's text in `paths.dat`, matched against the run's `offset`): a listed text that
+ * sits anywhere else in those bytes, and every byte before, after or between the
+ * entries, is judged unchanged. A run without an offset, or a table without ranges,
+ * has nothing removed. Nothing outside the path table is ever marked.
  */
 export function privatePathCheck(decoded, { patterns, allow }) {
   const out = [];
   const membersHit = new Set();
-  const excusable = new Map();   // text -> allow-list entry name
   const first = (text) => patterns.find((p) => p.re.test(text));
   for (const t of decoded.texts ?? []) {
     const p = first(t.text);
@@ -330,31 +341,39 @@ export function privatePathCheck(decoded, { patterns, allow }) {
     const section = t.at.split(':')[0];
     const entry = section === PATH_TABLE_SECTION ? allowEntryFor(t.text, allow) : null;
     if (entry) {
-      excusable.set(t.text, entry);
       out.push({ check: 'private-path', what, excuse: [entry] });
       continue;
     }
     out.push({ check: 'private-path', what });
     membersHit.add(section);
   }
-  // Longest first, so a text that contains a shorter excusable text is removed whole.
-  const removable = [...excusable.keys()].sort((a, b) => b.length - a.length);
+  const ranges = Array.isArray(decoded.pathTable) ? decoded.pathTable : [];
   const rawHit = new Map();   // member -> {name, excuse?}
   for (const r of decoded.raw ?? []) {
     if (rawHit.has(r.member) && !rawHit.get(r.member).excuse) continue;
     const stem = r.member.split('.')[0];
     if (membersHit.has(r.member) || membersHit.has(stem)) continue;
-    const p = first(r.text);
-    if (!p) continue;
     let rest = r.text;
     const used = new Set();
-    if (r.member === PATH_TABLE_MEMBER) {
-      for (const x of removable) {
-        if (rest.includes(x)) { used.add(excusable.get(x)); rest = rest.split(x).join('\0'); }
+    if (r.member === PATH_TABLE_MEMBER && Number.isInteger(r.offset)) {
+      for (const g of ranges) {
+        if (!Array.isArray(g) || g.length !== 2 || !Number.isInteger(g[0]) || !Number.isInteger(g[1])) continue;
+        const a = g[0] - r.offset;
+        const b = g[1] - r.offset;
+        if (a < 0 || b > r.text.length || b <= a) continue;
+        const entry = allowEntryFor(r.text.slice(a, b), allow);
+        if (!entry) continue;
+        used.add(entry);
+        // NULs keep every other byte where it was; no pattern continues through one.
+        rest = rest.slice(0, a) + '\0'.repeat(b - a) + rest.slice(b);
       }
     }
+    // What is left is judged first, so bytes an excused range only abutted (a text
+    // that starts where an entry ends) are judged as starting there.
     const q = first(rest);
-    if (q || used.size === 0) { rawHit.set(r.member, { name: (q ?? p).name }); continue; }
+    if (q) { rawHit.set(r.member, { name: q.name }); continue; }
+    const p = used.size === 0 ? null : first(r.text);
+    if (!p) continue;
     const prior = rawHit.get(r.member);
     rawHit.set(r.member, { name: p.name, excuse: [...new Set([...(prior?.excuse ?? []), ...used])].sort() });
   }
@@ -530,10 +549,19 @@ function deepKeysSet(json, keys, at = '', out = []) {
  * A trace directory's manifest is how its container is tied to a chain and a
  * transaction: every one of the checks above that reads served facts for a trace
  * reads them through it. So every trace directory `t/**` in either tree must hold a
- * `manifest.json` that parses and states a non-empty `chain` and `tx`; a trace that
- * states neither would escape every per-transaction judgement.
+ * `manifest.json` that parses and states a non-empty `chain` and `tx`, and that
+ * `chain` and `tx` must derive a key (`ids.keyOf`: the chain is in a client registry,
+ * its row declares an encoding the shared derivation reads, and the tx is well formed
+ * in it). A trace that states neither, or whose tx cannot be keyed, would escape
+ * every per-transaction judgement: no facts object could ever be matched to it.
+ *
+ * And the container the manifest names (`container.file`, default `trace.ct`) must
+ * be in the trace directory, whatever the transaction: a deploy that serves a
+ * manifest whose container is not there serves a trace whose bytes are missing, and
+ * no check can judge bytes that are not there. (A name outside the directory is
+ * check 6's finding for a withheld transaction; here it is judged by name only.)
  */
-export function traceManifestCheck({ roots, walk, fail }) {
+export function traceManifestCheck({ roots, walk, fail, ids }) {
   for (const [dir, labels] of walk.traceDirs) {
     for (const label of labels) {
       const at = `${label}:${dir}/manifest.json`;
@@ -541,10 +569,25 @@ export function traceManifestCheck({ roots, walk, fail }) {
       if (!existsSync(file)) { fail('trace-manifest', at, 'is missing, so the trace is tied to no chain and transaction'); continue; }
       const m = readJsonObject(file);
       if (!m.ok) { fail('trace-manifest', at, `${m.why}, so the trace is tied to no chain and transaction`); continue; }
+      let stated = true;
       for (const k of ['chain', 'tx']) {
         if (typeof m.json[k] !== 'string' || m.json[k] === '') {
           fail('trace-manifest', at, `states no ${k}, so no served facts can be judged against the trace`);
+          stated = false;
         }
+      }
+      const c = m.json.container;
+      const cfile = c && typeof c === 'object' && c.file !== undefined ? c.file : 'trace.ct';
+      if (typeof cfile !== 'string' || cfile === '' || cfile.includes('/') || cfile.includes('\\') || cfile === '.' || cfile === '..') {
+        fail('trace-manifest', at, 'names a container outside its trace directory');
+      } else if (!existsSync(join(roots.get(label), dir, cfile))) {
+        fail('trace-manifest', at, `names the container ${cfile}, which the trace directory does not hold`);
+      }
+      if (!stated) continue;
+      const a = ids.keyOf(label, m.json.chain, m.json.tx);
+      if (!a?.ok) {
+        fail('trace-manifest', at, `its chain and tx cannot be keyed (${a?.why ?? 'no answer'}), `
+          + 'so no served facts can be judged against the trace');
       }
     }
   }
@@ -585,9 +628,15 @@ export function txFactsLayoutCheck({ walk, fail, ids }) {
  *    in the chain's key form): a non-empty `sourceBundles` fails;
  *    `execution.sourceLevel` set fails; a `positions.json` that does not state
  *    `positioned: 0` with no `paths` fails;
- *  - that trace's OWN container, as decoded: a path-table entry other than the
+ *  - the facts naming a source path: any `native.replay.artifacts[i].sources` that is
+ *    not absent, `null` or empty fails, whatever the path (a listed upstream path,
+ *    excused by check 7 elsewhere, is not excused here);
+ *  - that trace's OWN container, as decoded, and every other container in its trace
+ *    directory, named by the manifest or not: a path-table entry other than the
  *    transaction's instruction path, a function name other than an instruction-level
- *    frame (`REGISTER_FRAME`), or any source view fails;
+ *    frame (`REGISTER_FRAME`), or any source view fails, and so does a container that
+ *    did not decode (a manifest naming a container the directory does not hold
+ *    fails for every trace, in `traceManifestCheck`);
  *  - that trace's `calltrace.json` and `instructions.json`: a frame name other than
  *    an instruction-level frame, or a source-placing key (`SOURCE_KEYS`) with a value
  *    other than `null`, fails (the listing's own `path` must be the instruction
@@ -601,6 +650,22 @@ export function txFactsLayoutCheck({ walk, fail, ids }) {
  * An unparsable facts object fails, since whether it withholds cannot be read.
  */
 export function executedClassDisplayCheck({ roots, walk, fail, ids, decoded }) {
+  // Every container of each tree by the trace directory it sits in: the nearest
+  // `t/**` trace directory above it, at any depth (a container inside a deeper trace
+  // directory is that trace's).
+  const byTraceDir = new Map();   // `label\0dir` -> [container rel]
+  for (const [crel, labels] of walk.containers) {
+    let d = dirname(crel);
+    while (d !== '.' && d !== '' && !walk.traceDirs.has(d)) d = dirname(d);
+    if (!walk.traceDirs.has(d)) continue;
+    for (const label of labels) {
+      if (!walk.traceDirs.get(d).has(label)) continue;
+      const k = `${label}\0${d}`;
+      if (!byTraceDir.has(k)) byTraceDir.set(k, []);
+      byTraceDir.get(k).push(crel);
+    }
+  }
+  const containersOf = (label, dir) => byTraceDir.get(`${label}\0${dir}`) ?? [];
   // Every trace, by the (tree, chain, tx) its manifest states, tx in key form.
   const traces = new Map();
   for (const [dir, labels] of walk.traceDirs) {
@@ -641,6 +706,14 @@ export function executedClassDisplayCheck({ roots, walk, fail, ids, decoded }) {
         if (k) fail('executed-class', `${label2}:${rel2}`, `carries ${k} for a transaction whose facts withhold source (${object}: ${why})`);
       };
       debugIn(label, rel, f.json);
+      // The facts themselves name no source path: every artifact's `sources` is
+      // absent, null or empty. A listed upstream path is no exception here.
+      for (const [i, a] of arts.entries()) {
+        if (!a || typeof a !== 'object' || a.sources === undefined || a.sources === null) continue;
+        const n = Array.isArray(a.sources) ? a.sources.length
+          : (typeof a.sources === 'object' ? Object.keys(a.sources).length : 1);
+        if (n > 0) fail('executed-class', object, `names ${n} source path(s) in native.replay.artifacts[${i}].sources while ${why}`);
+      }
       const bundleFile = (bundleRel) => {
         // Only a path inside the tree: no absolute path, no `..` segment.
         if (typeof bundleRel !== 'string' || bundleRel.startsWith('/') || bundleRel.split('/').includes('..')) return;
@@ -673,24 +746,32 @@ export function executedClassDisplayCheck({ roots, walk, fail, ids, decoded }) {
           if (!none) fail('executed-class', `${label}:${dir}/positions.json`, `serves source positions for a transaction whose facts withhold source (${why})`);
           if (p.ok) debugIn(label, `${dir}/positions.json`, p.json);
         }
-        // The trace's own container, as the scan decoded it.
-        const cfile = manifest.container && typeof manifest.container === 'object' && manifest.container.file !== undefined
-          ? manifest.container.file : 'trace.ct';
-        if (typeof cfile !== 'string' || cfile === '' || cfile.includes('/') || cfile.includes('\\') || cfile === '.' || cfile === '..') {
-          shows(at, 'names a container outside its trace directory');
-        } else if (existsSync(join(root, dir, cfile))) {
-          const crel = `${dir}/${cfile}`;
+        // The trace's own container, as the scan decoded it, and every other
+        // container the trace directory holds, named by the manifest or not.
+        const judgeContainer = (crel) => {
           const d = decoded.get(`${label}\0${crel}`);
           const cat = `${label}:${crel}`;
           if (!d) {
             shows(cat, 'was not decoded, so what it shows cannot be judged');
-          } else {
-            const paths = d.paths.filter((p) => !isInstructionPath(p, manifest.tx));
-            if (paths.length) shows(cat, `its path table holds ${paths.length} source path(s)`);
-            const funcs = d.funcs.filter((n) => !REGISTER_FRAME.test(n));
-            if (funcs.length) shows(cat, `its function table holds ${funcs.length} source-level function name(s)`);
-            if (d.srcviews > 0) shows(cat, `it carries ${d.srcviews} source view(s)`);
+            return;
           }
+          const paths = d.paths.filter((p) => !isInstructionPath(p, manifest.tx));
+          if (paths.length) shows(cat, `its path table holds ${paths.length} source path(s)`);
+          const funcs = d.funcs.filter((n) => !REGISTER_FRAME.test(n));
+          if (funcs.length) shows(cat, `its function table holds ${funcs.length} source-level function name(s)`);
+          if (d.srcviews > 0) shows(cat, `it carries ${d.srcviews} source view(s)`);
+        };
+        const cfile = manifest.container && typeof manifest.container === 'object' && manifest.container.file !== undefined
+          ? manifest.container.file : 'trace.ct';
+        let named = null;
+        if (typeof cfile !== 'string' || cfile === '' || cfile.includes('/') || cfile.includes('\\') || cfile === '.' || cfile === '..') {
+          shows(at, 'names a container outside its trace directory');
+        } else if (existsSync(join(root, dir, cfile))) {
+          named = `${dir}/${cfile}`;
+          judgeContainer(named);
+        }   // a named container the directory lacks fails for every trace (traceManifestCheck)
+        for (const crel of containersOf(label, dir)) {
+          if (crel !== named) judgeContainer(crel);
         }
         // The call trace and the instruction listing beside it.
         for (const side of ['calltrace.json', 'instructions.json']) {
