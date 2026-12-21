@@ -261,6 +261,11 @@ permissions:
 jobs:
   publish:
     runs-on: ${{ fromJSON(inputs.runner) }}
+    # The R2 key and its coordinates are secrets of the `live` Environment only, which admits
+    # only the `live` branch (custom deployment-branch policy, declared in metacraft-labs/infra).
+    # A dispatch on any other ref is refused before this job starts.
+    environment:
+      name: live
     # NAMED RATHER THAN LEFT AT THE 360-MINUTE DEFAULT, and the number is a
     # MEASUREMENT rather than a round figure. A job that runs into the implicit
     # ceiling is reported as `cancelled`, which is the label this fleet also

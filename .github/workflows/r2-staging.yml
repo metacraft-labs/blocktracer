@@ -59,6 +59,11 @@ jobs:
   check-edge:
     runs-on: ["self-hosted", "linux", "x64"]
     timeout-minutes: 15
+    # The Cloudflare credential and R2_ENDPOINT are secrets of the `staging` Environment only,
+    # which admits only the `staging` branch (declared in metacraft-labs/infra). A dispatch on
+    # any other ref is refused before a job that names it starts.
+    environment:
+      name: staging
     steps:
       - name: Bucket, custom domain and index rewrite exist for the staging host (read-only)
         env:
@@ -116,6 +121,9 @@ jobs:
     needs: check-edge
     runs-on: ["self-hosted", "linux", "x64"]
     timeout-minutes: 300
+    environment:
+      name: staging
+      url: https://staging.blocktracer.org/
     steps:
       - uses: actions/checkout@v4
       - name: Setup Nix
