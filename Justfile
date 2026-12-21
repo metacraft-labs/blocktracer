@@ -582,6 +582,7 @@ sec962-selftest:
     node tools/chain/check-served-trees-selftest.mjs
     node tools/chain/scratch-attestation-guard-selftest.mjs
     node tools/chain/publish-invocations-selftest.mjs
+    python3 -I tools/chain/registry-tree-gate-selftest.py
     node tools/chain/chain-data-host-selftest.mjs
     node tools/chain/synthetic-sidecar-production-selftest.mjs
     node tools/chain/bind-pinned-records-selftest.mjs

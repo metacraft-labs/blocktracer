@@ -1,0 +1,7 @@
+{
+ "chain": "gate-fixture",
+ "container": {
+  "file": "container.bin"
+ },
+ "tx": "0x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+}
