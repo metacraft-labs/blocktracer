@@ -1623,8 +1623,8 @@ async function main() {
     // is bounded and framed, but its bytes are the tool's: every refusal message is escaped where it
     // is made (`RecomputeFailed`), so no C0 or C1 control, DEL, or bidi control reaches stderr raw.
     const hostile = ['\x00', '\x07', '\x08', '\x0a', '\x0d', '\x1b', '\x1b]0;x\x07', '\x7f', '\x80', '\x85', '\x9b', '\x9f',
-      '؜', '‎', '‏', '‪', '‫', '‬', '‭', '‮', '⁦', '⁧', '⁨', '⁩'];
-    const controls = /[\x00-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]/u;
+      '\u061c', '\u200e', '\u200f', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e', '\u2066', '\u2067', '\u2068', '\u2069'];
+    const controls = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
     const hostileMsgs = hostile.map((h) => {
       const reason = `stand-in: ${h}end`;
       try { readAnswers([A], { status: 2, stdout: '', stderr: reason }); return 'accepted'; } catch (e) { return e.message; }
@@ -1638,8 +1638,8 @@ async function main() {
     // in the row's note) and the class-id refusal, which quotes the answer's own fields.
     const refusedReason = readAnswers([A], { status: 0, stderr: '',
       stdout: JSON.stringify({ format: 'aztec-avm-runtime/recomputed-class@1', ok: false, executedClassId: A,
-                               reason: 'none \x1b[2J‮ here' }) + '\n' }).get(A).refused;
-    const quoted = await recomputedClassProblem(A, { classSource: { classId: '0x\x1b]0;x\x07⁦' } }, null);
+                               reason: 'none \x1b[2J\u202e here' }) + '\n' }).get(A).refused;
+    const quoted = await recomputedClassProblem(A, { classSource: { classId: '0x\x1b]0;x\x07\u2066' } }, null);
     ck('…and so does a refused class\'s reason and a class-id refusal that quotes the answer\'s fields',
        !controls.test(refusedReason) && refusedReason.includes('\\x1b[2J\\u{202e}')
        && typeof quoted === 'string' && !controls.test(quoted) && quoted.includes('\\u{2066}'));
@@ -1957,7 +1957,7 @@ async function main() {
       '  constructor(message) { super(message); this.name = \'RecomputeFailed\'; }');
     let rawEsc = false;
     if (m11 !== null) {
-      try { throw new m11.m.RecomputeFailed('stand-in: \x1b]0;x\x07 ‮'); } catch (e) { rawEsc = controls.test(e.message); }
+      try { throw new m11.m.RecomputeFailed('stand-in: \x1b]0;x\x07 \u202e'); } catch (e) { rawEsc = controls.test(e.message); }
       await m11.done();
     }
     bite('mutation: without the escaping a control sequence from the tool reaches the terminal raw', rawEsc);
@@ -1973,7 +1973,50 @@ async function main() {
     bite('mutation: without the second look a socket swapped after the check is used', swapAccepted);
     await rm(sdir, { recursive: true, force: true });
   }
-  expectCount(229);
+  // 229 before the source scan. +2: no tools/chain text file holds a raw bidi, separator or C1
+  // character, and a planted one is found.
+  {
+    // NO SOURCE HIDES WHAT IT SAYS. A raw bidirectional control (U+202A-202E, U+2066-2069,
+    // U+200E/F, U+061C), a line or paragraph separator (U+2028/9) or a C1 control in a source
+    // file can make a reviewer's display of a line differ from what runs (the "Trojan Source"
+    // attack, CVE-2021-42574, https://trojansource.codes/). Every such character in every TEXT
+    // file under tools/chain, tracked or not, must be written as an escape. A BINARY file (a NUL
+    // in its first 8 KiB, or the gzip magic) is not text and is not scanned; each one is NAMED in
+    // the result below, so an exclusion is never silent. The set is spelled by code point here,
+    // so this file stays free of the characters too.
+    const repoTop = fileURLToPath(new URL('../..', import.meta.url));
+    const hidden = new RegExp('[\\u0080-\\u009f\\u061c\\u200e\\u200f\\u2028\\u2029\\u202a-\\u202e\\u2066-\\u2069]', 'gu');
+    const isBinary = (b) => b.subarray(0, 8192).includes(0) || (b[0] === 0x1f && b[1] === 0x8b);
+    const scan = () => {
+      const files = spawnSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', '--', 'tools/chain'],
+        { encoding: 'utf8', cwd: repoTop }).stdout.split('\n').filter((f) => f && existsSync(join(repoTop, f)));
+      const text = [], binary = [], found = [];
+      for (const f of files) {
+        const bytes = _rfs(join(repoTop, f));
+        if (isBinary(bytes)) { binary.push(f); continue; }
+        text.push(f);
+        bytes.toString('utf8').split('\n').forEach((line, i) => {
+          for (const m of line.matchAll(hidden)) found.push(`${f}:${i + 1} U+${m[0].codePointAt(0).toString(16).padStart(4, '0')}`);
+        });
+      }
+      return { text, binary, found };
+    };
+    const now = scan();
+    console.error(`  source scan: ${now.text.length} text files, binary files not scanned: `
+      + `${now.binary.length === 0 ? 'none' : now.binary.join(', ')}`);
+    if (now.found.length > 0) console.error(`  raw characters: ${now.found.join(', ')}`);
+    ck(`no tools/chain text file holds a raw bidi control, line or paragraph separator or C1 control `
+       + `(${now.text.length} text files scanned, this one among them; binary, named above: ${now.binary.length})`,
+       now.found.length === 0 && now.text.length > 100 && now.text.includes('tools/chain/replay-selftest.mjs'));
+    const plantName = `tools/chain/lib/.plant-${process.pid}.mjs`;
+    let caught = false;
+    try {
+      await writeFile(join(repoTop, plantName), `export const x = 'a${String.fromCodePoint(0x202e)}b';\n`);
+      caught = scan().found.includes(`${plantName}:1 U+202e`);
+    } finally { await rm(join(repoTop, plantName), { force: true }); }
+    bite('mutation: an untracked source with a raw U+202E planted in it is found', caught);
+  }
+  expectCount(231);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;
