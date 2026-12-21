@@ -52,11 +52,52 @@ function container(version, { profile = null, size = 4096 } = {}) {
   return b;
 }
 
+// THE LAST CHILD RUN, so a failed expectation can say WHY. An arm that checks a child's exit
+// code or output and fails used to print only `[FAILED] <claim>`, and on a runner that is all
+// there was to read: the child's own refusal, which names the cause, went nowhere.
+let lastChild = null;
+let lastChildShown = null;
+
 function run(args, env = {}) {
   return new Promise((res) => {
     execFile(process.execPath, [TOOL, ...args], { env: { ...process.env, ...env } },
-      (err, stdout, stderr) => res({ code: err?.code ?? 0, stdout, stderr }));
+      (err, stdout, stderr) => {
+        // A child killed by a signal has `err.code === null` and `err.signal` set; it did NOT
+        // exit 0. A spawn failure has a string `err.code` (ENOENT, ERR_CHILD_PROCESS_STDIO_MAXBUFFER).
+        const r = {
+          code: err ? (typeof err.code === 'number' ? err.code : null) : 0,
+          signal: err?.signal ?? null,
+          error: err && typeof err.code !== 'number' && !err.signal ? String(err.code ?? err.message) : null,
+          stdout, stderr,
+        };
+        lastChild = r;
+        res(r);
+      });
   });
+}
+
+/** `text` made safe to print: control characters escaped (a newline stays a line break),
+ *  cut to its last `max` characters and `lines` lines, each indented. */
+export function boundedTail(text, { max = 4000, lines = 40, indent = '        ' } = {}) {
+  const t = String(text ?? '');
+  let tail = t.length > max ? t.slice(-max) : t;
+  let ls = tail.split('\n');
+  if (ls.length && ls[ls.length - 1] === '') ls.pop();
+  const cutLines = ls.length > lines;
+  if (cutLines) ls = ls.slice(-lines);
+  const esc = (l) => l.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\t\r]/g,
+    (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, '0')}`);
+  const head = t.length > max || cutLines ? `${indent}… (${t.length} chars in all; the last shown)\n` : '';
+  return ls.length === 0 ? `${indent}(empty)` : head + ls.map((l) => indent + esc(l)).join('\n');
+}
+
+/** What the child run `r` did, for a failed expectation about it. */
+export function describeChild(r) {
+  if (!r) return '      (no child run precedes this check)';
+  const how = r.signal ? `killed by signal ${r.signal}` : r.error ? `did not run: ${r.error}` : `exit code ${r.code}`;
+  return `      the child run before this check: ${how}\n`
+    + `      its stderr:\n${boundedTail(r.stderr)}\n`
+    + `      its stdout (tail):\n${boundedTail(r.stdout, { max: 2000, lines: 20 })}`;
 }
 
 /** A snapshot dir with one traced transaction and one untraced one. */
@@ -139,7 +180,13 @@ export async function selftest() {
   let pass = 0, fail = 0;
   const ck = (claim, ok) => {
     if (ok) { pass++; console.log(`  [OK]     ${claim}`); }
-    else { fail++; console.log(`  [FAILED] ${claim}`); }
+    else {
+      fail++;
+      console.log(`  [FAILED] ${claim}`);
+      // Once per child run: the following failures about the same run point back to it.
+      if (lastChild !== lastChildShown) { console.log(describeChild(lastChild)); lastChildShown = lastChild; }
+      else if (lastChild) console.log('      (the same child run as the failure above)');
+    }
   };
 
   const common = async (d, stub, extra = [], env = {}) => run([
