@@ -40,8 +40,8 @@ import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericT
          DEFAULT_BLOCK_BUDGET_S }
   from './lib/replay.mjs';
 import { REDECIDABLE } from './lib/redecided-set.mjs';
-import { requestBatches, readAnswers, socketRecomputer, RecomputeFailed, RECOMPUTED_CLASS_FORMAT,
-         MAX_REQUESTS } from './lib/recompute-client.mjs';
+import { requestBatches, readAnswers, socketRecomputer, socketPathProblems, RecomputeFailed,
+         RECOMPUTED_CLASS_FORMAT, MAX_REQUESTS } from './lib/recompute-client.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -1505,6 +1505,19 @@ async function main() {
     const { createHash } = await import('node:crypto');
     const sdir = await mkdtemp(join(tmpdir(), 'recompute-socket-'));
     const sha = (b) => createHash('sha256').update(b).digest('hex');
+    // THE PATH CHECK, MADE TO HOLD FOR THE STAND-IN. Production requires every component of the
+    // socket path to be root's; a selftest can create nothing root-owned, so these arms run the
+    // real check with two test-only inputs: the selftest's own uid counts as root, and the
+    // directories ABOVE the stand-in's private directory (here /tmp, which is 1777) are reported
+    // as root's 0755. The private directory and the socket itself are checked as they really are.
+    const { lstatSync } = await import('node:fs');
+    const aboveSdir = (path) => path === '/' || sdir.startsWith(`${path}/`);
+    const trusted = {
+      trustedUid: process.getuid(),
+      lstat: (path) => (aboveSdir(path)
+        ? { isSymbolicLink: () => false, isDirectory: () => true, isSocket: () => false, uid: 0, mode: 0o40755, dev: 1, ino: 1 }
+        : lstatSync(path)),
+    };
     const seen = [];
     const standIn = (mode, answers) => {
       const path = join(sdir, `${mode}.sock`);
@@ -1543,20 +1556,20 @@ async function main() {
       });
       // close() also ends the connections it left open (the `slow` one never answers).
       const close = () => new Promise((r) => { for (const c of conns) c.destroy(); server.close(r); });
-      return new Promise((res) => server.listen(path, () => res({ path, close })));
+      return new Promise((res) => server.listen(path, async () => { await chmod(path, 0o660); res({ path, close }); }));
     };
     const tryRun = async (opts, text) => {
-      try { return { r: await socketRecomputer(opts)(text) }; } catch (e) { return { e }; }
+      try { return { r: await socketRecomputer({ ...trusted, ...opts })(text) }; } catch (e) { return { e }; }
     };
     const okSrv = await standIn('good', out(good(A)));
-    const run1 = await socketRecomputer({ socketPath: okSrv.path })(out({ executedClassId: A }));
+    const run1 = await socketRecomputer({ socketPath: okSrv.path , ...trusted })(out({ executedClassId: A }));
     const s1 = seen.at(-1);
     ck('the socket runner sends a request header with a fresh 32-byte nonce, then the batch, and '
        + 'reads the answers back under a status line that names that nonce',
        /^#blocktracer-recompute-request\/1 nonce=[0-9a-f]{64}$/.test(s1.header)
        && s1.batch === out({ executedClassId: A }) && run1.status === 0
        && readAnswers([A], run1).get(A).contractClass.id === A);
-    await socketRecomputer({ socketPath: okSrv.path })(out({ executedClassId: A }));
+    await socketRecomputer({ socketPath: okSrv.path , ...trusted })(out({ executedClassId: A }));
     ck('…and the nonce is fresh for every connection', seen.at(-1).header !== s1.header);
     await okSrv.close();
     const refusedBy = {};
@@ -1573,10 +1586,10 @@ async function main() {
        && /sha256/.test(refusedBy.wrongSha) && /not a status line|after the status/.test(refusedBy.trailing)
        && /nonce/.test(refusedBy.forged));
     const exit3 = await standIn('exit3', `${JSON.stringify({ ok: false, unavailable: 'none here' })}\n`);
-    const r3 = await socketRecomputer({ socketPath: exit3.path })(out({ executedClassId: A }));
+    const r3 = await socketRecomputer({ socketPath: exit3.path , ...trusted })(out({ executedClassId: A }));
     await exit3.close();
     const exit2 = await standIn('exit2', '');
-    const r2 = await socketRecomputer({ socketPath: exit2.path })(out({ executedClassId: A }));
+    const r2 = await socketRecomputer({ socketPath: exit2.path , ...trusted })(out({ executedClassId: A }));
     await exit2.close();
     ck('…the tool\'s own exit status travels in the status line: 3 is refused as "no recomputer" '
        + 'with its reason, 2 as an exit other than 0',
@@ -1594,7 +1607,81 @@ async function main() {
        + 'that is not there are each refused',
        slowE instanceof RecomputeFailed && /did not answer within 1 s/.test(slowE.message) && Date.now() - t0 < 5000
        && hugeE instanceof RecomputeFailed && /more than 1024 bytes/.test(hugeE.message)
-       && noSock instanceof RecomputeFailed && /cannot reach/.test(noSock.message));
+       && noSock instanceof RecomputeFailed && /absent\.sock: ENOENT/.test(noSock.message));
+    // THE SOCKET'S IDENTITY IS ITS PATH. Node has no SO_PEERCRED, so before it connects the
+    // client requires every directory on the path to be root's, not a link, and not writable by
+    // group or other, and the leaf to be a root-owned socket of mode 0660. Each requirement is
+    // checked twice: on the REAL filesystem, where the defect is one among several (nothing here
+    // is root's), and on a table where it is the ONLY defect, so a mutant without that one check
+    // accepts the table.
+    const me = process.getuid();
+    const fsd = await mkdtemp(join(tmpdir(), 'recompute-path-'));
+    await mkdir(join(fsd, 'gw')); await chmod(join(fsd, 'gw'), 0o770);
+    await mkdir(join(fsd, 'd')); await chmod(join(fsd, 'd'), 0o755);
+    const { symlink } = await import('node:fs/promises');
+    await symlink(join(fsd, 'd'), join(fsd, 'link'));
+    await writeFile(join(fsd, 'd', 'file.sock'), '');
+    const realSock = await new Promise((res) => { const srv = net.createServer(); srv.listen(join(fsd, 'd', 'x.sock'), () => res(srv)); });
+    const realProblems = (p) => socketPathProblems(p).problems.join(' | ');
+    const realUser = realProblems(join(fsd, 'd', 'x.sock'));
+    const realGw = realProblems(join(fsd, 'gw', 'x.sock'));
+    const realLink = realProblems(join(fsd, 'link', 'x.sock'));
+    const realFile = realProblems(join(fsd, 'd', 'file.sock'));
+    await new Promise((r) => realSock.close(r));
+    await rm(fsd, { recursive: true, force: true });
+    ck('the socket path is refused on the real filesystem for a directory a user owns, a '
+       + 'group-writable directory, a symbolic link on the way, and a leaf that is not a socket',
+       realUser.includes(`${fsd} is owned by uid ${me}, not root`)
+       && realGw.includes(`${join(fsd, 'gw')} is group- or other-writable`)
+       && realLink.includes(`${join(fsd, 'link')} is a symbolic link`)
+       && realFile.includes(`${join(fsd, 'd', 'file.sock')} is not a socket`));
+    const node = (kind, uid, mode, ino = 7) => ({
+      isSymbolicLink: () => kind === 'link', isDirectory: () => kind === 'dir', isSocket: () => kind === 'sock',
+      uid, mode: { dir: 0o40000, sock: 0o140000, file: 0o100000, link: 0o120000 }[kind] | mode, dev: 1, ino });
+    const goodTable = () => ({ '/': node('dir', 0, 0o755), '/run': node('dir', 0, 0o755),
+      '/run/brc': node('dir', 0, 0o755), '/run/brc/x.sock': node('sock', 0, 0o660) });
+    const onTable = (table) => (p) => { if (!(p in table)) { const e = new Error(p); e.code = 'ENOENT'; throw e; } return table[p]; };
+    const defects = {
+      userDir: (t) => { t['/run/brc'] = node('dir', 1000, 0o755); },
+      groupWritable: (t) => { t['/run/brc'] = node('dir', 0, 0o775); },
+      otherWritable: (t) => { t['/run'] = node('dir', 0, 0o757); },
+      // A real link's own mode is 0777; here it is 0755 so that its TYPE is the only defect.
+      linkOnTheWay: (t) => { t['/run/brc'] = node('link', 0, 0o755); },
+      notASocket: (t) => { t['/run/brc/x.sock'] = node('file', 0, 0o660); },
+      userSocket: (t) => { t['/run/brc/x.sock'] = node('sock', 1000, 0o660); },
+      openSocket: (t) => { t['/run/brc/x.sock'] = node('sock', 0, 0o666); },
+    };
+    const tableProblems = (check, defect) => {
+      const t = goodTable(); if (defect) defects[defect](t);
+      return check('/run/brc/x.sock', { lstat: onTable(t) }).problems;
+    };
+    ck('…and on a table where it is the only defect: a root-owned 0755 path to a root-owned 0660 '
+       + 'socket passes, and each single defect (also another\'s socket, or a mode that opens it to '
+       + 'others) is refused with exactly one problem',
+       tableProblems(socketPathProblems, null).length === 0
+       && Object.keys(defects).every((d) => tableProblems(socketPathProblems, d).length === 1));
+    ck('…and a path that is not normalised is refused (a `..` could leave the checked directories)',
+       socketPathProblems('/run/brc/../x.sock', { lstat: onTable(goodTable()) }).problems.length === 1);
+    // THE SAME SOCKET AFTER CONNECTING: a path swapped between the check and the connection is
+    // refused. Here the second look at the leaf reports another inode.
+    let looks = 0;
+    const swapped = { ...trusted, lstat: (p) => {
+      const st = trusted.lstat(p);
+      if (!p.endsWith('.sock')) return st;
+      looks += 1;
+      return looks === 1 ? st : { ...st, isSocket: () => true, isSymbolicLink: () => false,
+        isDirectory: () => false, uid: st.uid, mode: st.mode, dev: st.dev, ino: st.ino + 1 };
+    } };
+    const swapSrv = await standIn('good', out(good(A)));
+    const { e: swapE } = await tryRun({ socketPath: swapSrv.path, ...swapped }, out({ executedClassId: A }));
+    const { e: untrustedE } = await tryRun({ socketPath: swapSrv.path, trustedUid: 0, lstat: lstatSync }, out({ executedClassId: A }));
+    const sentBefore = seen.length;
+    await swapSrv.close();
+    ck('…the socket is looked at again once connected, and one that is not the inode checked is '
+       + 'refused; a real stand-in under a user\'s directory is refused before anything is sent',
+       swapE instanceof RecomputeFailed && /replaced/.test(swapE.message)
+       && untrustedE instanceof RecomputeFailed && /not root/.test(untrustedE.message)
+       && seen.length === sentBefore);
     ck('…and a socket path that is not absolute is refused before connecting',
        failsWith(() => socketRecomputer({ socketPath: 'relative.sock' }), /absolute/));
     // ONLY THE DEFINITION AND THE REAL CHECK NAME THE DIRECT RUNNER: production asks the unit.
@@ -1642,7 +1729,7 @@ async function main() {
     // The socket runner's three checks of the status line, each removed in turn.
     const socketAccepts = async (m, mode) => {
       const srv = await standIn(mode, out(good(A)));
-      try { await m.socketRecomputer({ socketPath: srv.path })(out({ executedClassId: A })); return true; }
+      try { await m.socketRecomputer({ socketPath: srv.path, ...trusted })(out({ executedClassId: A })); return true; }
       catch { return false; } finally { await srv.close(); }
     };
     const m4 = await mutantOf('  if (status.nonce !== nonce) {', '  if (false) {');
@@ -1657,9 +1744,31 @@ async function main() {
     bite('mutation: without the hash a status line over other content is read',
        m6 !== null && await socketAccepts(m6.m, 'wrongSha'));
     await m6?.done();
+    // The path checks, each removed in turn: the table with that one defect is then accepted.
+    for (const [needle, defect, what] of [
+      ["    if (!owners.has(st.uid)) problems.push(", 'userDir', 'a directory another user owns'],
+      ["    if (st.mode & 0o022) problems.push(", 'groupWritable', 'a group-writable directory'],
+      ["    if (!st.isDirectory()) problems.push(", 'linkOnTheWay', 'a symbolic link on the way'],
+      ["  if (!leaf.isSocket()) problems.push(", 'notASocket', 'a leaf that is not a socket'],
+    ]) {
+      const mp = await mutantOf(needle, `${needle.replace(/\S.*$/, '')}if (false) problems.push(`);
+      bite(`mutation: without the check, ${what} is accepted`,
+        mp !== null && tableProblems(mp.m.socketPathProblems, defect).length === 0);
+      await mp?.done();
+    }
+    const m7 = await mutantOf('      if (again.dev !== before.dev || again.ino !== before.ino) {', '      if (false) {');
+    let swapAccepted = false;
+    if (m7 !== null) {
+      looks = 0;
+      const srv = await standIn('good', out(good(A)));
+      try { await m7.m.socketRecomputer({ socketPath: srv.path, ...swapped })(out({ executedClassId: A })); swapAccepted = true; } catch { /* refused */ }
+      await srv.close();
+      await m7.done();
+    }
+    bite('mutation: without the second look a socket swapped after the check is used', swapAccepted);
     await rm(sdir, { recursive: true, force: true });
   }
-  expectCount(206);
+  expectCount(215);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

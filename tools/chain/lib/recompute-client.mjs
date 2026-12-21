@@ -50,7 +50,8 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { createConnection } from 'node:net';
-import { isAbsolute, join } from 'node:path';
+import { lstatSync } from 'node:fs';
+import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 
 export const RECOMPUTED_CLASS_FORMAT = 'aztec-avm-runtime/recomputed-class@1';
 /** The tool's own bounds on one batch (`recompute_executed_classes.mjs`); larger sets are split. */
@@ -200,17 +201,65 @@ export function readReply(reply, nonce) {
 }
 
 /**
+ * WHAT THE CLIENT REQUIRES OF THE SOCKET PATH, which is the only identity the unit has: Node cannot
+ * ask a Unix socket for its peer's credentials (no SO_PEERCRED), and whoever is listening on the
+ * path reads the batch and the nonce and writes the reply. So the path must be one only root can
+ * have placed: absolute and normalised; every directory on it a directory (not a symbolic link),
+ * owned by root, and writable by neither group nor other; the leaf a socket (not a link), owned by
+ * root, mode exactly 0660. Each component is read with `lstat`, so no link is followed.
+ *
+ * Returns `{problems, leaf}`: every requirement that does not hold, and the leaf's `{dev, ino}` for
+ * the second look after connecting. `trustedUid` and `lstat` exist for the selftest, which can
+ * create nothing root-owned; production passes neither.
+ */
+export function socketPathProblems(socketPath, { lstat = lstatSync, trustedUid = 0 } = {}) {
+  if (typeof socketPath !== 'string' || !isAbsolute(socketPath) || resolvePath(socketPath) !== socketPath
+      || socketPath === '/') {
+    return { problems: [`${JSON.stringify(socketPath)} is not an absolute, normalised socket path`], leaf: null };
+  }
+  const owners = new Set([0, trustedUid]);
+  const problems = [];
+  const parts = socketPath.split('/').slice(1);
+  const dirs = ['/'];
+  for (const part of parts.slice(0, -1)) dirs.push(join(dirs.at(-1), part));
+  const look = (path) => {
+    try { return lstat(path); } catch (e) { problems.push(`${path}: ${e.code ?? e.message}`); return null; }
+  };
+  const mode = (st) => (st.mode & 0o7777).toString(8).padStart(4, '0');
+  for (const dir of dirs) {
+    const st = look(dir);
+    if (st === null) continue;
+    if (!st.isDirectory()) problems.push(`${dir} is ${st.isSymbolicLink() ? 'a symbolic link' : 'not a directory'}`);
+    if (!owners.has(st.uid)) problems.push(`${dir} is owned by uid ${st.uid}, not root`);
+    if (st.mode & 0o022) problems.push(`${dir} is group- or other-writable (mode ${mode(st)})`);
+  }
+  const leaf = look(socketPath);
+  if (leaf === null) return { problems, leaf: null };
+  if (!leaf.isSocket()) problems.push(`${socketPath} is not a socket${leaf.isSymbolicLink() ? ' (a symbolic link)' : ''}`);
+  if (!owners.has(leaf.uid)) problems.push(`${socketPath} is owned by uid ${leaf.uid}, not root`);
+  if ((leaf.mode & 0o7777) !== 0o660) problems.push(`${socketPath} has mode ${mode(leaf)}, not 0660`);
+  return { problems, leaf: { dev: leaf.dev, ino: leaf.ino } };
+}
+
+/**
  * The production runner: one connection to the unit's socket per batch (see the wire protocol in
  * the header). Resolves to `{status, stdout, stderr}` as `readAnswers` takes it; rejects with
  * RecomputeFailed when the socket cannot be reached, the unit does not answer within
  * `timeoutSeconds`, the reply is longer than `maxBytes`, or its status line does not hold.
  */
 export function socketRecomputer({ socketPath, timeoutSeconds = 900, maxBytes = 256 << 20,
-                                   connect = createConnection }) {
+                                   connect = createConnection, lstat = lstatSync, trustedUid = 0 }) {
   if (typeof socketPath !== 'string' || !isAbsolute(socketPath)) {
     throw new RecomputeFailed(`${JSON.stringify(socketPath)} is not an absolute socket path`);
   }
   return (text) => new Promise((resolve, reject) => {
+    // The path is checked before EVERY connection, and nothing is sent unless it holds.
+    const { problems, leaf: before } = socketPathProblems(socketPath, { lstat, trustedUid });
+    if (problems.length > 0) {
+      reject(new RecomputeFailed(`the recomputation socket ${socketPath} is not one only root can have `
+        + `placed: ${problems.join('; ')}`));
+      return;
+    }
     const nonce = randomBytes(32).toString('hex');
     const chunks = [];
     let size = 0;
@@ -242,8 +291,17 @@ export function socketRecomputer({ socketPath, timeoutSeconds = 900, maxBytes = 
         reject(e);
       }
     });
-    // The header, then the batch, then a half-close: the tool reads its stdin to the end.
-    sock.end(`${REQUEST_HEADER} nonce=${nonce}\n${text}`);
+    sock.on('connect', () => {
+      // The second look: the path still names the inode that was checked, so the socket was not
+      // swapped between the check and the connection.
+      let again;
+      try { again = lstat(socketPath); } catch (e) { return fail(`the recomputation socket ${socketPath} is gone: ${e.code ?? e.message}`); }
+      if (again.dev !== before.dev || again.ino !== before.ino) {
+        return fail(`the recomputation socket ${socketPath} was replaced between the check and the connection`);
+      }
+      // The header, then the batch, then a half-close: the tool reads its stdin to the end.
+      sock.end(`${REQUEST_HEADER} nonce=${nonce}\n${text}`);
+    });
   });
 }
 
