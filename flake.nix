@@ -1139,11 +1139,38 @@
             mkdir -p $out/bin
             install -m 0755 bin/blocktracer-publish $out/bin/
             install -m 0755 bin/blocktracer-chain-ingest $out/bin/.blocktracer-chain-ingest-unwrapped
+            # THE RE-DERIVATION, OFFLINE, FROM THE PINNED RELEASES (SEC-962). A delta re-derives a
+            # shown class whose capture offers no bundle only when given `--rederive-tool`, and
+            # withdraws it otherwise. The ingest this package ships always carries the packaged
+            # tool and reads each release from the capture runtime's own pinned-release set
+            # (`--rederive-releases`, the directory the follower exports as
+            # AZTEC_PINNED_RELEASE_FETCHES), never from the registry: a release that set does
+            # not hold is not re-derived, so the class is withdrawn. `node` runs the tool.
             makeWrapper $out/bin/.blocktracer-chain-ingest-unwrapped $out/bin/blocktracer-chain-ingest \
-              --prefix PATH : ${pkgs.brotli}/bin
+              --prefix PATH : ${pkgs.brotli}/bin:${followerNodejs}/bin \
+              --add-flags "--rederive-tool ${chain.chainTools}/tools/chain/rederive-class.mjs" \
+              --add-flags "--rederive-releases ${chain.avmRuntime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES}"
             install -m 0755 bin/static-export $out/bin/.static-export-unwrapped
             makeWrapper $out/bin/.static-export-unwrapped $out/bin/static-export \
               --set DESIGN_SYSTEM_SRC ${codetracer-design-system}
+          '';
+          # The ingest's re-derivation, checked in the sandbox (no network): the wrapper carries
+          # both flags, and the packaged tool re-derives a class from the pinned-release set it
+          # names. Dropping either flag, the tool or the set turns the build red.
+          doInstallCheck = true;
+          installCheckPhase = ''
+            runHook preInstallCheck
+            w=$out/bin/blocktracer-chain-ingest
+            grep -qF -- '--rederive-tool ${chain.chainTools}/tools/chain/rederive-class.mjs' "$w"
+            grep -qF -- '--rederive-releases ${chain.avmRuntime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES}' "$w"
+            rel=${chain.avmRuntime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES}/@aztec+protocol-contracts@5.3.0-nightly.20260819
+            ${followerNodejs}/bin/node ${chain.chainTools}/tools/chain/rederive-class.mjs \
+              --name "$(${pkgs.jq}/bin/jq -r .name "$rel/pin.json")" \
+              --version "$(${pkgs.jq}/bin/jq -r .version "$rel/pin.json")" \
+              --integrity "$(${pkgs.jq}/bin/jq -r .integrity "$rel/pin.json")" \
+              --contract FeeJuice --tarball "$rel/release.tgz" > rederived.json
+            ${pkgs.jq}/bin/jq -e '.ok == true and (.debugDigest | length > 0)' rederived.json > /dev/null
+            runHook postInstallCheck
           '';
         };
         packages.chain-runtime = chain.avmRuntime;

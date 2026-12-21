@@ -66,13 +66,19 @@ proc usage() =
   blocktracer-chain-ingest --snapshot DIR --out DIR [--generation G]
                            [--scope full|curated|curatedIfWhole|delta] [--base DIR]
                            [--container-encoding br|identity]
-                           [--rederive-tool tools/chain/rederive-class.mjs]
+                           [--rederive-tool tools/chain/rederive-class.mjs
+                            [--rederive-releases DIR]]
                            [--debug-digest-tool tools/chain/debug-digest.mjs]
 
   --rederive-tool lets a delta name a served bundle in its own pointer for a shown
   class whose capture offers no bundle, after re-deriving that bundle from the
   release tools/chain/source-display.json pins (fetched from the npm registry).
   Without it every such class is withdrawn (Static-Site-Architecture.md §2.1a).
+
+  --rederive-releases reads each release from a pinned-release set instead of the
+  registry: a directory holding, per release, `release.tgz` and the `pin.json` that
+  names it (the capture runtime's pinned-release-fetches, AZTEC_PINNED_RELEASE_FETCHES).
+  A release the set does not hold is not re-derived, and its class is withdrawn.
 
   --debug-digest-tool recomputes, by the shared digest rule, the debug digest of every
   source bundle the capture or its sidecar offers for a class the source-display rule
@@ -90,6 +96,7 @@ proc main() =
     encoding = ceBrotli
     pending = ""
     rederiveTool = ""
+    rederiveReleases = ""
     debugDigestTool = ""
 
   proc assign(k, v: string) =
@@ -115,12 +122,13 @@ proc main() =
         quit 2
     of "base": baseDir = v
     of "rederive-tool": rederiveTool = v
+    of "rederive-releases": rederiveReleases = v
     of "debug-digest-tool": debugDigestTool = v
     else: discard
 
   const valueFlags = ["snapshot", "s", "out", "o", "generation", "g", "scope",
                       "container-encoding", "base", "rederive-tool",
-                      "debug-digest-tool"]
+                      "rederive-releases", "debug-digest-tool"]
   var p = initOptParser()
   for kind, key, val in p.getopt():
     case kind
@@ -148,6 +156,10 @@ proc main() =
     stderr.writeLine "error: --scope delta needs --base DIR, the tree this chain " &
       "has already published"
     quit 2
+  if rederiveReleases.len > 0 and (rederiveTool.len == 0 or not dirExists(rederiveReleases)):
+    stderr.writeLine "error: --rederive-releases needs --rederive-tool and an existing " &
+      "directory, got '" & rederiveReleases & "'"
+    quit 2
   createDir outDir
   var ing: IngestResult
   try:
@@ -155,8 +167,7 @@ proc main() =
                                       generation: generation, scope: scope,
                                       containerEncoding: encoding,
                                       baseDir: baseDir,
-                                      rederive: (if rederiveTool.len == 0: nil
-                                                 else: nodeRederiver(rederiveTool, fetch = true)),
+                                      rederive: ingestRederiver(rederiveTool, rederiveReleases),
                                       debugDigest: (if debugDigestTool.len == 0: nil
                                                     else: nodeDebugDigester(debugDigestTool))))
   except CatchableError as e:

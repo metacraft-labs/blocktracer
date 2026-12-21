@@ -159,7 +159,11 @@ the admission function admits the served bundle, every served source file hashes
 to the release's, and the served bundle equals the one re-derived, byte for byte.
 Anything else is a withdrawal. No digest stored in the served store is trusted.
 The ingest re-derives only when given `--rederive-tool`; without it every such
-class is withdrawn.
+class is withdrawn. With `--rederive-releases DIR` it reads each release from a
+pinned-release set (per release, `release.tgz` and the `pin.json` naming it) and
+never from the registry; a release the set does not hold is not re-derived. The
+packaged ingest (`packages.site-publisher`) always runs with the packaged tool and
+the capture runtime's own pinned-release set, so production re-derives offline.
 
 **The publish withdraws what the current list no longer admits, then checks, then
 switches conditionally.** A class the generation does not judge keeps the pointer

@@ -89,6 +89,40 @@ proc nodeRederiver*(tool: string,
     result.debugSymbols = j{"debugSymbols"}
     result.fileMap = j{"fileMap"}
 
+proc pinnedReleaseTarballs*(dir: string): proc (r: AllowedRelease): string =
+  ## The release tarballs of a PINNED-RELEASE SET (SEC-962): a directory laid out as the
+  ## capture runtime's `nix/pinned-release-fetches.nix` writes it, and as the follower
+  ## exports it under `AZTEC_PINNED_RELEASE_FETCHES` — one entry per release (a
+  ## directory, or a link to one) holding the registry tarball `release.tgz` and
+  ## `pin.json` (`{name, version, integrity, resolved}`). A release resolves to its
+  ## `release.tgz` only when its entry's `pin.json` states EXACTLY its name, version and
+  ## integrity; anything else, and a release the set does not hold, resolves to `""`, so
+  ## it is not re-derived and its class is withdrawn. The tool checks the bytes against
+  ## the integrity again, so the set's own word is never trusted for them.
+  var byPin = initTable[string, string]()
+  if dirExists(dir):
+    for kind, entry in walkDir(dir):
+      if kind notin {pcDir, pcLinkToDir}: continue
+      let tgz = entry / "release.tgz"
+      if not fileExists(tgz): continue
+      try:
+        let pin = parseJson(readFile(entry / "pin.json"))
+        byPin[pin{"name"}.getStr & "@" & pin{"version"}.getStr & " " &
+              pin{"integrity"}.getStr] = tgz
+      except CatchableError: discard
+  result = proc (r: AllowedRelease): string =
+    byPin.getOrDefault(r.name & "@" & r.version & " " & r.integrity)
+
+proc ingestRederiver*(tool, releasesDir: string): Rederiver =
+  ## The ingest command line's re-derivation (`blocktracer-chain-ingest --rederive-tool
+  ## TOOL [--rederive-releases DIR]`): none without a tool, so every unbundled shown
+  ## class is withdrawn; with a pinned-release set, each release is read from it and
+  ## never fetched (`pinnedReleaseTarballs`); with a tool and no set, from the registry.
+  if tool.len == 0: return nil
+  if releasesDir.len > 0:
+    return nodeRederiver(tool, pinnedReleaseTarballs(releasesDir), fetch = false)
+  nodeRederiver(tool, fetch = true)
+
 type
   DebugDigest* = object
     ## A source bundle's debug digest, recomputed from the debug information it carries

@@ -5813,8 +5813,56 @@ suite "a judged class its capture offers no bundle for: re-derived from its rele
     defer: cleanup(r)
     expectWithdrawn(r, "not to its sourceBundleId")
 
+  # THE PRODUCTION WIRING (SEC-962): the packaged ingest is run with
+  # `--rederive-tool … --rederive-releases <the runtime's pinned-release set>`
+  # (`ingestRederiver`), so a delta re-derives offline from the set the follower exports
+  # as AZTEC_PINNED_RELEASE_FETCHES; without the tool the class is withdrawn. The set is
+  # laid out here as `nix/pinned-release-fetches.nix` writes it, from the same pinned
+  # tarball this suite reads.
+  proc pinnedSet(tag: string, integrity = Release53.integrity): string =
+    result = tempOut(tag)
+    let entry = result / "@aztec+protocol-contracts@5.3.0-nightly.20260819"
+    createDir entry
+    copyFile(tarball53, entry / "release.tgz")
+    writeFile(entry / "pin.json", $(%*{"integrity": integrity, "name": Release53.name,
+      "resolved": "https://example.invalid/protocol-contracts.tgz", "version": Release53.version}))
+
+  test "the ingest's re-derivation from the pinned-release set: re-derived offline":
+    let dir = pinnedSet("ub-set")
+    defer: removeDir dir
+    ck pinnedReleaseTarballs(dir)(Release53) ==
+       dir / "@aztec+protocol-contracts@5.3.0-nightly.20260819" / "release.tgz"
+    let r = unbundledOver("ub-set-ok", nil, rederive = ingestRederiver(rederiveTool, dir))
+    defer: cleanup(r)
+    if not r.ok: checkpoint("refused: " & r.said)
+    ck r.ok
+    let own = shownBundleDir(r.outDir) / "current.json"
+    ck fileExists(own) and parseJson(readFile(own)) == servedPointer(r.base)
+    ck r.ing.unbundledWithdrawn.len == 0
+
+  test "the ingest given no re-derive tool withdraws, set or no set":
+    let dir = pinnedSet("ub-set-notool")
+    defer: removeDir dir
+    ck ingestRederiver("", dir) == nil
+    let r = unbundledOver("ub-set-notool", nil, rederive = ingestRederiver("", dir))
+    defer: cleanup(r)
+    expectWithdrawn(r, "not available")
+
+  test "a set whose pin.json names other bytes, or that lacks the release, is not used":
+    let wrongPin = pinnedSet("ub-set-wrongpin", integrity = "sha512-" & "A".repeat(86) & "==")
+    let empty = tempOut("ub-set-empty")
+    createDir empty
+    defer:
+      removeDir wrongPin
+      removeDir empty
+    ck pinnedReleaseTarballs(wrongPin)(Release53) == ""
+    ck pinnedReleaseTarballs(empty)(Release53) == ""
+    let r = unbundledOver("ub-set-wrong", nil, rederive = ingestRederiver(rederiveTool, wrongPin))
+    defer: cleanup(r)
+    expectWithdrawn(r, "fetching is off")
+
   test "assertion count":
-    expectCount(4 + 9 * 3 + 3)
+    expectCount(4 + 9 * 3 + 3 + 4 + 4 + 5)
 
 # THE RELEASE TARBALL COMES FROM ITS VARIABLE ALONE (SEC-962). The flake fetches it by a
 # fixed-output derivation and every dev shell exports it as BT_PROTOCOL_CONTRACTS_53_TGZ;
