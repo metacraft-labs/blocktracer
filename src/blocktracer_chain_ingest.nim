@@ -156,7 +156,7 @@ proc main() =
                                       containerEncoding: encoding,
                                       baseDir: baseDir,
                                       rederive: (if rederiveTool.len == 0: nil
-                                                 else: nodeRederiver(rederiveTool)),
+                                                 else: nodeRederiver(rederiveTool, fetch = true)),
                                       debugDigest: (if debugDigestTool.len == 0: nil
                                                     else: nodeDebugDigester(debugDigestTool))))
   except CatchableError as e:

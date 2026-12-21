@@ -518,6 +518,42 @@
           traceFormatNim = codetracer-trace-format-nim;
           nimDeps = [ nim-stew nim-results nim-unittest2 ];
         };
+        # ── THE 5.3.0-NIGHTLY PROTOCOL CONTRACTS RELEASE, FOR THE TESTS (SEC-962) ──
+        #
+        # The suites that re-derive FeeJuice from `@aztec/protocol-contracts@
+        # 5.3.0-nightly.20260819` read its tarball from $BT_PROTOCOL_CONTRACTS_53_TGZ,
+        # which every dev shell below exports, and from nowhere else: no store scan,
+        # no registry fetch, so a test never touches the network. Without the
+        # variable they fail and say how to get it.
+        #
+        # ONE SOURCE OF TRUTH. The URL and the sha512 integrity are read from
+        # tools/chain/private-path-allowlist.json, the entry that already cites this
+        # release, so nothing is retyped here. Evaluation also refuses unless
+        # tools/chain/source-display.json lists the same name, version and
+        # integrity, so the two citations cannot drift apart unnoticed.
+        protocolContracts53 =
+          let
+            name = "@aztec/protocol-contracts";
+            version = "5.3.0-nightly.20260819";
+            allowlist = builtins.fromJSON (builtins.readFile ./tools/chain/private-path-allowlist.json);
+            cited = builtins.filter (e: e.release.package == name && e.release.version == version)
+              allowlist.entries;
+            release = (builtins.head cited).release;
+            display = builtins.fromJSON (builtins.readFile ./tools/chain/source-display.json);
+            listed = builtins.filter
+              (r: r.name == name && r.version == version && r.integrity == release.integrity)
+              display.releases;
+          in
+          assert pkgs.lib.assertMsg (builtins.length cited == 1)
+            "private-path-allowlist.json must cite ${name}@${version} exactly once";
+          assert pkgs.lib.assertMsg (builtins.length listed == 1)
+            "source-display.json must list ${name}@${version} with the integrity private-path-allowlist.json cites";
+          pkgs.fetchurl {
+            name = "protocol-contracts-${version}.tgz";
+            url = release.tarball;
+            hash = release.integrity;
+          };
+
         fixtureAvm = pkgs.fetchurl {
           name = "blocktracer-fixture-avm.wasm";
           url = "https://github.com/metacraft-labs/aztec-avm-runtime/releases/download/avm-wasm-41af520a/avm.wasm";
@@ -604,6 +640,9 @@
           # `ct-writer/build.rs` reads, and the same string serves both.
           CT_NIM_EXTRA_PATHS =
             builtins.concatStringsSep ":" [ nim-stew nim-results nim-unittest2 ];
+          # The pinned release tarball the SEC-962 suites re-derive FeeJuice from
+          # (`protocolContracts53` above). The only place a test reads it from.
+          BT_PROTOCOL_CONTRACTS_53_TGZ = "${protocolContracts53}";
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # ── THE SUI COMPILER'S SANDBOX ────────────────────────────────────
           #
@@ -1108,6 +1147,9 @@
         # are v5. Nothing deployed resolves through it — the follower, the
         # published packages and every release come from `chain`.
         packages.chain-runtime-historical = chainHistorical.avmRuntime;
+        # The 5.3.0-nightly protocol contracts tarball, fetched by its cited sha512
+        # (`protocolContracts53`); the dev shells export it as BT_PROTOCOL_CONTRACTS_53_TGZ.
+        packages.protocol-contracts-5-3-0-tarball = protocolContracts53;
         # THE CLASS RECOMPUTATION'S RELEASE RUNTIME (Source-Resolution §4.4, "where the class comes
         # from"): the replay code with its recomputer pin embedded at build time, its read-only
         # install, and the launcher `bin/recompute-node`. Built from the PINNED runtime source by

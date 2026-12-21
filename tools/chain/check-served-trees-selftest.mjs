@@ -953,9 +953,10 @@ console.log('the upstream allow-list: the pinned release\'s own build paths, and
   'the allow-list is the reviewed bytes (sha256 7bdcb73f…6a9f)');
 }
 // THE LIST IS EXACTLY THE PINNED ARTIFACT'S ABSOLUTE file_map PATHS. The tarball comes
-// from $BT_UPSTREAM_ARTIFACT_TGZ, else a cache, else a fetch under a hard timeout;
-// whichever it is, its sha512 must equal the integrity the list cites, so no unverified
-// byte is read. Without any of them this FAILS: the proof is never skipped.
+// from $BT_PROTOCOL_CONTRACTS_53_TGZ (the flake's fixed-output fetch, which `nix develop`
+// exports) and nowhere else: no cache, no registry, so this proof never touches the
+// network. Its sha512 must equal the integrity the list cites, so no unverified byte is
+// read. Without it this FAILS: the proof is never skipped.
 function tarMember(tar, want) {
   let paxPath = null;
   for (let off = 0; off + 512 <= tar.length;) {
@@ -981,27 +982,18 @@ function tarMember(tar, want) {
 async function pinnedTarball(entry) {
   const want = entry.release.integrity;
   const verify = (b) => `sha512-${createHash('sha512').update(b).digest('base64')}` === want;
-  const env = process.env.BT_UPSTREAM_ARTIFACT_TGZ;
-  if (env) {
-    const b = readFileSync(env);
-    assert.ok(verify(b), `$BT_UPSTREAM_ARTIFACT_TGZ (${env}) does not match the cited integrity`);
-    return { bytes: b, from: '$BT_UPSTREAM_ARTIFACT_TGZ' };
+  // The older name is still read, second, so a caller that sets only it keeps working.
+  const name = ['BT_PROTOCOL_CONTRACTS_53_TGZ', 'BT_UPSTREAM_ARTIFACT_TGZ'].find((v) => process.env[v]);
+  if (!name) {
+    throw new Error('$BT_PROTOCOL_CONTRACTS_53_TGZ is not set: it names the pinned release '
+      + 'tarball, which the flake fetches by a fixed-output derivation and `nix develop` '
+      + 'exports. Run this selftest inside `nix develop`.');
   }
-  const cached = join(process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? '.', '.cache'), 'blocktracer', 'upstream',
-    `${createHash('sha256').update(want).digest('hex').slice(0, 32)}.tgz`);
-  if (existsSync(cached) && verify(readFileSync(cached))) return { bytes: readFileSync(cached), from: 'the cache' };
-  let res;
-  try {
-    res = await fetch(entry.release.tarball, { signal: AbortSignal.timeout(60000), headers: { 'user-agent': 'artifact-check/1' } });
-  } catch (e) {
-    throw new Error(`the pinned release cannot be read: set $BT_UPSTREAM_ARTIFACT_TGZ to ${entry.release.tarball} (${e.message})`);
-  }
-  assert.ok(res.ok, `fetching ${entry.release.tarball}: HTTP ${res.status}`);
-  const b = Buffer.from(await res.arrayBuffer());
-  assert.ok(verify(b), `${entry.release.tarball} does not match the cited integrity`);
-  mkdirSync(dirname(cached), { recursive: true });
-  writeFileSync(cached, b);
-  return { bytes: b, from: entry.release.tarball };
+  const path = process.env[name];
+  assert.ok(existsSync(path), `$${name} names ${path}, which is not a file`);
+  const b = readFileSync(path);
+  assert.ok(verify(b), `$${name} (${path}) does not match the cited integrity`);
+  return { bytes: b, from: `$${name}` };
 }
 const listedVersusArtifact = (artifact, listed) => {
   const abs = new Set(Object.values(artifact.file_map ?? {}).map((f) => f?.path)

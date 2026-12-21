@@ -26,17 +26,41 @@ type
     ## tarball; `nodeRederiver` is the implementation.
 
 
+proc releaseTarballFromEnv*(variable, release: string): string =
+  ## The release tarball the environment variable `variable` names. Tests read a
+  ## pinned release from here and from nowhere else: the flake fetches it by a
+  ## fixed-output derivation and its dev shells export the variable, so a test never
+  ## looks in the Nix store or asks the registry. Unset, empty or naming no file,
+  ## this raises a `ValueError` that names the variable and how to get it, so a
+  ## suite without it FAILS rather than skips or goes to the network.
+  result = getEnv(variable)
+  if result.len == 0:
+    raise newException(ValueError, "$" & variable & " is not set: it names the " &
+      release & " tarball, which the flake fetches by a fixed-output derivation " &
+      "and `nix develop` exports. Run the suite inside `nix develop`.")
+  if not fileExists(result):
+    raise newException(ValueError, "$" & variable & " names " & result &
+      ", which is not a file: it must name the " & release & " tarball that " &
+      "`nix develop` exports.")
+
 proc nodeRederiver*(tool: string,
-                   tarballFor: proc (r: AllowedRelease): string = nil): Rederiver =
+                   tarballFor: proc (r: AllowedRelease): string = nil,
+                   fetch = false): Rederiver =
   ## A `Rederiver` that runs `tools/chain/rederive-class.mjs` (`tool`) under `node`.
-  ## With `tarballFor`, the release is read from the file it names; otherwise it is
-  ## fetched from the npm registry. A run that fails, or answers anything but the
-  ## tool's JSON, is `ok: false`.
+  ## With `tarballFor`, the release is read from the file it names. Without a local
+  ## tarball it is fetched from the npm registry only when `fetch` is true, which the
+  ## ingest's command line asks for; by default a release with no local tarball is
+  ## `ok: false` and the tool is never started, so a test stays off the network
+  ## unless it says otherwise, and none does. A run that fails, or answers anything
+  ## but the tool's JSON, is `ok: false`.
   result = proc (release: AllowedRelease, contract: string): Rederived =
     var args = @[tool, "--name", release.name, "--version", release.version,
                  "--integrity", release.integrity, "--contract", contract]
     let local = (if tarballFor == nil: "" else: tarballFor(release))
     if local.len > 0: args.add @["--tarball", local]
+    elif not fetch:
+      return Rederived(why: "no local tarball of " & release.name & "@" &
+                       release.version & ", and fetching is off")
     else: args.add "--fetch"
     var outp = ""
     var code = -1
