@@ -615,8 +615,9 @@ export async function main() {
   // 1,972 network PUTs for a three-block range — leaves one object that refuses every
   // later cycle by name, permanently.
   //
-  // AND IT IS NOT HYPOTHETICAL. `publish-r2.yml`'s "Break stale publish leases" step
-  // records the production incident it was added for: run 38388168109's
+  // AND IT IS NOT HYPOTHETICAL. `publish-r2.yml`'s `break-stale-leases` input (the
+  // publisher's `--break-stale-leases`, once a "Break stale publish leases" step) records
+  // the production incident it was added for: run 38388168109's
   // `blocktracer-publish` was SIGKILLed when its ephemeral runner was reaped mid-publish
   // ("Terminate orphan process"), `_leases/aztec.lock` survived it, and the next run failed
   // after FOUR AND THREE-QUARTER HOURS with "chain 'aztec' is locked by another publisher".

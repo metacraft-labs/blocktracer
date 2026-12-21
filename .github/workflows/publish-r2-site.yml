@@ -282,19 +282,17 @@ jobs:
           secret=$(printf '%s' "$CF_TOKEN" | sha256sum | cut -d' ' -f1)
           echo "::add-mask::$tid"; echo "::add-mask::$secret"
           export AWS_ACCESS_KEY_ID="$tid" AWS_SECRET_ACCESS_KEY="$secret"
-          # A LEASE PRESENT NOW IS STALE: only this workflow writes this bucket, and the job's
-          # concurrency group runs one publish at a time (r2-staging.yml, run 40129234648).
-          for k in $(nix develop .#ci --command aws s3 ls "s3://$BUCKET/_leases/" \
-                       --endpoint-url "$ENDPOINT" 2>/dev/null | awk '{print $4}'); do
-            echo "breaking stale lease _leases/$k"
-            nix develop .#ci --command aws s3 rm "s3://$BUCKET/_leases/$k" --endpoint-url "$ENDPOINT"
-          done
           nix develop .#ci --command nim c --hints:off -d:release \
             -o:blocktracer-publish src/blocktracer_publish.nim
           # --refresh: the tree is republished as its content changes (and, for previews, as the
           # pull request it shows changes), so every key whose bytes differ is superseded.
+          # --break-stale-leases: A LEASE PRESENT NOW IS STALE. Only this workflow writes this
+          # bucket, and the job's concurrency group runs one publish at a time (r2-staging.yml,
+          # run 40129234648). The publisher breaks them itself, after its container scan has
+          # passed, so a run the scan refuses deletes nothing (SEC-962).
           nix develop .#ci --command ./blocktracer-publish \
-            --tree site --backend s3 --bucket "$BUCKET" --endpoint "$ENDPOINT" --refresh
+            --tree site --backend s3 --bucket "$BUCKET" --endpoint "$ENDPOINT" --refresh \
+            --break-stale-leases
       - name: Read it back over HTTPS
         env:
           HOST: ${{ inputs.host }}
