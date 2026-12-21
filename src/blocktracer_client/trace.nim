@@ -242,7 +242,7 @@ proc resolveExec*(store: ObjectStore, session: ChainSession,
   # absent, the trace is not shown and the transaction stays at the bytecode
   # level. No other address is tried, the one an earlier decision gave included,
   # because the objects there were written for classes this decision may withhold.
-  let decision = displayDecisionFor(store, session, v.facts)
+  let decision = displayDecisionFor(store, session, v)
   if decision.error.len > 0:
     result.kind = trkUnresolvable
     result.reason = "the source pointers of this transaction's code cannot be " &

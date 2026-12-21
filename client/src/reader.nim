@@ -279,6 +279,10 @@ type
     corroboration*: SourceCorroboration
     origins*: seq[string]    ## the distinct distributors named, sorted
     withheld*: int
+    txWithheld*: string
+      ## Why this generation shows none of the transaction's classes at source level
+      ## (`TransactionView.sourceWithheld`), or "". Every resolved contract then counts
+      ## as withheld and nothing counts as positioned.
       ## How many RESOLVED contracts are shown at the bytecode level anyway, because
       ## the source-display rule withholds their class: where it judges the chain, a
       ## class whose `/src` pointer is absent or names a bundle without an admissible
@@ -848,7 +852,8 @@ proc blocksFrom*(r: DataRoot, info: ChainInfo, fromHeight: int,
 # ── transactions ─────────────────────────────────────────────────────────
 
 proc sourceCoverage*(native: JsonNode,
-                     withheldClasses: openArray[string] = []): SourceCoverageView =
+                     withheldClasses: openArray[string] = [],
+                     txWithheld = ""): SourceCoverageView =
   ## Fold `native.replay.artifacts` — the recording's `ct.source-provenance`, as
   ## `ingest.nim` republishes it — into the one state a page may claim.
   ##
@@ -877,6 +882,7 @@ proc sourceCoverage*(native: JsonNode,
   ## single `single-distributor` — or a resolved entry with no corroboration
   ## word at all — pulls the transaction down to `scSingleDistributor`.
   result.corroboration = scNoClaim
+  result.txWithheld = txWithheld
   if native.isNil or native.kind != JObject: return
   let replay = native{"replay"}
   if replay.isNil or replay.kind != JObject: return
@@ -906,6 +912,11 @@ proc sourceCoverage*(native: JsonNode,
     let su = replay{"stepsUnpositioned"}
     result.totalSteps =
       sp.getInt + (if su != nil and su.kind == JInt: su.getInt else: 0)
+  # A WITHHELD TRANSACTION POSITIONS NOTHING HERE, whatever the recording measured:
+  # its positions are not published for this generation (Source-Resolution §4.4).
+  if txWithheld.len > 0:
+    result.positioned = false
+    result.positionedSteps = 0
   let artifacts = replay{"artifacts"}
   if artifacts.isNil or artifacts.kind != JArray:
     result.state = scUnchecked
@@ -918,7 +929,8 @@ proc sourceCoverage*(native: JsonNode,
   for a in artifacts:
     if not a{"resolved"}.getBool: continue
     inc result.resolved
-    if a{"contractClassId"}.getStr in withheldClasses: inc result.withheld
+    if txWithheld.len > 0 or a{"contractClassId"}.getStr in withheldClasses:
+      inc result.withheld
     if not a{"measuredPostHoc"}.getBool: everyResolvedIsPostHoc = false
     let origin = a{"origin"}.getStr
     if origin.len > 0 and origin notin result.origins:
@@ -935,7 +947,7 @@ proc sourceCoverage*(native: JsonNode,
       if everyResolvedIsCorroborated: scCorroborated else: scSingleDistributor
     result.postHoc = everyResolvedIsPostHoc
 
-proc contractCoverage*(native: JsonNode): ContractCoverageView =
+proc contractCoverage*(native: JsonNode, txWithheld = ""): ContractCoverageView =
   ## Join `native.replay.contractRungs` with `native.replay.artifacts`, per
   ## contract, into WHICH contract the unpositioned steps belong to and WHY it
   ## has none — the fold `ContractCoverageView` documents.
@@ -973,7 +985,8 @@ proc contractCoverage*(native: JsonNode): ContractCoverageView =
       address: r{"address"}.getStr,
       rung: r{"rung"}.getInt(0),
       steps: r{"steps"}.getInt(0),
-      positioned: r{"positioned"}.getInt(0),
+      # A withheld transaction positions nothing in this generation.
+      positioned: (if txWithheld.len > 0: 0 else: r{"positioned"}.getInt(0)),
       asking: aaUnasked)
     if artifacts != nil and artifacts.kind == JArray:
       for a in artifacts:
@@ -1043,6 +1056,11 @@ proc replayScope*(native: JsonNode): ReplayScopeView =
       result.mismatches.add EffectMismatch(field: f,
         published: e{"published"}.getStr, replayed: e{"replayed"}.getStr)
 
+const TxSourceWithheldReason* =
+  "this transaction's record does not pin the class each contract ran at its block, " &
+  "so its source is shown at the bytecode level"
+  ## The source pane's reason for a transaction whose txstate withholds its source.
+
 proc withheldClasses*(info: ChainInfo, hashes: openArray[string]): seq[string] =
   ## The classes among `hashes` that the source-display rule shows at the bytecode
   ## level: where it judges the chain, every class whose `/src` pointer is absent or
@@ -1082,8 +1100,11 @@ proc txView*(r: DataRoot, info: ChainInfo, hash: string): TxView =
   # WHICH RESOLVED CLASSES ARE SHOWN AT THE BYTECODE LEVEL is read from their `/src`
   # pointers (`withheldClasses`), never from the transaction object, which carries
   # no display decision (Static-Site-Architecture.md §2.1a).
+  # …and a transaction whose txstate withholds its source shows none of them
+  # (`TransactionView.sourceWithheld`, Source-Resolution §4.4).
   result.sources = sourceCoverage(v.facts.native,
-                                  withheldClasses(info, codeHashes(v.facts)))
+                                  withheldClasses(info, codeHashes(v.facts)),
+                                  v.sourceWithheld)
   # The same fold, over the same object, for the same §7.1 reason — see
   # `ReplayScopeView`. Read here rather than by the page so the transaction
   # page, the debugger's banner and any list row cannot come to disagree about
@@ -1092,7 +1113,7 @@ proc txView*(r: DataRoot, info: ChainInfo, hash: string): TxView =
   # …and the third fold over the same object, for the third time for the same
   # reason: the Code pane's cause caption may not re-derive from the JSON what
   # the ratio beside it was derived from here.
-  result.contracts = contractCoverage(v.facts.native)
+  result.contracts = contractCoverage(v.facts.native, v.sourceWithheld)
   result.canonical = v.canonical
   result.finality = v.finality
   for e in v.execTraces:
@@ -1315,7 +1336,7 @@ type
       ## Nil is a valid tree and renders the pane's standing note, exactly as a
       ## nil `instructions` does.
 
-proc gateTraceView*(info: ChainInfo, facts: TransactionFacts, t: var TraceView) =
+proc gateTraceView*(info: ChainInfo, v: TransactionView, t: var TraceView) =
   ## THE DEBUG-DERIVED HALF OF A TRACE VIEW, THROUGH THE SAME DECISION AS ITS
   ## BUNDLES. The bundles were already resolved through the rule; the positions and
   ## the call frames are trace objects, written before anything was decided about a
@@ -1334,10 +1355,14 @@ proc gateTraceView*(info: ChainInfo, facts: TransactionFacts, t: var TraceView) 
   ##
   ## A frame or a step no recorded contract address places is treated as shown only
   ## while the transaction executed at least one class and none is withheld.
+  ##
+  ## The classes are this generation's (`boundCodeEdges`): a transaction whose txstate
+  ## withholds its source binds none, so every frame is stripped and every position
+  ## dropped, whatever the class pointers admit.
   if not sourceDisplayJudges(info.session): return
   var classOf = initTable[string, string]()
   var hashes: seq[string]
-  for e in facts.codeEdges:
+  for e in boundCodeEdges(v):
     if e.codeHash.len == 0: continue
     if e.address.len > 0: classOf[e.address.toLowerAscii] = e.codeHash
     if e.codeHash notin hashes: hashes.add e.codeHash
@@ -1476,12 +1501,17 @@ proc traceView*(r: DataRoot, info: ChainInfo, hash: string;
   # same order — the manifest's recommendation, then the chain's pointer — and
   # checked the same way. `sourceBundle` and its reason keep describing the
   # FIRST code hash, as they always did; `sourceBundles` is the whole set.
-  let hashes = codeHashes(tr.view.facts)
+  # This generation's classes (`displayedCodeHashes`): none for a withheld transaction.
+  let hashes = displayedCodeHashes(tr.view)
+  if tr.view.sourceWithheld.len > 0:
+    result.sourceBundleReason = TxSourceWithheldReason
+    gateTraceView(info, tr.view, result)
+    return
   if hashes.len == 0:
     result.sourceBundleReason = "this transaction executed no contract code"
     # No class to show, so the positions, the frames and the claim go through the
     # same gate as every other trace view.
-    gateTraceView(info, tr.view.facts, result)
+    gateTraceView(info, tr.view, result)
     return
   # EVERY BUNDLE ONLY WHERE THE POSITIONS CAN PLACE A STEP IN IT. A Move position
   # stream (`move-positions/1`, `move-disassembly-positions/1`) names each step's
@@ -1519,7 +1549,7 @@ proc traceView*(r: DataRoot, info: ChainInfo, hash: string;
       # under a different code hash would attribute source to code that never
       # ran (Source-Resolution.md §4).
       if i == 0: result.sourceBundleReason = fetched.reason
-  gateTraceView(info, tr.view.facts, result)
+  gateTraceView(info, tr.view, result)
 
 # ── the chain registry, as the /chains capability inventory ────────────────
 #
@@ -1823,7 +1853,8 @@ proc codeHashesAt*(r: DataRoot, info: ChainInfo, address: string,
   for row in rows:
     let tr = transaction(info.store, info.session, row.hash)
     if tr.outcome != roFound: continue
-    for e in tr.view.facts.codeEdges:
+    # This generation's bindings: a withheld transaction binds no address to a class.
+    for e in boundCodeEdges(tr.view):
       if e.address == address and e.codeHash.len > 0 and e.codeHash notin result:
         result.add e.codeHash
 
@@ -1915,7 +1946,7 @@ proc deploymentsOf*(r: DataRoot, info: ChainInfo, codeHash: string): seq[string]
     for h in seg.transactions:
       let tr = transaction(info.store, info.session, h)
       if tr.outcome != roFound: continue
-      for e in tr.view.facts.codeEdges:
+      for e in boundCodeEdges(tr.view):
         if e.address == address and e.codeHash == codeHash:
           result.add address
           break

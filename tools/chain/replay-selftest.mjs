@@ -1327,6 +1327,46 @@ async function main() {
       node(() => ({ currentContractClassId: OLD })));
     bite('mutation: without the block-pin condition a \'latest\' record is taken as the executed class',
        src.split(needle).length === 2 && mres.classId === NEW && mres.from === 'capture');
+    // THE BINDING RULE (Source-Resolution §4.4): a row whose executed classes are not
+    // recorded binds nothing at source level, whatever its entries claim.
+    const { executedClassDoubt, EXECUTED_CLASS_UNPINNED: UNPINNED } = await import('./lib/executed-class.mjs');
+    const entry = (from) => ({ address: A3, contractClassId: OLD, executedClassFrom: from });
+    const bare = { blockNumber: 63670, contractReferenceBlock: 63670 };
+    ck('a pinned row (its own record, or none and block-pinned entries) binds; a flagged row, an unpinned '
+       + 'record, an empty record and an entry naming no accepted source each refuse as executed-class-unpinned',
+       executedClassDoubt(row(63670), [entry('capture')]) === null
+       && executedClassDoubt(bare, [entry('node-at-block')]) === null
+       && executedClassDoubt({ ...row(63670), executedClassUnpinned: true }, [entry('capture')]) === UNPINNED
+       && executedClassDoubt(row('latest'), [entry('node-at-block')]) === UNPINNED
+       && executedClassDoubt({ ...row(63670), artifacts: [] }, []) === UNPINNED
+       && executedClassDoubt(bare, [entry(undefined)]) === UNPINNED
+       && executedClassDoubt(bare, [entry('node-latest')]) === UNPINNED);
+    ck('missing is doubt: a record without contractReferenceBlock, a row with neither a record nor an entry, '
+       + 'and positions offered beside no entry each refuse; a row with no record binds on pinned entries',
+       executedClassDoubt({ blockNumber: 63670, artifacts: [{ address: A3, contractClassId: OLD }] },
+                          [entry('capture')]) === UNPINNED
+       && executedClassDoubt({ blockNumber: 63670 }, []) === UNPINNED
+       && executedClassDoubt(row(63670), [], true) === UNPINNED
+       && executedClassDoubt(row(63670), [], false) === null
+       && executedClassDoubt({ blockNumber: 63670 }, [entry('node-at-block')]) === null);
+    const contradicting = { address: A3, contractClassId: NEW, executedClassFrom: 'node-at-block' };
+    ck('over a pinned record an entry needs no source of its own when it repeats the record, and '
+       + 'refuses when it names another class for the address, whatever source it states',
+       executedClassDoubt(row(63670), [entry(undefined)]) === null
+       && executedClassDoubt(row(63670), [contradicting]) === UNPINNED
+       && executedClassDoubt(row(63670), [{ ...entry('capture'), address: `0x${'9'.repeat(64)}` }]) === UNPINNED);
+    const aneedle = '    return list.every(agrees) ? null : EXECUTED_CLASS_UNPINNED;\n';
+    const ap = join(md, 'executed-class-agree.mjs');
+    await writeFile(ap, src.replace(aneedle, '    return null;\n'));
+    const amutant = await import(new URL(`file://${ap}`).href);
+    bite('mutation: without the agreement check an entry contradicting the pinned record binds',
+       src.split(aneedle).length === 2 && amutant.executedClassDoubt(row(63670), [contradicting]) === null);
+    const dneedle = "        || !PINNED_EXECUTED_CLASS_SOURCES.includes(e?.executedClassFrom)) return EXECUTED_CLASS_UNPINNED;\n";
+    const dp = join(md, 'executed-class-doubt.mjs');
+    await writeFile(dp, src.replace(dneedle, ') return EXECUTED_CLASS_UNPINNED;\n'));
+    const dmutant = await import(new URL(`file://${dp}`).href);
+    bite('mutation: without the entry check a resolution measured with the CURRENT class binds at source level',
+       src.split(dneedle).length === 2 && dmutant.executedClassDoubt(bare, [entry(undefined)]) === null);
     await rm(md, { recursive: true, force: true });
   }
   {
@@ -1487,6 +1527,15 @@ async function main() {
         && codeLines(`../../${p}`).some((l) => l.includes('commandRecomputerForTests')));
     ck('the direct command is named in code by its definition and the real check alone',
        JSON.stringify(named.sort()) === JSON.stringify(['tools/chain/lib/recompute-client.mjs', 'tools/chain/recompute-client-real.mjs']));
+    // THE RESOLVER reaches the recomputation only through the unit runner, and refuses half of
+    // the unit's two options.
+    const resolverSrc = codeLines('./resolve-frozen-artifacts.mjs').join('\n');
+    const half = spawnSync(process.execPath, [fileURLToPath(new URL('./resolve-frozen-artifacts.mjs', import.meta.url)),
+      '--recompute-unit', 'bt-recompute.service'], { encoding: 'utf8' });
+    ck('the resolver reaches the recomputation only through the unit runner, and --recompute-unit '
+       + 'without --recompute-dir is refused',
+       /unitRecomputer\(/.test(resolverSrc) && !/commandRecomputerForTests/.test(resolverSrc)
+       && half.status === 2 && /go together/.test(half.stderr));
     // MUTATIONS of the client, each a copy with one check removed: each must accept what the
     // real one refuses.
     const clientSrc = _rfs(new URL('./lib/recompute-client.mjs', import.meta.url), 'utf8');
@@ -1524,7 +1573,7 @@ async function main() {
        staleRead);
     await rm(udir, { recursive: true, force: true });
   }
-  expectCount(194);
+  expectCount(200);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

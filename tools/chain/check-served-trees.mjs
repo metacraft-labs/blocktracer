@@ -265,6 +265,22 @@ export function resolveHelper({ helper, cacheDir }) {
   return bin;
 }
 
+/**
+ * The helper's argument list for one check: the ONE place it is spelled, so every tool
+ * that runs the helper (this check, list-withheld-served-objects.mjs) judges the trees
+ * exactly as the deploy does. `drops`, `patterns` and `allowlist` default to the
+ * committed data files beside this script.
+ */
+export function helperArgs({ site, live, chains, cacheDir, drops, patterns, allowlist }) {
+  const args = ['--site', site, '--cache', join(cacheDir, 'verdicts'),
+    '--drops', drops ?? join(HERE, 'source-display-drops.json'),
+    '--private-path-patterns', patterns ?? join(HERE, 'private-path-patterns.json'),
+    '--private-path-allowlist', allowlist ?? join(HERE, 'private-path-allowlist.json'),
+    '--pointer-targets', live];
+  for (const c of chains) args.push('--chain', c);
+  return args;
+}
+
 function parseArgs(argv) {
   const o = { chains: [] };
   const take = (i) => { if (i + 1 >= argv.length) throw new Error(`${argv[i]} needs a value`); return argv[i + 1]; };
@@ -331,11 +347,8 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
   }
   let stats = null;
   if (helper && chains.length) {
-    const args = ['--site', o.site, '--cache', join(cacheDir, 'verdicts'), '--drops', drops,
-      '--private-path-patterns', o.patterns ?? join(HERE, 'private-path-patterns.json'),
-      '--private-path-allowlist', o.allowlist ?? join(HERE, 'private-path-allowlist.json')];
-    args.push('--pointer-targets', o.live);
-    for (const c of chains) args.push('--chain', c);
+    const args = helperArgs({ site: o.site, live: o.live, chains, cacheDir, drops,
+      patterns: o.patterns, allowlist: o.allowlist });
     const r = spawnSync(helper, args, { encoding: 'utf8', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'inherit'] });
     // Exit 2 is the helper refusing to run (its reason is on stderr, inherited): a
     // refused pattern file or allow-list refuses the whole check, as a refused live

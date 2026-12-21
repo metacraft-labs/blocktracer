@@ -65,9 +65,10 @@
 ##   `tools/chain/private-path-allowlist.json` lists is excused only when the
 ##   trace's manifest names the container, chain and tx, the served transaction
 ##   facts at the path that tx derives resolve the entry's class to its release
-##   with no other contract positioned (`upstream_paths.replayExcuseWhyNot`), and
-##   the current decision does not withhold that class. Whether a finding is
-##   excused is decided on every run, never cached;
+##   with no other contract positioned (`upstream_paths.replayExcuseWhyNot`), the
+##   generation the chain will serve does not withhold the transaction
+##   (`txWithheldWhy`), and the current decision does not withhold that class.
+##   Whether a finding is excused is decided on every run, never cached;
 ## * EVERY TRACE IS TIED TO A CHAIN AND A TX (`traceManifestFindings`): every
 ##   trace directory under `t/` holds a manifest that parses, states a `chain` and
 ##   a `tx` that derive a key, and names its container, which the directory holds;
@@ -85,7 +86,8 @@
 ## * NO PRIVATE PATH IN THE FACTS (`factsPrivatePathFindings`): every string of
 ##   every served facts object, keys included, is matched against the patterns;
 ##   only a listed path under `native.replay.artifacts[i].sources` of the pinned
-##   class, resolved and not withheld, is excused.
+##   class, resolved and not withheld, of a transaction the served generation does
+##   not withhold (`txWithheldWhy`), is excused.
 ##
 ## Output: one JSON document on stdout (`findings`, `stats`, `containers`); a
 ## progress line on stderr every 50,000 objects. Exit 0 when there is no finding,
@@ -99,7 +101,11 @@ import blocktracer/contract/[sha256, identifier_encoding, shards, container_enco
 import blocktracer/publish/[objectstore, publisher, encoding]
 import blocktracer/verify/[container_scan, private_paths, upstream_paths]
 
-const ServedTreesVersion* = "served-trees/7"
+const ServedTreesVersion* = "served-trees/8"
+  ## /8: above both lines it joins, so no verdict cached by either is reused: the
+  ## private-path checks (/7) and the per-transaction withholding (/4 on its own line).
+  ## A transaction the served generation withholds is judged with every class
+  ## withheld, and no allow-listed upstream path excuses anything in its containers.
 const TraceFormatSrc {.strdefine.} = ""
   ## The pinned library's source path the build was handed (its store path names
   ## its content), part of the checker version.
@@ -386,6 +392,26 @@ proc main(): int =
     if not judged and not read(sourcePointerPath(chain, cls)).found: return ""
     "the current decision withholds class " & cls & " (" & a.why & ")"
 
+  proc txWithheldWhy(chain, tx: string, facts: JsonNode): string =
+    ## Why nothing of transaction `tx` (its served facts `facts`) may be excused, or `""`.
+    ## A TRANSACTION THE SERVED GENERATION WITHHOLDS (its txstate's `sourceWithheld`,
+    ## Source-Resolution §4.4) shows nothing from debug data, so an allow-listed upstream
+    ## path never makes its content pass. Where the rule judges the chain, a txstate
+    ## that states nothing is withheld too; on a chain it does not judge, no transaction
+    ## is withheld.
+    if not judgedChain(chain): return ""
+    let row = rowOf(chain)
+    if row == nil: return "no client registry lists the chain, so its txstate cannot be read"
+    var enc: ChainIdentifierEncoding
+    try: enc = parseChainIdentifierEncoding(row)
+    except CatchableError as e:
+      return "the chain's identifier encoding cannot be read: " & e.msg
+    let height = (if facts != nil and facts.kind == JObject: facts{"order"}{"height"}.getInt(-1) else: -1)
+    let withheld = servedSourceWithheld(read, chain, tx, height, enc)
+    if withheld.len == 0: return ""
+    "transaction " & tx & " is withheld by the generation the chain will serve (" &
+      withheld & "), and an upstream path never excuses a withheld transaction's content"
+
   proc excuseWhyNot(chain: string, manifest: JsonNode, names: seq[string]): string =
     ## Whether the allow-list entries `names` excuse a finding in a container of the
     ## trace whose manifest is `manifest`: `""` when they do, else why not.
@@ -416,6 +442,8 @@ proc main(): int =
       es.add e
     let why = replayExcuseWhyNot(f{"native"}{"replay"}, k.factsPath, es)
     if why.len > 0: return why
+    let withheld = txWithheldWhy(chain, manifest{"tx"}.getStr, f)
+    if withheld.len > 0: return withheld
     for e in es:
       let d = decisionAllowsExcuse(chain, e.contractClassId)
       if d.len > 0: return d
@@ -548,8 +576,18 @@ proc main(): int =
           let cls = e{"codeHash"}.getStr
           if ad.len > 0 and cls.len > 0: subject.classOfAddress[ad] = cls
           if cls.len > 0 and cls notin codeHashes: codeHashes.add cls
+      # A TRANSACTION THE SERVED GENERATION WITHHOLDS (its txstate's `sourceWithheld`,
+      # Source-Resolution §4.4) shows none of its classes, whatever their pointers
+      # admit, and its decision is the empty set's. Every container of it, in either
+      # tree and at any address, is judged that way: a trace written before the
+      # withholding still carries what it showed, and the origin still serves it.
+      let txHeight = txObj{"order"}{"height"}.getInt(-1)
+      let txWithheld = servedSourceWithheld(read, chain, tx, txHeight, enc)
       var decisionError = ""
       for cls in codeHashes:
+        if txWithheld.len > 0:
+          subject.withheld.incl cls
+          continue
         let a = admissionOf(chain, cls, true, synthetic, read)
         if a.error.len > 0: decisionError = a.error
         if a.admitted: subject.shown.incl cls else: subject.withheld.incl cls
@@ -570,7 +608,36 @@ proc main(): int =
       for ad, cls in subject.classOfAddress: addrLines.add ad & "\t" & cls
       addrLines.sort()
       let addrDigest = sha256Hex(addrLines.join("\n"))
-      let decision = decisionFromPointers(chain, codeHashes, true, synthetic, read)
+      let decision = decisionFromPointers(chain,
+        (if txWithheld.len > 0: newSeq[string]() else: codeHashes), true, synthetic, read)
+      # …AND THE OBJECTS BESIDE EACH OF ITS CONTAINERS, in whichever tree holds them:
+      # no recommended bundle, no source-level claim, no position stream, and no call
+      # frame carrying a name, path, line or arguments from debug information.
+      if txWithheld.len > 0:
+        let why = "transaction " & tx & " is withheld by the generation the chain " &
+          "will serve (" & txWithheld & ")"
+        let sb = m{"sourceBundles"}
+        if sb != nil and sb.kind == JObject and sb.len > 0:
+          fail("withheld-trace", chain, d / "manifest.json", why &
+            " and this manifest recommends " & $sb.len & " source bundle(s)")
+        if m{"execution"}{"sourceLevel"}.getBool:
+          fail("withheld-trace", chain, d / "manifest.json", why &
+            " and this manifest claims sourceLevel")
+        for r in roots:
+          if fileExists(r / d / "positions.json"):
+            fail("withheld-trace", chain, d / "positions.json", why &
+              " and a position stream is published beside its container")
+            break
+        let cf = readJsonAt(roots, d / "calltrace.json")
+        let frames = (if cf != nil and cf.kind == JObject: cf{"frame"} else: nil)
+        if frames != nil and frames.kind == JArray:
+          var fromDebug = 0
+          for f in frames:
+            if f.kind == JObject and frameFromDebug(f{"name"}, f{"path"}, f{"line"}, f{"args"}):
+              inc fromDebug
+          if fromDebug > 0:
+            fail("withheld-trace", chain, d / "calltrace.json", why & " and " &
+              $fromDebug & " call frame(s) carry debug information")
       if decisionError.len > 0 or decision.error.len > 0:
         fail("container", chain, crel, "the current decision of chain '" & chain &
           "' for its classes cannot be formed: " &
@@ -1119,7 +1186,10 @@ proc main(): int =
       let f = readJsonAt([holder], rel)
       if f == nil or f.kind != JObject: continue
       let arts = f{"native"}{"replay"}{"artifacts"}
+      # The facts' name is the transaction's key form (`txFactsPath`).
+      let withheld = txWithheldWhy(chain, rel.extractFilename.changeFileExt(""), f)
       proc excusing(i: int, text: string): bool =
+        if withheld.len > 0: return false
         if arts == nil or arts.kind != JArray or i < 0 or i >= arts.len: return false
         for e in allow.entries:
           if text in e.paths and resolvesTo(arts[i], e) and

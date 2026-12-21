@@ -147,6 +147,10 @@ test: recordings-test prepare-recordings
     just test-publish-sigterm
     {{rq}} nim c -r --hints:off tests/tclientsdk.nim
     {{rq}} nim c -r --hints:off tests/tchainsnapshot.nim
+    # The mutations that must turn tchainsnapshot's executed-class suite red
+    # (Source-Resolution §4.4): the binding rule, its display gate in the ingest, the
+    # client and the validator.
+    {{rq}} tools/chain/executed-class-gate-mutation-test.sh
     {{rq}} nim c -r --hints:off tests/tidentifierencoding.nim
     {{rq}} nim c -r --hints:off tests/tchainprofile.nim
     # Epoch shards carried forward by path, and the SDK reading through the listing

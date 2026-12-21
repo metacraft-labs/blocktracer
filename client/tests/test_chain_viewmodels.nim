@@ -2082,7 +2082,7 @@ suite "M12 — AddressVM: paged history, and what has no producer yet":
     # this address has none — which is the filtering, demonstrated rather than
     # described.
     check l.tx.codeHashes.val.len == 1
-    check l.address.codeHashesFor(l.tx.view.val.facts).len == 0
+    check l.address.codeHashesFor(l.tx.view.val).len == 0
 
 suite "M12 — BlockVM: siblings from the generation, detail from the content":
 
