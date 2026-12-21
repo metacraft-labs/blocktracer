@@ -65,7 +65,8 @@ export const ALLOWED = {
   'halt-before-pointer': 'a drill; the scan runs before any write, so it is not a way around it',
   refresh: 'supersedes changed content; the scan still runs first', 'merge-registry': 'registry merge',
   'allow-new-chain': 'a promotion decision', 'pointer-cas': 'a stricter flip',
-  'withdraw-unadmitted-unjudged': 'stricter: withdraws more', 'recover-own-lease': 'own dead leases only',
+  'withdraw-unadmitted-unjudged': 'stricter: withdraws more', 'recover-own-lease': 'own dead leases only, after the scan has passed',
+  'break-stale-leases': 'every lease, after the scan has passed; for a bucket one serialized workflow writes',
   quiet: 'progress output', help: 'usage', h: 'usage',
   'container-scan-verdict': 'checked IN ADDITION to the in-process scan, never instead',
 };

@@ -1817,7 +1817,7 @@ console.log('the publisher scans the containers it serves in process, with no ve
     ok(writes(clean.log).length > 0,
       'CONTROL: --backend s3 with a passing scan does write (the record sees writes when there are any)', clean.log);
     const late = mutantPublisher('scan after the first write', 'src/blocktracer/publish/publisher.nim',
-      '  let prefetched = assertRunScanned(store, treeDir, chains, opts)\n  var done = initHashSet[string]()\n',
+      '  let prefetched = assertRunScanned(store, treeDir, chains, opts)\n  if opts.afterScan != nil: opts.afterScan()\n  var done = initHashSet[string]()\n',
       '  var prefetched: StoredBytes\n  var done = initHashSet[string]()\n',
       [['        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n',
         '        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n' +
@@ -2100,6 +2100,75 @@ console.log('the publisher scans the containers it serves in process, with no ve
         `MUTANT (the kept copies judged from the tree): the chain switches over stored ${what} (the arm goes red)`, r.stderr);
     }
   }
+
+  // ── --recover-own-lease RUNS ONLY AFTER THE SCAN HAS PASSED ─────────────────────
+  // Deleting a lease is a write, so a run the scan refuses must not delete even the
+  // writer's own dead lease. The lease here is provably the writer's and dead (same unit
+  // and machine, a boot id that is not this boot's).
+  {
+    const OWN_DEAD = 'bt-publish-selftest@machine-a:not-this-boot:4242:n0\n';
+    const WRITER = 'bt-publish-selftest@machine-a:this-run:4243:n1';
+    const LEASE = join('_leases', `${CHAIN}.lock`);
+    const withLease = (spec) => {
+      const t = rebuild(spec);
+      put(t.live, LEASE, OWN_DEAD);
+      return t;
+    };
+    const recovering = (t, bin = pubBin) => spawnSync(bin, ['--tree', t.site, '--backend', 'local', '--dest', t.live,
+      '--chain', CHAIN, '--quiet', '--recover-own-lease', '--writer', WRITER], { encoding: 'utf8' });
+    const failing = withLease(withDebug());
+    const before = storeBytes(failing.live);
+    const rf = recovering(failing);
+    ok(rf.status !== 0 && rf.stderr.includes('[withheld-debug-data]') && !rf.stdout.includes('recovered own dead lease')
+       && existsSync(join(failing.live, LEASE)) && readFileSync(join(failing.live, LEASE), 'utf8') === OWN_DEAD
+       && storeBytes(failing.live) === before,
+      '--recover-own-lease with a failing scan: refused, and the writer\'s own dead lease is still there (no write, no delete)',
+      `${rf.stdout}\n${rf.stderr}`);
+    const passing = withLease(bytecodeOnly);
+    const rp = recovering(passing);
+    ok(rp.status === 0 && rp.stdout.includes(`recovered own dead lease ${LEASE}`) && !existsSync(join(passing.live, LEASE))
+       && servedGen(passing.live) === '2',
+      'CONTROL: --recover-own-lease with a passing scan: the own dead lease is recovered and the chain switches',
+      `${rp.stdout}\n${rp.stderr}`);
+    // The mutant runs the lease step where it used to run: before the publish, so before
+    // the scan.
+    const early = mutantPublisher('leases handled before the scan', 'src/blocktracer_publish.nim',
+      '  if recoverOwn or breakStale:\n    opts.afterScan = afterScan\n', '  afterScan()\n');
+    const m = withLease(withDebug());
+    const rm = recovering(m, early);
+    ok(rm.status !== 0 && !existsSync(join(m.live, LEASE)),
+      'MUTANT (the own lease recovered before the scan): the refused run has deleted the lease (the arm goes red)',
+      `${rm.stdout}\n${rm.stderr}`);
+    // --break-stale-leases (the R2 workflows' "a lease present now is stale" step, moved
+    // into the publisher): every lease, whoever holds it, broken only after the scan.
+    const OTHER = 'some-other-writer\n';
+    const REG = join('_leases', 'registry.lock');
+    const withStale = (spec) => {
+      const t = rebuild(spec);
+      put(t.live, LEASE, OTHER);
+      put(t.live, REG, OTHER);
+      return t;
+    };
+    const breaking = (t, bin = pubBin) => spawnSync(bin, ['--tree', t.site, '--backend', 'local', '--dest', t.live,
+      '--chain', CHAIN, '--quiet', '--break-stale-leases'], { encoding: 'utf8' });
+    const sf = withStale(withDebug());
+    const sBefore = storeBytes(sf.live);
+    const rsf = breaking(sf);
+    ok(rsf.status !== 0 && rsf.stderr.includes('[withheld-debug-data]') && !rsf.stdout.includes('broke stale lease')
+       && storeBytes(sf.live) === sBefore,
+      '--break-stale-leases with a failing scan: refused, and every lease is still there (no delete)', `${rsf.stdout}\n${rsf.stderr}`);
+    const sp = withStale(bytecodeOnly);
+    const rsp = breaking(sp);
+    ok(rsp.status === 0 && rsp.stdout.includes(`broke stale lease ${LEASE} (was held by: some-other-writer)`)
+       && rsp.stdout.includes(`broke stale lease ${REG}`) && !existsSync(join(sp.live, LEASE)) && servedGen(sp.live) === '2',
+      'CONTROL: --break-stale-leases with a passing scan: each lease is broken, its holder named, and the chain switches',
+      `${rsp.stdout}\n${rsp.stderr}`);
+    const mb = withStale(withDebug());
+    const rmb = breaking(mb, early);
+    ok(rmb.status !== 0 && !existsSync(join(mb.live, LEASE)),
+      'MUTANT (the leases broken before the scan): the refused run has deleted them (the arm goes red)',
+      `${rmb.stdout}\n${rmb.stderr}`);
+  }
 }
 
 // ── Every caller publishes through the scan (tools/chain/scanned-publish.mjs) ─────
@@ -2281,6 +2350,9 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   + 3
   // Every other kept object judged as stored: two refusals, the control, the benign
   // differing copy, the unreadable copy, and the mutant's two red arms.
-  + 7);
+  + 7
+  // --recover-own-lease and --break-stale-leases after the scan only: for each, the
+  // refused run, its control and the mutant.
+  + 3 + 3);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

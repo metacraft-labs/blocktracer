@@ -308,6 +308,11 @@ type
       ## checked IN ADDITION and never instead. `blocktracer-publish` always sets it.
       ## Nil only for a library caller (the publisher's own suites, the rehearsal
       ## drill over scratch stores), which must then hand a verdict.
+    afterScan*: proc () {.closure.}
+      ## Run once the run's container scan has passed (`assertRunScanned`) and before
+      ## the run's first write; nil runs nothing. `blocktracer-publish --recover-own-lease`
+      ## recovers its own dead leases here, so a lease is deleted only by a run whose scan
+      ## passed: a refused run writes and deletes nothing (SEC-962).
     containerScanVerdict*: string
       ## The container scan's verdict document (`tools/chain/check-served-trees.mjs
       ## --verdict-out FILE`). A run writes anything only when it states PASS for exactly
@@ -451,6 +456,21 @@ proc recoverOwnLease*(store: ObjectStore, name, mine: string,
   if not ownDeadLease(data, mine, currentBoot, pidAlive): return false
   store.del(leaseKey(name))
   true
+
+proc breakStaleLeases*(store: ObjectStore): seq[tuple[key, holder: string]] =
+  ## Delete EVERY lease under `_leases/`, whoever holds it, and return each key with the
+  ## holder it named. This is the operator's "a lease present now is stale" step, for an
+  ## origin that only one serialized workflow writes (its concurrency group runs one
+  ## publish at a time, so a lease left there belongs to a run that was killed). It
+  ## breaks the single-writer guarantee for any writer that is in fact running, which is
+  ## why it is only ever an explicit choice (`blocktracer-publish --break-stale-leases`),
+  ## and it runs only after the run's container scan has passed (`afterScan`), so a run
+  ## the scan refuses deletes nothing (SEC-962).
+  for key in store.list(leasePrefix & "/"):
+    if not key.endsWith(".lock"): continue
+    let (data, ok) = store.get(key)
+    store.del(key)
+    result.add (key, (if ok: data.strip() else: ""))
 
 # ---------------------------------------------------------------------------
 # Tree enumeration.
@@ -2052,6 +2072,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   ## Publish one chain: the container scan over every key the cycle serves, BEFORE
   ## anything is written (`assertRunScanned`), then the cycle.
   let prefetched = assertRunScanned(store, treeDir, @[chain], opts)
+  if opts.afterScan != nil: opts.afterScan()
   var done = initHashSet[string]()
   publishChainCycle(store, treeDir, chain, opts, done, prefetched)
 
@@ -2256,6 +2277,7 @@ proc publishTree*(store: ObjectStore, treeDir: string,
   # no `current.json`, a `haltBeforePointer` run and every site-level object an earlier
   # cycle settled went up unscanned.
   let prefetched = assertRunScanned(store, treeDir, chains, opts)
+  if opts.afterScan != nil: opts.afterScan()
   var done = initHashSet[string]()
   for chain in chains:
     if opts.takeLease and not acquireLease(store, chain, opts.writer):
