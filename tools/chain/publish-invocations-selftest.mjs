@@ -446,6 +446,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   ok(R2.every((f) => (real.perFile[f] ?? 0) > 0) && real.invocations >= 10,
     `vacuity: the three R2 workflows' invocations are found (${real.invocations} invocation(s) in ${Object.keys(files).length} files)`,
     JSON.stringify(real.perFile));
+  ok(logicalLines(files['.github/workflows/ci.yml'] ?? '').some(({ text: l }) =>
+    /^\s*run:\s*node tools\/chain\/publish-invocations-selftest\.mjs\s*$/.test(l)),
+  'ci.yml runs this suite');
   ok(cliFlags(cliSrc).length >= 20 && cliFlags(cliSrc).includes('halt-before-pointer'),
     `vacuity: the CLI's flags are read (${cliFlags(cliSrc).length})`);
 
@@ -507,6 +510,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     'MUTANT: a listed read turned into an object write is refused, and its stale listing is named');
 
   console.log(`\nassertion count: ${n}`);
-  assert.equal(n, 3 + 2 + Object.keys(FORBIDDEN).length + 2 + DRIVERS.length + 3);
+  assert.equal(n, 3 + 2 + 1 + Object.keys(FORBIDDEN).length + 2 + DRIVERS.length + 3);
   console.log('PASS');
 }
