@@ -85,21 +85,18 @@ on:
         required: false
         default: '["self-hosted", "linux", "x64"]'
         type: string
-    secrets:
-      CLOUDFLARE_API_TOKEN:
-        description: "Cloudflare API token scoped to Pages:Edit for the metacraft-labs account (covers every per-env project on the account)."
-        required: true
-      CLOUDFLARE_ACCOUNT_ID:
-        description: "Cloudflare account id (metacraft-labs: 803741d99690718276ea30950f690c46)."
-        required: true
+    # No `secrets:`. CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are secrets of the `live`
+    # Environment, which `deploy` names below and which admits only the `live` branch
+    # (deploy.yml's header). They are read from there; a caller cannot hand one in.
 
 jobs:
   deploy:
     name: Deploy (${{ inputs.project-name }})
     runs-on: ${{ fromJSON(inputs.runner) }}
     # Records a GitHub deployment per branch (live/staging/dev) or `preview` for
-    # PRs. Attach protection rules (e.g. required reviewers on `live`) in the
-    # repo's Settings -> Environments if desired.
+    # PRs. It is also where the Cloudflare credential comes from: only `live`
+    # holds it, and `live` admits only refs/heads/live; `preview` holds nothing.
+    # Protection rules are declared in metacraft-labs/infra, not set by hand.
     environment:
       name: ${{ github.event_name == 'pull_request' && 'preview' || github.ref_name }}
       url: ${{ steps.deploy.outputs.url }}
