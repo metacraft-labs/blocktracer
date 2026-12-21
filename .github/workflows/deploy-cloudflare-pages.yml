@@ -66,25 +66,6 @@ on:
         required: false
         default: ""
         type: string
-      runner:
-        # A JSON ARRAY, not a bare label. The fleet is targeted by CAPABILITY
-        # LABELS now (`metacraft-dev-guidelines` §"Capability-label taxonomy"),
-        # and a job asks for the minimum set it needs; the retired
-        # `eph-linux-x64` class maps to `[self-hosted, linux, x64]` by that
-        # document's own migration table.
-        #
-        # It has to travel as a JSON string because `workflow_call` inputs are
-        # scalars — there is no `type: array` — so the label ARRAY is encoded
-        # here and decoded at `runs-on` with `fromJSON`. Passing
-        # `"self-hosted,linux,x64"` as a plain string would NOT work: GitHub
-        # would read the whole comma-joined text as ONE label name, match no
-        # runner, and queue forever without ever going red.
-        description: >-
-          JSON array of capability labels to run on, e.g.
-          '["self-hosted","linux","x64"]'. Decoded with fromJSON at `runs-on`.
-        required: false
-        default: '["self-hosted", "linux", "x64"]'
-        type: string
     # No `secrets:`. CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are secrets of the `live`
     # Environment, which `deploy` names below and which admits only the `live` branch
     # (deploy.yml's header). They are read from there; a caller cannot hand one in.
@@ -92,7 +73,11 @@ on:
 jobs:
   deploy:
     name: Deploy (${{ inputs.project-name }})
-    runs-on: ${{ fromJSON(inputs.runner) }}
+    # A FIXED LABEL SET, NOT AN INPUT (it was `fromJSON(inputs.runner)`, defaulting to
+    # [self-hosted, linux, x64]). This job holds the Cloudflare credential of the `live`
+    # Environment, so it runs only on a GARM guest that exists for this one job (`ephemeral`),
+    # never on a persistent host that pull-request jobs also use.
+    runs-on: [self-hosted, linux, x64, ephemeral]
     # Records a GitHub deployment per branch (live/staging/dev) or `preview` for
     # PRs. It is also where the Cloudflare credential comes from: only `live`
     # holds it, and `live` admits only refs/heads/live; `preview` holds nothing.
