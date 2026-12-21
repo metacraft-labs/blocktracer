@@ -1623,13 +1623,13 @@ async function main() {
     // is bounded and framed, but its bytes are the tool's: every refusal message is escaped where it
     // is made (`RecomputeFailed`), so no C0 or C1 control, DEL, or bidi control reaches stderr raw.
     const hostile = ['\x00', '\x07', '\x08', '\x0a', '\x0d', '\x1b', '\x1b]0;x\x07', '\x7f', '\x80', '\x85', '\x9b', '\x9f',
-      '\u061c', '\u200e', '\u200f', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e', '\u2066', '\u2067', '\u2068', '\u2069'];
-    const controls = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
+      '\u061c', '\u200e', '\u200f', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e', '\u2066', '\u2067', '\u2068', '\u2069', '\u2028', '\u2029'];
+    const controls = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
     const hostileMsgs = hostile.map((h) => {
       const reason = `stand-in: ${h}end`;
       try { readAnswers([A], { status: 2, stdout: '', stderr: reason }); return 'accepted'; } catch (e) { return e.message; }
     });
-    ck('…the tool\'s reason reaches the refusal escaped: no C0 or C1 control, DEL or bidi control in '
+    ck('…the tool\'s reason reaches the refusal escaped: no C0 or C1 control, DEL, line or paragraph separator or bidi control in '
        + 'it is raw (each is shown as \\xNN or \\u{NNNN}), a backslash is doubled, and plain text is kept',
        hostileMsgs.every((m) => m !== 'accepted' && !controls.test(m) && /stand-in: .*end/.test(m))
        && hostileMsgs[5].includes('\\x1b') && hostileMsgs[19].includes('\\u{202e}')
