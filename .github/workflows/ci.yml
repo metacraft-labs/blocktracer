@@ -2666,6 +2666,13 @@ jobs:
       # arms are not measured, so this step cannot go green by skipping them.
       #
       # It runs on the self-hosted pool, which supports unprivileged user namespaces.
+      # The arms list each sandboxed program's runtime closure with `nix-store`,
+      # which the suite looks for at the multi-user and NixOS profile paths only
+      # (`lib/sandbox.mjs`, NIX_STORE_CANDIDATES) unless SUI_SANDBOX_NIX_STORE names
+      # it. The pool's runners do not all install Nix at those paths, so this step
+      # names the runner's own `nix-store`: the one that matches the store it
+      # queries. The suite still resolves its real path and accepts it only from
+      # the Nix store or a root-owned location only root can change.
       # Self-hosted runners can be persistent, so the suite gets a fresh 0700
       # HOME, cache and TMPDIR of its own: it reads nothing an earlier job left
       # in the runner's home or /tmp, and the next step removes what it wrote,
@@ -2676,8 +2683,11 @@ jobs:
           echo "SUI_SANDBOX_SCRATCH=$scratch" >> "$GITHUB_ENV"
           chmod 700 "$scratch"
           mkdir -m 700 "$scratch/home" "$scratch/cache" "$scratch/tmp"
+          nix_store="$(command -v nix-store)" || {
+            echo "::error::nix-store is not on this runner's PATH, so the sandbox arms cannot list closures"; exit 1; }
           nix develop .#ci --command env HOME="$scratch/home" XDG_CACHE_HOME="$scratch/cache" \
-            TMPDIR="$scratch/tmp" SUI_SELFTEST_REQUIRE_SANDBOX=1 node tools/chain/sui-producer-selftest.mjs
+            TMPDIR="$scratch/tmp" SUI_SANDBOX_NIX_STORE="$nix_store" SUI_SELFTEST_REQUIRE_SANDBOX=1 \
+            node tools/chain/sui-producer-selftest.mjs
 
       - name: Remove the Sui sandbox step's scratch
         if: ${{ always() && env.SUI_SANDBOX_SCRATCH != '' }}
@@ -2706,9 +2716,12 @@ jobs:
           chmod 700 "$scratch"
           mkdir -m 700 "$scratch/home" "$scratch/cache" "$scratch/tmp"
           aptos="$(nix build --no-link --print-out-paths .#aptos-cli)/bin/aptos"
+          # The CLI's closure is listed with the runner's own nix-store, as in the Sui step.
+          nix_store="$(command -v nix-store)" || {
+            echo "::error::nix-store is not on this runner's PATH, so the rebuild cannot list the CLI's closure"; exit 1; }
           nix develop .#ci --command env HOME="$scratch/home" XDG_CACHE_HOME="$scratch/cache" \
-            TMPDIR="$scratch/tmp" APTOS_BIN="$aptos" APTOS_SELFTEST_REQUIRE_REBUILD=1 \
-            node tools/chain/aptos-producer-selftest.mjs
+            TMPDIR="$scratch/tmp" APTOS_BIN="$aptos" SUI_SANDBOX_NIX_STORE="$nix_store" \
+            APTOS_SELFTEST_REQUIRE_REBUILD=1 node tools/chain/aptos-producer-selftest.mjs
 
       - name: Remove the Aptos rebuild step's scratch
         if: ${{ always() && env.APTOS_REBUILD_SCRATCH != '' }}
