@@ -102,18 +102,8 @@ import results
 import blocktracer/chain/[source_display, display_decision]
 import blocktracer/contract/[sha256, identifier_encoding, shards, container_encoding]
 import blocktracer/publish/[objectstore, publisher, encoding]
-import blocktracer/verify/[container_scan, private_paths, upstream_paths, served_trace_rules]
+import blocktracer/verify/[checker_version, container_scan, private_paths, upstream_paths, served_trace_rules]
 
-const ServedTreesVersion* = "served-trees/8"
-  ## /8: above both lines it joins, so no verdict cached by either is reused: the
-  ## private-path checks (/7) and the per-transaction withholding (/4 on its own line).
-  ## A transaction the served generation withholds is judged with every class
-  ## withheld, and no allow-listed upstream path excuses anything in its containers.
-const TraceFormatSrc {.strdefine.} = ""
-  ## The pinned library's source path the build was handed (its store path names
-  ## its content), part of the checker version.
-const CheckerVersion* = ServedTreesVersion & "+" & ContainerScanVersion & "+" &
-  TraceFormatSrc.extractFilename
 const ProgressEvery = 50_000
 const UnchangedTraceFiles = ["positions.json", "calltrace.json", "instructions.json"]
 
@@ -279,8 +269,7 @@ proc main(): int =
     return 2
   # A verdict reached under one set of patterns, or one allow-list, is never reused
   # under another.
-  let checkerVersion = CheckerVersion & "+patterns:" & privatePaths.digest[0 ..< 16] &
-    "+allow:" & allow.digest[0 ..< 16]
+  let checkerVersion = checkerVersionUnder(privatePaths.digest, allow.digest)
   let roots = @[site, live]
   let read = fileReader(roots)
   let servedObject: ServedObjectRead = proc (rel: string): tuple[present: bool, node: JsonNode] =

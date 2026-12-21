@@ -60,18 +60,8 @@ import codetracer_trace_writer/[new_trace_reader, step_map_builder, call_stream,
 import ../chain/source_display
 import ../contract/container_encoding
 import ../publish/encoding
-import ./[private_paths, upstream_paths]
-
-const ContainerScanVersion* = "container-scan/7"
-  ## Part of every cache key a caller derives from this module's verdict: a change
-  ## to what is decoded or how it is judged changes this, so no verdict reached by
-  ## an older rule is reused. `/2`: variable values are decoded and judged. `/3`:
-  ## every variable and call argument that is not a recorder register, the
-  ## variable-name and type tables, calls at an address that maps to no class,
-  ## and withheld function names in events are judged too. `/7`: `meta.dat`'s
-  ## strings and every member's stored bytes are matched against the private-path
-  ## patterns, and a path-table entry an upstream allow-list entry lists is marked
-  ## excusable rather than reported outright.
+import ./[checker_version, private_paths, upstream_paths]
+export ContainerScanVersion
 
 const MinRawStringLen* = 7
   ## The shortest printable run `rawStrings` keeps: `/root/x`, the shortest text

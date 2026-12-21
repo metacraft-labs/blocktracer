@@ -38,6 +38,7 @@
 
 import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, times, random]
 import ../chain/source_display
+import ../verify/checker_version
 import ../contract/sha256
 
 import ./objectstore
@@ -1322,8 +1323,16 @@ proc containerScanVerdictFindings*(doc: JsonNode, generations: OrderedTable[stri
     result.add line
   elif findings == nil or findings.kind != JArray or nFindings > 0:
     result.add "the verdict states pass but does not state an empty `findings` list"
-  if doc{"checkerVersion"}.getStr.len == 0:
+  # THE CHECKER IS THE ONE THIS PUBLISHER WAS BUILT WITH (`checker_version`): exactly,
+  # under the committed patterns and allow-list. Any other version, older, newer or from
+  # another decoder, is refused by name.
+  let wantChecker = checkerVersionUnder(patternsSha256, allowlistSha256)
+  let gotChecker = doc{"checkerVersion"}.getStr
+  if gotChecker.len == 0:
     result.add "the verdict names no checker version"
+  elif gotChecker != wantChecker:
+    result.add "the verdict was reached by checker '" & gotChecker & "', and this " &
+      "publisher accepts only the checker it was built with ('" & wantChecker & "')"
   for (field, what, want) in [("privatePathPatternsSha256", "private-path patterns", patternsSha256),
                               ("privatePathAllowlistSha256", "upstream allow-list", allowlistSha256)]:
     let got = doc{field}.getStr

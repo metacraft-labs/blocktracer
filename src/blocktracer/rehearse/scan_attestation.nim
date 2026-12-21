@@ -30,9 +30,13 @@ when not defined(btScratchAttestation):
 
 import std/[json, os, strutils]
 import ../publish/publisher
+import ../verify/checker_version
 
 const UnscannedCheckerVersion* = "unscanned-scratch-attestation"
-  ## The checker version this module states, so a verdict it wrote names itself.
+  ## What a verdict this module wrote states as its `attestation`, so it names itself.
+  ## Its `checkerVersion` is the one the publisher accepts (`checkerVersionUnder`): the
+  ## publisher takes a verdict only from its own checker, and this module is compiled
+  ## only into the scratch targets.
 
 proc unscannedVerdictJson*(treeDir: string): JsonNode =
   ## The verdict document for `treeDir` as it is now (see the module comment).
@@ -53,7 +57,8 @@ proc unscannedVerdictJson*(treeDir: string): JsonNode =
     if rel.endsWith(".ct"):
       containers[rel] = %containerDigest(readFile(treeDir / rel))
   %*{"format": ContainerScanVerdictFormat, "verdict": "pass", "findings": [],
-     "checkerVersion": UnscannedCheckerVersion,
+     "checkerVersion": checkerVersionUnder(patterns, allowlist),
+     "attestation": UnscannedCheckerVersion,
      "privatePathPatternsSha256": patterns, "privatePathAllowlistSha256": allowlist,
      "generations": gens, "containers": containers}
 

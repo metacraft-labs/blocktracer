@@ -1634,6 +1634,21 @@ console.log('the publish switches only behind this check\'s verdict for exactly 
        `${what}: the check fails it, and the publish is refused naming it; generation 1 stays served`);
   }
 
+  // THE PUBLISHER TAKES A VERDICT ONLY FROM THE CHECKER IT WAS BUILT WITH: the same
+  // verdict, its checker version changed, is refused by name.
+  {
+    const t = rebuild(bytecodeOnly);
+    const v = await checked(t);
+    const vdoc = JSON.parse(readFileSync(v.verdict, 'utf8'));
+    const theirs = vdoc.checkerVersion.replace('served-trees/', 'served-trees/0');
+    const other = join(WORK, 'verdict-other-checker.json');
+    writeFileSync(other, JSON.stringify({ ...vdoc, checkerVersion: theirs }));
+    const r = publish(t, other);
+    ok(v.r.code === 0 && r.status !== 0 && r.stderr.includes(`the verdict was reached by checker '${theirs}'`)
+       && r.stderr.includes(`accepts only the checker it was built with ('${vdoc.checkerVersion}')`)
+       && servedGen(t.live) === '1',
+      'a passing verdict from another checker version is refused, naming both versions', r.stderr);
+  }
   const gen3 = rebuild(bytecodeOnly, '3');
   const other = publish(gen3, c.verdict);
   ok(other.status !== 0 && other.stderr.includes("reached for generation 2 of chain 'aztec-testnet', not generation 3")
@@ -2185,8 +2200,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // arms, and the mutant's: its target found once, its three arms red, its sources
   // unchanged.
   + 3 + 5
-  // The publish behind this check's verdict.
-  + 8
+  // The publish behind this check's verdict, and another checker's verdict refused.
+  + 9
   // Every caller publishes through the scan (scanned-publish.mjs, the follower).
   + 9
   // The publisher's own in-process scan, its run-before-any-write arm, its two mutants,

@@ -14,6 +14,9 @@ switch("path", "$projectDir/src")
 let traceFormatSrc = getEnv("CT_TRACE_FORMAT_NIM_SRC")
 if traceFormatSrc.len > 0:
   switch("path", traceFormatSrc & "/src")
+  # The checker version a verdict states and the publisher requires names this library
+  # (`src/blocktracer/verify/checker_version.nim`), so every build is told which it is.
+  switch("define", "TraceFormatSrc=" & traceFormatSrc)
   for p in getEnv("CT_NIM_EXTRA_PATHS").split(':'):
     if p.len > 0: switch("path", p)
 switch("styleCheck", "hint")

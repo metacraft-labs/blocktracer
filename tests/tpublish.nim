@@ -39,6 +39,7 @@ import ../src/blocktracer/publish/objectstore
 import ../src/blocktracer/publish/publisher except publishTree, publishChain
 from ../src/blocktracer/publish/publisher import nil
 import ../src/blocktracer/rehearse/scan_attestation
+import ../src/blocktracer/verify/checker_version
 
 proc publishTree(store: ObjectStore, treeDir: string,
                  opts = defaultOptions()): seq[PublishResult] =
@@ -2193,6 +2194,23 @@ suite "SEC-962 — the container scan: no switch without a passing verdict for e
                     withVerdict(verdictFile("scan-allowother", other)))
     check ("reached under upstream allow-list sha256 " & repeat("0", 64)) in b.said
     check not readSyncState(b.store, DemoChain).present
+
+  test "a verdict from another checker version is refused, naming both":
+    var doc = unscannedVerdictJson(tree)
+    let mine = doc["checkerVersion"].getStr
+    doc["checkerVersion"] = %mine.replace("served-trees/", "served-trees/0")
+    let (said, store) = attempt(tree, tmp("scan-otherchecker-store"),
+                                withVerdict(verdictFile("scan-otherchecker", doc)))
+    check ("the verdict was reached by checker '" & doc["checkerVersion"].getStr & "'") in said
+    check ("this publisher accepts only the checker it was built with ('" & mine & "')") in said
+    check not readSyncState(store, DemoChain).present
+
+  test "CONTROL: a verdict names exactly the checker this publisher was built with":
+    let (patterns, allowlist) = committedScanInputsSha256()
+    let want = checkerVersionUnder(patterns, allowlist)
+    check unscannedVerdictJson(tree)["checkerVersion"].getStr == want
+    check want.startsWith(ServedTreesVersion & "+" & ContainerScanVersion & "+")
+    check want.endsWith("+patterns:" & patterns[0 ..< 16] & "+allow:" & allowlist[0 ..< 16])
 
   test "a verdict stating pass beside a finding is refused":
     var doc = unscannedVerdictJson(tree)
