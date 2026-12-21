@@ -1071,6 +1071,11 @@ proc generate*(cfg: DemoConfig): int =
     cfg.writeJson(txFactsPath(chain, t.hash, identifierEncoding), factsJson)
     var st = t.txstate
     st["tx"] = %t.hash
+    # Where the source-display rule judges the chain, every txstate states whether
+    # the transaction binds its classes (Source-Resolution §4.4): this generation's
+    # fixtures name the classes they ran, so none is withheld.
+    if sourceDisplayInScope(chain, recorderId, @[]):
+      st["sourceWithheld"] = newJNull()
     cfg.writeJson(txStatePath(chain, gen, t.hash, identifierEncoding), st)
     let ovJson = t.overlay.toJson
     cfg.writeJson(traceSelectionPath(chain, tsv, t.hash, identifierEncoding),

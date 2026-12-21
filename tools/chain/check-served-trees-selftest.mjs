@@ -32,6 +32,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { main, resolveHelper, generationsReadBy, SOURCE_DECISION_RULE } from './check-served-trees.mjs';
+import { main as listWithheld } from './list-withheld-served-objects.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..', '..');
@@ -93,8 +94,14 @@ function registry(dir) {
     traceSchema: 'ctfs/v6', identifierEncoding: { address: 'hex', block: 'hex', transaction: 'hex' },
     ordering: { kind: 'blockIndex' }, vm: { instructionSet: 'aztec-avm' } } } });
 }
-function generation(dir, gen, { marker = true, reads = [] } = {}) {
+// Every generation states the transaction's `sourceWithheld` in its txstate: null
+// (it may bind its classes) unless an arm withholds it, and an arm may leave the
+// member out (`withheld: OMIT`), which a judged chain reads as withheld.
+const OMIT = Symbol('no sourceWithheld member');
+function generation(dir, gen, { marker = true, reads = [], withheld = null } = {}) {
   put(dir, `d/${CHAIN}/current.json`, { chain: CHAIN, generation: gen });
+  put(dir, `d/${CHAIN}/g/${gen}/txstate/${TX.slice(2, 6)}/${TX}.json`,
+    { canonical: true, ...(withheld === OMIT ? {} : { sourceWithheld: withheld }) });
   put(dir, `d/${CHAIN}/g/${gen}/summary.json`,
     { chain: CHAIN, generation: gen, ...(marker ? { sourceDecision: SOURCE_DECISION_RULE } : {}) });
   put(dir, `d/${CHAIN}/g/${gen}/root.json`, { chain: CHAIN, generation: gen, maps: {
@@ -260,6 +267,26 @@ console.log('containers: every served container decodes, and carries no withheld
   const withheldWith = (spec) => scenario((t) => servedMarked(t, spec));
   ok((await run(scenario((t) => { servedMarked(t, withDebug()); admit(t.live); }))).code === 0,
      'CONTROL: a shown class\'s debug data passes');
+  // A TRANSACTION THE SERVED GENERATION WITHHOLDS shows none of its classes, whatever
+  // their pointers admit: the same tree fails, and so does a manifest recommending a
+  // bundle and a position stream beside it. A txstate without the member is withheld.
+  const txWithheld = (state) => scenario((t) => {
+    servedMarked(t, withDebug());
+    const id = admit(t.live);
+    generation(t.live, '1', { withheld: state });
+    generation(t.origin, '1', { withheld: state });
+    put(t.live, `${TRACE}/manifest.json`, { schema: 1, chain: CHAIN, tx: TX,
+      sourceBundles: { [CLS]: id }, container: { file: 'trace.ct' } });
+    put(t.live, `${TRACE}/positions.json`, { steps: [] });
+  });
+  for (const [what, state] of [['states executed-class-unpinned', 'executed-class-unpinned'],
+    ['does not state sourceWithheld', OMIT]]) {
+    const r = await run(txWithheld(state));
+    ok(failsWith(r, `[withheld-debug-data] ${TRACE}/trace.ct: funcs:`)
+       && r.text.includes('[withheld-trace]') && r.text.includes('recommends 1 source bundle(s)')
+       && r.text.includes('a position stream is published beside its container'),
+       `a transaction whose served txstate ${what} fails on its debug data, its recommended bundle and its positions, though its class is admitted`);
+  }
   ok((await run(withheldWith({ ...bytecodeOnly, lineCountTable: true }))).code === 0,
      'CONTROL: the recorder\'s own path with a line count passes');
   const debug = await run(withheldWith(withDebug()));
@@ -580,6 +607,9 @@ console.log('a container is judged whatever chain its manifest names (SEC-962)')
     put(dir, `d/${chain}/current.json`, { chain, generation: '1' });
     put(dir, `d/${chain}/g/1/summary.json`, { chain, generation: '1', sourceDecision: SOURCE_DECISION_RULE });
     put(dir, `d/${chain}/g/1/root.json`, { chain, generation: '1', maps: {} });
+    // Its generation states the transaction's sourceWithheld, as every generation of a
+    // judged chain does: null, so its classes are judged by their own decisions.
+    put(dir, `d/${chain}/g/1/txstate/${TX.slice(2, 6)}/${TX}.json`, { canonical: true, sourceWithheld: null });
     put(dir, `d/${chain}/tx/${TX.slice(2, 6)}/${TX}.json`, { chain, codeEdges: [{ address: A, codeHash: CLS }] });
     put(dir, `src/${chain}/${CLS}/current.json`, { chain, codeHash: CLS, withheld: true });
     writeContainer(join(dir, TRACE2, 'trace.ct'), spec);
@@ -787,6 +817,77 @@ mkdir -p "$dest" && echo x > "$dest/one-\${prefix}.json"
      'a stage that brought nothing is refused');
   ok(stage(join(WORK, 'staged-nocred'), { AWS_ACCESS_KEY_ID: '' }).status === 1,
      'a stage without a credential is refused');
+}
+
+console.log('the withheld-objects lister names exactly what the check fails on, and deletes nothing');
+{
+  // The lister runs the same helper over the same trees, so each arm is a tree the check
+  // judges: the transaction's served copy sits in the live copy, and the upload holds none.
+  const listed = (t, txs) => {
+    const out = [];
+    const orig = console.log;
+    console.log = (...a) => { out.push(a.join(' ')); };
+    let code;
+    try {
+      code = listWithheld(['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
+        '--cache', CACHE, '--helper', HELPER, '--json', ...txs.flatMap((x) => ['--tx', x])]);
+    } finally { console.log = orig; }
+    return { code, doc: code === 2 ? null : JSON.parse(out.join('\n')) };
+  };
+  const served = () => scenario((t) => {
+    servedMarked(t, withDebug());
+    const id = admit(t.live);
+    generation(t.live, '1', { withheld: 'executed-class-unpinned' });
+    generation(t.origin, '1', { withheld: 'executed-class-unpinned' });
+    put(t.live, `${TRACE}/manifest.json`, { schema: 1, chain: CHAIN, tx: TX,
+      sourceBundles: { [CLS]: id }, container: { file: 'trace.ct' } });
+    put(t.live, `${TRACE}/positions.json`, { steps: [] });
+  });
+  const keys = [`${TRACE}/manifest.json`, `${TRACE}/positions.json`, `${TRACE}/trace.ct`];
+  const hit = listed(served(), [TX]);
+  ok(hit.code === 0 && JSON.stringify(Object.keys(hit.doc.listed)) === JSON.stringify([TX])
+     && hit.doc.listed[TX].length === 1 && hit.doc.listed[TX][0].dir === TRACE
+     && JSON.stringify(hit.doc.listed[TX][0].keys) === JSON.stringify(keys)
+     && hit.doc.listed[TX][0].findings.some((f) => f.startsWith('[withheld-debug-data]'))
+     && hit.doc.uncovered.length === 0,
+     'a withheld transaction\'s served trace directory is listed, every key in it, and nothing is left uncovered');
+  const shown = listed(scenario((t) => { servedMarked(t, withDebug()); admit(t.live); }), [TX]);
+  ok(shown.code === 0 && shown.doc.listed[TX] === undefined && shown.doc.uncovered.length === 0,
+     'CONTROL: a transaction whose class is shown has nothing listed');
+  const other = `0x${hex('another-tx')}`;
+  const unnamed = listed(served(), [other]);
+  ok(unnamed.code === 1 && Object.keys(unnamed.doc.listed).length === 0
+     && unnamed.doc.uncovered.some((f) => /not one of the named transactions/.test(f.why)),
+     'a withheld trace of a transaction not named is NOT listed, and the run says the check would still fail');
+  const carried = served();
+  mkdirSync(join(carried.site, TRACE), { recursive: true });
+  for (const f of ['manifest.json', 'trace.ct']) {
+    writeFileSync(join(carried.site, TRACE, f), readFileSync(join(carried.live, TRACE, f)));
+  }
+  const own = listed(carried, [TX]);
+  ok(own.code === 1 && Object.keys(own.doc.listed).length === 0
+     && own.doc.uncovered.some((f) => /the upload itself carries/.test(f.why)),
+     'a trace directory the upload itself carries is never listed');
+  // MUTATION: a copy of the lister without the exclusion lists the upload's own directory,
+  // which the arm above refuses, so the arm bites.
+  const lister = readFileSync(join(HERE, 'list-withheld-served-objects.mjs'), 'utf8');
+  const exclusion = 'if (existsSync(join(site, dir))) { // the upload\'s own';
+  const mutantPath = join(WORK, 'list-withheld-mutant.mjs');
+  writeFileSync(mutantPath, lister.replace(exclusion, 'if (false) {')
+    .replace("from './check-served-trees.mjs'", `from '${join(HERE, 'check-served-trees.mjs')}'`));
+  const { listFromFindings: mutant } = await import(mutantPath);
+  const { listFromFindings: real } = await import('./list-withheld-served-objects.mjs');
+  const carriedFinding = [{ chain: CHAIN, check: 'withheld-trace', object: `${TRACE}/manifest.json`, what: 'w' }];
+  const ctx = { site: carried.site, live: carried.live, chain: CHAIN, txs: [TX] };
+  ok(lister.includes(exclusion) && real(carriedFinding, ctx).listed.size === 0
+     && mutant(carriedFinding, ctx).listed.size === 1,
+     'MUTATION: without the upload\'s-own exclusion the lister lists the upload\'s directory, which the arm refuses');
+  const src = lister
+    .split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+  ok(!/\b(rmSync|unlinkSync|rmdirSync|writeFileSync|renameSync|fetch|DELETE|s3)\b/.test(src)
+     && /import \{ resolveHelper, liveCopyRefusals, helperArgs \} from '\.\/check-served-trees\.mjs'/.test(src)
+     && /helperArgs\(/.test(src) && !/'--private-path-patterns', |'--drops', /.test(src),
+     'the lister holds no verb that writes or deletes, and runs the check\'s helper with the check\'s own argument builder');
 }
 
 // ══ SEC-962, the rules the served-tree check gained beyond the class decision ══
@@ -1214,6 +1315,12 @@ const wInstructions = (over = {}) => ({ schema: 'avm-instructions/2', tx: W_TX, 
  */
 const wServed = (over = {}, tree = 'site') => (t) => {
   servedMarked(t);
+  // The served generation states the transaction's sourceWithheld, as every generation
+  // of a judged chain does: null, since its classes are pinned and only its facts refuse
+  // a binding. So these arms judge the facts' rule alone.
+  for (const d of [t.live, t.origin]) {
+    put(d, `d/${CHAIN}/g/1/txstate/${W_TX.slice(2, 6)}/${W_TX}.json`, { canonical: true, sourceWithheld: null });
+  }
   const dir = t[tree];
   const objs = {
     facts: [W_FACTS, wFacts()], manifest: [`${W_DIR}/manifest.json`, wManifest()],
@@ -1426,6 +1533,37 @@ await mutantLoses({ name: 'the facts excuse not confined to sources', edits: [[H
 arms: ['a listed path outside sources'] }, F_ARMS);
 await mutantLoses({ name: 'the current decision not consulted for the facts', edits: [[HS, '    if a.admitted: return ""', '    if true: return ""']],
   arms: ['a listed path in the pinned class\'s sources while the decision withholds it'] }, F_ARMS);
+
+// ── No upstream path excuses a transaction the served generation withholds ─────
+// Source-Resolution §4.4: a transaction whose txstate withholds its source (or, on a
+// judged chain, states nothing) shows nothing from debug data, so neither excuse, the
+// path table's (`excuseWhyNot`) nor the facts' (`factsPrivatePathFindings`), applies
+// to it, though its class is admitted and its facts resolve it. The controls are the
+// excused trees above, whose txstate states `sourceWithheld: null`.
+console.log('no upstream path excuses anything of a transaction the served generation withholds');
+const txWithheldUp = (state, over = {}) => (t) => {
+  upServed(over)(t);
+  generation(t.origin, '1', { withheld: state });
+  generation(t.live, '1', { withheld: state });
+};
+const WITHHELD_TX_ARMS = [
+  { name: 'the served txstate withholds the transaction: its path-table paths are not excused',
+    build: txWithheldUp('executed-class-unpinned'),
+    needle: `is not excused here: transaction ${TX} is withheld by the generation the chain will serve (executed-class-unpinned)` },
+  { name: 'the served txstate states nothing for the transaction: its path-table paths are not excused',
+    build: txWithheldUp(OMIT),
+    needle: `is not excused here: transaction ${TX} is withheld by the generation the chain will serve (` },
+  { name: 'the served txstate withholds the transaction: a listed path in its facts\' sources is not excused',
+    build: txWithheldUp('executed-class-unpinned', { facts: upFacts({ artifacts: [
+      { address: P_ADDR, contractClassId: P_CLS, resolved: true, origin: PINNED.class.origin, sources: [UP_A] },
+      { address: OTHER_ADDR, contractClassId: OTHER_CLS, resolved: false, origin: null }] }) }),
+    needle: `[private-path] ${UP_FACTS}: native.replay.artifacts[0].sources[0] holds a private-path-shaped text` },
+];
+await arms(WITHHELD_TX_ARMS);
+await mutantLoses({ name: 'the served txstate not consulted by the excuses', edits: [[HS,
+  '    if withheld.len == 0: return ""\n    "transaction " & tx & " is withheld',
+  '    if true: return ""\n    "transaction " & tx & " is withheld']],
+arms: WITHHELD_TX_ARMS.map((a) => a.name) }, WITHHELD_TX_ARMS);
 
 // ── The publish runs behind this check's verdict (Static-Site-Architecture §2.1a) ──
 // The real scan, over containers the pinned writer wrote, into the real publisher
@@ -1738,6 +1876,13 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // trees, the withheld execution, the trace and facts layout, the facts' strings,
   // and the Nim suite.
   + 28 + 76 + 84 + 34 + 23 + 1
+  // A transaction its served txstate withholds: stated, and not stated; and the
+  // withheld-objects lister (five arms and its mutant).
+  + 2 + 6
+  // No upstream-path excuse for a transaction its served txstate withholds: three
+  // arms, and the mutant's: its target found once, its three arms red, its sources
+  // unchanged.
+  + 3 + 5
   // The publish behind this check's verdict.
   + 8
   // Every caller publishes through the scan (scanned-publish.mjs, the follower).

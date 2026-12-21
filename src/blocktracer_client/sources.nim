@@ -35,6 +35,7 @@ import ./store
 import ./paths
 import ./decode
 import ./session
+import ./entities
 # The one source-display rule, shared with the producer and the validator. It reads
 # a data table at compile time and imports nothing but the standard library.
 import ../blocktracer/chain/source_display
@@ -167,11 +168,9 @@ const BytecodeLevelReason* = "the source for this code is shown at the bytecode 
   ## The reason a withheld class's reference carries. It says what the reader gets,
   ## and nothing about the source itself.
 
-proc sourceDisplayJudges*(s: ChainSession): bool =
-  ## Whether the source-display rule judges this chain: its slug, the instruction set
-  ## its registry row declares, or the recorder it pins (`sourceDisplayInScope`).
-  sourceDisplayInScope(s.chain, (if s.hasPin: s.pin.recorder.id else: ""),
-                       (if s.profile.vm.stated: @[s.profile.vm.instructionSet] else: @[]))
+# `sourceDisplayJudges` lives in `entities.nim`, which reads the txstate with it, and
+# is re-exported here for every caller that already asks this module.
+export entities.sourceDisplayJudges
 
 proc syntheticGeneration*(s: ChainSession): bool =
   ## Whether the session's generation declares itself synthetic, which is half of
@@ -255,7 +254,27 @@ proc codeHashes*(facts: TransactionFacts): seq[string] =
   ## edges (§2.1a: keyed by code hash, never a column). Deduplicated, because a
   ## transaction touching one contract twice needs its source fetched once —
   ## which is the caching property §5 is built around.
+  ##
+  ## THE FACTS' CLAIM, NOT WHAT MAY BE SHOWN. A consumer that displays source, binds
+  ## an address to a class or derives a trace address reads `boundCodeEdges` /
+  ## `displayedCodeHashes` instead, which honour the generation's withholding.
   for e in facts.codeEdges:
+    if e.codeHash.len > 0 and e.codeHash notin result:
+      result.add e.codeHash
+
+proc boundCodeEdges*(v: TransactionView): seq[CodeEdge] =
+  ## The transaction's code edges as this generation may show them. Where its txstate
+  ## withholds its source (`TransactionView.sourceWithheld`, Source-Resolution §4.4)
+  ## the class its records name may not be the class it ran, so each edge keeps its
+  ## address and loses its class: no class pointer is read for it, no source is shown,
+  ## and no address is bound to a class on its word.
+  result = v.facts.codeEdges
+  if v.sourceWithheld.len > 0:
+    for e in result.mitems: e.codeHash = ""
+
+proc displayedCodeHashes*(v: TransactionView): seq[string] =
+  ## `codeHashes` over `boundCodeEdges`: empty for a withheld transaction.
+  for e in boundCodeEdges(v):
     if e.codeHash.len > 0 and e.codeHash notin result:
       result.add e.codeHash
 
@@ -276,8 +295,10 @@ proc displayDecisionFor*(store: ObjectStore, chain: string,
                        storeReader(store))
 
 proc displayDecisionFor*(store: ObjectStore, s: ChainSession,
-                         facts: TransactionFacts): DisplayDecision =
-  ## The same for one transaction, over its code edges (`codeHashes`), with the
-  ## rule's scope and the synthetic declaration read from the session.
-  displayDecisionFor(store, s.chain, codeHashes(facts), sourceDisplayJudges(s),
+                         v: TransactionView): DisplayDecision =
+  ## The same for one transaction, over the code hashes this generation lets it bind
+  ## (`displayedCodeHashes`: none for a withheld transaction, whose decision is the
+  ## empty set's), with the rule's scope and the synthetic declaration read from the
+  ## session.
+  displayDecisionFor(store, s.chain, displayedCodeHashes(v), sourceDisplayJudges(s),
                      syntheticGeneration(s))

@@ -105,6 +105,11 @@ type
     classWhyNotCache: Table[string, string]
       ## `classWhyNot` per `<chain>/<class>`, so each pointer is read once.
     currentCodeHashes: seq[string]
+    currentTxWithheld: string
+      ## Why the transaction being walked binds no class at source level, from its
+      ## txstate's `sourceWithheld` (Source-Resolution §4.4), or "". Every class it ran
+      ## is then judged withheld beside its manifests, and its display decision is the
+      ## empty set's. Empty outside one.
       ## The transaction being walked's code hashes, from its code edges, in order
       ## and without repeats: the classes its display decision is made over
       ## (`publishedDecisionId`). Empty outside one.
@@ -310,7 +315,14 @@ proc checkPublishedPositionsAndFrames(v: var Validator, dir, chain: string,
   var shown: seq[string]
   for _, cls in v.currentClassOf:
     if cls in withheld or cls in shown: continue
-    if v.classWhyNot(chain, cls).len > 0: withheld.add cls else: shown.add cls
+    # A transaction its txstate withholds shows none of its classes, whatever their
+    # pointers admit (Source-Resolution §4.4).
+    if v.currentTxWithheld.len > 0 or v.classWhyNot(chain, cls).len > 0: withheld.add cls
+    else: shown.add cls
+  if v.currentTxWithheld.len > 0 and bundleCount > 0:
+    v.err(mrel, "the transaction's txstate withholds its source (" &
+          v.currentTxWithheld & ") and its manifest recommends " & $bundleCount &
+          " source bundle(s)")
   if m{"execution"}{"sourceLevel"}.getBool:
     if bundleCount == 0:
       v.err(mrel, "the manifest claims sourceLevel with no source bundle beside it")
@@ -897,7 +909,10 @@ proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
     # hashes (Trace-Artifacts.md §2.1a). A trace written under any other decision,
     # an earlier one included, is not at this address, and its absence here is the
     # finding: the client derives this address and no other.
-    let decision = v.publishedDecisionId(chain, v.currentCodeHashes)
+    # A transaction its txstate withholds admits no pair: the empty set's decision.
+    let decisionHashes =
+      if v.currentTxWithheld.len > 0: newSeq[string]() else: v.currentCodeHashes
+    let decision = v.publishedDecisionId(chain, decisionHashes)
     if decision.len == 0: return
     let tid = deriveTraceArtifactId(execInputId, rec{"id"}.getStr,
       rec{"build"}.getStr, prof{"hash"}.getStr, reg{"traceSchema"}.getStr, decision)
@@ -905,11 +920,16 @@ proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
     let tdir = "t" / tsh.a / tsh.b / tid
     if not fileExists(v.root / tdir / "manifest.json"):
       var pointers: seq[string]
-      for cls in v.currentCodeHashes: pointers.add "src/" & chain & "/" & cls & "/current.json"
+      for cls in decisionHashes: pointers.add "src/" & chain & "/" & cls & "/current.json"
+      let why =
+        if v.currentTxWithheld.len > 0:
+          "the transaction's txstate withholds its source (" & v.currentTxWithheld &
+            "), so it admits no class"
+        elif pointers.len == 0: "it ran none"
+        else: pointers.join(", ")
       v.err(ctx, "no trace is published at " & tdir & ", the address derived from " &
             "this execution, its recorder and the display decision " & decision &
-            " that the source pointers of the transaction's classes give (" &
-            (if pointers.len == 0: "it ran none" else: pointers.join(", ")) &
+            " that the source pointers of the transaction's classes give (" & why &
             "; Trace-Artifacts.md §2.1a)")
       return
     # -1 means the overlay did not advertise a size, which is legal; a size that
@@ -962,9 +982,25 @@ proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
 # is the client's computation being reproduced, not the tree's claim being
 # quoted.
 
+proc readSourceWithheld(v: var Validator, chain, ctx: string, st: JsonNode) =
+  ## A transaction's `sourceWithheld` (Source-Resolution §4.4), from its txstate, into
+  ## `currentTxWithheld`. Where the rule judges the chain every state states it: the
+  ## reason as a non-empty string, or null. An absent member, or one of any other
+  ## kind, is a finding, and the transaction is then judged withheld, which is how
+  ## every reader takes it.
+  if not v.chainInScope(chain): return
+  let w = st{"sourceWithheld"}
+  if w == nil:
+    v.err(ctx, "the rule judges this chain and the txstate does not state " &
+          "sourceWithheld (the reason, or null)")
+  elif not (w.kind == JNull or (w.kind == JString and w.getStr.len > 0)):
+    v.err(ctx, "sourceWithheld is neither a non-empty reason nor null")
+  v.currentTxWithheld = sourceWithheldMember(st)
+
 proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
                       txShards: Table[int, JsonNode]) =
   v.walkedTx.add txHash
+  v.currentTxWithheld = ""
   # Folded shard, RAW name — see the exemption above. Not a bug, and not to be
   # replaced with `txFactsPath`.
   let sh = shardKeyFor(v.encodingFor(chain), KindTransaction, txHash)
@@ -1053,12 +1089,14 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
       else:
         discard v.need(st, ctx, "canonical")
         discard v.need(st, ctx, "finality")
+        v.readSourceWithheld(chain, ctx, st)
   else:
     let strel = "d" / chain / "g" / gen / "txstate" / sh / txHash & ".json"
     let st = v.loadJson(strel)
     if st != nil:
       discard v.need(st, strel, "canonical")
       discard v.need(st, strel, "finality")
+      v.readSourceWithheld(chain, strel, st)
   # THE CLASS EACH EXECUTED ADDRESS RAN, from the transaction's code edges, for the
   # frame and position checks the overlay walk below reaches. The display decision
   # itself is read from the `/src` pointers (`classWhyNot`), never from this object.

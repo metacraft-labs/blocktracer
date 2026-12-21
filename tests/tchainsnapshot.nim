@@ -81,6 +81,7 @@ import ../src/blocktracer_client/conformance
 # The served tree, as the Client SDK reads it: the source pane's own resolution
 # (`resolveDisplayedSourceBundle`) and the producers' shared decision function.
 import ../src/blocktracer_client/sources
+import ../src/blocktracer_client/[entities, session, trace]
 import ../src/blocktracer/contract/model
 import ../src/blocktracer/chain/display_decision
 
@@ -853,6 +854,7 @@ proc violate(id, dir: string): string =
     writeFile(dir / "snapshot.json", pretty(snap2, 1))
     fee["debugDigest"] = %("9".repeat(64))
     fee["admitted"] = %true
+    fee["executedClassFrom"] = %"node-at-block"
     writeFile(dir / result, pretty(%*{
       "format": "blocktracer/artifact-resolution@1", "chain": ShownChain,
       "measuredBy": {"runtimeCommit": "44341aef94c6822ddf298ab9ab5eb399b05c7210"},
@@ -953,6 +955,8 @@ proc violate(id, dir: string): string =
     for t in doc["transactions"]:
       if t{"outcome"}.getStr notin ["replayed", "divergent"]:
         t["artifacts"] = %*[unbound]
+        # Recorded at its own block: the rule judges it, and it decides the class.
+        t["contractReferenceBlock"] = t["blockNumber"]
         break
   of "S5-SOURCE-RECORDER-KNOWN":
     # A recorder tools/chain/source-display.json does not list, on a chain it judges.
@@ -3315,6 +3319,9 @@ proc sidecarEntry(dir: string): JsonNode =
      "resolved": true, "origin": Origin53, "corroboration": "single-distributor",
      "binding": "pinned-package", "bindingRefusal": nil, "pin": Pin53,
      "admitted": true,
+     # The current resolver states where the executed class id came from; one that
+     # states nothing binds nothing (Source-Resolution §4.4).
+     "executedClassFrom": "capture",
      "verifiedWith": {"name": "@aztec/stdlib", "version": "5.3.0-nightly.20260819",
                       "integrity": "sha512-" & "B".repeat(86) & "=="}}
 
@@ -3383,8 +3390,35 @@ suite "a sidecar may fill a missing binding, never replace one":
       let r = ingestWith("ph-mm", withSidecar(proc (e: JsonNode) =
         e[mm.member] = %("0x" & "9".repeat(64))))
       defer: removeDir r.outDir
-      expectShown(r, false)
-      ck noticeSays(r, "binding not supplied") and noticeSays(r, mm.words)
+      if mm.member == "contractClassId":
+        # Another CLASS is not a doubt about FeeJuice's artifact but about which class
+        # the transaction ran (Source-Resolution §4.4): the transaction binds no class
+        # and its generation state says so, and it decides nothing about FeeJuice, so
+        # FeeJuice is neither published nor withdrawn on its word.
+        if not r.ok: checkpoint("refused: " & r.said)
+        ck r.ok
+        ck not bundlePublished(shownBundleDir(r.outDir)) and
+           not withdrawn(shownBundleDir(r.outDir))
+        let (m, mdir) = shownManifest(r.outDir)
+        ck m != nil and not m["sourceBundles"].hasKey(ShownClass)
+        ck m != nil and not fileExists(mdir / "positions.json")
+        ck m != nil and m["execution"]["languages"].len == 0
+        ck "FeeJuice::public_dispatch" notin frameText(mdir)
+        ck BytecodeFrameName in frameText(mdir)
+        let a = shownArtifact(r.outDir)
+        ck a != nil and a{"resolved"}.getBool
+        ck a != nil and not a.hasKey("sourceShown") and not a.hasKey("binding")
+        var stated = ""
+        for p in walkDirRec(r.outDir / "d" / ShownChain / "g"):
+          if "/txstate/" in p:
+            let st = parseJson(readFile(p)){"states"}
+            if st != nil:
+              for k, v in st:
+                if k.toLowerAscii == PositionedTx.toLowerAscii: stated = v{"sourceWithheld"}.getStr
+        ck stated == ExecutedClassUnpinned
+      else:
+        expectShown(r, false)
+        ck noticeSays(r, "binding not supplied") and noticeSays(r, mm.words)
 
   test "a capture that states no artifact hash or digest anywhere takes no binding":
     let r = ingestWith("ph-none", proc (d: string) =
@@ -3599,6 +3633,8 @@ suite "a sidecar may fill a missing binding, never replace one":
     result = proc (d: string) =
       bindPinned(d)
       let e = sidecarEntry(d)
+      # Known only through the sidecar: its class came from a query at its block.
+      e["executedClassFrom"] = %"node-at-block"
       edit(e)
       var snap = parseJson(readFile(d / "snapshot.json"))
       for t in snap["transactions"]:
@@ -5021,13 +5057,17 @@ proc shownEntryOf(snap: JsonNode): JsonNode =
   doAssert false, "the committed capture's traced row names no FeeJuice entry"
 
 proc addToUntraced(dir: string, entry: JsonNode) =
-  ## Give the capture's first untraced transaction `entry` as an artifact entry.
+  ## Give the capture's first untraced transaction `entry` as an artifact entry, with
+  ## its executed classes pinned to its own block (`contractReferenceBlock`), as a
+  ## producer that records them writes it: a row that does not pin them decides
+  ## nothing about its classes (Source-Resolution §4.4).
   let snapPath = dir / "snapshot.json"
   var snap = parseJson(readFile(snapPath))
   let row = untracedRow(snap)
   if not row.hasKey("artifacts") or row["artifacts"].kind != JArray:
     row["artifacts"] = newJArray()
   row["artifacts"].add entry
+  row["contractReferenceBlock"] = row["blockNumber"]
   writeFile(snapPath, pretty(snap, 1))
 
 proc untracedOnlyCapture(tag: string): string =
@@ -5535,11 +5575,14 @@ proc publishedTxHashes(outDir, chain: string): seq[string] =
 
 proc specJudgedClasses(capture, outDir: string): seq[string] =
   ## The spec's list, read from the capture's files: for each transaction the
-  ## generation published, its artifact entries' classes and its source bundles'.
+  ## generation published that may bind its classes at all (Source-Resolution §4.4,
+  ## re-derived here from the row and its sidecar entries), its artifact entries'
+  ## classes and its source bundles'. A doubted transaction judges no class.
   let snap = parseJson(readFile(capture / "snapshot.json"))
   let chain = snap["provenance"]["chain"].getStr
   let published = publishedTxHashes(outDir, chain)
   var side = initTable[string, JsonNode]()
+  var sidePositions: seq[string]
   let sidePath = capture / "artifact-resolution.json"
   if fileExists(sidePath):
     let sd = parseJson(readFile(sidePath))
@@ -5548,9 +5591,24 @@ proc specJudgedClasses(capture, outDir: string): seq[string] =
       for e in sd["transactions"]:
         if e{"artifacts"} != nil and e["artifacts"].kind == JArray:
           side[e{"txHash"}.getStr] = e["artifacts"]
+        if e{"positions"} != nil and e["positions"].kind != JNull:
+          sidePositions.add e{"txHash"}.getStr
   for t in snap["transactions"]:
     let h = t{"txHash"}.getStr
     if h notin published: continue
+    var ownIds: seq[RecordedClass]
+    var entries: seq[PostHocClass]
+    let own = t{"artifacts"}
+    if own != nil and own.kind == JArray:
+      for a in own: ownIds.add (address: a{"address"}.getStr, classId: a{"contractClassId"}.getStr)
+    if h in side:
+      for a in side[h]:
+        entries.add (address: a{"address"}.getStr, classId: a{"contractClassId"}.getStr,
+                     source: a{"executedClassFrom"}.getStr)
+    if executedClassDoubt(true, t{"executedClassUnpinned"}.getBool,
+        t{"contractReferenceBlock"}, t{"blockNumber"}, own != nil and own.kind == JArray,
+        ownIds, entries, h in sidePositions).len > 0:
+      continue
     var arts = t{"artifacts"}
     if (arts == nil or arts.kind != JArray) and h in side: arts = side[h]
     if arts != nil and arts.kind == JArray:
@@ -5625,13 +5683,22 @@ suite "a generation judges exactly the classes whose code ran in its transaction
       var sd = parseJson(readFile(c / "artifact-resolution.json"))
       sd["measuredBy"]["runtimeCommit"] = %PinnedRuntime
       writeFile(c / "artifact-resolution.json", $sd)
-      judgedCase(rel0.extractFilename & "-side", c)
+      # As committed, its entries predate `executedClassFrom`: a transaction they cover
+      # binds only where its own pinned record names the same classes, and the
+      # mainnet capture's rows carry no record, so it judges no class.
+      judgedCase(rel0.extractFilename & "-side", c, nonEmpty = own0)
+      # Stating the block-pinned source on every entry judges the classes they name.
+      for e in sd["transactions"]:
+        if e{"artifacts"} != nil and e["artifacts"].kind == JArray:
+          for a in e["artifacts"]: a["executedClassFrom"] = %"node-at-block"
+      writeFile(c / "artifact-resolution.json", $sd)
+      judgedCase(rel0.extractFilename & "-side-pinned", c)
 
   test "the live mainnet capture (no artifact entries, no bundles: no class)":
     judgedCase("live", liveMainnet, nonEmpty = false)
 
   test "assertion count":
-    expectCount(8 * 2)
+    expectCount(10 * 2)
 
 # ───────────────────────────────────────────────────────────────────────────
 # A JUDGED CLASS ITS CAPTURE OFFERS NO BUNDLE FOR GETS THE GENERATION'S OWN POINTER,
@@ -5926,3 +5993,297 @@ suite "the pinned release tarball is read from its variable, and from nowhere el
     check scanned > 20
     if offenders.len > 0: checkpoint(offenders.join("\n"))
     check offenders.len == 0
+
+
+# ── A TRANSACTION WHOSE EXECUTED CLASSES ARE NOT PINNED BINDS NO CLASS ──────────────
+#
+# Source-Resolution.md §4.4, "The executed class". A transaction whose records do not
+# pin each class it ran to its own block (`contractReferenceBlock` absent or not its
+# block, an entry naming no class, a producer flag, or a sidecar entry that does not say
+# its class came from the capture or from a query at that block) shows NONE of its
+# classes at source level, whatever each class's own decision is. The gate is per
+# transaction and per class: the class keeps its decision, and its `/src` pointer, for
+# every other transaction.
+#
+# WHERE IT IS PUBLISHED: the generation's txstate (`sourceWithheld`), not the facts. A
+# transaction object is immutable and a publisher never rewrites one it has served, so
+# a withholding written there would never reach a transaction already served; a new
+# generation's txstate supersedes the old one. Each case reads it back the way the
+# client does (the SDK's `transaction`, `displayDecisionFor` and `resolveTraces` over
+# the served tree), so "the client honours it" is measured, not assumed.
+#
+# NO MOCKS: the real ingest over the committed capture, the real validator, and the
+# Client SDK over the tree on disk. Mutations: tools/chain/executed-class-gate-mutation.sh.
+
+const OtherFeeJuiceTx = SidecarOnlyTx
+  ## A second replayed row, made to run FeeJuice too in the per-(transaction, class)
+  ## case: the same class shown for one transaction and withheld for the other.
+
+proc editRow(dir, tx: string, edit: proc (r: JsonNode)) =
+  let p = dir / "snapshot.json"
+  var snap = parseJson(readFile(p))
+  for t in snap["transactions"]:
+    if t{"txHash"}.getStr == tx: edit(t)
+  writeFile(p, pretty(snap, 1))
+
+proc gateRun(tag: string, edit: proc (dir: string)): ShownRun =
+  ## The capture with FeeJuice bound to its listed pin (so it is shown), then `edit`.
+  ingestWith(tag, proc (d: string) =
+    bindPinned(d)
+    edit(d))
+
+proc clientView(outDir, tx: string): tuple[store: ObjectStore, s: ChainSession,
+                                           v: TransactionView] =
+  ## The transaction as the Client SDK assembles it over the served tree.
+  let store = localTree(outDir)
+  let o = openChain(store, ShownChain)
+  doAssert o.outcome == ooOpened, "the served tree does not open: " & $o.outcome
+  let tr = transaction(store, o.session, tx)
+  doAssert tr.outcome == roFound, "no transaction " & tx
+  (store, o.session, tr.view)
+
+proc readyTrace(c: tuple[store: ObjectStore, s: ChainSession, v: TransactionView]):
+    ResolvedTrace =
+  ## The trace the client derives for the transaction, at the address its decision gives,
+  ## or a default one (no manifest path) when no published trace is there: the cases
+  ## then fail on it rather than abort the run.
+  for t in resolveTraces(c.store, c.s, c.v, probeOnDemand = false):
+    if t.kind in {trkReady, trkDivergent}: return t
+  checkpoint("the client derives no published trace for " & c.v.hash)
+
+proc fileIn(outDir, rel: string): string =
+  if rel.len > 0 and fileExists(outDir / rel): readFile(outDir / rel) else: ""
+
+proc manifestIn(outDir: string, t: ResolvedTrace): JsonNode =
+  let text = fileIn(outDir, t.manifestPath)
+  if text.len > 0: parseJson(text) else: %*{"sourceBundles": {"missing": "manifest"},
+                                            "execution": {"sourceLevel": true}}
+
+template expectTxWithheld(r: ShownRun, tx: string) =
+  ## `tx` is withheld for its executed classes, by the txstate, and every surface a
+  ## client reaches for it is at the bytecode level; the tree validates.
+  if not r.ok: checkpoint("refused: " & r.said)
+  ck r.ok
+  let c = clientView(r.outDir, tx)
+  ck c.v.sourceWithheld == ExecutedClassUnpinned
+  # The facts still name the classes it ran (they are immutable), and the client binds
+  # none of them: no class pointer is read for this transaction.
+  ck codeHashes(c.v.facts).len > 0
+  ck displayedCodeHashes(c.v).len == 0
+  # Its decision admits nothing, and its trace is published at that address.
+  let d = displayDecisionFor(c.store, c.s, c.v)
+  ck d.error.len == 0 and d.pairs.len == 0
+  let t = readyTrace(c)
+  ck t.manifestPath.len > 0 and t.displayDecisionId == d.id
+  let m = manifestIn(r.outDir, t)
+  ck m{"sourceBundles"}.len == 0 and not m["execution"]["sourceLevel"].getBool
+  ck fileIn(r.outDir, t.positionsPath).len == 0
+  ck "FeeJuice::public_dispatch" notin fileIn(r.outDir, t.calltracePath)
+  let found = validateTree(r.outDir)
+  if found.len > 0: checkpoint(found.join("\n"))
+  ck found.len == 0
+
+suite "a transaction whose executed classes are not pinned binds no class":
+  asserted = 0
+
+  test "CONTROL: pinned rows state null, the positioned transaction shows FeeJuice":
+    let r = gateRun("eg-control", proc (d: string) = discard)
+    defer: removeDir r.outDir
+    ck r.ok
+    let c = clientView(r.outDir, PositionedTx)
+    ck c.v.sourceWithheld == ""
+    ck ShownClass in displayedCodeHashes(c.v)
+    let d = displayDecisionFor(c.store, c.s, c.v)
+    ck d.error.len == 0 and d.pairs.len == 1
+    let t = readyTrace(c)
+    ck t.displayDecisionId == d.id
+    ck fileIn(r.outDir, t.positionsPath).len > 0
+    ck "FeeJuice::public_dispatch" in fileIn(r.outDir, t.calltracePath)
+    # EVERY judged transaction states it, in its epoch shard: null here. The judged
+    # ones are the traced ones; an untraced row has no recorder for the rule to judge.
+    let snap = parseJson(readFile(framesCapture / "snapshot.json"))
+    var stated, traced = 0
+    for row in snap["transactions"]:
+      if row{"container"} == nil or row["container"].kind == JNull: continue
+      inc traced
+      let w = servedSourceWithheld(fileReader([r.outDir]), ShownChain,
+        row["txHash"].getStr, row["blockNumber"].getInt, parseChainIdentifierEncoding(
+          parseJson(readFile(r.outDir / "registry" / "chains.v1.json"))["chains"][ShownChain]))
+      if w == "": inc stated
+    ck traced == 6 and stated == traced
+    ck validateTree(r.outDir).len == 0
+
+  test "a row that does not state contractReferenceBlock is withheld (missing is doubt)":
+    let r = gateRun("eg-nocrb", proc (d: string) =
+      editRow(d, PositionedTx, proc (t: JsonNode) = t.delete("contractReferenceBlock")))
+    defer: removeDir r.outDir
+    expectTxWithheld(r, PositionedTx)
+
+  test "a row whose contractReferenceBlock is not its block is withheld":
+    let r = gateRun("eg-crb", proc (d: string) =
+      editRow(d, PositionedTx, proc (t: JsonNode) =
+        t["contractReferenceBlock"] = %(t["blockNumber"].getInt - 1)))
+    defer: removeDir r.outDir
+    expectTxWithheld(r, PositionedTx)
+
+  test "a row its producer flagged executedClassUnpinned is withheld":
+    let r = gateRun("eg-flag", proc (d: string) =
+      editRow(d, PositionedTx, proc (t: JsonNode) = t["executedClassUnpinned"] = %true))
+    defer: removeDir r.outDir
+    expectTxWithheld(r, PositionedTx)
+
+  test "a row with an entry naming no class is withheld":
+    let r = gateRun("eg-noclass", proc (d: string) =
+      editRow(d, PositionedTx, proc (t: JsonNode) =
+        for a in t["artifacts"]:
+          if a{"contractClassId"}.getStr == SecondClass: a.delete("contractClassId")))
+    defer: removeDir r.outDir
+    expectTxWithheld(r, PositionedTx)
+
+  test "a sidecar entry that names no executed-class source (an older resolver) is withheld":
+    # The row carries no record of its own, so the entry is all there is.
+    let r = gateRun("eg-side-from", proc (d: string) =
+      withSidecar(proc (e: JsonNode) = e.delete("executedClassFrom"))(d)
+      editRow(d, PositionedTx, proc (t: JsonNode) = t.delete("artifacts")))
+    defer: removeDir r.outDir
+    expectTxWithheld(r, PositionedTx)
+
+  test "CONTROL: an entry repeating the row's own pinned record needs no source of its own":
+    let r = gateRun("eg-side-repeat", withSidecar(proc (e: JsonNode) =
+      e.delete("executedClassFrom")))
+    defer: removeDir r.outDir
+    let c = clientView(r.outDir, PositionedTx)
+    ck c.v.sourceWithheld == "" and ShownClass in displayedCodeHashes(c.v)
+
+  test "a sidecar entry naming another class than the row's own pinned record is withheld, whatever its source says":
+    let r = gateRun("eg-side-contradicts", withSidecar(proc (e: JsonNode) =
+      e["contractClassId"] = %("0x" & "17".repeat(32))
+      e["executedClassFrom"] = %"node-at-block"))
+    defer: removeDir r.outDir
+    expectTxWithheld(r, PositionedTx)
+
+  test "sidecar positions beside no sidecar entry are withheld, even over a pinned record":
+    let r = gateRun("eg-side-pos", proc (d: string) =
+      var pos = parseJson(readFile(d / "positions" / (PositionedTx & ".json")))
+      writeFile(d / "artifact-resolution.json", pretty(%*{
+        "format": "blocktracer/artifact-resolution@1", "chain": ShownChain,
+        "measuredAt": "2026-12-19T00:00:00.000Z",
+        "measuredBy": {"runtimeCommit": PinnedRuntime},
+        "transactions": [{"txHash": PositionedTx, "artifacts": [], "positions": pos}]}, 1)))
+    defer: removeDir r.outDir
+    expectTxWithheld(r, PositionedTx)
+
+  test "PER TRANSACTION AND CLASS: FeeJuice is shown for one transaction and withheld for another":
+    # The second transaction runs FeeJuice too, with the same pinned records, and does
+    # not pin its executed classes. The capture is not refused for deciding FeeJuice two
+    # ways (a doubted transaction decides nothing), FeeJuice's pointer admits it, and
+    # the second transaction still shows none of it.
+    let r = gateRun("eg-pertx", proc (d: string) =
+      let fee = capturedEntry(d).copy
+      editRow(d, OtherFeeJuiceTx, proc (t: JsonNode) =
+        t["artifacts"].add fee
+        t.delete("contractReferenceBlock")))
+    defer: removeDir r.outDir
+    expectTxWithheld(r, OtherFeeJuiceTx)
+    # The class pointer admits FeeJuice: a client that fell back to it would show source.
+    ck servedShowsSource(r.outDir)
+    ck ShownClass in codeHashes(clientView(r.outDir, OtherFeeJuiceTx).v.facts)
+    # …and no address is bound to a class on the withheld transaction's word.
+    for e in boundCodeEdges(clientView(r.outDir, OtherFeeJuiceTx).v): ck e.codeHash == ""
+    let shown = clientView(r.outDir, PositionedTx)
+    ck shown.v.sourceWithheld == "" and ShownClass in displayedCodeHashes(shown.v)
+    ck fileIn(r.outDir, readyTrace(shown).positionsPath).len > 0
+
+  test "the validator refuses a tree whose source objects disagree with the txstate":
+    let r = gateRun("eg-validator", proc (d: string) = discard)
+    defer: removeDir r.outDir
+    ck validateTree(r.outDir).len == 0
+    # Withhold the positioned transaction in its shard and leave its trace as it was:
+    # what a producer that skipped the gate would publish.
+    var shardPath = ""
+    for p in walkDirRec(r.outDir / "d" / ShownChain / "g"):
+      if "/txstate/" in p and PositionedTx in readFile(p): shardPath = p
+    ck shardPath.len > 0
+    var shard = parseJson(readFile(shardPath))
+    for k, st in shard["states"]:
+      if k.toLowerAscii == PositionedTx.toLowerAscii:
+        st["sourceWithheld"] = %ExecutedClassUnpinned
+    writeFile(shardPath, $shard)
+    # The trace was published under the classes' decision, so the address the
+    # withholding derives (the empty set's) holds nothing: refused, saying why.
+    let withheldErrs = validateTree(r.outDir).join("\n")
+    ck "withholds its source" in withheldErrs
+    ck "the display decision" in withheldErrs and "no trace is published at" in withheldErrs
+    # An absent member is a finding too, and reads as withheld.
+    for k, st in shard["states"]:
+      if k.toLowerAscii == PositionedTx.toLowerAscii: st.delete("sourceWithheld")
+    writeFile(shardPath, $shard)
+    ck "does not state sourceWithheld" in validateTree(r.outDir).join("\n")
+
+  test "SUPERSEDED: a later generation withholds what an earlier one showed":
+    # Generation 1 shows FeeJuice for the positioned transaction; generation 2 of the
+    # same capture, without its contractReferenceBlock, is published over it. The
+    # transaction object is byte-identical in both (it cannot carry the withholding),
+    # the old trace objects stay at their old address, and the client now derives the
+    # empty decision from generation 2's txstate and reaches none of them.
+    let served = tempOut("eg-super")
+    defer: removeDir served
+    let first = boundCaptureAt("eg-super-1")
+    defer: removeDir first
+    discard ingestInto(first, served, "", "1")
+    let before = clientView(served, PositionedTx)
+    let oldTrace = readyTrace(before)
+    ck fileIn(served, oldTrace.positionsPath).len > 0
+    let factsBefore = readFile(served / txFactsPath(ShownChain, PositionedTx,
+                                                    before.s.identifierEncoding))
+    let second = boundCaptureAt("eg-super-2")
+    defer: removeDir second
+    editRow(second, PositionedTx, proc (t: JsonNode) = t.delete("contractReferenceBlock"))
+    discard ingestInto(second, served, "", "2")
+    let after = clientView(served, PositionedTx)
+    ck readFile(served / txFactsPath(ShownChain, PositionedTx,
+                                     after.s.identifierEncoding)) == factsBefore
+    ck after.v.sourceWithheld == ExecutedClassUnpinned
+    let newTrace = readyTrace(after)
+    ck newTrace.traceArtifactId != oldTrace.traceArtifactId
+    ck fileIn(served, newTrace.positionsPath).len == 0
+    ck "FeeJuice::public_dispatch" notin fileIn(served, newTrace.calltracePath)
+    # The old objects are still there, unreachable through the client.
+    ck fileIn(served, oldTrace.positionsPath).len > 0
+
+  test "a recomputed class's classSource is republished verbatim, and only where there is one":
+    # The row has no record of its own; the sidecar's entry names its class from a query
+    # pinned to its block, and the class itself was recomputed from a pinned artifact.
+    let recomputed = %*{"kind": "recomputed", "classId": ShownClass, "artifact": "FeeJuice",
+      "artifactRelease": "example-contracts@1.0.0",
+      "install": {"storePath": "/nix/store/00000000000000000000000000000000-example-node-modules",
+                  "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}
+    let r = gateRun("eg-classsource", proc (d: string) =
+      withSidecar(proc (e: JsonNode) =
+        e["executedClassFrom"] = %"node-at-block"
+        e["classSource"] = recomputed)(d)
+      editRow(d, PositionedTx, proc (t: JsonNode) = t.delete("artifacts")))
+    defer: removeDir r.outDir
+    ck r.ok
+    let enc = parseChainIdentifierEncoding(
+      parseJson(readFile(r.outDir / "registry" / "chains.v1.json"))["chains"][ShownChain])
+    proc sourcesIn(n: JsonNode, acc: var seq[JsonNode]) =
+      case n.kind
+      of JObject:
+        for k, v in n:
+          if k == "classSource": acc.add v else: sourcesIn(v, acc)
+      of JArray:
+        for v in n: sourcesIn(v, acc)
+      else: discard
+    var found: seq[JsonNode]
+    sourcesIn(parseJson(readFile(r.outDir / txFactsPath(ShownChain, PositionedTx, enc))), found)
+    ck found.len == 1 and found[0] == recomputed
+    # Every other transaction object carries no such member.
+    ck "classSource" notin readFile(r.outDir / txFactsPath(ShownChain, SidecarOnlyTx, enc))
+    # A recomputed class binds like any other: the row is not withheld for it.
+    ck clientView(r.outDir, PositionedTx).v.sourceWithheld == ""
+    ck validateTree(r.outDir).len == 0
+
+  test "assertion count":
+    # Measured: every ck of the nine cases above, the template's included.
+    expectCount(113)

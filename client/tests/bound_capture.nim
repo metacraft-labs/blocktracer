@@ -110,16 +110,32 @@ proc pinnedSidecarRuntime*(): string =
 proc restampSidecar*(dir: string): bool =
   ## Name the pinned sidecar-writing revision as the writer of the capture's sidecar
   ## at `dir`, in place, when the revision it names is not one the trust table
-  ## lists. Whether it changed anything.
+  ## lists, and state on each entry that states none the `executedClassFrom` that
+  ## revision writes for a class it took from a query pinned to the row's block
+  ## (`node-at-block`, Source-Resolution §4.4). The committed sidecars predate the
+  ## member, and the binder doubts a row without a record of its own whose entries
+  ## state none; a test that needs the sidecar's answer read makes the copy say what
+  ## the pinned writer would. Whether it changed anything.
   let side = dir / "artifact-resolution.json"
   if not fileExists(side): return false
   var sd = parseJson(readFile(side))
+  var changed = false
   let by = sd{"measuredBy"}
-  if by == nil or by.kind != JObject or
-     sidecarRuntimeAccepted(by{"runtimeCommit"}.getStr): return false
-  by["runtimeCommit"] = %pinnedSidecarRuntime()
-  writeFile(side, $sd)
-  true
+  if by != nil and by.kind == JObject and
+     not sidecarRuntimeAccepted(by{"runtimeCommit"}.getStr):
+    by["runtimeCommit"] = %pinnedSidecarRuntime()
+    changed = true
+  let txs = sd{"transactions"}
+  if txs != nil and txs.kind == JArray:
+    for t in txs:
+      let arts = t{"artifacts"}
+      if arts == nil or arts.kind != JArray: continue
+      for a in arts:
+        if a.kind == JObject and a{"executedClassFrom"}.getStr.len == 0:
+          a["executedClassFrom"] = %"node-at-block"
+          changed = true
+  if changed: writeFile(side, $sd)
+  changed
 
 proc pinnedSidecarCopy*(src, tag: string): string =
   ## A copy of the capture at `src` whose sidecar names the pinned runtime

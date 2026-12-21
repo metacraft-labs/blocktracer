@@ -372,6 +372,9 @@ type
     ## One transaction's records of each class it executed, as the source-display
     ## decision reads them, gathered before any transaction is rendered.
     inScope, sidecarUsable: bool
+    classDoubt: string
+      ## why this transaction binds no class at source level
+      ## (`source_display.executedClassDoubt`), or ""
     artifactBindings: Table[string, seq[ClassBinding]]
     bundleBindings: Table[string, ClassBinding]
     postHocBinding: Table[string, ClassBinding]
@@ -1033,6 +1036,13 @@ proc extendOverStatedRefusals*(w: CurationWindow; blockHeights: seq[int];
       "–" & $result.hi & " over the adjacent blocks where every transaction " &
       "was refused with a stated reason, so each of those says why it has no " &
       "trace instead of being left out."
+
+proc objectAt(nodes: seq[JsonNode], i: int): JsonNode =
+  ## The `i`th of `nodes` when it is a JSON object, else JSON null: a per-entry record kept beside
+  ## a sidecar's entries (`classSource`), read back by the entry's position. A helper rather than
+  ## an index expression, so the member census reads no wildcard member here.
+  if i >= 0 and i < nodes.len and nodes[i] != nil and nodes[i].kind == JObject: nodes[i]
+  else: newJNull()
 
 proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   ## Read the snapshot and write the real chain's whole generation.
@@ -1866,6 +1876,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   #     believe a capture recorded something it did not.
   var postHoc = initTable[string, JsonNode]()
   var postHocPositions = initTable[string, JsonNode]()
+  var postHocExecutedFrom = initTable[string, seq[PostHocClass]]()
+  # Each post-hoc entry's `classSource`, or nil: how a class the node no longer served was
+  # recomputed from a pinned artifact (Source-Resolution §4.4). Republished verbatim, per entry.
+  var postHocClassSource = initTable[string, seq[JsonNode]]()
   var postHocMeasuredAt = ""
   var postHocResolver = ""
   # ── AND ONLY FROM A RUNTIME THIS REPOSITORY NAMES (Source-Resolution §4.4) ──
@@ -1968,6 +1982,16 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # which lands the row on `Not checked` — the same honest outcome as no sidecar at all.
       if h.len > 0 and arts != nil and arts.kind == JArray:
         postHoc[h] = arts
+        # Each entry's `executedClassFrom`, read HERE where the sidecar's entries are walked,
+        # for the transaction's executed-class doubt (`source_display.executedClassDoubt`).
+        var entries: seq[PostHocClass]
+        var classSources: seq[JsonNode]
+        for a in arts:
+          entries.add (address: a{"address"}.getStr, classId: a{"contractClassId"}.getStr,
+                       source: a{"executedClassFrom"}.getStr)
+          classSources.add a{"classSource"}
+        postHocExecutedFrom[h] = entries
+        postHocClassSource[h] = classSources
       # POSITIONS ARE SEPARATE FROM THE RESOLUTION AND ARRIVE SEPARATELY. A resolution can
       # succeed and position nothing (the artifact keys no pc this execution walked), and the
       # tool writes `positions: null` or an `unavailable` reason for that. Only a column set
@@ -2531,6 +2555,23 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     if sidecarUsable: postHocArtifacts = postHocAnswer
     let artifactsOf =
       if capturedArtifacts != nil: capturedArtifacts else: postHocArtifacts
+    # ── WHETHER THIS TRANSACTION MAY BIND ANY CLASS AT ALL (Source-Resolution §4.4) ──
+    #
+    # Decided from the row and the sidecar entries this reader read, never from a
+    # producer's verdict (`source_display.executedClassDoubt`). A doubted transaction
+    # makes no class decision: it is left out of the comparison below and of the
+    # capture's own decision, inherits nothing in pass 2 and withdraws nothing, because
+    # the class its records name may not be the class it ran. The render loop then
+    # shows none of its classes at source level, and its txstate says why.
+    var ownClasses: seq[RecordedClass]
+    if capturedArtifacts != nil:
+      for a in capturedArtifacts:
+        ownClasses.add (address: a{"address"}.getStr, classId: a{"contractClassId"}.getStr)
+    let classDoubt = executedClassDoubt(txInScope, t{"executedClassUnpinned"}.getBool,
+      t{"contractReferenceBlock"}, t{"blockNumber"}, capturedArtifacts != nil,
+      ownClasses,
+      (if sidecarUsable: postHocExecutedFrom.getOrDefault(txHash) else: @[]),
+      sidecarUsable and txHash in postHocPositions)
     if txInScope and not sourceDisplayRecorderKnown(recorderId):
       raise newException(ValueError,
         RuleSourceRecorderKnown &
@@ -2709,7 +2750,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # filled into one of this transaction's own entries (above) is its own decision
     # and is compared here; a transaction known only through the sidecar makes none
     # (`capturedArtifacts` is nil) and inherits in pass 2.
-    if txInScope and capturedArtifacts != nil:
+    if txInScope and capturedArtifacts != nil and classDoubt.len == 0:
       var judged: seq[string]
       for cls in artifactBindings.keys: judged.add cls
       for cls in bundleBindings.keys:
@@ -2738,7 +2779,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # THE CAPTURE'S OWN DECISION FOR EACH CLASS, from transactions with entries of
     # their own: the first that shows a class decides it, with the artifact hash and
     # debug digest of its bundle (or of its entry, where it carries no bundle).
-    if txInScope and capturedArtifacts != nil:
+    if txInScope and capturedArtifacts != nil and classDoubt.len == 0:
       var entryArtifactHash = initTable[string, string]()
       var entryDebugDigest = initTable[string, string]()
       for a in capturedArtifacts:
@@ -2765,7 +2806,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
                  a{"contractClassId"}.getStr == cls: found = a
             found))
     txRecords[txHash] = TxClassRecords(
-      inScope: txInScope, sidecarUsable: sidecarUsable,
+      inScope: txInScope, sidecarUsable: sidecarUsable, classDoubt: classDoubt,
       artifactBindings: artifactBindings, bundleBindings: bundleBindings,
       postHocBinding: postHocBinding)
 
@@ -2781,6 +2822,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # decided takes nothing from the sidecar and stays at the bytecode level.
   for txHash, vals in sideOnlyValues:
     var rec = txRecords[txHash]
+    # A doubted transaction takes no decision from the capture: it binds nothing.
+    if rec.classDoubt.len > 0: continue
     var nth = initTable[string, int]()
     var inherited = initTable[string, ClassBinding]()
     for v in vals:
@@ -2845,7 +2888,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # addressed under the pointer this writes.
   var offeredBundle = initTable[string, bool]()
   for _, rec in txRecords:
-    if rec.inScope:
+    if rec.inScope and rec.classDoubt.len == 0:
       for cls in rec.bundleBindings.keys: offeredBundle[cls] = true
   var unbundledShown: seq[string]
   var unbundledWithdrawn: seq[tuple[codeHash, why: string]]
@@ -3044,9 +3087,17 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     let inheritedBinding = rec.inheritedBinding
     # THE DECISION ITSELF, as one closure over the records above. Outside the
     # rule's scope every class is shown, as it was before the rule existed.
+    #
+    # PER TRANSACTION AND PER CLASS. A transaction whose executed classes are not
+    # pinned (`rec.classDoubt`, Source-Resolution §4.4) shows NO class at source level,
+    # whatever each class's own decision is: no bundle, no position, no frame name,
+    # path or line, and no admitted pair in its display decision. The class keeps its
+    # own decision, and its `/src` pointer, for every other transaction.
+    let txWithheld = rec.classDoubt
     let shownClass = proc (cls: string): bool =
-      classDecision(txInScope, artifactBindings.getOrDefault(cls),
-                    bundleBindings.getOrDefault(cls), cls in bundleBindings)
+      txWithheld.len == 0 and
+        classDecision(txInScope, artifactBindings.getOrDefault(cls),
+                      bundleBindings.getOrDefault(cls), cls in bundleBindings)
     # THE CLASS EACH EXECUTED ADDRESS RAN, for the call frames, which name an
     # address and not a class.
     var classOfAddress = initTable[string, string]()
@@ -3081,7 +3132,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # admitted keeps its admitting pointer (`withdrawClass`). A class whose bundle is
     # withheld for its files is known only where the bundle is read, and is
     # withdrawn there.
-    if txInScope:
+    # A doubted transaction decides nothing about its classes, so it withdraws none.
+    if txInScope and txWithheld.len == 0:
       for e in codeEdges:
         if not shownClass(e.codeHash): withdrawClass(e.codeHash)
       for cls in bundleBindings.keys:
@@ -3113,9 +3165,13 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     var artifactSummary = newJNull()
     if artifactsOf != nil:
       let isPostHoc = postHocArtifacts != nil
+      let classSources =
+        if isPostHoc: postHocClassSource.getOrDefault(txHash) else: @[]
       artifactSummary = newJArray()
+      var entryIndex = -1
       for a in artifactsOf:
-        artifactSummary.add %*{
+        inc entryIndex
+        let entry = %*{
           "address": orNull(a{"address"}),
           "contractClassId": orNull(a{"contractClassId"}),
           "resolved": a{"resolved"}.getBool,
@@ -3127,6 +3183,14 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           # immutable, so it must read the same whatever is later decided about the
           # class, and it stays byte-identical to what it was before the rule existed.
           "measuredPostHoc": %isPostHoc}
+        # A CLASS THE NODE NO LONGER SERVED, recomputed from a pinned artifact: the
+        # recomputation's own record (release, artifact, tarball hashes, the read-only
+        # install), verbatim. How the class was obtained is a fact of the resolution, not a
+        # display decision. The member is written only where there is one, so every other
+        # transaction object stays byte-identical to what it was.
+        let classSource = objectAt(classSources, entryIndex)
+        if classSource.kind == JObject: entry["classSource"] = classSource
+        artifactSummary.add entry
 
     # THE MEASUREMENT, AND IT DEFAULTS TO FALSE.
     #
@@ -3340,6 +3404,15 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # ordered otherwise keeps the per-transaction object.
     let stateNode = %*{"canonical": true,
          "finality": (if height <= finalizedAt: "finalized" else: "pending")}
+    # WHETHER THIS TRANSACTION BINDS ANY CLASS AT SOURCE LEVEL, in this generation
+    # (Source-Resolution §4.4). It is display state, so it lives here and not in the
+    # immutable facts above: a later generation that withholds what an earlier one
+    # showed supersedes this object, where a transaction object, once served, is never
+    # rewritten. Written for every transaction the rule judges: the reason, or null.
+    # A reader in a judged chain takes an absent member as withheld.
+    if txInScope:
+      stateNode["sourceWithheld"] =
+        if txWithheld.len > 0: %txWithheld else: newJNull()
     if facts.order.kind == tokBlockIndex:
       let e = epochOf(height)
       if e notin txStateByEpoch: txStateByEpoch[e] = newJObject()
@@ -3540,7 +3613,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # and is still read from the capture and nowhere else. This decides whether there is
       # TEXT to put behind the positions, and the answer is yes exactly when some step has
       # a position to put in it.
-      let hasPostHocPositions = sidecarUsable and txHash in postHocPositions
+      # A doubted transaction takes no positions from the sidecar (Source-Resolution §4.4):
+      # they place steps in a class it may not have run.
+      let hasPostHocPositions = sidecarUsable and txWithheld.len == 0 and
+                                txHash in postHocPositions
       # …AND A THIRD WAY IN, which is the one a LIVE capture takes. The two arms
       # above are "the capture measured every step positioned" and "a post-hoc
       # tool computed positions for a container that recorded none". Neither
@@ -3637,8 +3713,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # the mirror of the refusal ten lines down, and just as wrong.
       let capturedPositions = t{"recording"}{"stepsPositioned"}.getInt(0) > 0 and
                               posSource != nil
-      if measuredSourceLevel or hasPostHocPositions or
-         (capturedPositions and fileExists(srcPath)):
+      # A DOUBTED TRANSACTION READS NO BUNDLE: it shows none of its classes, so there is
+      # no text to publish and no missing text to refuse.
+      if txWithheld.len == 0 and (measuredSourceLevel or hasPostHocPositions or
+         (capturedPositions and fileExists(srcPath))):
         # THE REASON IS NAMED, because there are now two ways to get here and they are
         # different facts. A capture that MEASURED source level and shipped no bundle is a
         # broken capture; a post-hoc positioning with no text is a tool that computed
@@ -3821,12 +3899,17 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # published no admitting pointer.
       # A class that is shown and whose bundle the capture does not carry got this
       # generation's own pointer before the render loop (`ownPointerFromServed`).
-      if txInScope:
+      if txInScope and txWithheld.len == 0:
         for cls in withheldBundleClasses:
           if not bundles.hasKey(cls): withdrawClass(cls)
-      let displayDecisionId = cfg.publishedDecisionId(chain, codeEdges,
+      # A DOUBTED TRANSACTION ADMITS NO PAIR, so its decision is the empty set's
+      # (Trace-Artifacts §2.1a): the client, reading the same txstate, derives the same
+      # address and never one computed from a class pointer.
+      let decisionEdges =
+        if txWithheld.len > 0: newSeq[CodeEdge]() else: codeEdges
+      let displayDecisionId = cfg.publishedDecisionId(chain, decisionEdges,
                                                       captureInScope)
-      decisionOfTrace.add (tx: txHash, edges: codeEdges, id: displayDecisionId)
+      decisionOfTrace.add (tx: txHash, edges: decisionEdges, id: displayDecisionId)
       let tid = deriveTraceArtifactId(execInputId, txRRef.id, txRRef.build,
                                       pRef.hash, traceSchema, displayDecisionId)
       let shards = traceShards(tid)

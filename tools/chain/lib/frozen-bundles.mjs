@@ -207,6 +207,12 @@ export function artifactEntryOf(r) {
   return {
     address: r.address,
     contractClassId: r.contractClassId,
+    // Where the executed class id came from (lib/executed-class.mjs): `ingest.nim` derives from it
+    // and from the row whether the row's classes may bind at all (Source-Resolution §4.4).
+    executedClassFrom: r.executedClassFrom,
+    // A class the node no longer serves, recomputed from a pinned artifact: the recomputation's own
+    // record of how (Source-Resolution §4.4). Absent for a class the node served.
+    ...(r.classSource ? { classSource: r.classSource } : {}),
     artifactHash: r.artifactHash,
     resolved: r.resolved,
     origin: r.origin,

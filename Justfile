@@ -147,6 +147,10 @@ test: recordings-test prepare-recordings
     just test-publish-sigterm
     {{rq}} nim c -r --hints:off tests/tclientsdk.nim
     {{rq}} nim c -r --hints:off tests/tchainsnapshot.nim
+    # The mutations that must turn tchainsnapshot's executed-class suite red
+    # (Source-Resolution §4.4): the binding rule, its display gate in the ingest, the
+    # client and the validator.
+    {{rq}} tools/chain/executed-class-gate-mutation-test.sh
     {{rq}} nim c -r --hints:off tests/tidentifierencoding.nim
     {{rq}} nim c -r --hints:off tests/tchainprofile.nim
     # Epoch shards carried forward by path, and the SDK reading through the listing
@@ -1291,6 +1295,15 @@ body-proxy-selftest runtime:
 #       "$(nix build .#chain-runtime-historical --no-link --print-out-paths)"
 body-recheck-selftest runtime stale:
     node tools/chain/body-recheck-selftest.mjs --runtime {{runtime}} --stale-runtime {{stale}}
+
+# The class recomputation for real: build the release runtime this repository pins
+# (`packages.aztec-recomputer-runtime`) and recompute FeeJuice's executed class through the
+# recomputation client, with the unit's fixed command (tools/chain/recompute-client-real.mjs).
+recompute-client-real:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rel="$(nix build .#aztec-recomputer-runtime --no-link --print-out-paths)"
+    node tools/chain/recompute-client-real.mjs "$rel"
 
 # After moving the aztec-avm-runtime pin in flake.nix/flake.lock: rewrite lib/runtime-pin.json from
 # the runtime the flake now builds, then commit it WITH the pin move (body-recheck-selftest fails

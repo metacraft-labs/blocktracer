@@ -761,6 +761,13 @@ proc sourcesNote*(v: SourceCoverageView): string =
     # a paragraph about how strongly it was proved. It answers, in order: what
     # you will see, that the source is real, and why it is not on screen.
     #
+    # FIRST, A TRANSACTION WITHHELD AS A WHOLE: its record does not pin the class
+    # each contract ran (`SourceCoverageView.txWithheld`), so nothing about any
+    # class's source applies to it.
+    if v.txWithheld.len > 0:
+      return "You will see each contract as instructions here, not its source code. " &
+             "This transaction's record does not pin the class each contract ran at " &
+             "its block, so no source or debug information is shown for it."
     # BUT FIRST THE BYTECODE-ONLY ARM: every resolved contract is withheld, because
     # its source is not the package's own (`SourceCoverageView.withheld`). It says what
     # IS checked and why no source is shown, and nothing about the source itself.

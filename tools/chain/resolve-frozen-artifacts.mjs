@@ -81,8 +81,9 @@ import { artifactEntryOf, bindingFieldsOf, bundlesOf, debugInfoOf, resolvedField
          sidecarRuntimeCommitOf, sourceFilesOf, sourceLevelOf, verifierFor }
   from './lib/frozen-bundles.mjs';
 // The executed class of each address, never the current one (Source-Resolution §4.4).
-import { executedClassIdFor, classAnswerIsTheClass } from './lib/executed-class.mjs';
+import { executedClassIdFor, classAnswerIsTheClass, executedClassDoubt } from './lib/executed-class.mjs';
 import { runtimeCommitAt } from './lib/runtime-commit.mjs';
+import { recomputeClasses, unitRecomputer, RecomputeFailed } from './lib/recompute-client.mjs';
 
 const argv = process.argv.slice(2);
 // --endpoint <chain>=<url>, repeatable: the node to re-ask for each chain (§4.9: a snapshot no
@@ -115,6 +116,38 @@ const asJson = argv.includes('--json');
 // a resolution is not a recording is enforced there rather than assumed here.
 const asWrite = argv.includes('--write');
 const die = (m) => { console.error(`resolve-frozen-artifacts: ${m}`); process.exit(2); };
+
+// --recompute-unit <name.service> --recompute-dir <dir>: THE CLASS RECOMPUTATION, for a class the
+// node no longer serves (Source-Resolution §4.4, "where the class comes from"). The class is asked
+// of the oneshot unit that runs the runtime's release recomputer with fixed arguments
+// (`lib/recompute-client.mjs`); this process never starts it itself. Both or neither: without
+// them a class the node does not serve stays unanswered, as before, and its transaction is written
+// `artifacts: null`.
+const recomputeUnit = arg('recompute-unit');
+const recomputeDir = arg('recompute-dir');
+if ((recomputeUnit === undefined) !== (recomputeDir === undefined)) {
+  die('--recompute-unit and --recompute-dir go together: the unit reads its requests from, and '
+    + 'writes its answers to, that directory');
+}
+const recomputer = recomputeUnit === undefined ? null
+  : unitRecomputer({ unit: recomputeUnit, dir: recomputeDir });
+/** executed class id -> the unit's answer, so each class is recomputed once per run. */
+const recomputed = new Map();
+async function recomputedClass(classId) {
+  const id = classId.toLowerCase();
+  if (!recomputed.has(id)) {
+    try {
+      recomputed.set(id, (await recomputeClasses([id], recomputer)).get(id));
+    } catch (e) {
+      // THE RUN STOPS. A recomputation that failed as a whole (no recomputer, a wrong exit, a
+      // malformed answer) has not answered, and writing on would publish its classes as ones the
+      // node does not serve, which is a different fact.
+      if (e instanceof RecomputeFailed) die(`recomputing ${id}: ${e.message}`);
+      throw e;
+    }
+  }
+  return recomputed.get(id);
+}
 
 const runtime = arg('runtime', process.env.AZTEC_RUNTIME);
 if (!runtime) die('--runtime <path-to-aztec-avm-runtime> is required. This repository carries '
@@ -273,7 +306,7 @@ for (const dir of snapshotDirs) {
     }
     transactions++;
     const addresses = addressesIn(ct, t.txHash);
-    considered.push({ txHash: t.txHash, blockNumber: t.blockNumber, addresses });
+    considered.push({ txHash: t.txHash, blockNumber: t.blockNumber, addresses, row: t });
     // The published step stream for this transaction, if the capture derived one. It carries the
     // AVM byte offset per step — the exact key `brillig_locations` uses — which is what makes the
     // positioning below a join over published data rather than a re-execution.
@@ -293,14 +326,31 @@ for (const dir of snapshotDirs) {
         continue;
       }
       const classId = executed.classId;
-      const cc = await rpc(url, 'node_getContractClass', [classId]);
+      let cc = await rpc(url, 'node_getContractClass', [classId]);
+      // Where the class came from, when the node did not serve it: the recomputation's own
+      // record (release, artifact, tarball hashes, the read-only install). Null for a node answer.
+      let classSource = null;
+      if (!cc && recomputer !== null) {
+        const got = await recomputedClass(classId);
+        if ('refused' in got) {
+          rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
+                      executedClassFrom: executed.from,
+                      note: 'the node serves no class for this instance, and recomputing it from a '
+                        + `pinned artifact was refused: ${got.refused}` });
+          continue;
+        }
+        // The client checked that the recomputed id IS the executed id, so the node-answer check
+        // below (which reads the node's registration block) does not apply to it.
+        cc = got.contractClass;
+        classSource = got.classSource;
+      }
       if (!cc) {
         rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
                     executedClassFrom: executed.from,
                     note: 'the node serves no class for this instance' });
         continue;
       }
-      if (!classAnswerIsTheClass(cc, classId, t.blockNumber)) {
+      if (classSource === null && !classAnswerIsTheClass(cc, classId, t.blockNumber)) {
         rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address, classId,
                     executedClassFrom: executed.from,
                     note: `the node answered getContractClass(${classId}) with class ${cc.id}, `
@@ -381,6 +431,7 @@ for (const dir of snapshotDirs) {
         // Where the executed class id came from: the capture's own block-pinned record, or a
         // node query pinned to this block (lib/executed-class.mjs).
         executedClassFrom: executed.from,
+        classSource,
         artifactHash: like.artifactHash,
         packedBytecodeBytes: Buffer.from(packedBytecode, 'base64').length,
         // WHAT THE CAPTURE RECORDED, beside what the resolver now says. Both, always: the
@@ -435,7 +486,7 @@ for (const dir of snapshotDirs) {
     byTx.get(r.txHash).push(r);
   }
   const txOut = [];
-  let wrote = 0, withheld = 0, sourcesWritten = 0;
+  let wrote = 0, withheld = 0, sourcesWritten = 0, sourceWithheld = 0;
   for (const c of considered) {
     const got = byTx.get(c.txHash) ?? [];
     const answered = got.filter((r) => !r.note);
@@ -452,6 +503,10 @@ for (const dir of snapshotDirs) {
       continue;
     }
     wrote++;
+    // A ROW WHOSE EXECUTED CLASSES ARE NOT RECORDED BINDS NOTHING AT SOURCE LEVEL (§4.4): every
+    // entry says so, and no source bundle and no positions are written for it (withheld: a doubt gates display).
+    const doubt = executedClassDoubt(c.row, answered);
+    if (doubt !== null) sourceWithheld++;
     // ── THE SOURCE BUNDLE, WRITTEN ONLY WHERE A STEP ACTUALLY LANDS IN IT ──────────────────
     //
     // `sources/<txHash>.json` is the shape `ingest.nim` already reads. It is emitted only when
@@ -464,7 +519,10 @@ for (const dir of snapshotDirs) {
     // that. The field stays honest and `ingest.nim` keeps its own refusal keyed to it; what
     // this file adds is a bundle for a recording that is PARTLY positioned, which is a state
     // the corpus had no way to express before.
-    const positioning = answered.map((r) => r.positions).filter((p) => p && p.positioned > 0);
+    // A ROW WHOSE EXECUTED CLASSES ARE NOT RECORDED binds nothing at source level (§4.4), so no
+    // positions are written for it, whatever its classes' sources would otherwise allow.
+    const positioning = doubt !== null ? []
+      : answered.map((r) => r.positions).filter((p) => p && p.positioned > 0);
     // Positions exist only for a source-level class (`sourceLevel` above), so a
     // transaction with positions has a bundle to put behind them.
     if (asWrite && positioning.length > 0) {
@@ -522,6 +580,7 @@ for (const dir of snapshotDirs) {
     counts: {
       transactionsConsidered: considered.length,
       transactionsWithSourceBundle: sourcesWritten,
+      transactionsSourceWithheld: sourceWithheld,
       stepsPositioned: txOut.reduce((n, t) => n + (t.positions?.positioned ?? 0), 0),
       stepsTotal: txOut.reduce((n, t) => n + (t.positions?.steps ?? 0), 0),
       transactionsAnswered: wrote,
