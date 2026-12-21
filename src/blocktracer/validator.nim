@@ -419,6 +419,11 @@ proc checkEveryPublishedBundle(v: var Validator) =
           of pkNames:
             if not fileExists(v.root / p.bundle):
               v.err(rel, "pointer references a missing bundle: " & p.bundle)
+            else:
+              # THE BUNDLE IS THE BYTES ITS ID NAMES, on every chain (SEC-962).
+              let why = bundleBytesWhyNot(p.sourceBundleId, readFile(v.root / p.bundle),
+                                          p.bundle)
+              if why.len > 0: v.err(rel, why)
           of pkWithheld, pkAbsent: discard
           continue
         let bundle = v.loadJson(rel)

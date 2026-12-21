@@ -40,7 +40,8 @@
 ## a register's included, is judged for a withheld class like any other member: it
 ## fails when it names one of that class's paths, function names or source lines
 ## (`ValueReferences`), or when it is shaped like a private path
-## (`privatePathShape`). No class of values is excluded; the spec names none.
+## (`privatePathShape`, by the patterns of `tools/chain/private-path-patterns.json`
+## the caller loaded). No class of values is excluded; the spec names none.
 ##
 ## This module needs the pinned library on the Nim path, so it is compiled only by
 ## the tools that run it (`tools/chain/check-served-trees.mjs` builds
@@ -54,17 +55,25 @@ import codetracer_ctfs/compact
 from codetracer_ctfs/container import readWholeFileCompression
 import codetracer_trace_types
 import codetracer_trace_writer/[new_trace_reader, step_map_builder, call_stream,
-  io_event_stream, full_document_json, cbor, value_stream, step_encoding]
+  io_event_stream, full_document_json, cbor, value_stream, step_encoding, varint]
 
 import ../chain/source_display
+import ./[private_paths, upstream_paths]
 
-const ContainerScanVersion* = "container-scan/4"
+const ContainerScanVersion* = "container-scan/7"
   ## Part of every cache key a caller derives from this module's verdict: a change
   ## to what is decoded or how it is judged changes this, so no verdict reached by
   ## an older rule is reused. `/2`: variable values are decoded and judged. `/3`:
   ## every variable and call argument that is not a recorder register, the
   ## variable-name and type tables, calls at an address that maps to no class,
-  ## and withheld function names in events are judged too.
+  ## and withheld function names in events are judged too. `/7`: `meta.dat`'s
+  ## strings and every member's stored bytes are matched against the private-path
+  ## patterns, and a path-table entry an upstream allow-list entry lists is marked
+  ## excusable rather than reported outright.
+
+const MinRawStringLen* = 7
+  ## The shortest printable run `rawStrings` keeps: `/root/x`, the shortest text
+  ## any private-path pattern can match, is seven characters.
 
 const MinSourceLineChars* = 12
   ## A source line is matched only when it holds at least this many characters
@@ -143,6 +152,14 @@ type
     types*: seq[string]     ## the type table
     sourceViewTexts*: seq[tuple[pathId: int, text: string]]
       ## The text of every source view, by the path it is a view of.
+    metaTexts*: seq[tuple[at, text: string]]
+      ## Every string `meta.dat` carries, in every section its header declares.
+    rawMembers*: seq[CompactMember]
+      ## Every member's stored payload, as the image holds it.
+    pathTextRanges*: seq[tuple[first, last: int]]
+      ## Per path id, the exact byte range `[first, last)` of its text inside the
+      ## `paths.dat` member's bytes, or `(-1, -1)` where the text is not one
+      ## contiguous run of its own record (`pathTextRangesOf`).
 
   ScanSubject* = object
     ## What one container is judged against: its transaction, the recorder that
@@ -156,6 +173,10 @@ type
       ## What the caller knows of the withheld classes from outside the container
       ## (their source bundles); the container's own unjustified paths, function
       ## names and source-view lines are added to it when values are judged.
+    privatePaths*: PrivatePathPatterns
+      ## The private-path patterns every value text is matched against
+      ## (`privatePathShape`); with none loaded, no text is private-path-shaped, so
+      ## the caller refuses to scan without them.
 
   ValueReferences* = object
     ## A withheld class's debug data, as variable values are matched against it.
@@ -169,6 +190,12 @@ type
       ## funcs | paths | steps | events | line-lengths | source-views | step-map |
       ## values | variables | varnames | types | calls
     what*: string
+    excuse*: seq[string]
+      ## The upstream allow-list entries that could excuse this finding (a
+      ## path-table entry that equals a listed path, or the path table's stored
+      ## bytes once only such entries' exact ranges are removed). Whether one does
+      ## depends on the served facts beside the container, which the caller decides
+      ## on every run; empty for a finding nothing can excuse.
 
 proc toBytes(s: string): seq[byte] =
   result = newSeq[byte](s.len)
@@ -278,6 +305,83 @@ proc addValue(facts: var ContainerFacts, record, call, varnameId: int, at: strin
       facts.valueTexts.add ValueText(record: record, call: call, at: at, text: t)
   ok()
 
+proc collectStrings[T](x: T, at: string, acc: var seq[tuple[at, text: string]]) =
+  ## Every string in a plain object, at any depth (sequences, options, nested
+  ## objects). Used for `meta.dat`, whose optional sections each carry strings, so
+  ## that a field added to the format is read without a change here.
+  when T is string:
+    if x.len > 0: acc.add (at, x)
+  elif T is seq[byte] or T is array:
+    discard
+  elif T is seq:
+    for i, e in x: collectStrings(e, at & "[" & $i & "]", acc)
+  elif T is Option:
+    if x.isSome: collectStrings(x.get, at, acc)
+  elif T is object or T is tuple:
+    for name, v in x.fieldPairs: collectStrings(v, at & "." & name, acc)
+  else:
+    discard
+
+proc pathTextRangesOf*(dat, off: openArray[byte], paths: openArray[string]):
+    seq[tuple[first, last: int]] =
+  ## Where each path text sits in `paths.dat`, byte for byte. `paths.off` holds
+  ## `paths.len + 1` little-endian u64 offsets and record `i` is
+  ## `dat[off[i] ..< off[i+1]]` (the library's `VariableRecordTable`). The text is
+  ## either the whole record (the bare layout) or the `len` bytes after the
+  ## record's leading LEB128 `len` (the line-count and column-aware layouts); it is
+  ## located only in those two places, and must equal the decoded text there.
+  ## Anything else answers `(-1, -1)`: no range is claimed for a text that cannot be
+  ## placed exactly, so nothing is ever removed on a guess.
+  result = newSeq[tuple[first, last: int]](paths.len)
+  for i in 0 ..< paths.len: result[i] = (-1, -1)
+  if off.len mod 8 != 0 or off.len div 8 != paths.len + 1: return
+  proc u64At(b: openArray[byte], at: int): uint64 =
+    for k in 0 ..< 8: result = result or (uint64(b[at + k]) shl (8 * k))
+  proc equalAt(b: openArray[byte], at: int, s: string): bool =
+    if at < 0 or at + s.len > b.len: return false
+    for k in 0 ..< s.len:
+      if b[at + k] != byte(s[k]): return false
+    true
+  for i in 0 ..< paths.len:
+    let a = u64At(off, 8 * i)
+    let z = u64At(off, 8 * (i + 1))
+    if z < a or z > uint64(dat.len): continue
+    let (first, last) = (int(a), int(z))
+    let s = paths[i]
+    if last - first == s.len and equalAt(dat, first, s):
+      result[i] = (first, last)
+      continue
+    if last <= first: continue
+    var pos = 0
+    let n = decodeVarint(dat.toOpenArray(first, last - 1), pos)
+    if n.isOk and n.get == uint64(s.len) and first + pos + s.len <= last and
+       equalAt(dat, first + pos, s):
+      result[i] = (first + pos, first + pos + s.len)
+
+proc rawRunsAt*(payload: openArray[byte], minLen = MinRawStringLen):
+    seq[tuple[offset: int, text: string]] =
+  ## Every run of printable ASCII (space to `~`) at least `minLen` bytes long in a
+  ## member's stored bytes, with the offset of its first byte, one per occurrence:
+  ## the path table's bytes are judged by position, so a run that repeats is not
+  ## folded into its first copy.
+  var cur = ""
+  var start = 0
+  for i, b in payload:
+    if b >= 0x20'u8 and b <= 0x7e'u8:
+      if cur.len == 0: start = i
+      cur.add char(b)
+    else:
+      if cur.len >= minLen: result.add (start, cur)
+      cur.setLen 0
+  if cur.len >= minLen: result.add (start, cur)
+
+proc rawStrings*(payload: openArray[byte], minLen = MinRawStringLen): seq[string] =
+  ## The printable runs (`rawRunsAt`) of a member's stored bytes, each once, in
+  ## order of first appearance — what `strings(1)` would print. They let the check
+  ## judge a text that sits in a member outside the structures this module decodes.
+  for (_, s) in rawRunsAt(payload, minLen):
+    if s notin result: result.add s
+
 proc decodeContainerFacts*(raw: string): Result[ContainerFacts, string] =
   ## Decode a RAW container (after any transport encoding is undone) in full with
   ## the pinned reader. `err` names what could not be decoded.
@@ -287,12 +391,15 @@ proc decodeContainerFacts*(raw: string): Result[ContainerFacts, string] =
     return err("not a version-6 (compact) container, so its members cannot be listed")
   let scheme = ? readWholeFileCompression(data)
   let image = ? reconstructImage(data)
-  facts.members = ? compactMemberNames(image, bodyReconstructed = scheme != wfcNone)
-  for m in facts.members:
-    if m notin KnownMembers:
-      return err("the container carries the member '" & m & "', which this check " &
+  facts.rawMembers = ? decodeCompactContainer(image, bodyReconstructed = scheme != wfcNone)
+  for m in facts.rawMembers:
+    facts.members.add m.name
+    if m.name notin KnownMembers:
+      return err("the container carries the member '" & m.name & "', which this check " &
                  "does not decode")
   var r = ? openNewTraceFromBytes(data)
+  # meta.dat: every string field, in every section the header declares.
+  collectStrings(r.meta, "meta", facts.metaTexts)
   for i in 0'u64 ..< r.functionCount():
     facts.functions.add(? r.function(i))
   for i in 0'u64 ..< r.pathCount():
@@ -391,6 +498,13 @@ proc decodeContainerFacts*(raw: string): Result[ContainerFacts, string] =
   for k in 0'u64 ..< (? r.ioEventCount()):
     let e = ? r.ioEvent(k)
     facts.events.add text(e.data) & (if e.metadata.len > 0: " " & text(e.metadata) else: "")
+  # Where each path text sits in the path table's bytes, so the check removes exactly
+  # an excused entry's bytes from them and judges everything else.
+  var dat, off: seq[byte]
+  for m in facts.rawMembers:
+    if m.name == "paths.dat": dat = m.payload
+    elif m.name == "paths.off": off = m.payload
+  facts.pathTextRanges = pathTextRangesOf(dat, off, facts.paths)
   if "step-map.ns" in facts.members:
     var m = ? openStepMapIn(data)
     let idx = ? m.loadAll()
@@ -406,55 +520,16 @@ proc recorderOwnPath*(recorderId, txHash: string): string =
   ## container is judged as debug data.
   if recorderId == "aztec-avm": "/aztec/" & txHash.toLowerAscii & ".avm" else: ""
 
-const
-  PathNameChars = {'A'..'Z', 'a'..'z', '0'..'9', '.', '_', '-', '~'}
-    ## A character that may precede `/home` inside a RELATIVE path
-    ## (`a/home/x`, `./home/x`); such a text is not an absolute path.
-  SegmentStop = {'/', '\\', '"', '\'', '`', '\0'} + Whitespace
-    ## Characters that end a path segment.
-  NixBase32 = {'0'..'9', 'a'..'d', 'f'..'n', 'p'..'s', 'v'..'z'}
-    ## The alphabet of a store path's 32-character hash.
-
-proc privatePathShape*(text: string): string =
-  ## THE ONE DEFINITION of a private-path-shaped value (SEC-962). `""` when `text`
-  ## holds none; otherwise the shape it holds (never the text itself, which may be
-  ## a real path or credential). A text holds one when, at the start of the text or
-  ## after a character that cannot continue a relative path (`PathNameChars`), it
-  ## holds an absolute path of one of these shapes, each followed by a non-empty
-  ## segment (a run of characters up to `SegmentStop`):
-  ##
-  ## * `/home/<user>` — a Linux home directory;
-  ## * `/Users/<user>` — a macOS home directory;
-  ## * `<drive>:\Users\<user>` or `<drive>:/Users/<user>`, any letter case — a
-  ##   Windows profile directory;
-  ## * `/root/<name>` — the superuser's home directory;
-  ## * `/nix/store/<32 base-32 characters>-<name>` and the same under
-  ##   `/gnu/store/` — a build store path, which names the host's build inputs.
-  ##
-  ## Each shape names a host's account or build layout, which a published trace
-  ## must never carry (Source-Resolution §4.4).
-  proc segmentAt(t: string, j: int): bool = j < t.len and t[j] notin SegmentStop
-  proc boundary(t: string, i: int): bool = i == 0 or t[i - 1] notin PathNameChars
-  for i in 0 ..< text.len:
-    if not boundary(text, i): continue
-    let c = text[i]
-    if c == '/':
-      for (prefix, shape) in [("/home/", "/home/<user>"), ("/Users/", "/Users/<user>"),
-                              ("/root/", "/root/<name>")]:
-        if text.continuesWith(prefix, i) and segmentAt(text, i + prefix.len):
-          return shape
-      for (prefix, shape) in [("/nix/store/", "/nix/store/<hash>-<name>"),
-                              ("/gnu/store/", "/gnu/store/<hash>-<name>")]:
-        if text.continuesWith(prefix, i):
-          let h = i + prefix.len
-          if h + 33 <= text.len and text[h ..< h + 32].allCharsInSet(NixBase32) and
-             text[h + 32] == '-' and segmentAt(text, h + 33):
-            return shape
-    elif c in {'A'..'Z', 'a'..'z'} and i + 9 < text.len and text[i + 1] == ':' and
-         text[i + 2] in {'\\', '/'} and text[i + 3 .. i + 7].toLowerAscii == "users" and
-         text[i + 8] in {'\\', '/'} and segmentAt(text, i + 9):
-      return "<drive>:\\Users\\<user>"
-  ""
+proc privatePathShape*(text: string, patterns: PrivatePathPatterns): string =
+  ## THE PRIVATE-PATH JUDGEMENT of one text (SEC-962): `""` when `text` holds none,
+  ## otherwise `pattern <name>` for the first pattern of
+  ## `tools/chain/private-path-patterns.json` it holds (never the text itself,
+  ## which may be a real path or credential). The patterns are data, read from that
+  ## one file at run time (`private_paths.loadPrivatePathPatterns`); no shape is
+  ## written here. Each names a host's account or build layout, which a published
+  ## trace must never carry (Source-Resolution §4.4).
+  let name = patterns.firstMatching(text)
+  if name.len > 0: "pattern " & name else: ""
 
 proc containsToken*(text, name: string): bool =
   ## Whether `name` occurs in `text` with no identifier character (letter, digit
@@ -476,6 +551,122 @@ proc sourceLinesOf*(text: string): seq[string] =
   for line in text.splitLines:
     let t = line.strip
     if t.len >= MinSourceLineChars: result.add t
+
+proc privatePathFindings*(f: ContainerFacts, patterns: PrivatePathPatterns,
+                          allow: UpstreamAllowlist): seq[ScanFinding] =
+  ## EVERY TEXT A CONTAINER CARRIES, AGAINST THE PRIVATE-PATH PATTERNS (SEC-962;
+  ## Source-Resolution §4.4, "every served container is judged"), whatever its
+  ## chain, its decision or whether a manifest names it. Every member a decoded text
+  ## sits in is matched: the function, path, variable-name and type tables, the I/O
+  ## events, the source views, `meta.dat`'s strings and every variable value
+  ## (`valueTexts`). One finding per member, counting its texts and naming the first
+  ## by where it is and the pattern, never by the text, which may be a real path.
+  ##
+  ## Then the STORED BYTES of every member: each printable run (`rawRunsAt`) is
+  ## matched too, so a text that sits in a member outside the structures decoded
+  ## above is still judged. A member whose decoded texts already produced a finding
+  ## is not reported again through its bytes.
+  ##
+  ## THE ONE EXCEPTION is the upstream allow-list's (`upstream_paths`), and only in
+  ## the path table: an entry whose text EQUALS a listed path, byte for byte, is
+  ## reported as its own finding marked with the entry (`excuse`), which the caller
+  ## excuses or not on every run from the served facts beside the container. The
+  ## same text anywhere else is a finding nothing excuses. In the path table's
+  ## stored bytes only the exact byte ranges of such entries (`pathTextRanges`) are
+  ## removed before the runs are matched; every other byte of that member — a second
+  ## copy of a listed path among them — and every other member's bytes are judged
+  ## unchanged.
+  var hit = initHashSet[string]()   # member stems a non-excusable finding covers
+  proc judge(member: string, stems: openArray[string],
+             texts: openArray[tuple[at, text: string]], acc: var seq[ScanFinding]) =
+    var count = 0
+    var first = ""
+    for t in texts:
+      let shape = privatePathShape(t.text, patterns)
+      if shape.len > 0:
+        inc count
+        if first.len == 0: first = t.at & " (" & shape & ")"
+    if count > 0:
+      acc.add ScanFinding(member: member, what: $count &
+        " private-path-shaped text(s), first: " & first)
+      for s in stems: hit.incl s
+  var t: seq[tuple[at, text: string]]
+  for i, x in f.functions: t.add ("function " & $i, x)
+  judge("funcs", ["funcs"], t, result)
+  t.setLen 0
+  var listed: seq[tuple[id: int, entry, shape: string]]
+  for i, x in f.paths:
+    let entry = allow.allowEntryFor(x)
+    if entry.len > 0:
+      let shape = privatePathShape(x, patterns)
+      if shape.len > 0: listed.add (i, entry, shape)
+    else:
+      t.add ("path " & $i, x)
+  judge("paths", ["paths"], t, result)
+  for l in listed:
+    result.add ScanFinding(member: "paths", what: "path " & $l.id &
+      " is an allow-listed upstream path (" & l.shape & ")", excuse: @[l.entry])
+  t.setLen 0
+  for i, x in f.varnames: t.add ("variable name " & $i, x)
+  judge("varnames", ["varnames"], t, result)
+  t.setLen 0
+  for i, x in f.types: t.add ("type " & $i, x)
+  judge("types", ["types"], t, result)
+  t.setLen 0
+  for i, x in f.events: t.add ("I/O event " & $i, x)
+  judge("events", ["events"], t, result)
+  t.setLen 0
+  for x in f.sourceViewTexts: t.add ("the source view of path " & $x.pathId, x.text)
+  judge("source-views", ["srcviews"], t, result)
+  t.setLen 0
+  for x in f.valueTexts: t.add (x.at, x.text)
+  # Values are stored in the value stream, call arguments in the call stream and a
+  # raised exception's message in the exec stream.
+  judge("values", ["values", "calls", "steps"], t, result)
+  t.setLen 0
+  for x in f.metaTexts: t.add (x.at, x.text)
+  judge("meta", ["meta"], t, result)
+  # The stored bytes.
+  for m in f.rawMembers:
+    let stem = m.name.split('.')[0]
+    if stem in hit: continue
+    var shape = ""
+    var excuse: seq[string]
+    if m.name == "paths.dat":
+      for (offset, run) in rawRunsAt(m.payload):
+        var rest = run
+        var used: seq[string]
+        for (first, last) in f.pathTextRanges:
+          let a = first - offset
+          let b = last - offset
+          if first < 0 or a < 0 or b > run.len or b <= a: continue
+          let entry = allow.allowEntryFor(run[a ..< b])
+          if entry.len == 0: continue
+          if entry notin used: used.add entry
+          # NULs keep every other byte where it was; no pattern continues through one.
+          for k in a ..< b: rest[k] = '\0'
+        # What is left is judged first, so bytes an excused range only abutted (a
+        # text that starts where an entry ends) are judged as starting there.
+        let left = privatePathShape(rest, patterns)
+        if left.len > 0:
+          shape = left
+          excuse.setLen 0
+          break
+        if used.len > 0:
+          let whole = privatePathShape(run, patterns)
+          if whole.len > 0:
+            if shape.len == 0: shape = whole
+            for e in used:
+              if e notin excuse: excuse.add e
+    else:
+      for s in rawStrings(m.payload):
+        let x = privatePathShape(s, patterns)
+        if x.len > 0:
+          shape = x
+          break
+    if shape.len > 0:
+      result.add ScanFinding(member: m.name, what: "stored bytes hold a " &
+        "private-path-shaped text (" & shape & ")", excuse: excuse)
 
 proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding] =
   ## Every piece of debug data the container carries for a class the current
@@ -631,7 +822,7 @@ proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding]
     if firsts[kind].len == 0: firsts[kind] = what
   for vt in f.valueTexts:
     if classShown(ownerClass(vt.record, vt.call)): continue
-    let shape = privatePathShape(vt.text)
+    let shape = privatePathShape(vt.text, s.privatePaths)
     if shape.len > 0:
       note(0, vt.at & " holds a private-path-shaped text (" & shape & ")")
     for p in refPaths:

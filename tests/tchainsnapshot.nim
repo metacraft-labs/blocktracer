@@ -103,6 +103,41 @@ template expectCount(expected: int) =
     checkpoint("assertion count is " & $asserted & ", expected " & $expected)
   check asserted == expected
 
+# THE PINNED RELEASE THE DELTA CASES RE-DERIVE FeeJuice FROM; see the suite "a judged
+# class its capture offers no bundle for" below for why it is the real release and how
+# it is found.
+const Release53 = AllowedRelease(name: "@aztec/protocol-contracts",
+  version: "5.3.0-nightly.20260819",
+  integrity: "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg==")
+let rederiveTool = currentSourcePath().parentDir.parentDir / "tools" / "chain" /
+                   "rederive-class.mjs"
+
+proc localRelease53(): string =
+  ## The release tarball on this host, or "" (then the registry is asked).
+  result = getEnv("BT_PROTOCOL_CONTRACTS_53_TGZ")
+  if result.len > 0 and fileExists(result): return
+  result = ""
+  for kind, p in walkDir("/nix/store"):
+    if kind == pcFile and p.endsWith("-protocol-contracts-5.3.0-nightly.20260819.tgz"):
+      return p
+
+let tarball53 = localRelease53()
+proc realRederiver(): Rederiver =
+  nodeRederiver(rederiveTool, proc (r: AllowedRelease): string =
+    (if r.name == Release53.name and r.version == Release53.version: tarball53 else: ""))
+
+let feeJuice53 = realRederiver()(Release53, "FeeJuice")
+doAssert feeJuice53.ok, "the 5.3.0-nightly protocol contracts release could not be " &
+  "re-derived (" & feeJuice53.why & "): set BT_PROTOCOL_CONTRACTS_53_TGZ to its tarball " &
+  "or allow the registry fetch. This suite REFUSES rather than skips."
+
+# THE DEBUG DIGEST EVERY BUNDLE A CAPTURE OFFERS IS RECOMPUTED FROM (SEC-962): the shared
+# rule, run by the tool the ingest runs in production. Every ingest below is given it; a
+# case about its absence passes `debugDigest: nil` itself.
+let debugDigestTool = currentSourcePath().parentDir.parentDir / "tools" / "chain" /
+                      "debug-digest.mjs"
+let testDigester = nodeDebugDigester(debugDigestTool)
+
 proc ruleIdsIn(text: string): seq[string] =
   ## Every §5 rule id this text cites, in the order the contract states them.
   ##
@@ -165,7 +200,7 @@ suite "the live mainnet capture the reader used to raise KeyError on":
     # NOT `expect nothing` — the raise this replaces was a `KeyError` from inside
     # `std/json`, and a bare `try` that swallowed it would make the arm pass on a
     # reader that still crashed differently. The result is asserted instead.
-    let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: liveMainnet,
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: liveMainnet,
                                           generation: "1", scope: isFull))
     ck ing.chain == "aztec-mainnet"
     ck ing.blocks == 403
@@ -177,7 +212,7 @@ suite "the live mainnet capture the reader used to raise KeyError on":
   test "the absent member is published as null, not invented and not dropped":
     let outDir = tempOut("mainnet-summary")
     defer: removeDir outDir
-    discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: liveMainnet,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: liveMainnet,
                                         generation: "1", scope: isFull))
     let summary = parseJson(readFile(
       outDir / "d" / "aztec-mainnet" / "g" / "1" / "summary.json"))
@@ -249,7 +284,7 @@ suite "the format token is a gate, and it says which shape it is gating":
     defer: removeDir outDir
     var said = ""
     try:
-      discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                           generation: "1", scope: isFull))
     except ValueError as e:
       said = e.msg
@@ -306,7 +341,7 @@ suite "the format token is a gate, and it says which shape it is gating":
       let outDir = tempOut("v1-ok-out")
       defer: removeDir outDir
       writeSnapshot(dir, snapWith("blocktracer/chain-snapshot@1"))
-      let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+      let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                             generation: "1", scope: isFull))
       ck ing.transactions == 1
       ck ing.pruned == 1
@@ -328,7 +363,7 @@ suite "the format token is a gate, and it says which shape it is gating":
       writeSnapshot(dir, snapWith("blocktracer/chain-snapshot@2"))
       var said = ""
       try:
-        discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+        discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                             generation: "1", scope: isFull))
       except ValueError as e:
         said = e.msg
@@ -347,7 +382,7 @@ suite "the format token is a gate, and it says which shape it is gating":
       let doc = snapWith("blocktracer/chain-snapshot@2")
       doc["transactions"][0]["refusalReason"] = %"body-unavailable"
       writeSnapshot(dir, doc)
-      let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+      let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                             generation: "1", scope: isFull))
       ck ing.transactions == 1
       ck ing.pruned == 1
@@ -367,7 +402,7 @@ suite "the format token is a gate, and it says which shape it is gating":
       doc["transactions"][0]["reason"] =
         %"This transaction has no public execution to trace."
       writeSnapshot(dir, doc)
-      let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+      let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                             generation: "1", scope: isFull))
       ck ing.transactions == 1
       let overlay = parseJson(readFile(outDir / "d" / "aztec-testnet" / "ts" / "1" /
@@ -489,6 +524,32 @@ proc copyCapture(dest: string) =
     let name = path.extractFilename
     if kind == pcDir: copyDir(path, dest / name)
     elif kind == pcFile: copyFile(path, dest / name)
+  # THE FeeJuice BUNDLE CARRIES ITS DEBUG INFORMATION, as a bundle the current runtime
+  # writes does (aztec-avm-runtime `SourceBundle.debugSymbols` / `fileMap`), and every
+  # record states the digest the shared rule gives over it. The committed capture
+  # predates both: its 32 files are byte-identical to the release's file map, and its
+  # recorded digest was computed by an earlier rule. Restated here, once, so a case
+  # that shows the class is about the rule it tests and not about the digest.
+  const feeJuiceClass = "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4"
+  for kind, sp in walkDir(dest / "sources"):
+    if kind != pcFile or not sp.endsWith(".json"): continue
+    var doc = parseJson(readFile(sp))
+    var touched = false
+    for b in doc{"bundles"}.getElems:
+      if b{"codeHash"}.getStr == feeJuiceClass:
+        b["debugSymbols"] = feeJuice53.debugSymbols.copy
+        b["fileMap"] = feeJuice53.fileMap.copy
+        b["debugDigest"] = %feeJuice53.debugDigest
+        touched = true
+    if touched: writeFile(sp, $doc)
+  let snapPath = dest / "snapshot.json"
+  var snap = parseJson(readFile(snapPath))
+  for t in snap["transactions"]:
+    if t{"artifacts"} == nil or t["artifacts"].kind != JArray: continue
+    for a in t["artifacts"]:
+      if a{"contractClassId"}.getStr == feeJuiceClass and a.hasKey("debugDigest"):
+        a["debugDigest"] = %feeJuice53.debugDigest
+  writeFile(snapPath, pretty(snap, 1))
 
 proc firstOutcome(doc: JsonNode, want: string): JsonNode =
   for t in doc["transactions"]:
@@ -1013,7 +1074,7 @@ suite "a refusal names the §5 rule it enforces, and the repaired snapshot inges
       prepareTree(id, badOut)
       var said = ""
       try:
-        discard ingestSnapshot(IngestConfig(outDir: badOut, snapshotDir: badIn,
+        discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: badOut, snapshotDir: badIn,
                                             generation: "1", scope: isFull,
                                             containerEncoding: encodingFor(id)))
       except CatchableError as e:
@@ -1045,7 +1106,7 @@ suite "a refusal names the §5 rule it enforces, and the repaired snapshot inges
       var published = false
       var why = ""
       try:
-        discard ingestSnapshot(IngestConfig(outDir: okOut, snapshotDir: okIn,
+        discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: okOut, snapshotDir: okIn,
                                             generation: "1", scope: isFull,
                                             containerEncoding: encodingFor(id)))
         published = true
@@ -1069,7 +1130,7 @@ suite "a refusal names the §5 rule it enforces, and the repaired snapshot inges
     copyCapture(okIn)
     var said = ""
     try:
-      discard ingestSnapshot(IngestConfig(outDir: okOut, snapshotDir: okIn,
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: okOut, snapshotDir: okIn,
                                           generation: "1", scope: isFull))
     except CatchableError as e:
       said = e.msg
@@ -1164,7 +1225,7 @@ suite "an unknown version is refused by name in both halves, and nothing is read
     defer: removeDir outDir
     var said = ""
     try:
-      discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                           generation: "1", scope: isFull))
     except ValueError as e:
       said = e.msg
@@ -1194,7 +1255,7 @@ suite "an unknown version is refused by name in both halves, and nothing is read
          "blocktracer/chain-snapshot@4"
     let outDir = tempOut("v3-out")
     defer: removeDir outDir
-    let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                           generation: "1", scope: isFull))
     ck ing.chain == "aztec-testnet-frames"
     ck ing.blocks == 26
@@ -1230,7 +1291,7 @@ suite "an unknown version is refused by name in both halves, and nothing is read
     copyCapture(dir)
     let outDir = tempOut("pub-out")
     defer: removeDir outDir
-    discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                         generation: "1", scope: isFull))
     let rp = outDir / "d" / "aztec-testnet-frames" / "g" / "1" / "root.json"
     let genPrefix = "d/aztec-testnet-frames/g/1/"
@@ -1374,9 +1435,9 @@ suite "no reader path touches the producer's own bookkeeping":
     defer: removeDir outWith
     let outWithout = tempOut("pi-without-out")
     defer: removeDir outWithout
-    let a = ingestSnapshot(IngestConfig(outDir: outWith, snapshotDir: withState,
+    let a = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outWith, snapshotDir: withState,
                                         generation: "1", scope: isFull))
-    let b = ingestSnapshot(IngestConfig(outDir: outWithout, snapshotDir: without,
+    let b = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outWithout, snapshotDir: without,
                                         generation: "1", scope: isFull))
     ck a.blocks == b.blocks
     ck a.transactions == b.transactions
@@ -1423,9 +1484,9 @@ suite "no reader path touches the producer's own bookkeeping":
     defer: removeDir outFull
     let outStripped = tempOut("pi-ctl-stripped-out")
     defer: removeDir outStripped
-    discard ingestSnapshot(IngestConfig(outDir: outFull, snapshotDir: full,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outFull, snapshotDir: full,
                                         generation: "1", scope: isFull))
-    discard ingestSnapshot(IngestConfig(outDir: outStripped, snapshotDir: stripped,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outStripped, snapshotDir: stripped,
                                         generation: "1", scope: isFull))
     let df = treeDigest(outFull)
     let ds = treeDigest(outStripped)
@@ -1534,7 +1595,7 @@ suite "a two-dimension cost vector survives intact, and the one-dimension case d
     defer: removeDir outDir
     let doc = twoDimensionSnapshot()
     writeSnapshot(dir, doc)
-    discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                         generation: "1", scope: isFull))
     let facts = parseJson(readFile(outDir / "d" / "two-dimension-chain" / "tx" /
                                    shardKeyFor("hex", "0xaa") / "0xaa.json"))
@@ -1574,7 +1635,7 @@ suite "a two-dimension cost vector survives intact, and the one-dimension case d
     let outDir = tempOut("cost1-out")
     defer: removeDir outDir
     copyCapture(dir)
-    discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                         generation: "1", scope: isFull))
     let snap = parseJson(readFile(dir / "snapshot.json"))
     var rows = 0
@@ -1605,7 +1666,7 @@ suite "a two-dimension cost vector survives intact, and the one-dimension case d
     var doc = twoDimensionSnapshot()
     doc["transactions"][0]["cost"] = %*[{"name": "fee", "used": "9"}]
     writeSnapshot(dir, doc)
-    discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                         generation: "1", scope: isFull))
     let facts = parseJson(readFile(outDir / "d" / "two-dimension-chain" / "tx" /
                                    shardKeyFor("hex", "0xaa") / "0xaa.json"))
@@ -1654,7 +1715,7 @@ suite "a non-default execution partition publishes both selectors":
       {"selector": "private",
        "reason": "This half executes off-chain; only its proof is published."}]
     writeFile(dir / "snapshot.json", pretty(doc, 1))
-    discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                         generation: "1", scope: isFull))
 
     # ── the immutable facts carry both selectors, with distinct input ids ──
@@ -1700,7 +1761,7 @@ suite "a non-default execution partition publishes both selectors":
     let outDir = tempOut("exec1-out")
     defer: removeDir outDir
     copyCapture(dir)
-    discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                         generation: "1", scope: isFull))
     let snap = parseJson(readFile(dir / "snapshot.json"))
     var rows = 0
@@ -1739,7 +1800,7 @@ suite "a non-default execution partition publishes both selectors":
     for t in doc["transactions"]:
       t["executions"] = %*[{"selector": "settlement"}]
     writeFile(dir / "snapshot.json", pretty(doc, 1))
-    discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                         generation: "1", scope: isFull))
     let snap = parseJson(readFile(dir / "snapshot.json"))
     var named = 0
@@ -1787,7 +1848,7 @@ suite "a non-default execution partition publishes both selectors":
       {"selector": "private",
        "reason": "This half executes off-chain; only its proof is published."}]
     writeFile(dir / "snapshot.json", pretty(doc, 1))
-    discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                         generation: "1", scope: isFull))
 
     let overlay = parseJson(readFile(outDir / "d" / "aztec-testnet-frames" / "ts" /
@@ -1840,7 +1901,7 @@ suite "a non-default execution partition publishes both selectors":
       {"selector": "private",
        "reason": "This half executes off-chain; only its proof is published."}]
     writeFile(dir / "snapshot.json", pretty(doc, 1))
-    discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                         generation: "1", scope: isFull))
     let overlay = parseJson(readFile(outDir / "d" / "aztec-testnet-frames" / "ts" /
                                      "1" / shardKeyFor("hex", h) / (h & ".json")))
@@ -1917,7 +1978,7 @@ suite "the shipped conformance template passes all three checks, and every state
       var refused = ""
       var chain = ""
       try:
-        chain = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: tree,
+        chain = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: tree,
                                             generation: "1", scope: isFull)).chain
       except CatchableError as e:
         refused = e.msg
@@ -1948,7 +2009,7 @@ suite "the shipped conformance template passes all three checks, and every state
     let tree = templateRoot / "complete"
     let outDir = tempOut("tmpl-ctl")
     defer: removeDir outDir
-    let chain = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: tree,
+    let chain = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: tree,
                                             generation: "1", scope: isFull)).chain
     ck validateTree(outDir).len == 0                  # green before the edit
     ck consumerConformance(localTree(outDir), chain).ok
@@ -1981,7 +2042,7 @@ suite "the shipped conformance template passes all three checks, and every state
     # declined and one the chain never published.
     let outDir = tempOut("tmpl-avail")
     defer: removeDir outDir
-    let chain = ingestSnapshot(IngestConfig(outDir: outDir,
+    let chain = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir,
                                             snapshotDir: templateRoot / "complete",
                                             generation: "1", scope: isFull)).chain
     let seen = availabilitiesOf(outDir, chain).deduplicate.sorted
@@ -2056,7 +2117,7 @@ suite "the shipped conformance template passes all three checks, and every state
     ck parseJson(readFile(sidecar)).len == 2       # the perturbation landed: format + chain
     var refused = ""
     try:
-      discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                           generation: "1", scope: isFull))
     except CatchableError as e:
       refused = e.msg
@@ -2081,7 +2142,7 @@ suite "the shipped conformance template passes all three checks, and every state
     # itself the loudest possible regression signal.
     let outDir = tempOut("maps-absent")
     defer: removeDir outDir
-    let chain = ingestSnapshot(IngestConfig(outDir: outDir,
+    let chain = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir,
                                             snapshotDir: templateRoot / "complete",
                                             generation: "1", scope: isFull)).chain
     ck validateTree(outDir).len == 0
@@ -2098,7 +2159,7 @@ suite "the shipped conformance template passes all three checks, and every state
     # pass is an absence with nothing said about it.
     let outDir = tempOut("tmpl-noreason")
     defer: removeDir outDir
-    let chain = ingestSnapshot(IngestConfig(outDir: outDir,
+    let chain = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir,
                                             snapshotDir: templateRoot / "complete",
                                             generation: "1", scope: isFull)).chain
     ck consumerConformance(localTree(outDir), chain).ok    # green before the edit
@@ -2137,7 +2198,7 @@ suite "the shipped conformance template passes all three checks, and every state
         if path.endsWith(".json"): result.add parseJson(readFile(path))
     let vOut = tempOut("tmpl-version-ordered")
     defer: removeDir vOut
-    let vChain = ingestSnapshot(IngestConfig(outDir: vOut,
+    let vChain = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: vOut,
                                              snapshotDir: templateRoot / "version-ordered",
                                              generation: "1", scope: isFull)).chain
     let vFacts = factsOf(vOut, vChain)
@@ -2152,7 +2213,7 @@ suite "the shipped conformance template passes all three checks, and every state
     # reader writing `version` everywhere.
     let hOut = tempOut("tmpl-hash-ordered")
     defer: removeDir hOut
-    let hChain = ingestSnapshot(IngestConfig(outDir: hOut,
+    let hChain = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: hOut,
                                              snapshotDir: templateRoot / "complete",
                                              generation: "1", scope: isFull)).chain
     let hFacts = factsOf(hOut, hChain)
@@ -2177,7 +2238,7 @@ suite "the summary's tier tally is the manifests' own sourceLevel, counted":
     defer: removeDir outDir
     let snapDir = currentSourcePath().parentDir.parentDir /
                   "client" / "fixtures" / "chain" / "aztec-testnet-frames"
-    let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: snapDir,
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: snapDir,
                                           generation: "1", scope: isFull))
     let prov = parseJson(readFile(
       outDir / "d" / ing.chain / "g" / "1" / "summary.json"))["provenance"]
@@ -2226,7 +2287,7 @@ suite "the summary's tier tally is the manifests' own sourceLevel, counted":
     writeFile(dir / "snapshot.json", pretty(doc, 1))
     # A source-level claim stands only for a class the source-display rule shows.
     bindPinned(dir)
-    let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                           generation: "1", scope: isFull))
     let prov = parseJson(readFile(
       outDir / "d" / ing.chain / "g" / "1" / "summary.json"))["provenance"]
@@ -2253,7 +2314,7 @@ suite "a transaction's target gets an address history, like its roles":
       if addTarget:
         doc["transactions"][0]["payload"] = %*{"target": target}
       writeFile(dir / "snapshot.json", pretty(doc, 1))
-      discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                           generation: "1", scope: isFull))
       for path in walkDirRec(outDir / "d"):
         if target in path and path.endsWith(".json"): inc result
@@ -2319,7 +2380,7 @@ proc ingestWith(tag: string, edit: proc (doc: JsonNode)): (string, IngestResult)
   var doc = parseJson(readFile(dir / "snapshot.json"))
   edit(doc)
   writeFile(dir / "snapshot.json", pretty(doc, 1))
-  let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
+  let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: dir,
                                         generation: "1", scope: isFull))
   (outDir, ing)
 
@@ -2679,7 +2740,7 @@ suite "an Aztec block's parent is a BLOCK HASH, resolved within the capture":
   # and every block page of the live site read "the oldest block this generation
   # indexes" — 403 of 403 pages of this capture.
   let outDir = tempOut("parents")
-  discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: liveMainnet,
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: liveMainnet,
                                       generation: "1", scope: isFull))
   let snap = parseJson(readFile(liveMainnet / "snapshot.json"))
   var hashAt = initTable[int, string]()
@@ -2798,7 +2859,7 @@ proc ingestFacts(tag, format: string, d: FactDrop, drop: bool):
   writeFile(dir / "snapshot.json", pretty(doc, 1))
   result.outDir = tempOut("facts-out-" & tag)
   try:
-    result.ing = ingestSnapshot(IngestConfig(outDir: result.outDir, snapshotDir: dir,
+    result.ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result.outDir, snapshotDir: dir,
                                              generation: "1", scope: isFull))
   except ValueError as e:
     result.said = e.msg
@@ -2954,7 +3015,7 @@ proc ingestRetired(tag: string, doc: JsonNode): tuple[said, outDir: string, ok: 
   result.outDir = tempOut("nfib-" & tag & "-out")
   writeSnapshot(dir, doc)
   try:
-    discard ingestSnapshot(IngestConfig(outDir: result.outDir, snapshotDir: dir,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result.outDir, snapshotDir: dir,
                                         generation: "1", scope: isFull))
     result.ok = true
   except CatchableError as e:
@@ -3024,7 +3085,7 @@ suite "`@4` refuses a `not-first-in-block` row by name; `@1`–`@3` read it whol
     # …and READ WHOLE: the real reader over the real capture, every row published.
     let outDir = tempOut("nfib-held-out")
     defer: removeDir outDir
-    let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: fix,
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: fix,
                                           generation: "1", scope: isFull))
     ck ing.transactions == snap["transactions"].len
 
@@ -3063,6 +3124,8 @@ type ShownRun = object
   said: string
   outDir: string
   notices: seq[string]   ## `IngestResult.sidecarNotices`
+  digestWithheld: seq[tuple[txHash, codeHash, why: string]]
+    ## `IngestResult.withheldForDigest`
 
 proc ingestWith(tag: string, edit: proc (dir: string)): ShownRun =
   let inDir = tempOut("shown-in-" & tag)
@@ -3070,9 +3133,10 @@ proc ingestWith(tag: string, edit: proc (dir: string)): ShownRun =
   copyCapture(inDir)
   edit(inDir)
   try:
-    let ing = ingestSnapshot(IngestConfig(outDir: result.outDir, snapshotDir: inDir,
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result.outDir, snapshotDir: inDir,
                                           generation: "1", scope: isFull))
     result.notices = ing.sidecarNotices
+    result.digestWithheld = ing.withheldForDigest
     result.ok = true
   except CatchableError as e:
     result.said = e.msg
@@ -3633,6 +3697,109 @@ suite "a sidecar may fill a missing binding, never replace one":
     expectCount(13 + 9 + 3 * 10 + 10 + 10 + 10 + 10 + 11 + 11 + 10 + 4 + 13 + 2 + 2 +
                 11 + (9 + 3 * 10 + 2) + 23 + 8)
 
+# ───────────────────────────────────────────────────────────────────────────
+# A BUNDLE THE CAPTURE OFFERS IS SHOWN ONLY WHEN ITS DEBUG DIGEST RECOMPUTES (SEC-962;
+# Source-Resolution.md §4.4).
+#
+# The digest the capture, its bundle and its sidecar record is a claim. The ingest
+# recomputes it by the shared rule (the runtime's `debugDigestOf`, held to its vector by
+# `tools/chain/release-rederive-selftest.mjs`) over the debug information the bundle
+# carries, checks its files are exactly that debug information's file map, and
+# withholds the bundle unless the result is every recorded digest. Each case breaks one
+# thing in a copy of the committed capture with the class bound to the listed release.
+# No mocks: the real ingest and the digest tool the CLI runs.
+# ───────────────────────────────────────────────────────────────────────────
+
+suite "a bundle is shown only when its debug digest recomputes to every recorded one":
+  asserted = 0
+
+  proc withheldFor(r: ShownRun, needle: string): bool =
+    if r.digestWithheld.len == 0: checkpoint("nothing was withheld for its digest")
+    for w in r.digestWithheld:
+      checkpoint(w.why)
+      if w.codeHash == ShownClass and needle in w.why: return true
+    false
+
+  test "CONTROL: the bundle's own debug information recomputes to every recorded digest":
+    let r = ingestWith("dd3-ok", proc (d: string) = bindPinned(d))
+    defer: removeDir r.outDir
+    expectShown(r, true)
+    ck r.digestWithheld.len == 0
+
+  test "a tampered source file is withheld":
+    let r = ingestWith("dd3-file", proc (d: string) =
+      bindPinned(d)
+      editBundle(d, proc (b: JsonNode) =
+        for path, c in b["files"]:
+          b["files"][path] = %(c.getStr & "\n// tampered")
+          break))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, "differs from the bundle's fileMap source")
+
+  test "a tampered source file, its file map tampered to match, is withheld by the digest":
+    let r = ingestWith("dd3-both", proc (d: string) =
+      bindPinned(d)
+      editBundle(d, proc (b: JsonNode) =
+        for id, f in b["fileMap"]:
+          let path = f["path"].getStr
+          f["source"] = %(f["source"].getStr & "\n// tampered")
+          b["files"][path] = f["source"]
+          break))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, "and the bundle records")
+
+  test "a tampered debug symbol is withheld":
+    let r = ingestWith("dd3-sym", proc (d: string) =
+      bindPinned(d)
+      editBundle(d, proc (b: JsonNode) =
+        var sym = b["debugSymbols"]["public_dispatch"].getStr
+        let i = sym.len div 2
+        sym[i] = (if sym[i] == 'A': 'B' else: 'A')
+        b["debugSymbols"]["public_dispatch"] = %sym))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, "debug digest")
+
+  test "a capture entry recording another digest is withheld":
+    let r = ingestWith("dd3-entry", proc (d: string) =
+      bindPinned(d)
+      editArtifact(d, proc (a: JsonNode) = a["debugDigest"] = %("0".repeat(64))))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, "the capture's artifact entry records " & "0".repeat(64))
+
+  test "a bundle that carries no debug information is withheld":
+    let r = ingestWith("dd3-none", proc (d: string) =
+      bindPinned(d)
+      editBundle(d, proc (b: JsonNode) = b.delete("debugSymbols")))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, "carries no debugSymbols.public_dispatch")
+
+  test "with no digest tool the bundle is withheld (fail-closed)":
+    let inDir = tempOut("dd3-nil-in")
+    var r = ShownRun(outDir: tempOut("dd3-nil-out"))
+    copyCapture(inDir)
+    bindPinned(inDir)
+    try:
+      let ing = ingestSnapshot(IngestConfig(debugDigest: nil, outDir: r.outDir,
+        snapshotDir: inDir, generation: "1", scope: isFull))
+      r.notices = ing.sidecarNotices
+      r.digestWithheld = ing.withheldForDigest
+      r.ok = true
+    except CatchableError as e:
+      r.said = e.msg
+    removeDir inDir
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck withheldFor(r, "no digest tool is configured")
+
+  test "assertion count":
+    # Seven cases, each expectShown (9) and one more.
+    expectCount(7 * 10)
+
 suite "the class decision is one decision: scope, agreement, positions, frames, manifest":
   asserted = 0
 
@@ -4100,7 +4267,8 @@ suite "the validator judges every published source object against the decision":
     let outDir = boundTree("v-syn")
     defer: removeDir outDir
     let p = publishedBundlePath(outDir)
-    var b = parseJson(readFile(p))
+    let original = readFile(p)
+    var b = parseJson(original)
     b["provider"] = %"aztecscan FeeJuice"
     writeFile(p, b.pretty & "\n")
     var edited = 0
@@ -4118,15 +4286,22 @@ suite "the validator judges every published source object against the decision":
     writeFile(p, b.pretty & "\n")
     ck sourceFindings(outDir).anyIt("src/" & ShownChain in it)
     # CONTROL: the demo generator's exact shape on that synthetic generation is exempt:
-    # its provider, a `nargo` compiler block and an empty `debug`.
+    # its provider, a `nargo` compiler block and an empty `debug`. The bundle is
+    # edited in place, so its bytes no longer hash to the id its pointer names, which
+    # is refused by its own rule (SEC-962), and the trace's address moves with the
+    # decision; those two findings are the edit's, not the shape's, and are set aside.
     b["debug"] = newJObject()
     b["compiler"] = %*{"name": "nargo", "version": "1.0.0"}
     writeFile(p, b.pretty & "\n")
-    let exempt = sourceFindings(outDir).filterIt("src/" & ShownChain in it)
+    let exempt = sourceFindings(outDir).filterIt("src/" & ShownChain in it and
+      "not to its sourceBundleId" notin it and "no trace is published at" notin it)
     if exempt.len > 0: checkpoint(exempt.join("\n"))
     ck exempt.len == 0
     # …AND THE EXEMPTION COVERS THE BUNDLE, NOT THE TRANSACTION: a synthetic
-    # generation's frames and positions are still judged against the decision.
+    # generation's frames and positions are still judged against the decision. The
+    # bundle as published is put back first, so the trace is at the address the
+    # validator derives and its positions are reached.
+    writeFile(p, original)
     let (_, mdir) = shownManifest(outDir)
     var pos = parseJson(readFile(mdir / "positions.json"))
     var cmpId = -1
@@ -4385,7 +4560,7 @@ proc txObjectsDigest(outDir: string, restamped = ""): tuple[files: int, digest: 
   (lines.len, sha256Hex(all))
 
 proc ingestCaptureAt(capture, outDir: string) =
-  discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: capture,
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: capture,
                                       generation: "1", scope: isFull,
                                       containerEncoding: ceBrotli))
 
@@ -4415,7 +4590,7 @@ suite "transaction objects carry no display decision: re-ingest is byte-identica
       if fileExists(side) and not sidecarRuntimeAccepted(
            parseJson(readFile(side)){"measuredBy"}{"runtimeCommit"}.getStr):
         inc restamped
-        let asIs = ingestSnapshot(IngestConfig(outDir: outDir & "-asis",
+        let asIs = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir & "-asis",
                                                snapshotDir: capture, generation: "1",
                                                scope: isFull))
         removeDir outDir & "-asis"
@@ -4497,7 +4672,7 @@ suite "summary.json states the source-decision rule, and a delta inherits it":
         var sm = parseJson(readFile(sp))
         sm.delete("sourceDecision")
         writeFile(sp, sm.pretty & "\n")
-      discard ingestSnapshot(IngestConfig(outDir: outDir, baseDir: baseDir,
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, baseDir: baseDir,
                                           snapshotDir: framesCapture,
                                           generation: "2", scope: isFull,
                                           containerEncoding: ceBrotli))
@@ -4581,7 +4756,7 @@ suite "the display decision addresses the trace: same decision, same bytes; new 
     defer: removeDir inDir
     copyCapture(inDir)
     bindPinned(inDir)
-    discard ingestSnapshot(IngestConfig(outDir: withheld.outDir, snapshotDir: inDir,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: withheld.outDir, snapshotDir: inDir,
                                         generation: "2", scope: isFull))
     # Both traces of the transaction are in the tree now.
     var dirs: seq[string]
@@ -4622,7 +4797,7 @@ const SecondClass = "0x18e71511d56a60456b0e17c109e4227faa28ab4d2fd1799361fe47fa2
   ## admitted.
 
 proc ingestInto(capture, outDir, baseDir, generation: string): IngestResult =
-  ingestSnapshot(IngestConfig(outDir: outDir, baseDir: baseDir, snapshotDir: capture,
+  ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, baseDir: baseDir, snapshotDir: capture,
                               generation: generation, scope: isFull))
 
 proc boundCaptureAt(tag: string): string =
@@ -4962,6 +5137,8 @@ proc untracedEntry(binding: string, pin: JsonNode, origin: string): JsonNode =
   result = shownEntryOf(parseJson(readFile(framesCapture / "snapshot.json")))
   setRecord(result, binding, pin, origin)
   result["bindingRefusal"] = newJNull()
+  # The digest every copy of the capture records (`copyCapture`).
+  if result.hasKey("debugDigest"): result["debugDigest"] = %feeJuice53.debugDigest
 
 proc decisionsRun(tag: string, traced: proc (d: string),
                   untraced: JsonNode): tuple[said: string, written: int] =
@@ -5095,33 +5272,6 @@ suite "two transactions that decide a class differently refuse the capture":
 # drops the capture's position stream and source bundle, and the base holds the
 # pointer under test.
 
-# THE PINNED RELEASE THE DELTA CASES RE-DERIVE FeeJuice FROM; see the suite "a judged
-# class its capture offers no bundle for" below for why it is the real release and how
-# it is found.
-const Release53 = AllowedRelease(name: "@aztec/protocol-contracts",
-  version: "5.3.0-nightly.20260819",
-  integrity: "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg==")
-let rederiveTool = currentSourcePath().parentDir.parentDir / "tools" / "chain" /
-                   "rederive-class.mjs"
-
-proc localRelease53(): string =
-  ## The release tarball on this host, or "" (then the registry is asked).
-  result = getEnv("BT_PROTOCOL_CONTRACTS_53_TGZ")
-  if result.len > 0 and fileExists(result): return
-  result = ""
-  for kind, p in walkDir("/nix/store"):
-    if kind == pcFile and p.endsWith("-protocol-contracts-5.3.0-nightly.20260819.tgz"):
-      return p
-
-let tarball53 = localRelease53()
-proc realRederiver(): Rederiver =
-  nodeRederiver(rederiveTool, proc (r: AllowedRelease): string =
-    (if r.name == Release53.name and r.version == Release53.version: tarball53 else: ""))
-
-let feeJuice53 = realRederiver()(Release53, "FeeJuice")
-doAssert feeJuice53.ok, "the 5.3.0-nightly protocol contracts release could not be " &
-  "re-derived (" & feeJuice53.why & "): set BT_PROTOCOL_CONTRACTS_53_TGZ to its tarball " &
-  "or allow the registry fetch. This suite REFUSES rather than skips."
 
 proc restateInSharedRule(d: string) =
   ## FeeJuice's records state the release's re-derived digest and files.
@@ -5167,7 +5317,7 @@ proc deltaOverPointer(tag: string, edit: proc (cur: JsonNode)): ShownRun =
   edit(cur)
   writeFile(p, cur.pretty & "\n")
   try:
-    discard ingestSnapshot(IngestConfig(outDir: result.outDir, baseDir: base,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result.outDir, baseDir: base,
       snapshotDir: capture, generation: "2", scope: isFull, rederive: realRederiver()))
     result.ok = true
   except CatchableError as e:
@@ -5511,7 +5661,7 @@ proc unbundledOver(tag: string, editBase: proc (base: string), full = false,
     discard ingestInto(bound, result.base, "", "1")
     if editBase != nil: editBase(result.base)
   try:
-    result.ing = ingestSnapshot(IngestConfig(outDir: result.outDir, baseDir: result.base,
+    result.ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result.outDir, baseDir: result.base,
       snapshotDir: capture, generation: (if full: "1" else: "2"), scope: isFull,
       rederive: rederive))
     result.ok = true
@@ -5619,8 +5769,18 @@ suite "a judged class its capture offers no bundle for: re-derived from its rele
     defer: cleanup(r)
     expectWithdrawn(r, "byte for byte")
 
+  test "a served bundle whose bytes do not hash to its id: withdrawal, by name":
+    # The bundle at the path the pointer names is replaced; the pointer still names the
+    # old id. The admission function hashes the bytes (SEC-962), so it admits nothing.
+    let r = unbundledOver("ub-idbytes", proc (base: string) =
+      let cur = servedPointer(base)
+      let path = base / cur["bundle"].getStr
+      writeFile(path, readFile(path) & " "))
+    defer: cleanup(r)
+    expectWithdrawn(r, "not to its sourceBundleId")
+
   test "assertion count":
-    expectCount(4 + 9 * 3)
+    expectCount(4 + 9 * 3 + 3)
 
 
 # ── A TRANSACTION WHOSE EXECUTED CLASSES ARE NOT PINNED BINDS NO CLASS ──────────────

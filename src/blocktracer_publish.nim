@@ -119,6 +119,8 @@ proc usage() =
   --parallelism N            aws processes run at once for listings and read-backs (16)
   --transfer-concurrency N   requests one bulk upload keeps in flight (64)
   --quiet                    no per-phase progress on stderr
+  --drops FILE               the reviewed drops allow-list the deploy-time drop check
+                             reads (default: the committed tools/chain/source-display-drops.json)
   --withdraw-unadmitted-unjudged
                              withdraw a served pointer of a class the tree does not judge
                              whose bundle the current list no longer admits. Off by
@@ -159,6 +161,7 @@ proc main() =
     of "base-generation": opts.baseGeneration = v
     of "forget-sitemap-part": forgetPart = v
     of "reason": forgetReason = v
+    of "drops": opts.dropsAllowList = v
     of "overwrite-pages":
       for ln in readFile(v).splitLines():
         if ln.strip().len > 0: opts.overwritePages.add ln.strip()
@@ -166,7 +169,8 @@ proc main() =
   const valueFlags = ["tree", "t", "backend", "b", "dest", "d", "bucket",
                       "endpoint", "prefix", "chain", "c", "writer", "w",
                       "declared-globals", "base-generation", "overwrite-pages",
-                      "parallelism", "transfer-concurrency", "forget-sitemap-part", "reason"]
+                      "parallelism", "transfer-concurrency", "forget-sitemap-part", "reason",
+                      "drops"]
   var recoverOwn = false
   var p = initOptParser()
   for kind, key, val in p.getopt():

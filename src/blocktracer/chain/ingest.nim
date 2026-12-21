@@ -229,6 +229,10 @@ type
       ## How a judged class whose capture offers no bundle is re-derived from its
       ## pinned release (`ownPointerFromServed`). nil means re-derivation is not
       ## available, and every such class is withdrawn: the generation fails closed.
+    debugDigest*: DebugDigester
+      ## How a source bundle's debug digest is recomputed from the debug information it
+      ## carries (`bundleDigestWhyNot`). nil means it cannot be, and every bundle offered
+      ## for a class the rule judges is withheld: the generation fails closed.
     baseDir*: string
       ## ── DELTA MODE (I1; Publishing-And-Caching §2.5) ──────────────────────────
       ##
@@ -305,6 +309,11 @@ type
       ## The classes this generation shows from their records, whose capture offers
       ## no source bundle, and whose served bundle it could not name in its own
       ## pointer, each with why: each got a withdrawal (`ownPointerFromServed`).
+    withheldForDigest*: seq[tuple[txHash, codeHash, why: string]]
+      ## The source bundles a capture or its sidecar offered for a class the rule
+      ## judges that were withheld because their debug digest, recomputed by the
+      ## shared rule from the debug information they carry, is not every recorded
+      ## one (`bundleDigestWhyNot`), each with why.
     sidecarNotices*: seq[string]
       ## What the ingest did NOT take from the capture's `artifact-resolution.json`
       ## sidecar, one line each: a sidecar from a runtime revision
@@ -580,6 +589,27 @@ proc writeSourceBundle(cfg: IngestConfig, chain, codeHash, provider, language: s
     %*{"chain": chain, "codeHash": codeHash, "sourceBundleId": bundleId,
        "bundle": rel})
   bundleId
+
+proc bundleDigestWhyNot(cfg: IngestConfig, bundle: JsonNode,
+                        recorded: openArray[tuple[where, digest: string]]): string =
+  ## THE DEBUG DIGEST OF A BUNDLE THE CAPTURE OR ITS SIDECAR OFFERS, RECOMPUTED
+  ## (SEC-962; Source-Resolution.md §4.4). `""` when the digest the shared rule gives
+  ## over the bundle's own `debugSymbols.public_dispatch` and `fileMap`, with its
+  ## `files` exactly the file map's (`cfg.debugDigest`), is non-empty and equals every
+  ## digest the capture and the sidecar record for the class (`recorded`, each with
+  ## where it is recorded); otherwise why the bundle is withheld. No stored digest is
+  ## trusted: a bundle whose files or debug symbols were altered after the runtime
+  ## digested them recomputes to another value.
+  if cfg.debugDigest == nil:
+    return "its debug digest cannot be recomputed here (no digest tool is configured)"
+  let d = cfg.debugDigest(bundle)
+  if not d.ok: return "its debug digest cannot be recomputed: " & d.why
+  if d.debugDigest.len == 0: return "its debug digest recomputes to nothing"
+  for r in recorded:
+    if r.digest != d.debugDigest:
+      return "its debug digest recomputes to " & d.debugDigest & ", and " & r.where &
+        " records " & (if r.digest.len == 0: "none" else: r.digest)
+  ""
 
 proc writeSourceWithdrawal(cfg: IngestConfig, chain, codeHash: string) =
   ## Publish the pointer that withdraws a class this run shows at the bytecode level
@@ -1853,6 +1883,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # as before.
   var sidecarAccepted = true
   var sidecarNotices: seq[string]
+  var withheldForDigest: seq[tuple[txHash, codeHash, why: string]]
   # ── NAMED BY THE SNAPSHOT, WITH THE OLD PATH AS THE CONTRACT'S OWN DEFAULT ──
   #
   # This was `cfg.snapshotDir / "artifact-resolution.json"`, i.e. a SECOND path read by
@@ -3760,6 +3791,33 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
             inc withheldBundles
             withheldBundleClasses.add codeHash
             continue
+          # THE DEBUG DIGEST IS RECOMPUTED, WHERE THE RULE JUDGES THE CLASS (SEC-962). The
+          # bundle is shown only when the shared rule over the debug information it
+          # carries gives the digest it records, the capture's artifact entries record and,
+          # where the sidecar supplied the class's binding, the sidecar's entries record.
+          # Otherwise it is withheld like a bundle whose files no record admits, and its
+          # class is withdrawn below.
+          if txInScope:
+            var recorded = @[(where: "the bundle", digest: b{"debugDigest"}.getStr)]
+            if artifactsOf != nil:
+              for a in artifactsOf:
+                if a.kind == JObject and a{"contractClassId"}.getStr == codeHash and
+                   a{"debugDigest"} != nil and a{"debugDigest"}.kind != JNull:
+                  recorded.add (where: (if capturedArtifacts != nil: "the capture's artifact entry"
+                                        else: "the sidecar's artifact entry"),
+                                digest: a{"debugDigest"}.getStr)
+            if codeHash in postHocBinding and txHash in postHoc:
+              for se in postHoc[txHash]:
+                if se != nil and se.kind == JObject and
+                   se{"contractClassId"}.getStr == codeHash:
+                  recorded.add (where: "the sidecar's artifact entry",
+                                digest: se{"debugDigest"}.getStr)
+            let why = bundleDigestWhyNot(cfg, b, recorded)
+            if why.len > 0:
+              inc withheldBundles
+              withheldBundleClasses.add codeHash
+              withheldForDigest.add (txHash: txHash, codeHash: codeHash, why: why)
+              continue
           # PER FILE, WHERE THE CAPTURE CARRIES REBUILD RECORDS: a text file is published
           # only when a record states its digest; a bundle left with none is withheld.
           if recordsApply:
@@ -5095,4 +5153,5 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
                windowFrom: window.lo, windowTo: window.hi,
                rebuildRecords: rebuildChecks,
                sidecarNotices: sidecarNotices,
-               unbundledWithdrawn: unbundledWithdrawn)
+               unbundledWithdrawn: unbundledWithdrawn,
+               withheldForDigest: withheldForDigest)

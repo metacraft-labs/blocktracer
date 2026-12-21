@@ -94,6 +94,61 @@ export function debugDigestOf(debugSymbols, fileMap) {
   return { preimage, digest };
 }
 
+/**
+ * A SOURCE BUNDLE'S DEBUG DIGEST, RECOMPUTED FROM WHAT THE BUNDLE CARRIES (SEC-962).
+ *
+ * A bundle the capture or the sidecar offers carries the class's debug information as the
+ * runtime's `SourceBundle` does (aztec-avm-runtime `replay/src/artifact_resolution.ts`):
+ * `debugSymbols.public_dispatch` (the artifact's base64 raw-DEFLATE debug symbols) and
+ * `fileMap` (the artifact's `file_map`), beside the `files` (`path -> source`) it publishes.
+ * The digest is recomputed from those two by the shared rule (`debugDigestOf`), and the
+ * published files must be exactly the file map's: every path once, each with the file map's
+ * source, and nothing else. The caller compares the digest with every recorded one.
+ *
+ * Returns `{ok: true, debugDigest}` or `{ok: false, why}`.
+ */
+export function bundleDebugDigestOf(bundle) {
+  if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) {
+    return { ok: false, why: 'the bundle is not an object' };
+  }
+  const symbols = bundle.debugSymbols?.public_dispatch;
+  if (typeof symbols !== 'string' || symbols.length === 0) {
+    return { ok: false, why: 'the bundle carries no debugSymbols.public_dispatch' };
+  }
+  const fileMap = bundle.fileMap;
+  if (!fileMap || typeof fileMap !== 'object' || Array.isArray(fileMap)) {
+    return { ok: false, why: 'the bundle carries no fileMap' };
+  }
+  const files = bundle.files;
+  if (!files || typeof files !== 'object' || Array.isArray(files)) {
+    return { ok: false, why: 'the bundle carries no files' };
+  }
+  const mapped = new Map();
+  for (const [id, f] of Object.entries(fileMap)) {
+    if (!f || typeof f.path !== 'string' || typeof f.source !== 'string') {
+      return { ok: false, why: `fileMap entry ${id} states no path and source` };
+    }
+    if (mapped.has(f.path)) return { ok: false, why: `fileMap names ${f.path} twice` };
+    mapped.set(f.path, f.source);
+  }
+  for (const [path, content] of Object.entries(files)) {
+    if (!mapped.has(path)) return { ok: false, why: `the file ${path} is not in the bundle's fileMap` };
+    if (mapped.get(path) !== content) {
+      return { ok: false, why: `the file ${path} differs from the bundle's fileMap source` };
+    }
+  }
+  for (const path of mapped.keys()) {
+    if (!Object.prototype.hasOwnProperty.call(files, path)) {
+      return { ok: false, why: `the fileMap file ${path} is missing from the bundle's files` };
+    }
+  }
+  try {
+    return { ok: true, debugDigest: debugDigestOf(symbols, fileMap).digest };
+  } catch (e) {
+    return { ok: false, why: `the debug digest cannot be recomputed: ${e.message}` };
+  }
+}
+
 /** Lowercase hex sha256 of a string's UTF-8. */
 export const sha256Hex = (s) => createHash('sha256').update(s, 'utf8').digest('hex');
 
@@ -151,7 +206,10 @@ export async function rederiveFromRelease(release, contract, fetchRelease) {
   }
   // A Noir artifact states its compiler version; its sources are Noir.
   const language = typeof artifact.noir_version === 'string' ? 'noir' : '';
-  return { ok: true, debugDigest: digest, language, files: out, fileDigests };
+  // The debug information the digest was computed from, as the artifact stores it: a bundle
+  // built from this release carries it (`bundleDebugDigestOf`).
+  return { ok: true, debugDigest: digest, language, files: out, fileDigests,
+    debugSymbols: { public_dispatch: dispatch.debug_symbols }, fileMap: artifact.file_map };
 }
 
 /** The npm registry URL of a release's tarball. */

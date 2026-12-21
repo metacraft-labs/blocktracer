@@ -77,7 +77,7 @@ import { pathToFileURL } from 'node:url';
 import { POSITION_LANGUAGE, POSITION_STREAM_SCHEMA } from './lib/producer-facts.mjs';
 // The binding rule for what this tool writes: bundles and positions only for a class the
 // runtime calls source level, every record carrying the runtime's binding and pin.
-import { artifactEntryOf, bindingFieldsOf, bundlesOf, resolvedFieldsOf,
+import { artifactEntryOf, bindingFieldsOf, bundlesOf, debugInfoOf, resolvedFieldsOf,
          sidecarRuntimeCommitOf, sourceFilesOf, sourceLevelOf, verifierFor }
   from './lib/frozen-bundles.mjs';
 // The executed class of each address, never the current one (Source-Resolution §4.4).
@@ -454,6 +454,8 @@ for (const dir of snapshotDirs) {
         // The TEXT, carried on the row so `--write` can emit a bundle without resolving twice.
         // Not printed by the human report and not put in `--json`: it is ~270 KB per artifact.
         files: sourceFilesOf(res, sourceLevel),
+        // And the debug information the bundle's digest is recomputed from (same reason).
+        ...debugInfoOf(res, sourceLevel),
         sourceLevel,
         ...bindingFieldsOf(res),
         shape: resolvedFieldsOf(res).shape,
@@ -599,7 +601,9 @@ for (const dir of snapshotDirs) {
 
 if (asJson) {
   console.log(JSON.stringify({ transactions, contracts, resolved,
-                               unresolved: contracts - resolved, unverifiable, rows }, null, 1));
+                               unresolved: contracts - resolved, unverifiable,
+                               // The debug information is carried for --write only.
+                               rows: rows.map(({ debugSymbols, fileMap, ...r }) => r) }, null, 1));
 } else {
   for (const r of rows) {
     if (r.note) { console.log(`  ${r.chain} ${r.txHash} ${r.address} — ${r.note}`); continue; }

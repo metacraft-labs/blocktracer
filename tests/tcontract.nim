@@ -892,10 +892,38 @@ suite "M5b — malformed trees fail conformance":
     check bp.len > 0
     var n = parseFile(bp)
     n["sources"]["src/shield.nr"]["content"] = %""
-    writeFile(bp, n.pretty & "\n")
+    # The bundle is re-published as a producer would publish it: under the id of its
+    # new bytes, with every object that named the old id naming the new one, and its
+    # trace moved to the address the new display decision derives. So the edit
+    # reaches the content rule, and not the rule that a bundle is the bytes its id
+    # names (SEC-962) or the rule that a trace is at its derived address.
+    let bytes = n.pretty & "\n"
+    let oldId = bp.splitFile.name
+    let newId = toLowerAscii($secureHash(bytes))
+    removeFile(bp)
+    writeFile(bp.parentDir / (newId & ".json"), bytes)
+    var traceDir = ""
+    for p in walkDirRec(d):
+      if p.endsWith(".json"):
+        let text = readFile(p)
+        if oldId in text:
+          writeFile(p, text.replace(oldId, newId))
+          if p.endsWith("/manifest.json") and (d / "t") in p: traceDir = p.parentDir
+    check traceDir.len > 0
+    const Moved = "no trace is published at "
+    for e in validateTree(d):
+      let at = e.find(Moved)
+      if at >= 0:
+        let target = d / e[at + Moved.len .. ^1].split(',')[0]
+        if not dirExists(target):
+          createDir(target.parentDir)
+          moveDir(traceDir, target)
+          break
     let errs = validateTree(d)
     check errs.len > 0
+    if not errs.anyIt("has empty content" in it): checkpoint(errs.join("\n"))
     check errs.anyIt("has empty content" in it)
+    check not errs.anyIt("not to its sourceBundleId" in it)
 
 suite "contract version wiring":
   test "the artifact-schema constant is in lock-step with version.nim":
@@ -1823,3 +1851,35 @@ suite "§5 hash index — keying per identifier shape":
     check identifierKindOf(hkBlock) == KindBlock
     check identifierKindOf(hkAddress) == KindAddress
     check identifierKindOf(0) == ""
+
+# ---------------------------------------------------------------------------
+# A BUNDLE IS THE BYTES ITS ID NAMES (SEC-962). A source pointer names a bundle by its
+# `sourceBundleId` and by its path; the validator hashes the bytes at the path and
+# refuses, naming the pointer, a bundle that does not hash to the id. The subject is a
+# real demo tree with one bundle altered by one byte after it was written.
+# ---------------------------------------------------------------------------
+
+suite "a source bundle's bytes hash to the id its pointer names":
+  test "CONTROL: every demo bundle hashes to its id, and the tree validates":
+    let outDir = tmp("bundle-bytes-ok")
+    discard generate(DemoConfig(outDir: outDir, seed: "bundle-bytes",
+      traceFixturePath: fixture, traceSourcesDir: sourcesDir))
+    check validateTree(outDir).len == 0
+
+  test "a bundle altered after it was written is refused, naming its pointer and id":
+    let outDir = tmp("bundle-bytes-bad")
+    discard generate(DemoConfig(outDir: outDir, seed: "bundle-bytes",
+      traceFixturePath: fixture, traceSourcesDir: sourcesDir))
+    var pointerRel, bundleRel, id = ""
+    for p in walkDirRec(outDir / "src"):
+      if p.endsWith("/current.json"):
+        let cur = parseJson(readFile(p))
+        if cur{"bundle"}.getStr.len > 0:
+          pointerRel = p.relativePath(outDir)
+          bundleRel = cur["bundle"].getStr
+          id = cur["sourceBundleId"].getStr
+          break
+    check pointerRel.len > 0
+    writeFile(outDir / bundleRel, readFile(outDir / bundleRel) & " ")
+    let errs = validateTree(outDir)
+    check errs.anyIt(pointerRel in it and ("not to its sourceBundleId " & id) in it)

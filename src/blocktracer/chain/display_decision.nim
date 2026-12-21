@@ -57,10 +57,14 @@ proc fileReader*(roots: openArray[string]): PublishedRead =
   var rs: seq[string]
   for r in roots:
     if r.len > 0: rs.add r
-  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string] =
+  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string,
+                                     data: string] =
     for r in rs:
       let p = r & "/" & rel
       if fileExists(p):
-        try: return (true, parseJson(readFile(p)), "")
-        except CatchableError as e: return (true, nil, p & ": " & e.msg)
-    (false, nil, "")
+        var data = ""
+        try:
+          data = readFile(p)
+          return (true, parseJson(data), "", data)
+        except CatchableError as e: return (true, nil, p & ": " & e.msg, data)
+    (false, nil, "", "")

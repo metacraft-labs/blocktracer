@@ -16,6 +16,7 @@
 //
 //   node tools/chain/list-withheld-served-objects.mjs --site DIR --pointer-targets DIR \
 //        --chain C --tx HASH [--tx HASH …] [--cache DIR] [--drops FILE] [--helper BIN] [--json]
+//        [--private-path-patterns FILE] [--private-path-allowlist FILE]
 //
 // --site is the tree about to be uploaded (it builds the generation that withholds the
 // transactions); --pointer-targets is the staged copy of what the origin serves now
@@ -38,11 +39,10 @@
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveHelper, liveCopyRefusals } from './check-served-trees.mjs';
+import { resolveHelper, liveCopyRefusals, helperArgs } from './check-served-trees.mjs';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
 const WITHHELD_CHECKS = new Set(['withheld-trace', 'withheld-debug-data']);
 const TX = /^0x[0-9a-fA-F]{64}$/;
 
@@ -58,6 +58,8 @@ function parseArgs(argv) {
       case '--tx': o.txs.push(take(i)); i++; break;
       case '--cache': o.cache = take(i); i++; break;
       case '--drops': o.drops = take(i); i++; break;
+      case '--private-path-patterns': o.patterns = take(i); i++; break;
+      case '--private-path-allowlist': o.allowlist = take(i); i++; break;
       case '--helper': o.helper = take(i); i++; break;
       case '--json': o.json = true; break;
       default: throw new Error(`unknown argument ${a}`);
@@ -149,10 +151,9 @@ export function main(argv = process.argv.slice(2)) {
     console.error(`list-withheld-served-objects: ${e.message}`);
     return 2;
   }
-  // The same arguments check-served-trees.mjs gives the helper, for this one chain.
-  const args = ['--site', o.site, '--cache', join(cacheDir, 'verdicts'),
-    '--drops', o.drops ?? join(HERE, 'source-display-drops.json'),
-    '--pointer-targets', o.live, '--chain', o.chain];
+  // The arguments check-served-trees.mjs gives the helper, from the one builder both use.
+  const args = helperArgs({ site: o.site, live: o.live, chains: [o.chain], cacheDir,
+    drops: o.drops, patterns: o.patterns, allowlist: o.allowlist });
   const r = spawnSync(helper, args, { encoding: 'utf8', maxBuffer: 1 << 30, stdio: ['ignore', 'pipe', 'inherit'] });
   let out = null;
   try { out = JSON.parse(r.stdout); } catch { /* reported below */ }
