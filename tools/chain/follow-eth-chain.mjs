@@ -188,7 +188,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync,
          rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { defaultPublishBin } from './lib/publish-bin.mjs';
+import { defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
 
 const HERE = 'tools/chain/follow-eth-chain.mjs';
 
@@ -542,6 +542,10 @@ export async function main() {
 
   const say = (m) => { if (!jsonOnly) console.error(`follow-eth-chain: ${m}`); };
 
+  // Before anything else runs: every tick publishes, so a missing in-repo publisher is
+  // refused now (lib/publish-bin.mjs), not after the first capture.
+  const noPublisher = publishBinRefusal(cfg.publishBin);
+  if (noPublisher) throw refuse(ConfigRefusal, noPublisher);
   if (cfg.backend === 'local' && cfg.dest.length === 0) {
     throw refuse(ConfigRefusal,
       '--dest <dir> is required for --backend local: the follower\'s destination is an '

@@ -47,13 +47,24 @@
 //
 // Test files are not covered: they build or stub the binary on purpose.
 //
+// THE MISSING DEFAULT, RUN. Each of the four drivers is run from a copy of `tools/chain`
+// under a temporary root that holds no in-repo build, with no `--publish-bin`. Each must
+// refuse at once: a non-zero exit, one line naming `--publish-bin`, and nothing written
+// (not the state directory it was given). Controls: a run given `--publish-bin`, and an
+// `ingest-range.mjs --no-publish` run, are not refused for it.
+//
 // Mutants (in memory): a forbidden flag appended to an R2 workflow's invocation, that
 // workflow's build line removed, a new unclassified flag added to the CLI, a driver's
 // default put back to a PATH lookup, a direct `aws s3 cp site/ s3://…` step, and
-// publish-r2-site.yml renamed each turn the suite red. Offline, node only.
+// publish-r2-site.yml renamed each turn the suite red. A driver copy with its
+// `publishBinRefusal` check removed runs past the missing default, and the arm above
+// turns red for each of the four. Offline, node only: the runs name a loopback endpoint
+// that refuses connections and never reach a network.
 
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -509,7 +520,53 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   ok(m7.findings.some((f) => f.startsWith(r2) && f.includes('writes to a bucket directly')) && m7.findings.some((f) => f.includes('is gone')),
     'MUTANT: a listed read turned into an object write is refused, and its stale listing is named');
 
+  // THE MISSING DEFAULT, RUN (see the header). A copy of tools/chain under a root with
+  // no `blocktracer-publish`, so `defaultPublishBin()` names a file that does not exist.
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'publish-bin-default-'));
+  try {
+    cpSync(HERE, join(root, 'tools', 'chain'), { recursive: true,
+      filter: (src) => !src.includes(`${HERE}/fixtures`) && !src.includes(`${HERE}/measurements`) });
+    const NOWHERE = 'http://127.0.0.1:9';
+    const runs = (st) => ({
+      'tools/chain/ingest-range.mjs': ['--url', NOWHERE, '--from', '1', '--to', '2', '--state', st],
+      'tools/chain/eth-ingest-range.mjs': ['--snapshot', join(root, 'no-snapshot'), '--state', st],
+      'tools/chain/follow-eth-chain.mjs': ['--url', NOWHERE, '--state', st, '--no-capture'],
+      'tools/chain/scanned-publish.mjs': ['--', '--tree', join(root, 'no-tree'), '--backend', 'local', '--dest', st],
+    });
+    const run = (rel, args) => spawnSync(process.execPath, [join(root, rel), ...args],
+      { encoding: 'utf8', timeout: 60_000, env: { ...process.env, XDG_CACHE_HOME: join(root, 'cache') } });
+    /** The refusal holds for `rel` (as it is now on disk under `root`). */
+    const refusesMissing = (rel) => {
+      const st = join(root, 'state', rel.replace(/\W/g, '_'));
+      const r = run(rel, runs(st)[rel]);
+      const lines = r.stderr.trim().split('\n');
+      return r.status !== 0 && lines.length === 1 && lines[0].includes('--publish-bin')
+        && lines[0].includes(join(root, 'blocktracer-publish')) && !existsSync(st);
+    };
+    for (const d of DRIVERS) {
+      ok(refusesMissing(d), `${d}: the in-repo build missing and no --publish-bin => one-line refusal naming --publish-bin, nothing written`);
+    }
+    const given = run('tools/chain/eth-ingest-range.mjs', ['--snapshot', join(root, 'no-snapshot'),
+      '--state', join(root, 'g'), '--publish-bin', join(root, 'some-publisher')]);
+    const unpub = run('tools/chain/ingest-range.mjs', ['--url', NOWHERE, '--state', join(root, 'u'), '--no-publish']);
+    ok(!/no publisher/.test(given.stderr) && /no snapshot/.test(given.stderr)
+       && !/no publisher/.test(unpub.stderr) && unpub.status !== 0,
+    'CONTROL: a run given --publish-bin, and an ingest-range --no-publish run, are not refused for the default');
+    // MUTANT: each driver with its publishBinRefusal check removed.
+    for (const d of DRIVERS) {
+      const p = join(root, d);
+      const orig = readFileSync(p, 'utf8');
+      const cut = orig.split('\n').filter((l) => !/publishBinRefusal\(/.test(l) && !/if \(noPublisher\)/.test(l)).join('\n');
+      assert.notEqual(cut, orig, `the mutation has a target in ${d}`);
+      writeFileSync(p, cut);
+      ok(!refusesMissing(d), `MUTANT: ${d} without its publishBinRefusal check runs past the missing default`);
+      writeFileSync(p, orig);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
   console.log(`\nassertion count: ${n}`);
-  assert.equal(n, 3 + 2 + 1 + Object.keys(FORBIDDEN).length + 2 + DRIVERS.length + 3);
+  assert.equal(n, 3 + 2 + 1 + Object.keys(FORBIDDEN).length + 2 + DRIVERS.length + 3 + DRIVERS.length * 2 + 1);
   console.log('PASS');
 }

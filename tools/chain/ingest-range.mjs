@@ -147,7 +147,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdir
          linkSync, copyFileSync } from 'node:fs';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { scannedPublishArgv } from './scanned-publish.mjs';
-import { defaultPublishBin } from './lib/publish-bin.mjs';
+import { defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
   publishableProvenance } from './lib/node-trust.mjs';
@@ -237,6 +237,9 @@ const noPublish = flag('no-publish');
 const noMerge = flag('no-merge');
 const refetch = flag('refetch');
 const jsonOnly = flag('json');
+// Before anything else runs: a missing in-repo publisher is refused now, not after the
+// fetch, the replay and the ingest (lib/publish-bin.mjs).
+{ const why = publishBinRefusal(publishBin, { publishes: !noPublish }); if (why) die(why); }
 
 // ── HISTORIC REPLAY ─────────────────────────────────────────────────────────
 //

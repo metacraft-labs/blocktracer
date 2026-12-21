@@ -200,7 +200,7 @@ import { spawnSync } from 'node:child_process';
 import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
 import { scannedPublishArgv } from './scanned-publish.mjs';
-import { defaultPublishBin } from './lib/publish-bin.mjs';
+import { defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
 
 const HERE = 'tools/chain/eth-ingest-range.mjs';
 
@@ -298,6 +298,9 @@ export function main() {
   const jsonOnly = flag('json');
   const writer = arg('writer', HERE);
 
+  // Before anything else runs: a missing in-repo publisher (lib/publish-bin.mjs).
+  const noPublisher = publishBinRefusal(publishBin, { publishes: !noPublish });
+  if (noPublisher) throw refuse(ConfigRefusal, noPublisher);
   if (!snapshotArg) {
     throw refuse(ConfigRefusal,
       '--snapshot <dir> is required: a `blocktracer/chain-snapshot@2` tree that '
