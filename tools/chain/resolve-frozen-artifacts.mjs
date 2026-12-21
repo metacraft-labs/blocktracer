@@ -83,7 +83,7 @@ import { artifactEntryOf, bindingFieldsOf, bundlesOf, debugInfoOf, resolvedField
 // The executed class of each address, never the current one (Source-Resolution §4.4).
 import { executedClassIdFor, classAnswerIsTheClass, executedClassDoubt } from './lib/executed-class.mjs';
 import { runtimeCommitAt } from './lib/runtime-commit.mjs';
-import { recomputeClasses, unitRecomputer, RecomputeFailed } from './lib/recompute-client.mjs';
+import { recomputeClasses, socketRecomputer, RecomputeFailed } from './lib/recompute-client.mjs';
 
 const argv = process.argv.slice(2);
 // --endpoint <chain>=<url>, repeatable: the node to re-ask for each chain (§4.9: a snapshot no
@@ -117,20 +117,21 @@ const asJson = argv.includes('--json');
 const asWrite = argv.includes('--write');
 const die = (m) => { console.error(`resolve-frozen-artifacts: ${m}`); process.exit(2); };
 
-// --recompute-unit <name.service> --recompute-dir <dir>: THE CLASS RECOMPUTATION, for a class the
-// node no longer serves (Source-Resolution §4.4, "where the class comes from"). The class is asked
-// of the oneshot unit that runs the runtime's release recomputer with fixed arguments
-// (`lib/recompute-client.mjs`); this process never starts it itself. Both or neither: without
-// them a class the node does not serve stays unanswered, as before, and its transaction is written
-// `artifacts: null`.
-const recomputeUnit = arg('recompute-unit');
-const recomputeDir = arg('recompute-dir');
-if ((recomputeUnit === undefined) !== (recomputeDir === undefined)) {
-  die('--recompute-unit and --recompute-dir go together: the unit reads its requests from, and '
-    + 'writes its answers to, that directory');
+// --recompute-socket <path>: THE CLASS RECOMPUTATION, for a class the node no longer serves
+// (Source-Resolution §4.4, "where the class comes from"). The class is asked of the recomputation
+// unit over its socket (`lib/recompute-client.mjs`, `socketRecomputer`); the unit runs the
+// runtime's release recomputer with fixed arguments, and this process never starts it itself.
+// Without the option a class the node does not serve stays unanswered, as before, and its
+// transaction is written `artifacts: null`: until a host runs the unit, such a class is withheld.
+for (const retired of ['recompute-unit', 'recompute-dir']) {
+  if (argv.includes(`--${retired}`)) {
+    die(`--${retired} is retired: the recomputation unit is reached over its socket, `
+      + '--recompute-socket <path>, and no file is shared with it');
+  }
 }
-const recomputer = recomputeUnit === undefined ? null
-  : unitRecomputer({ unit: recomputeUnit, dir: recomputeDir });
+const recomputeSocket = arg('recompute-socket');
+const recomputer = recomputeSocket === undefined ? null
+  : socketRecomputer({ socketPath: recomputeSocket });
 /** executed class id -> the unit's answer, so each class is recomputed once per run. */
 const recomputed = new Map();
 async function recomputedClass(classId) {

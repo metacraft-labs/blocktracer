@@ -24,16 +24,33 @@
 // answer lines other than the number of requests, as failure"). Exit 3 is "no recomputer", which
 // is not "no artifact matches", and is refused with the tool's own reason.
 //
-// HOW THE UNIT IS REACHED. In production a caller (resolve-frozen-artifacts, for a class the node no
-// longer serves) never starts node itself: it writes the batch
-// to `<dir>/requests.jsonl`, starts the oneshot unit, which reads that file as its stdin and writes
-// `<dir>/answers.jsonl` as its stdout, and reads the tool's exit status from the unit
-// (`unitRecomputer`). The directory is one per unit and shared by every caller, so a caller holds
-// `flock(1)` on `<dir>/lock` from writing its batch to reading its answers. Tests run the same fixed command directly on a built release
-// (`commandRecomputerForTests`); nothing outside the selftest may call that.
-import { spawn as spawnAsync, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+// HOW THE UNIT IS REACHED: A UNIX SOCKET, AND NOTHING ELSE SHARED. In production a caller
+// (resolve-frozen-artifacts, for a class the node no longer serves) never starts node itself and
+// holds no right over any systemd unit: it CONNECTS to the unit's socket (`socketRecomputer`). The
+// socket is systemd's (`Accept=yes`), mode 0660 for the ingest group, so connecting is the only
+// privilege the caller has, and every connection gets its own sandboxed instance of the unit. No
+// file is shared between the caller and anything privileged, so there is no path a caller could
+// redirect with a link.
+//
+// THE WIRE PROTOCOL (version 1), one connection per batch:
+//   caller -> unit   `#blocktracer-recompute-request/1 nonce=<64 hex>\n`, then the batch (the
+//                    tool's stdin, one JSON request per line), then end of stream (a half-close).
+//   unit -> caller   the tool's stdout, byte for byte, then exactly one line
+//                    `#blocktracer-recompute-status/1 nonce=<the same> exit=<n> bytes=<n> sha256=<64 hex>\n`
+//                    and end of stream.
+// The unit's fixed wrapper reads the header line itself and hands the tool only what follows, so
+// the tool never sees the nonce; after the tool exits, the wrapper writes the status line: the
+// tool's exit status, and the byte count and sha256 of exactly the bytes before it. The tool's own
+// output contract is unchanged. A status line is accepted only as the LAST line, only with this
+// connection's nonce, and only when the count and the hash match what came before it, so neither
+// a line the tool printed nor a reply cut short can pass as the unit's account.
+//
+// Tests run the same fixed command directly on a built release (`commandRecomputerForTests`);
+// nothing outside the selftest may call that.
+import { spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { createConnection } from 'node:net';
+import { isAbsolute, join } from 'node:path';
 
 export const RECOMPUTED_CLASS_FORMAT = 'aztec-avm-runtime/recomputed-class@1';
 /** The tool's own bounds on one batch (`recompute_executed_classes.mjs`); larger sets are split. */
@@ -41,11 +58,10 @@ export const MAX_REQUESTS = 256;
 export const MAX_LINE_BYTES = 512;
 /** The script inside the release output, relative to it. */
 export const RECOMPUTE_TOOL = 'replay/tools/recompute_executed_classes.mjs';
-/** The files the unit reads as its stdin and writes as its stdout, inside its directory. */
-export const REQUESTS_FILE = 'requests.jsonl';
-export const ANSWERS_FILE = 'answers.jsonl';
-/** The lock every caller holds, inside the unit's directory, from writing a batch to reading its answers. */
-export const LOCK_FILE = 'lock';
+/** The wire protocol's two framing lines (see the header). */
+export const REQUEST_HEADER = '#blocktracer-recompute-request/1';
+export const STATUS_PREFIX = '#blocktracer-recompute-status/1';
+const STATUS_LINE = /^#blocktracer-recompute-status\/1 nonce=([0-9a-f]{64}) exit=(\d{1,3}) bytes=(\d{1,12}) sha256=([0-9a-f]{64})$/;
 
 const FIELD = /^0x[0-9a-f]{64}$/;
 const SRI = /^sha256-[A-Za-z0-9+/]+=*$/;
@@ -153,79 +169,82 @@ export async function recomputeClasses(ids, runner) {
 }
 
 /**
- * Hold an exclusive `flock(1)` on `lockPath` until the returned `release` is called: a child
- * `flock` takes the lock and then waits on its stdin, so the lock goes when we release it or when
- * this process dies, never later. Waits at most `waitSeconds`, then rejects with RecomputeFailed.
+ * The status line of one reply, checked against what came before it: `{ status, body }`, or a
+ * RecomputeFailed naming the first thing that does not hold. `reply` is the whole reply (a Buffer).
  */
-export function holdLock(lockPath, { flock = 'flock', waitSeconds = 900, spawn = spawnAsync } = {}) {
-  return new Promise((resolve, reject) => {
-    // The path is flock's own argument, never part of the fixed shell text.
-    const child = spawn(flock, ['--exclusive', '--wait', String(waitSeconds), lockPath,
-      'sh', '-c', 'echo locked; exec cat >/dev/null'], { stdio: ['pipe', 'pipe', 'pipe'] });
-    let out = '', err = '', held = false;
-    const release = () => new Promise((done) => {
-      if (child.exitCode !== null || child.signalCode !== null) return done();
-      child.once('close', () => done());
-      child.stdin.end();
-    });
-    child.stdout.on('data', (d) => {
-      out += d;
-      if (!held && out.startsWith('locked\n')) { held = true; resolve(release); }
-    });
-    child.stderr.on('data', (d) => { err += d; });
-    child.on('error', (e) => { if (!held) reject(new RecomputeFailed(`${flock} ${lockPath}: ${e.message}`)); });
-    child.on('close', (code) => {
-      if (!held) reject(new RecomputeFailed(`${flock} did not take ${lockPath} (exit ${code}): ${err.trim()}`));
-    });
-  });
+export function readReply(reply, nonce) {
+  if (reply.length === 0 || reply[reply.length - 1] !== 0x0a) {
+    throw new RecomputeFailed('the recomputation unit\'s reply has no status line (it does not end in a line)');
+  }
+  const start = reply.lastIndexOf(0x0a, reply.length - 2) + 1;
+  const line = reply.subarray(start, reply.length - 1).toString('latin1');
+  const body = reply.subarray(0, start);
+  const m = STATUS_LINE.exec(line);
+  if (m === null) {
+    throw new RecomputeFailed(`the recomputation unit's reply has no status line: its last line is not a status line `
+      + `(${JSON.stringify(line.slice(0, 80))}), so whatever came after the status is not accepted either`);
+  }
+  const status = { nonce: m[1], exit: Number(m[2]), bytes: Number(m[3]), sha256: m[4] };
+  if (status.nonce !== nonce) {
+    throw new RecomputeFailed('the recomputation unit\'s status line names another nonce than this connection\'s: '
+      + 'it is not the unit\'s account of this batch');
+  }
+  if (status.bytes !== body.length) {
+    throw new RecomputeFailed(`the status line counts ${status.bytes} bytes before it, the reply has ${body.length}`);
+  }
+  const digest = createHash('sha256').update(body).digest('hex');
+  if (status.sha256 !== digest) {
+    throw new RecomputeFailed('the status line\'s sha256 is not that of the bytes before it');
+  }
+  return { status: status.exit, body };
 }
 
 /**
- * The production runner: the oneshot `unit`, whose stdin is `<dir>/requests.jsonl` and whose
- * stdout is `<dir>/answers.jsonl`. Under the directory's lock (`holdLock`, so two callers never
- * share the two files), the batch is written, any previous answers removed (so a unit that never
- * ran cannot be read as one that answered), the unit started (`systemctl start` returns when a
- * oneshot has finished), and the tool's own exit status read back from the unit.
- *
- * A `systemctl start` that fails is a failure IN ITS OWN RIGHT, whatever the unit then reports:
- * when the unit fails before it executes the tool, `ExecMainStatus` is still the PREVIOUS run's,
- * so reading it would misreport a stale exit status (a stale 3 as "no recomputer") as this run's.
- * The tool's own refusals end the unit non-zero too, so every one of them is refused here, naming
- * the status the unit reports only as what it reports.
+ * The production runner: one connection to the unit's socket per batch (see the wire protocol in
+ * the header). Resolves to `{status, stdout, stderr}` as `readAnswers` takes it; rejects with
+ * RecomputeFailed when the socket cannot be reached, the unit does not answer within
+ * `timeoutSeconds`, the reply is longer than `maxBytes`, or its status line does not hold.
  */
-export function unitRecomputer({ unit, dir, systemctl = 'systemctl', spawn = spawnSync,
-                                 flock = 'flock', lockWaitSeconds = 900, lock = holdLock }) {
-  if (!/^[A-Za-z0-9:_.@-]+\.service$/.test(unit ?? '')) {
-    throw new RecomputeFailed(`${JSON.stringify(unit)} is not a service unit name`);
+export function socketRecomputer({ socketPath, timeoutSeconds = 900, maxBytes = 256 << 20,
+                                   connect = createConnection }) {
+  if (typeof socketPath !== 'string' || !isAbsolute(socketPath)) {
+    throw new RecomputeFailed(`${JSON.stringify(socketPath)} is not an absolute socket path`);
   }
-  return async (text) => {
-    const release = await lock(join(dir, LOCK_FILE), { flock, waitSeconds: lockWaitSeconds });
-    try {
-      const answers = join(dir, ANSWERS_FILE);
-      rmSync(answers, { force: true });
-      writeFileSync(join(dir, REQUESTS_FILE), text);
-      const started = spawn(systemctl, ['start', unit], { encoding: 'utf8' });
-      if (started.error) throw new RecomputeFailed(`${systemctl} start ${unit}: ${started.error.message}`);
-      const shown = spawn(systemctl, ['show', '--property=ExecMainStatus', '--value', unit], { encoding: 'utf8' });
-      const reported = String(shown.stdout ?? '').trim();
-      if (started.status !== 0) {
-        // What this run's tool wrote, if anything (the previous answers were removed above), is
-        // quoted only so the refusal says why; it is never read as an answer.
-        const said = existsSync(answers) ? readFileSync(answers, 'utf8').split('\n')[0].slice(0, MAX_LINE_BYTES) : '';
-        throw new RecomputeFailed(`${systemctl} start ${unit} exited ${started.status ?? '(no status)'}`
-          + ` (the unit reports ExecMainStatus ${reported || '(none)'}, which may be a previous run's):`
-          + ` ${String(started.stderr ?? '').trim()}${said ? ` — the tool wrote: ${said}` : ''}`);
+  return (text) => new Promise((resolve, reject) => {
+    const nonce = randomBytes(32).toString('hex');
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const fail = (message) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      reject(new RecomputeFailed(message));
+    };
+    const sock = connect({ path: socketPath });
+    const timer = setTimeout(() => fail(`the recomputation unit at ${socketPath} did not answer within `
+      + `${timeoutSeconds} s`), timeoutSeconds * 1000);
+    sock.on('error', (e) => fail(`cannot reach the recomputation unit at ${socketPath}: ${e.code ?? e.message}`));
+    sock.on('data', (d) => {
+      size += d.length;
+      if (size > maxBytes) return fail(`the recomputation unit answered more than ${maxBytes} bytes`);
+      chunks.push(d);
+    });
+    sock.on('end', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        const { status, body } = readReply(Buffer.concat(chunks), nonce);
+        resolve({ status, stdout: body.toString('utf8'), stderr: '' });
+      } catch (e) {
+        reject(e);
       }
-      const status = Number.parseInt(reported, 10);
-      if (shown.status !== 0 || !Number.isInteger(status)) {
-        throw new RecomputeFailed(`${systemctl} show ${unit} gave no exit status`);
-      }
-      return { status, stdout: existsSync(answers) ? readFileSync(answers, 'utf8') : '',
-               stderr: String(started.stderr ?? '') };
-    } finally {
-      await release();
-    }
-  };
+    });
+    // The header, then the batch, then a half-close: the tool reads its stdin to the end.
+    sock.end(`${REQUEST_HEADER} nonce=${nonce}\n${text}`);
+  });
 }
 
 /**

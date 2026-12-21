@@ -40,8 +40,8 @@ import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericT
          DEFAULT_BLOCK_BUDGET_S }
   from './lib/replay.mjs';
 import { REDECIDABLE } from './lib/redecided-set.mjs';
-import { requestBatches, readAnswers, unitRecomputer, RecomputeFailed, RECOMPUTED_CLASS_FORMAT,
-         MAX_REQUESTS, REQUESTS_FILE, ANSWERS_FILE, LOCK_FILE } from './lib/recompute-client.mjs';
+import { requestBatches, readAnswers, socketRecomputer, RecomputeFailed, RECOMPUTED_CLASS_FORMAT,
+         MAX_REQUESTS } from './lib/recompute-client.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -1496,77 +1496,107 @@ async function main() {
        && failsWith(() => readAnswers([A], { status: 0, stdout: out(noInstall) }), /no read-only store install/)
        && failsWith(() => readAnswers([A], { status: 0, stdout: out(homeInstall) }), /no read-only store install/)
        && failsWith(() => readAnswers([A], { status: 0, stdout: out(bare) }), /without a reason/));
-    // THE UNIT RUNNER, with `systemctl` stood in for by a function: what it writes, what it
-    // starts, and that a unit that wrote nothing cannot be read as the previous run's answers.
-    const udir = await mkdtemp(join(tmpdir(), 'recompute-unit-'));
-    const calls = [];
-    const fakeSystemctl = (writes, status) => (cmd, argv) => {
-      calls.push(argv.join(' '));
-      if (argv[0] === 'start' && writes !== null) writeFileSync_(join(udir, ANSWERS_FILE), writes);
-      return argv[0] === 'show' ? { status: 0, stdout: `${status}\n` } : { status: status === 0 ? 0 : 1, stderr: '' };
+    // THE SOCKET RUNNER, against a stand-in for the unit's wrapper on a REAL Unix socket. Why a
+    // stand-in: the wrapper is systemd's socket-activated unit, which only a VM can run; the
+    // deployment's own VM test drives this same client against the real one. The stand-in speaks the wire protocol exactly: it reads the request header line, then
+    // the batch to EOF, and answers with the batch's answers and the framed status line. Each
+    // `mode` breaks one part of that, and the client must refuse every break.
+    const net = await import('node:net');
+    const { createHash } = await import('node:crypto');
+    const sdir = await mkdtemp(join(tmpdir(), 'recompute-socket-'));
+    const sha = (b) => createHash('sha256').update(b).digest('hex');
+    const seen = [];
+    const standIn = (mode, answers) => {
+      const path = join(sdir, `${mode}.sock`);
+      // Half-open, as the unit's socket is: the caller's half-close ends the batch, not the reply.
+      const conns = new Set();
+      const server = net.createServer({ allowHalfOpen: true }, (c) => {
+        conns.add(c);
+        c.on('close', () => conns.delete(c));
+        const chunks = [];
+        c.on('data', (d) => chunks.push(d));
+        c.on('end', () => {
+          const got = Buffer.concat(chunks);
+          const nl = got.indexOf(10);
+          const header = got.subarray(0, nl).toString('latin1');
+          const batch = got.subarray(nl + 1).toString('utf8');
+          seen.push({ mode, header, batch });
+          const nonce = (/^#blocktracer-recompute-request\/1 nonce=([0-9a-f]{64})$/.exec(header) ?? [])[1];
+          const body = Buffer.from(answers, 'utf8');
+          const exit = mode === 'exit3' ? 3 : mode === 'exit2' ? 2 : 0;
+          const status = (n, b, h) => `#blocktracer-recompute-status/1 nonce=${n} exit=${exit} bytes=${b} sha256=${h}\n`;
+          if (mode === 'slow') return;                       // never answers
+          if (mode === 'noStatus') return c.end(body);
+          if (mode === 'wrongNonce') return c.end(Buffer.concat([body, Buffer.from(status('0'.repeat(64), body.length, sha(body)))]));
+          if (mode === 'wrongBytes') return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length + 1, sha(body)))]));
+          if (mode === 'wrongSha') return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length, '0'.repeat(64)))]));
+          if (mode === 'trailing') return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length, sha(body))), Buffer.from('{}\n')]));
+          // The tool's own output ends in a status line it made up (it never saw the nonce), and the
+          // wrapper died before its own: the forged line must not be read as the status.
+          if (mode === 'forged') {
+            const fake = Buffer.from(status('f'.repeat(64), body.length, sha(body)));
+            return c.end(Buffer.concat([body, fake]));
+          }
+          if (mode === 'huge') return c.end(Buffer.alloc(4096, 0x41));
+          return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length, sha(body)))]));
+        });
+      });
+      // close() also ends the connections it left open (the `slow` one never answers).
+      const close = () => new Promise((r) => { for (const c of conns) c.destroy(); server.close(r); });
+      return new Promise((res) => server.listen(path, () => res({ path, close })));
     };
-    const { writeFileSync: writeFileSync_ } = await import('node:fs');
-    const run1 = await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(out(good(A)), 0) })(out({ executedClassId: A }));
-    const requestsWritten = _rfs(join(udir, REQUESTS_FILE), 'utf8');
-    const read1 = readAnswers([A], run1);
-    ck('the unit runner writes the batch as the unit\'s requests file, starts the unit, reads its '
-       + 'exit status from the unit and its answers from the answers file',
-       requestsWritten === out({ executedClassId: A }) && read1.get(A).contractClass.id === A
-       && calls.join(';') === 'start bt-recompute.service;show --property=ExecMainStatus --value bt-recompute.service');
-    const run2 = await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
-    // A START THAT FAILS IS A FAILURE, whatever the unit reports: a unit that failed before it ran
-    // the tool still shows the PREVIOUS run's ExecMainStatus, here a stale 0 and a stale 3.
-    const failedStart = (stale) => (cmd, argv) => {
-      calls.push(argv.join(' '));
-      return argv[0] === 'show' ? { status: 0, stdout: `${stale}\n` } : { status: 1, stderr: 'Job failed' };
+    const tryRun = async (opts, text) => {
+      try { return { r: await socketRecomputer(opts)(text) }; } catch (e) { return { e }; }
     };
-    const staleRefusals = [];
-    for (const stale of [0, 3]) {
-      writeFileSync_(join(udir, ANSWERS_FILE), out(good(A)));
-      try {
-        await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: failedStart(stale) })(out({ executedClassId: A }));
-        staleRefusals.push('accepted');
-      } catch (e) { staleRefusals.push(e instanceof RecomputeFailed ? e.message : `threw ${e}`); }
+    const okSrv = await standIn('good', out(good(A)));
+    const run1 = await socketRecomputer({ socketPath: okSrv.path })(out({ executedClassId: A }));
+    const s1 = seen.at(-1);
+    ck('the socket runner sends a request header with a fresh 32-byte nonce, then the batch, and '
+       + 'reads the answers back under a status line that names that nonce',
+       /^#blocktracer-recompute-request\/1 nonce=[0-9a-f]{64}$/.test(s1.header)
+       && s1.batch === out({ executedClassId: A }) && run1.status === 0
+       && readAnswers([A], run1).get(A).contractClass.id === A);
+    await socketRecomputer({ socketPath: okSrv.path })(out({ executedClassId: A }));
+    ck('…and the nonce is fresh for every connection', seen.at(-1).header !== s1.header);
+    await okSrv.close();
+    const refusedBy = {};
+    for (const mode of ['noStatus', 'wrongNonce', 'wrongBytes', 'wrongSha', 'trailing', 'forged']) {
+      const srv = await standIn(mode, out(good(A)));
+      const { r, e } = await tryRun({ socketPath: srv.path }, out({ executedClassId: A }));
+      refusedBy[mode] = r === undefined && e instanceof RecomputeFailed ? e.message : `accepted ${JSON.stringify(r)}`;
+      await srv.close();
     }
-    ck('…a `systemctl start` that fails is refused in its own right: neither a stale ExecMainStatus 0 '
-       + 'with a previous run\'s answers, nor a stale 3, is read as this run\'s',
-       staleRefusals.length === 2 && staleRefusals.every((m) => /start bt-recompute\.service exited 1/.test(m)
-         && /may be a previous run's/.test(m) && !/the tool wrote/.test(m)));
-    // ONE CALLER AT A TIME: while another holds the directory's lock, a caller writes nothing and
-    // starts nothing; once it is released, the caller runs. The holder is a real flock(1).
-    const lockCalls = [];
-    const holder = spawn('flock', ['--exclusive', join(udir, LOCK_FILE), 'sh', '-c', 'echo held; exec cat >/dev/null'],
-      { stdio: ['pipe', 'pipe', 'inherit'] });
-    await new Promise((res) => holder.stdout.once('data', res));
-    writeFileSync_(join(udir, REQUESTS_FILE), 'held\n');
-    const waiting = unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: (cmd, argv) => {
-      lockCalls.push(argv[0]);
-      if (argv[0] === 'start') writeFileSync_(join(udir, ANSWERS_FILE), out(good(A)));
-      return argv[0] === 'show' ? { status: 0, stdout: '0\n' } : { status: 0, stderr: '' };
-    } })(out({ executedClassId: A }));
-    await new Promise((res) => setTimeout(res, 400));
-    const whileHeld = { calls: lockCalls.length, requests: _rfs(join(udir, REQUESTS_FILE), 'utf8') };
-    holder.stdin.end();
-    const afterRelease = await waiting;
-    let timedOut = '';
-    const holder2 = spawn('flock', ['--exclusive', join(udir, LOCK_FILE), 'sh', '-c', 'echo held; exec cat >/dev/null'],
-      { stdio: ['pipe', 'pipe', 'inherit'] });
-    await new Promise((res) => holder2.stdout.once('data', res));
-    try {
-      await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, lockWaitSeconds: 1,
-        spawn: () => { lockCalls.push('unexpected'); return { status: 0, stdout: '0\n' }; } })(out({ executedClassId: A }));
-    } catch (e) { timedOut = e instanceof RecomputeFailed ? e.message : ''; }
-    holder2.stdin.end();
-    ck('…two callers never share the unit\'s files: while another holds the directory\'s lock a caller '
-       + 'writes no batch and starts nothing, runs once it is released, and one that cannot take the lock '
-       + 'in time is refused without starting the unit',
-       whileHeld.calls === 0 && whileHeld.requests === 'held\n'
-       && lockCalls.join(',') === 'start,show' && readAnswers([A], afterRelease).get(A).contractClass.id === A
-       && /did not take .*lock/.test(timedOut));
-    ck('…a unit that wrote no answers is read as answering nothing, never as the previous run\'s '
-       + 'answers, and a name that is not a service unit is refused',
-       run2.stdout === '' && failsWith(() => readAnswers([A], run2), /0 line\(s\) for 1/)
-       && failsWith(() => unitRecomputer({ unit: 'x; rm -rf /', dir: udir }), /not a service unit/));
+    ck('…a reply with no status line, another connection\'s nonce, a wrong byte count or hash, '
+       + 'anything after the status, or a status line the tool forged is refused as a whole',
+       /no status line|not a status line/.test(refusedBy.noStatus)
+       && /nonce/.test(refusedBy.wrongNonce) && /bytes/.test(refusedBy.wrongBytes)
+       && /sha256/.test(refusedBy.wrongSha) && /not a status line|after the status/.test(refusedBy.trailing)
+       && /nonce/.test(refusedBy.forged));
+    const exit3 = await standIn('exit3', `${JSON.stringify({ ok: false, unavailable: 'none here' })}\n`);
+    const r3 = await socketRecomputer({ socketPath: exit3.path })(out({ executedClassId: A }));
+    await exit3.close();
+    const exit2 = await standIn('exit2', '');
+    const r2 = await socketRecomputer({ socketPath: exit2.path })(out({ executedClassId: A }));
+    await exit2.close();
+    ck('…the tool\'s own exit status travels in the status line: 3 is refused as "no recomputer" '
+       + 'with its reason, 2 as an exit other than 0',
+       r3.status === 3 && failsWith(() => readAnswers([A], r3), /no recomputer: none here/)
+       && r2.status === 2 && failsWith(() => readAnswers([A], r2), /exited 2/));
+    const slow = await standIn('slow', '');
+    const t0 = Date.now();
+    const { e: slowE } = await tryRun({ socketPath: slow.path, timeoutSeconds: 1 }, out({ executedClassId: A }));
+    await slow.close();
+    const huge = await standIn('huge', '');
+    const { e: hugeE } = await tryRun({ socketPath: huge.path, maxBytes: 1024 }, out({ executedClassId: A }));
+    await huge.close();
+    const { e: noSock } = await tryRun({ socketPath: join(sdir, 'absent.sock') }, out({ executedClassId: A }));
+    ck('…a unit that does not answer in time, one that answers more than the bound, and a socket '
+       + 'that is not there are each refused',
+       slowE instanceof RecomputeFailed && /did not answer within 1 s/.test(slowE.message) && Date.now() - t0 < 5000
+       && hugeE instanceof RecomputeFailed && /more than 1024 bytes/.test(hugeE.message)
+       && noSock instanceof RecomputeFailed && /cannot reach/.test(noSock.message));
+    ck('…and a socket path that is not absolute is refused before connecting',
+       failsWith(() => socketRecomputer({ socketPath: 'relative.sock' }), /absolute/));
     // ONLY THE DEFINITION AND THE REAL CHECK NAME THE DIRECT RUNNER: production asks the unit.
     const codeLines = (p) => _rfs(new URL(p, import.meta.url), 'utf8').split('\n')
       .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l));
@@ -1576,15 +1606,15 @@ async function main() {
         && codeLines(`../../${p}`).some((l) => l.includes('commandRecomputerForTests')));
     ck('the direct command is named in code by its definition and the real check alone',
        JSON.stringify(named.sort()) === JSON.stringify(['tools/chain/lib/recompute-client.mjs', 'tools/chain/recompute-client-real.mjs']));
-    // THE RESOLVER reaches the recomputation only through the unit runner, and refuses half of
-    // the unit's two options.
+    // THE RESOLVER reaches the recomputation only through the socket runner, and the retired
+    // file-based options are refused by name rather than silently ignored.
     const resolverSrc = codeLines('./resolve-frozen-artifacts.mjs').join('\n');
-    const half = spawnSync(process.execPath, [fileURLToPath(new URL('./resolve-frozen-artifacts.mjs', import.meta.url)),
+    const retired = spawnSync(process.execPath, [fileURLToPath(new URL('./resolve-frozen-artifacts.mjs', import.meta.url)),
       '--recompute-unit', 'bt-recompute.service'], { encoding: 'utf8' });
-    ck('the resolver reaches the recomputation only through the unit runner, and --recompute-unit '
-       + 'without --recompute-dir is refused',
-       /unitRecomputer\(/.test(resolverSrc) && !/commandRecomputerForTests/.test(resolverSrc)
-       && half.status === 2 && /go together/.test(half.stderr));
+    ck('the resolver reaches the recomputation only through the socket runner, and the retired '
+       + '--recompute-unit is refused naming --recompute-socket',
+       /socketRecomputer\(/.test(resolverSrc) && !/commandRecomputerForTests|unitRecomputer/.test(resolverSrc)
+       && retired.status === 2 && /--recompute-socket/.test(retired.stderr));
     // MUTATIONS of the client, each a copy with one check removed: each must accept what the
     // real one refuses.
     const clientSrc = _rfs(new URL('./lib/recompute-client.mjs', import.meta.url), 'utf8');
@@ -1609,44 +1639,27 @@ async function main() {
     bite('mutation: without the install check a recomputation on no read-only install is read',
        m3 !== null && accepts(m3.m, [A], { status: 0, stdout: out(homeInstall) }));
     await m3?.done();
-    const m4 = await mutantOf('      rmSync(answers, { force: true });\n', '');
-    let staleRead = false;
-    if (m4 !== null) {
-      await rm(join(udir, ANSWERS_FILE), { force: true });
-      const r = await m4.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
-      writeFileSync_(join(udir, ANSWERS_FILE), out(good(A)));
-      const r2 = await m4.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
-      staleRead = r.stdout === '' && accepts(m4.m, [A], r2);
-      await m4.done();
-    }
-    bite('mutation: without removing the previous answers a unit that wrote nothing is read as answering',
-       staleRead);
-    const m5 = await mutantOf('      if (started.status !== 0) {', '      if (false) {');
-    let staleThree = false;
-    if (m5 !== null) {
-      const r = await m5.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: failedStart(3) })(out({ executedClassId: A }));
-      staleThree = r.status === 3;
-      await m5.done();
-    }
-    bite('mutation: without the start check a failed start is read as the stale exit status 3', staleThree);
-    const m6 = await mutantOf('    const release = await lock(join(dir, LOCK_FILE), { flock, waitSeconds: lockWaitSeconds });',
-      '    const release = async () => {};');
-    let ranWhileHeld = false;
-    if (m6 !== null) {
-      const h = spawn('flock', ['--exclusive', join(udir, LOCK_FILE), 'sh', '-c', 'echo held; exec cat >/dev/null'],
-        { stdio: ['pipe', 'pipe', 'inherit'] });
-      await new Promise((res) => h.stdout.once('data', res));
-      let n = 0;
-      await m6.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, lockWaitSeconds: 1,
-        spawn: (cmd, argv) => { n += 1; return argv[0] === 'show' ? { status: 0, stdout: '0\n' } : { status: 0 }; } })(out({ executedClassId: A }));
-      h.stdin.end();
-      ranWhileHeld = n > 0;
-      await m6.done();
-    }
-    bite('mutation: without the lock a caller starts the unit while another holds it', ranWhileHeld);
-    await rm(udir, { recursive: true, force: true });
+    // The socket runner's three checks of the status line, each removed in turn.
+    const socketAccepts = async (m, mode) => {
+      const srv = await standIn(mode, out(good(A)));
+      try { await m.socketRecomputer({ socketPath: srv.path })(out({ executedClassId: A })); return true; }
+      catch { return false; } finally { await srv.close(); }
+    };
+    const m4 = await mutantOf('  if (status.nonce !== nonce) {', '  if (false) {');
+    bite('mutation: without the nonce check a status line the tool forged is read',
+       m4 !== null && await socketAccepts(m4.m, 'forged'));
+    await m4?.done();
+    const m5 = await mutantOf('  if (status.bytes !== body.length) {', '  if (false) {');
+    bite('mutation: without the byte count a status line over other bytes is read',
+       m5 !== null && await socketAccepts(m5.m, 'wrongBytes'));
+    await m5?.done();
+    const m6 = await mutantOf('  if (status.sha256 !== digest) {', '  if (false) {');
+    bite('mutation: without the hash a status line over other content is read',
+       m6 !== null && await socketAccepts(m6.m, 'wrongSha'));
+    await m6?.done();
+    await rm(sdir, { recursive: true, force: true });
   }
-  expectCount(204);
+  expectCount(206);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;
@@ -1655,6 +1668,10 @@ async function main() {
   return 0;
 }
 
+// A RUN THAT NEVER REACHES ITS VERDICT FAILS. If main() never settles (an awaited promise nothing
+// will settle), Node exits when its event loop is empty, with code 0 and no verdict printed, and a
+// caller would read that as a pass. This default stands until main() returns its own code.
+process.exitCode = 3;
 main().then((c) => process.exit(c)).catch((e) => {
   console.error(`replay-selftest: ${e.stack ?? e.message}`);
   process.exit(2);
