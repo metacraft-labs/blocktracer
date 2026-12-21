@@ -1777,6 +1777,28 @@ async function main() {
        [noPath, flagged, eq, twice].every((r) => r.status === 2 && /--recompute-socket/.test(r.stderr))
        && /needs a socket path/.test(noPath.stderr) && /needs a socket path/.test(flagged.stderr)
        && /`=`/.test(eq.stderr) && /more than once/.test(twice.stderr));
+    // THE TEST-ONLY INPUTS ARE UNREACHABLE IN PRODUCTION. `trustedUid` and `lstat` loosen the
+    // path check for the selftest; nothing a caller of the resolver controls (its arguments, its
+    // environment) may reach them. Checked over the code, comments removed: the resolver is the one
+    // production caller and passes `socketPath` alone; no other code than the client and this
+    // selftest names `trustedUid`; and the client reads neither the environment nor argv.
+    const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+    const codeOf = (text) => text.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    const unreachable = (resolverCode, clientCode, namers) =>
+      [...resolverCode.matchAll(/socketRecomputer\(([^)]*)\)/g)].map((m) => m[1].trim()).join('|') === '{ socketPath: recomputeSocket }'
+      && !/trustedUid|lstat/.test(resolverCode)
+      && !/process\.(env|argv)/.test(clientCode)
+      && JSON.stringify(namers) === JSON.stringify(['tools/chain/lib/recompute-client.mjs', 'tools/chain/replay-selftest.mjs']);
+    const namers = spawnSync('git', ['grep', '-l', 'trustedUid', '--', 'tools', 'src'], { encoding: 'utf8', cwd: repoRoot })
+      .stdout.trim().split('\n').filter((p) => p && codeOf(_rfs(join(repoRoot, p), 'utf8')).includes('trustedUid')).sort();
+    const resolverCode = codeOf(_rfs(new URL('./resolve-frozen-artifacts.mjs', import.meta.url), 'utf8'));
+    const clientCode = codeOf(_rfs(new URL('./lib/recompute-client.mjs', import.meta.url), 'utf8'));
+    ck('the path check\'s test-only inputs are unreachable from the resolver\'s arguments or environment',
+       unreachable(resolverCode, clientCode, namers));
+    bite('mutation: a resolver that takes trustedUid from its environment fails that check',
+       !unreachable(resolverCode.replace('socketRecomputer({ socketPath: recomputeSocket })',
+         'socketRecomputer({ socketPath: recomputeSocket, trustedUid: Number(process.env.BT_UID) })'), clientCode, namers)
+       && !unreachable(resolverCode, `${clientCode}\nconst u = process.env.BT_UID;`, namers));
     // MUTATIONS of the client, each a copy with one check removed: each must accept what the
     // real one refuses.
     const clientSrc = _rfs(new URL('./lib/recompute-client.mjs', import.meta.url), 'utf8');
@@ -1873,7 +1895,7 @@ async function main() {
     bite('mutation: without the second look a socket swapped after the check is used', swapAccepted);
     await rm(sdir, { recursive: true, force: true });
   }
-  expectCount(223);
+  expectCount(225);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;
