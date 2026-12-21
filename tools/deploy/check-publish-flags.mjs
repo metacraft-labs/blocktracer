@@ -17,9 +17,16 @@
 //
 // A static check over the YAML would assert that `$CHAIN_ARG` appears on the right line,
 // which a comment could satisfy. So this extracts the step's flag-assembly FRAGMENT,
-// substitutes the `${{ inputs.* }}` expressions GitHub would substitute, and RUNS it
-// under bash with `blocktracer-publish` stubbed to record its argv. What is asserted is
-// the argv the publisher would actually have received.
+// sets the environment variables the step's `env:` maps from `${{ inputs.* }}` to the
+// values GitHub would give them, and RUNS it under bash with `blocktracer-publish` stubbed
+// to record its argv. What is asserted is the argv the publisher would actually have
+// received.
+//
+// NO EXPRESSION INSIDE A `run:` SCRIPT. The inputs reach the scripts of the R2 workflows
+// (`publish-r2.yml`, `publish-r2-site.yml`, `r2-staging.yml`) only through a step's `env:`,
+// never as a `${{ … }}` written into the script text, which the credential workflows' bound
+// check refuses (SEC-962). This file also sweeps those three for any expression inside a
+// `run:` block (`runExpressions`), and a fragment that still holds one is refused.
 //
 // The fragment is bounded by anchors rather than line numbers, and a missing anchor is a
 // REFUSAL rather than a skip: the step being restructured is exactly when this must speak
@@ -60,7 +67,7 @@ export function publishStepBody(text) {
 export function flagFragment(body) {
   const start = body.indexOf('REFRESH=""');
   if (start < 0) return { error: 'the body no longer contains `REFRESH=""`' };
-  const marker = 'if [ "${{ inputs.dry-run }}" = "true" ]; then';
+  const marker = 'if [ "$DRY_RUN" = "true" ]; then';
   const dry = body.indexOf(marker, start);
   if (dry < 0) return { error: "the dry-run branch is not below the flag assembly — " +
     "which is the defect 2ccbd0d fixed, so this is a refusal and not a parse failure" };
@@ -74,17 +81,67 @@ export function flagFragment(body) {
   return { fragment: body.slice(start, fiAfter + 2) };
 }
 
-/** Substitute the expressions GitHub would. An expression this does not know is a
- *  REFUSAL: a silently-empty input would make every assertion below vacuous. */
-export function render(fragment, inputs) {
-  const unknown = [];
-  const out = fragment.replace(/\$\{\{\s*inputs\.([a-z-]+)\s*\}\}/g, (_, name) => {
-    if (!(name in inputs)) { unknown.push(name); return ""; }
-    return String(inputs[name]);
-  });
-  return unknown.length ? { error: `the fragment names inputs this check does not set: ${[...new Set(unknown)].join(", ")}` }
-                        : { rendered: out };
+/** The Publish step's `env:` entries that map an input: NAME -> input name. */
+export function publishStepInputEnv(text) {
+  const lines = text.split("\n");
+  const i = lines.findIndex((l) => /^\s*- name: Publish$/.test(l));
+  const out = {};
+  if (i < 0) return out;
+  let inEnv = false;
+  for (let k = i + 1; k < lines.length; k++) {
+    const l = lines[k];
+    if (/^\s*run: \|/.test(l)) break;
+    if (/^\s{8}env:\s*$/.test(l)) { inEnv = true; continue; }
+    if (inEnv && /^\s{8}\S/.test(l)) inEnv = false;
+    const m = inEnv && /^\s{10}([A-Z_][A-Z0-9_]*):\s*\$\{\{\s*inputs\.([a-z-]+)\s*\}\}\s*$/.exec(l);
+    if (m) out[m[1]] = m[2];
+  }
+  return out;
 }
+
+/** The fragment with the step's input variables set as GitHub would set them. An input this
+ *  check does not set is a REFUSAL (a silently-empty input would make every assertion below
+ *  vacuous), and so is any expression left in the fragment itself. */
+export function render(fragment, inputs, env) {
+  if (/\$\{\{/.test(fragment)) {
+    return { error: "the fragment holds a ${{ … }} expression inside the run: script; inputs reach it through the step's env:" };
+  }
+  const unknown = [];
+  const sets = [];
+  for (const [name, input] of Object.entries(env)) {
+    if (!(input in inputs)) { unknown.push(input); continue; }
+    sets.push(`${name}='${String(inputs[input]).replace(/'/g, "'\\''")}'`);
+  }
+  return unknown.length ? { error: `the step's env: names inputs this check does not set: ${[...new Set(unknown)].join(", ")}` }
+                        : { rendered: `${sets.join("\n")}\n${fragment}` };
+}
+
+/** Every `${{ … }}` inside a `run:` script of `text` (a workflow), as `file:line: text`. */
+export function runExpressions(text, file) {
+  const lines = text.split("\n");
+  const found = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(\s*)(?:- )?run:\s*(.*)$/.exec(lines[i]);
+    if (!m) continue;
+    const indent = m[1].length;
+    if (/^[|>]/.test(m[2])) {
+      let j = i + 1;
+      for (; j < lines.length; j++) {
+        const l = lines[j];
+        if (l.trim() !== "" && l.match(/^\s*/)[0].length <= indent) break;
+        if (l.includes("${{")) found.push(`${file}:${j + 1}: ${l.trim()}`);
+      }
+      i = j - 1;
+    } else if (m[2].includes("${{")) {
+      found.push(`${file}:${i + 1}: ${lines[i].trim()}`);
+    }
+  }
+  return found;
+}
+
+/** The three R2 workflows whose scripts must hold no expression. */
+export const R2_WORKFLOWS = [".github/workflows/publish-r2.yml", ".github/workflows/publish-r2-site.yml",
+  ".github/workflows/r2-staging.yml"];
 
 export function runFragment(rendered, { chainsInTree = ["demo"] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "pubflags-"));
@@ -145,9 +202,36 @@ export function main() {
   const frag = flagFragment(step.body);
   if (frag.error) { console.log(`::error::${frag.error}`); return 1; }
 
+  const env = publishStepInputEnv(text);
+
   let failures = 0;
+  // NO EXPRESSION INSIDE A run: SCRIPT, in any of the three R2 workflows (see the header).
+  let swept = 0;
+  for (const f of R2_WORKFLOWS) {
+    let t;
+    try { t = f === WORKFLOW ? text : readFileSync(f, "utf8"); }
+    catch (e) { console.log(`  FAIL  ${f} is unreadable: ${e.message}`); failures += 1; continue; }
+    swept += 1;
+    const found = runExpressions(t, f);
+    if (found.length) {
+      failures += 1;
+      console.log(`  FAIL  ${f}: ${found.length} expression(s) inside a run: script; pass them through env:`);
+      for (const x of found) console.log(`        ${x}`);
+    }
+  }
+  console.log(failures === 0 ? `  ok    no \${{ … }} inside a run: script in the ${swept} R2 workflows` : "");
+  // MUTANT: one expression put back into the Publish step's script is found.
+  const mutated = text.replace('if [ "$DRY_RUN" = "true" ]; then', 'if [ "${{ inputs.dry-run }}" = "true" ]; then');
+  if (mutated === text || runExpressions(mutated, "mutant").length !== 1) {
+    console.log("  FAIL  MUTANT: an expression put back into the Publish script is not found");
+    failures += 1;
+  } else {
+    console.log("  ok    MUTANT: an expression put back into the Publish script is found");
+  }
+
   for (const c of CASES) {
-    const r = render(frag.fragment, c.inputs);
+    // The two inputs the flag assembly does not read, set so the step's env: is complete.
+    const r = render(frag.fragment, { bucket: "blocktracer-test", "allow-foreign-chains": "false", ...c.inputs }, env);
     if (r.error) { console.log(`  FAIL  ${c.name}\n        ${r.error}`); failures += 1; continue; }
     const got = runFragment(r.rendered);
     const problems = [];
