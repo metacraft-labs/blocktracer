@@ -239,13 +239,6 @@ on:
           the trap `client/hydrate/engine-pin.txt` documents twice).
         type: string
         default: 'https://blocktracer.org'
-      runner:
-        description: >-
-          JSON array of capability labels, decoded with fromJSON at `runs-on`.
-          Matches the convention deploy-cloudflare-pages.yml established after
-          `eph-linux-x64` stopped being served on 2026-09-14.
-        type: string
-        default: '["self-hosted","linux","x64"]'
 
 concurrency:
   # NOT `cancel-in-progress`. Cancelling a publish mid-flight leaves the bucket
@@ -260,7 +253,11 @@ permissions:
 
 jobs:
   publish:
-    runs-on: ${{ fromJSON(inputs.runner) }}
+    # A FIXED LABEL SET, NOT AN INPUT. This job holds the production R2 key, so where it runs is
+    # not the dispatcher's choice (it used to be `fromJSON(inputs.runner)`). `ephemeral` keeps it
+    # off the persistent hosts that pull-request jobs also use: a GARM runner is a fresh guest
+    # for one job and is destroyed after it, so nothing an earlier job left behind is there.
+    runs-on: [self-hosted, linux, x64, ephemeral]
     # The R2 key and its coordinates are secrets of the `live` Environment only, which admits
     # only the `live` branch (custom deployment-branch policy, declared in metacraft-labs/infra).
     # A dispatch on any other ref is refused before this job starts.
@@ -296,6 +293,41 @@ jobs:
     # timeout to decide it.
     timeout-minutes: 600
     steps:
+      # EVERY DISPATCH INPUT IS DATA, CHECKED HERE BEFORE ANY STEP READS IT.
+      #
+      # Whoever can dispatch this workflow on `live` chooses the inputs, and this job holds the
+      # production R2 key. So no input, and no secret, is ever written into a `run:` script as
+      # `${{ ... }}` (that text is pasted into the script before bash parses it, so a crafted
+      # value runs as code); each reaches a script only through `env:`, as data. And the
+      # free-text inputs are refused unless they are one of the values this job can mean. The
+      # booleans are typed `boolean` by the dispatch form, so they cannot carry anything else.
+      # Nothing here prints an input's value: a refused value is not echoed back into the log.
+      - name: Validate the dispatch inputs
+        env:
+          IN_BUCKET: ${{ inputs.bucket }}
+          IN_CHAIN: ${{ inputs.chain }}
+          IN_PROMOTE: ${{ inputs.promote-generation }}
+          IN_VERIFY_ORIGIN: ${{ inputs.verify-origin }}
+        run: |
+          set -euo pipefail
+          bad=0
+          case "$IN_BUCKET" in
+            blocktracer | blocktracer-staging) ;;
+            *) echo "::error::bucket must be exactly 'blocktracer' or 'blocktracer-staging'"; bad=1 ;;
+          esac
+          if [ -n "$IN_CHAIN" ] && ! [[ "$IN_CHAIN" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]]; then
+            echo "::error::chain must be empty or match ^[a-z0-9][a-z0-9-]{0,62}\$"; bad=1
+          fi
+          gen='[a-z0-9][a-z0-9-]{0,62}=[a-z0-9]{1,64}'
+          if [ -n "$IN_PROMOTE" ] && ! [[ "$IN_PROMOTE" =~ ^$gen(,$gen)*$ ]]; then
+            echo "::error::promote-generation must be empty or a comma-separated chain=generation list (lower-case letters, digits, '-')"; bad=1
+          fi
+          case "$IN_VERIFY_ORIGIN" in
+            https://blocktracer.org | https://staging.blocktracer.org) ;;
+            *) echo "::error::verify-origin must be exactly https://blocktracer.org or https://staging.blocktracer.org"; bad=1 ;;
+          esac
+          exit "$bad"
+
       # BEFORE the checkout, because the checkout is what dies. A tree copied
       # out of the Nix store keeps the store's 0555, and nothing can be
       # unlinked from a directory that has no write bit -- so actions/checkout
@@ -1050,9 +1082,11 @@ jobs:
         #
         # So the flag follows the publish shape, and the sidecar gap is named
         # here rather than hidden behind a passing gate.
+        env:
+          IN_RENDER_OVER_LIVE: ${{ inputs.render-over-live }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.render-over-live }}" = "true" ]; then
+          if [ "$IN_RENDER_OVER_LIVE" = "true" ]; then
             echo "A3: NOT REQUIRED — the containers are the live bucket's and this" \
                  "tree does not carry them. See the comment above for what the live" \
                  "tree's artifacts are missing and why it does not block the design."
@@ -1168,6 +1202,13 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
+          BUCKET: ${{ inputs.bucket }}
+          ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          IN_CHAIN: ${{ inputs.chain }}
+          IN_DRY_RUN: ${{ inputs.dry-run }}
+          IN_REFRESH: ${{ inputs.refresh }}
+          IN_RENDER_OVER_LIVE: ${{ inputs.render-over-live }}
+          IN_ALLOW_FOREIGN_CHAINS: ${{ inputs.allow-foreign-chains }}
         run: |
           set -euo pipefail
           nix develop .#ci --command nim c --hints:off -d:release \
@@ -1240,8 +1281,8 @@ jobs:
           # bucket and byte-identical, so the publish was simultaneously
           # correct and useless.
           REFRESH=""
-          if [ "${{ inputs.render-over-live }}" = "true" ] || \
-             [ "${{ inputs.refresh }}" = "true" ]; then
+          if [ "$IN_RENDER_OVER_LIVE" = "true" ] || \
+             [ "$IN_REFRESH" = "true" ]; then
             REFRESH="--refresh"
             echo "publishing with --refresh: every key-existence object is re-read" \
                  "and superseded where the bytes differ. Without it the entry pages" \
@@ -1251,20 +1292,20 @@ jobs:
           # every run before 2026-11-02 did; see the input's own description
           # for why a one-chain pass is worth having.
           CHAIN_ARG=""
-          if [ -n "${{ inputs.chain }}" ]; then
-            if [ ! -d "site/d/${{ inputs.chain }}" ]; then
-              echo "::error::chain '${{ inputs.chain }}' is not in this tree." \
+          if [ -n "$IN_CHAIN" ]; then
+            if [ ! -d "site/d/$IN_CHAIN" ]; then
+              echo "::error::chain '$IN_CHAIN' is not in this tree." \
                    "The tree carries: $(ls site/d 2>/dev/null | tr '\n' ' ')." \
                    "A name that is not there would publish nothing and report" \
                    "success, which is the failure shape this workflow has been" \
                    "bitten by before."
               exit 1
             fi
-            CHAIN_ARG="--chain ${{ inputs.chain }}"
-            echo "publishing ONE chain: ${{ inputs.chain }}"
+            CHAIN_ARG="--chain $IN_CHAIN"
+            echo "publishing ONE chain: $IN_CHAIN"
           fi
 
-          if [ "${{ inputs.dry-run }}" = "true" ]; then
+          if [ "$IN_DRY_RUN" = "true" ]; then
             # The local backend mirrors the same key layout, so this exercises
             # classification, the lease and the pointer order without a
             # credential and without touching the bucket.
@@ -1280,7 +1321,7 @@ jobs:
           # empty AWS_ACCESS_KEY_ID makes the aws CLI fail per object, which
           # reads as a transport problem rather than a missing secret.
           if [ -z "${AWS_ACCESS_KEY_ID:-}" ]; then
-            echo "::error::R2_ACCESS_KEY_ID is not set on this repository." \
+            echo "::error::R2_ACCESS_KEY_ID is not set in the live Environment." \
                  "Mint an R2 token scoped Object Read & Write on the" \
                  "'blocktracer' bucket only (DEPLOY.md Step 3) and seal it." \
                  "Refusing to publish without it."
@@ -1291,9 +1332,10 @@ jobs:
           # publisher below both run under `nix develop`, because both need
           # `aws` on PATH — the guard calls it directly and
           # `publish/objectstore.nim`'s `S3ObjectStore.putMany` shells out to
-          # `aws s3 cp --recursive`, once per Content-Encoding.
-          export BUCKET='${{ inputs.bucket }}'
-          export ENDPOINT='${{ secrets.R2_ENDPOINT }}'
+          # `aws s3 cp --recursive`, once per Content-Encoding. Both come from
+          # this step's `env:` (the bucket was validated by the first step); they
+          # are never pasted into this script as expressions.
+          export BUCKET ENDPOINT
 
           # THE GUARD THAT MAKES THIS SAFE TO POINT AT PRODUCTION.
           #
@@ -1316,7 +1358,7 @@ jobs:
             # column zero, and everything here is indented inside a YAML block
             # scalar, so the quoted form would never terminate.
             missing=$(nix develop .#ci --command python3 -c 'import json,sys; live=set(json.loads(sys.argv[1]).get("chains",{})); here=set(json.load(open("site/registry/chains.v1.json"))["chains"]); print(",".join(sorted(live-here)))' "$live")
-            if [ -n "$missing" ] && [ "${{ inputs.allow-foreign-chains }}" != "true" ]; then
+            if [ -n "$missing" ] && [ "$IN_ALLOW_FOREIGN_CHAINS" != "true" ]; then
               echo "::error::s3://$BUCKET already serves chain(s) this tree does" \
                    "not contain: $missing. This tree is a subset of what is" \
                    "live, and the site objects it would overwrite (index.html," \
@@ -1423,6 +1465,7 @@ jobs:
           AWS_DEFAULT_REGION: auto
           BUCKET: ${{ inputs.bucket }}
           ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          IN_DRY_RUN: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
           nix develop .#ci --command bash -euo pipefail -c '
@@ -1516,7 +1559,7 @@ jobs:
               fi
               if [ "$n_missing" -gt 0 ]; then
                 printf "%s\n" "$missing" | awk -v c=$cap "NF && ++i<=c {print \"    MISSING \" \$0}"
-                if [ "${{ inputs.dry-run }}" = "true" ] && \
+                if [ "$IN_DRY_RUN" = "true" ] && \
                    case "$content_hashed" in *" $prefix "*) true;; *) false;; esac; then
                   echo "    the $n_missing key(s) above are content-hashed names this" \
                        "tree invented and this DRY RUN did not upload. Not a finding —" \
@@ -1720,7 +1763,9 @@ jobs:
       # thing to be red about: the remedy is another publish, not a retry.
       - name: Does the published tree carry CodeTracer's design?
         if: ${{ inputs.dry-run == false }}
+        env:
+          VERIFY_ORIGIN: ${{ inputs.verify-origin }}
         run: |
           set -euo pipefail
           nix develop .#ci --command node tools/deploy/check-design-parity.mjs \
-            --origin "${{ inputs.verify-origin }}"
+            --origin "$VERIFY_ORIGIN"
