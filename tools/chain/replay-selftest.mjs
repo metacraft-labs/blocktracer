@@ -40,8 +40,9 @@ import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericT
          DEFAULT_BLOCK_BUDGET_S }
   from './lib/replay.mjs';
 import { REDECIDABLE } from './lib/redecided-set.mjs';
-import { requestBatches, readAnswers, unitRecomputer, RecomputeFailed, RECOMPUTED_CLASS_FORMAT,
-         MAX_REQUESTS, REQUESTS_FILE, ANSWERS_FILE, LOCK_FILE } from './lib/recompute-client.mjs';
+import { socketRecomputerForTests, socketPathProblemsForTests } from './test-support/recompute-socket.mjs';
+import { requestBatches, readAnswers, socketRecomputer, socketPathProblems, recomputedClassProblem, RecomputeFailed, printable,
+         RECOMPUTED_CLASS_FORMAT, MAX_REQUESTS } from './lib/recompute-client.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -1496,77 +1497,297 @@ async function main() {
        && failsWith(() => readAnswers([A], { status: 0, stdout: out(noInstall) }), /no read-only store install/)
        && failsWith(() => readAnswers([A], { status: 0, stdout: out(homeInstall) }), /no read-only store install/)
        && failsWith(() => readAnswers([A], { status: 0, stdout: out(bare) }), /without a reason/));
-    // THE UNIT RUNNER, with `systemctl` stood in for by a function: what it writes, what it
-    // starts, and that a unit that wrote nothing cannot be read as the previous run's answers.
-    const udir = await mkdtemp(join(tmpdir(), 'recompute-unit-'));
-    const calls = [];
-    const fakeSystemctl = (writes, status) => (cmd, argv) => {
-      calls.push(argv.join(' '));
-      if (argv[0] === 'start' && writes !== null) writeFileSync_(join(udir, ANSWERS_FILE), writes);
-      return argv[0] === 'show' ? { status: 0, stdout: `${status}\n` } : { status: status === 0 ? 0 : 1, stderr: '' };
+    // THE SOCKET RUNNER, against a stand-in for the unit's wrapper on a REAL Unix socket. Why a
+    // stand-in: the wrapper is systemd's socket-activated unit, which only a VM can run; the
+    // deployment's own VM test drives this same client against the real one. The stand-in speaks the wire protocol exactly: it reads the request header line, then
+    // the batch to EOF, and answers with the batch's answers and the framed status line. Each
+    // `mode` breaks one part of that, and the client must refuse every break.
+    const net = await import('node:net');
+    const { createHash } = await import('node:crypto');
+    const sdir = await mkdtemp(join(tmpdir(), 'recompute-socket-'));
+    const sha = (b) => createHash('sha256').update(b).digest('hex');
+    // THE PATH CHECK, MADE TO HOLD FOR THE STAND-IN. Production requires every component of the
+    // socket path to be root's; a selftest can create nothing root-owned, so these arms run the
+    // real check with two test-only inputs: the selftest's own uid counts as root, and the
+    // directories ABOVE the stand-in's private directory (here /tmp, which is 1777) are reported
+    // as root's 0755. The private directory and the socket itself are checked as they really are.
+    const { lstatSync } = await import('node:fs');
+    const aboveSdir = (path) => path === '/' || sdir.startsWith(`${path}/`);
+    const trusted = {
+      trustedUid: process.getuid(),
+      lstat: (path) => (aboveSdir(path)
+        ? { isSymbolicLink: () => false, isDirectory: () => true, isSocket: () => false, uid: 0, mode: 0o40755, dev: 1, ino: 1 }
+        : lstatSync(path)),
     };
-    const { writeFileSync: writeFileSync_ } = await import('node:fs');
-    const run1 = await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(out(good(A)), 0) })(out({ executedClassId: A }));
-    const requestsWritten = _rfs(join(udir, REQUESTS_FILE), 'utf8');
-    const read1 = readAnswers([A], run1);
-    ck('the unit runner writes the batch as the unit\'s requests file, starts the unit, reads its '
-       + 'exit status from the unit and its answers from the answers file',
-       requestsWritten === out({ executedClassId: A }) && read1.get(A).contractClass.id === A
-       && calls.join(';') === 'start bt-recompute.service;show --property=ExecMainStatus --value bt-recompute.service');
-    const run2 = await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
-    // A START THAT FAILS IS A FAILURE, whatever the unit reports: a unit that failed before it ran
-    // the tool still shows the PREVIOUS run's ExecMainStatus, here a stale 0 and a stale 3.
-    const failedStart = (stale) => (cmd, argv) => {
-      calls.push(argv.join(' '));
-      return argv[0] === 'show' ? { status: 0, stdout: `${stale}\n` } : { status: 1, stderr: 'Job failed' };
+    const seen = [];
+    const standIn = (mode, answers) => {
+      const path = join(sdir, `${mode}.sock`);
+      // Half-open, as the unit's socket is: the caller's half-close ends the batch, not the reply.
+      const conns = new Set();
+      const server = net.createServer({ allowHalfOpen: true }, (c) => {
+        conns.add(c);
+        c.on('close', () => conns.delete(c));
+        // A caller that refuses after connecting (the swapped inode) hangs up before the reply is
+        // written; that EPIPE is the caller's refusal, which the arm itself checks, not a failure.
+        c.on('error', () => {});
+        const chunks = [];
+        c.on('data', (d) => chunks.push(d));
+        c.on('end', () => {
+          const got = Buffer.concat(chunks);
+          const nl = got.indexOf(10);
+          const header = got.subarray(0, nl).toString('latin1');
+          const batch = got.subarray(nl + 1).toString('utf8');
+          seen.push({ mode, header, batch });
+          const nonce = (/^#blocktracer-recompute-request\/1 nonce=([0-9a-f]{64})$/.exec(header) ?? [])[1];
+          const body = Buffer.from(answers, 'utf8');
+          const exit = mode === 'exit3' ? 3 : mode === 'exit2' ? 2 : 0;
+          // The tool's stderr travels as `reason=` (base64 of its last 512 bytes); exit2's says why.
+          const why = mode === 'exit2' ? Buffer.from('batch refused: line 1 is over-long').toString('base64')
+            : mode === 'longReason' ? 'A'.repeat(1000) : '';
+          const status = (n, b, h) => `#blocktracer-recompute-status/1 nonce=${n} exit=${exit} bytes=${b} sha256=${h} reason=${why}\n`;
+          if (mode === 'slow') return;                       // never answers
+          if (mode === 'noStatus') return c.end(body);
+          if (mode === 'wrongNonce') return c.end(Buffer.concat([body, Buffer.from(status('0'.repeat(64), body.length, sha(body)))]));
+          if (mode === 'wrongBytes') return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length + 1, sha(body)))]));
+          if (mode === 'wrongSha') return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length, '0'.repeat(64)))]));
+          if (mode === 'trailing') return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length, sha(body))), Buffer.from('{}\n')]));
+          // GENUINE FORGERIES: the tool's own output ends in a status line it made up, with the
+          // right count and hash of the answers before it. It never saw the nonce, so its line has
+          // none (forgedNoNonce) or a guessed one (forgedGuess), and the wrapper died before writing
+          // its own. In forgedInside the wrapper did not die: its real status line counts the
+          // forged one as output, so the frame holds and the forged line reaches the answers.
+          const forged = (n) => Buffer.from((n === null
+            ? `#blocktracer-recompute-status/1 exit=0 bytes=${body.length} sha256=${sha(body)} reason=\n`
+            : status(n, body.length, sha(body))));
+          if (mode === 'forgedNoNonce') return c.end(Buffer.concat([body, forged(null)]));
+          if (mode === 'forgedGuess') return c.end(Buffer.concat([body, forged('f'.repeat(64))]));
+          if (mode === 'forgedInside') {
+            const output = Buffer.concat([body, forged('f'.repeat(64))]);
+            return c.end(Buffer.concat([output, Buffer.from(status(nonce, output.length, sha(output)))]));
+          }
+          if (mode === 'huge') return c.end(Buffer.alloc(4096, 0x41));
+          return c.end(Buffer.concat([body, Buffer.from(status(nonce, body.length, sha(body)))]));
+        });
+      });
+      // close() also ends the connections it left open (the `slow` one never answers).
+      const close = () => new Promise((r) => { for (const c of conns) c.destroy(); server.close(r); });
+      return new Promise((res) => server.listen(path, async () => { await chmod(path, 0o660); res({ path, close }); }));
     };
-    const staleRefusals = [];
-    for (const stale of [0, 3]) {
-      writeFileSync_(join(udir, ANSWERS_FILE), out(good(A)));
-      try {
-        await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: failedStart(stale) })(out({ executedClassId: A }));
-        staleRefusals.push('accepted');
-      } catch (e) { staleRefusals.push(e instanceof RecomputeFailed ? e.message : `threw ${e}`); }
+    const tryRun = async (opts, text) => {
+      try { return { r: await socketRecomputerForTests({ ...trusted, ...opts })(text) }; } catch (e) { return { e }; }
+    };
+    const okSrv = await standIn('good', out(good(A)));
+    const run1 = await socketRecomputerForTests({ socketPath: okSrv.path , ...trusted })(out({ executedClassId: A }));
+    const s1 = seen.at(-1);
+    ck('the socket runner sends a request header with a fresh 32-byte nonce, then the batch, and '
+       + 'reads the answers back under a status line that names that nonce',
+       /^#blocktracer-recompute-request\/1 nonce=[0-9a-f]{64}$/.test(s1.header)
+       && s1.batch === out({ executedClassId: A }) && run1.status === 0
+       && readAnswers([A], run1).get(A).contractClass.id === A);
+    await socketRecomputerForTests({ socketPath: okSrv.path , ...trusted })(out({ executedClassId: A }));
+    ck('…and the nonce is fresh for every connection', seen.at(-1).header !== s1.header);
+    await okSrv.close();
+    const refusedBy = {};
+    for (const mode of ['noStatus', 'wrongNonce', 'wrongBytes', 'wrongSha', 'trailing', 'forgedNoNonce',
+                        'forgedGuess', 'longReason']) {
+      const srv = await standIn(mode, out(good(A)));
+      const { r, e } = await tryRun({ socketPath: srv.path }, out({ executedClassId: A }));
+      refusedBy[mode] = r === undefined && e instanceof RecomputeFailed ? e.message : `accepted ${JSON.stringify(r)}`;
+      await srv.close();
     }
-    ck('…a `systemctl start` that fails is refused in its own right: neither a stale ExecMainStatus 0 '
-       + 'with a previous run\'s answers, nor a stale 3, is read as this run\'s',
-       staleRefusals.length === 2 && staleRefusals.every((m) => /start bt-recompute\.service exited 1/.test(m)
-         && /may be a previous run's/.test(m) && !/the tool wrote/.test(m)));
-    // ONE CALLER AT A TIME: while another holds the directory's lock, a caller writes nothing and
-    // starts nothing; once it is released, the caller runs. The holder is a real flock(1).
-    const lockCalls = [];
-    const holder = spawn('flock', ['--exclusive', join(udir, LOCK_FILE), 'sh', '-c', 'echo held; exec cat >/dev/null'],
-      { stdio: ['pipe', 'pipe', 'inherit'] });
-    await new Promise((res) => holder.stdout.once('data', res));
-    writeFileSync_(join(udir, REQUESTS_FILE), 'held\n');
-    const waiting = unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: (cmd, argv) => {
-      lockCalls.push(argv[0]);
-      if (argv[0] === 'start') writeFileSync_(join(udir, ANSWERS_FILE), out(good(A)));
-      return argv[0] === 'show' ? { status: 0, stdout: '0\n' } : { status: 0, stderr: '' };
-    } })(out({ executedClassId: A }));
-    await new Promise((res) => setTimeout(res, 400));
-    const whileHeld = { calls: lockCalls.length, requests: _rfs(join(udir, REQUESTS_FILE), 'utf8') };
-    holder.stdin.end();
-    const afterRelease = await waiting;
-    let timedOut = '';
-    const holder2 = spawn('flock', ['--exclusive', join(udir, LOCK_FILE), 'sh', '-c', 'echo held; exec cat >/dev/null'],
-      { stdio: ['pipe', 'pipe', 'inherit'] });
-    await new Promise((res) => holder2.stdout.once('data', res));
-    try {
-      await unitRecomputer({ unit: 'bt-recompute.service', dir: udir, lockWaitSeconds: 1,
-        spawn: () => { lockCalls.push('unexpected'); return { status: 0, stdout: '0\n' }; } })(out({ executedClassId: A }));
-    } catch (e) { timedOut = e instanceof RecomputeFailed ? e.message : ''; }
-    holder2.stdin.end();
-    ck('…two callers never share the unit\'s files: while another holds the directory\'s lock a caller '
-       + 'writes no batch and starts nothing, runs once it is released, and one that cannot take the lock '
-       + 'in time is refused without starting the unit',
-       whileHeld.calls === 0 && whileHeld.requests === 'held\n'
-       && lockCalls.join(',') === 'start,show' && readAnswers([A], afterRelease).get(A).contractClass.id === A
-       && /did not take .*lock/.test(timedOut));
-    ck('…a unit that wrote no answers is read as answering nothing, never as the previous run\'s '
-       + 'answers, and a name that is not a service unit is refused',
-       run2.stdout === '' && failsWith(() => readAnswers([A], run2), /0 line\(s\) for 1/)
-       && failsWith(() => unitRecomputer({ unit: 'x; rm -rf /', dir: udir }), /not a service unit/));
+    ck('…a reply with no status line, another connection\'s nonce, a wrong byte count or hash, '
+       + 'anything after the status, or a status line the tool forged is refused as a whole',
+       /no status line|not a status line/.test(refusedBy.noStatus)
+       && /nonce/.test(refusedBy.wrongNonce) && /bytes/.test(refusedBy.wrongBytes)
+       && /sha256/.test(refusedBy.wrongSha) && /not a status line|after the status/.test(refusedBy.trailing)
+       && /not a status line/.test(refusedBy.forgedNoNonce) && /nonce/.test(refusedBy.forgedGuess)
+       && /not a status line/.test(refusedBy.longReason));
+    const insideSrv = await standIn('forgedInside', out(good(A)));
+    const inside = await socketRecomputerForTests({ socketPath: insideSrv.path, ...trusted })(out({ executedClassId: A }));
+    await insideSrv.close();
+    ck('…and a status line the tool forged INSIDE its output, under the real one, is output: the '
+       + 'batch is refused for answering 2 lines to 1 request, never read as the status',
+       inside.status === 0 && failsWith(() => readAnswers([A], inside), /answered 2 line\(s\) for 1/));
+    const exit3 = await standIn('exit3', `${JSON.stringify({ ok: false, unavailable: 'none here' })}\n`);
+    const r3 = await socketRecomputerForTests({ socketPath: exit3.path , ...trusted })(out({ executedClassId: A }));
+    await exit3.close();
+    const exit2 = await standIn('exit2', '');
+    const r2 = await socketRecomputerForTests({ socketPath: exit2.path , ...trusted })(out({ executedClassId: A }));
+    await exit2.close();
+    ck('…the tool\'s own exit status travels in the status line: 3 is refused as "no recomputer" '
+       + 'with its reason, 2 as an exit other than 0 with the tool\'s stderr reason (a reason over '
+       + 'its bound is no status line at all)',
+       r3.status === 3 && failsWith(() => readAnswers([A], r3), /no recomputer: none here/)
+       && r2.status === 2 && failsWith(() => readAnswers([A], r2), /exited 2: batch refused: line 1 is over-long/));
+    // UNIT-SUPPLIED TEXT IS ESCAPED BEFORE IT CAN REACH A TERMINAL. The reason (the tool's stderr)
+    // is bounded and framed, but its bytes are the tool's: every refusal message is escaped where it
+    // is made (`RecomputeFailed`), so no C0 or C1 control, DEL, or bidi control reaches stderr raw.
+    const hostile = ['\x00', '\x07', '\x08', '\x0a', '\x0d', '\x1b', '\x1b]0;x\x07', '\x7f', '\x80', '\x85', '\x9b', '\x9f',
+      '؜', '‎', '‏', '‪', '‫', '‬', '‭', '‮', '⁦', '⁧', '⁨', '⁩'];
+    const controls = /[\x00-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]/u;
+    const hostileMsgs = hostile.map((h) => {
+      const reason = `stand-in: ${h}end`;
+      try { readAnswers([A], { status: 2, stdout: '', stderr: reason }); return 'accepted'; } catch (e) { return e.message; }
+    });
+    ck('…the tool\'s reason reaches the refusal escaped: no C0 or C1 control, DEL or bidi control in '
+       + 'it is raw (each is shown as \\xNN or \\u{NNNN}), a backslash is doubled, and plain text is kept',
+       hostileMsgs.every((m) => m !== 'accepted' && !controls.test(m) && /stand-in: .*end/.test(m))
+       && hostileMsgs[5].includes('\\x1b') && hostileMsgs[19].includes('\\u{202e}')
+       && printable('a\\b ok') === 'a\\\\b ok' && printable('plain: text, 0x1f') === 'plain: text, 0x1f');
+    // The same for the two other places unit text goes: a class the tool refuses (its reason ends up
+    // in the row's note) and the class-id refusal, which quotes the answer's own fields.
+    const refusedReason = readAnswers([A], { status: 0, stderr: '',
+      stdout: JSON.stringify({ format: 'aztec-avm-runtime/recomputed-class@1', ok: false, executedClassId: A,
+                               reason: 'none \x1b[2J‮ here' }) + '\n' }).get(A).refused;
+    const quoted = await recomputedClassProblem(A, { classSource: { classId: '0x\x1b]0;x\x07⁦' } }, null);
+    ck('…and so does a refused class\'s reason and a class-id refusal that quotes the answer\'s fields',
+       !controls.test(refusedReason) && refusedReason.includes('\\x1b[2J\\u{202e}')
+       && typeof quoted === 'string' && !controls.test(quoted) && quoted.includes('\\u{2066}'));
+    const slow = await standIn('slow', '');
+    const t0 = Date.now();
+    const { e: slowE } = await tryRun({ socketPath: slow.path, timeoutSeconds: 1 }, out({ executedClassId: A }));
+    await slow.close();
+    const huge = await standIn('huge', '');
+    const { e: hugeE } = await tryRun({ socketPath: huge.path, maxBytes: 1024 }, out({ executedClassId: A }));
+    await huge.close();
+    const { e: noSock } = await tryRun({ socketPath: join(sdir, 'absent.sock') }, out({ executedClassId: A }));
+    ck('…a unit that does not answer in time, one that answers more than the bound, and a socket '
+       + 'that is not there are each refused',
+       slowE instanceof RecomputeFailed && /did not answer within 1 s/.test(slowE.message) && Date.now() - t0 < 5000
+       && hugeE instanceof RecomputeFailed && /more than 1024 bytes/.test(hugeE.message)
+       && noSock instanceof RecomputeFailed && /absent\.sock: ENOENT/.test(noSock.message));
+    // THE SOCKET'S IDENTITY IS ITS PATH. Node has no SO_PEERCRED, so before it connects the
+    // client requires every directory on the path to be root's, not a link, and not writable by
+    // group or other, and the leaf to be a root-owned socket of mode 0660. Each requirement is
+    // checked twice: on the REAL filesystem, where the defect is one among several (nothing here
+    // is root's), and on a table where it is the ONLY defect, so a mutant without that one check
+    // accepts the table.
+    // The user-owned directory: the selftest's own, or, run as root (whose directories the check
+    // trusts), one handed to an unprivileged uid, so the arm tests the same refusal either way.
+    const me = process.getuid();
+    const stranger = me === 0 ? 65534 : me;
+    const fsd = await mkdtemp(join(tmpdir(), 'recompute-path-'));
+    if (me === 0) { const { chown } = await import('node:fs/promises'); await chown(fsd, stranger, stranger); }
+    await mkdir(join(fsd, 'gw')); await chmod(join(fsd, 'gw'), 0o770);
+    await mkdir(join(fsd, 'd')); await chmod(join(fsd, 'd'), 0o755);
+    const { symlink } = await import('node:fs/promises');
+    await symlink(join(fsd, 'd'), join(fsd, 'link'));
+    await writeFile(join(fsd, 'd', 'file.sock'), '');
+    const realSock = await new Promise((res) => { const srv = net.createServer(); srv.listen(join(fsd, 'd', 'x.sock'), () => res(srv)); });
+    const realProblems = (p) => socketPathProblems(p).problems.join(' | ');
+    const realUser = realProblems(join(fsd, 'd', 'x.sock'));
+    const realGw = realProblems(join(fsd, 'gw', 'x.sock'));
+    const realLink = realProblems(join(fsd, 'link', 'x.sock'));
+    const realFile = realProblems(join(fsd, 'd', 'file.sock'));
+    await new Promise((r) => realSock.close(r));
+    await rm(fsd, { recursive: true, force: true });
+    ck('the socket path is refused on the real filesystem for a directory a user owns, a '
+       + 'group-writable directory, a symbolic link on the way, and a leaf that is not a socket',
+       realUser.includes(`${fsd} is owned by uid ${stranger}, not root`)
+       && realGw.includes(`${join(fsd, 'gw')} is group- or other-writable`)
+       && realLink.includes(`${join(fsd, 'link')} is a symbolic link`)
+       && realFile.includes(`${join(fsd, 'd', 'file.sock')} is not a socket`));
+    const node = (kind, uid, mode, ino = 7) => ({
+      isSymbolicLink: () => kind === 'link', isDirectory: () => kind === 'dir', isSocket: () => kind === 'sock',
+      uid, mode: { dir: 0o40000, sock: 0o140000, file: 0o100000, link: 0o120000 }[kind] | mode, dev: 1, ino });
+    const goodTable = () => ({ '/': node('dir', 0, 0o755), '/run': node('dir', 0, 0o755),
+      '/run/brc': node('dir', 0, 0o755), '/run/brc/x.sock': node('sock', 0, 0o660) });
+    const onTable = (table) => (p) => { if (!(p in table)) { const e = new Error(p); e.code = 'ENOENT'; throw e; } return table[p]; };
+    const defects = {
+      userDir: (t) => { t['/run/brc'] = node('dir', 1000, 0o755); },
+      groupWritable: (t) => { t['/run/brc'] = node('dir', 0, 0o775); },
+      otherWritable: (t) => { t['/run'] = node('dir', 0, 0o757); },
+      // A real link's own mode is 0777; here it is 0755 so that its TYPE is the only defect.
+      linkOnTheWay: (t) => { t['/run/brc'] = node('link', 0, 0o755); },
+      notASocket: (t) => { t['/run/brc/x.sock'] = node('file', 0, 0o660); },
+      userSocket: (t) => { t['/run/brc/x.sock'] = node('sock', 1000, 0o660); },
+      openSocket: (t) => { t['/run/brc/x.sock'] = node('sock', 0, 0o666); },
+    };
+    // The table arms run the client's check with only `lstat` replaced: root stays the one owner.
+    const pathForTests = (p, o) => socketPathProblemsForTests(p, { trustedUid: 0, ...o });
+    const tableProblems = (check, defect) => {
+      const t = goodTable(); if (defect) defects[defect](t);
+      return check('/run/brc/x.sock', { lstat: onTable(t) }).problems;
+    };
+    ck('…and on a table where it is the only defect: a root-owned 0755 path to a root-owned 0660 '
+       + 'socket passes, and each single defect (also another\'s socket, or a mode that opens it to '
+       + 'others) is refused with exactly one problem',
+       tableProblems(pathForTests, null).length === 0
+       && Object.keys(defects).every((d) => tableProblems(pathForTests, d).length === 1));
+    ck('…and a path that is not normalised is refused (a `..` could leave the checked directories)',
+       pathForTests('/run/brc/../x.sock', { lstat: onTable(goodTable()) }).problems.length === 1);
+    // THE SAME SOCKET AFTER CONNECTING: a path swapped between the check and the connection is
+    // refused. Here the second look at the leaf reports another inode.
+    let looks = 0;
+    const swapped = { ...trusted, lstat: (p) => {
+      const st = trusted.lstat(p);
+      if (!p.endsWith('.sock')) return st;
+      looks += 1;
+      return looks === 1 ? st : { ...st, isSocket: () => true, isSymbolicLink: () => false,
+        isDirectory: () => false, uid: st.uid, mode: st.mode, dev: st.dev, ino: st.ino + 1 };
+    } };
+    const swapSrv = await standIn('good', out(good(A)));
+    const { e: swapE } = await tryRun({ socketPath: swapSrv.path, ...swapped }, out({ executedClassId: A }));
+    // Run as root, the stand-ins' directory is handed to an unprivileged uid for this look, so the
+    // refusal is the same one a user's directory gets, whoever runs the selftest.
+    const { chown: chownTo } = await import('node:fs/promises');
+    const owner = process.getuid();
+    if (owner === 0) await chownTo(sdir, 65534, 65534);
+    const { e: untrustedE } = await tryRun({ socketPath: swapSrv.path, trustedUid: 0, lstat: lstatSync }, out({ executedClassId: A }));
+    if (owner === 0) await chownTo(sdir, 0, 0);
+    const sentBefore = seen.length;
+    await swapSrv.close();
+    ck('…the socket is looked at again once connected, and one that is not the inode checked is '
+       + 'refused; a real stand-in under a user\'s directory is refused before anything is sent',
+       swapE instanceof RecomputeFailed && /replaced/.test(swapE.message)
+       && untrustedE instanceof RecomputeFailed && /not root/.test(untrustedE.message)
+       && seen.length === sentBefore);
+    ck('…and a socket path that is not absolute is refused before connecting',
+       failsWith(() => socketRecomputer({ socketPath: 'relative.sock' }), /absolute/));
+    // THE CLASS ID IS RECOMPUTED FROM THE ANSWER'S OWN PARTS before a recomputed class is used:
+    // a reply that names the executed id over parts of its choosing would otherwise pair that id
+    // with any artifact. The check takes the runtime's per-major loaders (`verifierFor`); here they
+    // are a stand-in whose class id is a sha256 over the parts, because what is under test is that
+    // the client derives the id and refuses a mismatch, not upstream's hash, which the runtime's
+    // own resolution tests and the real resolver run with.
+    const standInCrypto = {
+      frFromHexString: (h) => h.toLowerCase(),
+      computePublicBytecodeCommitment: async (bytes) => ({ toString: () => `0x${sha(bytes)}` }),
+      computeContractClassId: async ({ artifactHash, privateFunctionsRoot, publicBytecodeCommitment }) =>
+        ({ toString: () => `0x${sha(`${artifactHash}|${privateFunctionsRoot}|${publicBytecodeCommitment}`)}` }),
+    };
+    const verifier = { byMajor: new Map([[5, { crypto: standInCrypto }]]) };
+    const parts = { artifactHash: `0x${'a'.repeat(64)}`, privateFunctionsRoot: `0x${'b'.repeat(64)}`, packedBytecode: 'AAEC' };
+    const commits = `0x${sha(`${parts.artifactHash}|${parts.privateFunctionsRoot}|0x${sha(Buffer.from('AAEC', 'base64'))}`)}`;
+    const recomputed = (over = {}, source = {}) => ({
+      contractClass: { id: commits, ...parts, ...over },
+      classSource: { kind: 'recomputed', classId: commits, artifactRelease: '@aztec/protocol-contracts@5.3.0-nightly.20260819',
+                     artifact: 'FeeJuice', install: { storePath: '/nix/store/x', narHash: 'sha256-AAAA=' }, ...source },
+    });
+    const problemOf = (f, ans, v = verifier) => f(commits, ans, v);
+    const verdicts = {
+      honest: await problemOf(recomputedClassProblem, recomputed()),
+      otherArtifact: await problemOf(recomputedClassProblem, recomputed({ artifactHash: `0x${'c'.repeat(64)}` })),
+      otherBytecode: await problemOf(recomputedClassProblem, recomputed({ packedBytecode: 'AAED' })),
+      otherRecord: await problemOf(recomputedClassProblem, recomputed({}, { classId: `0x${'d'.repeat(64)}` })),
+      noLoader: await problemOf(recomputedClassProblem, recomputed({}, { artifactRelease: '@aztec/protocol-contracts@7.0.0' })),
+      noVersion: await problemOf(recomputedClassProblem, recomputed({}, { artifactRelease: 'protocol-contracts' })),
+    };
+    ck('a recomputed class is used only when its own parts hash to the executed class id: an '
+       + 'answer pairing that id with another artifact hash or other bytecode is refused',
+       verdicts.honest === null && /hash to class 0x[0-9a-f]{64}, not the executed/.test(verdicts.otherArtifact ?? '')
+       && /not the executed/.test(verdicts.otherBytecode ?? ''));
+    ck('…and so is one whose record names another class, one recomputed under a release this runtime '
+       + 'has no loader for, and one whose record names no release version',
+       /record names class/.test(verdicts.otherRecord ?? '') && /no loader for major version 7/.test(verdicts.noLoader ?? '')
+       && /names no release version/.test(verdicts.noVersion ?? ''));
+    // THE RESOLVER asks the commitment of every recomputed class, with the runtime's verifier, and
+    // its row for a refused one says so.
+    const resolverSrcAll = _rfs(new URL('./resolve-frozen-artifacts.mjs', import.meta.url), 'utf8')
+      .split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    ck('the resolver checks every recomputed class\'s commitment with the runtime\'s verifier before using it',
+       /await recomputedClassProblem\(classId, got, verifier\)/.test(resolverSrcAll)
+       && resolverSrcAll.indexOf('recomputedClassProblem(classId') < resolverSrcAll.indexOf('cc = got.contractClass;'));
     // ONLY THE DEFINITION AND THE REAL CHECK NAME THE DIRECT RUNNER: production asks the unit.
     const codeLines = (p) => _rfs(new URL(p, import.meta.url), 'utf8').split('\n')
       .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l));
@@ -1576,26 +1797,82 @@ async function main() {
         && codeLines(`../../${p}`).some((l) => l.includes('commandRecomputerForTests')));
     ck('the direct command is named in code by its definition and the real check alone',
        JSON.stringify(named.sort()) === JSON.stringify(['tools/chain/lib/recompute-client.mjs', 'tools/chain/recompute-client-real.mjs']));
-    // THE RESOLVER reaches the recomputation only through the unit runner, and refuses half of
-    // the unit's two options.
+    // THE RESOLVER reaches the recomputation only through the socket runner, and the retired
+    // file-based options are refused by name rather than silently ignored.
     const resolverSrc = codeLines('./resolve-frozen-artifacts.mjs').join('\n');
-    const half = spawnSync(process.execPath, [fileURLToPath(new URL('./resolve-frozen-artifacts.mjs', import.meta.url)),
+    const retired = spawnSync(process.execPath, [fileURLToPath(new URL('./resolve-frozen-artifacts.mjs', import.meta.url)),
       '--recompute-unit', 'bt-recompute.service'], { encoding: 'utf8' });
-    ck('the resolver reaches the recomputation only through the unit runner, and --recompute-unit '
-       + 'without --recompute-dir is refused',
-       /unitRecomputer\(/.test(resolverSrc) && !/commandRecomputerForTests/.test(resolverSrc)
-       && half.status === 2 && /go together/.test(half.stderr));
-    // MUTATIONS of the client, each a copy with one check removed: each must accept what the
-    // real one refuses.
-    const clientSrc = _rfs(new URL('./lib/recompute-client.mjs', import.meta.url), 'utf8');
+    ck('the resolver reaches the recomputation only through the socket runner, and the retired '
+       + '--recompute-unit is refused naming --recompute-socket',
+       /socketRecomputer\(/.test(resolverSrc) && !/commandRecomputerForTests|unitRecomputer/.test(resolverSrc)
+       && retired.status === 2 && /--recompute-socket/.test(retired.stderr));
+    const resolverWith = (...a) => spawnSync(process.execPath,
+      [fileURLToPath(new URL('./resolve-frozen-artifacts.mjs', import.meta.url)), ...a], { encoding: 'utf8' });
+    const noPath = resolverWith('--recompute-socket');
+    const flagged = resolverWith('--recompute-socket', '--json');
+    const eq = resolverWith('--recompute-socket=/run/blocktracer-recompute/x.sock');
+    const twice = resolverWith('--recompute-socket', '/run/a.sock', '--recompute-socket', '/run/b.sock');
+    ck('…and --recompute-socket with no path, followed by another option, spelled with `=`, or '
+       + 'given twice is refused loudly, never read as "no recomputer"',
+       [noPath, flagged, eq, twice].every((r) => r.status === 2 && /--recompute-socket/.test(r.stderr))
+       && /needs a socket path/.test(noPath.stderr) && /needs a socket path/.test(flagged.stderr)
+       && /`=`/.test(eq.stderr) && /more than once/.test(twice.stderr));
+    // THE TEST-ONLY INPUTS ARE UNREACHABLE IN PRODUCTION. `trustedUid` and `lstat` loosen the
+    // path check for the selftest. They are parameters of the socket core only; the client binds
+    // them to root and the real `lstat`, and only the test-support module passes anything else.
+    // Checked over the code, comments removed:
+    //   * the resolver calls `socketRecomputer` exactly once, with exactly `{ socketPath }`;
+    //   * the socket core is imported by the client and the test-support module alone, and the
+    //     test-support module by this selftest alone;
+    //   * none of the three reads the environment or argv;
+    //   * and `socketRecomputer` itself refuses any option but a path and its two bounds.
+    const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+    const codeOf = (text) => text.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    const importers = (name) => spawnSync('git', ['grep', '-l', name, '--', 'tools', 'src'], { encoding: 'utf8', cwd: repoRoot })
+      .stdout.trim().split('\n').filter((f) => f && new RegExp(`from '[^']*${name.replace(/[.]/g, '\\.')}'`).test(codeOf(_rfs(join(repoRoot, f), 'utf8')))).sort();
+    const resolverCode = codeOf(_rfs(new URL('./resolve-frozen-artifacts.mjs', import.meta.url), 'utf8'));
+    const inputsCode = ['./lib/recompute-client.mjs', './lib/recompute-socket.mjs', './test-support/recompute-socket.mjs']
+      .map((rel) => codeOf(_rfs(new URL(rel, import.meta.url), 'utf8'))).join('\n');
+    const unreachable = (resolver, inputs, coreBy, supportBy) =>
+      [...resolver.matchAll(/socketRecomputer\(([^)]*)\)/g)].map((m) => m[1].trim()).join('|') === '{ socketPath: recomputeSocket }'
+      && !/trustedUid|lstat|recompute-socket\.mjs|test-support/.test(resolver)
+      && !/process\.(env|argv)/.test(inputs)
+      && JSON.stringify(coreBy) === JSON.stringify(['tools/chain/lib/recompute-client.mjs', 'tools/chain/test-support/recompute-socket.mjs'])
+      && JSON.stringify(supportBy) === JSON.stringify(['tools/chain/replay-selftest.mjs']);
+    const coreBy = importers('lib/recompute-socket.mjs').concat(importers('./recompute-socket.mjs')).filter((f, i, a) => a.indexOf(f) === i).sort();
+    const supportBy = importers('test-support/recompute-socket.mjs');
+    let extraRefused = '';
+    try { socketRecomputer({ socketPath: '/run/x.sock', trustedUid: process.getuid() }); } catch (e) { extraRefused = e.message; }
+    ck('the path check\'s test-only inputs are unreachable in production: the resolver passes a path '
+       + 'alone, only the client and the test-support module import the socket core, only this '
+       + 'selftest imports the test-support module, none reads the environment or argv, and '
+       + 'socketRecomputer refuses a trustedUid',
+       unreachable(resolverCode, inputsCode, coreBy, supportBy) && /refusing trustedUid/.test(extraRefused));
+    bite('mutation: a resolver that takes trustedUid from its environment, or imports the test-support '
+       + 'module, or a client that reads the environment, each fails that check',
+       !unreachable(resolverCode.replace('socketRecomputer({ socketPath: recomputeSocket })',
+         'socketRecomputer({ socketPath: recomputeSocket, trustedUid: Number(process.env.BT_UID) })'), inputsCode, coreBy, supportBy)
+       && !unreachable(resolverCode, inputsCode, coreBy, [...supportBy, 'tools/chain/resolve-frozen-artifacts.mjs'].sort())
+       && !unreachable(resolverCode, `${inputsCode}\nconst u = process.env.BT_UID;`, coreBy, supportBy));
+    // A mutant is a copy of the ONE module that holds the needle (the client, or the socket core
+    // it imports), written beside the original so its relative imports resolve, and removed after.
+    const mutable = ['./lib/recompute-client.mjs', './lib/recompute-socket.mjs']
+      .map((rel) => ({ path: fileURLToPath(new URL(rel, import.meta.url)) }))
+      .map((f) => ({ ...f, src: _rfs(f.path, 'utf8') }));
+    let mutants = 0;
     const mutantOf = async (needle, replacement) => {
-      if (clientSrc.split(needle).length !== 2) return null;
-      const md = await mkdtemp(join(tmpdir(), 'recompute-mutant-'));
-      const mp = join(md, 'client.mjs');
-      await writeFile(mp, clientSrc.replace(needle, replacement));
-      const m = await import(new URL(`file://${mp}`).href);
-      return { m, done: () => rm(md, { recursive: true, force: true }) };
+      const holders = mutable.filter((f) => f.src.split(needle).length === 2);
+      if (holders.length !== 1 || mutable.some((f) => f !== holders[0] && f.src.includes(needle))) return null;
+      const mp = join(dirname(holders[0].path), `.mutant-${process.pid}-${++mutants}.mjs`);
+      await writeFile(mp, holders[0].src.replace(needle, replacement));
+      try {
+        const m = await import(new URL(`file://${mp}`).href);
+        return { m, done: () => rm(mp, { force: true }) };
+      } catch (e) { await rm(mp, { force: true }); throw e; }
     };
+    // A mutated socket core, run as the client runs it but with the test inputs.
+    const runWith = (m, opts) => m.socketRunnerWith({ timeoutSeconds: 900, maxBytes: 256 << 20,
+      connect: net.createConnection, lstat: lstatSync, trustedUid: 0, ...opts });
     const accepts = (m, ids, r) => { try { m.readAnswers(ids, r); return true; } catch { return false; } };
     const m1 = await mutantOf('  if (lines.length !== ids.length) {', '  if (false) {');
     bite('mutation: without the line count a batch answering 1 of 2 requests is read',
@@ -1609,44 +1886,94 @@ async function main() {
     bite('mutation: without the install check a recomputation on no read-only install is read',
        m3 !== null && accepts(m3.m, [A], { status: 0, stdout: out(homeInstall) }));
     await m3?.done();
-    const m4 = await mutantOf('      rmSync(answers, { force: true });\n', '');
-    let staleRead = false;
-    if (m4 !== null) {
-      await rm(join(udir, ANSWERS_FILE), { force: true });
-      const r = await m4.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
-      writeFileSync_(join(udir, ANSWERS_FILE), out(good(A)));
-      const r2 = await m4.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: fakeSystemctl(null, 0) })(out({ executedClassId: A }));
-      staleRead = r.stdout === '' && accepts(m4.m, [A], r2);
-      await m4.done();
+    // The socket runner's three checks of the status line, each removed in turn.
+    const socketAccepts = async (m, mode) => {
+      const srv = await standIn(mode, out(good(A)));
+      try { await runWith(m, { socketPath: srv.path, ...trusted })(out({ executedClassId: A })); return true; }
+      catch { return false; } finally { await srv.close(); }
+    };
+    const m4 = await mutantOf('  if (status.nonce !== nonce) {', '  if (false) {');
+    bite('mutation: without the nonce check a status line the tool forged is read',
+       m4 !== null && await socketAccepts(m4.m, 'forgedGuess'));
+    await m4?.done();
+    const m5 = await mutantOf('  if (status.bytes !== body.length) {', '  if (false) {');
+    bite('mutation: without the byte count a status line over other bytes is read',
+       m5 !== null && await socketAccepts(m5.m, 'wrongBytes'));
+    await m5?.done();
+    const m6 = await mutantOf('  if (status.sha256 !== digest) {', '  if (false) {');
+    bite('mutation: without the hash a status line over other content is read',
+       m6 !== null && await socketAccepts(m6.m, 'wrongSha'));
+    await m6?.done();
+    // The path checks, each removed in turn: the table with that one defect is then accepted.
+    for (const [needle, defect, what] of [
+      ["    if (!owners.has(st.uid)) problems.push(", 'userDir', 'a directory another user owns'],
+      ["    if (st.mode & 0o022) problems.push(", 'groupWritable', 'a group-writable directory'],
+      ["    if (!st.isDirectory()) problems.push(", 'linkOnTheWay', 'a symbolic link on the way'],
+      ["  if (!leaf.isSocket()) problems.push(", 'notASocket', 'a leaf that is not a socket'],
+    ]) {
+      const mp = await mutantOf(needle, `${needle.replace(/\S.*$/, '')}if (false) problems.push(`);
+      bite(`mutation: without the check, ${what} is accepted`,
+        mp !== null && tableProblems((p, o) => mp.m.pathProblemsWith(p, { trustedUid: 0, ...o }), defect).length === 0);
+      await mp?.done();
     }
-    bite('mutation: without removing the previous answers a unit that wrote nothing is read as answering',
-       staleRead);
-    const m5 = await mutantOf('      if (started.status !== 0) {', '      if (false) {');
-    let staleThree = false;
-    if (m5 !== null) {
-      const r = await m5.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, spawn: failedStart(3) })(out({ executedClassId: A }));
-      staleThree = r.status === 3;
-      await m5.done();
+    const m8 = await mutantOf('  if (String(derived).toLowerCase() !== id) {', '  if (false) {');
+    bite('mutation: without the class-id commitment an answer pairing the executed id with another artifact is used',
+       m8 !== null && await problemOf(m8.m.recomputedClassProblem, recomputed({ artifactHash: `0x${'c'.repeat(64)}` })) === null);
+    await m8?.done();
+    const m9 = await mutantOf("        resolve({ status, stdout: body.toString('utf8'), stderr: reason });",
+      "        resolve({ status, stdout: body.toString('utf8'), stderr: '' });");
+    let reasonLost = false;
+    if (m9 !== null) {
+      const srv = await standIn('exit2', '');
+      const r = await runWith(m9.m, { socketPath: srv.path, ...trusted })(out({ executedClassId: A }));
+      await srv.close();
+      reasonLost = !failsWith(() => readAnswers([A], r), /over-long/);
+      await m9.done();
     }
-    bite('mutation: without the start check a failed start is read as the stale exit status 3', staleThree);
-    const m6 = await mutantOf('    const release = await lock(join(dir, LOCK_FILE), { flock, waitSeconds: lockWaitSeconds });',
-      '    const release = async () => {};');
-    let ranWhileHeld = false;
-    if (m6 !== null) {
-      const h = spawn('flock', ['--exclusive', join(udir, LOCK_FILE), 'sh', '-c', 'echo held; exec cat >/dev/null'],
-        { stdio: ['pipe', 'pipe', 'inherit'] });
-      await new Promise((res) => h.stdout.once('data', res));
-      let n = 0;
-      await m6.m.unitRecomputer({ unit: 'bt-recompute.service', dir: udir, lockWaitSeconds: 1,
-        spawn: (cmd, argv) => { n += 1; return argv[0] === 'show' ? { status: 0, stdout: '0\n' } : { status: 0 }; } })(out({ executedClassId: A }));
-      h.stdin.end();
-      ranWhileHeld = n > 0;
-      await m6.done();
+    bite('mutation: without the reason the tool\'s stderr is lost from the refusal', reasonLost);
+    // The resolver's `=` refusal removed: a copy beside the original (its imports are relative),
+    // removed again whatever happens.
+    const resolverPath = fileURLToPath(new URL('./resolve-frozen-artifacts.mjs', import.meta.url));
+    const resolverText = _rfs(resolverPath, 'utf8');
+    const eqNeedle = "if (argv.some((a) => a.startsWith('--recompute-socket='))) {";
+    let eqIgnored = false;
+    if (resolverText.split(eqNeedle).length === 2) {
+      const mpath = join(dirname(resolverPath), `.mutant-resolve-${process.pid}.mjs`);
+      try {
+        await writeFile(mpath, resolverText.replace(eqNeedle, 'if (false) {'));
+        const r = spawnSync(process.execPath, [mpath, '--recompute-socket=/run/blocktracer-recompute/x.sock'], { encoding: 'utf8' });
+        eqIgnored = !/--recompute-socket/.test(r.stderr);
+      } finally { await rm(mpath, { force: true }); }
     }
-    bite('mutation: without the lock a caller starts the unit while another holds it', ranWhileHeld);
-    await rm(udir, { recursive: true, force: true });
+    bite('mutation: without the `=` refusal the resolver runs on as if no recomputer were named', eqIgnored);
+    const m10 = await mutantOf('  if (extra.length > 0) {', '  if (false) {');
+    let extraTaken = false;
+    if (m10 !== null) {
+      try { m10.m.socketRecomputer({ socketPath: '/run/x.sock', trustedUid: process.getuid() }); extraTaken = true; } catch { /* refused */ }
+      await m10.done();
+    }
+    bite('mutation: without the option check socketRecomputer takes a trustedUid', extraTaken);
+    const m11 = await mutantOf('  constructor(message) { super(printable(message)); this.name = \'RecomputeFailed\'; }',
+      '  constructor(message) { super(message); this.name = \'RecomputeFailed\'; }');
+    let rawEsc = false;
+    if (m11 !== null) {
+      try { throw new m11.m.RecomputeFailed('stand-in: \x1b]0;x\x07 ‮'); } catch (e) { rawEsc = controls.test(e.message); }
+      await m11.done();
+    }
+    bite('mutation: without the escaping a control sequence from the tool reaches the terminal raw', rawEsc);
+    const m7 = await mutantOf('      if (again.dev !== before.dev || again.ino !== before.ino) {', '      if (false) {');
+    let swapAccepted = false;
+    if (m7 !== null) {
+      looks = 0;
+      const srv = await standIn('good', out(good(A)));
+      try { await runWith(m7.m, { socketPath: srv.path, ...swapped })(out({ executedClassId: A })); swapAccepted = true; } catch { /* refused */ }
+      await srv.close();
+      await m7.done();
+    }
+    bite('mutation: without the second look a socket swapped after the check is used', swapAccepted);
+    await rm(sdir, { recursive: true, force: true });
   }
-  expectCount(204);
+  expectCount(229);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;
@@ -1655,6 +1982,10 @@ async function main() {
   return 0;
 }
 
+// A RUN THAT NEVER REACHES ITS VERDICT FAILS. If main() never settles (an awaited promise nothing
+// will settle), Node exits when its event loop is empty, with code 0 and no verdict printed, and a
+// caller would read that as a pass. This default stands until main() returns its own code.
+process.exitCode = 3;
 main().then((c) => process.exit(c)).catch((e) => {
   console.error(`replay-selftest: ${e.stack ?? e.message}`);
   process.exit(2);
