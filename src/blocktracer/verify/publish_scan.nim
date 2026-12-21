@@ -48,12 +48,29 @@ const committedPatterns = staticRead("../../../tools/chain/private-path-patterns
 const committedAllowlist = staticRead("../../../tools/chain/private-path-allowlist.json")
 
 type
-  ServedView = object
-    ## The origin as this publish leaves it: the tree first, then the store.
+  ServedView = ref object
+    ## The origin as this publish leaves it: for a key the origin holds and the run
+    ## leaves in place (`fromStore`, `publisher.storedCopiesKept`), the stored copy;
+    ## otherwise the tree, then the store.
     tree: string
     store: ObjectStore
+    fromStore: HashSet[string]
+    unreadable: seq[string]  ## kept stored copies the origin could not return
 
 proc fetchRel(v: ServedView, rel: string): tuple[found: bool, data: string, why: string] =
+  # THE STORED COPY IS WHAT STAYS SERVED (SEC-962). A key the run skips because the
+  # origin holds it serves the origin's bytes after the run, so those are the bytes
+  # judged. One the origin no longer has is uploaded from the tree by the cycle (its
+  # own listing decides), so the tree's are read; one it cannot return is recorded and
+  # refuses the run (`servedContainerFindings`).
+  if rel in v.fromStore:
+    let (data, outcome) = v.store.fetch(rel)
+    case outcome
+    of foFound: return (true, data, "")
+    of foAbsent: discard
+    of foUnreadable:
+      if rel notin v.unreadable: v.unreadable.add rel
+      return (true, "", rel & " is held by the origin and could not be read back")
   if fileExists(v.tree / rel):
     try: return (true, readFile(v.tree / rel), "")
     except CatchableError as e: return (true, "", e.msg)
@@ -123,13 +140,20 @@ proc publishScanInputs*(): PublishScanInputs =
 
 proc servedContainerFindings*(store: ObjectStore, treeDir: string,
                               servedKeys: seq[string],
-                              inputs: PublishScanInputs): seq[string] =
+                              inputs: PublishScanInputs,
+                              fromStore = initHashSet[string]()): seq[string] =
   ## Every finding of the in-process scan (see the module comment) over the keys
   ## `servedKeys` of `treeDir` that a publish into `store` serves: each container among
-  ## them, and each trace directory they write into. `[]` passes.
+  ## them, and each trace directory they write into. A key of `fromStore` is read from
+  ## the store, whose copy the run leaves served (`publisher.storedCopiesKept`), and one
+  ## the origin cannot return is a finding. `[]` passes.
   if inputs.why.len > 0: return @[inputs.why]
   let containerKeys = servedKeys.filterIt(it.endsWith(".ct"))
-  let v = ServedView(tree: treeDir, store: store)
+  let v = ServedView(tree: treeDir, store: store, fromStore: fromStore)
+  defer:
+    for rel in v.unreadable:
+      result.add rel & ": the origin holds it and the run leaves it in place, and it " &
+        "could not be read back, so what it would serve cannot be judged"
   let read = v.reader
   let regRel = treeRegistryRel(treeDir)
   let reg = (if regRel.len > 0: v.jsonAt(regRel) else: nil)
@@ -357,5 +381,6 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
 proc publishContainerScanner*(inputs: PublishScanInputs): ContainerScanner =
   ## The scanner `blocktracer-publish` hands `publisher.publishChain`
   ## (`PublishOptions.containerScanner`).
-  result = proc (store: ObjectStore, treeDir: string, servedKeys: seq[string]): seq[string] =
-    servedContainerFindings(store, treeDir, servedKeys, inputs)
+  result = proc (store: ObjectStore, treeDir: string, servedKeys: seq[string],
+                 fromStore: HashSet[string]): seq[string] =
+    servedContainerFindings(store, treeDir, servedKeys, inputs, fromStore)

@@ -2327,7 +2327,8 @@ suite "SEC-962 — the container scan runs once per run, before anything is writ
     var asked: seq[string]
     var storeAtCall: seq[(string, string)]
     let recording: ContainerScanner = proc (s: ObjectStore, t: string,
-                                            keys: seq[string]): seq[string] =
+                                            keys: seq[string],
+                                            fromStore: HashSet[string]): seq[string] =
       inc calls
       asked = keys
       storeAtCall = storeSnapshot(storeDir)

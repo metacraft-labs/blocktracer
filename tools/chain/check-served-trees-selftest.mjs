@@ -26,7 +26,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1758,7 +1758,7 @@ console.log('the publisher scans the containers it serves in process, with no ve
     return bin;
   };
   const skipped = mutantPublisher('scan skipped', 'src/blocktracer/publish/publisher.nim',
-    '    result.findings.add opts.containerScanner(store, treeDir, served)\n', '    discard\n');
+    '    result.findings.add opts.containerScanner(store, treeDir, served, fromStore)\n', '    discard\n');
   const leak = rebuild(withDebug());
   const m1 = bare(leak, skipped);
   ok(m1.status === 0 && servedGen(leak.live) === '2',
@@ -2037,6 +2037,69 @@ console.log('the publisher scans the containers it serves in process, with no ve
     ok(servedGen(m.live) === '2',
       'MUTANT (the stored bytes not compared): the chain switches over the stored debug data (the arm goes red)', mr.stderr);
   }
+
+  // ── EVERY OTHER OBJECT THE ORIGIN KEEPS IS JUDGED AS STORED ─────────────────────
+  // Facts, manifests, position streams and every other object the run skips because
+  // the origin holds it stay served as the origin holds them, so the in-process scan
+  // reads THOSE bytes (`storedCopiesKept`), before any write; one the origin holds and
+  // cannot return refuses the run. Here the tree is clean and the stored copy is not:
+  // stored facts that map the container's address to a withheld class, and a stored
+  // manifest that does not name the container.
+  {
+    const CLS2 = `0x${hex('class-shown')}`;
+    const kept = ({ facts = null, manifest = null } = {}) => scenario((t) => {
+      generation(t.live, '1');
+      withdraw(t.live);
+      if (facts) put(t.live, `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`, facts);
+      if (manifest) put(t.live, `${TRACE}/manifest.json`, manifest);
+      generation(t.site, '2');
+      txObject(t.site, [{ address: A, codeHash: CLS2 }]);
+      admit(t.site, CLS2);
+      trace(t.site, withDebug());
+    });
+    const STALE_FACTS = { chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }] };
+    const STALE_MANIFEST = { schema: 1, chain: CHAIN, tx: TX, sourceBundles: {}, container: { file: 'other.ct' } };
+    const arms = [
+      ['facts mapping its address to a withheld class', { facts: STALE_FACTS }, '[withheld-debug-data]'],
+      ['a manifest that does not name the container', { manifest: STALE_MANIFEST }, 'the manifest beside it does not name it'],
+    ];
+    for (const [what, over, needle] of arms) {
+      const t = kept(over);
+      const before = storeBytes(t.live);
+      const r = bare(t);
+      ok(r.status !== 0 && r.stderr.includes('the container scan has not passed') && r.stderr.includes(needle)
+         && storeBytes(t.live) === before && servedGen(t.live) === '1',
+        `stored ${what}, under a clean tree: refused by the scan of the stored copy, the store unchanged`, r.stderr);
+    }
+    const same = kept();
+    for (const rel of [`d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`, `${TRACE}/manifest.json`]) {
+      mkdirSync(dirname(join(same.live, rel)), { recursive: true });
+      writeFileSync(join(same.live, rel), readFileSync(join(same.site, rel)));
+    }
+    const rs = bare(same);
+    ok(rs.status === 0 && servedGen(same.live) === '2',
+      'CONTROL: the facts and manifest already stored with the tree\'s bytes: the chain switches', rs.stderr);
+    const benign = kept({ facts: { chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS2 }], note: 'stored earlier' } });
+    const rb = bare(benign);
+    ok(rb.status === 0 && servedGen(benign.live) === '2'
+       && readFileSync(join(benign.live, `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`), 'utf8').includes('stored earlier'),
+      'stored facts that differ and pass: judged as stored, the chain switches and the stored copy stays served', rb.stderr);
+    const locked = kept({ facts: STALE_FACTS });
+    const factsPath = join(locked.live, `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`);
+    chmodSync(factsPath, 0o000);
+    const rl = bare(locked);
+    chmodSync(factsPath, 0o644);
+    ok(rl.status !== 0 && rl.stderr.includes('could not be read back') && servedGen(locked.live) === '1',
+      'stored facts the origin holds and cannot return: refused, naming the object', rl.stderr);
+    const treeOnly = mutantPublisher('kept copies judged from the tree', 'src/blocktracer/publish/publisher.nim',
+      '    let fromStore = storedCopiesKept(store, served, opts)\n', '    let fromStore = initHashSet[string]()\n');
+    for (const [what, over] of arms) {
+      const t = kept(over);
+      const r = bare(t, treeOnly);
+      ok(r.status === 0 && servedGen(t.live) === '2',
+        `MUTANT (the kept copies judged from the tree): the chain switches over stored ${what} (the arm goes red)`, r.stderr);
+    }
+  }
 }
 
 // ── Every caller publishes through the scan (tools/chain/scanned-publish.mjs) ─────
@@ -2215,6 +2278,9 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
   + 6
   // A stored container that differs from the tree's: refused, its control, the mutant.
-  + 3);
+  + 3
+  // Every other kept object judged as stored: two refusals, the control, the benign
+  // differing copy, the unreadable copy, and the mutant's two red arms.
+  + 7);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

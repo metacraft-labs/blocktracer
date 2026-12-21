@@ -262,13 +262,17 @@ type
                                     ## source-display list no longer admits their bundle
 
   ContainerScanner* = proc (store: ObjectStore, treeDir: string,
-                            servedKeys: seq[string]): seq[string] {.closure.}
+                            servedKeys: seq[string],
+                            fromStore: HashSet[string]): seq[string] {.closure.}
     ## The container scan run IN THIS PROCESS, once per run and before the run writes
     ## anything (`assertRunScanned`): every finding over the keys `servedKeys` of
     ## `treeDir` that a publish into `store` serves (its containers, and the trace
     ## directories it writes into), `[]` when they pass
-    ## (`verify/publish_scan.publishContainerScanner`). A type here so
-    ## this module does not import the decoder; `blocktracer-publish` always sets one.
+    ## (`verify/publish_scan.publishContainerScanner`). `fromStore` names the tree keys
+    ## the origin already holds and the run leaves in place (`storedCopiesKept`): the
+    ## scan reads those from the store, since the stored copy is what stays served. A
+    ## type here so this module does not import the decoder; `blocktracer-publish`
+    ## always sets one.
 
   PublishOptions* = object
     chain*: string             ## "" ⇒ discover chains under d/
@@ -1412,6 +1416,41 @@ proc storedContainerConflicts*(store: ObjectStore, treeDir: string,
         "at this key, and a container is never overwritten (a determinism incident), so " &
         "the origin would serve bytes the scan did not judge"
 
+proc keepsStoredCopy*(key: string, opts: PublishOptions): bool =
+  ## Whether a run with `opts` leaves the origin's copy of tree key `key` in place when
+  ## the origin already holds one, so that the STORED bytes, not the tree's, are what
+  ## the key serves after the run (SEC-962). Read from the cycle's own strategy:
+  ##
+  ## * a pointer and `current.json` (`stUnconditional`) are rewritten from the tree, and
+  ##   so is a page `overwritePages` names (rewritten after the switch; a stored page
+  ##   whose `bt-head` mark is ahead is kept, and no scan reads a page);
+  ## * `/t/**` containers and manifests (`stContentHash`) are never overwritten;
+  ## * any other content (`stKeyExistence`) is skipped when present, unless the run
+  ##   supersedes it: under `refreshContent`, and for a block object always
+  ##   (`supersedableKey`), a differing stored copy is replaced by the tree's bytes.
+  if key in opts.overwritePages: return false
+  case strategyOf(classOf(key))
+  of stUnconditional: false
+  of stContentHash: true
+  of stKeyExistence: not (opts.refreshContent or supersedableKey(key))
+
+proc storedCopiesKept*(store: ObjectStore, servedKeys: seq[string],
+                       opts: PublishOptions): HashSet[string] =
+  ## THE NON-CONTAINER OBJECTS THE ORIGIN WILL GO ON SERVING FROM ITS OWN COPY
+  ## (SEC-962): every JSON key of `servedKeys` the origin already holds and the run
+  ## leaves in place (`keepsStoredCopy`). The in-process scan reads these from the
+  ## store, so the facts, manifests, position streams, call traces, instruction
+  ## listings, bundles and generation maps it judges are the bytes the origin serves
+  ## after the run, not the tree's. Containers are not here: a stored container must
+  ## equal the tree's (`storedContainerConflicts`), so the tree's bytes are the served
+  ## ones. The scan reads only JSON objects and containers, so a page or an asset is
+  ## never asked for. One scoped listing; it reads nothing and writes nothing.
+  let candidates = servedKeys.filterIt(it.endsWith(".json") and keepsStoredCopy(it, opts))
+  if candidates.len == 0: return
+  let listed = listScoped(store, listingPrefixes(candidates))
+  for k in candidates:
+    if listed.hasKey(k): result.incl k
+
 proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
                       opts: PublishOptions): tuple[subject: string, findings: seq[string],
                                                    stored: StoredBytes] =
@@ -1419,6 +1458,9 @@ proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
   ## `chains` from `treeDir` serves (`servedKeysOfRun`), from the in-process scanner
   ## when one is set (a verdict, when given too, is checked in addition) and otherwise
   ## from the verdict alone. `subject` names what the run switches, for the refusal.
+  ## The in-process scanner judges the stored copy of every object the run leaves in
+  ## place (`storedCopiesKept`); a verdict binds containers only, and judges none of
+  ## them, which is one reason a verdict alone is for library callers.
   ## Reads only: nothing is written to `store`.
   var generations = initOrderedTable[string, string]()
   var subjects: seq[string]
@@ -1445,7 +1487,8 @@ proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
   result.findings.add conflicts.findings
   result.stored = conflicts.stored
   if opts.containerScanner != nil:
-    result.findings.add opts.containerScanner(store, treeDir, served)
+    let fromStore = storedCopiesKept(store, served, opts)
+    result.findings.add opts.containerScanner(store, treeDir, served, fromStore)
     if opts.containerScanVerdict.len > 0:
       result.findings.add containerScanFindings(treeDir, generations, containers, opts)
   else:
