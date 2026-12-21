@@ -159,3 +159,27 @@ proc boundCopy*(src, tag: string): string =
   removeDir result
   copyDir(src, result)
   bindCapture(result)
+
+proc unbindCapture*(dir: string) =
+  ## The inverse of `bindCapture` for the binding statement alone: remove `binding` and
+  ## `pin` from every record of the capture at `dir` whose origin names the bound
+  ## release (the snapshot's artifact entries and the source bundles). Everything else,
+  ## the debug information and digests included, is left as it is. A committed capture
+  ## that states the binding (`tools/chain/bind-pinned-records.mjs`) then reads as the
+  ## capture its runtime wrote, for a case whose subject is a class that states none.
+  proc unbind(n: JsonNode) =
+    if n.kind == JObject and n{"origin"}.getStr.startsWith(BoundOrigin):
+      for k in ["binding", "pin"]:
+        if n.hasKey(k): n.delete(k)
+  if dirExists(dir / "sources"):
+    for f in walkDir(dir / "sources"):
+      if not f.path.endsWith(".json"): continue
+      var doc = parseJson(readFile(f.path))
+      if doc{"bundles"} != nil and doc["bundles"].kind == JArray:
+        for b in doc["bundles"]: unbind(b)
+      writeFile(f.path, $doc)
+  var snap = parseJson(readFile(dir / "snapshot.json"))
+  for t in snap["transactions"]:
+    if t{"artifacts"} != nil and t["artifacts"].kind == JArray:
+      for a in t["artifacts"]: unbind(a)
+  writeFile(dir / "snapshot.json", $snap)

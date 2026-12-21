@@ -584,6 +584,7 @@ sec962-selftest:
     node tools/chain/publish-invocations-selftest.mjs
     node tools/chain/chain-data-host-selftest.mjs
     node tools/chain/synthetic-sidecar-production-selftest.mjs
+    node tools/chain/bind-pinned-records-selftest.mjs
 
 # The publisher's container scan over a whole built site (SEC-962): every container, trace
 # directory and facts object of TREE, with an empty store, as a whole-site deploy serves it.

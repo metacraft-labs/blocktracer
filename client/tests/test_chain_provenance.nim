@@ -5687,16 +5687,29 @@ const
   GateTx = "0x0a807e4e9909fc66ceeb52e4192406077a06ce378ab9e00717555fbd41b50592"
   GateClass = "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4"
 
-proc gateTree(tag: string, bound: bool): string =
+proc gateTree(tag: string, bound: bool, asCommitted = false): string =
+  ## `bound` binds the copy (`bindCapture`); otherwise its binding is removed
+  ## (`unbindCapture`), which is the capture as its runtime wrote it. `asCommitted`
+  ## ingests the committed capture with neither edit.
   let src = chainFixtures / GateChain
   let inDir = getTempDir() / ("bt-gate-in-" & tag)
   result = getTempDir() / ("bt-gate-out-" & tag)
   removeDir inDir
   removeDir result
   copyDir(src, inDir)
-  if bound: bindCapture(inDir)
+  if not asCommitted:
+    if bound: bindCapture(inDir) else: unbindCapture(inDir)
   discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result, snapshotDir: inDir))
   removeDir inDir
+
+proc unboundCopyOf(tag: string): string =
+  ## A copy of the committed capture with its binding removed (`unbindCapture`): the
+  ## capture as its runtime wrote it, for a run that must withhold the class. The caller
+  ## removes it.
+  result = getTempDir() / ("bt-gate-unbound-" & tag)
+  removeDir result
+  copyDir(chainFixtures / GateChain, result)
+  unbindCapture(result)
 
 proc noirDocuments(outDir: string): int =
   let s = debugSessionFor(newDataRoot(outDir), GateChain, GateTx)
@@ -5781,12 +5794,21 @@ suite "21 — the source pane reads the class decision":
     ck "FeeJuice::public_dispatch" in gateFrameNames(outDir)
     ck gateBadge(outDir) != "Bytecode only"
 
-  test "the committed capture, which states no binding, shows none of them":
+  test "the capture as its runtime wrote it, which states no binding, shows none of them":
     let outDir = gateTree("asis", bound = false)
     defer: removeDir outDir
     ck noirDocuments(outDir) == 0
     ck "FeeJuice::public_dispatch" notin gateFrameNames(outDir)
     ck gateBadge(outDir) == "Bytecode only"
+
+  test "the committed capture, bound to the pinned release, shows all three":
+    # As committed: `tools/chain/bind-pinned-records.mjs` stated the pinned binding on
+    # its FeeJuice records, with debug information re-derived from the release.
+    let outDir = gateTree("committed", bound = false, asCommitted = true)
+    defer: removeDir outDir
+    ck noirDocuments(outDir) > 0
+    ck "FeeJuice::public_dispatch" in gateFrameNames(outDir)
+    ck gateBadge(outDir) != "Bytecode only"
 
   test "a transaction object that states a decision is not read":
     let outDir = gateTree("txonly", bound = true)
@@ -5837,13 +5859,16 @@ suite "21 — the source pane reads the class decision":
 
   test "a later full generation that withholds the class withdraws it from the pane":
     # A published object is never deleted, so the first generation's pointer is still
-    # in the tree; the second generation, from the capture as committed (no binding),
-    # replaces it with a withdrawal.
+    # in the tree; the second generation, from the capture stating no binding, replaces
+    # it with a withdrawal.
     let outDir = gateTree("full-withdraw", bound = true)
-    defer: removeDir outDir
+    let unbound = unboundCopyOf("full-withdraw")
+    defer:
+      removeDir outDir
+      removeDir unbound
     ck noirDocuments(outDir) > 0
     discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, generation: "2",
-                                        snapshotDir: chainFixtures / GateChain))
+                                        snapshotDir: unbound))
     ck noirDocuments(outDir) == 0
     ck "FeeJuice::public_dispatch" notin gateFrameNames(outDir)
     ck gateBadge(outDir) == "Bytecode only"
@@ -5851,12 +5876,14 @@ suite "21 — the source pane reads the class decision":
   test "a delta that withholds the class its base admits withdraws it from the pane":
     let served = gateTree("delta-withdraw", bound = true)
     let delta = getTempDir() / "bt-gate-out-delta-withdraw-delta"
+    let unbound = unboundCopyOf("delta-withdraw")
     removeDir delta
     defer:
       removeDir served
       removeDir delta
+      removeDir unbound
     discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: delta, baseDir: served, generation: "2",
-                                        snapshotDir: chainFixtures / GateChain))
+                                        snapshotDir: unbound))
     # The delta published over its base, as the caller merges them.
     for p in walkDirRec(delta):
       let rel = relativePath(p, delta)
@@ -5883,4 +5910,5 @@ suite "21 — the source pane reads the class decision":
       ck gateBadge(outDir) == "Bytecode only"
 
   test "assertion count":
-    expectCount(3 + 3 + 2 + 3 + 5 + 2 + 4 + 3 + 3 * 2)
+    # The second 3 is the committed (bound) capture's arm.
+    expectCount(3 + 3 + 3 + 2 + 3 + 5 + 2 + 4 + 3 + 3 * 2)
