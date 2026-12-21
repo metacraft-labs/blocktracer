@@ -16,10 +16,20 @@
 // ── IT EXECUTES THE DECISION, IT DOES NOT READ IT ─────────────────────────────────────
 //
 // A static check over the YAML would assert that `$CHAIN_ARG` appears on the right line,
-// which a comment could satisfy. So this extracts the step's flag-assembly FRAGMENT,
-// substitutes the `${{ inputs.* }}` expressions GitHub would substitute, and RUNS it
-// under bash with `blocktracer-publish` stubbed to record its argv. What is asserted is
-// the argv the publisher would actually have received.
+// which a comment could satisfy. So this extracts the step's flag-assembly FRAGMENT and
+// RUNS it under bash with `blocktracer-publish` stubbed to record its argv, with the
+// step's `IN_*` environment variables set the way the step's `env:` sets them from the
+// inputs. What is asserted is the argv the publisher would actually have received.
+//
+// ── NO EXPRESSION IN THE SCRIPT ───────────────────────────────────────────────────────
+//
+// The step holds the production R2 key, and a `${{ … }}` in its `run:` body is pasted
+// into the script before bash parses it, so a crafted input would run as code. Every
+// input reaches the script through `env:` instead. So this REFUSES any `${{` left in
+// the Publish step's `run:` body, and refuses an `IN_*` variable the step's `env:` does
+// not bind to the input this check sets it from. (Until the inputs moved to `env:`, this
+// check substituted the expressions itself, and its dry-run anchor was the expression
+// form; after the move that anchor matched nothing, and this check refused every tree.)
 //
 // The fragment is bounded by anchors rather than line numbers, and a missing anchor is a
 // REFUSAL rather than a skip: the step being restructured is exactly when this must speak
@@ -56,11 +66,47 @@ export function publishStepBody(text) {
   return { body: out.join("\n") };
 }
 
+/** The step's `env:` bindings, `NAME: value`, between `- name: Publish` and its `run:`. */
+export function publishStepEnv(text) {
+  const lines = text.split("\n");
+  const i = lines.findIndex((l) => /^\s*- name: Publish$/.test(l));
+  if (i < 0) return { error: "no `- name: Publish` step in the workflow" };
+  const env = {};
+  for (let k = i + 1; k < lines.length && !/^\s*run: \|/.test(lines[k]); k++) {
+    const m = lines[k].match(/^\s+([A-Z][A-Z0-9_]*):\s*(.*?)\s*$/);
+    if (m) env[m[1]] = m[2];
+  }
+  return { env };
+}
+
+/** The inputs this check sets, and the `IN_*` variable the step must bind each to. */
+export const INPUT_ENV = {
+  "render-over-live": "IN_RENDER_OVER_LIVE",
+  refresh: "IN_REFRESH",
+  chain: "IN_CHAIN",
+  "dry-run": "IN_DRY_RUN",
+};
+
+/** Refusals about how the step's script receives its inputs: an expression left in the
+ *  `run:` body, or an `IN_*` binding missing or bound to something other than its input. */
+export function wiringProblems(body, env) {
+  const problems = [];
+  const lines = body.split("\n");
+  lines.forEach((l, k) => {
+    if (l.includes("${{")) problems.push(`the run: body writes an expression into the script (body line ${k + 1}): ${l.trim()}`);
+  });
+  for (const [input, name] of Object.entries(INPUT_ENV)) {
+    const want = `\${{ inputs.${input} }}`;
+    if (env[name] !== want) problems.push(`env ${name} is ${env[name] === undefined ? "not set" : `\`${env[name]}\``}, expected \`${want}\``);
+  }
+  return problems;
+}
+
 /** From `REFRESH=""` through the end of the dry-run branch: the decision under test. */
 export function flagFragment(body) {
   const start = body.indexOf('REFRESH=""');
   if (start < 0) return { error: 'the body no longer contains `REFRESH=""`' };
-  const marker = 'if [ "${{ inputs.dry-run }}" = "true" ]; then';
+  const marker = 'if [ "$IN_DRY_RUN" = "true" ]; then';
   const dry = body.indexOf(marker, start);
   if (dry < 0) return { error: "the dry-run branch is not below the flag assembly — " +
     "which is the defect 2ccbd0d fixed, so this is a refusal and not a parse failure" };
@@ -74,19 +120,23 @@ export function flagFragment(body) {
   return { fragment: body.slice(start, fiAfter + 2) };
 }
 
-/** Substitute the expressions GitHub would. An expression this does not know is a
- *  REFUSAL: a silently-empty input would make every assertion below vacuous. */
+/** The environment GitHub would give the step for these inputs. An `IN_*` variable the
+ *  fragment reads and this check does not set is a REFUSAL: a silently-empty input would
+ *  make every assertion below vacuous. */
 export function render(fragment, inputs) {
-  const unknown = [];
-  const out = fragment.replace(/\$\{\{\s*inputs\.([a-z-]+)\s*\}\}/g, (_, name) => {
-    if (!(name in inputs)) { unknown.push(name); return ""; }
-    return String(inputs[name]);
-  });
-  return unknown.length ? { error: `the fragment names inputs this check does not set: ${[...new Set(unknown)].join(", ")}` }
-                        : { rendered: out };
+  const known = new Set(Object.values(INPUT_ENV));
+  const unknown = [...new Set([...fragment.matchAll(/\$\{?(IN_[A-Z0-9_]+)/g)].map((m) => m[1]))]
+    .filter((n) => !known.has(n));
+  if (unknown.length) return { error: `the fragment reads variables this check does not set: ${unknown.join(", ")}` };
+  const env = {};
+  for (const [input, name] of Object.entries(INPUT_ENV)) {
+    if (!(input in inputs)) return { error: `this case does not set input ${input}` };
+    env[name] = String(inputs[input]);
+  }
+  return { rendered: fragment, env };
 }
 
-export function runFragment(rendered, { chainsInTree = ["demo"] } = {}) {
+export function runFragment(rendered, { chainsInTree = ["demo"], env = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "pubflags-"));
   try {
     for (const c of chainsInTree) mkdirSync(join(dir, "site", "d", c), { recursive: true });
@@ -107,7 +157,7 @@ export function runFragment(rendered, { chainsInTree = ["demo"] } = {}) {
     writeFileSync(script, `set -uo pipefail\nRUNNER_TEMP=${JSON.stringify(join(dir, "tmp"))}\nmkdir -p "$RUNNER_TEMP"\n${rendered}\n`);
     const r = spawnSync("bash", [script], {
       cwd: dir, encoding: "utf8", timeout: 20_000,
-      env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}` },
+      env: { ...process.env, ...env, PATH: `${join(dir, "bin")}:${process.env.PATH}` },
     });
     let argv = "";
     try { argv = readFileSync(rec, "utf8"); } catch { argv = ""; }
@@ -142,6 +192,13 @@ export function main() {
   catch (e) { console.log(`::error::${WORKFLOW} is unreadable: ${e.message}`); return 1; }
   const step = publishStepBody(text);
   if (step.error) { console.log(`::error::${step.error}`); return 1; }
+  const stepEnv = publishStepEnv(text);
+  if (stepEnv.error) { console.log(`::error::${stepEnv.error}`); return 1; }
+  const wiring = wiringProblems(step.body, stepEnv.env);
+  if (wiring.length) {
+    for (const w of wiring) console.log(`::error::${w}`);
+    return 1;
+  }
   const frag = flagFragment(step.body);
   if (frag.error) { console.log(`::error::${frag.error}`); return 1; }
 
@@ -149,7 +206,7 @@ export function main() {
   for (const c of CASES) {
     const r = render(frag.fragment, c.inputs);
     if (r.error) { console.log(`  FAIL  ${c.name}\n        ${r.error}`); failures += 1; continue; }
-    const got = runFragment(r.rendered);
+    const got = runFragment(r.rendered, { env: r.env });
     const problems = [];
     const wantStatus = c.wantStatus ?? 0;
     if (got.status !== wantStatus) problems.push(`exit ${got.status}, wanted ${wantStatus}`);
