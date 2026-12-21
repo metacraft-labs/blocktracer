@@ -32,7 +32,7 @@
 ## `tools/chain/check-served-trees-selftest.mjs` runs the real scan over real
 ## containers into the real publisher.
 
-import std/[unittest, os, strutils, sha1, sequtils, sets, json]
+import std/[unittest, os, strutils, sha1, sequtils, sets, json, algorithm]
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
 import ../src/blocktracer/publish/objectstore
@@ -2204,3 +2204,127 @@ suite "SEC-962 — the container scan: no switch without a passing verdict for e
       withVerdict(verdictFile("scan-clean", unscannedVerdictJson(tree))))
     check said == ""
     check readSyncState(store, DemoChain).generation == "1"
+
+suite "SEC-962 — the container scan runs once per run, before anything is written":
+  # The run's scan (`publisher.assertRunScanned`) judges every key the run serves
+  # before the first lease, upload, pointer, registry merge or withdrawal. Each arm
+  # hands the publisher a FAILING verdict and shows the store is byte-identical
+  # afterwards, leases included. The one stand-in beside the header's: a scanner that
+  # records what it was asked and what the store held at that moment (`recording`),
+  # because the claim is about WHEN and OVER WHAT the publisher calls the scan, not
+  # about the scan's rules, which `tools/chain/check-served-trees-selftest.mjs`
+  # drives with the real scanner over real containers.
+  proc storeSnapshot(dir: string): seq[(string, string)] =
+    if not dirExists(dir): return
+    for p in walkDirRec(dir, relative = true):
+      result.add (p.replace('\\', '/'), readFile(dir / p))
+    result.sort()
+
+  proc seededStore(name: string): string =
+    ## A store holding one unrelated object, so "unchanged" is not "still empty".
+    result = tmp(name)
+    createDir result / "keep"
+    writeFile(result / "keep" / "me.json", "{\"kept\": true}\n")
+
+  proc failingVerdict(tree, name: string): string =
+    var doc = unscannedVerdictJson(tree)
+    doc["verdict"] = %"fail"
+    doc["findings"] = %*["a planted finding"]
+    result = tmp(name) / "verdict.json"
+    writeFile(result, pretty(doc) & "\n")
+
+  proc refusedUnchanged(tree, storeDir: string, opts: PublishOptions,
+                        one = ""): tuple[said: string, unchanged: bool] =
+    let before = storeSnapshot(storeDir)
+    let store = newLocalObjectStore(storeDir)
+    try:
+      if one.len > 0: discard publisher.publishChain(store, tree, one, opts)
+      else: discard publisher.publishTree(store, tree, opts)
+    except PublishError as e:
+      result.said = e.msg
+    result.unchanged = storeSnapshot(storeDir) == before
+
+  # A tree whose first chain (by name) switches nothing: `aaa` carries the demo
+  # chain's objects and no `current.json`, so its cycle settles every site-level
+  # object (`t/**` among them) before `demo`'s cycle reaches its switch.
+  let firstNoPtr = tmp("runscan-first-noptr")
+  genGen1(firstNoPtr, seed)
+  copyDir(firstNoPtr / "d" / DemoChain, firstNoPtr / "d" / "aaa")
+  removeFile(firstNoPtr / "d" / "aaa" / "current.json")
+  var allCt: seq[string]
+  for p in walkDirRec(firstNoPtr, relative = true):
+    if p.endsWith(".ct"): allCt.add p.replace('\\', '/')
+  allCt.sort()
+
+  test "vacuity: the tree serves containers, and `aaa` sorts first and switches nothing":
+    check allCt.len > 0
+    check not fileExists(firstNoPtr / "d" / "aaa" / "current.json")
+    check "aaa" < DemoChain
+
+  test "a first chain with no current.json: refused, and the store is unchanged, leases included":
+    var o = defaultOptions()           # takeLease: a lease would be a write too
+    o.containerScanVerdict = failingVerdict(firstNoPtr, "runscan-v1")
+    let (said, unchanged) = refusedUnchanged(firstNoPtr, seededStore("runscan-s1"), o)
+    check "container scan has not passed for chain 'aaa' (whose tree switches no generation), generation 1 of chain 'demo'" in said
+    check "a planted finding" in said
+    check unchanged
+
+  test "a run halted before the pointer: refused, and the store is unchanged":
+    let tree = tmp("runscan-halt-tree")
+    genGen1(tree, seed)
+    var o = defaultOptions()
+    o.haltBeforePointer = true
+    o.containerScanVerdict = failingVerdict(tree, "runscan-v2")
+    let (said, unchanged) = refusedUnchanged(tree, seededStore("runscan-s2"), o)
+    check "container scan has not passed for generation 1 of chain 'demo'" in said
+    check unchanged
+
+  test "a tree whose only chain switches nothing: refused, and the store is unchanged":
+    let tree = tmp("runscan-noptr-tree")
+    genGen1(tree, seed)
+    removeFile(tree / "d" / DemoChain / "current.json")
+    var o = defaultOptions()
+    o.containerScanVerdict = failingVerdict(tree, "runscan-v3")
+    let (said, unchanged) = refusedUnchanged(tree, seededStore("runscan-s3"), o)
+    check "container scan has not passed for chain 'demo' (whose tree switches no generation)" in said
+    check unchanged
+
+  test "the one-chain publishChain: refused before its cycle writes":
+    let tree = tmp("runscan-one-tree")
+    genGen1(tree, seed)
+    var o = defaultOptions()
+    o.haltBeforePointer = true
+    o.containerScanVerdict = failingVerdict(tree, "runscan-v4")
+    let (said, unchanged) = refusedUnchanged(tree, seededStore("runscan-s4"), o, one = DemoChain)
+    check "container scan has not passed for generation 1 of chain 'demo'" in said
+    check unchanged
+
+  test "the scanner is called once, over every container the run serves, before any write":
+    let storeDir = seededStore("runscan-s5")
+    let before = storeSnapshot(storeDir)
+    var calls = 0
+    var asked: seq[string]
+    var storeAtCall: seq[(string, string)]
+    let recording: ContainerScanner = proc (s: ObjectStore, t: string,
+                                            keys: seq[string]): seq[string] =
+      inc calls
+      asked = keys
+      storeAtCall = storeSnapshot(storeDir)
+    var o = defaultOptions()
+    o.containerScanner = recording
+    discard publisher.publishTree(newLocalObjectStore(storeDir), firstNoPtr, o)
+    check calls == 1
+    let sameKeys = asked.sorted == allCt      # a bool, so a failure does not print the lists
+    check sameKeys
+    let untouched = storeAtCall == before
+    check untouched
+    check readSyncState(newLocalObjectStore(storeDir), DemoChain).generation == "1"
+
+  test "CONTROL: a passing verdict publishes the same tree, and the store changes":
+    let storeDir = seededStore("runscan-s6")
+    let before = storeSnapshot(storeDir)
+    var o = defaultOptions()
+    o.containerScanVerdict = unscannedVerdictFor(firstNoPtr)
+    discard publisher.publishTree(newLocalObjectStore(storeDir), firstNoPtr, o)
+    check storeSnapshot(storeDir) != before
+    check readSyncState(newLocalObjectStore(storeDir), DemoChain).generation == "1"

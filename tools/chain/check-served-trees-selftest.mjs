@@ -1690,17 +1690,49 @@ console.log('the publisher scans the containers it serves in process, with no ve
        && r.stderr.includes(needle) && servedGen(t.live) === '1',
        `${what} in a served container: the publish is refused by its own scan, naming it; generation 1 stays served`);
   }
+  // THE SCAN RUNS BEFORE ANY WRITE, whatever the run switches: a run halted before its
+  // pointer, and a tree whose chain switches nothing, are refused with the store (the
+  // live copy) byte-identical, the lease namespace included.
+  const storeBytes = (dir) => {
+    const out = [];
+    const walk = (d) => {
+      for (const n of readdirSync(d, { withFileTypes: true })) {
+        const p = join(d, n.name);
+        if (n.isDirectory()) walk(p); else out.push(`${p.slice(dir.length)}\0${readFileSync(p).toString('base64')}`);
+      }
+    };
+    walk(dir);
+    return out.sort().join('\n');
+  };
+  {
+    const halted = rebuild(withDebug());
+    const noSwitch = rebuild(withDebug());
+    rmSync(join(noSwitch.site, `d/${CHAIN}/current.json`));
+    const before = [storeBytes(halted.live), storeBytes(noSwitch.live)];
+    const h = spawnSync(pubBin, ['--tree', halted.site, '--backend', 'local', '--dest', halted.live,
+      '--chain', CHAIN, '--quiet', '--halt-before-pointer'], { encoding: 'utf8' });
+    const s = spawnSync(pubBin, ['--tree', noSwitch.site, '--backend', 'local', '--dest', noSwitch.live,
+      '--chain', CHAIN, '--quiet'], { encoding: 'utf8' });
+    ok(h.status !== 0 && h.stderr.includes('[withheld-debug-data]') && storeBytes(halted.live) === before[0]
+       && s.status !== 0 && s.stderr.includes('[withheld-debug-data]') && storeBytes(noSwitch.live) === before[1],
+      'a run halted before its pointer, and a tree that switches nothing, are refused by the scan with the store unchanged');
+  }
   // The mutants, built from a copy of the sources (the decoder's paths from the dev shell).
   const lib = process.env.CT_TRACE_FORMAT_NIM_SRC;
   const nimPaths = [`-p:${lib}/src`, ...(process.env.CT_NIM_EXTRA_PATHS ?? '').split(':').filter(Boolean).map((q) => `-p:${q}`)];
-  const mutantPublisher = (name, file, from, to) => {
+  const mutantPublisher = (name, file, from, to, more = []) => {
     const root = join(WORK, `publisher-${name}`);
     cpSync(join(REPO, 'src'), join(root, 'src'), { recursive: true });
     cpSync(HERE, join(root, 'tools', 'chain'), { recursive: true, filter: (q) => !q.startsWith(join(HERE, 'fixtures')) });
     const target = join(root, file);
     const before = readFileSync(target, 'utf8');
     assert.equal(before.split(from).length, 2, `the mutation "${name}" has one target in ${file}`);
-    writeFileSync(target, before.replace(from, to));
+    let after = before.replace(from, to);
+    for (const [f2, t2] of more) {
+      assert.equal(after.split(f2).length, 2, `the mutation "${name}" has one target in ${file}`);
+      after = after.replace(f2, t2);
+    }
+    writeFileSync(target, after);
     const bin = join(root, 'blocktracer-publish');
     const r = spawnSync('nim', ['c', '--hints:off', '--warnings:off', ...nimPaths, `-p:${join(root, 'src')}`,
       `--nimcache:${join(root, 'nimcache')}`, `-o:${bin}`, join(root, 'src', 'blocktracer_publish.nim')],
@@ -1710,7 +1742,7 @@ console.log('the publisher scans the containers it serves in process, with no ve
     return bin;
   };
   const skipped = mutantPublisher('scan skipped', 'src/blocktracer/publish/publisher.nim',
-    '      scan = opts.containerScanner(store, treeDir, servedContainers)\n', '      scan = @[]\n');
+    '    result.findings.add opts.containerScanner(store, treeDir, containers)\n', '    discard\n');
   const leak = rebuild(withDebug());
   const m1 = bare(leak, skipped);
   ok(m1.status === 0 && servedGen(leak.live) === '2',
@@ -1720,6 +1752,65 @@ console.log('the publisher scans the containers it serves in process, with no ve
   const m2 = bare(rebuild(bytecodeOnly), unset);
   ok(m2.status !== 0 && m2.stderr.includes('no container-scan verdict was given'),
     'MUTANT (the CLI sets no scanner): even the clean generation is refused for want of a verdict (the control goes red)');
+  // ── --backend s3: A FAILING SCAN MAKES ZERO OBJECT-STORE WRITES ────────────────
+  // The R2 workflows run the publisher with `--backend s3` and no verdict, so the
+  // in-process scan is their gate. The publisher here is the real one and its S3 store
+  // the real one (`S3ObjectStore`, which runs `aws` for every call). THE STAND-IN is
+  // `aws` itself: no S3 endpoint is reachable from this suite, so a shim first on PATH
+  // answers every read as an empty bucket (a listing with no keys, a 404 for an object)
+  // and records every invocation. The claim is about which calls the publisher makes,
+  // which the record shows exactly: no `put-object` (a lease, a pointer), no
+  // `delete-object`, no `cp`/`sync`/`mv`/`rm` into the bucket.
+  {
+    const shimDir = join(WORK, 'aws-shim');
+    mkdirSync(shimDir, { recursive: true });
+    writeFileSync(join(shimDir, 'aws'), [
+      '#!/bin/sh',
+      'printf \'%s\\n\' "$*" >> "$AWS_SHIM_LOG"',
+      'case "$*" in',
+      '  *list-objects-v2*) echo \'{}\'; exit 0 ;;',
+      '  *head-object*|*get-object*) echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2; exit 254 ;;',
+      '  "s3 cp s3://"*) echo "An error occurred (NoSuchKey) when calling the GetObject operation: The specified key does not exist." >&2; exit 1 ;;',
+      'esac',
+      'exit 0', ''].join('\n'), { mode: 0o755 });
+    const writes = (log) => log.split('\n').filter((l) => /put-object|delete-object/.test(l)
+      || /^s3 (sync|mv|rm)\b/.test(l) || (/^s3 cp\b/.test(l) && !/^s3 cp s3:\/\//.test(l)));
+    let sN = 0;
+    const s3Publish = (t, bin = pubBin) => {
+      const log = join(WORK, `aws-${sN++}.log`);
+      writeFileSync(log, '');
+      const r = spawnSync(bin, ['--tree', t.site, '--backend', 's3', '--bucket', 'scan-gate-bucket',
+        '--endpoint', 'http://127.0.0.1:9', '--chain', CHAIN, '--quiet'], { encoding: 'utf8',
+        env: { ...process.env, PATH: `${shimDir}:${process.env.PATH}`, AWS_SHIM_LOG: log } });
+      return { ...r, log: readFileSync(log, 'utf8') };
+    };
+    // The bucket starts empty, so the site carries everything the scan reads: the
+    // generation, the transaction's facts and the class's withdrawal.
+    const s3Tree = (spec) => scenario((t) => {
+      generation(t.site, '2');
+      txObject(t.site);
+      withdraw(t.site);
+      trace(t.site, spec);
+    });
+    const dirty = s3Publish(s3Tree(withDebug()));
+    ok(dirty.status !== 0 && dirty.stderr.includes('[withheld-debug-data]') && dirty.log.trim().length > 0
+       && writes(dirty.log).length === 0,
+      '--backend s3, the scan failing: refused, and the publisher made no write to the bucket (no lease, put or delete)',
+      `${dirty.stderr}\n${dirty.log}`);
+    const clean = s3Publish(s3Tree(bytecodeOnly));
+    ok(writes(clean.log).length > 0,
+      'CONTROL: --backend s3 with a passing scan does write (the record sees writes when there are any)', clean.log);
+    const late = mutantPublisher('scan after the first write', 'src/blocktracer/publish/publisher.nim',
+      '  assertRunScanned(store, treeDir, chains, opts)\n  var done = initHashSet[string]()\n',
+      '  var done = initHashSet[string]()\n',
+      [['        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n',
+        '        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n' +
+        '    assertRunScanned(store, treeDir, chains, opts)\n']]);
+    const m3 = s3Publish(s3Tree(withDebug()), late);
+    ok(m3.status !== 0 && writes(m3.log).some((l) => l.includes('_leases/')),
+      'MUTANT (the scan after the lease): the failing scan still refuses, but the lease was already written (the arm goes red)',
+      m3.log);
+  }
 }
 
 // ── Every caller publishes through the scan (tools/chain/scanned-publish.mjs) ─────
@@ -1887,7 +1978,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   + 8
   // Every caller publishes through the scan (scanned-publish.mjs, the follower).
   + 9
-  // The publisher's own in-process scan, and its two mutants.
-  + 6);
+  // The publisher's own in-process scan, its run-before-any-write arm, its two mutants,
+  // and --backend s3's zero writes on a failing scan with its control and mutant.
+  + 10);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

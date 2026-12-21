@@ -1813,6 +1813,9 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // The scratch attestation's guard compiles every production entry point with the
     // trace-format library on the path, so it needs the dev shell too.
     ['scratch-attestation-guard-selftest.mjs', 'tools/chain/scratch-attestation-guard-selftest.mjs'],
+    // Offline and node only, but registering it in `chain-selftest` is a workflow change;
+    // until that lands, `just sec962-selftest` runs it.
+    ['publish-invocations-selftest.mjs', 'tools/chain/publish-invocations-selftest.mjs'],
   ];
   const terms = [];
   for (const [file, re] of declared) {

@@ -571,6 +571,8 @@ check-chain-compat-selftest:
 # runtime trust table, the follower re-running a raced publish, and the check of
 # the trees a new client will serve (check-served-trees.mjs builds its helper and
 # its fixture writer against $CT_TRACE_FORMAT_NIM_SRC, so it needs the dev shell).
+# Every workflow and script running `blocktracer-publish` runs the in-repo build with no
+# flag that relaxes the scan (offline, node only).
 # They are kept out of `chain-selftest` because that recipe's membership and
 # counts are mirrored in the CI workflow, which this change does not edit.
 sec962-selftest:
@@ -579,6 +581,7 @@ sec962-selftest:
     node tools/chain/follow-to-tip-raced-selftest.mjs
     node tools/chain/check-served-trees-selftest.mjs
     node tools/chain/scratch-attestation-guard-selftest.mjs
+    node tools/chain/publish-invocations-selftest.mjs
 
 # The replay-node declaration (Chain-Data-Ingestion §4.9): offline. Also a row of
 # `chain-selftest`; this recipe runs it alone.

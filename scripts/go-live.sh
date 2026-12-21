@@ -168,12 +168,17 @@ fi
 
 # ── Step 3. Publish ─────────────────────────────────────────────────────────
 say "Step 3 — publish $objects objects to r2://$BUCKET"
-publisher=$(command -v blocktracer-publish || echo ./blocktracer-publish)
+# THE PACKAGED PUBLISHER, never whatever `blocktracer-publish` is first on PATH (SEC-962):
+# the publish's own container scan is the gate, so the binary is the one this checkout
+# packages (tools/chain/publish-invocations-selftest.mjs checks every caller for this).
+site_publisher=$(nix build --no-link --print-out-paths "$(cd "$(dirname "$0")/.." && pwd)#site-publisher" \
+  2>/dev/null) || site_publisher=""
+publisher="$site_publisher/bin/blocktracer-publish"
 # A missing tool is fatal to an APPLY and merely reported in a preview: a dry
 # run whose whole point is to show steps 4 and 5 must not stop at step 3.
-if [[ ! -x "$publisher" ]]; then
-  if [[ "$APPLY" -eq 1 ]]; then no "blocktracer-publish not found; build it first"; exit 1
-  else plan "MISSING: blocktracer-publish (build before --yes)"; MISSING=$((MISSING+1)); fi
+if [[ -z "$site_publisher" || ! -x "$publisher" ]]; then
+  if [[ "$APPLY" -eq 1 ]]; then no "the packaged publisher (nix build .#site-publisher) could not be built"; exit 1
+  else plan "MISSING: blocktracer-publish (nix build .#site-publisher before --yes)"; MISSING=$((MISSING+1)); fi
 fi
 # Every publish runs behind the container scan of this tree (SEC-962): the publisher
 # switches no chain without a passing verdict for exactly its generation.
