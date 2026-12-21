@@ -182,10 +182,16 @@ jobs:
 
   # DEV AND PR PREVIEWS, ON R2. See the header. Behind the same gate as `deploy`, for the same
   # three reasons; the gate publishes every pull request (G1), so previews stay ungated.
+  #
+  # PAUSED unless the repository variable ENABLE_BUCKET_PUBLISH is exactly 'true'. An unset
+  # variable reads as '' (https://docs.github.com/en/actions/learn-github-actions/contexts#vars-context),
+  # so the default is OFF: no push to dev and no pull request publishes to a bucket. The
+  # triggers stay, so ci-verdict still runs and the deploy-gate selftest (D7, D8) still holds.
   deploy-r2:
     needs: ci-verdict
     if: >-
-      needs.ci-verdict.outputs.publish == 'true'
+      vars.ENABLE_BUCKET_PUBLISH == 'true'
+      && needs.ci-verdict.outputs.publish == 'true'
       && ((github.event_name == 'push' && github.ref_name == 'dev')
           || (github.event_name == 'pull_request'
               && github.event.pull_request.head.repo.full_name == github.repository))
