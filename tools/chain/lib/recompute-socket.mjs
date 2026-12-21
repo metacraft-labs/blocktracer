@@ -9,10 +9,11 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 
-// Characters a terminal acts on rather than shows: every C0 control, DEL, every C1 control, and the
-// bidirectional controls (U+061C, U+200E/F, U+202A-202E, U+2066-2069, see Unicode UAX #9,
-// https://www.unicode.org/reports/tr9/), plus the backslash, so that an escape cannot be typed.
-const UNPRINTABLE = /[\\\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+// Characters a terminal acts on rather than shows: every C0 control, DEL, every C1 control, the
+// line and paragraph separators (U+2028/9), and the bidirectional controls (U+061C, U+200E/F,
+// U+202A-202E, U+2066-2069, see Unicode UAX #9, https://www.unicode.org/reports/tr9/), plus the
+// backslash, so that an escape cannot be typed.
+const UNPRINTABLE = /[\\\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu;
 
 /**
  * `text` with every character a terminal would act on shown instead: `\xNN` up to U+00FF,
@@ -25,6 +26,15 @@ export function printable(text) {
     const n = c.codePointAt(0);
     return n <= 0xff ? `\\x${n.toString(16).padStart(2, '0')}` : `\\u{${n.toString(16)}}`;
   });
+}
+
+/**
+ * `value` quoted for a message that is made printable afterwards: a string between double quotes
+ * as it is, so `printable` escapes each control in it once (JSON.stringify would escape some
+ * first, and those would then show with a doubled backslash), anything else as JSON.
+ */
+export function quoted(value) {
+  return typeof value === 'string' ? `"${value}"` : String(JSON.stringify(value));
 }
 
 /**
@@ -56,7 +66,7 @@ export function readReply(reply, nonce) {
   const m = STATUS_LINE.exec(line);
   if (m === null) {
     throw new RecomputeFailed(`the recomputation unit's reply has no status line: its last line is not a status line `
-      + `(${JSON.stringify(line.slice(0, 80))}), so whatever came after the status is not accepted either`);
+      + `(${quoted(line.slice(0, 80))}), so whatever came after the status is not accepted either`);
   }
   const status = { nonce: m[1], exit: Number(m[2]), bytes: Number(m[3]), sha256: m[4], reason: m[5] };
   if (status.nonce !== nonce) {

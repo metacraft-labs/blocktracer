@@ -61,7 +61,7 @@ import { spawnSync } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { RecomputeFailed, printable, readReply, pathProblemsWith, socketRunnerWith, REQUEST_HEADER,
+import { RecomputeFailed, printable, quoted, readReply, pathProblemsWith, socketRunnerWith, REQUEST_HEADER,
          STATUS_PREFIX, MAX_REASON_BYTES } from './recompute-socket.mjs';
 
 export { RecomputeFailed, printable, readReply, REQUEST_HEADER, STATUS_PREFIX, MAX_REASON_BYTES };
@@ -89,7 +89,7 @@ export function requestBatches(ids) {
   const seen = new Set();
   for (const raw of ids) {
     const id = String(raw ?? '').toLowerCase();
-    if (!FIELD.test(id)) throw new RecomputeFailed(`${JSON.stringify(raw)} is not an executed class id (0x and 64 hex digits)`);
+    if (!FIELD.test(id)) throw new RecomputeFailed(`${quoted(raw)} is not an executed class id (0x and 64 hex digits)`);
     if (seen.has(id)) continue;
     seen.add(id);
     unique.push(id);
@@ -105,15 +105,15 @@ export function requestBatches(ids) {
 /** Why `a` is not an answer the tool may give for `id`, or null. */
 function answerProblem(a, id) {
   if (a === null || typeof a !== 'object' || Array.isArray(a)) return 'is not an object';
-  if (a.format !== RECOMPUTED_CLASS_FORMAT) return `has format ${JSON.stringify(a.format)}, not ${RECOMPUTED_CLASS_FORMAT}`;
-  if (a.executedClassId !== id) return `answers ${JSON.stringify(a.executedClassId)}, not the ${id} asked in its place`;
+  if (a.format !== RECOMPUTED_CLASS_FORMAT) return `has format ${quoted(a.format)}, not ${RECOMPUTED_CLASS_FORMAT}`;
+  if (a.executedClassId !== id) return `answers ${quoted(a.executedClassId)}, not the ${id} asked in its place`;
   if (a.ok === false) {
     return typeof a.reason === 'string' && a.reason.length > 0 ? null : 'refuses without a reason';
   }
   if (a.ok !== true) return 'is neither ok nor refused';
   const c = a.contractClass;
   if (c === null || typeof c !== 'object') return 'carries no contractClass';
-  if (String(c.id).toLowerCase() !== id) return `recomputed class ${JSON.stringify(c.id)}, not the executed ${id}`;
+  if (String(c.id).toLowerCase() !== id) return `recomputed class ${quoted(c.id)}, not the executed ${id}`;
   for (const k of ['artifactHash', 'privateFunctionsRoot']) {
     if (!FIELD.test(String(c[k] ?? '').toLowerCase())) return `carries no ${k}`;
   }
@@ -182,12 +182,12 @@ async function classIdProblem(executedId, answer, verifier) {
   const c = answer?.contractClass;
   const s = answer?.classSource;
   if (String(s?.classId ?? '').toLowerCase() !== id) {
-    return `its record names class ${JSON.stringify(s?.classId)}, not the executed ${id}`;
+    return `its record names class ${quoted(s?.classId)}, not the executed ${id}`;
   }
   const release = String(s?.artifactRelease ?? '');
   const at = release.lastIndexOf('@');
   const major = at > 0 ? /^(\d+)\.\d+\.\d+(?:[-+].*)?$/.exec(release.slice(at + 1))?.[1] : undefined;
-  if (major === undefined) return `its record names no release version (${JSON.stringify(release)})`;
+  if (major === undefined) return `its record names no release version (${quoted(release)})`;
   const k = verifier?.byMajor instanceof Map ? verifier.byMajor.get(Number(major))?.crypto : undefined;
   if (!k) return `this runtime has no loader for major version ${major} to derive its id with`;
   let derived;
