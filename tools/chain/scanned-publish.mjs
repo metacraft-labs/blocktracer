@@ -48,6 +48,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { main as checkServedTrees, siteRegistry } from './check-served-trees.mjs';
+import { defaultPublishBin } from './lib/publish-bin.mjs';
 
 /**
  * The publisher flags that take a value (`blocktracer_publish.nim` `valueFlags`), and the
@@ -178,7 +179,7 @@ export function parseCli(argv) {
   const sep = argv.indexOf('--');
   if (sep < 0) throw new Error('the publisher arguments follow `--`');
   const own = argv.slice(0, sep);
-  const o = { publishBin: 'blocktracer-publish', liveCopy: '', cache: undefined, scanOnly: '',
+  const o = { publishBin: defaultPublishBin(), liveCopy: '', cache: undefined, scanOnly: '',
              publishArgv: argv.slice(sep + 1) };
   for (let i = 0; i < own.length; i++) {
     const take = () => { if (i + 1 >= own.length) throw new Error(`${own[i]} needs a value`); return own[++i]; };

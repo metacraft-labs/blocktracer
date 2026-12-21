@@ -583,6 +583,17 @@ sec962-selftest:
     node tools/chain/scratch-attestation-guard-selftest.mjs
     node tools/chain/publish-invocations-selftest.mjs
     node tools/chain/chain-data-host-selftest.mjs
+    node tools/chain/synthetic-sidecar-production-selftest.mjs
+
+# The publisher's container scan over a whole built site (SEC-962): every container, trace
+# directory and facts object of TREE, with an empty store, as a whole-site deploy serves it.
+# `packages.default` runs the same scan over its own output. `just scan-site result`.
+scan-site tree="result":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+    nim c --hints:off --warnings:off -d:release --nimcache:"$w/nimcache" -o:"$w/scan-site" src/blocktracer_scan_site.nim
+    "$w/scan-site" --tree "{{tree}}"
 
 # The replay-node declaration (Chain-Data-Ingestion §4.9): offline. Also a row of
 # `chain-selftest`; this recipe runs it alone.

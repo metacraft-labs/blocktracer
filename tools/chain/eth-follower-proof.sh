@@ -943,7 +943,7 @@ cp -a "$B_STORE/." "$E_STORE/"
 # inside the resolution of a polling loop, so the window cannot be hit here — four attempts
 # at `until [ -f .../ethereum-mainnet.lock ]` then an immediate `pkill` all found the
 # publisher already gone. Against R2 the same cycle is 1,972 network PUTs, and
-# `publish-r2.yml`'s "Break stale publish leases" step exists BECAUSE it was hit: run
+# `publish-r2.yml`'s `break-stale-leases` input exists BECAUSE it was hit: run
 # 38388168109's publisher was SIGKILLed when its ephemeral runner was reaped mid-publish,
 # `_leases/aztec.lock` survived, and the next run failed four and three-quarter hours later.
 # So the window is minutes rather than milliseconds, and the residue is a measured artifact

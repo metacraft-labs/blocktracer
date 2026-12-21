@@ -917,7 +917,8 @@
       "section": "§5.4",
       "members": {
         "runtimeCommit": {"required": false, "access": "optional", "holds": "the resolver build, republished per transaction. Where tools/chain/source-display.json judges a transaction, the sidecar is read for it only when this names a revision tools/chain/sidecar-runtimes.json lists; otherwise it is ignored and reported"},
-        "flakeInput": {"required": false, "access": "optional", "holds": "the flake input whose runtime wrote the sidecar. When present, the sidecar is read only when tools/chain/sidecar-runtimes.json lists runtimeCommit under this input"}
+        "flakeInput": {"required": false, "access": "optional", "holds": "the flake input whose runtime wrote the sidecar. When present, the sidecar is read only when tools/chain/sidecar-runtimes.json lists runtimeCommit under this input"},
+        "synthetic": {"required": false, "access": "optional", "holds": "absent or `null` for a resolver's answer; any other value marks the sidecar a SYNTHETIC test fixture, not an answer about a real chain (the committed client/fixtures/chain sidecars carry `true`). A production ingest reads nothing from a sidecar carrying this member, whatever its value and wherever the rule's scope lies, and reports it; only a test build asked to (IngestConfig.syntheticSidecars, under -d:btSyntheticSidecars) reads one marked `true`, in place of the trust-table check on runtimeCommit"}
       }
     },
     "sidecar:artifact-resolution.transactions[]": {

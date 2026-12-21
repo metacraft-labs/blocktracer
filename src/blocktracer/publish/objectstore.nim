@@ -98,6 +98,17 @@ type
       ## Cloudflare Pages half of the delivery path needs a `_headers` rule and why
       ## that is `Chain-Delivery` DEL-1b's deliverable and not this one's.
     cacheControl*: string  ## "" = none. Set by the publisher per object class: sitemaps short and mutable; never immutable for a superseded key (a block object).
+    createOnly*: bool
+      ## Write the object only if the key is still absent: an exclusive create
+      ## (`O_CREAT | O_EXCL` locally, `put-object --if-none-match '*'` on S3/R2). The
+      ## publisher sets it for `/t/**` containers and manifests, which are never
+      ## overwritten: one that APPEARED in the store after the run read it back is
+      ## not replaced, and `putMany` raises `ObjectAppearedError` naming it (SEC-962).
+
+  ObjectAppearedError* = object of CatchableError
+    ## A `createOnly` item whose key exists by the time it is written. `keys` names
+    ## every such item of the call; none of them was overwritten.
+    keys*: seq[string]
 
   ObjectStore* = ref object of RootObj
 
@@ -192,12 +203,25 @@ method listMeta*(s: ObjectStore, prefix: string): Table[string, StoredMeta] {.ba
   for k in s.list(prefix):
     result[k] = StoredMeta(etag: "", size: -1, md5Known: false)
 
+proc raiseAppeared*(keys: seq[string]) =
+  ## Raise `ObjectAppearedError` for `keys` (none of them was written).
+  var e = newException(ObjectAppearedError, $keys.len & " object(s) written create-only " &
+    "already exist and were not overwritten: " & keys.join(", "))
+  e.keys = keys
+  raise e
+
 method putMany*(s: ObjectStore, items: seq[BulkItem]) {.base.} =
   ## Write every item. MUST be all-or-raise: a caller that gets a return has the
   ## right to treat every key as present, because the next thing it does is flip
-  ## a pointer that references them.
+  ## a pointer that references them. A `createOnly` item whose key exists is not
+  ## written, and the call raises `ObjectAppearedError` once the others are.
+  var appeared: seq[string]
   for it in items:
-    s.put(it.key, readFile(it.srcPath))
+    if it.createOnly:
+      if not s.putIfAbsent(it.key, readFile(it.srcPath)): appeared.add it.key
+    else:
+      s.put(it.key, readFile(it.srcPath))
+  if appeared.len > 0: raiseAppeared(appeared)
 
 method listMetaMany*(s: ObjectStore, prefixes: seq[string]): Table[string, StoredMeta] {.base.} =
   ## `listMeta` over several prefixes, merged. A backend whose calls are expensive
@@ -339,14 +363,22 @@ method putMany*(s: LocalObjectStore, items: seq[BulkItem]) =
   ## same shape. Writing our own would make the file useless to the one consumer
   ## that would read it.
   var headers: seq[string]
+  var appeared: seq[string]
   for it in items:
+    if it.createOnly:
+      # An exclusive create (`putIfAbsent`, O_EXCL): a key that exists now is not
+      # replaced, and is reported once the rest are written.
+      if not s.putIfAbsent(it.key, readFile(it.srcPath)):
+        appeared.add it.key
+        continue
+    else:
+      s.put(it.key, readFile(it.srcPath))
     if it.contentEncoding.len > 0 or it.cacheControl.len > 0:
       headers.add "/" & it.key.strip(chars = {'/'})
       if it.contentEncoding.len > 0:
         headers.add "  Content-Encoding: " & it.contentEncoding
       if it.cacheControl.len > 0:
         headers.add "  Cache-Control: " & it.cacheControl
-    s.put(it.key, readFile(it.srcPath))
   if headers.len > 0:
     # APPENDED, never rewritten. `putMany` is called once per Content-Encoding
     # group and once per chain, so a rewrite would leave only the last group's
@@ -354,6 +386,7 @@ method putMany*(s: LocalObjectStore, items: seq[BulkItem]) =
     let hp = s.root / "_headers"
     let prior = if fileExists(hp): readFile(hp) else: ""
     writeFile(hp, prior & headers.join("\n") & "\n")
+  if appeared.len > 0: raiseAppeared(appeared)
 
 method del*(s: LocalObjectStore, key: string) =
   let p = s.pathOf(key)
@@ -898,9 +931,33 @@ method putMany*(s: S3ObjectStore, items: seq[BulkItem]) =
   ## every tree this repository publishes today that is exactly one group with no
   ## flag, i.e. byte-for-byte the call this method always made.
   if items.len == 0: return
+  # ── CREATE-ONLY ITEMS GO UP ONE CONDITIONAL PUT EACH (SEC-962) ──────────────
+  #
+  # A recursive `cp` overwrites whatever is at the key, so an item that must not
+  # replace an object that appeared after the publisher read the store back is sent
+  # as `put-object --if-none-match '*'` from its own (seekable) file, with its own
+  # headers. A 412 is that object having appeared; it is collected and raised once
+  # the rest are written, and any other failure raises at once.
+  var appeared: seq[string]
+  for it in items:
+    if not it.createOnly: continue
+    var args = @["s3api", "put-object", "--bucket", s.bucket, "--key", s.fullKey(it.key),
+                 "--if-none-match", "*", "--body", it.srcPath]
+    if it.contentEncoding.len > 0: args.add ["--content-encoding", it.contentEncoding]
+    if it.cacheControl.len > 0: args.add ["--cache-control", it.cacheControl]
+    let (outp, code) = s.run(args & s.endpointArgs())
+    if code == 0: continue
+    if isPreconditionFailure(outp):
+      appeared.add it.key
+      continue
+    raise newException(CatchableError, "aws s3api put-object --if-none-match failed for " &
+      it.key & " (exit " & $code & "): " & outp.strip())
+  defer:
+    if appeared.len > 0: raiseAppeared(appeared)
   # Grouped by BOTH headers, because each is a property of the whole `cp` command.
   var byEncoding = initOrderedTable[string, seq[BulkItem]]()
   for it in items:
+    if it.createOnly: continue
     let g = it.contentEncoding & "\t" & it.cacheControl
     if not byEncoding.hasKey(g):
       byEncoding[g] = @[]

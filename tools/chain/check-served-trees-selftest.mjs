@@ -26,7 +26,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -148,6 +148,39 @@ const withDebug = (over = {}) => ({
     { return: true }, { return: true }],
   ...over,
 });
+
+// ── THE FIXTURE WRITER IS BYTE-DETERMINISTIC ─────────────────────────────────────
+// The same spec, written twice (to two paths, a moment apart), gives the same bytes; the
+// arms that compare a stored copy with the tree's rely on it. The mutant lets the writer
+// mint its recording id again, and the two writes differ.
+console.log('the fixture container writer is byte-deterministic');
+{
+  const twice = (writer) => {
+    const outs = [join(WORK, 'det', `${writer === WRITER ? 'w' : 'm'}-1.ct`), join(WORK, 'det', `${writer === WRITER ? 'w' : 'm'}-2.ct`)];
+    for (const out of outs) {
+      const specPath = join(WORK, `spec-${specN++}.json`);
+      writeFileSync(specPath, JSON.stringify({ out, ...withDebug() }));
+      mkdirSync(dirname(out), { recursive: true });
+      assert.equal(spawnSync(writer, [specPath], { stdio: 'inherit' }).status, 0, `the writer writes ${out}`);
+    }
+    return outs.map((o) => readFileSync(o));
+  };
+  const [a, b] = twice(WRITER);
+  ok(a.length > 0 && a.equals(b), `one spec written twice gives identical bytes (${a.length} bytes)`);
+  const root = join(WORK, 'writer-mutant');
+  mkdirSync(join(root, 'tests'), { recursive: true });
+  const src = readFileSync(join(REPO, 'tests', 'served_trees_fixture.nim'), 'utf8');
+  const from = ',\n                                recordingId = fixtureRecordingId(spec)).get';
+  assert.equal(src.split(from).length, 2, 'the writer mutation has one target');
+  writeFileSync(join(root, 'tests', 'served_trees_fixture.nim'), src.replace(from, ').get'));
+  const lib = process.env.CT_TRACE_FORMAT_NIM_SRC;
+  const paths = [`-p:${lib}/src`, ...(process.env.CT_NIM_EXTRA_PATHS ?? '').split(':').filter(Boolean).map((q) => `-p:${q}`)];
+  const mbin = join(root, 'served-trees-fixture');
+  assert.equal(spawnSync('nim', ['c', '--hints:off', '-d:release', ...paths, `--nimcache:${root}/nimcache`,
+    `-o:${mbin}`, join(root, 'tests', 'served_trees_fixture.nim')], { stdio: 'inherit' }).status, 0, 'the mutant writer builds');
+  const [ma, mb] = twice(mbin);
+  ok(!ma.equals(mb), 'MUTANT (the writer mints its recording id): the two writes differ (the arm goes red)');
+}
 
 let caseN = 0;
 function scenario(build) {
@@ -971,6 +1004,7 @@ const passes = async (what, build, check = () => true) => {
 const excusedOf = (r) => Number((/(\d+) upstream path finding\(s\) excused/.exec(r.text) ?? [0, -1])[1]);
 const HS = 'src/blocktracer_served_trees.nim';
 const STR = 'src/blocktracer/verify/served_trace_rules.nim';
+const SFR = 'src/blocktracer/verify/served_facts_rules.nim';
 const CS = 'src/blocktracer/verify/container_scan.nim';
 const UP = 'src/blocktracer/verify/upstream_paths.nim';
 
@@ -1481,13 +1515,13 @@ await arms(L_ARMS);
 await mutantLoses({ name: 'trace manifests not judged', edits: [[HS, '  traceManifestFindings()\n', '  discard\n']],
   arms: ['a trace manifest that states no tx', 'a trace directory with no manifest', 'a trace manifest that names no container',
     'a trace manifest whose tx is malformed'] }, L_ARMS);
-await mutantLoses({ name: 'trace keys not required', edits: [[HS,
-  '      if not k.ok:\n        fail("trace-manifest", chain, at, "its chain and tx cannot be keyed (" & k.why &',
-  '      if false:\n        fail("trace-manifest", chain, at, "its chain and tx cannot be keyed (" & k.why &']],
+await mutantLoses({ name: 'trace keys not required', edits: [[SFR,
+  '  if not k.ok:\n    result.add (chain, at, "its chain and tx cannot be keyed (" & k.why &',
+  '  if false:\n    result.add (chain, at, "its chain and tx cannot be keyed (" & k.why &']],
 arms: ['a trace manifest whose tx is malformed', 'a trace manifest naming a chain no registry lists',
   'a trace manifest whose tx holds a path separator'] }, L_ARMS);
-await mutantLoses({ name: 'a missing named container not required', edits: [[HS,
-  '          if not held:\n            fail("trace-manifest"', '          if false:\n            fail("trace-manifest"']],
+await mutantLoses({ name: 'a missing named container not required', edits: [[SFR,
+  '    elif not held(dir / cfile):\n', '    elif false:\n']],
 arms: ['a trace manifest naming a container its directory lacks', 'a trace manifest whose trace.ct is gone from the LIVE copy',
   'a trace manifest of another, unregistered chain naming a container its directory lacks'] }, L_ARMS);
 await mutantLoses({ name: 'facts layout not judged', edits: [[HS, '  txFactsLayoutFindings()\n', '  discard\n']],
@@ -1529,8 +1563,8 @@ await arms(F_ARMS);
 }
 await mutantLoses({ name: 'facts not judged', edits: [[HS, '  factsPrivatePathFindings()\n', '  discard\n']],
   arms: F_ARMS.map((a) => a.name) }, F_ARMS);
-await mutantLoses({ name: 'the facts excuse not confined to sources', edits: [[HS,
-  '          if under >= 0 and excusing(under, text):', '          if excusing(max(under, 0), text):']],
+await mutantLoses({ name: 'the facts excuse not confined to sources', edits: [[SFR,
+  '      if under >= 0 and excusing(under, text):', '      if excusing(max(under, 0), text):']],
 arms: ['a listed path outside sources'] }, F_ARMS);
 await mutantLoses({ name: 'the current decision not consulted for the facts', edits: [[HS, '    if a.admitted: return ""', '    if true: return ""']],
   arms: ['a listed path in the pinned class\'s sources while the decision withholds it'] }, F_ARMS);
@@ -1758,7 +1792,7 @@ console.log('the publisher scans the containers it serves in process, with no ve
     return bin;
   };
   const skipped = mutantPublisher('scan skipped', 'src/blocktracer/publish/publisher.nim',
-    '    result.findings.add opts.containerScanner(store, treeDir, served)\n', '    discard\n');
+    '    result.findings.add opts.containerScanner(store, treeDir, served, fromStore)\n', '    discard\n');
   const leak = rebuild(withDebug());
   const m1 = bare(leak, skipped);
   ok(m1.status === 0 && servedGen(leak.live) === '2',
@@ -1817,7 +1851,7 @@ console.log('the publisher scans the containers it serves in process, with no ve
     ok(writes(clean.log).length > 0,
       'CONTROL: --backend s3 with a passing scan does write (the record sees writes when there are any)', clean.log);
     const late = mutantPublisher('scan after the first write', 'src/blocktracer/publish/publisher.nim',
-      '  let prefetched = assertRunScanned(store, treeDir, chains, opts)\n  var done = initHashSet[string]()\n',
+      '  let prefetched = assertRunScanned(store, treeDir, chains, opts)\n  if opts.afterScan != nil: opts.afterScan()\n  var done = initHashSet[string]()\n',
       '  var prefetched: StoredBytes\n  var done = initHashSet[string]()\n',
       [['        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n',
         '        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n' +
@@ -2024,9 +2058,10 @@ console.log('the publisher scans the containers it serves in process, with no ve
     ok(r.status !== 0 && r.stderr.includes(`container ${TRACE}/trace.ct: the origin already holds different bytes`)
        && servedGen(t.live) === '1',
       'a stored container whose bytes differ from the tree\'s: refused, and generation 1 stays served', r.stderr);
+    // The origin's copy is written from the same spec, by the same (byte-deterministic)
+    // writer: the bytes are equal because the writer is, not because a file was copied.
     const same = rebuild(bytecodeOnly);
-    mkdirSync(join(same.live, TRACE), { recursive: true });
-    cpSync(join(same.site, TRACE, 'trace.ct'), join(same.live, TRACE, 'trace.ct'));
+    writeContainer(join(same.live, TRACE, 'trace.ct'), bytecodeOnly);
     const rs = bare(same);
     ok(rs.status === 0 && servedGen(same.live) === '2',
       'CONTROL: the same container already stored with the tree\'s bytes: the chain switches', rs.stderr);
@@ -2036,6 +2071,249 @@ console.log('the publisher scans the containers it serves in process, with no ve
     const mr = bare(m, blind);
     ok(servedGen(m.live) === '2',
       'MUTANT (the stored bytes not compared): the chain switches over the stored debug data (the arm goes red)', mr.stderr);
+  }
+
+  // ── EVERY OTHER OBJECT THE ORIGIN KEEPS IS JUDGED AS STORED ─────────────────────
+  // Facts, manifests, position streams and every other object the run skips because
+  // the origin holds it stay served as the origin holds them, so the in-process scan
+  // reads THOSE bytes (`storedCopiesKept`), before any write; one the origin holds and
+  // cannot return refuses the run. Here the tree is clean and the stored copy is not:
+  // stored facts that map the container's address to a withheld class, and a stored
+  // manifest that does not name the container.
+  {
+    const CLS2 = `0x${hex('class-shown')}`;
+    const kept = ({ facts = null, manifest = null } = {}) => scenario((t) => {
+      generation(t.live, '1');
+      withdraw(t.live);
+      if (facts) put(t.live, `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`, facts);
+      if (manifest) put(t.live, `${TRACE}/manifest.json`, manifest);
+      generation(t.site, '2');
+      txObject(t.site, [{ address: A, codeHash: CLS2 }]);
+      admit(t.site, CLS2);
+      trace(t.site, withDebug());
+    });
+    const STALE_FACTS = { chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }] };
+    const STALE_MANIFEST = { schema: 1, chain: CHAIN, tx: TX, sourceBundles: {}, container: { file: 'other.ct' } };
+    const arms = [
+      ['facts mapping its address to a withheld class', { facts: STALE_FACTS }, '[withheld-debug-data]'],
+      // A stored trace object is judged as one unit with its container: one that differs
+      // from the tree's is refused by the read-back itself (`storedTraceConflicts`).
+      ['a manifest that does not name the container', { manifest: STALE_MANIFEST },
+        `trace object ${TRACE}/manifest.json: the origin already holds different bytes`],
+    ];
+    for (const [what, over, needle] of arms) {
+      const t = kept(over);
+      const before = storeBytes(t.live);
+      const r = bare(t);
+      ok(r.status !== 0 && r.stderr.includes('the container scan has not passed') && r.stderr.includes(needle)
+         && storeBytes(t.live) === before && servedGen(t.live) === '1',
+        `stored ${what}, under a clean tree: refused by the scan of the stored copy, the store unchanged`, r.stderr);
+    }
+    const same = kept();
+    for (const rel of [`d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`, `${TRACE}/manifest.json`]) {
+      mkdirSync(dirname(join(same.live, rel)), { recursive: true });
+      writeFileSync(join(same.live, rel), readFileSync(join(same.site, rel)));
+    }
+    const rs = bare(same);
+    ok(rs.status === 0 && servedGen(same.live) === '2',
+      'CONTROL: the facts and manifest already stored with the tree\'s bytes: the chain switches', rs.stderr);
+    const benign = kept({ facts: { chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS2 }], note: 'stored earlier' } });
+    const rb = bare(benign);
+    ok(rb.status === 0 && servedGen(benign.live) === '2'
+       && readFileSync(join(benign.live, `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`), 'utf8').includes('stored earlier'),
+      'stored facts that differ and pass: judged as stored, the chain switches and the stored copy stays served', rb.stderr);
+    const locked = kept({ facts: STALE_FACTS });
+    const factsPath = join(locked.live, `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`);
+    chmodSync(factsPath, 0o000);
+    const rl = bare(locked);
+    chmodSync(factsPath, 0o644);
+    ok(rl.status !== 0 && rl.stderr.includes('could not be read back') && servedGen(locked.live) === '1',
+      'stored facts the origin holds and cannot return: refused, naming the object', rl.stderr);
+    const treeOnly = mutantPublisher('kept copies judged from the tree', 'src/blocktracer/publish/publisher.nim',
+      '    let fromStore = storedCopiesKept(store, served, opts)\n', '    let fromStore = initHashSet[string]()\n');
+    {
+      const [what, over] = arms[0];
+      const t = kept(over);
+      const r = bare(t, treeOnly);
+      ok(r.status === 0 && servedGen(t.live) === '2',
+        `MUTANT (the kept copies judged from the tree): the chain switches over stored ${what} (the arm goes red)`, r.stderr);
+    }
+    const unitless = mutantPublisher('trace objects not read back', 'src/blocktracer/publish/publisher.nim',
+      'served.filterIt(it.startsWith("t/") or it.endsWith(".ct"))', 'served.filterIt(it.endsWith(".ct"))');
+    {
+      const [what, over] = arms[1];
+      const t = kept(over);
+      const r = bare(t, unitless);
+      ok(r.status === 0 && servedGen(t.live) === '2',
+        `MUTANT (only containers read back): the chain switches over stored ${what} (the arm goes red)`, r.stderr);
+    }
+  }
+
+  // ── THE MANIFESTS AND FACTS THE RUN SERVES, BY THE SERVED-TREE CHECK'S RULES ─────
+  // The publisher's scan runs the served-tree check's trace-manifest, facts-layout and
+  // facts private-path rules itself (`verify/served_facts_rules`, shared by both). Each
+  // arm plants one object only those rules judge, beside a clean container.
+  {
+    const D2 = `t/ee/ff/eeff${hex('side-trace', 22)}`;
+    const FACTS_AT = `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`;
+    const ruleArms = [
+      ['a trace manifest naming a container its directory lacks', (t) => put(t.site, `${D2}/manifest.json`,
+        { schema: 1, chain: CHAIN, tx: TX, sourceBundles: {}, container: { file: 'missing.ct' } }),
+      `${D2}/manifest.json: [trace-manifest] names the container missing.ct, which the trace directory does not hold`],
+      ['transaction facts in the wrong shard', (t) => put(t.site, `d/${CHAIN}/tx/0000/${TX}.json`, { chain: CHAIN, codeEdges: [] }),
+        `d/${CHAIN}/tx/0000/${TX}.json: [tx-facts] sits in shard 0000, and its tx derives shard ${TX.slice(2, 6)}`],
+      ['a host path in a served facts field', (t) => {
+        rmSync(join(t.live, FACTS_AT));
+        put(t.site, FACTS_AT, { chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }], note: '/home/example-user/project/x.nr' });
+      }, `${FACTS_AT}: [private-path] note holds a private-path-shaped text`],
+    ];
+    const planted = (plant) => {
+      const t = rebuild(bytecodeOnly);
+      plant(t);
+      return t;
+    };
+    for (const [what, plant, needle] of ruleArms) {
+      const t = planted(plant);
+      const r = bare(t);
+      ok(r.status !== 0 && r.stderr.includes('the container scan has not passed') && r.stderr.includes(needle)
+         && servedGen(t.live) === '1',
+        `${what}: the publisher's own scan refuses it, by the served-tree check's rule`, r.stderr);
+    }
+    const RULE_MUTANTS = [
+      ['trace manifests not judged by the publisher',
+        '    for x in served_facts_rules.traceManifestFindings(d, held, readAt, keyOf):\n'],
+      ['facts layout not judged by the publisher', '    for x in served_facts_rules.txFactsLayoutFindings(k, keyOf):\n'],
+      ['facts strings not judged by the publisher',
+        '    for x in served_facts_rules.factsPrivatePathFindings(k, f, inputs.patterns, inputs.allow,\n'
+        + '                                                        withheld, allowsExcuse, excused):\n'],
+    ];
+    RULE_MUTANTS.forEach(([name, from], i) => {
+      const bin = mutantPublisher(name, 'src/blocktracer/verify/publish_scan.nim', from, '    for x in newSeq[FactsFinding]():\n');
+      const t = planted(ruleArms[i][1]);
+      const r = bare(t, bin);
+      ok(r.status === 0 && servedGen(t.live) === '2',
+        `MUTANT (${name}): ${ruleArms[i][0]} is published (the arm goes red)`, r.stderr);
+    });
+  }
+
+  // ── THE SAME SCAN OVER A WHOLE BUILT SITE (blocktracer-scan-site) ────────────────
+  // A deploy that uploads a built site as a whole runs no publish, so
+  // `src/blocktracer_scan_site.nim` runs the publisher's scan over every key of the site,
+  // with an empty store (the site is the whole origin). Its arms: a clean site passes; a
+  // withheld class's debug data, and a host path in a facts object, each fail by name;
+  // an option naming a scan input is refused. The mutant reads the site's containers only,
+  // so the facts arm passes.
+  {
+    const buildScanSite = (root, out) => {
+      const r = spawnSync('nim', ['c', '--hints:off', '--warnings:off', ...nimPaths, `-p:${join(root, 'src')}`,
+        `--nimcache:${out}.nimcache`, `-o:${out}`, join(root, 'src', 'blocktracer_scan_site.nim')],
+      { cwd: root, encoding: 'utf8', maxBuffer: 1 << 26 });
+      if (r.status !== 0) console.log(r.stdout, r.stderr);
+      assert.equal(r.status, 0, `blocktracer-scan-site builds from ${root}`);
+      return out;
+    };
+    const scanBin = buildScanSite(REPO, join(WORK, 'scan-site'));
+    const FACTS_AT = `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`;
+    const wholeSite = (spec, plant = () => {}) => scenario((t) => {
+      generation(t.site, '2');
+      txObject(t.site);
+      withdraw(t.site);
+      trace(t.site, spec);
+      plant(t);
+    }).site;
+    const hostFacts = (t) => put(t.site, FACTS_AT,
+      { chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }], note: '/home/example-user/project/x.nr' });
+    const scanOf = (site, bin = scanBin, extra = []) => spawnSync(bin, ['--tree', site, ...extra], { encoding: 'utf8' });
+    const c = scanOf(wholeSite(bytecodeOnly));
+    ok(c.status === 0 && c.stdout.includes('site scan passed: 1 container(s)'),
+      'blocktracer-scan-site: CONTROL: a clean site passes', `${c.stdout}\n${c.stderr}`);
+    const d = scanOf(wholeSite(withDebug()));
+    ok(d.status === 1 && d.stderr.includes(`${TRACE}/trace.ct: [withheld-debug-data]`),
+      'blocktracer-scan-site: a withheld class\'s debug data in a container fails, by name', d.stderr);
+    const f = scanOf(wholeSite(bytecodeOnly, hostFacts));
+    ok(f.status === 1 && f.stderr.includes(`${FACTS_AT}: [private-path] note holds a private-path-shaped text`),
+      'blocktracer-scan-site: a host path in a facts object fails, by name', f.stderr);
+    const o = scanOf(wholeSite(bytecodeOnly), scanBin, ['--private-path-patterns', 'x.json']);
+    ok(o.status === 2, 'blocktracer-scan-site: an option naming a scan input is refused (exit 2)', o.stderr);
+    const root = join(WORK, 'scan-site-mutant');
+    cpSync(join(REPO, 'src'), join(root, 'src'), { recursive: true });
+    cpSync(HERE, join(root, 'tools', 'chain'), { recursive: true, filter: (q) => !q.startsWith(join(HERE, 'fixtures')) });
+    const target = join(root, 'src', 'blocktracer_scan_site.nim');
+    const before = readFileSync(target, 'utf8');
+    const from = '    result.add f.replace(\'\\\\\', \'/\')\n';
+    assert.equal(before.split(from).length, 2, 'the scan-site mutation has one target');
+    writeFileSync(target, before.replace(from, '    if f.endsWith(".ct"): result.add f.replace(\'\\\\\', \'/\')\n'));
+    const m = scanOf(wholeSite(bytecodeOnly, hostFacts), buildScanSite(root, join(root, 'scan-site')));
+    ok(m.status === 0, 'MUTANT (blocktracer-scan-site reads the containers only): the host path in the facts passes (the arm goes red)', m.stderr);
+  }
+
+  // ── --recover-own-lease RUNS ONLY AFTER THE SCAN HAS PASSED ─────────────────────
+  // Deleting a lease is a write, so a run the scan refuses must not delete even the
+  // writer's own dead lease. The lease here is provably the writer's and dead (same unit
+  // and machine, a boot id that is not this boot's).
+  {
+    const OWN_DEAD = 'bt-publish-selftest@machine-a:not-this-boot:4242:n0\n';
+    const WRITER = 'bt-publish-selftest@machine-a:this-run:4243:n1';
+    const LEASE = join('_leases', `${CHAIN}.lock`);
+    const withLease = (spec) => {
+      const t = rebuild(spec);
+      put(t.live, LEASE, OWN_DEAD);
+      return t;
+    };
+    const recovering = (t, bin = pubBin) => spawnSync(bin, ['--tree', t.site, '--backend', 'local', '--dest', t.live,
+      '--chain', CHAIN, '--quiet', '--recover-own-lease', '--writer', WRITER], { encoding: 'utf8' });
+    const failing = withLease(withDebug());
+    const before = storeBytes(failing.live);
+    const rf = recovering(failing);
+    ok(rf.status !== 0 && rf.stderr.includes('[withheld-debug-data]') && !rf.stdout.includes('recovered own dead lease')
+       && existsSync(join(failing.live, LEASE)) && readFileSync(join(failing.live, LEASE), 'utf8') === OWN_DEAD
+       && storeBytes(failing.live) === before,
+      '--recover-own-lease with a failing scan: refused, and the writer\'s own dead lease is still there (no write, no delete)',
+      `${rf.stdout}\n${rf.stderr}`);
+    const passing = withLease(bytecodeOnly);
+    const rp = recovering(passing);
+    ok(rp.status === 0 && rp.stdout.includes(`recovered own dead lease ${LEASE}`) && !existsSync(join(passing.live, LEASE))
+       && servedGen(passing.live) === '2',
+      'CONTROL: --recover-own-lease with a passing scan: the own dead lease is recovered and the chain switches',
+      `${rp.stdout}\n${rp.stderr}`);
+    // The mutant runs the lease step where it used to run: before the publish, so before
+    // the scan.
+    const early = mutantPublisher('leases handled before the scan', 'src/blocktracer_publish.nim',
+      '  if recoverOwn or breakStale:\n    opts.afterScan = afterScan\n', '  afterScan()\n');
+    const m = withLease(withDebug());
+    const rm = recovering(m, early);
+    ok(rm.status !== 0 && !existsSync(join(m.live, LEASE)),
+      'MUTANT (the own lease recovered before the scan): the refused run has deleted the lease (the arm goes red)',
+      `${rm.stdout}\n${rm.stderr}`);
+    // --break-stale-leases (the R2 workflows' "a lease present now is stale" step, moved
+    // into the publisher): every lease, whoever holds it, broken only after the scan.
+    const OTHER = 'some-other-writer\n';
+    const REG = join('_leases', 'registry.lock');
+    const withStale = (spec) => {
+      const t = rebuild(spec);
+      put(t.live, LEASE, OTHER);
+      put(t.live, REG, OTHER);
+      return t;
+    };
+    const breaking = (t, bin = pubBin) => spawnSync(bin, ['--tree', t.site, '--backend', 'local', '--dest', t.live,
+      '--chain', CHAIN, '--quiet', '--break-stale-leases'], { encoding: 'utf8' });
+    const sf = withStale(withDebug());
+    const sBefore = storeBytes(sf.live);
+    const rsf = breaking(sf);
+    ok(rsf.status !== 0 && rsf.stderr.includes('[withheld-debug-data]') && !rsf.stdout.includes('broke stale lease')
+       && storeBytes(sf.live) === sBefore,
+      '--break-stale-leases with a failing scan: refused, and every lease is still there (no delete)', `${rsf.stdout}\n${rsf.stderr}`);
+    const sp = withStale(bytecodeOnly);
+    const rsp = breaking(sp);
+    ok(rsp.status === 0 && rsp.stdout.includes(`broke stale lease ${LEASE} (was held by: some-other-writer)`)
+       && rsp.stdout.includes(`broke stale lease ${REG}`) && !existsSync(join(sp.live, LEASE)) && servedGen(sp.live) === '2',
+      'CONTROL: --break-stale-leases with a passing scan: each lease is broken, its holder named, and the chain switches',
+      `${rsp.stdout}\n${rsp.stderr}`);
+    const mb = withStale(withDebug());
+    const rmb = breaking(mb, early);
+    ok(rmb.status !== 0 && !existsSync(join(mb.live, LEASE)),
+      'MUTANT (the leases broken before the scan): the refused run has deleted them (the arm goes red)',
+      `${rmb.stdout}\n${rmb.stderr}`);
   }
 }
 
@@ -2215,6 +2493,19 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
   + 6
   // A stored container that differs from the tree's: refused, its control, the mutant.
-  + 3);
+  + 3
+  // Every other kept object judged as stored: two refusals, the control, the benign
+  // differing copy, the unreadable copy, and the mutant's two red arms.
+  + 7
+  // --recover-own-lease and --break-stale-leases after the scan only: for each, the
+  // refused run, its control and the mutant.
+  + 3 + 3
+  // The publisher's own trace-manifest, facts-layout and facts private-path rules: three
+  // arms, and a mutant each.
+  + 3 + 3
+  // blocktracer-scan-site: its control, three refusals, and its mutant.
+  + 5
+  // The fixture writer's determinism, and its mutant.
+  + 2);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

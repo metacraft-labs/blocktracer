@@ -1468,6 +1468,13 @@ jobs:
         # request, each refusal beside the control that is admitted.
         run: node tools/chain/node-trust-selftest.mjs
 
+      - name: Does every publish run the in-repo publisher, and nothing else write a bucket?
+        # Offline, node only (SEC-962). Every workflow, script and chain driver runs the
+        # in-repo blocktracer-publish with no flag that relaxes its container scan; the
+        # three R2 upload paths are pinned by name; and no bucket command outside the
+        # publisher uploads content (each one is listed, exactly, with its class).
+        run: node tools/chain/publish-invocations-selftest.mjs
+
       - name: Does the body proxy's cross-check refuse a second node that disagrees?
         # 44 assertions, offline: two local nodes and a stub runtime. Every historic answer
         # is compared with a second node, a difference refuses that call by name, and an

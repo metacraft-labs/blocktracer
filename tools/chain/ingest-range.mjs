@@ -65,7 +65,7 @@
 //   node tools/chain/ingest-range.mjs --from N --to M \
 //     [--url https://aztec-testnet.drpc.org] [--chain aztec-testnet] \
 //     [--state .chain-state/<chain>] [--ingest-bin ./blocktracer-chain-ingest] \
-//     [--publish-bin ./blocktracer-publish] \
+//     [--publish-bin ./blocktracer-publish (default: the in-repo build)] \
 //     [--backend local|s3] [--dest DIR | --bucket B --endpoint U --prefix P \
 //      --live-copy DIR] \
 //     [--no-publish] [--no-merge] [--refetch] [--pad 9] [--json] \
@@ -147,6 +147,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdir
          linkSync, copyFileSync } from 'node:fs';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { scannedPublishArgv } from './scanned-publish.mjs';
+import { defaultPublishBin } from './lib/publish-bin.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
   publishableProvenance } from './lib/node-trust.mjs';
@@ -212,7 +213,7 @@ const to = Number(arg('to', undefined));
 const pad = Number(arg('pad', 9));
 const stateDir = resolve(arg('state', `.chain-state/${chain}`));
 const ingestBin = arg('ingest-bin', 'blocktracer-chain-ingest');
-const publishBin = arg('publish-bin', 'blocktracer-publish');
+const publishBin = arg('publish-bin', defaultPublishBin());
 // `blocktracer-publish`'s "re-run" status (`ExitPublishRaced` in publisher.nim).
 const EXIT_PUBLISH_RACED = 4;
 const backend = arg('backend', 'local');

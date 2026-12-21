@@ -42,18 +42,35 @@ import results
 import ../chain/[source_display, display_decision]
 import ../contract/[identifier_encoding, sha256, shards]
 import ../publish/[objectstore, publisher]
-import ./[container_scan, private_paths, served_trace_rules, upstream_paths]
+import ./[container_scan, private_paths, served_facts_rules, served_trace_rules, upstream_paths]
 
 const committedPatterns = staticRead("../../../tools/chain/private-path-patterns.json")
 const committedAllowlist = staticRead("../../../tools/chain/private-path-allowlist.json")
 
 type
-  ServedView = object
-    ## The origin as this publish leaves it: the tree first, then the store.
+  ServedView = ref object
+    ## The origin as this publish leaves it: for a key the origin holds and the run
+    ## leaves in place (`fromStore`, `publisher.storedCopiesKept`), the stored copy;
+    ## otherwise the tree, then the store.
     tree: string
     store: ObjectStore
+    fromStore: HashSet[string]
+    unreadable: seq[string]  ## kept stored copies the origin could not return
 
 proc fetchRel(v: ServedView, rel: string): tuple[found: bool, data: string, why: string] =
+  # THE STORED COPY IS WHAT STAYS SERVED (SEC-962). A key the run skips because the
+  # origin holds it serves the origin's bytes after the run, so those are the bytes
+  # judged. One the origin no longer has is uploaded from the tree by the cycle (its
+  # own listing decides), so the tree's are read; one it cannot return is recorded and
+  # refuses the run (`servedContainerFindings`).
+  if rel in v.fromStore:
+    let (data, outcome) = v.store.fetch(rel)
+    case outcome
+    of foFound: return (true, data, "")
+    of foAbsent: discard
+    of foUnreadable:
+      if rel notin v.unreadable: v.unreadable.add rel
+      return (true, "", rel & " is held by the origin and could not be read back")
   if fileExists(v.tree / rel):
     try: return (true, readFile(v.tree / rel), "")
     except CatchableError as e: return (true, "", e.msg)
@@ -123,13 +140,20 @@ proc publishScanInputs*(): PublishScanInputs =
 
 proc servedContainerFindings*(store: ObjectStore, treeDir: string,
                               servedKeys: seq[string],
-                              inputs: PublishScanInputs): seq[string] =
+                              inputs: PublishScanInputs,
+                              fromStore = initHashSet[string]()): seq[string] =
   ## Every finding of the in-process scan (see the module comment) over the keys
   ## `servedKeys` of `treeDir` that a publish into `store` serves: each container among
-  ## them, and each trace directory they write into. `[]` passes.
+  ## them, and each trace directory they write into. A key of `fromStore` is read from
+  ## the store, whose copy the run leaves served (`publisher.storedCopiesKept`), and one
+  ## the origin cannot return is a finding. `[]` passes.
   if inputs.why.len > 0: return @[inputs.why]
   let containerKeys = servedKeys.filterIt(it.endsWith(".ct"))
-  let v = ServedView(tree: treeDir, store: store)
+  let v = ServedView(tree: treeDir, store: store, fromStore: fromStore)
+  defer:
+    for rel in v.unreadable:
+      result.add rel & ": the origin holds it and the run leaves it in place, and it " &
+        "could not be read back, so what it would serve cannot be judged"
   let read = v.reader
   let regRel = treeRegistryRel(treeDir)
   let reg = (if regRel.len > 0: v.jsonAt(regRel) else: nil)
@@ -354,8 +378,63 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
       for x in executedClassPointerFindings(chain, factsRel, facts, w, served):
         finding(x.obj, "[executed-class] " & x.what)
 
+  # ── THE MANIFESTS AND FACTS OBJECTS THE RUN SERVES, by the served-tree check's own
+  # rules (`verify/served_facts_rules`), over the origin as this publish leaves it ─────
+  #
+  # Every trace directory the run writes into is tied to a chain and a tx and names a
+  # container it holds (`traceManifestFindings`); every transaction-facts object the run
+  # serves sits where its tx is keyed (`txFactsLayoutFindings`), parses, and carries no
+  # private-path-shaped string outside an allow-listed upstream path its resolved,
+  # admitted class names, in a transaction the served generation does not withhold
+  # (`factsPrivatePathFindings`).
+  let keyOf = proc (chain, tx: string): TxKey = txKeyOf(rowOf(chain), chain, tx)
+  proc held(rel: string): bool = v.fetchRel(rel).found
+  proc readAt(rel: string): JsonNode = v.jsonAt(rel)
+  var traceDirs = initOrderedSet[string]()
+  for k in servedKeys:
+    if k.startsWith("t/") and (k.endsWith("/manifest.json") or k.endsWith("/trace.ct")):
+      traceDirs.incl k.parentDir
+  for d in traceDirs:
+    for x in served_facts_rules.traceManifestFindings(d, held, readAt, keyOf):
+      finding(x.obj, "[trace-manifest] " & x.what)
+  var syntheticOf = initTable[string, bool]()
+  proc syntheticChain(chain: string): bool =
+    if chain notin syntheticOf:
+      var s = false
+      let cur = v.jsonAt("d" / chain / "current.json")
+      if cur != nil:
+        let sm = v.jsonAt("d" / chain / "g" / cur{"generation"}.getStr / "summary.json")
+        s = sm != nil and sm{"provenance"}{"kind"}.getStr == "synthetic"
+      syntheticOf[chain] = s
+    syntheticOf[chain]
+  let allowsExcuse = proc (chain, cls: string): string =
+    decisionWithholds(chain, cls, chainJudgedBySourceDisplay(treeDir, chain), syntheticChain(chain))
+  var excused = 0
+  for k in servedKeys:
+    if not isTxFactsKey(k): continue
+    for x in served_facts_rules.txFactsLayoutFindings(k, keyOf):
+      finding(x.obj, "[tx-facts] " & x.what)
+    let f = v.jsonAt(k)
+    if f == nil or f.kind != JObject:
+      finding(k, "[tx-facts] does not parse as a JSON object, so what it serves cannot be judged")
+      continue
+    let chain = k.split('/')[1]
+    let tx = k.extractFilename.changeFileExt("")
+    var withheld = ""
+    let row = rowOf(chain)
+    if row != nil and chainJudgedBySourceDisplay(treeDir, chain):
+      try:
+        withheld = servedSourceWithheld(read, chain, tx, f{"order"}{"height"}.getInt(-1),
+                                        parseChainIdentifierEncoding(row))
+      except CatchableError as e:
+        withheld = "the chain's identifier encoding cannot be read: " & e.msg
+    for x in served_facts_rules.factsPrivatePathFindings(k, f, inputs.patterns, inputs.allow,
+                                                        withheld, allowsExcuse, excused):
+      finding(x.obj, "[private-path] " & x.what)
+
 proc publishContainerScanner*(inputs: PublishScanInputs): ContainerScanner =
   ## The scanner `blocktracer-publish` hands `publisher.publishChain`
   ## (`PublishOptions.containerScanner`).
-  result = proc (store: ObjectStore, treeDir: string, servedKeys: seq[string]): seq[string] =
-    servedContainerFindings(store, treeDir, servedKeys, inputs)
+  result = proc (store: ObjectStore, treeDir: string, servedKeys: seq[string],
+                 fromStore: HashSet[string]): seq[string] =
+    servedContainerFindings(store, treeDir, servedKeys, inputs, fromStore)

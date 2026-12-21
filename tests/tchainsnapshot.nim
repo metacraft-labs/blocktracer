@@ -3124,14 +3124,16 @@ type ShownRun = object
   digestWithheld: seq[tuple[txHash, codeHash, why: string]]
     ## `IngestResult.withheldForDigest`
 
-proc ingestWith(tag: string, edit: proc (dir: string)): ShownRun =
+proc ingestWith(tag: string, edit: proc (dir: string), synthetic = false): ShownRun =
+  ## `synthetic` is `IngestConfig.syntheticSidecars`: false is what production does.
   let inDir = tempOut("shown-in-" & tag)
   result.outDir = tempOut("shown-out-" & tag)
   copyCapture(inDir)
   edit(inDir)
   try:
     let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result.outDir, snapshotDir: inDir,
-                                          generation: "1", scope: isFull))
+                                          generation: "1", scope: isFull,
+                                          syntheticSidecars: synthetic))
     result.notices = ing.sidecarNotices
     result.digestWithheld = ing.withheldForDigest
     result.ok = true
@@ -3300,7 +3302,8 @@ const
     ## flake.lock's `aztec-avm-runtime` revision, listed in tools/chain/sidecar-runtimes.json
   UnlistedRuntime = "1111111111111111111111111111111111111111"
   FixtureSidecarRuntime = "29bd9cfd5b01ea45d9d35ab82c24d1da683dd061"
-    ## The revision that wrote the committed client/fixtures/chain/aztec* sidecars.
+    ## The revision the committed client/fixtures/chain/aztec* sidecars name. Those
+    ## sidecars are marked synthetic (client/fixtures/chain/README.md).
 
 proc capturedEntry(dir: string): JsonNode =
   let snap = parseJson(readFile(dir / "snapshot.json"))
@@ -3693,6 +3696,167 @@ suite "a sidecar may fill a missing binding, never replace one":
     # `bound`: 1 accepted + 6 refused + 1 unknown member.
     expectCount(13 + 9 + 3 * 10 + 10 + 10 + 10 + 10 + 11 + 11 + 10 + 4 + 13 + 2 + 2 +
                 11 + (9 + 3 * 10 + 2) + 23 + 8)
+
+# ───────────────────────────────────────────────────────────────────────────
+# A SYNTHETIC SIDECAR IS READ ONLY BY A TEST BUILD THAT ASKS (SEC-962).
+#
+# The committed `client/fixtures/chain/aztec*/artifact-resolution.json` sidecars were
+# written by a runtime revision the trust table does not list, and cannot be
+# re-resolved: the resolver asks a live node, and these fixtures stay offline. They are
+# marked `measuredBy.synthetic: true` instead (client/fixtures/chain/README.md). The
+# ingest reads a sidecar carrying that member only when `IngestConfig.syntheticSidecars`
+# asks it to, and only in a build that defines `btSyntheticSidecars`; production reads
+# nothing from one, in or out of the source-display rule's scope.
+#
+# MUTANTS THIS SUITE KILLS: the ingest ignoring the switch (reading a synthetic sidecar
+# in production) reddens the first two arms; one that refuses a synthetic sidecar only
+# where the rule judges reddens the out-of-scope arm; one that reads any value of the
+# mark reddens "only `true`"; and a production entry point that sets the switch or
+# defines the symbol reddens the last arm.
+#
+# NO MOCKS: the real `ingestSnapshot` over a copy of the committed capture.
+# ───────────────────────────────────────────────────────────────────────────
+
+proc markSynthetic(mark: JsonNode): proc (d: string) =
+  ## The pinned runtime's sidecar for FeeJuice (shown when read), with the mark set.
+  result = proc (d: string) =
+    writeSidecar(d, sidecarEntry(d))
+    var side = parseJson(readFile(d / "artifact-resolution.json"))
+    side["measuredBy"]["synthetic"] = mark
+    writeFile(d / "artifact-resolution.json", pretty(side, 1))
+
+proc treeMentions(outDir, needle: string): bool =
+  if dirExists(outDir):
+    for p in walkDirRec(outDir):
+      if p.endsWith(".json") and needle in readFile(p): return true
+  false
+
+suite "a synthetic sidecar is read only by a test build that asks":
+  asserted = 0
+
+  test "production ignores a synthetic sidecar, even one naming the pinned runtime":
+    let r = ingestWith("syn-prod", markSynthetic(%true))
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck r.notices.anyIt("marked synthetic" in it and "ignored for every transaction" in it)
+    ck not treeMentions(r.outDir, "2026-12-19T00:00:00.000Z")
+
+  test "CONTROL: a test build that asks reads it, whatever runtime it names":
+    for (tag, runtime) in [("syn-test-pin", PinnedRuntime),
+                           ("syn-test-fix", FixtureSidecarRuntime),
+                           ("syn-test-none", UnlistedRuntime)]:
+      let r = ingestWith(tag, proc (d: string) =
+        writeSidecar(d, sidecarEntry(d), runtime)
+        var side = parseJson(readFile(d / "artifact-resolution.json"))
+        side["measuredBy"]["synthetic"] = %true
+        writeFile(d / "artifact-resolution.json", pretty(side, 1)), synthetic = true)
+      try:
+        expectShown(r, true)
+        let b = postHocBundle(r.outDir)
+        ck b != nil and b["debug"]{"measuredPostHoc"}.getBool
+        ck r.notices.len == 0
+      finally:
+        removeDir r.outDir
+
+  test "CONTROL: an unmarked sidecar is judged by the trust table, switch or not":
+    let r = ingestWith("syn-unmarked", withSidecar(proc (e: JsonNode) = discard,
+                                                   UnlistedRuntime), synthetic = true)
+    defer: removeDir r.outDir
+    expectShown(r, false)
+    ck r.notices.anyIt(UnlistedRuntime in it and "does not list" in it)
+
+  test "only `true` is a mark a test build reads; any other value is still a mark":
+    for (tag, mark) in [("syn-false", %false), ("syn-str", %"yes"), ("syn-num", %1),
+                        ("syn-obj", %*{"fixture": true})]:
+      let r = ingestWith(tag, markSynthetic(mark), synthetic = true)
+      try:
+        expectShown(r, false)
+        ck r.notices.anyIt("marked synthetic" in it)
+      finally:
+        removeDir r.outDir
+
+  test "outside the rule's scope, production still reads nothing from it":
+    # The capture renamed out of the rule's scope (as F1's control does), the
+    # positioned transaction's own entries removed so the sidecar's answer is the
+    # only one: an unmarked sidecar is then read and republished (control), a
+    # synthetic one is not.
+    proc outOfScope(mark: JsonNode): proc (d: string) =
+      result = proc (d: string) =
+        let e = sidecarEntry(d)
+        var snap = parseJson(readFile(d / "snapshot.json"))
+        snap["provenance"]["recorder"]["id"] = %"another-recorder"
+        snap["provenance"]["chain"] = %"plain-test-chain"
+        for t in snap["transactions"]:
+          if t{"txHash"}.getStr == PositionedTx: t.delete("artifacts")
+        writeFile(d / "snapshot.json", pretty(snap, 1))
+        for f in walkDir(d / "instructions"):
+          var ins = parseJson(readFile(f.path))
+          if ins.hasKey("isa"): ins.delete("isa")
+          writeFile(f.path, $ins)
+        writeSidecar(d, e, UnlistedRuntime)
+        var side = parseJson(readFile(d / "artifact-resolution.json"))
+        side["chain"] = %"plain-test-chain"
+        if mark != nil: side["measuredBy"]["synthetic"] = mark
+        writeFile(d / "artifact-resolution.json", pretty(side, 1))
+    block:
+      let r = ingestWith("syn-out-ctl", outOfScope(nil))
+      defer: removeDir r.outDir
+      if not r.ok: checkpoint(r.said)
+      ck r.ok and treeMentions(r.outDir, "2026-12-19T00:00:00.000Z")
+    block:
+      let r = ingestWith("syn-out", outOfScope(%true))
+      defer: removeDir r.outDir
+      if not r.ok: checkpoint(r.said)
+      ck r.ok and not treeMentions(r.outDir, "2026-12-19T00:00:00.000Z")
+      ck r.notices.anyIt("marked synthetic" in it)
+
+  test "the committed fixture sidecars carry the mark, and production ignores them":
+    let repoRoot = currentSourcePath().parentDir.parentDir
+    for rel in ["client/fixtures/chain/aztec", "client/fixtures/chain/aztec-testnet"]:
+      let side = parseJson(readFile(repoRoot / rel / "artifact-resolution.json"))
+      ck side["measuredBy"]{"synthetic"} == %true
+      ck not sidecarRuntimeAccepted(side["measuredBy"]{"runtimeCommit"}.getStr)
+      let outDir = tempOut("syn-committed-" & rel.extractFilename)
+      defer: removeDir outDir
+      let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir,
+                                            snapshotDir: repoRoot / rel,
+                                            generation: "1", scope: isFull))
+      ck ing.sidecarNotices.anyIt("marked synthetic" in it)
+
+  test "no production entry point sets the switch or defines the symbol":
+    # The test targets define `btSyntheticSidecars` (tests/config.nims,
+    # client/tests/config.nims); the ingest refuses the switch in any build that does
+    # not. So no source outside the test trees may name either, but the ingest itself.
+    let repoRoot = currentSourcePath().parentDir.parentDir
+    var offenders: seq[string]
+    for root in ["src", "client/src", "tools", "client/hydrate"]:
+      if not dirExists(repoRoot / root): continue
+      for p in walkDirRec(repoRoot / root):
+        if "node_modules" in p: continue
+        # A selftest is a test, not an entry point: the one that builds the production
+        # ingest names the define to prove it absent (`-u:btSyntheticSidecars`).
+        if p.endsWith("-selftest.mjs"): continue
+        let ext = p.splitFile.ext
+        if ext notin [".nim", ".nims", ".cfg", ".nix", ".sh", ".mjs", ".js"]: continue
+        let text = readFile(p)
+        if ("syntheticSidecars" in text or "btSyntheticSidecars" in text) and
+           not p.endsWith("src/blocktracer/chain/ingest.nim"):
+          offenders.add relativePath(p, repoRoot)
+    for f in ["flake.nix", "config.nims", "blocktracer.nimble", "Justfile",
+              "client/Justfile", "client/nim.cfg"]:
+      if fileExists(repoRoot / f) and "btSyntheticSidecars" in readFile(repoRoot / f):
+        offenders.add f
+    if offenders.len > 0: checkpoint(offenders.join("\n"))
+    ck offenders.len == 0
+    ck "btSyntheticSidecars" in readFile(repoRoot / "tests/config.nims") and
+       "btSyntheticSidecars" in readFile(repoRoot / "client/tests/config.nims")
+    let ingest = readFile(repoRoot / "src/blocktracer/chain/ingest.nim")
+    ck "when not defined(btSyntheticSidecars):" in ingest
+
+  test "assertion count":
+    # production: 9 + 2; read: 3 x (9 + 2); unmarked: 9 + 1; other values: 4 x (9 + 1);
+    # out of scope: 1 + 2; committed: 2 x 3; sources: 3.
+    expectCount(11 + 33 + 10 + 40 + 3 + 6 + 3)
 
 # ───────────────────────────────────────────────────────────────────────────
 # A BUNDLE THE CAPTURE OFFERS IS SHOWN ONLY WHEN ITS DEBUG DIGEST RECOMPUTES (SEC-962;
@@ -4640,11 +4804,9 @@ suite "rebuild records license each artifact, never the whole unit":
 let txIdentity = parseJson(readFile(currentSourcePath().parentDir / "fixtures" /
                                     "tx-byte-identity.json"))
 
-proc txObjectsDigest(outDir: string, restamped = ""): tuple[files: int, digest: string] =
+proc txObjectsDigest(outDir: string): tuple[files: int, digest: string] =
   ## The recorded form: sha256 over `<sha256>  <path>\n` lines for every
-  ## `d/<chain>/tx/**/*.json`, sorted by path. With `restamped`, each object is
-  ## hashed with that runtime revision put back to the one the recorded sidecar named
-  ## (a transaction object republishes its resolver's revision).
+  ## `d/<chain>/tx/**/*.json`, sorted by path.
   var lines: seq[tuple[path, line: string]]
   if dirExists(outDir / "d"):
     for path in walkDirRec(outDir / "d"):
@@ -4652,18 +4814,18 @@ proc txObjectsDigest(outDir: string, restamped = ""): tuple[files: int, digest: 
       let parts = rel.split('/')
       if parts.len < 4 or parts[0] != "d" or parts[2] != "tx" or
          not rel.endsWith(".json"): continue
-      var text = readFile(path)
-      if restamped.len > 0: text = text.replace(restamped, FixtureSidecarRuntime)
+      let text = readFile(path)
       lines.add (rel, sha256Hex(text) & "  " & rel & "\n")
   lines.sort(proc (a, b: auto): int = cmp(a.path, b.path))
   var all = ""
   for l in lines: all.add l.line
   (lines.len, sha256Hex(all))
 
-proc ingestCaptureAt(capture, outDir: string) =
+proc ingestCaptureAt(capture, outDir: string, synthetic = false) =
   discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: capture,
                                       generation: "1", scope: isFull,
-                                      containerEncoding: ceBrotli))
+                                      containerEncoding: ceBrotli,
+                                      syntheticSidecars: synthetic))
 
 suite "transaction objects carry no display decision: re-ingest is byte-identical":
   asserted = 0
@@ -4673,45 +4835,33 @@ suite "transaction objects carry no display decision: re-ingest is byte-identica
     ck txIdentity["captures"].len == 4
 
   # THE RECORDED BYTES INCLUDE THE SIDECARS' ANSWERS. Two of the captures carry an
-  # `artifact-resolution.json` written by a runtime revision the trust table
-  # (`tools/chain/sidecar-runtimes.json`) no longer lists, so as committed the ingest
-  # ignores it and reports that; the recorded bytes are then compared over a copy
-  # whose sidecar names the pinned runtime and is otherwise as committed, until the
-  # sidecars are re-resolved with that runtime. The pinned revision appears nowhere in
-  # those captures (checked below), so putting the old one back is exact.
-  var restamped = 0
+  # `artifact-resolution.json` marked synthetic (SEC-962; client/fixtures/chain/README.md),
+  # so as committed a production ingest ignores it and reports that; the recorded bytes
+  # are then compared over an ingest asked to read synthetic sidecars
+  # (`IngestConfig.syntheticSidecars`), which republishes the revision the sidecar names
+  # exactly as the recording build did. No copy and no edit of the capture.
+  var synthetic = 0
   for rel, want in txIdentity["captures"]:
     let rel0 = rel
     let want0 = want
     test "as recorded: " & rel0:
       let outDir = tempOut("txid-" & rel0.replace('/', '_'))
       defer: removeDir outDir
-      var capture = repoRoot / rel0
+      let capture = repoRoot / rel0
       let side = capture / "artifact-resolution.json"
-      if fileExists(side) and not sidecarRuntimeAccepted(
-           parseJson(readFile(side)){"measuredBy"}{"runtimeCommit"}.getStr):
-        inc restamped
+      let marked = fileExists(side) and
+                   parseJson(readFile(side)){"measuredBy"}{"synthetic"} == %true
+      if marked:
+        inc synthetic
         let asIs = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir & "-asis",
                                                snapshotDir: capture, generation: "1",
                                                scope: isFull))
         removeDir outDir & "-asis"
-        ck asIs.sidecarNotices.anyIt("does not list" in it)
-        ck PinnedRuntime notin readFile(capture / "snapshot.json") and
-           PinnedRuntime notin readFile(side)
-        let copy = tempOut("txid-pinned-" & rel0.replace('/', '_'))
-        copyDir(capture, copy)
-        var sd = parseJson(readFile(copy / "artifact-resolution.json"))
-        sd["measuredBy"]["runtimeCommit"] = %PinnedRuntime
-        writeFile(copy / "artifact-resolution.json", $sd)
-        capture = copy
-      defer:
-        if capture != repoRoot / rel0: removeDir capture
-      ingestCaptureAt(capture, outDir)
-      # A transaction object republishes the resolver's revision, so the copy's objects
-      # are compared with that one string put back to the revision the recorded
-      # sidecar named; every other byte is compared as written.
-      let got = txObjectsDigest(outDir,
-                                (if capture != repoRoot / rel0: PinnedRuntime else: ""))
+        ck asIs.sidecarNotices.anyIt("marked synthetic" in it)
+        ck not sidecarRuntimeAccepted(
+             parseJson(readFile(side)){"measuredBy"}{"runtimeCommit"}.getStr)
+      ingestCaptureAt(capture, outDir, synthetic = marked)
+      let got = txObjectsDigest(outDir)
       ck got.files == want0["files"].getInt
       ck got.digest == want0["digest"].getStr
 
@@ -4732,7 +4882,7 @@ suite "transaction objects carry no display decision: re-ingest is byte-identica
     ck got.digest == want["digest"].getStr
 
   test "assertion count":
-    ck restamped == 2
+    ck synthetic == 2
     expectCount(1 + 4 * 2 + 2 * 2 + 3 + 1)
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -4897,9 +5047,12 @@ const SecondClass = "0x18e71511d56a60456b0e17c109e4227faa28ab4d2fd1799361fe47fa2
   ## The other class the positioned transaction ran. It is unresolved, so it is never
   ## admitted.
 
-proc ingestInto(capture, outDir, baseDir, generation: string): IngestResult =
+proc ingestInto(capture, outDir, baseDir, generation: string,
+                synthetic = false): IngestResult =
+  ## `synthetic` is `IngestConfig.syntheticSidecars`: false is what production does.
   ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, baseDir: baseDir, snapshotDir: capture,
-                              generation: generation, scope: isFull))
+                              generation: generation, scope: isFull,
+                              syntheticSidecars: synthetic))
 
 proc boundCaptureAt(tag: string): string =
   result = tempOut(tag)
@@ -5573,11 +5726,13 @@ proc publishedTxHashes(outDir, chain: string): seq[string] =
     for p in walkDirRec(outDir / "d" / chain / "tx"):
       if p.endsWith(".json"): result.add p.extractFilename.changeFileExt("")
 
-proc specJudgedClasses(capture, outDir: string): seq[string] =
+proc specJudgedClasses(capture, outDir: string, synthetic = false): seq[string] =
   ## The spec's list, read from the capture's files: for each transaction the
   ## generation published that may bind its classes at all (Source-Resolution §4.4,
   ## re-derived here from the row and its sidecar entries), its artifact entries'
-  ## classes and its source bundles'. A doubted transaction judges no class.
+  ## classes and its source bundles'. A doubted transaction judges no class. The
+  ## sidecar counts when a listed runtime wrote it, or, with `synthetic` (the ingest
+  ## was asked to read synthetic sidecars), when it is marked synthetic `true`.
   let snap = parseJson(readFile(capture / "snapshot.json"))
   let chain = snap["provenance"]["chain"].getStr
   let published = publishedTxHashes(outDir, chain)
@@ -5586,8 +5741,11 @@ proc specJudgedClasses(capture, outDir: string): seq[string] =
   let sidePath = capture / "artifact-resolution.json"
   if fileExists(sidePath):
     let sd = parseJson(readFile(sidePath))
-    if sidecarRuntimeAccepted(sd{"measuredBy"}{"runtimeCommit"}.getStr) and
-       sd{"transactions"} != nil and sd["transactions"].kind == JArray:
+    let mark = sd{"measuredBy"}{"synthetic"}
+    let read =
+      if mark != nil and mark.kind != JNull: synthetic and mark == %true
+      else: sidecarRuntimeAccepted(sd{"measuredBy"}{"runtimeCommit"}.getStr)
+    if read and sd{"transactions"} != nil and sd["transactions"].kind == JArray:
       for e in sd["transactions"]:
         if e{"artifacts"} != nil and e["artifacts"].kind == JArray:
           side[e{"txHash"}.getStr] = e["artifacts"]
@@ -5637,19 +5795,19 @@ suite "a generation judges exactly the classes whose code ran in its transaction
   asserted = 0
   let repoRoot = currentSourcePath().parentDir.parentDir
 
-  proc judgedSets(name, capture: string): tuple[want, got: seq[string]] =
+  proc judgedSets(name, capture: string, synthetic = false): tuple[want, got: seq[string]] =
     let outDir = tempOut("judged-" & name)
     defer: removeDir outDir
-    discard ingestInto(capture, outDir, "", "1")
+    discard ingestInto(capture, outDir, "", "1", synthetic)
     let chain = parseJson(readFile(capture / "snapshot.json"))["provenance"]["chain"].getStr
-    result.want = specJudgedClasses(capture, outDir)
+    result.want = specJudgedClasses(capture, outDir, synthetic)
     result.got = pointedClasses(outDir, chain)
     if result.got != result.want:
       checkpoint(name & ": missing " & $result.want.filterIt(it notin result.got) &
                  ", extra " & $result.got.filterIt(it notin result.want))
 
-  template judgedCase(name, capture: string, nonEmpty = true) =
-    let (want, got) = judgedSets(name, capture)
+  template judgedCase(name, capture: string, nonEmpty = true, synthetic = false) =
+    let (want, got) = judgedSets(name, capture, synthetic)
     ck (want.len > 0) == nonEmpty
     ck got == want
 
@@ -5666,8 +5824,10 @@ suite "a generation judges exactly the classes whose code ran in its transaction
     defer: removeDir c
     judgedCase("frames-unbundled", c)
 
-  # With its sidecar ignored, the testnet capture still judges the classes its own
-  # rows and bundles name; the mainnet capture's rows name none.
+  # With its synthetic sidecar ignored, as production does, the testnet capture still
+  # judges the classes its own rows and bundles name; the mainnet capture's rows name
+  # none. Read (the ingest asked to read synthetic sidecars), each judges its sidecar's
+  # classes as well.
   for (rel, ownClasses) in [("client/fixtures/chain/aztec-testnet", true),
                             ("client/fixtures/chain/aztec", false)]:
     let rel0 = rel
@@ -5675,24 +5835,23 @@ suite "a generation judges exactly the classes whose code ran in its transaction
     test "the frozen capture " & rel0 & ", as committed (its sidecar ignored)":
       judgedCase(rel0.extractFilename, repoRoot / rel0, nonEmpty = own0)
 
-    test "the frozen capture " & rel0 & ", its sidecar read":
+    test "the frozen capture " & rel0 & ", its synthetic sidecar read":
+      # As committed, its entries predate `executedClassFrom`: a transaction they cover
+      # binds only where its own pinned record names the same classes, and the
+      # mainnet capture's rows carry no record, so it judges no class.
+      judgedCase(rel0.extractFilename & "-side", repoRoot / rel0, nonEmpty = own0,
+                 synthetic = true)
+      # Stating the block-pinned source on every entry judges the classes they name.
       let c = tempOut("judged-side-" & rel0.extractFilename)
       removeDir c
       copyDir(repoRoot / rel0, c)
       defer: removeDir c
       var sd = parseJson(readFile(c / "artifact-resolution.json"))
-      sd["measuredBy"]["runtimeCommit"] = %PinnedRuntime
-      writeFile(c / "artifact-resolution.json", $sd)
-      # As committed, its entries predate `executedClassFrom`: a transaction they cover
-      # binds only where its own pinned record names the same classes, and the
-      # mainnet capture's rows carry no record, so it judges no class.
-      judgedCase(rel0.extractFilename & "-side", c, nonEmpty = own0)
-      # Stating the block-pinned source on every entry judges the classes they name.
       for e in sd["transactions"]:
         if e{"artifacts"} != nil and e["artifacts"].kind == JArray:
           for a in e["artifacts"]: a["executedClassFrom"] = %"node-at-block"
       writeFile(c / "artifact-resolution.json", $sd)
-      judgedCase(rel0.extractFilename & "-side-pinned", c)
+      judgedCase(rel0.extractFilename & "-side-pinned", c, synthetic = true)
 
   test "the live mainnet capture (no artifact entries, no bundles: no class)":
     judgedCase("live", liveMainnet, nonEmpty = false)
