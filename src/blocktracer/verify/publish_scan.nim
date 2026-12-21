@@ -14,11 +14,14 @@
 ##   class the current decision withholds fails (`withheldDebugFindings`), with the
 ##   classes and addresses read from the transaction's facts and the decision read
 ##   through the one admission function (`admissionOf`) over the origin as this publish
-##   leaves it (the tree, then the store);
+##   leaves it (the tree, then the store); a transaction the generation the chain will
+##   serve withholds (`source_display.servedSourceWithheld`) is judged with every class
+##   withheld, whatever the classes' pointers admit;
 ## * whatever the chain, every text it carries is matched against the private-path
 ##   patterns (`privatePathFindings`); a listed upstream path is excused only as the
-##   served-tree check excuses it (`upstream_paths.replayExcuseWhyNot`, and a decision
-##   that does not withhold the entry's class);
+##   served-tree check excuses it (`upstream_paths.replayExcuseWhyNot`, a transaction
+##   the served generation does not withhold, and a decision that does not withhold the
+##   entry's class);
 ## * where the transaction's facts withhold its source (`native.replay.sourceWithheld`,
 ##   or an artifact's `bindingRefusal`), the container holds no path but the
 ##   recorder's own, no function name but the recorder's frames and no source view.
@@ -163,8 +166,9 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
         "lists, so its classes cannot be judged")
       continue
     var factsRel = ""
+    var enc: ChainIdentifierEncoding
     try:
-      let enc = parseChainIdentifierEncoding(row)
+      enc = parseChainIdentifierEncoding(row)
       let refusal = identifierKeyRefusal(enc, KindTransaction, tx)
       if refusal.len > 0: raise newException(ValueError, refusal)
       factsRel = txFactsPath(chain, tx, enc)
@@ -194,6 +198,14 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
       let s = v.jsonAt("d" / chain / "g" / cur{"generation"}.getStr / "summary.json")
       synthetic = s != nil and s{"provenance"}{"kind"}.getStr == "synthetic"
     let recorderId = row{"recorder"}{"id"}.getStr
+    # A TRANSACTION THE SERVED GENERATION WITHHOLDS (its txstate's `sourceWithheld` in
+    # the generation the chain will serve, `servedSourceWithheld`; where the rule judges
+    # the chain, a txstate that states nothing withholds too) shows none of its classes,
+    # whatever their pointers admit through other transactions, and no allow-listed
+    # upstream path excuses anything in its containers. As the served-tree check judges it.
+    let txWithheld = (if judged: servedSourceWithheld(read, chain, tx,
+                                   facts{"order"}{"height"}.getInt(-1), enc)
+                      else: "")
     # The withheld debug data, where the rule judges the chain.
     if judged:
       var subject = ScanSubject(txHash: tx, recorderId: recorderId,
@@ -209,6 +221,9 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
           if cls.len > 0 and cls notin codeHashes: codeHashes.add cls
       var decisionError = ""
       for cls in codeHashes:
+        if txWithheld.len > 0:
+          subject.withheld.incl cls
+          continue
         let a = admissionOf(chain, cls, true, synthetic, read)
         if a.error.len > 0: decisionError = a.error
         if a.admitted: subject.shown.incl cls else: subject.withheld.incl cls
@@ -236,6 +251,10 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
             break
           es.add e
         if whyNot.len == 0: whyNot = replayExcuseWhyNot(facts{"native"}{"replay"}, factsRel, es)
+        if whyNot.len == 0 and txWithheld.len > 0:
+          whyNot = "transaction " & tx & " is withheld by the generation the chain will " &
+            "serve (" & txWithheld & "), and an upstream path never excuses a withheld " &
+            "transaction's content"
         if whyNot.len == 0:
           for e in es:
             whyNot = decisionWithholds(chain, e.contractClassId, judged, synthetic)

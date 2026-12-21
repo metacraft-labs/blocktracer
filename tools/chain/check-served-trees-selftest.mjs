@@ -46,7 +46,7 @@ const ALLOWLIST = join(HERE, 'private-path-allowlist.json');
 // the committed ones.
 const DATA_ARGS = ['--private-path-patterns', PATTERNS, '--private-path-allowlist', ALLOWLIST];
 let n = 0;
-const ok = (cond, what) => { assert.ok(cond, what); n += 1; console.log(`  ok      ${what}`); };
+const ok = (cond, what, detail = '') => { if (!cond && detail) console.log(detail); assert.ok(cond, what); n += 1; console.log(`  ok      ${what}`); };
 
 // ── The pinned library's writer, built once ───────────────────────────────────
 function buildFixtureWriter() {
@@ -1811,6 +1811,57 @@ console.log('the publisher scans the containers it serves in process, with no ve
       'MUTANT (the scan after the lease): the failing scan still refuses, but the lease was already written (the arm goes red)',
       m3.log);
   }
+
+  // ── A TRANSACTION THE SERVED GENERATION WITHHOLDS, judged as the served-tree check
+  // judges it (Source-Resolution §4.4): its txstate's `sourceWithheld` in the generation
+  // the chain will serve (`servedSourceWithheld`) withholds every class it ran, though
+  // the class is admitted through other transactions (its pointer names a bundle), and
+  // no allow-listed upstream path excuses anything in its containers.
+  {
+    const doubted = (spec, withheld) => scenario((t) => {
+      generation(t.live, '1');
+      txObject(t.live);
+      admit(t.live);
+      generation(t.site, '2', { withheld });
+      trace(t.site, spec);
+    });
+    const d = doubted(withDebug(), 'executed-class-unpinned');
+    const chk = await run(d);
+    const r = bare(d);
+    ok(failsWith(chk, '[withheld-debug-data]') && r.status !== 0 && r.stderr.includes('[withheld-debug-data]')
+       && servedGen(d.live) === '1',
+      'a doubted transaction whose class is admitted elsewhere: the check fails its debug data, and so does the publisher\'s own scan');
+    const u = doubted(withDebug(), OMIT);
+    const ru = bare(u);
+    ok(ru.status !== 0 && ru.stderr.includes('[withheld-debug-data]') && servedGen(u.live) === '1',
+      'a txstate that states nothing for the transaction withholds it too: refused');
+    const c = doubted(withDebug(), null);
+    const cc = await run(c);
+    const rc = bare(c);
+    ok(cc.code === 0 && rc.status === 0 && servedGen(c.live) === '2',
+      'CONTROL: the same transaction, not withheld, with its class admitted: the check passes and the chain switches',
+      `${cc.text}\n${rc.stderr}`);
+    const upTree = (withheld) => scenario((t) => {
+      generation(t.live, '1');
+      put(t.live, UP_FACTS, upFacts());
+      admit(t.live, P_CLS);
+      generation(t.site, '2', { withheld });
+      trace(t.site, upSpec());
+    });
+    const ue = bare(upTree('executed-class-unpinned'));
+    ok(ue.status !== 0 && ue.stderr.includes(`is not excused here: transaction ${TX} is withheld by the generation the chain will serve (executed-class-unpinned)`),
+      'an allow-listed upstream path in a withheld transaction\'s container is not excused: refused', ue.stderr);
+    const uc = upTree(null);
+    const ucr = bare(uc);
+    ok(ucr.status === 0 && servedGen(uc.live) === '2',
+      'CONTROL: the same upstream paths, the transaction not withheld: excused, and the chain switches', ucr.stderr);
+    const ignores = mutantPublisher('served txstate ignored', 'src/blocktracer/verify/publish_scan.nim',
+      '        if txWithheld.len > 0:\n          subject.withheld.incl cls\n          continue\n', '');
+    const md = doubted(withDebug(), 'executed-class-unpinned');
+    const mr = bare(md, ignores);
+    ok(mr.status === 0 && servedGen(md.live) === '2',
+      'MUTANT (the served txstate not consulted): the doubted transaction\'s debug data is published (the arm goes red)');
+  }
 }
 
 // ── Every caller publishes through the scan (tools/chain/scanned-publish.mjs) ─────
@@ -1980,6 +2031,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   + 9
   // The publisher's own in-process scan, its run-before-any-write arm, its two mutants,
   // and --backend s3's zero writes on a failing scan with its control and mutant.
-  + 10);
+  + 10
+  // A transaction the served generation withholds: five arms and a mutant.
+  + 6);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');
