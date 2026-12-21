@@ -135,12 +135,28 @@ suite "identifierKeyRefusal (a served id that is not an id of its chain has no k
       check identifierKeyRefusal(enc, KindTransaction, tx).len > 0
 
 suite "the upstream allow-list's loader":
-  test "the committed list loads: one entry, its exact paths, its class":
-    check allow.entries.len == 1
+  test "the committed list loads: its entries, their exact paths, their classes":
+    # The 5.3.0-nightly FeeJuice entry, then the 6.0.0 FeeJuice and
+    # ContractInstanceRegistry entries, each its artifact's absolute file_map set.
+    check allow.entries.len == 3
     check allow.entries[0].paths.len == 25
+    check allow.entries[1].paths.len == 25
+    check allow.entries[2].paths.len == 26
     check allow.allowEntryFor(upA) == allow.entries[0].name
+    check allow.allowEntriesFor(upA) == @[allow.entries[0].name]
     check allow.allowEntryFor(upA & ".bak") == ""
+    check allow.allowEntriesFor(upA & ".bak").len == 0
     check allow.allowEntryFor(upA[0 ..< upA.len - 1]) == ""
+
+  test "a path two entries list names both, in the file's order":
+    var shared = ""
+    for x in allow.entries[1].paths:
+      if x in allow.entries[2].paths:
+        shared = x
+        break
+    check shared.len > 0
+    check allow.allowEntriesFor(shared) == @[allow.entries[1].name, allow.entries[2].name]
+    check allow.allowEntryFor(shared) == allow.entries[1].name
 
   test "a path that is not the one spelling of a file is refused":
     for (p, needle) in [("home/x.nr", "not absolute"), ("/a/", "ends in /"),

@@ -603,7 +603,7 @@ jobs:
           set -euo pipefail
           printf '%s  %s\n' \
             cf77b9869249ad30d06a05275b586aeee03aeaab7af76697edc141b0d0caba31 tools/chain/private-path-patterns.json \
-            7bdcb73fd84c77c022cb4660286c3d39dff2090a9bbf11e208869c79a9026a6f tools/chain/private-path-allowlist.json \
+            6d0f36e60fcf19ba450cdf17570e287b51933f30102911b5068a935f3fb9237d tools/chain/private-path-allowlist.json \
             | sha256sum --check --strict
           test -f tools/chain/check-served-trees.mjs
           nix develop .#ci --command node tools/chain/check-served-trees.mjs \

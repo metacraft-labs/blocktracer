@@ -185,9 +185,15 @@ type
     excuse*: seq[string]
       ## The upstream allow-list entries that could excuse this finding (a
       ## path-table entry that equals a listed path, or the path table's stored
-      ## bytes once only such entries' exact ranges are removed). Whether one does
-      ## depends on the served facts beside the container, which the caller decides
-      ## on every run; empty for a finding nothing can excuse.
+      ## bytes once only such entries' exact ranges are removed): every name in
+      ## `excuseGroups`, once. Whether one does depends on the served facts beside
+      ## the container, which the caller decides on every run; empty for a finding
+      ## nothing can excuse.
+    excuseGroups*: seq[seq[string]]
+      ## Per excusable text of the finding (the path-table entry, or each excused
+      ## range of the stored bytes), the names of EVERY entry that lists it
+      ## (`allowEntriesFor`). The caller excuses the finding only when each text has
+      ## an entry whose class the served facts resolve (`chooseExcusing`).
 
 proc toBytes(s: string): seq[byte] =
   result = newSeq[byte](s.len)
@@ -586,18 +592,19 @@ proc privatePathFindings*(f: ContainerFacts, patterns: PrivatePathPatterns,
   for i, x in f.functions: t.add ("function " & $i, x)
   judge("funcs", ["funcs"], t, result)
   t.setLen 0
-  var listed: seq[tuple[id: int, entry, shape: string]]
+  var listed: seq[tuple[id: int, entries: seq[string], shape: string]]
   for i, x in f.paths:
-    let entry = allow.allowEntryFor(x)
-    if entry.len > 0:
+    let entries = allow.allowEntriesFor(x)
+    if entries.len > 0:
       let shape = privatePathShape(x, patterns)
-      if shape.len > 0: listed.add (i, entry, shape)
+      if shape.len > 0: listed.add (i, entries, shape)
     else:
       t.add ("path " & $i, x)
   judge("paths", ["paths"], t, result)
   for l in listed:
     result.add ScanFinding(member: "paths", what: "path " & $l.id &
-      " is an allow-listed upstream path (" & l.shape & ")", excuse: @[l.entry])
+      " is an allow-listed upstream path (" & l.shape & ")", excuse: l.entries,
+      excuseGroups: @[l.entries])
   t.setLen 0
   for i, x in f.varnames: t.add ("variable name " & $i, x)
   judge("varnames", ["varnames"], t, result)
@@ -624,17 +631,18 @@ proc privatePathFindings*(f: ContainerFacts, patterns: PrivatePathPatterns,
     if stem in hit: continue
     var shape = ""
     var excuse: seq[string]
+    var groups: seq[seq[string]]
     if m.name == "paths.dat":
       for (offset, run) in rawRunsAt(m.payload):
         var rest = run
-        var used: seq[string]
+        var used: seq[seq[string]]
         for (first, last) in f.pathTextRanges:
           let a = first - offset
           let b = last - offset
           if first < 0 or a < 0 or b > run.len or b <= a: continue
-          let entry = allow.allowEntryFor(run[a ..< b])
-          if entry.len == 0: continue
-          if entry notin used: used.add entry
+          let entries = allow.allowEntriesFor(run[a ..< b])
+          if entries.len == 0: continue
+          if entries notin used: used.add entries
           # NULs keep every other byte where it was; no pattern continues through one.
           for k in a ..< b: rest[k] = '\0'
         # What is left is judged first, so bytes an excused range only abutted (a
@@ -643,13 +651,16 @@ proc privatePathFindings*(f: ContainerFacts, patterns: PrivatePathPatterns,
         if left.len > 0:
           shape = left
           excuse.setLen 0
+          groups.setLen 0
           break
         if used.len > 0:
           let whole = privatePathShape(run, patterns)
           if whole.len > 0:
             if shape.len == 0: shape = whole
-            for e in used:
-              if e notin excuse: excuse.add e
+            for g in used:
+              if g notin groups: groups.add g
+              for e in g:
+                if e notin excuse: excuse.add e
     else:
       for s in rawStrings(m.payload):
         let x = privatePathShape(s, patterns)
@@ -658,7 +669,8 @@ proc privatePathFindings*(f: ContainerFacts, patterns: PrivatePathPatterns,
           break
     if shape.len > 0:
       result.add ScanFinding(member: m.name, what: "stored bytes hold a " &
-        "private-path-shaped text (" & shape & ")", excuse: excuse)
+        "private-path-shaped text (" & shape & ")", excuse: excuse,
+        excuseGroups: groups)
 
 proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding] =
   ## Every piece of debug data the container carries for a class the current
