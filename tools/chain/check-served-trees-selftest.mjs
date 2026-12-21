@@ -1802,11 +1802,11 @@ console.log('the publisher scans the containers it serves in process, with no ve
     ok(writes(clean.log).length > 0,
       'CONTROL: --backend s3 with a passing scan does write (the record sees writes when there are any)', clean.log);
     const late = mutantPublisher('scan after the first write', 'src/blocktracer/publish/publisher.nim',
-      '  assertRunScanned(store, treeDir, chains, opts)\n  var done = initHashSet[string]()\n',
-      '  var done = initHashSet[string]()\n',
+      '  let prefetched = assertRunScanned(store, treeDir, chains, opts)\n  var done = initHashSet[string]()\n',
+      '  var prefetched: StoredBytes\n  var done = initHashSet[string]()\n',
       [['        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n',
         '        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n' +
-        '    assertRunScanned(store, treeDir, chains, opts)\n']]);
+        '    prefetched = assertRunScanned(store, treeDir, chains, opts)\n']]);
     const m3 = s3Publish(s3Tree(withDebug()), late);
     ok(m3.status !== 0 && writes(m3.log).some((l) => l.includes('_leases/')),
       'MUTANT (the scan after the lease): the failing scan still refuses, but the lease was already written (the arm goes red)',
@@ -1993,6 +1993,35 @@ console.log('the publisher scans the containers it serves in process, with no ve
       '--no-lease', '--quiet', '--private-path-patterns', permissive], { encoding: 'utf8' });
     ok(mr.status !== 2, 'MUTANT (the removed option accepted): it is no longer refused by name (the arms go red)', mr.stderr);
   }
+
+  // ── THE BYTES THE ORIGIN WILL SERVE ARE THE BYTES THE SCAN JUDGED ───────────────
+  // A container the origin already holds is never overwritten, so a stored copy that
+  // differs from the tree's (here: one carrying a withheld class's debug data, under a
+  // clean tree) would stay served behind a scan of the tree's bytes. The run is refused.
+  {
+    const differing = () => {
+      const t = rebuild(bytecodeOnly);
+      writeContainer(join(t.live, TRACE, 'trace.ct'), withDebug());
+      return t;
+    };
+    const t = differing();
+    const r = bare(t);
+    ok(r.status !== 0 && r.stderr.includes(`container ${TRACE}/trace.ct: the origin already holds different bytes`)
+       && servedGen(t.live) === '1',
+      'a stored container whose bytes differ from the tree\'s: refused, and generation 1 stays served', r.stderr);
+    const same = rebuild(bytecodeOnly);
+    mkdirSync(join(same.live, TRACE), { recursive: true });
+    cpSync(join(same.site, TRACE, 'trace.ct'), join(same.live, TRACE, 'trace.ct'));
+    const rs = bare(same);
+    ok(rs.status === 0 && servedGen(same.live) === '2',
+      'CONTROL: the same container already stored with the tree\'s bytes: the chain switches', rs.stderr);
+    const blind = mutantPublisher('stored bytes not compared', 'src/blocktracer/publish/publisher.nim',
+      '  result.findings.add conflicts.findings\n', '');
+    const m = differing();
+    const mr = bare(m, blind);
+    ok(servedGen(m.live) === '2',
+      'MUTANT (the stored bytes not compared): the chain switches over the stored debug data (the arm goes red)', mr.stderr);
+  }
 }
 
 // ── Every caller publishes through the scan (tools/chain/scanned-publish.mjs) ─────
@@ -2169,6 +2198,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // withholding rule (one rule has three), and six mutants.
   + 5 + 4 + 6
   // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
-  + 6);
+  + 6
+  // A stored container that differs from the tree's: refused, its control, the mutant.
+  + 3);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

@@ -327,17 +327,25 @@ suite "M8 — determinism incident on input-addressed objects":
   let store = newLocalObjectStore(dest)
   discard publishTree(store, tree1, defaultOptions())
 
-  test "a stored trace container with different bytes is an incident, never overwritten":
+  test "a stored trace container with different bytes refuses the run, and is never overwritten":
+    # SEC-962: the stored copy is what the origin would serve, and the scan judged the
+    # tree's, so the run is refused before it writes anything (the incident is still
+    # never overwritten).
     let ct = findTraceCt(dest)
     check ct.len > 0
     writeFile(ct, "TAMPERED-BYTES-not-the-real-container")   # nondeterministic producer
-    let res = publishTree(store, tree1, defaultOptions())[0]
-    # The path exists (input-addressed identity matches) but the bytes differ.
-    check res.determinismIncidents.len >= 1
-    check res.determinismIncidents.anyIt(it.endsWith("/trace.ct"))
-    # NOT overwritten — the publisher refuses to serve whichever bytes arrived first.
+    var before: seq[(string, string)]
+    for p in walkDirRec(dest, relative = true): before.add (p, readFile(dest / p))
+    var said = ""
+    try: discard publishTree(store, tree1, defaultOptions())
+    except PublishError as e: said = e.msg
+    check "the origin already holds different bytes at this key" in said
+    check "/trace.ct" in said
+    var after: seq[(string, string)]
+    for p in walkDirRec(dest, relative = true): after.add (p, readFile(dest / p))
+    let unchanged = after == before
+    check unchanged
     check readFile(ct) == "TAMPERED-BYTES-not-the-real-container"
-    check not res.contentUploaded.anyIt(it.endsWith("/trace.ct"))
 
   test "MUTATION BITE: identical bytes are NOT an incident (skip, not alarm)":
     # Re-publish over a clean store: the same container bytes must skip silently.
@@ -422,9 +430,11 @@ suite "M8 — refresh: a corrected content object supersedes the published one":
       if p.endsWith("trace.ct"): writeFile(p, "TAMPERED-BY-A-NONDETERMINISTIC-RECORDER")
     var opts = defaultOptions()
     opts.refreshContent = true
-    let res = publishTree(store, tree1, opts)[0]
-    check res.determinismIncidents.anyIt(it.endsWith("/trace.ct"))
-    check not res.contentRefreshed.anyIt(it.endsWith("/trace.ct"))
+    var said = ""
+    try: discard publishTree(store, tree1, opts)
+    except PublishError as e: said = e.msg
+    # The run is refused before any write (SEC-962): the stored container is kept.
+    check "the origin already holds different bytes at this key" in said
     check readFile(ct) == published
 
 # ───────────────────────────────────────────────────────────────────────────

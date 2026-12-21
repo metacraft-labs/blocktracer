@@ -1376,8 +1376,36 @@ proc containerScanFindings*(treeDir: string, generations: OrderedTable[string, s
   if result.len > 0: return
   containerScanVerdictFindings(doc, generations, served, patterns, allow)
 
+type StoredBytes* = Table[string, tuple[data: string, ok: bool]]
+  ## Stored objects' bytes, as `ObjectStore.getMany` answers.
+
+proc storedContainerConflicts*(store: ObjectStore, treeDir: string,
+                               containers: seq[string]): tuple[findings: seq[string],
+                                                               stored: StoredBytes] =
+  ## THE BYTES THE ORIGIN WILL SERVE ARE THE BYTES THE SCAN JUDGED (SEC-962). A
+  ## container the origin already holds is never overwritten: under `/t/**` a differing
+  ## copy is a determinism incident (§2.8a), and any other `.ct` key is skipped when
+  ## present. So for every container of `containers` the origin holds, its stored bytes
+  ## must equal the tree's, the bytes the scan reads; one that differs, or that the
+  ## origin lists and cannot return, is a finding and the run is refused. `stored` is
+  ## what was read, handed to the cycle so it does not read the same objects again.
+  if containers.len == 0: return
+  let listed = listScoped(store, listingPrefixes(containers))
+  let present = containers.filterIt(listed.hasKey(it))
+  result.stored = store.getMany(present)
+  for k in present:
+    let (sd, sok) = result.stored[k]
+    if not sok:
+      result.findings.add "container " & k & " is held by the origin and cannot be read " &
+        "back, so the bytes it would serve cannot be compared with the ones the scan judged"
+    elif sd != readFile(treeDir / k):
+      result.findings.add "container " & k & ": the origin already holds different bytes " &
+        "at this key, and a container is never overwritten (a determinism incident), so " &
+        "the origin would serve bytes the scan did not judge"
+
 proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
-                      opts: PublishOptions): tuple[subject: string, findings: seq[string]] =
+                      opts: PublishOptions): tuple[subject: string, findings: seq[string],
+                                                   stored: StoredBytes] =
   ## THE RUN'S CONTAINER SCAN (see above): every finding over the keys a publish of
   ## `chains` from `treeDir` serves (`servedKeysOfRun`), from the in-process scanner
   ## when one is set (a verdict, when given too, is checked in addition) and otherwise
@@ -1404,6 +1432,9 @@ proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
   if result.findings.len > 0: return
   let served = servedKeysOfRun(treeDir, chains)
   let containers = served.filterIt(it.endsWith(".ct"))
+  let conflicts = storedContainerConflicts(store, treeDir, containers)
+  result.findings.add conflicts.findings
+  result.stored = conflicts.stored
   if opts.containerScanner != nil:
     result.findings.add opts.containerScanner(store, treeDir, served)
     if opts.containerScanVerdict.len > 0:
@@ -1412,10 +1443,11 @@ proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
     result.findings.add containerScanFindings(treeDir, generations, containers, opts)
 
 proc assertRunScanned*(store: ObjectStore, treeDir: string, chains: seq[string],
-                       opts: PublishOptions) =
+                       opts: PublishOptions): StoredBytes {.discardable.} =
   ## Refuse the run, before it writes anything, unless its container scan passes
-  ## (`runScanFindings`).
-  let (subject, findings) = runScanFindings(store, treeDir, chains, opts)
+  ## (`runScanFindings`). Returns the stored containers it read, for the cycle.
+  let (subject, findings, stored) = runScanFindings(store, treeDir, chains, opts)
+  result = stored
   if findings.len > 0:
     raise newException(PublishError, "the container scan has not passed for " & subject &
       ", so nothing is published or switched: " & findings.join("; "))
@@ -1442,7 +1474,8 @@ proc withdrawDroppedClasses*(store: ObjectStore, treeDir, chain: string): seq[st
       result.add key
 
 proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
-                       opts: PublishOptions, done: var HashSet[string]): PublishResult =
+                       opts: PublishOptions, done: var HashSet[string],
+                       prefetched: StoredBytes): PublishResult =
   ## One chain's cycle, after the run's container scan has passed (`assertRunScanned`).
   ## `done`: site-level keys an earlier chain's cycle IN THIS RUN already
   ## uploaded, skipped, refreshed or compared. See `publishTree`.
@@ -1671,7 +1704,11 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
       if (opts.refreshContent or supersedableKey(key)) and not (etagsAreMd5 and stored[key].md5Known):
         needBytes.add key
     of stUnconditional: discard
-  let storedBytes = store.getMany(needBytes)
+  # Containers the run's scan already read back (`storedContainerConflicts`) are not
+  # read again.
+  var storedBytes = store.getMany(needBytes.filterIt(it notin prefetched))
+  for k in needBytes:
+    if k in prefetched: storedBytes[k] = prefetched[k]
   if opts.progress:
     stderr.writeLine "  ", chain, ": ", keys.len, " tree keys, ", stored.len,
       " stored under ", result.listedPrefixes.len, " prefixes, ", needBytes.len,
@@ -1962,9 +1999,9 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
                    opts: PublishOptions): PublishResult =
   ## Publish one chain: the container scan over every key the cycle serves, BEFORE
   ## anything is written (`assertRunScanned`), then the cycle.
-  assertRunScanned(store, treeDir, @[chain], opts)
+  let prefetched = assertRunScanned(store, treeDir, @[chain], opts)
   var done = initHashSet[string]()
-  publishChainCycle(store, treeDir, chain, opts, done)
+  publishChainCycle(store, treeDir, chain, opts, done, prefetched)
 
 # ---------------------------------------------------------------------------
 # The global-pointer guard (§2.2a), and the bug it exists for.
@@ -2166,7 +2203,7 @@ proc publishTree*(store: ObjectStore, treeDir: string,
   # to run inside each chain's cycle just before its switch, so a chain whose tree has
   # no `current.json`, a `haltBeforePointer` run and every site-level object an earlier
   # cycle settled went up unscanned.
-  assertRunScanned(store, treeDir, chains, opts)
+  let prefetched = assertRunScanned(store, treeDir, chains, opts)
   var done = initHashSet[string]()
   for chain in chains:
     if opts.takeLease and not acquireLease(store, chain, opts.writer):
@@ -2175,7 +2212,7 @@ proc publishTree*(store: ObjectStore, treeDir: string,
     try:
       let t0 = epochTime()
       if opts.progress: stderr.writeLine "chain ", chain, ": publishing"
-      result.add publishChainCycle(store, treeDir, chain, opts, done)
+      result.add publishChainCycle(store, treeDir, chain, opts, done, prefetched)
       if opts.progress:
         stderr.writeLine "chain ", chain, ": done in ", formatFloat(epochTime() - t0,
           ffDecimal, 1), " s — ", result[^1].contentUploaded.len, " uploaded, ",
