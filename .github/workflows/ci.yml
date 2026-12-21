@@ -334,8 +334,9 @@ jobs:
 
       - name: Does the publish step pass the flags its inputs ask for?
         # Five cases, each EXECUTING the step's flag-assembly fragment with the
-        # `${{ inputs.* }}` expressions substituted and `blocktracer-publish`
-        # stubbed to record its argv. The `chain` input shipped with that
+        # step's IN_* variables set from the case's inputs and `blocktracer-publish`
+        # stubbed to record its argv. It refuses an expression left in the
+        # Publish script (inputs reach it only through env:). The `chain` input shipped with that
         # assembly below the dry-run branch, so a dry run of a one-chain publish
         # rehearsed the every-chain path and printed a count for a publish
         # nobody asked for — and nothing offline exercised either state, before
