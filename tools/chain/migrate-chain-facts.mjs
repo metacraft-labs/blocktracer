@@ -53,9 +53,11 @@
 // Dry by default: it prints what it would change and writes nothing without `--write`.
 
 import { readFileSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SNAPSHOT_FORMAT, REFUSAL_REASON_FORMAT, requiresStatedFacts, statedFactsMissing }
+import { STATED_FACTS_FORMAT, REFUSAL_REASON_FORMAT, requiresStatedFacts, statedFactsMissing,
+         settleHeldFormat, assertWritableSnapshot }
   from './lib/snapshot-format.mjs';
 import { RECORDER, PRESTATE_STRATEGY, POSITION_LANGUAGE, POSITION_STREAM_SCHEMA,
          costVectorForRow, executionsForRow } from './lib/producer-facts.mjs';
@@ -160,6 +162,8 @@ function indentOf(text, path) {
 
 function save(path, doc, indent) {
   if (indent === null) return;
+  // §4.9, the write-time gate (a no-op on a document with no provenance)
+  assertPublishableProvenance(doc, 'tools/chain/migrate-chain-facts.mjs');
   if (write) writeFileSync(path, JSON.stringify(doc, null, indent) + '\n');
 }
 
@@ -257,12 +261,17 @@ for (const dir of targets) {
   if (snap.format === REFUSAL_REASON_FORMAT) {
     const missing = statedFactsMissing(snap);
     if (missing.length === 0 && problems === problemsAtStart) {
-      snap.format = SNAPSHOT_FORMAT;
+      // `@3` BY NAME, NOT `current` (which is `@4` since L6): this tool checks the facts and
+      // nothing about `@4`'s prohibition, so `@3 -> @4` is migrate-retired-values.mjs's step.
+      snap.format = STATED_FACTS_FORMAT;
+      // …AND THEN THE L6 HOLD IS SETTLED: `@3` is transitional, kept only while a legacy
+      // `not-first-in-block` row is in the file, so one with none goes on to `@4`.
+      settleHeldFormat(snap);
       snapTouched = true;
-      say(`  format: ${REFUSAL_REASON_FORMAT} -> ${SNAPSHOT_FORMAT} — every §5.3 fact is `
+      say(`  format: ${REFUSAL_REASON_FORMAT} -> ${snap.format} — every §5.3 fact is `
           + 'stated, which is what it requires');
     } else if (missing.length) {
-      bad(`${rel}: format LEFT AT ${snap.format}; ${SNAPSHOT_FORMAT} requires §5.3's facts `
+      bad(`${rel}: format LEFT AT ${snap.format}; ${STATED_FACTS_FORMAT} requires §5.3's facts `
           + `and ${missing.length} are not stated (${missing.slice(0, 3).join('; ')}…)`);
     } else {
       say(`  format: LEFT AT ${snap.format} — this run reported a problem above`);
@@ -275,7 +284,10 @@ for (const dir of targets) {
         + 'subject is never promoted (Data-Contract.md §5.2a)');
   }
 
-  if (snapTouched) { save(snapPath, snap, indentFor(snapPath)); changed++; } else { already++; }
+  if (snapTouched) {
+    assertWritableSnapshot(snap, snapPath);     // L6: no retired value, no needless `@3`
+    save(snapPath, snap, indentFor(snapPath)); changed++;
+  } else { already++; }
 
   // ---- source bundles ----------------------------------------------------------------
   const srcDir = join(dir, 'sources');

@@ -178,7 +178,7 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# THIRTY-TWO suites — 122 + 18 + 19 + 24 + 24 + 57 + 26 + 276 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 11 + 10 + 7 + 159 + 47 + 15 + 36 + 24 + 134 + 25 + 15 + 34 + 138 + 23 + 9 = 2014 counted assertions —
+# THIRTY-TWO suites — 167 + 18 + 19 + 24 + 24 + 57 + 26 + 326 + 33 + 162 + 53 + 118 + 221 + 104 + 22 + 40 + 8 + 13 + 10 + 7 + 237 + 47 + 15 + 36 + 24 + 251 + 25 + 15 + 34 + 170 + 24 + 9 = 2339 counted assertions —
 # over the twelve decisions the capture path makes that nothing else can check
 # afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
@@ -580,6 +580,16 @@ check-chain-compat *ARGS:
 check-chain-compat-selftest:
     node tools/chain/check-chain-compat-selftest.mjs
 
+# The replay-node declaration (Chain-Data-Ingestion §4.9): offline, and its own recipe rather
+# than a row of `chain-selftest` until the suite's count is also carried in CI.
+node-trust-selftest:
+    node tools/chain/node-trust-selftest.mjs
+
+# The body proxy's interim cross-check (Chain-Data-Ingestion §4.9): offline, two local nodes.
+# Its own recipe until the suite's count is also carried in CI.
+body-proxy-crosscheck-selftest:
+    node tools/chain/body-proxy-crosscheck-selftest.mjs
+
 chain-selftest:
     node tools/chain/replay-selftest.mjs
     node tools/chain/check-chain-compat-selftest.mjs
@@ -657,8 +667,12 @@ chain-selftest:
     # entry-function payload), the CLI's own mismatch sentence read back into the one
     # fact that differed, rows carrying their ledger version with the protocol's
     # transactions as system transactions, and the REST transcript; and the endpoint-
-    # horizon probe's ladder, answer classification, age search and tolerance rule. Rows
-    # with a recording need a container and are exercised by `just aptos-capture`.
+    # horizon probe's ladder, answer classification, age search and tolerance rule; and
+    # the producer's own rebuild of a verified module, with the rebuild injected: a
+    # substituted source map or source file is withheld, a rewritten report or a planted
+    # record does not get it accepted, and each accepted module gets a rebuild record. Rows
+    # with a recording need a container and are exercised by `just aptos-capture`; the
+    # rebuild with the real CLI in its sandbox is counted apart (APTOS_BIN).
     node tools/chain/aptos-producer-selftest.mjs
     # Offline and toolchain-free: Recorder-Solana CXP-SOL-5's accounting (four populations,
     # divergent and unchecked counted against the yield, T2 read from the listings) and
@@ -1220,8 +1234,13 @@ chain-range from to *ARGS:
 # FIRST. The measured cost of a `retry-after` on this endpoint is 41 minutes and
 # polling it makes that longer.
 #
+# THE NODE MUST BE DECLARED (Chain-Data-Ingestion §4.9): a replay reads state from
+# `--url` and checks it against nothing else, so pass `--trusted-node <that url>
+# --node-trust operator-run|trusted` in ARGS, or the replay session refuses.
+#
 #     just chain-replay-range 45000 45199 \
-#       ../aztec-avm-runtime /path/to/node /path/to/avm.wasm /path/to/aztec_ct_writer.wasm
+#       ../aztec-avm-runtime /path/to/node /path/to/avm.wasm /path/to/aztec_ct_writer.wasm \
+#       --url https://our-node.example --trusted-node https://our-node.example --node-trust operator-run
 chain-replay-range from to runtime node avm ctwriter *ARGS:
     nim c --hints:off -d:release -o:blocktracer-chain-ingest src/blocktracer_chain_ingest.nim
     nim c --hints:off -d:release -o:blocktracer-publish src/blocktracer_publish.nim
@@ -1241,9 +1260,40 @@ chain-replay-range from to runtime node avm ctwriter *ARGS:
 # Putting it in the stock suite would make the stock suite need a checkout, which
 # is how a suite starts getting skipped.
 #
-#     just body-proxy-selftest ../aztec-avm-runtime
+# IT TAKES THE HISTORICAL RUNTIME. Its subject body is built from the runtime's own
+# `replay/fixtures/testnet_replay_tx.json`, a recording from a 5.2.0 node, so the bytes
+# are in the v5 wire format. A v6 stdlib (`.#chain-runtime`) cannot read them — its
+# BlockHeader reads v5 bytes four bytes off — so the suite compares the fixture's
+# `nodeVersion` with the runtime stdlib's version and refuses a different major version
+# with exit 2 before it parses anything. A runtime that ships a v6 recording passes it
+# unchanged.
+#
+#     just body-proxy-selftest "$(nix build .#chain-runtime-historical --no-link --print-out-paths)"
 body-proxy-selftest runtime:
     node tools/chain/body-proxy-selftest.mjs --runtime {{runtime}}
+
+# The publish gate against the REAL verifier (`txResultFromBody` in the runtime). Not in
+# `chain-selftest` for the reason above: it needs the runtime's `replay/node_modules`.
+#
+#     just body-recheck-selftest "$(nix build .#chain-runtime --no-link --print-out-paths)" \
+#       "$(nix build .#chain-runtime-historical --no-link --print-out-paths)"
+body-recheck-selftest runtime stale:
+    node tools/chain/body-recheck-selftest.mjs --runtime {{runtime}} --stale-runtime {{stale}}
+
+# After moving the aztec-avm-runtime pin in flake.nix/flake.lock: rewrite lib/runtime-pin.json from
+# the runtime the flake now builds, then commit it WITH the pin move (body-recheck-selftest fails
+# while the two disagree).
+runtime-pin-update:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rt="$(nix build .#chain-runtime --no-link --print-out-paths)"
+    rev="$(jq -r '.nodes["aztec-avm-runtime"].locked.rev' flake.lock)"
+    p=tools/chain/lib/runtime-pin.json
+    jq --arg rev "$rev" \
+       --arg bs "$(sha256sum "$rt/replay/tools/body_store.mjs" | cut -d' ' -f1)" \
+       --arg pl "$(sha256sum "$rt/replay/package-lock.json" | cut -d' ' -f1)" \
+       '.rev = $rev | .files["replay/tools/body_store.mjs"] = $bs | .files["replay/package-lock.json"] = $pl' "$p" > "$p.tmp"
+    mv "$p.tmp" "$p"; git diff --stat -- "$p"
 
 # ── is a range ledger's coverage actually contiguous ────────────────────────
 #
@@ -1394,8 +1444,7 @@ noir-frames-fixture:
     node tools/chain/calltrace-fold-selftest.mjs
 
 # ── @blocktracer/client — the Client SDK (M12a) ─────────────────────────────
-# The chain-aware layer above the CodeTracer Embed SDK. See
-# codetracer-specs/BlockTracer/Client-SDK.md.
+# The chain-aware layer above the CodeTracer Embed SDK.
 
 # The consumer-side conformance suite. Deliberately needs NO debugger on the
 # Nim path: that the chain half compiles without one is the layering.
@@ -2022,14 +2071,34 @@ sui-capture RECORDER COMMIT OUT=".sui-capture/tree" *ARGS:
 # tools/chain/produce-aptos-snapshot.mjs over the lot. `--record DIR` writes the REST
 # conversation as a transcript, waiting out the public node's rate limit.
 #
+# THE TRANSCRIPT IS RECORDED BY DEFAULT. The producer publishes a module's verified source
+# only after rebuilding it itself from the package registries the capture read, which it
+# takes from the run's transcript; a run with no transcript publishes no source. So unless
+# ARGS names `--transcript` or `--record` itself (the two exclude each other), the recipe
+# adds `--record .aptos-range/run-<UTC time>-<pid>/transcript`, a directory created fresh
+# for this run (the creation fails rather than reuse one) and never shared with another.
+#
 #   just aptos-range ../codetracer-move-recorder/target/release/codetracer-move-recorder \
 #     $(git -C ../codetracer-move-recorder rev-parse HEAD) PATH/TO/aptos --from H --to H
 #
 # NOT in any gate: it needs the network, the recorder and the fork's CLI. Its offline
 # half is `aptos-producer-selftest.mjs` in `chain-selftest`.
 aptos-range RECORDER COMMIT APTOS *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    record=()
+    case " {{ARGS}} " in
+      *" --transcript "*|*" --record "*) ;;
+      *)
+        run=".aptos-range/run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+        mkdir -p .aptos-range
+        mkdir "$run"
+        mkdir "$run/transcript"
+        record=(--record "$run/transcript")
+        ;;
+    esac
     node tools/chain/capture-aptos-range.mjs --recorder {{RECORDER}} --recorder-commit {{COMMIT}} \
-      --positions-reader {{RECORDER}} --aptos {{APTOS}} {{ARGS}}
+      --positions-reader {{RECORDER}} --aptos {{APTOS}} "${record[@]}" {{ARGS}}
 
 # The same capture with NO network, from the committed REST transcript of mainnet blocks
 # 1,158,421,321..1,158,421,323 (fixtures/chain-inputs/aptos-mainnet/), served on loopback:

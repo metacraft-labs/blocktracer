@@ -56,6 +56,10 @@
 // was expected.
 
 import { readFile, writeFile, mkdir, rm, copyFile, mkdtemp } from 'node:fs/promises';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
+import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
+  from './lib/node-trust.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, resolve, dirname } from 'node:path';
@@ -237,6 +241,15 @@ async function main() {
   // caller re-recording a RECENT transaction should be asking the node.
   const bodyStore = arg('body-store', '');
   const dryRun = has('dry-run');
+  // THE URL IS THE DECLARED NODE OR NOTHING (Chain-Data-Ingestion §4.9). A re-record replays
+  // against `url`, which may come from the snapshot's own provenance: a recorded endpoint is
+  // history, not a declaration, so it is used only when it IS the node declared now.
+  {
+    // --dry-run is gated too: it replays against the same URL, it only does not install.
+    const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
+    if (problems.length) die(new ReplayNodeNotDeclared(problems).message);
+  }
+  await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 
   const subjects = subjectsOf(snapshot);
   if (subjects.length === 0) die(`${snapPath} names no transaction carrying a container.`);
@@ -355,6 +368,10 @@ async function main() {
   // container against `capturedAt` would otherwise conclude the producer wrote
   // it then, which is the sentence this entry exists to prevent.
   snapshot.provenance = snapshot.provenance ?? {};
+  // The node URL is never published: an `endpoint` the capture recorded is dropped here.
+  delete snapshot.provenance.endpoint;
+  // §4.9: the node THIS re-record's replays read state from, and why it is acceptable.
+  snapshot.provenance.replayNode = replayNodeProvenance({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
 
   // ── THE RECORDER IDENTITY MOVES, OR THE NEW BYTES INHERIT THE OLD URL ─────
   //
@@ -396,9 +413,13 @@ async function main() {
   for (const r of results) {
     if (!r.ok) continue;            // `ok`, not `wrote` — see `results.push`
     r.row.recordedBy = runtimeCommit;
+    // PER ROW (§4.9): the node THIS re-record replayed it against, as {kind, label}.
+    r.row.replayNode = replayNodeProvenance({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
   }
 
   snapshot.provenance.rerecordings = snapshot.provenance.rerecordings ?? [];
+  // NO node URL in a re-recording entry either (§4.9); one an older build wrote is dropped.
+  for (const r of snapshot.provenance.rerecordings) if (r && typeof r === 'object') delete r.url;
   snapshot.provenance.rerecordings.push({
     at: new Date().toISOString(),
     by: 'tools/chain/rerecord-snapshot.mjs',
@@ -413,8 +434,9 @@ async function main() {
         return acc;
       }, {})).sort(),
     ),
-    url,
+    replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) }),
   });
+  assertPublishableProvenance(snapshot, 'tools/chain/rerecord-snapshot.mjs'); // §4.9, the write-time gate
   await writeFile(snapPath, `${JSON.stringify(snapshot, null, indent)}\n`);
   await rm(stage, { recursive: true, force: true });
   console.log(`installed ${subjects.length} container(s) and updated ${snapPath}.`);

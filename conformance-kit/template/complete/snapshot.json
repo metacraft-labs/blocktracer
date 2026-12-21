@@ -1,10 +1,9 @@
 {
-  "format": "blocktracer/chain-snapshot@3",
+  "format": "blocktracer/chain-snapshot@4",
   "provenance": {
     "chain": "example-chain",
     "label": "Example chain, complete template",
     "runtimeCommit": "1111111111111111111111111111111111111111",
-    "endpoint": "https://node.example.invalid",
     "capturedAt": "2026-01-01T00:00:00.000Z",
     "nodeVersion": "0.1.0",
     "l1ChainId": 1,

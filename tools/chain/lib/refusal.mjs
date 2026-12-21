@@ -243,6 +243,15 @@ const CONDITIONS = Object.freeze({
   // `runtime-refused` publishes a judgement the runtime never made — the same one-clause
   // observation onto two-clause claim that `instruction-unimplemented` was added to stop.
   'driver-died-without-declining': 'runtime-crashed',
+  // ── THE REPLAY RAN OUT OF TIME, AND WE STOPPED IT ─────────────────────────────────────
+  //
+  // `lib/replay.mjs` `run` killed the driver's process group at its budget plus grace
+  // (decideOutcome rule 0a). It died by a signal, but NOT `runtime-crashed`: that member
+  // says the runtime died on its own, and this one we stopped, for time. Nor
+  // `not-attempted`: every narrative of that member says the run did not look, and this run
+  // looked for twenty minutes. Repairable, because a larger budget or a faster host may
+  // trace it, and a re-decided set retries it (lib/redecided-set.mjs).
+  'replay-budget-exhausted': 'runtime-budget-exceeded',
   'beyond-this-run-budget': 'not-attempted',
   // ── THREE CONDITIONS, ONE REASON, AND THAT IS THE POINT OF THE INDIRECTION ──────────
   //
@@ -265,6 +274,11 @@ const CONDITIONS = Object.freeze({
   // run would have traced without trouble, on data nobody would think to re-ask about.
   'historic-range-not-replayed': 'not-attempted',
   'endpoint-throttled-this-run': 'not-attempted',
+  // The interim cross-check (Chain-Data-Ingestion §4.9): two independent nodes disagreed on a
+  // historic answer, or the second could not be asked. Either is a fact about this run's
+  // sources, never about the transaction, and re-running repairs it.
+  'node-cross-check-mismatch-this-run': 'not-attempted',
+  'node-cross-check-unreachable-this-run': 'not-attempted',
   // ── AND THE FOURTH, WHICH IS THE ONE 912 ROWS WERE PUBLISHED WITHOUT ─────────────────
   //
   // The producer watched the NODE prune the body — a real observation, and the only one
@@ -344,8 +358,34 @@ const CONDITIONS = Object.freeze({
  *  is one of the four the milestone names — so a class missing from it loses a distinction,
  *  not a transaction. That is why it is allowed to exist and the suffix list was not. */
 const REASON_FOR_RUNTIME_CLASS = Object.freeze({
-  IntraBlockPredecessorsUnavailable: 'not-first-in-block',
-  SettledTransactionNotFound: 'body-unavailable',
+  // NARROWED BY L6 (aztec-avm-runtime 0afa496b, `replay/src/historical_state.ts`). It meant
+  // "index > 0, which this runtime cannot replay" and mapped to `not-first-in-block`. The
+  // runtime now replays index k > 0 through the intra-block overlay, and raises this class
+  // only when the BLOCK BODY the overlay is built from could not be obtained or was not
+  // supplied. That is a run that could not get an input the node always serves
+  // (Chain-Data-Ingestion §6.2 ⑤), not a property of the chain, and `not-first-in-block` is
+  // retired (`blocktracer/chain-snapshot@4` prohibits it). So it is `runtime-refused`,
+  // repairable, with the class as evidence.
+  IntraBlockPredecessorsUnavailable: 'runtime-refused',
+  // L6's two new classes (aztec-avm-runtime 0afa496b, `replay/src/historical_state.ts`,
+  // kinds 'replay-intra-block-overlay-inconsistent' and 'replay-note-hash-read-unanswerable').
+  // Both are the runtime declining by name for a condition no acquisition member describes,
+  // which is exactly `runtime-refused`'s condition, and both are repairable: a body that
+  // agrees with the node, or a host that can place a note-hash leaf, would trace the row.
+  // They are mapped explicitly rather than left to the fallback so that the mapping is a
+  // decision someone made and a test can hold, and `decideOutcome` (lib/replay.mjs rule 2b)
+  // gives each its own sentence. No member is added: the published closed set does not
+  // change (Data-Contract §5.2), as L7 decided for its own class.
+  IntraBlockOverlayInconsistent: 'runtime-refused',
+  NoteHashReadUnanswerable: 'runtime-refused',
+  // NOT `body-unavailable` BY ITSELF. The runtime asked for the settled transaction and was
+  // told it does not exist: that is the NODE's answer, one clause of `body-unavailable`'s two.
+  // The other — the keyless file store asked and holding no body — is the row's own evidence
+  // (`storeOutcome`), so `reasonForRuntimeClassWithEvidence` decides it; without that
+  // evidence the run did not look, which is `not-attempted` (the same split as
+  // `node-pruned-body-store-not-asked`). 48 served rows had been published permanent by this
+  // map alone, and the store served every one of them.
+  SettledTransactionNotFound: 'not-attempted',
   MissingContractArtifact: 'artifact-unresolvable',
   SettlingBlockUnavailable: 'prestate-unavailable',
   // NOT A REFUSAL, AND THE ONE CLASS HERE THAT SAYS SO. aztec-avm-runtime's
@@ -361,12 +401,31 @@ const REASON_FOR_RUNTIME_CLASS = Object.freeze({
   // tree, which the runtime cannot seed. Before #26 the same transactions were published
   // as divergent traces. `decideOutcome` gives the row its own sentence, naming the leaf.
   L1ToL2MessageReadUnanswerable: 'l1-to-l2-message-unseedable',
+  // aztec-avm-runtime `replay/src/l1_to_l2_message_seed.ts`, kind
+  // 'replay-l1-to-l2-message-not-confirmed'. The runtime now records the hash each L1->L2
+  // read tested and asks the node for it at the settling block; this is the read the node
+  // did NOT confirm at that index (no such message, another index, or a zero hash). The same
+  // member: the message is still not on our side, and `decideOutcome` says which way.
+  L1ToL2MessageNotConfirmed: 'l1-to-l2-message-unseedable',
+  // aztec-avm-runtime `replay/src/historical_state.ts` / `replay_budget.ts`, kind
+  // 'replay-budget-exceeded'. The replay checked its wall-clock budget (`--budget-s`)
+  // between steps and stopped itself with no outcome. The same member as our own hard stop
+  // (condition `replay-budget-exhausted`); `decideOutcome` rule 2d gives it its sentence.
+  ReplayBudgetExceeded: 'runtime-budget-exceeded',
 });
 
 /** Which reason a runtime error class produces. Never throws: an unrecognised class is
  *  `runtime-refused`, a member, and the class name is what the row carries as evidence. */
 export function reasonForRuntimeClass(className) {
   return REASON_FOR_RUNTIME_CLASS[className] ?? 'runtime-refused';
+}
+
+/** The member for a runtime class GIVEN the row's evidence: `SettledTransactionNotFound` is
+ *  `body-unavailable` only when the row records the store's answer that it holds no body for
+ *  the key (both clauses of that member); otherwise it is what the class alone allows. */
+export function reasonForRuntimeClassWithEvidence(className, row) {
+  if (className === 'SettledTransactionNotFound' && storeWasAskedAndSaidNoBody(row)) return 'body-unavailable';
+  return reasonForRuntimeClass(className);
 }
 
 /** The property `getPublicCallRequestsWithCalldata()` reads off `data.forPublic` without
@@ -435,11 +494,11 @@ export function looksLikePrivateOnlyCrash(row) {
  * @param {string} [o.where]        the producer, for the failure message
  * @returns {{refusalReason: string, reason: string, durability: string}}
  */
-export function classifyRefusal({ condition, runtimeClass, narrative, where } = {}) {
+export function classifyRefusal({ condition, runtimeClass, narrative, where, storeOutcome } = {}) {
   if (!Object.prototype.hasOwnProperty.call(CONDITIONS, condition)) {
     throw new UnknownRefusalCondition(condition, where);
   }
-  const id = CONDITIONS[condition] ?? reasonForRuntimeClass(runtimeClass);
+  const id = CONDITIONS[condition] ?? reasonForRuntimeClassWithEvidence(runtimeClass, { storeOutcome });
   const member = REFUSAL_REASONS[id];
   if (!member) {
     // Unreachable unless CONDITIONS or REASON_FOR_RUNTIME_CLASS names a reason the table
@@ -473,8 +532,20 @@ export function refusalDurability(id) {
 // in one and "when this record was repaired" in another and named the finalized block in a
 // third. The clause that VARIES is passed in; the claim does not.
 
-/** The transaction is not first in its block. `blockNumber` and `txIndexInBlock` are the
- *  transaction's own, so the sentence is about THIS transaction rather than the class. */
+/** LEGACY ONLY: the row a pre-L6 producer wrote for a transaction not first in its block.
+ *
+ *  RETIRED (Data-Contract.md §5.2, §5.2a; L6, intra-block replay). The runtime now
+ *  replays a transaction at any index of its block, against the parent state plus the
+ *  effects of the transactions before it, so NO PRODUCER CALLS THIS: every producer in this
+ *  tree sends an index > 0 transaction to the runtime, or seals it `not-attempted`, exactly
+ *  as it does one at index 0. `blocktracer/chain-snapshot@4` prohibits the outcome and the
+ *  member, and `snapshot-format.mjs assertNoRetiredValues` refuses to write either under it.
+ *
+ *  It is kept because rows written under `@1`–`@3` carry it and stay readable, and the
+ *  selftests and migrations build such rows to check that. Its sentence says what the row
+ *  is — recorded by a producer that did not apply the predecessors' effects, and awaiting
+ *  re-decision — and no longer claims that only the first transaction in a block can be
+ *  re-executed, which was the runtime's limit and was never the chain's. */
 export function refuseNotFirstInBlock({ blockNumber, txIndexInBlock, where }) {
   return {
     outcome: 'not-first-in-block',
@@ -482,14 +553,23 @@ export function refuseNotFirstInBlock({ blockNumber, txIndexInBlock, where }) {
       condition: 'transaction-index-is-not-zero',
       where,
       narrative:
-        `Replaying this transaction needs the state left by the ${txIndexInBlock} `
-        + `transaction(s) before it in block ${blockNumber}, and the node does not serve `
-        + `intra-block intermediate state — it exists only inside the sequencer that built `
-        + `the block. Only the first transaction in a block can be re-executed from `
-        + `published data, so no trace was recorded for this one.`,
+        `This transaction is at index ${txIndexInBlock} of block ${blockNumber}. The `
+        + `producer that recorded this row did not apply the effects of the `
+        + `${txIndexInBlock} transaction(s) before it in the block, so it did not replay it. `
+        + `Those effects are published in the block body, and the transaction can be `
+        + `re-executed against them; this row is awaiting re-decision on a runtime that `
+        + `does, and no trace has been recorded for it yet.`,
     }),
   };
 }
+
+/** Where a transaction sits in its block, for a sentence: "first in block N" at index 0,
+ *  "at index k of block N" otherwise. Producers used to say "first in block" on every row
+ *  they replayed or sealed, because no other row reached those sentences; under L6 every
+ *  index does. */
+export const positionInBlock = (blockNumber, txIndexInBlock) =>
+  (txIndexInBlock ?? 0) === 0 ? `first in block ${blockNumber}`
+    : `at index ${txIndexInBlock} of block ${blockNumber}`;
 
 /** The answers from the keyless transaction file store that ESTABLISH the second clause of
  *  `body-unavailable` — "and the file store cannot supply it either".
@@ -623,6 +703,30 @@ export function refuseBodyNotSoughtFromStore({ blockNumber, observedAs, where })
   };
 }
 
+/** A runtime `SettledTransactionNotFound` on a run that did NOT ask the keyless file store:
+ *  the node's answer, and only that. The same claim as `refuseBodyNotSoughtFromStore` —
+ *  outcome `pruned` (what was observed of the node), member `not-attempted` (what the run
+ *  established) — reached through the runtime's class rather than the producer's own check.
+ *  `refusal` keeps the class as evidence. Used by `decideOutcome` and by
+ *  `migrate-refusal-reasons.mjs` for rows an older mapping published as `body-unavailable`. */
+export function refuseSettledNotFoundStoreNotAsked({ where }) {
+  return {
+    outcome: 'pruned',
+    refusal: 'SettledTransactionNotFound',
+    ...classifyRefusal({
+      condition: 'node-pruned-body-store-not-asked',
+      where,
+      narrative:
+        'The node no longer served this transaction\'s body when the replay asked for it (the '
+        + 'runtime was told the settled transaction does not exist). That is the NODE\'s answer '
+        + 'and it is not the only publisher: the keyless transaction file store serves bodies '
+        + 'for the whole of this chain\'s history, and this run did not ask it. So nothing here '
+        + 'says the transaction cannot be re-executed: a run that asks the store will decide '
+        + 'it. No trace was recorded for it.',
+    }),
+  };
+}
+
 /** The fields of a transaction row that the node's BLOCK supplies, and therefore the only
  *  ones a `withheld-no-terms` row keeps. Everything else on a row — the replay's verdict,
  *  effects, container, recorder, detail — was derived from the body. */
@@ -676,7 +780,8 @@ export function withholdNoTerms(row, { where } = {}) {
   };
 }
 
-/** A HISTORIC first-in-block transaction whose body the keyless store holds (verified
+/** A HISTORIC transaction, at any index of its block since L6, whose body the keyless
+ *  store holds (verified
  *  against its own key) and whose replay has not run yet. Chain-Data-Ingestion §6.2 ⑤: the
  *  backfill lists and seals, and the replay reaches the site as a re-decided set (⑥).
  *
@@ -685,7 +790,7 @@ export function withholdNoTerms(row, { where } = {}) {
  *  and nothing but the pass that has not run stands between the row and a trace. It is
  *  also what a history row sealed `withheld-no-terms` before the store was cleared is
  *  published as (`site-publish.mjs delta`). */
-export function historicStoreBodyNotReplayed({ blockNumber, where }) {
+export function historicStoreBodyNotReplayed({ blockNumber, txIndexInBlock = 0, where }) {
   return {
     outcome: 'not-attempted',
     bodySource: 'store',
@@ -694,7 +799,8 @@ export function historicStoreBodyNotReplayed({ blockNumber, where }) {
       condition: 'historic-range-not-replayed',
       where: where ?? 'lib/refusal.mjs historicStoreBodyNotReplayed',
       narrative:
-        `This transaction is first in block ${blockNumber}, in this generation's history `
+        `This transaction is ${positionInBlock(blockNumber, txIndexInBlock)}, in this `
+        + `generation's history `
         + `before the follower started. The node no longer serves its body, and the keyless `
         + `transaction file store does: its copy was fetched and verified against the `
         + `transaction hash. So it can be re-executed from published data; the replay of `
@@ -709,15 +815,16 @@ export function historicStoreBodyNotReplayed({ blockNumber, where }) {
  *
  *  `storeOutcome` and `storeReason` are `classify`'s own answer, passed in rather than
  *  restated, so the row carries the store's words and this function carries the claim. */
-export function refuseBodySourceUnreachable({ blockNumber, storeOutcome, storeReason,
-                                              where }) {
+export function refuseBodySourceUnreachable({ blockNumber, txIndexInBlock = 0, storeOutcome,
+                                              storeReason, where }) {
   return {
     outcome: 'not-attempted',
     ...classifyRefusal({
       condition: 'body-source-could-not-be-asked',
       where,
       narrative:
-        `This transaction is first in block ${blockNumber}, so it can be re-executed from `
+        `This transaction is ${positionInBlock(blockNumber, txIndexInBlock)}, so it can be `
+        + `re-executed from `
         + `published data — but the source that serves transaction bodies could not be `
         + `asked about it on this run: ${storeReason || `it answered ${storeOutcome}`} `
         + `Nothing is known about whether the body is held, so nothing here is a `
@@ -761,7 +868,7 @@ export function memberForLegacyUntracedRow(row) {
     return { member: 'not-attempted', why: 'the outcome names the member' };
   }
   if (outcome === 'refused') {
-    return { member: reasonForRuntimeClass(row?.refusal),
+    return { member: reasonForRuntimeClassWithEvidence(row?.refusal, row),
              why: `the runtime class the row recorded (${row?.refusal ?? 'none'})` };
   }
   if (outcome === 'pruned') {

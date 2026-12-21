@@ -3,10 +3,10 @@
 ## M5b delivers a validator that **producers** run over a tree they wrote. This
 ## walks the same tree through the SDK's public read path and reports what a
 ## *consumer* could not do with it, which is what makes
-## [Data-Contract.md](../../../codetracer-specs/BlockTracer/Data-Contract.md)
-## §4's interchangeability claim — the front end never learns which producer
+## the data-contract specification's §4
+## interchangeability claim — the front end never learns which producer
 ## wrote the tree — testable rather than asserted
-## ([Client-SDK.md](../../../codetracer-specs/BlockTracer/Client-SDK.md) §4).
+## (the Client SDK specification, §4).
 ##
 ## **The reader is never its own oracle.** Every check below compares two
 ## things that were produced independently, so a bug in this package's decoding

@@ -50,7 +50,7 @@
   ],
 
   "format": "blocktracer/snapshot-contract@1",
-  "spec": "codetracer-specs/BlockTracer/Data-Contract.md §5",
+  "spec": "Data-Contract §5, the snapshot data contract",
   "reader": "src/blocktracer/chain/ingest.nim",
 
   "rules": {
@@ -125,6 +125,10 @@
     "S5-REFUSALREASON-FORBIDDEN": {
       "section": "§5.2",
       "statement": "A chain-absent row carries the sentence and NOT the member; the closed set is a set of things this pipeline did."
+    },
+    "S5-NOT-FIRST-IN-BLOCK-RETIRED": {
+      "section": "§5.2a",
+      "statement": "On `@4`, no row carries `outcome` or `refusalReason` `not-first-in-block`; a row that does is refused, naming the row. `@1`–`@3` rows carrying it are read and graded re-decidable."
     },
     "S5-OUTCOME-CLOSED": {
       "section": "§5.2",
@@ -254,7 +258,7 @@
     "from a stated set rather than from whatever a snapshot says."
   ],
   "prestateStrategies": {
-    "source": "codetracer-specs/BlockTracer/Chain-Support-Matrix.md §1.4",
+    "source": "Chain-Support-Matrix §1.4, the table of prestate strategies",
     "tokens": [
       "version-addressed",
       "self-contained",
@@ -452,8 +456,6 @@
                   "holds": "the display name a banner shows; the reader supplies a neutral one when absent"},
         "runtimeCommit": {"required": false, "access": "optional",
                           "holds": "the chain's DEFAULT recorder commit, for rows that name none of their own"},
-        "endpoint": {"required": false, "access": "optional",
-                     "holds": "the node this capture was taken against, republished verbatim"},
         "capturedAt": {"required": false, "access": "optional",
                        "holds": "the instant the capture stopped, republished verbatim"},
         "nodeVersion": {"required": false, "access": "optional",

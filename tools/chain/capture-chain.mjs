@@ -56,16 +56,20 @@
 // count. If a datum could not be read, the row says so by name; there is no default that stands in
 // for a fact.
 
-import { spawn } from 'node:child_process';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
+import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
+  from './lib/node-trust.mjs';
 import { mkdir, rm, writeFile, readFile, copyFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-import { resolverPresence, refusalName, refusalDetail } from './lib/replay.mjs';
+import { REPLAY_KILL_GRACE_S, parseReplayBudgetS, resolverPresence, refusalName, refusalDetail,
+         run } from './lib/replay.mjs';
 import { reasonForRuntimeClass } from './lib/refusal.mjs';
-import { classifyRefusal, refusalCounts, assertRefusalsAreClosed, refuseNotFirstInBlock,
-         refuseBodyNotSoughtFromStore } from './lib/refusal.mjs';
-import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
+import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
+         refuseBodyNotSoughtFromStore, positionInBlock } from './lib/refusal.mjs';
+import { SNAPSHOT_FORMAT, assertWritableSnapshot } from './lib/snapshot-format.mjs';
 // §5.3's six facts, stated by the producer that knows them rather than by the reader.
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
@@ -97,12 +101,39 @@ const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH);
 const nodeBin = arg('node', process.execPath);
 const depth = Number(arg('depth', 220));
 const maxReplays = Number(arg('max', 6));
+// THE TIME BUDGET, as the follower and ingest-range take it: `--replay-budget-s` (default 1200)
+// is sent to the runtime, and the driver's process group is stopped at budget + grace.
+// `--replay-kill-grace-s` (default 120) exists so a selftest can drive the stop in seconds.
+const replayBudget = (() => {
+  try {
+    const budgetS = parseReplayBudgetS(arg('replay-budget-s', ''));
+    const rawGrace = arg('replay-kill-grace-s', String(REPLAY_KILL_GRACE_S));
+    if (!/^[0-9]+$/.test(String(rawGrace))) {
+      throw new RangeError(`--replay-kill-grace-s must be a non-negative whole number of seconds, got [${rawGrace}]`);
+    }
+    return { budgetS, graceS: Number(rawGrace) };
+  } catch (e) {
+    console.error(`capture-chain: ${e.message}`);
+    process.exit(2);
+  }
+})();
 
 const die = (m) => { console.error(`capture-chain: ${m}`); process.exit(2); };
 
 if (!runtime) die('--runtime <path-to-aztec-avm-runtime> is required. This repository carries no AVM.');
 if (!avm) die('--avm <avm.wasm> (or $AVM_WASM_PATH) is required. It must be the --import-memory build.');
 if (!ctWriter) die('--ct-writer <aztec_ct_writer.wasm> (or $CT_WRITER_WASM_PATH) is required.');
+// Every capture replays against `url` and checks it against nothing else (Chain-Data-Ingestion
+// §4.9): refuse, before any request, unless that node is the declared one.
+{
+  const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
+  if (problems.length) die(new ReplayNodeNotDeclared(problems).message);
+}
+await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
+const REPLAY_NODE = (() => {
+  try { return replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }); }
+  catch (e) { die(e.message); }
+})();
 
 // §1e's ceiling in RAW bytes. 0 is never compact and is the default, so a run
 // that does not ask for it writes exactly the containers it wrote before this
@@ -217,27 +248,22 @@ for (let n = tip; n > tip - depth; n--) {
 console.error(`capture-chain: ${blocks.length} blocks, ${blocks.filter(b => b.transactions.length).length} with transactions, ${rows.length} transactions`);
 
 // ---- replay ------------------------------------------------------------------------------------
-// A transaction is a replay candidate when the node still serves its body AND it is first in its
-// block. The second condition is the runtime's, not ours: replaying transaction k requires the
-// state after k-1, and the node does not serve intra-block intermediate state, so the runtime
-// refuses with `IntraBlockPredecessorsUnavailable` rather than replaying against the wrong state.
-const candidates = rows.filter(r => r.bodyRetained && r.firstInBlock).slice(0, maxReplays);
+// A transaction is a replay candidate when the node still serves its body, AT ANY INDEX OF ITS
+// BLOCK (L6, intra-block replay). It also had to be first in its block, because the runtime
+// could replay only index 0 against the parent state. The runtime now builds the state
+// transaction k saw from the parent state and the effects of 0..k-1 in the block body (the
+// intra-block overlay, Chain-Data-Ingestion §3.1) and refuses by name where it cannot. `rows`
+// is in block order and, within a block, in body order, so the candidates are too.
+const candidates = rows.filter(r => r.bodyRetained).slice(0, maxReplays);
 console.error(`capture-chain: ${candidates.length} replay candidate(s) of ${rows.filter(r => r.bodyRetained).length} with a retained body`);
 
 await rm(outDir, { recursive: true, force: true });
 await mkdir(join(outDir, 'ct'), { recursive: true });
 await mkdir(join(outDir, 'sources'), { recursive: true });
 
-function run(cmd, args, cwd) {
-  return new Promise((res) => {
-    const p = spawn(cmd, args, { cwd, env: { ...process.env } });
-    let out = '';
-    let err = '';
-    p.stdout.on('data', (d) => { out += d; });
-    p.stderr.on('data', (d) => { err += d; });
-    p.on('close', (code) => res({ code, out, err }));
-  });
-}
+// `run` IS THE LIBRARY'S. This file had its own copy, without the process-group stop, the
+// time budget or the output caps, so the tool an operator drives by hand was the one a slow
+// replay could hold indefinitely. The argv below is still this file's own; see its comment.
 
 const replays = new Map();
 for (const c of candidates) {
@@ -274,8 +300,11 @@ for (const c of candidates) {
     '--compact-threshold', String(compactThreshold),
     ...(bodyStore ? ['--body-store', String(bodyStore)] : []),
     '--sources', srcPath,
+    // THE TIME BUDGET, as `replayTransaction` sends it: the runtime stops itself at
+    // `--budget-s`, and `run` stops the process group at budget + grace.
+    '--budget-s', String(replayBudget.budgetS),
     '--json',
-  ], runtime);
+  ], runtime, { timeoutMs: (replayBudget.budgetS + replayBudget.graceS) * 1000 });
   // A NON-ZERO EXIT IS NOT THE SAME QUESTION AS "DID IT REPLAY".
   //
   // The driver exits 1 when the replay's effects do not reproduce the block's — and still
@@ -286,8 +315,16 @@ for (const c of candidates) {
   // `refusal: unknown` with a truncated line of stderr for a reason.
   //
   // So the REPORT decides, and the exit code is only consulted when there is no report.
+  // A STOPPED RUN HAS NO REPORT, WHATEVER ITS STDOUT SAYS. `run` killed the driver for time, or
+  // stopped it because its stdout passed the cap, so what it printed is not its verdict: a
+  // driver killed after writing a report and a container would otherwise be published as a
+  // trace. The stop is checked BEFORE anything is parsed (lib/replay.mjs decideOutcome rule 0
+  // makes the same decision for the other producers).
+  const stopped = r.timedOut === true || r.outTruncated === true;
   let facts = null;
-  try { facts = JSON.parse(r.out); } catch { /* no report — fall through to the refusal path */ }
+  if (!stopped) {
+    try { facts = JSON.parse(r.out); } catch { /* no report — fall through to the refusal path */ }
+  }
   if (facts === null) {
     // A genuine refusal. The runtime names its refusals; the row keeps the name so the snapshot
     // says which transaction could not be replayed and why, rather than silently omitting it.
@@ -313,7 +350,10 @@ for (const c of candidates) {
     // A capture is rare and a refused body prunes within the hour, so the detail is frequently
     // the only surviving evidence of why a transaction was lost. Duplicating the logic meant
     // fixing it twice; this asks the library instead, so it is fixed once.
-    const why = refusalName(r.err);
+    // A RUN `run` STOPPED FOR TIME names nothing on stderr (it was killed), so the name is
+    // given here: the class the runtime itself uses for the same condition, which
+    // `reasonForRuntimeClass` maps to `runtime-budget-exceeded`, not `runtime-refused`.
+    const why = r.timedOut ? 'ReplayBudgetExceeded' : r.outTruncated ? 'stdout-over-cap' : refusalName(r.err);
     // ── THE CLOSED-SET REASON, WHICH THIS ROW DID NOT CARRY ────────────────
     //
     // `refusal` is THEIRS — the runtime's own error class, kept as evidence —
@@ -329,7 +369,9 @@ for (const c of candidates) {
     // capture aborted on the missing field rather than recording a legitimate
     // outcome. The mapping already existed — `reasonForRuntimeClass` maps that
     // class to `body-unavailable` — and nothing here called it.
-    const reason = reasonForRuntimeClass(why);
+    // A report over the cap is a driver that misbehaved, not one that declined: `runtime-crashed`,
+    // as decideOutcome rule 0b files it. Every other name goes through the class registry.
+    const reason = r.outTruncated ? 'runtime-crashed' : reasonForRuntimeClass(why);
     console.error(`capture-chain:   refused (${why} -> ${reason})`);
     replays.set(c.txHash, {
       replayed: false,
@@ -453,8 +495,10 @@ for (const c of candidates) {
 // ---- the snapshot ------------------------------------------------------------------------------
 const transactions = rows.map((r) => {
   const rep = replays.get(r.txHash);
-  if (rep?.replayed) return { ...r, outcome: rep.kind, ...rep };
-  if (rep) return { ...r, outcome: 'refused', ...rep };
+  // PER ROW (§4.9): a row this capture replayed names the node it read state from, as
+  // {kind, label}, never a URL.
+  if (rep?.replayed) return { ...r, outcome: rep.kind, ...rep, replayNode: REPLAY_NODE };
+  if (rep) return { ...r, outcome: 'refused', ...rep, replayNode: REPLAY_NODE };
   if (!r.bodyRetained) {
     // The clause that names THIS capture's measured finalized tip is what this producer
     // knows and the other two do not; the claim about the chain is `lib/refusal.mjs`'s.
@@ -476,16 +520,14 @@ const transactions = rows.map((r) => {
       where: 'capture-chain.mjs',
     }) };
   }
-  if (!r.firstInBlock) {
-    return { ...r, ...refuseNotFirstInBlock({
-      blockNumber: r.blockNumber, txIndexInBlock: r.txIndexInBlock,
-      where: 'capture-chain.mjs' }) };
-  }
+  // An index > 0 row with a served body was `refuseNotFirstInBlock` here until L6. It is
+  // now a candidate like any other, so reaching this line means the run's --max stopped it.
   return { ...r, outcome: 'not-attempted', ...classifyRefusal({
     condition: 'beyond-this-run-budget',
     where: 'capture-chain.mjs',
     narrative: `This transaction was replayable when it was seen — inside the window, body `
-      + `still served, first in block ${r.blockNumber} — and this capture reached its own `
+      + `still served, ${positionInBlock(r.blockNumber, r.txIndexInBlock)} — and this `
+      + `capture reached its own `
       + `--max of ${maxReplays} before taking it. Nothing about the transaction or the chain `
       + `stopped it; the run did.`,
   }) };
@@ -500,7 +542,9 @@ const snapshot = {
     kind: 'live-capture',
     chain,
     label,
-    endpoint: url,
+    // NO `endpoint`: the node URL is never published (§4.9).
+    // §4.9: the node this capture's replays read state from, and why it is acceptable.
+    replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }),
     capturedAt,
     // §5.3: who recorded this and in what schema, and how the prestate was obtained.
     // These were `const`s in the READER until they moved here, which is where they were
@@ -547,6 +591,8 @@ const snapshot = {
 
 // ING-3's gate, applied before this becomes a file, exactly as the follower applies it.
 assertRefusalsAreClosed(snapshot.transactions);
+assertWritableSnapshot(snapshot, join(outDir, 'snapshot.json'));
+assertPublishableProvenance(snapshot, 'tools/chain/capture-chain.mjs'); // §4.9, the write-time gate
 await writeFile(join(outDir, 'snapshot.json'), JSON.stringify(snapshot, null, 1) + '\n');
 console.error(`capture-chain: wrote ${join(outDir, 'snapshot.json')}`);
 console.error(`capture-chain: ${snapshot.counts.replayed} reproduced, ${snapshot.counts.divergent} divergent `

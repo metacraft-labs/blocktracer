@@ -23,14 +23,23 @@
 // assertion with no positive twin running through the same code path has nothing to fail).
 
 import { mkdtemp, mkdir, writeFile, readFile, chmod, rm } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { containerLabelProblem } from './lib/replay.mjs';
+import { RECORDER } from './lib/producer-facts.mjs';
+import { readFileSync as _rfs } from 'node:fs';
 import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericThrowClass,
          completeBlockNumbers, preflightToolchain, resolverPresence, RESOLVER_PATH,
-         replayTransaction }
+         replayTransaction, run, parseReplayBudgetS, DEFAULT_REPLAY_BUDGET_S,
+         REPLAY_KILL_GRACE_S, BlockBudgets, blockBudgetSpent, parseBlockBudgetS,
+         DEFAULT_BLOCK_BUDGET_S }
   from './lib/replay.mjs';
+import { REDECIDABLE } from './lib/redecided-set.mjs';
 
 let asserted = 0;
 let failed = 0;
@@ -942,8 +951,334 @@ async function main() {
          /^\s*([A-Z][A-Za-z0-9_]{2,}):\s+\S/.exec('Error: boom')?.[1] === 'Error');
   }
 
+  // ── case 15: THE TIME BUDGET, decided and enforced ─────────────────────────────────
+  //
+  // A replay is bounded in rounds by the runtime and, until this case, in nothing else: one
+  // slow transaction held the serial follower for as long as it ran. The budget has two
+  // layers and both are driven here. The runtime stops itself by name (rule 2d), and
+  // `run` stops the driver's whole PROCESS GROUP at budget + grace (rule 0a). Whichever
+  // fires, the row is `runtime-budget-exceeded` (repairable), never a trace and never a
+  // crash. The process arms use real processes, `/bin/sh` and `sleep`, because what is
+  // asserted is that nothing the driver started outlives the stop, and only a real
+  // grandchild can show that.
+  console.error('\ncase 15 — the time budget: decided, and enforced on the whole process group');
+  {
+    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    // How Node prints an uncaught throw: the `Name: message` line, then the stack.
+    const nodeThrow = (name, msg) => `${name}: ${msg}\n    at replay (driver.mjs:1:1)\n`;
+    const settle = () => new Promise((r) => setTimeout(r, 300));
+
+    // 15a. DECIDED: our hard stop is the budget member, even though the driver died by a
+    //      signal, and even when what it left behind looks like a report and a container.
+    const killed = decideOutcome({ code: null, signal: 'SIGTERM', out: '', err: 'round 7\n',
+                                   timedOut: true, timeoutMs: 1_320_000 }, 'ct/t.ct', false, 0);
+    ck('a run stopped by the hard stop is `runtime-budget-exceeded`, not `runtime-crashed`',
+       killed.refusalReason === 'runtime-budget-exceeded' && killed.refusal === 'ReplayBudgetExceeded');
+    ck('…its reason states the time and that a later pass may trace it',
+       /not replayed within the time budget/.test(killed.reason) && /1320 s/.test(killed.reason)
+       && /larger budget/.test(killed.reason));
+    const halfWritten = decideOutcome({ code: null, signal: 'SIGKILL', timedOut: true,
+                                        timeoutMs: 1_320_000, out: JSON.stringify(reproducedReport),
+                                        err: '' }, 'ct/h.ct', true, 4096);
+    ck('a stopped run is refused even with a report that parses and a container on disk',
+       halfWritten.replayed === false && halfWritten.refusalReason === 'runtime-budget-exceeded');
+    // MUTATION: without rule 0a the same input is read by rule 1 as a REPRODUCED TRACE.
+    bite('mutation: dropping rule 0a would publish the stopped run as a trace',
+         decideOutcome({ ...{ code: null, signal: 'SIGKILL', out: JSON.stringify(reproducedReport),
+                              err: '' } }, 'ct/h.ct', true, 4096).replayed === true);
+    // The runtime's own refusal, with its message verbatim (aztec-avm-runtime
+    // `ReplayBudgetExceeded`, `replay/src/historical_state.ts`).
+    const named = decideOutcome({ code: 1, out: '', err: nodeThrow('ReplayBudgetExceeded',
+      '0xabc was not replayed within the time budget: 1204 s elapsed of 1200 s after 19 '
+      + 'hydration round(s), noticed after the simulation of round 20 (1150 s of CPU). No '
+      + 'outcome is reported from a run that was stopped.') }, 'ct/n.ct', false, 0);
+    ck('the runtime\'s `ReplayBudgetExceeded` is `runtime-budget-exceeded`, its class kept',
+       named.refusalReason === 'runtime-budget-exceeded' && named.refusal === 'ReplayBudgetExceeded');
+    ck('…and its reason carries the runtime\'s figures',
+       /1204 s of a 1200 s budget, after 19 hydration round/.test(named.reason));
+    const overflow = decideOutcome({ code: null, signal: 'SIGTERM', out: '{"verdict":', err: '',
+                                     outTruncated: true }, 'ct/o.ct', true, 10);
+    ck('a report over the stdout cap is `runtime-crashed`, never decided from its prefix',
+       overflow.replayed === false && overflow.refusalReason === 'runtime-crashed');
+    ck('the member is REPAIRABLE on the follower side: a re-decided set may retry it',
+       REDECIDABLE.follower.includes('runtime-budget-exceeded'));
+
+    // 15b. THE FLAG: the default and its measurement, and what is refused.
+    ck('the default budget is 1200 s (the slowest measured converging replay took 902 s)',
+       DEFAULT_REPLAY_BUDGET_S === 1200 && parseReplayBudgetS('') === 1200
+       && parseReplayBudgetS(undefined) === 1200 && DEFAULT_REPLAY_BUDGET_S >= 902);
+    ck('a budget that is not a positive whole number is refused',
+       ['0', '-1', '1.5', 'abc', ' 60', '1e3'].every((b) => {
+         try { parseReplayBudgetS(b); return false; } catch (e) { return e instanceof RangeError; }
+       }) && parseReplayBudgetS('300') === 300);
+
+    // 15c. ENFORCED ON THE WHOLE GROUP. The child starts a grandchild that IGNORES SIGTERM
+    //      (an ignored signal is inherited across exec), prints its pid and waits. Only the
+    //      SIGKILL to the group can stop the grandchild.
+    const t0 = Date.now();
+    const stopped = await run('/bin/sh', ['-c', 'trap "" TERM; sleep 300 & echo $!; wait'], dir,
+                              { timeoutMs: 400, termToKillMs: 300 });
+    const grandchild = Number(stopped.out.trim());
+    await settle();
+    ck('a run past its timeout is stopped and says so', stopped.timedOut === true
+       && Date.now() - t0 < 10_000);
+    ck('…and the grandchild it started, which ignores SIGTERM, did not outlive it',
+       Number.isInteger(grandchild) && grandchild > 1 && !alive(grandchild));
+    // CONTROL: a child that finishes in time is not marked, and its output is whole.
+    const quick = await run('/bin/sh', ['-c', 'echo report; echo said >&2'], dir, { timeoutMs: 30_000 });
+    ck('control: a run that finishes in time is not marked stopped, and its output is whole',
+       quick.timedOut === false && quick.code === 0 && quick.out === 'report\n'
+       && quick.err === 'said\n');
+    // A DRIVER THAT EXITS LEAVING A GRANDCHILD ON ITS STDOUT: `close` would wait for the
+    // grandchild, and a finished replay would be filed as out of time. The group is killed on
+    // exit, so the run ends promptly, unmarked.
+    const t1 = Date.now();
+    const leftover = await run('/bin/sh', ['-c', 'sleep 300 & echo $!'], dir, { timeoutMs: 30_000 });
+    const orphan = Number(leftover.out.trim());
+    await settle();
+    ck('a driver that exits leaving a grandchild on its stdout ends promptly, not timed out',
+       leftover.timedOut === false && Date.now() - t1 < 10_000);
+    ck('…and the grandchild it left is gone', Number.isInteger(orphan) && !alive(orphan));
+
+    // 15d. THE OUTPUT CAPS. Unbounded buffering is the same class of defect as an unbounded
+    //      run, so both streams are capped whether or not a timeout is given.
+    const big = await run('/bin/sh', ['-c', 'head -c 3000000 /dev/zero; sleep 300'], dir,
+                          { maxStdoutBytes: 1_000_000, termToKillMs: 300, timeoutMs: 20_000 });
+    ck('stdout past its cap stops the run and is marked, keeping no more than the cap',
+       big.outTruncated === true && big.timedOut === false && big.out.length <= 1_000_000);
+    const noisy = await run('/bin/sh', ['-c', 'head -c 3000000 /dev/zero | tr "\\0" x >&2; '
+                            + 'echo >&2; echo "ReplayBudgetExceeded: the last line" >&2'], dir,
+                            { maxStderrBytes: 1_000_000 });
+    ck('stderr keeps its TAIL under the cap, so the refusal line printed last survives',
+       noisy.err.trimEnd().endsWith('ReplayBudgetExceeded: the last line')
+       && noisy.errDroppedBytes > 0 && noisy.err.length <= 1_000_200
+       && /^\[run\(\): the first [0-9]+ byte\(s\) of stderr were dropped/.test(noisy.err));
+
+    // 15e. THE BUDGET IS FORWARDED, and the hard stop is wired to it. The stub driver writes
+    //      its argv and then sleeps past a 1 s budget with no grace.
+    const rt15 = join(dir, 'runtime-budget');
+    await mkdir(rt15, { recursive: true });
+    const argv15 = join(dir, 'argv15.txt');
+    const slowNode = join(dir, 'stub-node-sleeps');
+    await writeFile(slowNode, '#!/bin/sh\n'
+      + `for a in "$@"; do echo "$a"; done > ${argv15}\nsleep 300 & wait\n`);
+    await chmod(slowNode, 0o755);
+    const t2 = Date.now();
+    const slow = await replayTransaction({
+      nodeBin: slowNode, runtime: rt15, url: 'http://unused', txHash: '0xbeef',
+      ctPath: join(dir, 'unwritten15.ct'), ctRelative: 'ct/0xbeef.ct',
+      avm: slowNode, ctWriter: slowNode, budgetS: 1, killGraceS: 0,
+    });
+    const sent = (await readFile(argv15, 'utf8')).split('\n');
+    ck('the budget is forwarded as --budget-s', sent[sent.indexOf('--budget-s') + 1] === '1');
+    ck('…and a driver that never stops itself is stopped at budget + grace and filed for time',
+       slow.refusalReason === 'runtime-budget-exceeded' && Date.now() - t2 < 20_000);
+    const dfltArgv = sent; // the default is checked by value below, not by a second slow run
+    void dfltArgv;
+    ck('the default budget sent with no budget given is DEFAULT_REPLAY_BUDGET_S',
+       (await (async () => {
+         const quickNode = join(dir, 'stub-node-quick');
+         await writeFile(quickNode, `#!/bin/sh\nfor a in "$@"; do echo "$a"; done > ${argv15}\nexit 0\n`);
+         await chmod(quickNode, 0o755);
+         await replayTransaction({ nodeBin: quickNode, runtime: rt15, url: 'http://unused',
+           txHash: '0xbeef', ctPath: join(dir, 'unwritten15b.ct'), avm: quickNode, ctWriter: quickNode });
+         const a = (await readFile(argv15, 'utf8')).split('\n');
+         return a[a.indexOf('--budget-s') + 1] === String(DEFAULT_REPLAY_BUDGET_S);
+       })()) && REPLAY_KILL_GRACE_S === 120);
+  }
+
+  // ── case 16: A BAD ARGUMENT IS REFUSED WITH ITS SENTENCE, NOT A ReferenceError ───────────
+  //
+  // `follow-chain.mjs` declared `const die` BELOW the argument parsing that calls it, and
+  // `ingest-range.mjs` never declared `die` at all, so a bad `--compact-threshold` died with
+  // "Cannot access 'die' before initialization" / "die is not defined" instead of the sentence
+  // naming the flag. Both now declare `die` as a hoisted function. The tools are run for real,
+  // with nothing but the bad argument: the refusal comes before any network or file access.
+  console.error('\ncase 16 — a bad argument is refused with its sentence, not a ReferenceError');
+  {
+    const chainDir = dirname(fileURLToPath(import.meta.url));
+    const runTool = (file, args) => spawnSync(process.execPath, [join(chainDir, file), ...args],
+      { encoding: 'utf8', timeout: 60_000, cwd: chainDir });
+    for (const tool of ['follow-chain', 'ingest-range']) {
+      for (const [flag, value] of [['--compact-threshold', 'abc'], ['--replay-budget-s', '0']]) {
+        const r = runTool(`${tool}.mjs`, [flag, value]);
+        ck(`${tool} ${flag} ${value}: exit 2 with its own sentence, no ReferenceError`,
+           r.status === 2 && r.stderr.startsWith(`${tool}: ${flag} must be`)
+           && !/ReferenceError/.test(r.stderr));
+      }
+    }
+    // MUTATION: the old declaration, restored in a copy beside the original (so its relative
+    // imports resolve), dies with the ReferenceError this case exists to keep out.
+    const src = await readFile(join(chainDir, 'follow-chain.mjs'), 'utf8');
+    const hoisted = "function die(m) { console.error(`follow-chain: ${m}`); process.exit(2); }";
+    const copy = join(chainDir, `.follow-chain-tdz-${process.pid}.mjs`);
+    try {
+      await writeFile(copy, src.replace(hoisted,
+        "const die = (m) => { console.error(`follow-chain: ${m}`); process.exit(2); };"));
+      const old = runTool(`.follow-chain-tdz-${process.pid}.mjs`, ['--compact-threshold', 'abc']);
+      bite('mutation: `const die` below its first caller dies with a ReferenceError',
+           src.includes(hoisted) && /ReferenceError: Cannot access 'die' before initialization/.test(old.stderr));
+    } finally {
+      await rm(copy, { force: true });
+    }
+  }
+
+  // ── case 17: THE PARENT'S DEATH TAKES ITS DRIVERS WITH IT ───────────────────────────────
+  //
+  // `run` puts each driver in its own process group so a stop reaches everything it started;
+  // the price is that a signal to THIS process no longer reaches them. So `run` kills every
+  // live group when its process is told to stop or dies. Driven with REAL signals: a parent
+  // Node process runs a driver through `run`, the driver leaves a sleeping grandchild that
+  // writes its pid, and the parent is then sent SIGTERM, sent SIGINT, or crashes.
+  console.error('\ncase 17 — the parent\'s SIGTERM, SIGINT or crash kills its drivers\' groups');
+  {
+    const chainDir = dirname(fileURLToPath(import.meta.url));
+    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    const waitFor = async (pred, ms) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) { if (await pred()) return true; await new Promise((r) => setTimeout(r, 50)); }
+      return false;
+    };
+    const parentRun = async (lib, how) => {
+      const pidFile = join(dir, `gc-${how}-${Date.now()}.pid`);
+      const script = join(dir, `parent-${how}-${Date.now()}.mjs`);
+      await writeFile(script,
+        `import { run } from ${JSON.stringify(lib)};\n`
+        + (how === 'crash'
+          ? `setTimeout(() => { throw new Error('the parent crashed'); }, 400);\n` : '')
+        + `await run('/bin/sh', ['-c', 'sleep 300 & echo $! > ${pidFile}; wait'], ${JSON.stringify(dir)});\n`);
+      const { spawn } = await import('node:child_process');
+      const parent = spawn(process.execPath, [script], { stdio: ['ignore', 'ignore', 'pipe'] });
+      const exited = new Promise((r) => parent.on('exit', (code, signal) => r({ code, signal })));
+      await waitFor(async () => existsSync(pidFile) && (await readFile(pidFile, 'utf8')).trim() !== '', 10_000);
+      const gc = Number((await readFile(pidFile, 'utf8')).trim());
+      if (how !== 'crash') parent.kill(how);
+      const end = await exited;
+      const gone = await waitFor(() => !alive(gc), 3_000);
+      return { gc, end, gone };
+    };
+    const lib = join(chainDir, 'lib', 'replay.mjs');
+    for (const sig of ['SIGTERM', 'SIGINT']) {
+      const r = await parentRun(lib, sig);
+      ck(`${sig} to the parent: the driver's grandchild is killed, and the parent ends by ${sig}`,
+         Number.isInteger(r.gc) && r.gone && r.end.signal === sig);
+    }
+    const crashed = await parentRun(lib, 'crash');
+    ck('a parent that CRASHES (uncaught exception) still kills the driver\'s grandchild',
+       Number.isInteger(crashed.gc) && crashed.gone && crashed.end.code === 1);
+    // MUTATION: the handlers disabled, in a copy beside the original so its imports resolve.
+    const src = await readFile(lib, 'utf8');
+    const install = '  if (parentHandlersInstalled) return;\n';
+    const mutLib = join(chainDir, 'lib', `.replay-nohandlers-${process.pid}.mjs`);
+    try {
+      await writeFile(mutLib, src.replace(install, '  return;\n'));
+      const r = await parentRun(mutLib, 'SIGTERM');
+      bite('mutation: without the handlers the grandchild OUTLIVES its SIGTERMed parent',
+           src.includes(install) && Number.isInteger(r.gc) && !r.gone);
+      if (Number.isInteger(r.gc) && alive(r.gc)) process.kill(r.gc, 'SIGKILL');
+    } finally {
+      await rm(mutLib, { force: true });
+    }
+  }
+
+  // ── case 18: A BLOCK'S REPLAYS SHARE ONE BUDGET ─────────────────────────────────────────
+  //
+  // Each replay is bounded by its own budget, and a block's transactions are replayed one after
+  // another, so N slow transactions held the pipeline for N x (budget + grace). `BlockBudgets`
+  // gives each replay its own budget or what is left of its block's, whichever is less, and none
+  // once the block's is spent; the transaction is then filed `runtime-budget-exceeded`, without
+  // a replay, and is selectable for re-decision like any other over-budget row.
+  console.error('\ncase 18 — a block\'s replays share one budget');
+  {
+    const b = new BlockBudgets(3000);
+    ck('a fresh block gives a replay its full own budget', b.budgetFor(7, 1200) === 1200);
+    b.spend(7, 1_000_000); b.spend(7, 1_000_000);
+    ck('…then only what is left of the block\'s (3000 s - 2000 s spent = 1000 s)',
+       b.budgetFor(7, 1200) === 1000);
+    b.spend(7, 999_500);
+    ck('…and none once less than a second is left', b.budgetFor(7, 1200) === 0);
+    ck('…while another block is untouched by it', b.budgetFor(8, 1200) === 1200);
+    const row = blockBudgetSpent(7, 3000);
+    ck('a transaction whose block\'s budget is spent is `runtime-budget-exceeded`, not replayed, '
+       + 'and says which block\'s budget ran out',
+       row.replayed === false && row.outcome === 'refused'
+       && row.refusalReason === 'runtime-budget-exceeded' && /block 7's budget of 3000 s/.test(row.reason));
+    ck('the default block budget is 3600 s, and a bad value is refused',
+       DEFAULT_BLOCK_BUDGET_S === 3600 && parseBlockBudgetS('') === 3600
+       && ['0', 'x', '1.5'].every((v) => { try { parseBlockBudgetS(v); return false; } catch { return true; } }));
+    // WIRED, in both producers: the replay is given the block's share, and its time is spent.
+    const chainDir = dirname(fileURLToPath(import.meta.url));
+    const fc = await readFile(join(chainDir, 'follow-chain.mjs'), 'utf8');
+    const ir = await readFile(join(chainDir, 'ingest-range.mjs'), 'utf8');
+    ck('the follower and ingest-range give each replay its block\'s share and spend its time',
+       /blockBudgets\.budgetFor\(c\.blockNumber, replayBudgetS\)/.test(fc) && /budgetS: txBudgetS/.test(fc)
+       && /blockBudgets\.spend\(c\.blockNumber/.test(fc) && /blockBudgetSpent\(c\.blockNumber/.test(fc)
+       && /ctx\.blocks\.budgetFor\(t\.blockNumber, replayBudgetS\)/.test(ir) && /budgetS: txBudgetS/.test(ir)
+       && /ctx\.blocks\.spend\(t\.blockNumber/.test(ir) && /blockBudgetSpent\(t\.blockNumber/.test(ir));
+    // THE SPEND COMES BEFORE ANY `continue` THAT FOLLOWS THE REPLAY. A replay discarded for a
+    // cross-check disagreement (`cross-check-stop`) still ran, so its time must count against its
+    // block; spent after the `continue`, it would not. Asserted on the follower's own text, with
+    // the mutation that swaps the two.
+    const spendFirst = (text) => {
+      const spend = text.indexOf('blockBudgets.spend(c.blockNumber');
+      // The discard AFTER the replay, named by its own consequence (the loop head logs the same
+      // event before a replay, which is not the one in question).
+      const stop = text.indexOf('the replay in flight is discarded');
+      return spend !== -1 && stop !== -1 && spend < stop;
+    };
+    ck('the follower spends a replay\'s time on its block BEFORE the cross-check may discard the replay',
+       spendFirst(fc));
+    const spendLine = fc.split('\n').find((l) => l.includes('blockBudgets.spend(c.blockNumber')) + '\n';
+    const without = fc.replace(spendLine, '');
+    const after = without.indexOf('        continue;\n      }\n', without.indexOf('the replay in flight is discarded'))
+      + '        continue;\n      }\n'.length;
+    const swapped = without.slice(0, after) + spendLine + without.slice(after);
+    bite('mutation: the spend moved after the cross-check `continue` fails that check',
+         swapped !== fc && !spendFirst(swapped));
+    // MUTATION: a tracker that ignores what the block has spent hands out full budgets forever.
+    const ignoring = new (class extends BlockBudgets { budgetFor(_b, perTxS) { return perTxS; } })(3000);
+    ignoring.spend(7, 5_000_000);
+    bite('mutation: ignoring the block\'s spent time gives a spent block a full budget again',
+         ignoring.budgetFor(7, 1200) === 1200 && b.budgetFor(7, 1200) === 0);
+  }
+
   // 116 before case 14. +1: the TypeError control split in two. +5: case 14.
-  expectCount(122);
+  // 122 before case 15. +20: the time budget (decided 8 incl. 1 mutation, the flag 2, the
+  // process group 5, the caps 2, forwarding and the hard stop 3).
+  // 142 before case 16. +5: four bad-argument runs and the mutation that restores the TDZ.
+  // 147 before case 17. +4: SIGTERM, SIGINT and a crash of the parent, and the mutation.
+  // 151 before case 18. +8: the block budget's tracker (4), its row, its flag, the wiring in
+  // both producers, and the mutation. +2: the spend precedes the cross-check discard, and its
+  // mutation.
+  // 161 before case 19. +5: the trace-schema label is the container header's version. +1: the
+  // data publish path merges the registry.
+  {
+    const d = await mkdtemp(join(tmpdir(), 'ctfs-label-'));
+    const v6 = join(d, 'v6.ct'), v4 = join(d, 'v4.ct');
+    await writeFile(v6, Buffer.from([0xc0, 0xde, 0x72, 0xac, 0, 6, 0, 0]));
+    await writeFile(v4, Buffer.from([0xc0, 0xde, 0x72, 0xac, 0, 4, 0, 0]));
+    ck('label: a CTFS v6 container under ctfs/v6 passes', containerLabelProblem(v6, 'ctfs/v6') === '');
+    const why = containerLabelProblem(v4, 'ctfs/v6');
+    ck('label: a CTFS v4 container under ctfs/v6 is refused, naming both', /v4 container/.test(why) && /ctfs\/v6/.test(why));
+    ck('label: the Aztec producer labels its traces ctfs/v6, the version its containers are',
+       RECORDER.traceSchema === 'ctfs/v6');
+    // ONE SOURCE: the committed Aztec fixtures (what a whole-site publish writes into the
+    // registry) and the live producer must state the same schema; they had drifted to v6/v4.
+    const fx = JSON.parse(_rfs(new URL('../../client/fixtures/chain/aztec/snapshot.json', import.meta.url), 'utf8'));
+    ck('label: the committed Aztec fixture states the producer\'s schema', fx.provenance.recorder.traceSchema === RECORDER.traceSchema);
+    // MUTATION: a check that compared nothing would pass the v4 container too
+    const vacuous = (f, l) => '';
+    bite('mutation: a check that never refuses passes the v4 container', vacuous(v4, 'ctfs/v6') === '' && why !== '');
+    await rm(d, { recursive: true, force: true });
+  }
+  {
+    // (c) the data publish path MERGES the registry row: without it the registry rides along
+    // as a skip-if-present object and never moves after its first write.
+    const src = _rfs(new URL('./ingest-range.mjs', import.meta.url), 'utf8');
+    ck('the data publish path (ingest-range) publishes with --merge-registry',
+       /const pargs = \[[^\]]*'--merge-registry'\]/.test(src));
+  }
+  expectCount(167);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

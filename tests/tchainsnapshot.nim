@@ -181,7 +181,9 @@ suite "the live mainnet capture the reader used to raise KeyError on":
     ck prov["l1ChainId"].kind == JNull
     # …and the three beside it, which the capture DID record, travel through.
     ck prov["nodeVersion"].getStr == "5.2.0"
-    ck prov["endpoint"].getStr == "https://aztec.drpc.org"
+    # The capture carries an endpoint; the published summary must NOT (§4.9: no node URL is
+    # ever published).
+    ck not prov.hasKey("endpoint")
     ck prov["capturedAt"].getStr.len > 0
 
   expectCount(18)
@@ -191,17 +193,21 @@ suite "the format token is a gate, and it says which shape it is gating":
   asserted = 0
 
   test "the policy both languages read":
-    ck currentSnapshotFormat() == "blocktracer/chain-snapshot@3"
+    ck currentSnapshotFormat() == "blocktracer/chain-snapshot@4"
     ck isReadableSnapshotFormat("blocktracer/chain-snapshot@1")
     ck isReadableSnapshotFormat("blocktracer/chain-snapshot@2")
     ck isReadableSnapshotFormat("blocktracer/chain-snapshot@3")
-    ck not isReadableSnapshotFormat("blocktracer/chain-snapshot@4")
+    ck isReadableSnapshotFormat("blocktracer/chain-snapshot@4")
+    ck not isReadableSnapshotFormat("blocktracer/chain-snapshot@5")
     ck not isReadableSnapshotFormat("")
     # CPC-7: `@3` is `@2` plus §5.3's stated facts, and only `@3` PROMISES them.
     ck snapshotRequiresStatedFacts("blocktracer/chain-snapshot@3")
     ck not snapshotRequiresStatedFacts("blocktracer/chain-snapshot@2")
     ck not snapshotRequiresStatedFacts("blocktracer/chain-snapshot@1")
     ck snapshotRequiresRefusalReason("blocktracer/chain-snapshot@3")
+    # L6: `@4` is `@3`'s members plus one prohibition, so it promises the same.
+    ck snapshotRequiresStatedFacts("blocktracer/chain-snapshot@4")
+    ck snapshotRequiresRefusalReason("blocktracer/chain-snapshot@4")
     # THE WHOLE CONTENT OF THE BUMP. ING-3 made `refusalReason` mandatory on
     # every untraced row — `auditRefusals` refuses a snapshot without it, in the
     # write path of every producer — while the token stayed `@1` and this reader
@@ -360,13 +366,15 @@ suite "the format token is a gate, and it says which shape it is gating":
       ck overlay["trace"]["availability"].getStr == "absent"
       ck overlay["trace"]{"refusalReason"}.getStr.len == 0
 
-  expectCount(38)
+  # 38 → 41 (L6): `@4` is readable and `@5` is the first token that is not (+1),
+  # and `@4` promises the stated facts and `refusalReason` (+2).
+  expectCount(41)
 
 # ───────────────────────────────────────────────────────────────────────────
 suite "the committed captures declare the token whose members they carry":
   asserted = 0
 
-  test "every capture under client/fixtures/chain/ is the current token and meets it":
+  test "every capture under client/fixtures/chain/ is the current token, or held, and meets it":
     let chainFixtures = currentSourcePath().parentDir.parentDir /
                         "client" / "fixtures" / "chain"
     var checked = 0
@@ -378,7 +386,20 @@ suite "the committed captures declare the token whose members they carry":
       let snap = parseJson(readFile(p))
       let fmt = snap["format"].getStr
       ck isReadableSnapshotFormat(fmt)
-      ck fmt == currentSnapshotFormat()
+      # THE CURRENT TOKEN, unless a row carries a value it retired (L6): such a
+      # capture is HELD at the newest token that allows it, because §5.2a never
+      # rewrites an older snapshot. So the hold-out is checked by its CONTENT —
+      # a capture held at `@3` with no retired row would be a migration not run.
+      var retiredHere = 0
+      for t in snap["transactions"]:
+        for (member, field) in [("transactions[].outcome", "outcome"),
+                                ("transactions[].refusalReason", "refusalReason")]:
+          if snapshotRetiredRule(currentSnapshotFormat(), member,
+                                 t{field}.getStr).len > 0:
+            inc retiredHere
+      ck (fmt == currentSnapshotFormat()) == (retiredHere == 0)
+      if fmt != currentSnapshotFormat():
+        ck fmt == "blocktracer/chain-snapshot@3"
       # AND IT MEETS WHAT IT CLAIMS. A tree that claimed `@2` while carrying a
       # row `@2` forbids would be the same ambiguity `@1` had, one version on.
       var missing = 0
@@ -411,7 +432,9 @@ suite "the committed captures declare the token whose members they carry":
       ck factsMissing == 0
     ck checked == 3
 
-  expectCount(22)
+  # 22 → 23 (L6): the one capture held at `@3` by its content adds the check that
+  # it is held at `@3` and nowhere else.
+  expectCount(23)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  A REFUSAL NAMES THE RULE IN §5 IT ENFORCES — one snapshot per rule, and the
@@ -487,10 +510,11 @@ proc violate(id, dir: string): string =
     removeFile sp
     wrote = false
   of "S5-FORMAT-UNKNOWN":
-    # `@4`, the first token this build does NOT read. It was `@3` until CPC-7
-    # made `@3` readable; a planted token that the reader came to accept would
-    # turn this arm into a measurement of nothing.
-    doc["format"] = %"blocktracer/chain-snapshot@4"
+    # `@5`, the first token this build does NOT read. It was `@3` until CPC-7
+    # made `@3` readable and `@4` until L6 made `@4` readable; a planted token
+    # that the reader came to accept would turn this arm into a measurement of
+    # nothing.
+    doc["format"] = %"blocktracer/chain-snapshot@5"
   of "S5-CHAIN-NAMED":
     doc["provenance"].delete("chain")
   of "S5-CHAIN-UNIQUE":
@@ -569,6 +593,14 @@ proc violate(id, dir: string): string =
     row["refusalReason"] = %"the-body-was-eaten-by-a-dog"
   of "S5-REFUSALREASON-FORBIDDEN":
     firstOutcome(doc, "private-only")["refusalReason"] = %"body-unavailable"
+  of "S5-NOT-FIRST-IN-BLOCK-RETIRED":
+    # L6: the capture is `@4`, which prohibits the retired member, and one row is
+    # given it as both its outcome and its member — the row a pre-L6 producer
+    # wrote for an index > 0 transaction. The reader refuses it before any other
+    # rule reads the row.
+    let row = firstOutcome(doc, "private-only")
+    row["outcome"] = %"not-first-in-block"
+    row["refusalReason"] = %"not-first-in-block"
   of "S5-BUNDLE-REQUIRED":
     # THE BUNDLE FILE IS EMPTIED RATHER THAN DELETED, and the difference is the
     # rule's own reachability. Deleting it does NOT reach this refusal: the arm is
@@ -794,6 +826,7 @@ const RuleCases = [
   "S5-RECORDER-LABEL-UNIQUE", "S5-CONTAINER-NONEMPTY", "S5-CONTAINER-NOT-PREENCODED",
   "S5-CONTAINER-BYTES", "S5-REASON-REQUIRED",
   "S5-REFUSALREASON-REQUIRED", "S5-REFUSALREASON-CLOSED", "S5-REFUSALREASON-FORBIDDEN",
+  "S5-NOT-FIRST-IN-BLOCK-RETIRED",
   "S5-OUTCOME-CLOSED",
   "S5-BUNDLE-REQUIRED", "S5-BUNDLE-KEYED", "S5-BUNDLE-NONEMPTY",
   "S5-INSTRUCTIONS-AGREE", "S5-POSITIONS-AGREE", "S5-POSITIONS-COLUMNS",
@@ -949,7 +982,9 @@ suite "a refusal names the §5 rule it enforces, and the repaired snapshot inges
   # identity members), 1 × 4 = 4.
   # 191 → 195: ONE rule added (S5-VERSION-STATED, 2026-11-03, Aptos's
   # `globalVersion` ordering), 1 × 4 = 4.
-  expectCount(195)
+  # 195 → 199: ONE rule added (S5-NOT-FIRST-IN-BLOCK-RETIRED, 2026-12-19,
+  # L6, intra-block replay), 1 × 4 = 4.
+  expectCount(199)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  THE VERSION REFUSAL IS THE SAME STATEMENT IN BOTH HALVES OF THE CONTRACT
@@ -975,15 +1010,14 @@ suite "a refusal names the §5 rule it enforces, and the repaired snapshot inges
 suite "an unknown version is refused by name in both halves, and nothing is read":
   asserted = 0
 
-  test "the producer half: a `@4` token is refused by name and writes NO object":
-    # `@4`, not `@3`: CPC-7 made `@3` readable, so `@3` is now the CONTROL below
-    # and the first unknown token is the next one. (`@4` is a proposed token of
-    # its own — Aztec L6 — and when it lands this arm moves on again.)
+  test "the producer half: a `@5` token is refused by name and writes NO object":
+    # `@5`, not `@4`: L6 made `@4` readable (as CPC-7 did `@3`), so `@4` is now
+    # the CONTROL below and the first unknown token is the next one.
     let dir = tempOut("v4-in")
     defer: removeDir dir
     copyCapture(dir)
     var doc = parseJson(readFile(dir / "snapshot.json"))
-    doc["format"] = %"blocktracer/chain-snapshot@4"
+    doc["format"] = %"blocktracer/chain-snapshot@5"
     writeFile(dir / "snapshot.json", pretty(doc, 1))
 
     let outDir = tempOut("v4-out")
@@ -995,10 +1029,11 @@ suite "an unknown version is refused by name in both halves, and nothing is read
     except ValueError as e:
       said = e.msg
     ck said.len > 0
-    ck "blocktracer/chain-snapshot@4" in said            # what it found
+    ck "blocktracer/chain-snapshot@5" in said            # what it found
     ck "blocktracer/chain-snapshot@1" in said            # …and what it accepts
     ck "blocktracer/chain-snapshot@2" in said
     ck "blocktracer/chain-snapshot@3" in said
+    ck "blocktracer/chain-snapshot@4" in said
     ck cite("S5-FORMAT-UNKNOWN") in said                 # …and the rule
     # NOT ONE OBJECT. "Refused rather than partially read" is a claim about the
     # tree, so it is counted against the tree rather than inferred from the raise.
@@ -1008,14 +1043,15 @@ suite "an unknown version is refused by name in both halves, and nothing is read
 
   test "…and the CONTROL: the same capture at a supported token writes its whole generation":
     # Without this the arm above is satisfied by a reader that refuses everything.
-    # The capture is committed at `@3` since CPC-7 moved it there, so this is
-    # also the arm that shows `@3` READABLE rather than merely listed — asserted
-    # on the copy, so a capture that drifted back to `@2` cannot pass it.
+    # The capture is committed at `@4` since L6 moved it there (it carries no
+    # retired value), so this is also the arm that shows `@4` READABLE rather than
+    # merely listed — asserted on the copy, so a capture that drifted back to `@3`
+    # cannot pass it.
     let dir = tempOut("v3-in")
     defer: removeDir dir
     copyCapture(dir)
     ck parseJson(readFile(dir / "snapshot.json"))["format"].getStr ==
-         "blocktracer/chain-snapshot@3"
+         "blocktracer/chain-snapshot@4"
     let outDir = tempOut("v3-out")
     defer: removeDir outDir
     let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: dir,
@@ -1096,7 +1132,8 @@ suite "an unknown version is refused by name in both halves, and nothing is read
     if otherInGen.len > 0: checkpoint("still walked: " & otherInGen.join(" | "))
     ck otherInGen.len == 0
 
-  expectCount(26)
+  # 26 → 27 (L6): the refusal also names `@4` among the tokens it accepts.
+  expectCount(27)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  PRODUCER-INTERNAL STATE IS OUTSIDE THE CONTRACT
@@ -2696,3 +2733,144 @@ suite "§5.3's facts: required by name on @3, and @1/@2 short of one is refused 
   # 3 formats × (7 drops × 5 checks, minus the 3 row drops' zero-object check)
   # + 3 controls × 10.
   expectCount(3 * (7 * 5 - 3) + 3 * 10)
+
+# ───────────────────────────────────────────────────────────────────────────
+# `@4` RETIRES `not-first-in-block` — L6, intra-block replay.
+#
+# Data-Contract.md §5.2a: `blocktracer/chain-snapshot@4` is `@3` plus ONE
+# PROHIBITION. No row carries `outcome` or `refusalReason` `not-first-in-block`,
+# because the runtime now replays a transaction at any index of its block, and a
+# `@4` row carrying either is refused naming the row and
+# S5-NOT-FIRST-IN-BLOCK-RETIRED. `@1`–`@3` rows carrying it are read WHOLE: the
+# outcome stays in the untraced population, the member stays in the closed set,
+# and the row reaches the published tree as it was written. Its durability is now
+# `repairable` (refusal-reasons.json), which is what makes a page grade it as
+# awaiting re-decision rather than as permanent.
+#
+# The subject is the same constructed two-row snapshot under every token: one
+# edit, the `format` line, separates the refusal from the read. Each `@4` arm
+# moves the retired value into ONE member at a time, so the refusal is shown to
+# fire on either member alone and not only on the pair.
+#
+# NO MOCKS: the real `ingestSnapshot` over a real temporary directory.
+
+proc retiredSubject(format: string, outcome = "not-first-in-block",
+                    refusalReason = "not-first-in-block"): JsonNode =
+  %*{
+    "format": format,
+    "provenance": {"kind": "live-capture", "chain": "aztec-testnet",
+                   "label": "t", "endpoint": "http://x", "capturedAt": "2026-12-19",
+                   "nodeVersion": "5.2.0", "runtimeCommit": "deadbeefdeadbeef",
+                   "recorder": {"id": "some-recorder", "traceSchema": "some-schema/1"},
+                   "prestateStrategy": "hydrated-from-node"},
+    "window": {"tip": 12, "finalized": 10, "replayableFrom": 11,
+               "replayableTo": 12, "blocks": 2},
+    # Stated, not derived: `@2`–`@4` reconcile `accountedFor` against the rows,
+    # and `writeSnapshot` derives it for `@2` only.
+    "counts": {"blocks": 1, "transactions": 2, "accountedFor": 2},
+    "blocks": [
+      {"number": 11, "hash": "0xb11", "time": 1788000000,
+       "transactions": ["0xaa", "0xab"],
+       "archiveRoot": "0xa11", "parentArchiveRoot": "0xa10"},
+    ],
+    "transactions": [
+      {"txHash": "0xaa", "blockNumber": 11, "txIndexInBlock": 0, "revertCode": 0,
+       "transactionFee": "0x1",
+       "cost": [{"name": "fee", "used": "0x1", "unit": "u", "token": "T"}],
+       "executions": [{"selector": "only"}],
+       "bodyRetained": false, "effectVisible": true, "firstInBlock": true,
+       "outcome": "not-attempted", "refusalReason": "not-attempted",
+       "reason": "This run did not reach it."},
+      # The row a pre-L6 producer wrote for an index > 0 transaction.
+      {"txHash": "0xab", "blockNumber": 11, "txIndexInBlock": 1, "revertCode": 0,
+       "transactionFee": "0x1",
+       "cost": [{"name": "fee", "used": "0x1", "unit": "u", "token": "T"}],
+       "executions": [{"selector": "only"}],
+       "bodyRetained": false, "effectVisible": true, "firstInBlock": false,
+       "outcome": outcome, "refusalReason": refusalReason,
+       "reason": "Recorded by a producer that did not apply the predecessors' effects."},
+    ],
+  }
+
+proc ingestRetired(tag: string, doc: JsonNode): tuple[said, outDir: string, ok: bool] =
+  let dir = tempOut("nfib-" & tag)
+  defer: removeDir dir
+  result.outDir = tempOut("nfib-" & tag & "-out")
+  writeSnapshot(dir, doc)
+  try:
+    discard ingestSnapshot(IngestConfig(outDir: result.outDir, snapshotDir: dir,
+                                        generation: "1", scope: isFull))
+    result.ok = true
+  except CatchableError as e:
+    result.said = e.msg
+
+suite "`@4` refuses a `not-first-in-block` row by name; `@1`–`@3` read it whole (L6)":
+  asserted = 0
+
+  test "the policy: `@4` retires the value in both members, and no older token does":
+    const R = "S5-NOT-FIRST-IN-BLOCK-RETIRED"
+    ck snapshotRetiredRule("blocktracer/chain-snapshot@4", "transactions[].outcome",
+                           "not-first-in-block") == R
+    ck snapshotRetiredRule("blocktracer/chain-snapshot@4", "transactions[].refusalReason",
+                           "not-first-in-block") == R
+    for older in ["blocktracer/chain-snapshot@1", "blocktracer/chain-snapshot@2",
+                  "blocktracer/chain-snapshot@3"]:
+      ck snapshotRetiredRule(older, "transactions[].outcome", "not-first-in-block") == ""
+    # The outcome stays an outcome, untraced, so older tokens can read it.
+    ck isUntracedSnapshotOutcome("not-first-in-block")
+    # ANTI-VACUITY: `@4` retires that value and nothing else in these members.
+    ck snapshotRetiredRule("blocktracer/chain-snapshot@4", "transactions[].outcome",
+                           "not-attempted") == ""
+
+  for (tag, outcome, member, field) in [
+      ("both", "not-first-in-block", "not-first-in-block", "outcome"),
+      ("outcome-only", "not-first-in-block", "not-attempted", "outcome"),
+      ("member-only", "not-attempted", "not-first-in-block", "refusalReason")]:
+    test "`@4` with the retired value in " & tag & " is refused, naming the row and the rule":
+      let r = ingestRetired("v4-" & tag,
+                            retiredSubject("blocktracer/chain-snapshot@4", outcome, member))
+      defer: removeDir r.outDir
+      ck not r.ok
+      ck ruleIdsIn(r.said) == @["S5-NOT-FIRST-IN-BLOCK-RETIRED"]   # its own rule only
+      ck "0xab" in r.said and "in block 11" in r.said and "at index 1" in r.said
+      ck ("carries " & field & " 'not-first-in-block'") in r.said
+      # NOTHING WAS WRITTEN: the refusal is in the reader's pre-pass, before any
+      # object of the generation exists.
+      var written = 0
+      for _ in walkDirRec(r.outDir): inc written
+      ck written == 0
+
+  for format in ["blocktracer/chain-snapshot@3", "blocktracer/chain-snapshot@2",
+                 "blocktracer/chain-snapshot@1"]:
+    test format & " CONTROL: the same rows are read WHOLE, the retired row as written":
+      let r = ingestRetired("v" & $format[^1], retiredSubject(format))
+      defer: removeDir r.outDir
+      if not r.ok: checkpoint(format & " refused: " & r.said)
+      ck r.ok
+      let overlay = parseJson(readFile(r.outDir / "d" / "aztec-testnet" / "ts" / "1" /
+                                       shardKeyFor("hex", "0xab") / "0xab.json"))
+      ck overlay["trace"]["availability"].getStr == "absent"
+      ck overlay["trace"]{"refusalReason"}.getStr == "not-first-in-block"
+
+  test "the committed capture that carries the member stays at `@3` and is read whole":
+    # `client/fixtures/chain/aztec-testnet` holds four `not-first-in-block` rows
+    # and is HELD AT `@3` BY ITS CONTENT (tools/chain/migrate-retired-values.mjs):
+    # §5.2a never rewrites an older snapshot, so it is the real-capture subject
+    # for "an `@3` row carrying it is read whole".
+    let fix = currentSourcePath().parentDir.parentDir / "client" / "fixtures" / "chain" /
+              "aztec-testnet"
+    let snap = parseJson(readFile(fix / "snapshot.json"))
+    ck snap["format"].getStr == "blocktracer/chain-snapshot@3"
+    var nfib = 0
+    for t in snap["transactions"]:
+      if t{"outcome"}.getStr == "not-first-in-block": inc nfib
+    ck nfib == 4
+    # …and READ WHOLE: the real reader over the real capture, every row published.
+    let outDir = tempOut("nfib-held-out")
+    defer: removeDir outDir
+    let ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: fix,
+                                          generation: "1", scope: isFull))
+    ck ing.transactions == snap["transactions"].len
+
+  # 1 policy test × 7, 3 refusal arms × 5, 3 controls × 3, the held capture × 3.
+  expectCount(7 + 3 * 5 + 3 * 3 + 3)

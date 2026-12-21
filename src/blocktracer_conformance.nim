@@ -49,7 +49,7 @@
 ##
 ## `--container-encoding br` publishes `/t/**/trace.ct` PRE-COMPRESSED, with its
 ## `Content-Encoding` recorded on the manifest and (on the S3/R2 backend) as object
-## metadata — `CTFS-Compact-Profile.milestones.org` CCP-6. Running the three checks over
+## metadata — CCP-6. Running the three checks over
 ## the result is how they are SHOWN to read such an archive rather than asserted to, and
 ## it is where the DISTINCT diagnosis for an un-negotiated read is exercised. The default
 ## is identity, for §1c's rollout reason: reader support ships before any writer emits it.

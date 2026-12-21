@@ -77,7 +77,7 @@ paths: 3      functions: 7 types: 6       varnames: 22
 re-recording. What moved is `calls`/`functions` (the frame), `types` (the
 writer's interning) and the byte size (the writer's layout) — the same
 separation the tour's nine programs show, and the one
-`codetracer-specs`' `CTFS-Reader-Revision-Rollout` CRR-4 measured independently
+CRR-4 measured independently
 on a third recording.
 
 This is enough to demonstrate stepping, variable inspection, the call tree and

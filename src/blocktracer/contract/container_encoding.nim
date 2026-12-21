@@ -3,7 +3,7 @@
 ##
 ## ## What this is for
 ##
-## A BlockTracer archive is a CTFS container, and `CTFS-Compact-Profile.milestones.org`
+## A BlockTracer archive is a CTFS container, and
 ## CCP-6 settles how it is served: the stored object holds the COMPRESSED bytes and
 ## carries a `Content-Encoding`, the browser decompresses it before any application code
 ## runs, and the header the loader then reads truthfully declares raw streams. Compression

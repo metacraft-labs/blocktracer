@@ -6,9 +6,10 @@
 //        # offline: check the committed reading (hashes re-derive, chain bytes are the
 //        # transcripts', sources are the plan's)
 //   node tools/chain/sui-source-verify.mjs --sui <sui binary> [--only <id@version>]
-//        [--cache DIR] [--git-cache DIR] [--fetch-dependencies] [--keep]
+//        [--bwrap <bubblewrap>] [--cache DIR] [--git-cache DIR] [--dep-cache DIR]
+//        [--fetch-dependencies] [--keep]
 //        # compile and compare; writes measurements/sui-source-verify.json
-//   node tools/chain/sui-source-verify.mjs --sui <sui binary> --record-fixture [--profile P]
+//   node tools/chain/sui-source-verify.mjs --sui <sui binary> [--bwrap <bubblewrap>] --record-fixture [--profile P]
 //
 // ── PROFILES AND THE TWO RATES ────────────────────────────────────────────────────────
 //
@@ -33,8 +34,21 @@
 // commit when the plan has one (Sui's framework depends on `../move-stdlib`). With
 // `--fetch-dependencies`, one the plan does not have is fetched through the same blob-bound
 // path the plan uses (`gitTree` + `fetchPackageFiles`), from the same commit; without it, the
-// package is `build-failed` with the dependency named. A `git` dependency is fetched by the
-// compiler into `--git-cache` (default: inside the build's scratch directory).
+// package is `build-failed` with the dependency named.
+//
+// A `git` dependency, transitively, and the framework the compiler would add implicitly, are
+// never fetched by the compiler: `lib/sui-deps.mjs` resolves them from the dependency cache
+// (`--dep-cache`, default `$XDG_CACHE_HOME/blocktracer/sui-deps` or
+// `~/.cache/blocktracer/sui-deps`, a directory of the user's own, mode 0700), names them by
+// `local` paths in the staged manifests, and refuses the build before the compiler starts when
+// one is missing. Nothing in that cache is trusted: each entry is proved from its commit id
+// (lib/sui-deps.mjs's header). A named revision (a tag) is bound to its commit by the
+// committed records — the plan's located rows and the committed reading's resolved
+// dependencies — and, with `--fetch-dependencies`, asked of github.com again on every run; a
+// tag that now names another commit than the committed record is refused.
+// `--fetch-dependencies` fills that cache first through the same blob-bound path
+// (`fetchIntoCache`); without it the cache must already hold the graph. The compiler's own
+// cache (`--git-cache`, its MOVE_HOME) is then expected to stay empty.
 //
 // ── RUNNING IT ────────────────────────────────────────────────────────────────────────
 //
@@ -44,25 +58,51 @@
 //   systemd-run --user --unit=<name> --collect -p MemoryMax=3G -p RuntimeMaxSec=600 --wait \
 //     --setenv=TMPDIR=<scratch> node tools/chain/sui-source-verify.mjs --sui <sui> --only 0x1@25
 //
+// Every package is built in one fresh directory made for the run (`privateScratch`,
+// lib/sui-source.mjs): `$TMPDIR/sui-build-XXXXXX` when TMPDIR is a directory of the user's
+// that nobody else can write to, else `$XDG_CACHE_HOME/blocktracer/sui-build/sui-build-XXXXXX`
+// (or under `~/.cache`), mode 0700, owner and symbolic links checked; it is removed at the end
+// unless `--keep`. The plan's source cache (`--cache`) defaults to `$TMPDIR/sui-src-cache` under
+// such a TMPDIR, else `…/blocktracer/sui-src-cache`, and is refused when it is not private.
+//
 // With `--only`, the row for that package replaces its row in the reading and the others are
 // kept, and the row records the memory peak of the cgroup the run was in (the unit's, which
 // includes the compiler) and the run's wall time.
 //
+// The compiler is started in a bubblewrap sandbox (`sandboxIsolation` in lib/sui-verify.mjs,
+// whose header lists what it holds): no network, a new root with only the compiler's Nix
+// closure and the build directory, and an environment set in full. bubblewrap is named by
+// `--bwrap`, or by `SUI_SANDBOX_BWRAP`, which the flake's dev shells set to the pinned
+// nixpkgs bubblewrap (pass it through a unit with `--setenv=SUI_SANDBOX_BWRAP=…`); it is
+// never looked up on PATH. A compile needs Linux, unprivileged user namespaces and a `sui`
+// from the Nix store; elsewhere the run is refused before any package is staged.
+// `--fetch-dependencies` fetches before the compile, through the one egress path
+// (lib/egress-proxy.mjs): its fetch and git clients run in a bubblewrap sandbox with no network
+// of its own, the egress proxy's socket their only way out. That sandbox names bubblewrap by
+// `SUI_SANDBOX_BWRAP` alone and needs a Node and a git from the Nix store (`SUI_EGRESS_NODE`, else
+// this process's node); where it cannot be made, the fetch is refused.
+//
 // Exit status: 0 the reading is consistent / every package compared ran; 1 it is not / a run
-// failed for a reason other than a verdict; 2 no plan or no reading.
+// failed for a reason other than a verdict; 2 no plan or no reading, or no sandbox.
 
 import { createHash } from 'node:crypto';
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { normalizeId } from './lib/sui-packages.mjs';
-import { fetchPackageFiles, gitTree, parseRepository, safeRepoPath } from './lib/sui-source.mjs';
 import {
-  BUILD_PROFILES, buildPackage, cgroupMemoryPeak, CLASSIFICATIONS, publishableLog, rederivePackage, SECRET_LINE,
+  committedBindings, defaultDependencyCacheDir, dependencyCache, fetchIntoCache,
+} from './lib/sui-deps.mjs';
+import {
+  defaultSourceCacheDir, ensurePrivateDir, fetchPackageFiles, gitResolveRevision, gitTree, parseRepository, privateScratch,
+  safeRepoPath,
+} from './lib/sui-source.mjs';
+import {
+  BUILD_PROFILES, buildPackage, cgroupMemoryPeak, CLASSIFICATIONS, publishableLog, rederivePackage, sandboxIsolation,
+  SECRET_LINE,
   stageTree, suiVersion, verificationRates, VERIFY_FORMAT, verifyPackage,
 } from './lib/sui-verify.mjs';
 import { enteredIdentities, PLAN } from './sui-source-plan.mjs';
@@ -126,15 +166,45 @@ function localResolver({ row, plan, cache, fetchDependencies }) {
   };
 }
 
+/** The plan's located rows as `{ repository, revision, commit }`: committed tag bindings. */
+export const planBindingRows = (plan) => plan.packages.filter((r) => r.outcome === 'located' && r.source)
+  .map((r) => ({ repository: r.source.repository, revision: r.source.revision, commit: r.source.commit }));
+
+/** A committed reading's resolved dependency rows, every attempt of every package. */
+export const readingBindingRows = (reading) => (reading?.packages ?? [])
+  .flatMap((p) => (p.attempts ?? []).flatMap((a) => a.dependencies?.resolved ?? []));
+
 /** One located plan row, compiled and compared under `default`, then `v6` on a mismatch. */
 export async function verifyRow({ row, plan, chainModules, cache, sui, gitCache, keep,
-                                  fetchDependencies, runImpl }) {
+                                  fetchDependencies, runImpl, depCache, compilerVersion, isolation, bindings,
+                                  scratch: given }) {
   const bundle = diskBundle(sourceDir(cache, row.source), row.source.path, row.files);
+  // A scratch made here is this row's and goes with it (unless `keep`); a given one is the caller's.
+  const scratch = given ?? privateScratch('sui-build');
+  try {
+    return await verifyRowIn({ row, plan, chainModules, cache, sui, gitCache, keep, fetchDependencies, runImpl,
+                               depCache, compilerVersion, isolation, bindings, bundle, scratch });
+  } finally {
+    if (given === undefined && !keep) rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+async function verifyRowIn({ row, plan, chainModules, cache, sui, gitCache, keep, fetchDependencies, runImpl,
+                             depCache, compilerVersion, isolation, bindings, bundle, scratch }) {
+  const deps = depCache ?? defaultDependencyCacheDir();
   const v = await verifyPackage({
-    bundle, chainModules, sui, keep, runImpl,
+    bundle, chainModules, sui, keep, runImpl, scratch, compilerVersion, depCache: deps,
     resolveLocal: localResolver({ row, plan, cache, fetchDependencies }),
-    scratch: join(process.env.TMPDIR ?? tmpdir(), 'sui-verify'),
     moveHome: gitCache ?? undefined,
+    ...(isolation ? { isolation } : {}),
+    bindings: bindings ?? committedBindings(planBindingRows(plan)),
+    ...(fetchDependencies ? {
+      fetchDependency: (spec) => fetchIntoCache({ cache: dependencyCache(deps), gitCacheDir: cache, ...spec }),
+      resolveRevision: ({ repository, revision }) => {
+        const { owner, repo } = parseRepository(repository);
+        return gitResolveRevision({ owner, repo, revision, cacheDir: cache });
+      },
+    } : {}),
   });
   return {
     storageId: row.storageId, originalId: row.originalId, version: row.version, system: row.system,
@@ -185,6 +255,8 @@ export function checkReading(reading, plan, chain = chainModulesByKey()) {
   }
   const located = new Map(plan.packages.filter((r) => r.outcome === 'located').map((r) => [keyOf(r), r]));
   const seenKeys = new Set();
+  let planBindings = new Map();
+  try { planBindings = committedBindings(planBindingRows(plan)); } catch (e) { out.push(e.message); }
   for (const p of reading.packages) {
     const k = keyOf(p);
     if (seenKeys.has(k)) { out.push(`${k}: recorded twice`); continue; }
@@ -215,6 +287,21 @@ export function checkReading(reading, plan, chain = chainModulesByKey()) {
       }
     }
     for (const d of rederivePackage(p)) out.push(`${k}: ${d}`);
+    // A resolved dependency is bound to a commit: its own revision when that is a commit id,
+    // and the plan's binding when the plan names the same revision.
+    for (const a of p.attempts ?? []) {
+      for (const d of a.dependencies?.resolved ?? []) {
+        const at = `${k}: ${a.profile}: dependency ${d.repository}@${d.revision}:${d.subdir || '.'}`;
+        if (!/^[0-9a-f]{40}$/.test(String(d.commit))) out.push(`${at} records no commit id`);
+        else if (d.commitObject !== undefined && !/^[0-9a-f]{40}$/.test(String(d.commitObject))) {
+          out.push(`${at} records a tagged commit that is not a commit id`);
+        }
+        else if (/^[0-9a-f]{40}$/.test(String(d.revision)) && d.commit !== d.revision) out.push(`${at} records commit ${d.commit}`);
+        else if (planBindings.has(`${d.repository}@${d.revision}`) && planBindings.get(`${d.repository}@${d.revision}`) !== d.commit) {
+          out.push(`${at} records commit ${d.commit}, the plan binds it to ${planBindings.get(`${d.repository}@${d.revision}`)}`);
+        }
+      }
+    }
   }
   for (const k of located.keys()) if (!seenKeys.has(k)) out.push(`${k}: located in the plan, not in the reading`);
   // Both rates, re-derived from the attempts; a figure that is not the attempts' is forged.
@@ -270,16 +357,14 @@ export function fixtureBundle(dir) {
  * with the compiler that produced them. Run once per compiler pin; the selftest then holds
  * every later compile with that compiler to these bytes.
  */
-async function recordFixture(sui, profile) {
+async function recordFixture(sui, profile, isolation) {
   const bundle = fixtureBundle(join(FIXTURE_DIR, 'tiny'));
-  const scratch = join(process.env.TMPDIR ?? tmpdir(), 'sui-verify');
-  mkdirSync(scratch, { recursive: true });
-  const work = mkdtempSync(join(scratch, 'fixture-'));
+  const work = privateScratch('sui-build');
   try {
     const staged = await stageTree(join(work, 'tree'), bundle, async () => null);
-    const b = await buildPackage({ sui, packageDir: staged.packageDir, profile,
+    const b = await buildPackage({ sui, packageDir: staged.packageDir, profile, isolation, buildRoot: work,
                                    home: join(work, 'home'), moveHome: join(work, 'move-home') });
-    if (!b.ok) { console.error(publishableLog(b.stderrTail, { work, sui })); return 1; }
+    if (!b.ok) { console.error(publishableLog(b.stderrTail, { work, sui, also: [isolation.executable] })); return 1; }
     writeAtomic(FIXTURE_EXPECTED, {
       note: 'The modules `sui move build` produced from ./tiny under the named profile, with the '
         + 'compiler named. Written by `node tools/chain/sui-source-verify.mjs --sui <sui> --record-fixture`.',
@@ -326,9 +411,33 @@ export async function main(argv = process.argv.slice(2)) {
 
   // `--profile` chooses the fixture's profile only: a package is always compiled `default`
   // first, and `v6` only on a mismatch, so a profile cannot be chosen per package.
-  if (argv.includes('--record-fixture')) return recordFixture(sui, arg(argv, '--profile') ?? 'default');
+  // The compiler only ever runs without network access; a host that cannot provide that is
+  // refused here, before any package is staged, rather than recorded as failed builds.
+  const isolation = sandboxIsolation({ sui, bwrap: arg(argv, '--bwrap') ?? process.env.SUI_SANDBOX_BWRAP });
+  if (isolation.refusal) { console.error(`sui-source-verify: ${isolation.refusal}`); return 2; }
+  if (argv.includes('--record-fixture')) return recordFixture(sui, arg(argv, '--profile') ?? 'default', isolation);
   if (argv.includes('--profile')) { console.error('--profile applies to --record-fixture only'); return 2; }
-  const cache = arg(argv, '--cache') ?? join(process.env.TMPDIR ?? tmpdir(), 'sui-src-cache');
+  let cache;
+  let scratch;
+  try {
+    cache = ensurePrivateDir(arg(argv, '--cache') ?? defaultSourceCacheDir());
+    // One fresh private build directory for the run (`privateScratch`), removed at the end
+    // unless `--keep` asks for the build trees to stay.
+    scratch = privateScratch('sui-build');
+  } catch (e) {
+    console.error(`sui-source-verify: ${e.message}`);
+    return 2;
+  }
+  const keep = argv.includes('--keep');
+  try {
+    return await compareRows({ argv, plan, sui, isolation, cache, scratch, keep });
+  } finally {
+    if (keep) console.error(`build trees kept in ${scratch}`);
+    else rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+async function compareRows({ argv, plan, sui, isolation, cache, scratch, keep }) {
   const gitCache = arg(argv, '--git-cache');
   const only = arg(argv, '--only');
   const t0 = Date.now();
@@ -337,12 +446,19 @@ export async function main(argv = process.argv.slice(2)) {
   const chain = chainModulesByKey();
   const version = await suiVersion(sui);
   const reading = existsSync(READING) ? JSON.parse(readFileSync(READING, 'utf8')) : null;
+  // A named revision's committed binding: the plan's, and the committed reading's earlier
+  // resolutions. Two committed records that disagree refuse the run.
+  let bindings;
+  try { bindings = committedBindings([...planBindingRows(plan), ...readingBindingRows(reading)]); } catch (e) {
+    console.error(`sui-source-verify: ${e.message}`);
+    return 2;
+  }
   const done = [];
   for (const row of rows) {
     const chainModules = chain.get(keyOf(row));
     if (chainModules === undefined) throw new Error(`${keyOf(row)}: no transcript holds the package that ran`);
-    const r = await verifyRow({ row, plan, chainModules, cache, sui, gitCache,
-                                keep: argv.includes('--keep'),
+    const r = await verifyRow({ row, plan, chainModules, cache, sui, gitCache, compilerVersion: version, isolation, bindings,
+                                depCache: arg(argv, '--dep-cache'), keep, scratch,
                                 fetchDependencies: argv.includes('--fetch-dependencies') });
     r.compiler = version;
     r.measuredAt = new Date().toISOString();

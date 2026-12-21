@@ -2,7 +2,7 @@
 //
 // flow-awkward-cases-selftest.mjs — the Flow conformance fixture holds the cases it lists.
 //
-// Recorders/Recorder-Flow.milestones.org CXP-FLOW-4 asks for a conformance fixture over
+// CXP-FLOW-4 asks for a conformance fixture over
 // the four cases Flow makes awkward: a three-role transaction, a resource moved across
 // accounts, a transaction that fails a pre-condition, and a contract updated after the
 // transaction ran. `fixtures/chain-inputs/flow-mainnet/awkward-cases.json` names one

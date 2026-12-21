@@ -42,6 +42,7 @@
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readdirSync,
          statSync, renameSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join, dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -51,7 +52,11 @@ import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
 import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused, awaitsRedecision,
   pendingRedecision }
   from './lib/redecided-set.mjs';
-import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason }
+import { assertStoreBodiesVerify, loadRuntimeVerifier, retainedBodyReader, storeBodyFetcher }
+  from './lib/body-recheck.mjs';
+import { storeUrlRefusal } from './lib/aztec-network-config.mjs';
+import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason,
+  retiredRows, formatForGrownSnapshot, settleHeldFormat, assertWritableSnapshot }
   from './lib/snapshot-format.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 
@@ -80,6 +85,7 @@ const sha256 = (s) => createHash('sha256').update(s).digest('hex');
 export function republishWithheldHistoryRow(t) {
   if (t?.refusalReason !== 'withheld-no-terms') return t;
   return { ...t, ...historicStoreBodyNotReplayed({ blockNumber: t.blockNumber,
+    txIndexInBlock: t.txIndexInBlock,
     where: 'site-publish.mjs delta (history sealed before the store was cleared)' }) };
 }
 
@@ -343,9 +349,18 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
 
   // THE FOLLOWER'S FORMAT, not the current one: stamping `@2` over an `@1` file whose old
   // rows carry no `refusalReason` would claim a guarantee the rows do not meet.
+  //
+  // AND NOT A TOKEN THAT PROHIBITS A ROW THE JOIN CARRIES (L6). A follower written after L6
+  // is `@4`, which prohibits `not-first-in-block`, and a history sealed before L6 still
+  // carries such rows, read whole under its own token and replaced only by a ⑥ set. Joined
+  // under `@4` they would be refused by the reader, so the delta keeps the newest token that
+  // allows every row it carries — the rule a grower applies (`formatForGrownSnapshot`).
+  const followerFormat = follower.format ?? SNAPSHOT_FORMAT;
+  const joinedFormat = retiredRows({ transactions: keptRows }, followerFormat).length === 0
+    ? followerFormat : formatForGrownSnapshot({ transactions: keptRows });
   const snapshot = {
     ...follower,
-    format: follower.format ?? SNAPSHOT_FORMAT,
+    format: joinedFormat,
     // THE SITE SLUG, when it differs from the follower's instance name: the
     // ingest names the published chain after `provenance.chain`, and the
     // follower for `aztec-mainnet` publishes the site's `aztec`.
@@ -354,8 +369,13 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     blocks: keptBlocks,
     transactions: keptRows,
   };
+  // THE HOLD ENDS IN THE JOIN. A pre-L6 follower stays `@3` because its live file keeps its
+  // legacy rows; once ⑥ sets have replaced every one of them here, the joined snapshot has
+  // none and is written at `@4` — the exit from the transitional hold.
+  settleHeldFormat(snapshot);
   recountSnapshot(snapshot);
   if (requiresRefusalReason(snapshot.format)) assertRefusalsAreClosed(snapshot.transactions);
+  assertWritableSnapshot(snapshot, 'site-publish.mjs delta');
 
   const head = keptBlocks.length ? keptBlocks[0].number : -1;
   const baseHead = base?.head ?? -1;
@@ -386,6 +406,19 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   return { snapshot, copies: keptCopies, manifest };
 }
 
+/**
+ * Write a delta, but only after every row decided from a store body has had its bytes verified
+ * HERE, by the pinned runtime's verifier (lib/body-recheck.mjs). This is the only writer of a
+ * delta. `gate.verify` null (no runtime) refuses every such row, so the default is refusal.
+ */
+export async function publishDelta(outDir, d, gate) {
+  const verified = await assertStoreBodiesVerify(d.snapshot.transactions, gate);
+  // Which verifier decided: the pinned runtime's identity, or null when no store body needed one.
+  d.manifest.bodyVerifier = gate?.verify?.pin ?? null;
+  writeDelta(outDir, d);
+  return verified;
+}
+
 function writeDelta(outDir, { snapshot, copies, manifest }) {
   const snapDir = join(outDir, 'snap');
   mkdirSync(join(snapDir, 'ct'), { recursive: true });
@@ -394,6 +427,7 @@ function writeDelta(outDir, { snapshot, copies, manifest }) {
     if (existsSync(src)) copyFileSync(src, join(snapDir, rel));
   }
   const tmp = join(snapDir, 'snapshot.json.tmp');
+  assertPublishableProvenance(snapshot, 'tools/chain/site-publish.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snapshot, null, 1) + '\n');
   renameSync(tmp, join(snapDir, 'snapshot.json'));
   writeFileSync(join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
@@ -488,13 +522,21 @@ function loadFollower(dir) {
   return s;
 }
 
-export function main(argv) {
+export async function main(argv) {
   const [cmd, ...rest] = argv;
   const a = parseArgs(rest);
   if (cmd === 'delta') {
     if (!a.snapshot || !a.mirror || !a.instance || !a.out) {
       console.error('usage: delta --snapshot DIR --mirror DIR --instance I --out DIR '
-        + '[--history DIR]... [--redecided DIR]... [--from-block N] [--base MANIFEST]');
+        + '[--history DIR]... [--redecided DIR]... [--runtime DIR] [--bodies DIR]... [--store-base URL] '
+        + '[--from-block N] [--base MANIFEST]');
+      return 2;
+    }
+    if (rest.includes('--recheck')) {
+      // Marker files were accepted once; a file says what its writer chose. Only bytes verified
+      // here count, so a marker is refused outright rather than silently ignored.
+      console.error('site-publish: --recheck is not accepted: store bodies are verified at publish '
+        + '(--runtime, --bodies, --store-base), and no marker file counts as evidence');
       return 2;
     }
     const follower = loadFollower(a.snapshot);
@@ -508,7 +550,20 @@ export function main(argv) {
                              instance: a.instance,
                              fromBlock: Number(a['from-block'] ?? 0), base,
                              slug: typeof a.slug === 'string' ? a.slug : '' });
-    writeDelta(a.out, d);
+    // Store bodies: the producers' retained copies first (the follower's and each set's
+    // `bodies/`, plus any --bodies), then the store itself when --store-base is given.
+    const bodyDirs = [join(a.snapshot, 'bodies'), ...historyDirs.map((x) => join(x, 'bodies')),
+      ...repeated(rest, '--redecided').map((x) => join(x, 'bodies')), ...repeated(rest, '--bodies')];
+    let fetchBody = null;
+    if (typeof a['store-base'] === 'string') {
+      const why = storeUrlRefusal(a['store-base']);
+      if (why) { console.error(`site-publish: --store-base refused: ${why}`); return 2; }
+      const p = follower.provenance ?? {};
+      const storePath = `aztec-${p.l1ChainId}-${p.rollupVersion}-${String(p.rollupAddress).toLowerCase()}`;
+      fetchBody = storeBodyFetcher(a['store-base'], storePath);
+    }
+    const verify = typeof a.runtime === 'string' ? await loadRuntimeVerifier(a.runtime) : null;
+    await publishDelta(a.out, d, { verify, readRetained: retainedBodyReader(bodyDirs), fetchBody });
     console.log(JSON.stringify({ ...d.manifest, newTransactions: d.manifest.newTransactions.length,
                                  newBlocks: d.manifest.newBlocks.length,
                                  redecided: d.manifest.redecided.length }));
@@ -533,7 +588,7 @@ export function main(argv) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   try {
-    process.exit(main(process.argv.slice(2)));
+    process.exit(await main(process.argv.slice(2)));
   } catch (e) {
     console.error(`site-publish: ${e.name}: ${e.message}`);
     process.exit(e.exitCode ?? 1);

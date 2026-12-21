@@ -11,7 +11,6 @@
 // listed. What prunes is the transaction BODY, so this pass traces nothing, and each
 // transaction is a NAMED row — never omitted (ING-3):
 //
-//   index > 0                       not-first-in-block
 //   node still serves the body      not-attempted (historic-range-not-replayed)
 //   body in the TxFileStore         not-attempted (historic-range-not-replayed), bodySource
 //                                   `store`: replayable, and replayed by the re-decide
@@ -20,6 +19,14 @@
 //                                   that this row was `withheld-no-terms`
 //   no body anywhere                body-unavailable (the store was asked and said no)
 //   store could not be asked        body-source-unreachable
+//
+// AT ANY INDEX OF THE BLOCK (L6, intra-block replay; Chain-Data-Ingestion §6.2 ⑤, as
+// amended). An index > 0 transaction was sealed `not-first-in-block` here, because the
+// runtime could replay only the first transaction of a block. It now replays any index,
+// against the parent state through the intra-block overlay whose predecessor effects come
+// from the block body the node always serves, so an index-k row takes the same three rows
+// an index-0 one does and a store-held body is sealed `not-attempted`, for ⑥ to decide.
+// No new history snapshot writes `not-first-in-block` (`chain-snapshot@4` prohibits it).
 //
 // ── WHY IT REFUSES RATHER THAN CONTINUES ───────────────────────────────────────────────
 //
@@ -39,14 +46,16 @@
 //        [--expect-rollup 0x…] [--concurrency 4] [--checkpoint 500] [--chain SLUG]
 
 import { readFileSync, writeFileSync, renameSync, mkdirSync, existsSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { refuseNotFirstInBlock, refuseBodyUnavailable, refuseBodySourceUnreachable,
-         classifyRefusal, historicStoreBodyNotReplayed, assertRefusalsAreClosed }
-  from './lib/refusal.mjs';
+import { refuseBodyUnavailable, refuseBodySourceUnreachable,
+         classifyRefusal, historicStoreBodyNotReplayed, assertRefusalsAreClosed,
+         positionInBlock } from './lib/refusal.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
-import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
+import { SNAPSHOT_FORMAT, settleHeldFormat, assertWritableSnapshot }
+  from './lib/snapshot-format.mjs';
 import { costVectorForRow, executionsForRow } from './lib/producer-facts.mjs';
 import { classify, storeBasePath, bodyUrl, HASH_BYTES } from './backfill-bodies.mjs';
 import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
@@ -114,10 +123,13 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, height
   }
   const snap = existsSync(snapPath) ? JSON.parse(readFileSync(snapPath, 'utf8')) : {
     format: SNAPSHOT_FORMAT,
-    provenance: { kind: list ? 'canonical-refetch' : 'history-backfill', chain, endpoint, ...rollup,
+    // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
+    provenance: { kind: list ? 'canonical-refetch' : 'history-backfill', chain, ...rollup,
                   nodeVersion: info0?.nodeVersion ?? '' },
     captures: [], blocks: [], transactions: [],
   };
+  // a history extended from an older build may carry one: it is dropped, never republished
+  if (snap.provenance) delete snap.provenance.endpoint;
   const prior = rollupIdentity({ l1ChainId: snap.provenance.l1ChainId,
     rollupVersion: snap.provenance.rollupVersion,
     l1ContractAddresses: { rollupAddress: snap.provenance.rollupAddress } });
@@ -133,6 +145,10 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, height
       || a.txIndexInBlock - b.txIndexInBlock);
     recountSnapshot(snap);
     assertRefusalsAreClosed(snap.transactions);
+    // A resumed pre-L6 history with no legacy row left is written at `@4` (L6 hold gate).
+    settleHeldFormat(snap);
+    assertWritableSnapshot(snap, snapPath);
+    assertPublishableProvenance(snap, 'tools/chain/backfill-history.mjs'); // §4.9, the write-time gate
     writeFileSync(`${snapPath}.tmp`, JSON.stringify(snap, null, 1) + '\n');
     renameSync(`${snapPath}.tmp`, snapPath);
   };
@@ -145,29 +161,25 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, height
       effectVisible: true, firstInBlock: i === 0, bodyRetained: false,
       observedAt: new Date().toISOString(),
     };
-    if (i !== 0) {
-      return { ...base, ...refuseNotFirstInBlock({ blockNumber: n, txIndexInBlock: i,
-                                                   where: 'backfill-history.mjs' }) };
-    }
     const byHash = await call('node_getTxByHash', [eff.txHash]);
     if (byHash && !byHash.__err) {
       return { ...base, bodyRetained: true, bodySource: 'node', outcome: 'not-attempted',
         ...classifyRefusal({ condition: 'historic-range-not-replayed',
           where: 'backfill-history.mjs',
-          narrative: `This transaction is first in block ${n} and the node still serves its `
-            + `body, so it can be re-executed. It lies in this generation's history, which `
+          narrative: `This transaction is ${positionInBlock(n, i)} and the node still `
+            + `serves its body, so it can be re-executed. It lies in this generation's history, which `
             + `is listed rather than replayed, so no trace was recorded for it.` }) };
     }
     stats.storeCalls++;
     const { status, bytes } = await fetchBody(eff.txHash);
     const ans = classify(eff.txHash, status, bytes);
     if (ans.outcome === 'verified') {
-      return { ...base, ...historicStoreBodyNotReplayed({ blockNumber: n,
+      return { ...base, ...historicStoreBodyNotReplayed({ blockNumber: n, txIndexInBlock: i,
                                                           where: 'backfill-history.mjs' }) };
     }
     if (ans.outcome === 'unavailable') {
       return { ...base, storeOutcome: ans.outcome, ...refuseBodySourceUnreachable({
-        blockNumber: n, storeOutcome: ans.outcome, storeReason: ans.reason,
+        blockNumber: n, txIndexInBlock: i, storeOutcome: ans.outcome, storeReason: ans.reason,
         where: 'backfill-history.mjs' }) };
     }
     return { ...base, storeOutcome: ans.outcome, ...refuseBodyUnavailable({

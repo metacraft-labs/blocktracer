@@ -765,9 +765,14 @@ proc sourcesNote*(v: SourceCoverageView): string =
       var s = "You will see the contract's instructions here, not its source " &
               "code. The source for this " &
               (if v.contracts == 1: "contract" else: "code") &
-              " has been published and matches what ran on the chain"
+              " has been published"
       if v.origins.len > 0: s.add " (from " & v.origins.join(", ") & ")"
-      s.add ", but this transaction was recorded before that could be checked, " &
+      # WHAT THE CHAIN BACKS, AND WHAT IT DOES NOT: the acceptance checks bind the
+      # bytecode to the class's artifactHash and class id; the source text and
+      # debug info ride outside that commitment (the comment above sourcesState).
+      s.add ". Its bytecode, artifact hash and class ID match the chain; its " &
+            "source text and debug information are not checked against it. " &
+            "This transaction was recorded before its source was resolved, " &
             "so its steps are not linked to any source lines. Nothing here can " &
             "be re-recorded: Aztec stops serving a transaction's contents soon " &
             "after it settles."
@@ -777,7 +782,9 @@ proc sourcesNote*(v: SourceCoverageView): string =
        else: "Source code is shown for " & $v.resolved & " of the ") &
       (if v.state == scAll: "every one of the " & $v.contracts else: $v.contracts) &
       " contract" & (if v.contracts == 1: "" else: "s") &
-      " this transaction ran. It matches the code that ran on the chain. "
+      " this transaction ran. The bytecode, artifact hash and class ID match " &
+      "the chain; the source text and debug information shown here are not " &
+      "checked against it. "
     if v.origins.len > 0:
       s.add "Published by " & v.origins.join(", ") & ". "
     s.add(

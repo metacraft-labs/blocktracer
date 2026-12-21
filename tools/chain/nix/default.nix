@@ -72,8 +72,8 @@
 #
 # It is absent for a stated reason and not an unexamined one. `avm.wasm` is a
 # barretenberg build: aztec-packages @ 233d8e099336c1773b89e939100af047ed9c4f71
-# (`pins.json`'s `cpp` anchor) with THIRTEEN patches applied — four from
-# `codetracer-specs/upstream-bugs`, nine from `aztec-avm-runtime` itself —
+# (`pins.json`'s `cpp` anchor) with THIRTEEN patches applied — four
+# upstream-bug fixes, nine from `aztec-avm-runtime` itself —
 # configured with the `wasm-avm` CMake preset against wasi-sdk 33. Every one of
 # those inputs is pinned and fetchable, so this is buildable in principle. Two
 # things stop it being built here:
@@ -253,6 +253,8 @@ let
       test -f "$out/tools/chain/backfill-history.mjs"
       # The pinned Aztec network config (lib/aztec-network-config.mjs reads it by path).
       test -f "$out/tools/chain/vendor/aztec-networks/network_config.json"
+      # The runtime pin the publish gate checks a --runtime against (lib/body-recheck.mjs).
+      test -f "$out/tools/chain/lib/runtime-pin.json"
       runHook postInstall
     '';
 

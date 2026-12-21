@@ -597,8 +597,8 @@ export async function run({ browser, site, j }) {
     // the click surfaces this arm measures, and it waits for THEM — the wait
     // used to accept any served `a.ctrow` too, which is on screen from the
     // first byte, so it ended at once and the arm measured rows the mount was
-    // about to replace (codetracer-pm
-    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // about to replace (see
+    // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
     // There is no fallback to the served rows: a session that never mounts
     // fails the CONTROL below by name, after `SHARED_VIEW_MOUNT_MS`.
     await waitForSharedView(page, SHARED_CALLTRACE);

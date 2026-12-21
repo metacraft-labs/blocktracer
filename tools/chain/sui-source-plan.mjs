@@ -31,17 +31,23 @@
 // directory, outside the repository. The offline mode re-plans every package from the
 // fixture's answers and the transcripts, and fails if any outcome or revision differs.
 //
+// `--record` reaches the network only through the one egress path (lib/egress-proxy.mjs): every
+// fetch and every git listing is made by a client in a bubblewrap sandbox with no network of its
+// own, whose only way out is the egress proxy. It needs `SUI_SANDBOX_BWRAP` (the flake's dev shells
+// set it) and a Node and a git from the Nix store (`SUI_EGRESS_NODE`, else this process's node), and
+// is refused where the sandbox cannot be made.
+//
 // Exit status: 0 the plan re-derives, 1 it does not, 2 no fixture.
 
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { enteredPackages, normalizeId, packagesFromTranscript } from './lib/sui-packages.mjs';
 import {
-  checkedSystemPlan, classifyLicence, decodeSnapshotPackage, fetchLimited, fetchPackageFiles,
+  checkedSystemPlan, classifyLicence, decodeSnapshotPackage, defaultSourceCacheDir, ensurePrivateDir, fetchLimited,
+  fetchPackageFiles,
   gitBlobId, gitTree, licenceFile, moveTomlDependencies, MVR_ENDPOINT, mvrSourcePlan, outcome,
   parseRepository, rawUrl, republicationFor, REPUBLICATION_RULE, safeMvrName, SNAPSHOT_DIR, SNAPSHOT_MANIFEST, SOURCE_PLAN_FORMAT, SUI_REPOSITORY,
   transactionProtocols, LIMITS,
@@ -102,7 +108,10 @@ export function planFor(e, fixture) {
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function record(cacheDir) {
-  mkdirSync(cacheDir, { recursive: true });
+  // The cache holds the files the verifier compiles, so it must be the user's own
+  // (`ensurePrivateDir`: created 0700, refused when another user owns it, others can write
+  // to it or its path holds a symbolic link).
+  ensurePrivateDir(cacheDir);
   const { entries } = enteredIdentities();
   let mvrRequests = 0;
   const mvrJson = async (path, body) => {
@@ -281,7 +290,9 @@ export function replan(fixture) {
 export async function main(argv = process.argv.slice(2)) {
   if (argv.includes('--record')) {
     const i = argv.indexOf('--cache');
-    return record(i >= 0 ? argv[i + 1] : join(process.env.TMPDIR ?? tmpdir(), 'sui-src-cache'));
+    // The default is `defaultSourceCacheDir()`: `$TMPDIR/sui-src-cache` under a TMPDIR of the
+    // user's own, else `$XDG_CACHE_HOME/blocktracer/sui-src-cache` (or under `~/.cache`).
+    return record(i >= 0 ? argv[i + 1] : defaultSourceCacheDir());
   }
   if (!existsSync(PLAN)) { console.error(`no committed plan at ${PLAN}`); return 2; }
   const fixture = JSON.parse(readFileSync(PLAN, 'utf8'));

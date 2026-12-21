@@ -48,6 +48,12 @@ export const READABLE_SNAPSHOT_FORMATS = Object.freeze([...spec.readable]);
  *  §5.3's facts: stamping `current` would have it claim a requirement it never checked. */
 export const REFUSAL_REASON_FORMAT = 'blocktracer/chain-snapshot@2';
 
+/** The token whose added requirement is §5.3's stated facts — the token
+ *  `migrate-chain-facts.mjs` earns and stamps (CPC-7). Named for `REFUSAL_REASON_FORMAT`'s
+ *  reason: `current` moved to `@4`, whose one addition is a prohibition that tool checks
+ *  nothing about, so stamping `current` would have it claim what it never established. */
+export const STATED_FACTS_FORMAT = 'blocktracer/chain-snapshot@3';
+
 if (!READABLE_SNAPSHOT_FORMATS.includes(SNAPSHOT_FORMAT)) {
   throw new Error(`${FORMAT_PATH}: \`current\` is ${JSON.stringify(SNAPSHOT_FORMAT)} and it `
     + `is not in \`readable\`. A tree that cannot read what it writes is not a version `
@@ -163,6 +169,161 @@ if (!isReadableSnapshotFormat(REFUSAL_REASON_FORMAT)
     + `migration stamps, and that migration checks refusalReason and nothing else.`);
 }
 
+// ── RETIRED VALUES: WHAT A TOKEN PROHIBITS (`@4`, Data-Contract.md §5.2a) ──────────────
+//
+// `@4` is `@3` plus ONE PROHIBITION: no row carries `outcome` or `refusalReason`
+// `not-first-in-block`, a member retired because the runtime now replays a transaction at
+// any index of its block (L6, intra-block replay). The prohibition is data in
+// `snapshot-format.json`'s `retiredValues`, read here and by `snapshot_format.nim`, so the
+// producer's refusal to write such a row and the reader's refusal to read one are one rule.
+
+/** The two row members a retired value can sit in. A policy naming any other is refused at
+ *  load: a prohibition on a member nothing checks would be a gate that waves everything
+ *  through. */
+export const RETIRABLE_MEMBERS = Object.freeze(['transactions[].outcome',
+                                                'transactions[].refusalReason']);
+
+const RETIRED = (() => {
+  const out = {};
+  const table = spec.retiredValues;
+  if (!table || typeof table !== 'object' || Array.isArray(table)) {
+    throw new Error(`${FORMAT_PATH} declares no \`retiredValues\`. State an empty list per `
+      + `token deliberately; an absent table cannot be told from a forgotten one.`);
+  }
+  for (const tok of spec.readable) {
+    const list = table[tok];
+    if (!Array.isArray(list)) {
+      throw new Error(`${FORMAT_PATH}: readable token ${tok} has no \`retiredValues\` entry. `
+        + `State the empty list deliberately.`);
+    }
+    out[tok] = Object.freeze(list.map((e) => {
+      if (!RETIRABLE_MEMBERS.includes(e?.member)
+          || typeof e?.value !== 'string' || e.value.length === 0
+          || typeof e?.rule !== 'string' || !e.rule.startsWith('S5-')) {
+        throw new Error(`${FORMAT_PATH}: ${tok} retires ${JSON.stringify(e)}; an entry names `
+          + `one of ${RETIRABLE_MEMBERS.join(', ')}, a non-empty value and the S5 rule its `
+          + `refusal cites.`);
+      }
+      return Object.freeze({ member: e.member, value: e.value, rule: e.rule });
+    }));
+  }
+  return Object.freeze(out);
+})();
+
+/** The values this token prohibits, as `{member, value, rule}`. Empty for `@1`–`@3`. */
+export const retiredValuesFor = (t) => RETIRED[t] ?? Object.freeze([]);
+
+/** Every row of this snapshot that carries a value its OWN token (or `token`, when given)
+ *  prohibits, as `{txHash, blockNumber, txIndexInBlock, member, value, rule}`. */
+export function retiredRows(snap, token = snap?.format) {
+  const retired = retiredValuesFor(token);
+  if (retired.length === 0) return [];
+  const out = [];
+  for (const t of snap?.transactions ?? []) {
+    for (const r of retired) {
+      const field = r.member === 'transactions[].outcome' ? 'outcome' : 'refusalReason';
+      if (t?.[field] === r.value) {
+        out.push({ txHash: t?.txHash, blockNumber: t?.blockNumber,
+                   txIndexInBlock: t?.txIndexInBlock, member: r.member, value: r.value,
+                   rule: r.rule });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Refuse to write a snapshot that carries a value its token prohibits, naming each row —
+ * the producer half of S5-NOT-FIRST-IN-BLOCK-RETIRED. A no-op on `@1`–`@3`.
+ *
+ * @param {object} snap a parsed snapshot about to be written
+ * @param {string} where the file or tool, for the message
+ */
+export function assertNoRetiredValues(snap, where) {
+  const hits = retiredRows(snap);
+  if (hits.length === 0) return;
+  const named = hits.slice(0, 5).map((h) => `${h.txHash} (block ${h.blockNumber}, index `
+    + `${h.txIndexInBlock}) ${h.member} ${JSON.stringify(h.value)}`);
+  throw new Error(`${where}: this snapshot claims ${snap.format}, which prohibits `
+    + `${[...new Set(hits.map((h) => h.value))].join(', ')} (Data-Contract.md §5.2a, `
+    + `${[...new Set(hits.map((h) => h.rule))].join(', ')}), and ${hits.length} row(s) carry `
+    + `it: ${named.join('; ')}${hits.length > 5 ? '; …' : ''}. Refused rather than written — `
+    + `the reader would refuse it by the same rule.`);
+}
+
+/**
+ * The token a producer that GROWS an existing snapshot writes over it.
+ *
+ * `current`, unless a row already in the file carries a value `current` prohibits. Such a
+ * row was written under an older token, is read whole under it (§5.2a, "Compatibility"),
+ * and is replaced by a ⑥ re-decided set rather than rewritten: Chain-Data-Ingestion §6.2 ⑥
+ * never rewrites a follower's live snapshot. So the file cannot become `current` and it
+ * keeps the NEWEST readable token that prohibits nothing it carries — for a follower
+ * snapshot holding pre-L6 `not-first-in-block` rows that is `@3`, whose requirements the
+ * grower still meets (`assertStatedFacts`). No row the grower ADDS carries a retired value:
+ * those are checked against `current` by `assertNoRetiredValues` over the added rows.
+ *
+ * @param {object} snap the parsed snapshot being grown
+ * @returns {string}
+ */
+export function formatForGrownSnapshot(snap) {
+  // `readable` is in order, and `current` is in it (asserted at load). Walk down from it.
+  for (let i = READABLE_SNAPSHOT_FORMATS.indexOf(SNAPSHOT_FORMAT); i >= 0; i--) {
+    const tok = READABLE_SNAPSHOT_FORMATS[i];
+    if (retiredRows(snap, tok).length === 0) return tok;
+  }
+  // Unreachable while `@1` retires nothing; stated so the caller's gate names the rows.
+  return SNAPSHOT_FORMAT;
+}
+
+// ── `@3` IS A TRANSITIONAL HOLD, NOT A TOKEN A WRITER MAY CHOOSE (L6) ─────────────────
+//
+// `formatForGrownSnapshot` keeps a snapshot at `@3` only while a row in it carries a value
+// `@4` prohibits — a pre-L6 `not-first-in-block` row, read whole and awaiting a ⑥ re-decided
+// set. That hold is transitional (blocktracer manager decision, 2026-12-19): the moment the
+// last such row is gone — replaced in the site join, dropped by a reorg, re-decided in place
+// by a range replay — the next snapshot written is `@4`. Without a gate a writer could keep
+// stamping `@3` for ever and nothing would notice, so every writer of a snapshot settles the
+// token at save time (`settleHeldFormat`) and then refuses a needless hold
+// (`assertNotNeedlesslyHeld`). `assertWritableSnapshot` is the two writer gates together.
+
+/** Re-decide a held token at save time: a snapshot that promises §5.3's facts under a token
+ *  older than `current` is moved to the newest token its rows allow — `current` once no row
+ *  carries a retired value. A no-op on `current` and on `@1`/`@2`, whose promotion is the
+ *  refusal-reason and facts migrations' to earn. Returns the token. */
+export function settleHeldFormat(snap) {
+  if (snap && snap.format !== SNAPSHOT_FORMAT && requiresStatedFacts(snap.format)) {
+    snap.format = formatForGrownSnapshot(snap);
+  }
+  return snap?.format;
+}
+
+/**
+ * Refuse to write a snapshot held at an older facts-promising token (`@3`) when it carries
+ * NO row that `current` prohibits: such a hold has no reason left, and `current` (`@4`) is
+ * what a writer owes. A no-op on `current`, on `@1`/`@2`, and on an `@3` that carries a
+ * legacy row.
+ *
+ * @param {object} snap a parsed snapshot about to be written
+ * @param {string} where the file or tool, for the message
+ */
+export function assertNotNeedlesslyHeld(snap, where) {
+  if (!snap || snap.format === SNAPSHOT_FORMAT || !requiresStatedFacts(snap.format)) return;
+  if (retiredRows(snap, SNAPSHOT_FORMAT).length > 0) return;
+  throw new Error(`${where}: this snapshot is written at ${snap.format} and carries no row `
+    + `${SNAPSHOT_FORMAT} prohibits. The ${snap.format} hold exists only while a legacy `
+    + `\`not-first-in-block\` row awaits re-decision (Data-Contract.md §5.2a); with none left `
+    + `it must be written at ${SNAPSHOT_FORMAT}. Refused rather than written — call `
+    + `settleHeldFormat before saving.`);
+}
+
+/** Both writer gates: no row carries a value its token prohibits, and the token is not held
+ *  back without a reason. */
+export function assertWritableSnapshot(snap, where) {
+  assertNoRetiredValues(snap, where);
+  assertNotNeedlesslyHeld(snap, where);
+}
+
 /** The three populations a transaction row can be in. Single-sourced here because the
  *  mandatory-member gate above is only checkable against a definition of "untraced", and a
  *  second definition of that is a second answer. `lib/refusal.mjs` reads these. */
@@ -187,6 +348,26 @@ export const SNAPSHOT_OUTCOMES = Object.freeze({
       seen.add(o);
     }
   }
+}
+
+// A RETIRED OUTCOME MUST STILL BE AN OUTCOME. `not-first-in-block` stays in the untraced
+// population because `@1`–`@3` rows carrying it are read whole; a prohibition on a token no
+// population holds would retire nothing and could never fire.
+for (const [tok, list] of Object.entries(RETIRED)) {
+  for (const r of list) {
+    if (r.member === 'transactions[].outcome'
+        && !Object.values(SNAPSHOT_OUTCOMES).some((g) => g.includes(r.value))) {
+      throw new Error(`${FORMAT_PATH}: ${tok} retires outcome ${JSON.stringify(r.value)}, which `
+        + `is in no population. Keep a retired outcome in \`outcomes\` so older tokens read it.`);
+    }
+  }
+}
+
+if (!isReadableSnapshotFormat(STATED_FACTS_FORMAT) || !requiresStatedFacts(STATED_FACTS_FORMAT)
+    || retiredValuesFor(STATED_FACTS_FORMAT).length !== 0) {
+  throw new Error(`${FORMAT_PATH}: ${STATED_FACTS_FORMAT} must be readable, require §5.3's `
+    + `facts and retire nothing — it is the token the stated-facts migration stamps, and that `
+    + `migration checks the facts and nothing else.`);
 }
 
 /**

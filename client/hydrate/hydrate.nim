@@ -3036,8 +3036,8 @@ proc fitFileMenus(scope: Element; onlyIfOpen: bool) {.importjs: """
   ## the session lands in an instruction listing below two source notices, the
   ## pane is scrolled to it, and the strip sits 380 px down a 606 px pane. The
   ## 352 px menu then opened 159 px past the pane's bottom edge, out of the pane
-  ## it belongs to and partly off the reader's screen (codetracer-pm
-  ## `2026-12-05-blocktracer-open-file-list-overflows-the-live-code-pane.md`).
+  ## it belongs to and partly off the reader's screen: the open file list
+  ## overflowed the live code pane.
   ##
   ## So the cap becomes the smaller of the token and the room left in the pane,
   ## and the menu scrolls inside it — no file is removed, as D-11 requires of

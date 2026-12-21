@@ -39,6 +39,7 @@
 //   2  a CONFIGURATION refusal: a flag is missing or malformed
 
 import { execFile, spawn } from 'node:child_process';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { createInterface } from 'node:readline';
 import {
   copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync,
@@ -503,7 +504,7 @@ async function main(argv) {
       kind: 'live-capture',
       chain,
       label,
-      endpoint: acq.endpoint,
+      // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
       recorder: recorderProvenance(RECORDER, recorderBinary),
       prestateStrategy: PRESTATE_STRATEGY,
       identifierEncoding: { ...IDENTIFIER_ENCODING },
@@ -663,6 +664,7 @@ async function main(argv) {
       frame: frames,
     });
   }
+  assertPublishableProvenance(snapshot, 'tools/chain/produce-sui-snapshot.mjs'); // §4.9, the write-time gate
   writeJson('snapshot.json', snapshot);
   console.log(`wrote ${out}: checkpoints ${lo}..${hi}, ${rows.length} transaction(s), `
     + `${traced.size} traced`);

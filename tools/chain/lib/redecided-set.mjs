@@ -21,7 +21,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { loadavg as osLoadavg } from 'node:os';
 
-import { TRACED_OUTCOMES, classifyRefusal } from './refusal.mjs';
+import { TRACED_OUTCOMES, classifyRefusal, positionInBlock } from './refusal.mjs';
 import { GENERIC_ERROR_CLASSES } from './replay.mjs';
 
 export const REDECIDED_FORMAT = 'blocktracer/redecided-set@1';
@@ -37,16 +37,33 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
  * WHICH ROWS A RE-DECIDED SET MAY REPLACE, by the side the row comes from.
  *
  *   follower  `runtime-refused`: the runtime revision that recorded it is the thing that
- *             was wrong (v5-era decode errors, a since-fixed path fault). A traced row, a
+ *             was wrong (v5-era decode errors, a since-fixed path fault).
+ *             `runtime-budget-exceeded`: the replay ran out of its time budget, which is a
+ *             fact about that run and not about the transaction; `ingest-range --redecide`
+ *             retries it, with `--replay-budget-s` raised when the operator chooses. A traced row, a
  *             private-only row, or any other member is the follower's own current answer
  *             and is never overwritten from outside it.
  *   history   `not-attempted` (listed, not replayed) or `withheld-no-terms` (sealed before
  *             the store was cleared on 2026-12-16): the history pass never replays, so
- *             these are the rows the replay exists for.
+ *             these are the rows the replay exists for. And `runtime-budget-exceeded`, which
+ *             `ingest-range --replay` writes on this side when a replay runs out of time.
+ *   both      `not-first-in-block` (Chain-Data-Ingestion §6.2 ⑥, as amended for
+ *             L6, intra-block replay). The reason it recorded — the runtime could replay
+ *             only index 0 — no longer holds once the intra-block overlay ships, which is the
+ *             "gate since lifted" case. The member is retired (`chain-snapshot@4` prohibits
+ *             it) and its rows exist only in older snapshots and sealed histories, which are
+ *             never rewritten, so ⑥ is the only way they are replaced.
+ *
+ * EVERY OTHER untraced member, on either side, stays non-replaceable: a set naming such a row
+ * is refused whole.
  */
 export const REDECIDABLE = Object.freeze({
-  follower: Object.freeze(['runtime-refused']),
-  history: Object.freeze(['not-attempted', 'withheld-no-terms']),
+  // `not-attempted` on the follower side: a row whose body the node had pruned and whose store
+  // was never asked (selection `store-unasked`). The run did not look; a re-run that asks does.
+  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block',
+    'not-attempted']),
+  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',
+    'not-first-in-block']),
 });
 
 export function isRedecidable(row, side) {
@@ -152,15 +169,57 @@ export function readSealedRedecidedSet(dir) {
 /** WHICH ROWS a re-decide run is for (`ingest-range.mjs --redecide --select`). Every pick
  *  goes through `isRedecidable`, the predicate the site delta refuses a set with, so a run
  *  cannot select a row the delta would then refuse. */
+//
+// NO SELECTION TESTS `firstInBlock` ANY MORE (L6). Each used to, because the runtime could
+// replay index 0 only, so a pick at any other index would have been refused again. The
+// runtime now replays every index, so the history pass seals an index-k row `not-attempted`
+// like an index-0 one and ⑥ decides it (Chain-Data-Ingestion §6.2 ⑤, as amended).
+//
+// `history-undecided` therefore EXCLUDES `not-first-in-block`, which `isRedecidable` admits on
+// the history side: those rows are the two `not-first-in-block` selections' population, and a
+// row picked by two selections would be re-decided twice into two sets.
+const isNotFirstInBlock = (t) => t?.refusalReason === 'not-first-in-block';
+const isOverBudget = (t) => t?.refusalReason === 'runtime-budget-exceeded';
 export const REDECIDE_SELECTIONS = Object.freeze({
   'generic-error': {
     side: 'follower',
-    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'follower')
+    pick: (t) => isRedecidable(t, 'follower') && !isNotFirstInBlock(t)
       && GENERIC_ERROR_CLASSES.includes(t.refusal),
   },
   'history-undecided': {
     side: 'history',
-    pick: (t) => t.firstInBlock === true && isRedecidable(t, 'history'),
+    pick: (t) => isRedecidable(t, 'history') && !isNotFirstInBlock(t) && !isOverBudget(t),
+  },
+  // THE ROWS A REPLAY RAN OUT OF TIME ON, one selection per side. A budget is a fact about the
+  // run, so these are retried, usually with a larger `--replay-budget-s`. `history-undecided`
+  // excludes them for the reason it excludes `not-first-in-block`: one row, one selection.
+  'budget-exceeded': {
+    side: 'follower',
+    pick: (t) => isOverBudget(t) && isRedecidable(t, 'follower'),
+  },
+  'history-budget-exceeded': {
+    side: 'history',
+    pick: (t) => isOverBudget(t) && isRedecidable(t, 'history'),
+  },
+  // L6: the rows a pre-L6 producer recorded `not-first-in-block`, one selection per side.
+  'not-first-in-block': {
+    side: 'follower',
+    pick: (t) => isNotFirstInBlock(t) && isRedecidable(t, 'follower'),
+  },
+  'history-not-first-in-block': {
+    side: 'history',
+    pick: (t) => isNotFirstInBlock(t) && isRedecidable(t, 'history'),
+  },
+  // THE FOLLOWER ROWS NOBODY ASKED THE STORE FOR. The node had pruned the body when the
+  // follower first saw the transaction (or the runtime was told it does not exist), and the
+  // keyless file store, which serves bodies for the chain's history, was never asked: outcome
+  // `pruned`, member `not-attempted`, no `storeOutcome`. Their sentence says "re-running this
+  // range with the body proxy asks"; this is that re-run. A row carrying the store's answer is
+  // not picked: that row was asked.
+  'store-unasked': {
+    side: 'follower',
+    pick: (t) => isRedecidable(t, 'follower') && t.outcome === 'pruned'
+      && t.refusalReason === 'not-attempted' && !t.storeOutcome,
   },
 });
 
@@ -182,7 +241,12 @@ export function pendingRedecision(t, select, where) {
     outcome: 'not-attempted',
     ...classifyRefusal({
       condition: 'historic-range-not-replayed', where,
-      narrative: `This transaction is first in block ${t.blockNumber}. Its earlier verdict `
+      narrative: select === 'store-unasked'
+        ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)}. The node `
+          + `had pruned its body and the keyless transaction file store was not asked when it `
+          + `was first seen; a re-run that asks the store is deciding it and has not reached it yet.`
+        : `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)}. `
+        + `Its earlier verdict `
         + `(${t.refusalReason ?? t.outcome}${t.refusal ? `, ${t.refusal}` : ''}) is being `
         + `re-decided on the current runtime and the run has not reached it yet.` }),
     redecided: {
@@ -201,6 +265,25 @@ export function pendingRedecision(t, select, where) {
  *  that verdict is the thing being re-decided, and publishing it would state as the chain's
  *  answer what is known to be one runtime revision's crash. */
 export const awaitsRedecision = (t) => REDECIDE_SELECTIONS['generic-error'].pick(t);
+
+/** ROWS LEFT PENDING (`ingest-range.mjs --redecide --leave-pending A,B`): a row this runtime
+ *  refused by one of the named runtime classes is left OUT of the sealed set, because a later
+ *  runtime or module can answer it and a sealed set can neither be topped up nor joined
+ *  beside a second set for the same transaction. Its follower row keeps waiting for
+ *  re-decision (`awaitsRedecision`), so the delta publishes it as `not-attempted`. Returns the
+ *  rows to seal and a record of each one left out (kept in the set, under the seal). */
+export function leavePending(rows, classes) {
+  const names = new Set(classes ?? []);
+  const kept = [], left = [];
+  for (const t of rows) {
+    if (names.size && t.outcome === 'refused' && names.has(t.refusal)) {
+      left.push({ txHash: t.txHash, blockNumber: t.blockNumber, txIndexInBlock: t.txIndexInBlock,
+        refusal: t.refusal, refusalReason: t.refusalReason ?? null,
+        runtimeCommit: t.redecided?.runtimeCommit ?? null });
+    } else kept.push(t);
+  }
+  return { kept, left };
+}
 
 /** THE ADMISSION WINDOW (`ingest-range.mjs --redecide --admit-for S`): a run may START a row
  *  only until `admitUntilMs`; a row already replaying is never interrupted. A step with a time

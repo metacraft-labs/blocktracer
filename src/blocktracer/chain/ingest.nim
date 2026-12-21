@@ -792,7 +792,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       ". Refused by name rather than read in part — a snapshot half-read against " &
       "the wrong schema publishes a chain that never existed. An older tree is " &
       "brought forward with tools/chain/migrate-refusal-reasons.mjs, then " &
-      "tools/chain/migrate-chain-facts.mjs.")
+      "tools/chain/migrate-chain-facts.mjs, then " &
+      "tools/chain/migrate-retired-values.mjs.")
   let requireRefusalReason = snapshotRequiresRefusalReason(snapFormat)
 
   # ── §5.3's FACTS: WHAT THE TOKEN PROMISES, AND WHAT THE READER DOES ────────
@@ -995,6 +996,44 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         "population's token, or add the token to " &
         "tools/chain/snapshot-format.json's `outcomes` deliberately, in the " &
         "population it belongs to, and say in Data-Contract.md §5.2 what it means.")
+    # ── A VALUE THIS TOKEN RETIRED (`@4`, Data-Contract.md §5.2a) ──────────────
+    #
+    # `@4` is `@3` plus one prohibition: no row carries `outcome` or
+    # `refusalReason` `not-first-in-block`. The member was retired because the
+    # runtime now replays a transaction at any index of its block, so a `@4`
+    # producer that wrote it skipped a transaction it could have replayed and
+    # published a durability claim nothing supports. This is the enforcement
+    # §3.2 asks of a version: refused, naming the row and the rule. `@1`–`@3`
+    # prohibit nothing, so their rows carrying it are read whole and graded by
+    # the member's own durability, now `repairable`.
+    #
+    # Checked here, beside the closed-set test and before anything acts on the
+    # row, for that test's reason: a pass that has already decided what the row
+    # is has read it.
+    # Each member is read by its own literal, so the member census sees both.
+    # The policy names one rule for both (S5-NOT-FIRST-IN-BLOCK-RETIRED); a
+    # policy naming another would be a rule this reader has no citation for, so
+    # `snapshot_format.nim` refuses it at compile time.
+    let retiredOutcome = t{"outcome"}.getStr
+    let retiredMember = t{"refusalReason"}.getStr
+    for (member, field, v) in [("transactions[].outcome", "outcome", retiredOutcome),
+                               ("transactions[].refusalReason", "refusalReason",
+                                retiredMember)]:
+      if v.len == 0: continue
+      let retiredBy = snapshotRetiredRule(snapFormat, member, v)
+      if retiredBy.len > 0:
+        raise newException(ValueError,
+          RuleNotFirstInBlockRetired &
+          "transaction " &
+          (if t{"txHash"} != nil: shortHash(t{"txHash"}.getStr) else: "(no txHash)") &
+          (if t{"blockNumber"} != nil: " in block " & $t{"blockNumber"}.getInt else: "") &
+          (if t{"txIndexInBlock"} != nil: " at index " & $t{"txIndexInBlock"}.getInt else: "") &
+          " of " & snapPath & " carries " & field & " '" & v & "', and this snapshot is " &
+          snapFormat & ", which retired it. " &
+          ruleStatement("S5-NOT-FIRST-IN-BLOCK-RETIRED") &
+          " A producer writing " & snapFormat & " replays the transaction, as it does " &
+          "one at index 0, and records the trace or the member the replay names; a " &
+          "capture whose rows were written under an older token keeps that token.")
     let traced = isTracedSnapshotOutcome(outcomeToken)
     let missing = missingBracketMember(t, TransactionRequired, traced)
     if missing.len > 0:
@@ -3820,7 +3859,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # turns absence into an explicit JSON `null`, which is the honest answer:
       # the capture did not record it. The safe-subscript idiom itself is the
       # file's own — `prov{"label"}`, `prov{"runtimeCommit"}`, `snap{"format"}`.
-      "endpoint": provOrNull("endpoint"),
+      # NO "endpoint": the node URL is never published (Chain-Data-Ingestion §4.9); a capture
+      # may still carry one, and it stops here. The node is published as `replayNode` on rows.
       "capturedAt": provOrNull("capturedAt"),
       "nodeVersion": provOrNull("nodeVersion"),
       "l1ChainId": provOrNull("l1ChainId"),

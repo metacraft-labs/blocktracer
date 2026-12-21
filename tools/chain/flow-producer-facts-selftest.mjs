@@ -2,23 +2,26 @@
 //
 // flow-producer-facts-selftest.mjs — the Flow producer's row facts, asserted.
 //
-// Recorders/Recorder-Flow.milestones.org CXP-FLOW-3: proposer, payer and authorizers
+// CXP-FLOW-3: proposer, payer and authorizers
 // are published as three roles, none of them promoted to a synthesised `sender`; and
 // the cost is Flow's fee vector, verbatim from the chain's own `FeesDeducted` event.
 // Every arm has a control in the same run, so a function that returned a constant would
 // fail one side or the other. Offline: only node and this repository.
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, cpSync, existsSync, chmodSync, readdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 
 import {
-  INSTRUCTION_SET, VERIFICATION, costVectorForRow, reachReasonFor, rolesForRow,
+  INSTRUCTION_SET, VERIFICATION, costVectorForRow, reachReasonFor, publishedFloorProbe, rolesForRow,
 } from './lib/flow-producer-facts.mjs';
 
 // The assertion count this suite declares, which `refusal-selftest.mjs` cross-checks
 // against the `chain-selftest` header. No host configurations, so the base is the total.
-const BASE_ARMS = 11;
+const BASE_ARMS = 13;
 
 let passed = 0;
 const arm = (name, fn) => {
@@ -227,7 +230,8 @@ const probe = JSON.parse(readFileSync(
 
 arm('reachReason names the floor as the probed node\'s retention, not the chain\'s start', () => {
   const s = reachReasonFor(probe);
-  assert.ok(s.includes(probe.accessNode) && s.includes(String(probe.floor)));
+  // the node's host is NEVER in the sentence (Chain-Data-Ingestion §4.9); its floor is
+  assert.ok(!s.includes(probe.accessNode) && !/onflow|:\d{2,5}\b/.test(s) && s.includes(String(probe.floor)));
   assert.match(s, /retention, an operational limit/);
   assert.match(s, /not where the chain's history begins/);
   // CONTROL: another node's probe gives another sentence, so it is computed, not constant.
@@ -249,6 +253,75 @@ arm('the producer publishes both sentences through the module', () => {
   assert.ok(!/\breachReason: reachReasonFor\(floor\),/.test(without));
   assert.ok(!/\bverification: VERIFICATION,/.test(without));
 });
+arm('the published floor probe keeps the measurements and drops the node', () => {
+  const p = publishedFloorProbe(probe);
+  assert.equal(p.accessNode, undefined);
+  assert.equal(p.floor, probe.floor);
+  assert.deepEqual(p.below, probe.below);
+  assert.ok(probe.accessNode, 'vacuity: the committed probe names a node');
+});
+
+// THE PRODUCER, RUN: the committed block, floor probe and transcript, one capture with a
+// CTFS-headed container and a stub container reader. The snapshot it writes passes the
+// write-time provenance gate; a copy of the tool that still publishes the node is REFUSED
+// by that gate and writes no snapshot (the control: the gate, not the input, decides).
+arm('the Flow producer runs through the write-time gate and publishes no node', () => {
+  const work = mkdtempSync(join(tmpdir(), 'flow-produce-'));
+  try {
+    const F = new URL('../../fixtures/chain-inputs/flow-mainnet/168391034/', import.meta.url).pathname;
+    const tx = block.transactions.find((t) => !t.system).id.replace(/^0x/, '');
+    const cap = join(work, 'cap');
+    mkdirSync(cap);
+    writeFileSync(join(cap, 'trace.ct'), Buffer.from([0xc0, 0xde, 0x72, 0xac, 0, 5, 0, 0]));
+    writeFileSync(join(cap, 'replay-verdict.json'), JSON.stringify({
+      transactionId: tx, blockHeight: block.height, prestateHeight: block.height - 1, precedingReplayed: 0,
+      reproduced: true, statusMatched: true, eventsCompared: 0, eventsMatched: 0, firstEventDiff: null,
+      observationPerturbed: false, flowGoVersion: 'v0.51.1', onChain: { failed: false, computationUsed: 10 },
+      replay: { failed: false, computationUsed: 10 }, sources: [] }));
+    const ctPrint = join(work, 'ct-print');
+    writeFileSync(ctPrint, `#!${process.execPath}
+const m = process.argv[2];
+if (m === '--meta-json') { console.log(JSON.stringify({ counts: { steps: 2, calls: 1, events: 0 }, metadata: { flags: {} } })); process.exit(0); }
+if (m === '--events') { for (const l of [{ metadata: {}, paths: [] }, { kind: 'call_entry', step: 0, function: 'main' },
+  { kind: 'step', step: 0, path_id: 0, line: 1 }, { kind: 'step', step: 1, path_id: 0, line: 2 }]) console.log(JSON.stringify(l)); process.exit(0); }
+process.exit(2);
+`);
+    chmodSync(ctPrint, 0o755);
+    const produce = (toolDir, out) => {
+      try {
+        execFileSync(process.execPath, [join(toolDir, 'produce-flow-snapshot.mjs'), '--block', join(F, 'block.json'),
+          '--floor-probe', join(F, 'floor-probe.json'), '--inputs', F, '--capture', cap,
+          '--recorder-commit', 'c3ca118c312661ae51a68afcccaa49376fdc91dd', '--ct-print', ctPrint, '--out', out],
+        { stdio: 'pipe' });
+        return { ok: true };
+      } catch (e) { return { ok: false, stderr: String(e.stderr ?? '') }; }
+    };
+    const here = new URL('.', import.meta.url).pathname;
+    const out = join(work, 'out');
+    const r = produce(here, out);
+    assert.equal(r.ok, true, r.stderr);
+    const snap = JSON.parse(readFileSync(join(out, 'snapshot.json'), 'utf8'));
+    assert.equal(snap.transactions.filter((t) => t.container).length, 1, 'vacuity: the capture was traced');
+    assert.ok(snap.provenance.floorProbe && snap.provenance.reachReason, 'both members are published');
+    const tree = (d) => readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory()
+      ? tree(join(d, e.name)) : [readFileSync(join(d, e.name)).toString('latin1')]));
+    assert.ok(!tree(out).some((t) => t.includes(probe.accessNode.split(':')[0]) || t.includes('onflow')),
+      'no file the producer wrote names the access node');
+    // CONTROL: the same run, from a copy whose published probe keeps the node, is refused
+    const copy = join(work, 'tools');
+    cpSync(here, copy, { recursive: true });
+    const facts = join(copy, 'lib', 'flow-producer-facts.mjs');
+    writeFileSync(facts, readFileSync(facts, 'utf8').replace('const { accessNode, ...rest } = probe ?? {};\n  return rest;', 'return probe;'));
+    const out2 = join(work, 'out2');
+    const r2 = produce(copy, out2);
+    assert.equal(r2.ok, false, 'the copy that publishes the node was not refused');
+    assert.match(r2.stderr, /provenance\.floorProbe\.accessNode holds a URL, host or IP address/);
+    assert.ok(!existsSync(join(out2, 'snapshot.json')), 'the refused run wrote no snapshot');
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
 if (passed !== BASE_ARMS) {
   console.error(`flow-producer-facts-selftest: ${passed} arm(s) ran and ${BASE_ARMS} are declared`);
   process.exit(1);

@@ -202,7 +202,7 @@ concurrency:
 # it queues forever, invisibly, and never goes red. `eph-linux-x64` stopped
 # being served on 2026-09-14: the last job in this repository to get a runner
 # for it started 23:46:22Z that day, while `[self-hosted, linux, x64]` was
-# still placing jobs on `gpu-server-*` and `high-mem-server-*` hours later.
+# still placing jobs on other self-hosted runners hours later.
 # Everything merged after `d09416eb` sat undeployed for a week behind exactly
 # that silence. `tools/ci/check-runner-labels.mjs` now refuses the shape.
 #
@@ -229,7 +229,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -305,7 +305,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -586,7 +586,7 @@ jobs:
       # They are all offline and toolchain-free, which is why they belong in
       # THIS job rather than behind the Nix runner.
       - name: Does the replay verdict rule bite? (which outcome a driver run is)
-        # 122 assertions over fourteen cases of recorded driver output. The three
+        # 167 assertions over nineteen cases of recorded driver output. The three
         # that have already
         # cost something are pinned as fixtures: a non-zero exit that is a
         # divergence and not a refusal, a refusal whose name was `unknown`
@@ -667,7 +667,7 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 276 assertions, and the reason it is offline is the reason it
+        # ING-3, 326 assertions, and the reason it is offline is the reason it
         # exists. A 400-block mainnet backfill exited 0 reporting "0 divergent,
         # 0 refused" and a sample of 61 mainnet transactions were all at index
         # 0 — so the refusal path has NEVER FIRED in a real run and every
@@ -1090,7 +1090,7 @@ jobs:
         run: node tools/chain/eth-regen-check-selftest.mjs
 
       - name: Are a Flow transaction's three roles and fee vector published as the chain states them?
-        # 11 assertions, offline and needing only node: the committed block listing and
+        # 13 assertions, offline and needing only node: the committed block listing and
         # transcript under fixtures/chain-inputs/flow-mainnet/ are read off disk. Each
         # arm runs beside its control -- distinct payer, proposer and authorizers against
         # one account in every role, a FeesDeducted event against none -- so a function
@@ -1124,7 +1124,14 @@ jobs:
         run: node tools/chain/era-analysis-selftest.mjs
 
       - name: Does the Sui producer state its chain's facts and refuse a broken window?
-        # 159 assertions, host-independent: every arm is offline and needs only node.
+        # 237 assertions, offline, needing node and git. Thirteen are skipped by name where a host
+        # cannot run them, and still counted: the two that bind 127.0.0.2 (macOS), the five that
+        # make the compiler's bubblewrap sandbox for real, and the six that make the fetch
+        # clients' sandbox for real and drive them through the egress proxy, which need Linux,
+        # user namespaces, SUI_SANDBOX_BWRAP (the flake's dev shells set it) and a node from the
+        # Nix store (and, for two of the six, a git from the Nix store). This runner has no Nix
+        # shell, so they report NOT MEASURED here; the `debug-route` job runs the same suite in
+        # `.#ci` and fails if they are not measured there.
         #
         # The Sui producer's roles (sponsored, self-paid, system), its signed
         # storage-rebate cost entry, the seven-fact effects comparison a traced
@@ -1141,9 +1148,13 @@ jobs:
         # snapshot manifest by the epoch's protocol, its compiled bytes equal to
         # the chain's; the Move Registry at the version that ran), the not-found
         # reasons, and the one fetch path's refusals, with its address rule range by
-        # range. The fetch path connects only
-        # to the address it validated: a rebinding resolver is driven over two
-        # loopback sockets, and git's transfers carry github.com's validated address.
+        # range. Every transfer leaves through the egress proxy: a UNIX socket in a
+        # private directory that tunnels CONNECT to the allow-listed hosts on 443
+        # only, refuses every special-purpose address, connects only to the address
+        # it checked (a rebinding resolver is driven over two loopback sockets),
+        # forwards no credential and caps each tunnel's bytes and time; a fetch is
+        # refused where its clients cannot be sandboxed, and git's transfers have
+        # the egress bridge as their only proxy.
         # And source verification: compiled modules compared byte for byte with
         # the bytes that ran, a mismatch discarding the whole bundle beside a
         # matching control, a flipped chain byte turning verified into mismatch,
@@ -1152,7 +1163,22 @@ jobs:
         # after a `default` mismatch, both attempts are kept, a package `v6`
         # still does not reproduce is classified (compiler era, named address
         # 0x0), and the rate is stated both ways and re-derived, a forged
-        # figure caught. The compiler is a stub here; the real-compile arms need SUI_BIN and are
+        # figure caught. The dependency graph is resolved offline before the
+        # compiler starts (a dependency missing from the cache refuses the build),
+        # every TOML spelling of a dependency table is read or refused, each cache
+        # entry is proved from its commit id (a file and its index edited together,
+        # or the whole entry rebuilt, are refused; so are symbolic links and a cache
+        # directory others can write), the proof is gathered by real git from a
+        # signed commit, a merge commit and an annotated tag object, a package
+        # with a link or a submodule in its sources is refused, every git run and
+        # every build scratch is in a private directory, a tag is bound by the committed records and
+        # refused when it moved, and the compiler is started in a bubblewrap sandbox
+        # (no network, a root holding only its Nix closure and the build directory,
+        # its environment set in full) and refused where none can be made. Git's
+        # environment is an allowlist, it refuses the file transport, the tree
+        # cache's own configuration is rewritten before use, and git verifies
+        # github.com against a fixed list of system certificate bundles.
+        # The compiler is a stub here; the real-compile arms need SUI_BIN and are
         # counted apart (NOT MEASURED in CI, where no `sui` is installed).
         # Traced rows need a container and are run by `just sui-range` against
         # the network.
@@ -1268,7 +1294,7 @@ jobs:
         run: node tools/chain/classification-selftest.mjs
 
       - name: Does the Aptos producer state its chain's facts and refuse a broken window?
-        # 134 assertions, host-independent: every arm is offline and needs only node (the
+        # 251 assertions, host-independent: every arm is offline and needs only node (the
         # fetch phase's arms run against a stub upstream on loopback).
         #
         # The Aptos producer's identity, ordering and prestate declarations, its fee as
@@ -1289,9 +1315,28 @@ jobs:
         # expected dominant variable left undeclared rather than copied from Sui's; and the
         # fetch phase: the record proxy's pacer, its jittered backoff on a 429 and a 5xx, its
         # total-wait ceiling, a restart served from the cache, the module reads derived from
-        # the CLI's state keys, the per-window progress file and the disk floor. Recorded rows,
-        # and compiling published source, need a container or the aptos CLI and are run by
-        # `just aptos-capture` from the committed transcript.
+        # the CLI's state keys, the per-window progress file and the disk floor; and the
+        # producer's own rebuild of a verified module, with the rebuild injected: a
+        # substituted source map or source file is withheld, a rewritten report or planted
+        # record does not get it accepted, a build that did not match yields no record, no
+        # sandbox means no source, and each accepted module's rebuild record binds what is
+        # published and names its source map, a tree file the tree check holds to the record's
+        # SHA-256 (a withheld module has none); the deployed bytes are the transcript's read
+        # of each module at V-1, and a replay .mv that differs, or a read the transcript lacks,
+        # withholds the module; registry names that are not plain path components, and a
+        # manifest that names its package other than by one plain name = "..." under [package],
+        # are refused with nothing written; the workspace manifest is generated from the
+        # registry's name, validated addresses and the resolved closure, never copied, and the
+        # live capture compiles only in the sandbox (no source without one), the resolver
+        # refusing to run at all without an explicitly passed compiler; each further manifest
+        # form (duplicate tables or keys, escaped, quoted, lookalike or padded names, unsafe
+        # address names and values) is refused, and each harmless one (spacing, CRLF, key
+        # order, any dependency spelling) leaves the generated manifest unchanged; and the compiled (spec-blanked) text's digest is recorded; the
+        # tree check ties each source bundle to its own record, wants one record per resolved
+        # module and refuses a stray map; and a transcript body name that is not a digest
+        # never reaches the filesystem. Recorded rows need a container and are run by `just aptos-capture`;
+        # the rebuild with the real aptos CLI in its sandbox is counted apart and runs in the
+        # self-hosted job's sandbox step.
         run: node tools/chain/aptos-producer-selftest.mjs
 
       - name: Does Solana's depth-yield measurement count divergence against yield, and can its prediction fail?
@@ -1364,11 +1409,11 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 138 arms, host-independent: a stub node and body store on loopback, no network.
+        # 170 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
-        # re-decided set (§6.2 ⑥) replaces only `runtime-refused` follower rows and undecided
+        # re-decided set (§6.2 ⑥) replaces only `runtime-refused` and (L6) `not-first-in-block` follower rows and undecided or `not-first-in-block`
         # history rows, and a generic-Error row still waiting for its set publishes as
         # `not-attempted`, never as its old `runtime-refused` verdict; the audit refuses, exit 65, a tree tracing a transaction no follower
         # or history row records. Seventeen of them rewrite the shipped source and must redden the
@@ -1379,7 +1424,7 @@ jobs:
         run: node tools/chain/site-publish-selftest.mjs
 
       - name: Does the follower replace a block a reorg replaced?
-        # 23 assertions, host-independent: the node is a function over a canonical chain.
+        # 24 assertions, host-independent: the node is a function over a canonical chain.
         #
         # The follower records blocks up to the proposed tip; lib/finality.mjs re-checks each
         # height once it finalizes, replaces a block the node no longer has, re-decides its
@@ -1565,7 +1610,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -1707,7 +1752,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -1756,7 +1801,7 @@ jobs:
           # "Deleting the contents of" with EACCES, and the runner stays
           # poisoned for every job after that until someone chmods it by hand.
           # The chmod that stood here named three trees and missed
-          # fixtures/chain-artifacts, which is exactly how mcl-bench-001 was
+          # fixtures/chain-artifacts, which is exactly how a runner was
           # poisoned. The copy itself has to be writable; a list of trees to
           # repair afterwards is a list that goes stale.
           cp -r --no-preserve=mode,ownership "$RUNNER_TEMP/fixture-recordings"/. .
@@ -1862,7 +1907,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -2051,7 +2096,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -2100,7 +2145,7 @@ jobs:
           # "Deleting the contents of" with EACCES, and the runner stays
           # poisoned for every job after that until someone chmods it by hand.
           # The chmod that stood here named three trees and missed
-          # fixtures/chain-artifacts, which is exactly how mcl-bench-001 was
+          # fixtures/chain-artifacts, which is exactly how a runner was
           # poisoned. The copy itself has to be writable; a list of trees to
           # repair afterwards is a list that goes stale.
           cp -r --no-preserve=mode,ownership "$RUNNER_TEMP/fixture-recordings"/. .
@@ -2157,9 +2202,9 @@ jobs:
         # ── EXIT 3 IS "DID NOT RUN", NOT "THE HARNESS MOVED" ──────────────
         #
         # Measured across four runs of this job: it failed on
-        # `garm-kkxhwoqhagaz` and on `gpu-server-002-mcl-001`, capturing 0 of
+        # two runners, capturing 0 of
         # 5 images and naming `Target page, context or browser has been
-        # closed`, and PASSED on `gpu-server-002-mcl-003` with the same
+        # closed`, and PASSED on a third runner with the same
         # labels, the same commit shape and the same pinned environment.
         # `--disable-dev-shm-usage` and `chromiumSandbox: false` are both
         # already set, so the usual container causes are not it; what varies
@@ -2424,7 +2469,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -2473,7 +2518,7 @@ jobs:
           # "Deleting the contents of" with EACCES, and the runner stays
           # poisoned for every job after that until someone chmods it by hand.
           # The chmod that stood here named three trees and missed
-          # fixtures/chain-artifacts, which is exactly how mcl-bench-001 was
+          # fixtures/chain-artifacts, which is exactly how a runner was
           # poisoned. The copy itself has to be writable; a list of trees to
           # repair afterwards is a list that goes stale.
           cp -r --no-preserve=mode,ownership "$RUNNER_TEMP/fixture-recordings"/. .
@@ -2517,14 +2562,21 @@ jobs:
   # DESIGN_SYSTEM_SRC comes from the flake's pinned input. A second checkout
   # here would be a second pin for the same bytes.
   debug-route:
+    # Never for a pull request from a fork: this job runs on the self-hosted pool.
+    # Pushes and manual runs have no pull_request payload and always run.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: [self-hosted, linux, x64]
+    # Read the repository, and nothing else: the token only checks out the tree
+    # and lets Nix fetch flake inputs.
+    permissions:
+      contents: read
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
       # out of the Nix store keeps the store's 0555, and nothing can be
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -2547,6 +2599,71 @@ jobs:
 
       - name: The static export still round-trips with the new route in it
         run: nix develop .#ci --command bash -c 'cd client && just test-export'
+
+      # THE SUI COMPILER'S AND FETCH CLIENTS' SANDBOXES, MADE FOR REAL.
+      # `deploy-gates` runs the Sui producer's suite on a GitHub-hosted runner with
+      # no Nix shell, where the five arms that build the compiler's bubblewrap
+      # sandbox and observe it from inside (network, name lookup, filesystem,
+      # writes, environment), and the six that build the fetch clients' sandbox
+      # (a new network namespace holding only `lo`, no direct route out while the
+      # egress proxy's socket is one, the sandboxed fetch and git clients reading
+      # local servers through the proxy and nothing when it refuses), can only
+      # report NOT MEASURED. They run here, in `.#ci`, which sets
+      # SUI_SANDBOX_BWRAP to the flake's pinned bubblewrap and whose `node` and
+      # `git` are Nix store paths (the clients the arms bind by their own
+      # closures). With SUI_SELFTEST_REQUIRE_SANDBOX=1 the suite FAILS when those
+      # arms are not measured, so this step cannot go green by skipping them.
+      #
+      # It runs on the self-hosted pool, which supports unprivileged user namespaces.
+      # Self-hosted runners can be persistent, so the suite gets a fresh 0700
+      # HOME, cache and TMPDIR of its own: it reads nothing an earlier job left
+      # in the runner's home or /tmp, and the next step removes what it wrote,
+      # whether it passed or not.
+      - name: Do the Sui compiler's and fetch clients' bubblewrap sandboxes hold, made for real?
+        run: |
+          scratch="$(mktemp -d "${RUNNER_TEMP:?}/sui-sandbox-XXXXXXXX")"
+          echo "SUI_SANDBOX_SCRATCH=$scratch" >> "$GITHUB_ENV"
+          chmod 700 "$scratch"
+          mkdir -m 700 "$scratch/home" "$scratch/cache" "$scratch/tmp"
+          nix develop .#ci --command env HOME="$scratch/home" XDG_CACHE_HOME="$scratch/cache" \
+            TMPDIR="$scratch/tmp" SUI_SELFTEST_REQUIRE_SANDBOX=1 node tools/chain/sui-producer-selftest.mjs
+
+      - name: Remove the Sui sandbox step's scratch
+        if: ${{ always() && env.SUI_SANDBOX_SCRATCH != '' }}
+        run: |
+          chmod -R u+w "$SUI_SANDBOX_SCRATCH" 2>/dev/null || true
+          rm -rf -- "${SUI_SANDBOX_SCRATCH:?}"
+
+      # THE APTOS PRODUCER'S REBUILD, WITH THE REAL CLI IN THE SAME SANDBOX.
+      # The Aptos producer rebuilds every module a capture calls verified, from
+      # the committed REST transcript's package registries, with the fork's
+      # `aptos` CLI inside the bubblewrap sandbox above, and publishes a source
+      # and its source map only where the rebuilt files are byte-equal. The
+      # `deploy-gates` step runs those arms with the rebuild injected; the arms
+      # that compile for real (a genuine verified directory accepted, a
+      # substituted source map and a substituted source file withheld, and the
+      # compile shown to need the sandbox's own closure) need the CLI and can
+      # only report NOT MEASURED there. They run here, with APTOS_BIN from the
+      # flake's `aptos-cli` (substituted from the cache `journeys-aptos` fills;
+      # about an hour to build cold), and with APTOS_SELFTEST_REQUIRE_REBUILD=1
+      # the suite FAILS when they are not measured. Same fresh 0700 HOME, cache
+      # and TMPDIR as the Sui step, removed afterwards whether it passed or not.
+      - name: Does the Aptos producer's sandboxed rebuild withhold what it does not reproduce, made for real?
+        run: |
+          scratch="$(mktemp -d "${RUNNER_TEMP:?}/aptos-rebuild-XXXXXXXX")"
+          echo "APTOS_REBUILD_SCRATCH=$scratch" >> "$GITHUB_ENV"
+          chmod 700 "$scratch"
+          mkdir -m 700 "$scratch/home" "$scratch/cache" "$scratch/tmp"
+          aptos="$(nix build --no-link --print-out-paths .#aptos-cli)/bin/aptos"
+          nix develop .#ci --command env HOME="$scratch/home" XDG_CACHE_HOME="$scratch/cache" \
+            TMPDIR="$scratch/tmp" APTOS_BIN="$aptos" APTOS_SELFTEST_REQUIRE_REBUILD=1 \
+            node tools/chain/aptos-producer-selftest.mjs
+
+      - name: Remove the Aptos rebuild step's scratch
+        if: ${{ always() && env.APTOS_REBUILD_SCRATCH != '' }}
+        run: |
+          chmod -R u+w "$APTOS_REBUILD_SCRATCH" 2>/dev/null || true
+          rm -rf -- "${APTOS_REBUILD_SCRATCH:?}"
 
       # THE FIVE SUITES THAT RAN NOWHERE.
       #
@@ -2769,7 +2886,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -3092,8 +3209,8 @@ jobs:
   # The sizing above divides WORK by shards and says nothing about how many
   # shards are in flight. Eight were, and the pool cannot carry eight
   # browser-driving jobs: `gh api orgs/metacraft-labs/actions/runners` lists
-  # seven non-GARM `self-hosted linux x64` runners, and FOUR OF THEM —
-  # `gpu-server-002-mcl-001` through `-004` — are four runners on ONE host.
+  # seven non-GARM `self-hosted linux x64` runners, and FOUR OF THEM are
+  # four runners on ONE host.
   # Eight shards, plus `journeys`, `contract` and `visual-design-canary`, is
   # more browser-heavy jobs than there are machines.
   #
@@ -3122,7 +3239,7 @@ jobs:
   # both: it is the same work in more, smaller, MORE contended pieces.
   #
   # THREE, from the pool and not from taste: seven runners, of which four
-  # share `gpu-server-002`. Three keeps at most two shards on that host and
+  # share one host. Three keeps at most two shards on that host and
   # leaves `journeys`, `contract` and `visual-design-canary` a runner each.
   #
   # ── THREE WAS STILL TOO MANY, AND THE SWEEP NOW WAITS FOR `journeys` ─────
@@ -3136,7 +3253,7 @@ jobs:
   #     has been closed", in Arm I, 2 minutes in, with nothing judged. It
   #     started at 03:02:05, inside the same minute shard 4 ended and three
   #     minutes before shard 8 began: three browser-driving jobs changing
-  #     hands at once on a pool where four runners share `gpu-server-002`.
+  #     hands at once on a pool where four runners share one host.
   #
   #   * `journeys` ITSELF WENT RED IN THREE PLACES THAT ARE NOT VERDICTS about
   #     the product. It ran 01:16–01:53, concurrently with shards 1, 2 and 3.
@@ -3229,7 +3346,7 @@ jobs:
   # The Aptos journeys (`tools/journeys/aptos/`) over `site-aptos`: the Aptos and Sui
   # captures and no other produced chain. Added 2026-11-12, when the operator put Aptos
   # in `produced-captures`. Without a cached copy, `aptos-capture-tree` builds the
-  # fork's `aptos` CLI, about an hour cold (58 and 64 minutes on high-mem-server); the
+  # fork's `aptos` CLI, about an hour cold (58 and 64 minutes on a self-hosted runner); the
   # job's default 360-minute bound covers it, and every run after the first substitutes it.
   journeys-aptos:
     runs-on: [self-hosted, linux, x64]
@@ -3323,7 +3440,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -3367,7 +3484,7 @@ jobs:
           # "Deleting the contents of" with EACCES, and the runner stays
           # poisoned for every job after that until someone chmods it by hand.
           # The chmod that stood here named three trees and missed
-          # fixtures/chain-artifacts, which is exactly how mcl-bench-001 was
+          # fixtures/chain-artifacts, which is exactly how a runner was
           # poisoned. The copy itself has to be writable; a list of trees to
           # repair afterwards is a list that goes stale.
           cp -r --no-preserve=mode,ownership "$RUNNER_TEMP/fixture-recordings"/. .
@@ -3527,7 +3644,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -3602,6 +3719,11 @@ jobs:
   # WITHOUT one, and it is a real claim, not a smoke test: see its comment.
   chain-follower-linux:
     runs-on: [self-hosted, x86-64-v3, gpu, rr-hw-counters]
+    # Self-hosted, and run on pull_request: the token gets read access and nothing more. Every
+    # step needs only that: checkout, setup-nix's fetch token, the artifact upload (which uses
+    # its own runtime token) and the step summary.
+    permissions:
+      contents: read
     # Sized for a COLD store: the wasm32 cargo build is the long pole. A warm
     # run is minutes. If this is ever hit, note that a `timeout-minutes`
     # exhaustion is reported by the API as `cancelled`, not `failure`.
@@ -3618,7 +3740,7 @@ jobs:
       # unlinked from a directory that has no write bit -- so actions/checkout
       # fails in "Deleting the contents of" with EACCES, and so does the
       # runner's own cleanup hook, which leaves that runner poisoned for every
-      # job that lands on it afterwards. gpu-server-001-mcl-bench-001 spent two
+      # job that lands on it afterwards. one runner spent two
       # hours in that state. The copy that caused it is writable now; this
       # heals a runner that was already poisoned before the fix landed, and
       # costs one syscall sweep on a runner that was not.
@@ -3850,7 +3972,7 @@ jobs:
             ];
             // AND THESE MUST BE ABSENT. The bb.js amd64-linux build is compiled
             // with -march=skylake and dies of SIGILL on an x86-64-v2 host
-            // (high-mem-server: `mulx` in nodejs_module.node, from _dl_init).
+            // (seen on one runner: `mulx` in nodejs_module.node, from _dl_init).
             // tools/chain/nix/default.nix removes all three so bb.js takes its
             // WASM backend everywhere; one coming back is that defect returning.
             //
@@ -3949,8 +4071,21 @@ jobs:
             if (bad) process.exit(1);
           '
 
+      - name: The publish gate verifies store bodies with the pinned runtime's own verifier
+        # 13 assertions, offline: the genuine body is stdlib's own transaction mock, built in
+        # CHAIN_RUNTIME's node_modules (v6), and the store is a loopback `http.Server`. The
+        # subject is `txResultFromBody` at the pin, as `site-publish.mjs delta` calls it, and
+        # the pin itself: CHAIN_RUNTIME must match lib/runtime-pin.json (whose rev must be
+        # flake.lock's), and chain-runtime-historical, an older runtime, must be refused.
+        # Reads no secret and needs no token; the only fetch is the nix build of a public input.
+        run: |
+          set -euo pipefail
+          histo="$(nix build .#chain-runtime-historical -L --no-link --print-out-paths)"
+          "${FOLLOWER_NODE}/bin/node" tools/chain/body-recheck-selftest.mjs \
+            --runtime "${CHAIN_RUNTIME}" --stale-runtime "${histo}"
+
       - name: The historic-replay seam's own suite, against the runtime this job built
-        # 32 assertions, offline: the transaction file store and the node are two
+        # 39 assertions, offline: the transaction file store and the node are two
         # `http.Server`s the suite starts itself, and the subject body is built
         # from the runtime's own committed fixture.
         #

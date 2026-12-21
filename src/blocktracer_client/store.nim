@@ -4,7 +4,7 @@
 ## input is a **path**. That is not an abstraction for its own sake; it is what
 ## makes two of this package's properties structural rather than aspirational:
 ##
-##   * **No identity** ([CodeTracer-Identity.md](../../../codetracer-specs/Planned-Features/CodeTracer-Identity.md)
+##   * **No identity** (the CodeTracer identity design,
 ##     §4). There is no header parameter, no credential parameter, no cookie jar
 ##     and no request-options object. Nothing in this package holds, derives,
 ##     defaults or forwards an identity: every read it issues is a path and
@@ -18,7 +18,7 @@
 ##     transport and their decision. What is structural here is that this
 ##     package never asks for one, never supplies one, and offers no parameter
 ##     that would make attaching one look like ordinary use of the SDK.
-##   * **No chain RPC** ([Client-SDK.md](../../../codetracer-specs/BlockTracer/Client-SDK.md)
+##   * **No chain RPC** (the Client SDK specification,
 ##     §3, exclusions). The SDK never opens a socket itself. It asks for a path
 ##     under the published tree; whether that is a file, a CDN or a service
 ##     worker's cache is the consumer's business.
@@ -28,7 +28,7 @@
 ## exist yet — an on-demand trace artifact, a source bundle for an unverified
 ## contract — and turning those into exceptions is precisely how
 ## `availability: absent` degenerates into "a failed fetch"
-## ([Static-Site-Architecture.md](../../../codetracer-specs/BlockTracer/Static-Site-Architecture.md) §2.3a).
+## (the static-site architecture specification, §2.3a).
 
 import std/[json, os, strutils, tables]
 

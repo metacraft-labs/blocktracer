@@ -131,7 +131,7 @@ const ctPrint = findCtPrint();
 // `CT_PRINT_ACCEPT_SHIFTED_GLOBAL_INDEX=1` says the OPERATOR holds the evidence
 // that this corpus's writer already used the corrected packing. For the
 // containers in this repository that evidence exists and is recorded in
-// `codetracer-specs/BlockTracer/Recording-Readers.md` §3.2: the same bytes read
+// the recording-readers specification, §3.2: the same bytes read
 // under both decodes give identical positions, and all 21 distinct (path, line)
 // pairs of `0x20ed5b91…` land on the one-line BODY of the function they name
 // rather than on the `fn` signature above it, checked against the container's
