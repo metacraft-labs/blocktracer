@@ -41,7 +41,7 @@ import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericT
   from './lib/replay.mjs';
 import { REDECIDABLE } from './lib/redecided-set.mjs';
 import { socketRecomputerForTests, socketPathProblemsForTests } from './test-support/recompute-socket.mjs';
-import { requestBatches, readAnswers, socketRecomputer, socketPathProblems, recomputedClassProblem, RecomputeFailed,
+import { requestBatches, readAnswers, socketRecomputer, socketPathProblems, recomputedClassProblem, RecomputeFailed, printable,
          RECOMPUTED_CLASS_FORMAT, MAX_REQUESTS } from './lib/recompute-client.mjs';
 
 let asserted = 0;
@@ -1616,6 +1616,30 @@ async function main() {
        + 'its bound is no status line at all)',
        r3.status === 3 && failsWith(() => readAnswers([A], r3), /no recomputer: none here/)
        && r2.status === 2 && failsWith(() => readAnswers([A], r2), /exited 2: batch refused: line 1 is over-long/));
+    // UNIT-SUPPLIED TEXT IS ESCAPED BEFORE IT CAN REACH A TERMINAL. The reason (the tool's stderr)
+    // is bounded and framed, but its bytes are the tool's: every refusal message is escaped where it
+    // is made (`RecomputeFailed`), so no C0 or C1 control, DEL, or bidi control reaches stderr raw.
+    const hostile = ['\x00', '\x07', '\x08', '\x0a', '\x0d', '\x1b', '\x1b]0;x\x07', '\x7f', '\x80', '\x85', '\x9b', '\x9f',
+      '؜', '‎', '‏', '‪', '‫', '‬', '‭', '‮', '⁦', '⁧', '⁨', '⁩'];
+    const controls = /[\x00-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]/u;
+    const hostileMsgs = hostile.map((h) => {
+      const reason = `stand-in: ${h}end`;
+      try { readAnswers([A], { status: 2, stdout: '', stderr: reason }); return 'accepted'; } catch (e) { return e.message; }
+    });
+    ck('…the tool\'s reason reaches the refusal escaped: no C0 or C1 control, DEL or bidi control in '
+       + 'it is raw (each is shown as \\xNN or \\u{NNNN}), a backslash is doubled, and plain text is kept',
+       hostileMsgs.every((m) => m !== 'accepted' && !controls.test(m) && /stand-in: .*end/.test(m))
+       && hostileMsgs[5].includes('\\x1b') && hostileMsgs[19].includes('\\u{202e}')
+       && printable('a\\b ok') === 'a\\\\b ok' && printable('plain: text, 0x1f') === 'plain: text, 0x1f');
+    // The same for the two other places unit text goes: a class the tool refuses (its reason ends up
+    // in the row's note) and the class-id refusal, which quotes the answer's own fields.
+    const refusedReason = readAnswers([A], { status: 0, stderr: '',
+      stdout: JSON.stringify({ format: 'aztec-avm-runtime/recomputed-class@1', ok: false, executedClassId: A,
+                               reason: 'none \x1b[2J‮ here' }) + '\n' }).get(A).refused;
+    const quoted = await recomputedClassProblem(A, { classSource: { classId: '0x\x1b]0;x\x07⁦' } }, null);
+    ck('…and so does a refused class\'s reason and a class-id refusal that quotes the answer\'s fields',
+       !controls.test(refusedReason) && refusedReason.includes('\\x1b[2J\\u{202e}')
+       && typeof quoted === 'string' && !controls.test(quoted) && quoted.includes('\\u{2066}'));
     const slow = await standIn('slow', '');
     const t0 = Date.now();
     const { e: slowE } = await tryRun({ socketPath: slow.path, timeoutSeconds: 1 }, out({ executedClassId: A }));
@@ -1916,6 +1940,14 @@ async function main() {
       await m10.done();
     }
     bite('mutation: without the option check socketRecomputer takes a trustedUid', extraTaken);
+    const m11 = await mutantOf('  constructor(message) { super(printable(message)); this.name = \'RecomputeFailed\'; }',
+      '  constructor(message) { super(message); this.name = \'RecomputeFailed\'; }');
+    let rawEsc = false;
+    if (m11 !== null) {
+      try { throw new m11.m.RecomputeFailed('stand-in: \x1b]0;x\x07 ‮'); } catch (e) { rawEsc = controls.test(e.message); }
+      await m11.done();
+    }
+    bite('mutation: without the escaping a control sequence from the tool reaches the terminal raw', rawEsc);
     const m7 = await mutantOf('      if (again.dev !== before.dev || again.ino !== before.ino) {', '      if (false) {');
     let swapAccepted = false;
     if (m7 !== null) {
@@ -1928,7 +1960,7 @@ async function main() {
     bite('mutation: without the second look a socket swapped after the check is used', swapAccepted);
     await rm(sdir, { recursive: true, force: true });
   }
-  expectCount(226);
+  expectCount(229);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

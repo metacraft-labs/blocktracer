@@ -9,9 +9,30 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { isAbsolute, join, resolve as resolvePath } from 'node:path';
 
-/** The recomputation failed as a whole: nothing it answered may be used. */
+// Characters a terminal acts on rather than shows: every C0 control, DEL, every C1 control, and the
+// bidirectional controls (U+061C, U+200E/F, U+202A-202E, U+2066-2069, see Unicode UAX #9,
+// https://www.unicode.org/reports/tr9/), plus the backslash, so that an escape cannot be typed.
+const UNPRINTABLE = /[\\\x00-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]/gu;
+
+/**
+ * `text` with every character a terminal would act on shown instead: `\xNN` up to U+00FF,
+ * `\u{NNNN}` above it, and a backslash doubled. Refusal messages carry text the unit chose (the
+ * tool's stderr, its reasons, a line it sent), and they are printed to a terminal.
+ */
+export function printable(text) {
+  return String(text).replace(UNPRINTABLE, (c) => {
+    if (c === '\\') return '\\\\';
+    const n = c.codePointAt(0);
+    return n <= 0xff ? `\\x${n.toString(16).padStart(2, '0')}` : `\\u{${n.toString(16)}}`;
+  });
+}
+
+/**
+ * The recomputation failed as a whole: nothing it answered may be used. Its message is made
+ * printable here, once, because every message may carry text the unit chose.
+ */
 export class RecomputeFailed extends Error {
-  constructor(message) { super(message); this.name = 'RecomputeFailed'; }
+  constructor(message) { super(printable(message)); this.name = 'RecomputeFailed'; }
 }
 
 /** The wire protocol's two framing lines (see the header). */

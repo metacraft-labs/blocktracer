@@ -61,10 +61,10 @@ import { spawnSync } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { RecomputeFailed, readReply, pathProblemsWith, socketRunnerWith, REQUEST_HEADER, STATUS_PREFIX,
-         MAX_REASON_BYTES } from './recompute-socket.mjs';
+import { RecomputeFailed, printable, readReply, pathProblemsWith, socketRunnerWith, REQUEST_HEADER,
+         STATUS_PREFIX, MAX_REASON_BYTES } from './recompute-socket.mjs';
 
-export { RecomputeFailed, readReply, REQUEST_HEADER, STATUS_PREFIX, MAX_REASON_BYTES };
+export { RecomputeFailed, printable, readReply, REQUEST_HEADER, STATUS_PREFIX, MAX_REASON_BYTES };
 
 export const RECOMPUTED_CLASS_FORMAT = 'aztec-avm-runtime/recomputed-class@1';
 /** The tool's own bounds on one batch (`recompute_executed_classes.mjs`); larger sets are split. */
@@ -155,7 +155,7 @@ export function readAnswers(ids, { status, stdout, stderr = '' }) {
     if (problem !== null) throw new RecomputeFailed(`answer ${i + 1} ${problem}`);
     out.set(ids[i], a.ok
       ? { contractClass: a.contractClass, classSource: a.classSource }
-      : { refused: a.reason, attempts: Array.isArray(a.attempts) ? a.attempts : [] });
+      : { refused: printable(a.reason), attempts: Array.isArray(a.attempts) ? a.attempts : [] });
   }
   return out;
 }
@@ -169,9 +169,15 @@ export function readAnswers(ids, { status, stdout, stderr = '' }) {
  * class was recomputed from (`verifier` as `verifierFor` returns it, its per-major loaders):
  * `computeContractClassId({artifactHash, privateFunctionsRoot,
  * computePublicBytecodeCommitment(packedBytecode)})` must be the executed id. A release this runtime
- * has no loader for is refused, never checked with another major's functions.
+ * has no loader for is refused, never checked with another major's functions. The reason quotes
+ * the answer's own fields, so it is returned printable (`printable`), like every refusal message.
  */
 export async function recomputedClassProblem(executedId, answer, verifier) {
+  const problem = await classIdProblem(executedId, answer, verifier);
+  return problem === null ? null : printable(problem);
+}
+
+async function classIdProblem(executedId, answer, verifier) {
   const id = String(executedId ?? '').toLowerCase();
   const c = answer?.contractClass;
   const s = answer?.classSource;
