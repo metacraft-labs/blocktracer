@@ -1726,7 +1726,16 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
     if batch.len == 0: return
     if opts.progress:
       stderr.writeLine "  ", chain, ": uploading ", batch.len, " object(s) of rank ", batchRank
-    store.putMany(batch)             # raises on a partial or failed transfer
+    # raises on a partial or failed transfer, and on a create-only trace object that
+    # appeared in the store after the run read it back (`ObjectAppearedError`): that
+    # object is not overwritten, and the run is refused before anything references it.
+    try:
+      store.putMany(batch)
+    except ObjectAppearedError as e:
+      raise newException(PublishError, "the origin now holds " & e.keys.join(", ") &
+        ", which it did not hold when this run read it back; a trace object is never " &
+        "overwritten, and the run's scan did not judge the stored bytes, so the run is " &
+        "refused before its pointer moves")
     for it in batch: confirmed.add it.key
     batch.setLen 0
 
@@ -1763,7 +1772,11 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
     let cc = cacheControlFor(key)
     let bad = immutableCacheProblem(key, cc)
     if bad.len > 0: raise newException(PublishError, bad)
-    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key), cacheControl: cc)
+    # A `/t/**` container or manifest is written CREATE-ONLY (SEC-962): it is never
+    # overwritten, so one another writer put there after this run's read-back is
+    # refused instead of replaced.
+    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key), cacheControl: cc,
+             createOnly: strategyOf(classOf(key)) == stContentHash)
 
   let overwrite = toHashSet(opts.overwritePages)
 

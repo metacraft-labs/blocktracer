@@ -1238,6 +1238,11 @@ method put(s: OrderStore, key, data: string) =
   s.writes.add key
   procCall put(LocalObjectStore(s), key, data)
 
+method putIfAbsent(s: OrderStore, key, data: string): bool =
+  # A `/t/**` container or manifest is written create-only (SEC-962), through here.
+  s.writes.add key
+  procCall putIfAbsent(LocalObjectStore(s), key, data)
+
 suite "§2.1a — a generation uploads its trace objects before it moves a source pointer":
   test "by rank: every /t/ object class sorts before a source pointer":
     let pointer = rankOf(classOf("src/demo/0x01/current.json"))
@@ -2429,3 +2434,43 @@ suite "SEC-962 — the bytes judged are the bytes put":
     check swapped
     check readFile(dest / ct) == judgedCt
     check readFile(dest / facts) == judgedFacts
+
+# ───────────────────────────────────────────────────────────────────────────
+# SEC-962: a trace object that appears after the read-back is never overwritten.
+# ───────────────────────────────────────────────────────────────────────────
+#
+# THE STAND-IN: `RacingStore` is the real local store with one addition. Just before a
+# bulk write, it puts "another writer's" bytes at every trace container the batch is
+# about to write, which is the window between the publisher's read-back of the store and
+# its put. Nothing else is simulated: the publisher, the listing and the exclusive create
+# are the real ones.
+type RacingStore = ref object of LocalObjectStore
+  raced: seq[string]
+
+method putMany(s: RacingStore, items: seq[BulkItem]) =
+  for it in items:
+    if it.key.endsWith("/trace.ct") and it.key notin s.raced:
+      procCall LocalObjectStore(s).put(it.key, "ANOTHER-WRITER")
+      s.raced.add it.key
+  procCall putMany(LocalObjectStore(s), items)
+
+suite "SEC-962 — a container that appears after the read-back is refused, never overwritten":
+  test "another writer's container between the read-back and the put: refused, kept, no switch":
+    let tree = tmp("race-tree")
+    genGen1(tree, seed)
+    let dest = tmp("race-store")
+    let store = RacingStore(root: dest)
+    var said = ""
+    try: discard publishTree(store, tree, defaultOptions())
+    except PublishError as e: said = e.msg
+    check store.raced.len > 0
+    check "which it did not hold when this run read it back" in said
+    for k in store.raced:
+      check readFile(dest / k) == "ANOTHER-WRITER"
+    check not fileExists(dest / "d" / DemoChain / "current.json")
+
+  test "CONTROL: with no other writer the same tree publishes":
+    let tree = tmp("race-tree-ctl")
+    genGen1(tree, seed)
+    let res = publishTree(newLocalObjectStore(tmp("race-store-ctl")), tree, defaultOptions())
+    check res[0].pointerFlipped
