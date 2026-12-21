@@ -1,0 +1,90 @@
+#+TITLE: The debug-route job's sandbox step cannot measure the sandboxes on the self-hosted (GARM) runners: it finds no nix-store
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-21
+  :observed_in: blocktracer @ a02fd506
+  :area: .github/workflows/ci.yml (debug-route), tools/chain/lib/sandbox.mjs, tools/chain/sui-producer-selftest.mjs, self-hosted runner image
+  :scheduled: the fourth promotion cut
+  :END:
+
+* Observed
+
+  In the =debug-route= job of PR #163 (the third promotion cut, head =a02fd506=,
+  Actions run 50745117645), on a self-hosted GARM runner, the step
+  "Do the Sui compiler's and fetch clients' bubblewrap sandboxes hold, made for
+  real?" fails. All eleven sandbox arms are skipped for the same reason, and
+  =SUI_SELFTEST_REQUIRE_SANDBOX=1= turns the skips into a failure:
+
+  #+begin_example
+  §11c the compiler's sandbox, made by bubblewrap for real
+    SKIP  (NOT MEASURED: the runtime closure cannot be listed: nix-store is not named): sandbox network
+    ...
+    FAIL  SUI_SELFTEST_REQUIRE_SANDBOX=1, and the 5 sandbox arms were NOT MEASURED (NOT MEASURED: the runtime closure cannot be listed: nix-store is not named)
+  §11d the fetch clients' sandbox: no route out but the egress proxy, made by bubblewrap for real
+    SKIP  (NOT MEASURED: the fetch clients cannot be sandboxed: node (SUI_EGRESS_NODE): the runtime closure cannot be listed: nix-store is not named): egress sandbox network namespace
+    ...
+    FAIL  SUI_SELFTEST_REQUIRE_SANDBOX=1, and 6 egress sandbox arm(s) were NOT MEASURED (NOT MEASURED: the fetch clients cannot be sandboxed: node (SUI_EGRESS_NODE): the runtime closure cannot be listed: nix-store is not named)
+  assertion count: 226 run + 11 skipped = 237 (as declared)
+  FAIL — 2 problem(s)
+  ##[error]Process completed with exit code 1.
+  #+end_example
+
+  The other 226 assertions in the suite pass. That includes the fail-closed
+  controls, so the code refuses as designed.
+
+  Until this is fixed, CI cannot show the sandbox guarantee on these runners.
+  Nothing has shown that the Sui compiler's sandbox or the fetch clients' sandbox
+  holds there.
+
+* Expected
+
+  Not specified in a document under =docs/=. The step's own declaration in
+  =.github/workflows/ci.yml= (the comment above the step in the =debug-route=
+  job) says the step runs the eleven arms for real on the self-hosted pool,
+  under =.#ci=, and "cannot go green by skipping them". Proposed: on a GARM
+  runner, all eleven arms (§11c, five; §11d, six) are measured and pass, and
+  the step is green.
+
+* Evidence
+
+  - The job log of run 50745117645, =debug-route= job, the step named above.
+    =gh api repos/metacraft-labs/blocktracer/actions/jobs/156589036090/logs=.
+  - The runner's Nix setup in the same log:
+    "setup-nix: this runner's Nix (/usr/local/bin/nix) is 2.34.8, the pinned
+    version". Nix was already on the image, so the install steps were skipped.
+  - =tools/chain/lib/sandbox.mjs=, =storeClosure=: the arms list each sandboxed
+    program's runtime closure with =nix-store --query --requisites=. They take
+    =nix-store= from =SUI_SANDBOX_NIX_STORE= or, when that is unset, the first
+    of =NIX_STORE_CANDIDATES= that exists:
+    =/nix/var/nix/profiles/default/bin/nix-store= (multi-user Nix), then
+    =/run/current-system/sw/bin/nix-store= (NixOS). =pinnedExecutable= refuses
+    an empty name as "nix-store is not named".
+  - Inferred, not measured on the runner: neither candidate path exists on the
+    GARM image, and the step does not set =SUI_SANDBOX_NIX_STORE=. Nix is
+    installed under =/usr/local/bin= there, so the lookup comes back empty. The
+    cause is how the runner's Nix store is set up, not the code under test.
+
+* Suggested direction
+
+  - Runner side (the fix this issue waits for): the GARM runner image provides
+    =nix-store= where a multi-user install puts it,
+    =/nix/var/nix/profiles/default/bin/nix-store=. It must be a Nix store file
+    or a root-owned file that only root can change, so =pinnedExecutable=
+    accepts it. Nothing in the repository changes. The trade-off is that the
+    step stays tied to the image's layout.
+  - Repository side (alternative): the step names the =nix-store= of the pinned
+    Nix through =SUI_SANDBOX_NIX_STORE=, for example from =.#ci=. The step then
+    no longer depends on where the image installs Nix. Its cost is a
+    workflow change, which needs its own review.
+
+  Acceptance: on a GARM runner, the =debug-route= step above is green, with
+  §11c's five arms and §11d's six measured (no =NOT MEASURED=) and passing.
+  That shows the sandboxes hold. Scheduled for the fourth promotion cut.
+
+* Related
+
+  - PR #163, where it was observed.
+  - This is the first issue filed in this repository, so =issues/= had no
+    archive to search. =git log --all -- issues/= is empty.
