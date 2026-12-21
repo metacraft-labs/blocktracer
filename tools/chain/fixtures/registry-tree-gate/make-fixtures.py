@@ -7,6 +7,7 @@ Each mirror is one chain laid out like the site (registry, current.json, a gener
 root, an epoch txstate file, trace-status and facts objects, trace directories). In
 `pass/` both ready traces sit at the registry-derived address; in `fail/` the second sits
 ONLY at a ctfs/v4 address. A third transaction's trace is absent, and is not counted.
+`escape-dotdot/` and `escape-absolute/` name a txstate path outside the tree.
 The container is `container.bin` (named by each manifest), not a recording.
 Deterministic: re-running it rewrites the same bytes.
 """
@@ -65,6 +66,23 @@ def mirror(name, second_schema):
         put(root, f'{d}/container.bin', b'fixture container bytes\n')
 
 
+def escaping(name, txstate_path):
+    """A tree whose generation root names a txstate path outside the tree."""
+    root = os.path.join(HERE, name)
+    shutil.rmtree(root, ignore_errors=True)
+    put(root, 'registry/chains.v1.json', {'version': 1, 'chains': {CHAIN: PIN}})
+    put(root, f'd/{CHAIN}/current.json', {'chain': CHAIN, 'generation': '1', 'traceSelectionVersion': '1'})
+    put(root, f'd/{CHAIN}/g/1/root.json', {'chain': CHAIN, 'generation': '1', 'traceSelectionVersion': '1',
+                                         'maps': {'txstate': [txstate_path]}})
+
+
 mirror('pass', 'ctfs/v6')
 mirror('fail', 'ctfs/v4')
-print('wrote', os.path.join(HERE, 'pass'), 'and', os.path.join(HERE, 'fail'))
+# `escape-dotdot` climbs to `outside/txstate/e1.json`, a real file beside it, so a gate that
+# followed the path would read it; `escape-absolute` names an absolute path.
+outside = os.path.join(HERE, 'outside')
+shutil.rmtree(outside, ignore_errors=True)
+put(outside, 'txstate/e1.json', {'chain': CHAIN, 'epoch': 1, 'states': {TXS[0]: {'canonical': True}}})
+escaping('escape-dotdot', '../outside/txstate/e1.json')
+escaping('escape-absolute', '/registry-tree-gate-fixture-absolute/txstate/e1.json')
+print('wrote the fixture mirrors under', HERE)

@@ -20,7 +20,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 GATE = os.path.join(HERE, 'registry-tree-gate.py')
 FIX = os.path.join(HERE, 'fixtures', 'registry-tree-gate')
-EXPECTED = 9
+EXPECTED = 17
 
 passed = failed = 0
 
@@ -84,6 +84,37 @@ try:
     code, text = run(mutant, '--origin', os.path.join(FIX, 'fail'))
     ok('mutation "registry check skipped": the fail/ mirror now PASSES, so this suite catches it (red)',
        code == 0 and 'GATE PASS' in text)
+
+    # --concurrency is 1..8: a higher value is a usage error, the cap itself is not.
+    code, text = run(GATE, '--origin', os.path.join(FIX, 'pass'), '--concurrency', '9')
+    ok('--concurrency 9 is refused (exit 2)', code == 2 and '--concurrency must be 1..8' in text)
+    code, _ = run(GATE, '--origin', os.path.join(FIX, 'pass'), '--concurrency', '8')
+    ok('CONTROL: --concurrency 8 runs (exit 0)', code == 0)
+
+    # Directory mode: a path the tree names outside itself is refused, by name.
+    code, text = run(GATE, '--origin', os.path.join(FIX, 'escape-dotdot'))
+    ok("a txstate path that climbs with '..' is refused (exit 2), naming it",
+       code == 2 and "'../outside/txstate/e1.json'" in text)
+    code, text = run(GATE, '--origin', os.path.join(FIX, 'escape-absolute'))
+    ok('an absolute txstate path is refused (exit 2), naming it',
+       code == 2 and "'/registry-tree-gate-fixture-absolute/txstate/e1.json'" in text)
+
+    # MUTANT: the outside-path check removed. The gate then reads outside/txstate/e1.json.
+    target = "    return os.path.isabs(rel) or rel.startswith('/') or '..' in rel.replace('\\\\', '/').split('/')\n"
+    ok('mutation "paths outside the tree followed": its target occurs once', src.count(target) == 1)
+    with open(mutant, 'w', encoding='utf-8') as f:
+        f.write(src.replace(target, '    return False\n'))
+    code, text = run(mutant, '--origin', os.path.join(FIX, 'escape-dotdot'))
+    ok('mutation "paths outside the tree followed": the escaping tree is read, not refused (red)',
+       code != 2 and 'gate-fixture' in text and 'ready=' in text)
+
+    # MUTANT: the concurrency bound removed.
+    target = "    if not 1 <= a.concurrency <= MAX_CONCURRENCY:\n"
+    ok('mutation "no concurrency bound": its target occurs once', src.count(target) == 1)
+    with open(mutant, 'w', encoding='utf-8') as f:
+        f.write(src.replace(target, '    if False:\n'))
+    code, _ = run(mutant, '--origin', os.path.join(FIX, 'pass'), '--concurrency', '9')
+    ok('mutation "no concurrency bound": --concurrency 9 is accepted (red)', code == 0)
 finally:
     shutil.rmtree(work, ignore_errors=True)
 

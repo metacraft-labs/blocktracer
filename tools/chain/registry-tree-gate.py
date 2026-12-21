@@ -19,9 +19,10 @@ Per chain it reports:
   missing      present under none of the derivations tried
   PASS         only if other_only == 0
 
-Exit codes: 0 every chain passes; 1 a chain fails; 2 usage, an unreadable registry, or a
-request that could not be answered after retries (a network failure is never a pass and
-never a fail of the tree).
+Exit codes: 0 every chain passes; 1 a chain fails; 2 usage (including --concurrency
+outside 1..8), an unreadable registry, a request that could not be answered after retries
+(a network failure is never a pass and never a fail of the tree), or, in directory mode,
+a path the registry or the tree names that is absolute or climbs with '..'.
 
 Derivations tried when the registry one misses: recorder (the entry's, the pin's) x
 traceSchema (the pin's, ctfs/v6, v5, v4, v3) x artifactSchemaVersion (1; 2 with the EMPTY
@@ -50,8 +51,15 @@ EMPTY_DECISION = 'sha256:' + hashlib.sha256(b'blocktracer/display-decision/v1\n'
 OTHER_SCHEMAS = ('ctfs/v6', 'ctfs/v5', 'ctfs/v4', 'ctfs/v3')
 
 
+MAX_CONCURRENCY = 8
+
+
 class Unanswered(Exception):
     """A request that no retry could answer: the gate cannot judge, so it exits 2."""
+
+
+class Refused(Exception):
+    """A path the tree names that the gate will not read (directory mode): exit 2."""
 
 
 def parse_args(argv):
@@ -65,6 +73,9 @@ def parse_args(argv):
         a = ap.parse_args(argv)
     except SystemExit as e:
         sys.exit(2 if e.code else 0)
+    if not 1 <= a.concurrency <= MAX_CONCURRENCY:
+        print(f'--concurrency must be 1..{MAX_CONCURRENCY}, got {a.concurrency}', file=sys.stderr)
+        sys.exit(2)
     if not (a.origin.startswith('https://') or os.path.isdir(a.origin)):
         print('--origin must be an https URL or a directory', file=sys.stderr)
         sys.exit(2)
@@ -78,11 +89,16 @@ class Origin:
     def __init__(self, origin, concurrency):
         self.origin = origin.rstrip('/')
         self.local = not origin.startswith('https://')
-        self.gate = threading.BoundedSemaphore(max(1, min(concurrency, 8)))
+        self.gate = threading.BoundedSemaphore(concurrency)
 
     def fetch(self, rel, method='GET'):
         """(found, body): found is False for an absent object; Unanswered otherwise."""
         if self.local:
+            # Every path here is built from what the registry and the tree name. In
+            # directory mode one that is absolute or climbs out would read a file that is
+            # not part of the tree, so it is refused by name rather than resolved.
+            if names_outside(rel):
+                raise Refused(f'the tree names {rel!r}, which is absolute or climbs with ..; not read')
             p = os.path.join(self.origin, rel)
             if not os.path.isfile(p):
                 return False, b''
@@ -106,6 +122,11 @@ class Origin:
                     last = str(e)
             time.sleep(0.5 * (attempt + 1))
         raise Unanswered(f'{self.origin}/{rel}: {last}')
+
+
+def names_outside(rel):
+    """Whether a tree-relative path is absolute or climbs out with '..' (either separator)."""
+    return os.path.isabs(rel) or rel.startswith('/') or '..' in rel.replace('\\', '/').split('/')
 
 
 def shard(enc, ident):
@@ -136,6 +157,8 @@ def main(argv):
 
     def read_json(rel):
         if a.mirror:
+            if names_outside(rel):
+                raise Refused(f'the tree names {rel!r}, which is absolute or climbs with ..; not read')
             p = os.path.join(a.mirror, rel)
             if os.path.isfile(p):
                 with open(p, encoding='utf-8') as f:
@@ -231,7 +254,7 @@ def main(argv):
                 out.append(('other', hit, tx) if hit else ('missing', None, tx))
             return out
 
-        with ThreadPoolExecutor(max_workers=max(1, a.concurrency)) as pool:
+        with ThreadPoolExecutor(max_workers=a.concurrency) as pool:
             for res in pool.map(one, txs):
                 for kind, variant, tx in res:
                     r['ready'] += 1
@@ -261,4 +284,7 @@ if __name__ == '__main__':
         sys.exit(main(sys.argv[1:]))
     except Unanswered as e:
         print(f'registry-tree-gate: a request went unanswered after retries: {e}', file=sys.stderr)
+        sys.exit(2)
+    except Refused as e:
+        print(f'registry-tree-gate: {e}', file=sys.stderr)
         sys.exit(2)
