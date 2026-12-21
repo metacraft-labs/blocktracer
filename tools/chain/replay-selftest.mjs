@@ -1527,6 +1527,15 @@ async function main() {
         && codeLines(`../../${p}`).some((l) => l.includes('commandRecomputerForTests')));
     ck('the direct command is named in code by its definition and the real check alone',
        JSON.stringify(named.sort()) === JSON.stringify(['tools/chain/lib/recompute-client.mjs', 'tools/chain/recompute-client-real.mjs']));
+    // THE RESOLVER reaches the recomputation only through the unit runner, and refuses half of
+    // the unit's two options.
+    const resolverSrc = codeLines('./resolve-frozen-artifacts.mjs').join('\n');
+    const half = spawnSync(process.execPath, [fileURLToPath(new URL('./resolve-frozen-artifacts.mjs', import.meta.url)),
+      '--recompute-unit', 'bt-recompute.service'], { encoding: 'utf8' });
+    ck('the resolver reaches the recomputation only through the unit runner, and --recompute-unit '
+       + 'without --recompute-dir is refused',
+       /unitRecomputer\(/.test(resolverSrc) && !/commandRecomputerForTests/.test(resolverSrc)
+       && half.status === 2 && /go together/.test(half.stderr));
     // MUTATIONS of the client, each a copy with one check removed: each must accept what the
     // real one refuses.
     const clientSrc = _rfs(new URL('./lib/recompute-client.mjs', import.meta.url), 'utf8');
@@ -1564,7 +1573,7 @@ async function main() {
        staleRead);
     await rm(udir, { recursive: true, force: true });
   }
-  expectCount(199);
+  expectCount(200);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

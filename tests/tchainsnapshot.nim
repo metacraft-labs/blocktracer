@@ -5879,6 +5879,39 @@ suite "a transaction whose executed classes are not pinned binds no class":
     # The old objects are still there, unreachable through the client.
     ck fileIn(served, oldTrace.positionsPath).len > 0
 
+  test "a recomputed class's classSource is republished verbatim, and only where there is one":
+    # The row has no record of its own; the sidecar's entry names its class from a query
+    # pinned to its block, and the class itself was recomputed from a pinned artifact.
+    let recomputed = %*{"kind": "recomputed", "classId": ShownClass, "artifact": "FeeJuice",
+      "artifactRelease": "example-contracts@1.0.0",
+      "install": {"storePath": "/nix/store/00000000000000000000000000000000-example-node-modules",
+                  "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}
+    let r = gateRun("eg-classsource", proc (d: string) =
+      withSidecar(proc (e: JsonNode) =
+        e["executedClassFrom"] = %"node-at-block"
+        e["classSource"] = recomputed)(d)
+      editRow(d, PositionedTx, proc (t: JsonNode) = t.delete("artifacts")))
+    defer: removeDir r.outDir
+    ck r.ok
+    let enc = parseChainIdentifierEncoding(
+      parseJson(readFile(r.outDir / "registry" / "chains.v1.json"))["chains"][ShownChain])
+    proc sourcesIn(n: JsonNode, acc: var seq[JsonNode]) =
+      case n.kind
+      of JObject:
+        for k, v in n:
+          if k == "classSource": acc.add v else: sourcesIn(v, acc)
+      of JArray:
+        for v in n: sourcesIn(v, acc)
+      else: discard
+    var found: seq[JsonNode]
+    sourcesIn(parseJson(readFile(r.outDir / txFactsPath(ShownChain, PositionedTx, enc))), found)
+    ck found.len == 1 and found[0] == recomputed
+    # Every other transaction object carries no such member.
+    ck "classSource" notin readFile(r.outDir / txFactsPath(ShownChain, SidecarOnlyTx, enc))
+    # A recomputed class binds like any other: the row is not withheld for it.
+    ck clientView(r.outDir, PositionedTx).v.sourceWithheld == ""
+    ck validateTree(r.outDir).len == 0
+
   test "assertion count":
     # Measured: every ck of the nine cases above, the template's included.
-    expectCount(108)
+    expectCount(113)

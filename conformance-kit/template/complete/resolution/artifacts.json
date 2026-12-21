@@ -30,6 +30,16 @@
           "contractClassId": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
           "corroboration": "single-distributor",
           "executedClassFrom": "node-at-block",
+          "classSource": {
+            "kind": "recomputed",
+            "classId": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+            "artifactRelease": "example-contracts@1.0.0",
+            "artifact": "Example",
+            "install": {
+              "storePath": "/nix/store/00000000000000000000000000000000-example-node-modules",
+              "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            }
+          },
           "pin": {}
         },
         {}

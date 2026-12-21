@@ -999,6 +999,13 @@ proc extendOverStatedRefusals*(w: CurationWindow; blockHeights: seq[int];
       "was refused with a stated reason, so each of those says why it has no " &
       "trace instead of being left out."
 
+proc objectAt(nodes: seq[JsonNode], i: int): JsonNode =
+  ## The `i`th of `nodes` when it is a JSON object, else JSON null: a per-entry record kept beside
+  ## a sidecar's entries (`classSource`), read back by the entry's position. A helper rather than
+  ## an index expression, so the member census reads no wildcard member here.
+  if i >= 0 and i < nodes.len and nodes[i] != nil and nodes[i].kind == JObject: nodes[i]
+  else: newJNull()
+
 proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   ## Read the snapshot and write the real chain's whole generation.
   let snapPath = cfg.snapshotDir / "snapshot.json"
@@ -1832,6 +1839,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   var postHoc = initTable[string, JsonNode]()
   var postHocPositions = initTable[string, JsonNode]()
   var postHocExecutedFrom = initTable[string, seq[PostHocClass]]()
+  # Each post-hoc entry's `classSource`, or nil: how a class the node no longer served was
+  # recomputed from a pinned artifact (Source-Resolution §4.4). Republished verbatim, per entry.
+  var postHocClassSource = initTable[string, seq[JsonNode]]()
   var postHocMeasuredAt = ""
   var postHocResolver = ""
   # ── AND ONLY FROM A RUNTIME THIS REPOSITORY NAMES (Source-Resolution §4.4) ──
@@ -1936,10 +1946,13 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         # Each entry's `executedClassFrom`, read HERE where the sidecar's entries are walked,
         # for the transaction's executed-class doubt (`source_display.executedClassDoubt`).
         var entries: seq[PostHocClass]
+        var classSources: seq[JsonNode]
         for a in arts:
           entries.add (address: a{"address"}.getStr, classId: a{"contractClassId"}.getStr,
                        source: a{"executedClassFrom"}.getStr)
+          classSources.add a{"classSource"}
         postHocExecutedFrom[h] = entries
+        postHocClassSource[h] = classSources
       # POSITIONS ARE SEPARATE FROM THE RESOLUTION AND ARRIVE SEPARATELY. A resolution can
       # succeed and position nothing (the artifact keys no pc this execution walked), and the
       # tool writes `positions: null` or an `unavailable` reason for that. Only a column set
@@ -3113,9 +3126,13 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     var artifactSummary = newJNull()
     if artifactsOf != nil:
       let isPostHoc = postHocArtifacts != nil
+      let classSources =
+        if isPostHoc: postHocClassSource.getOrDefault(txHash) else: @[]
       artifactSummary = newJArray()
+      var entryIndex = -1
       for a in artifactsOf:
-        artifactSummary.add %*{
+        inc entryIndex
+        let entry = %*{
           "address": orNull(a{"address"}),
           "contractClassId": orNull(a{"contractClassId"}),
           "resolved": a{"resolved"}.getBool,
@@ -3127,6 +3144,14 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           # immutable, so it must read the same whatever is later decided about the
           # class, and it stays byte-identical to what it was before the rule existed.
           "measuredPostHoc": %isPostHoc}
+        # A CLASS THE NODE NO LONGER SERVED, recomputed from a pinned artifact: the
+        # recomputation's own record (release, artifact, tarball hashes, the read-only
+        # install), verbatim. How the class was obtained is a fact of the resolution, not a
+        # display decision. The member is written only where there is one, so every other
+        # transaction object stays byte-identical to what it was.
+        let classSource = objectAt(classSources, entryIndex)
+        if classSource.kind == JObject: entry["classSource"] = classSource
+        artifactSummary.add entry
 
     # THE MEASUREMENT, AND IT DEFAULTS TO FALSE.
     #
