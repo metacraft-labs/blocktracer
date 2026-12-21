@@ -1527,6 +1527,9 @@ async function main() {
       const server = net.createServer({ allowHalfOpen: true }, (c) => {
         conns.add(c);
         c.on('close', () => conns.delete(c));
+        // A caller that refuses after connecting (the swapped inode) hangs up before the reply is
+        // written; that EPIPE is the caller's refusal, which the arm itself checks, not a failure.
+        c.on('error', () => {});
         const chunks = [];
         c.on('data', (d) => chunks.push(d));
         c.on('end', () => {
@@ -1659,8 +1662,12 @@ async function main() {
     // checked twice: on the REAL filesystem, where the defect is one among several (nothing here
     // is root's), and on a table where it is the ONLY defect, so a mutant without that one check
     // accepts the table.
+    // The user-owned directory: the selftest's own, or, run as root (whose directories the check
+    // trusts), one handed to an unprivileged uid, so the arm tests the same refusal either way.
     const me = process.getuid();
+    const stranger = me === 0 ? 65534 : me;
     const fsd = await mkdtemp(join(tmpdir(), 'recompute-path-'));
+    if (me === 0) { const { chown } = await import('node:fs/promises'); await chown(fsd, stranger, stranger); }
     await mkdir(join(fsd, 'gw')); await chmod(join(fsd, 'gw'), 0o770);
     await mkdir(join(fsd, 'd')); await chmod(join(fsd, 'd'), 0o755);
     const { symlink } = await import('node:fs/promises');
@@ -1676,7 +1683,7 @@ async function main() {
     await rm(fsd, { recursive: true, force: true });
     ck('the socket path is refused on the real filesystem for a directory a user owns, a '
        + 'group-writable directory, a symbolic link on the way, and a leaf that is not a socket',
-       realUser.includes(`${fsd} is owned by uid ${me}, not root`)
+       realUser.includes(`${fsd} is owned by uid ${stranger}, not root`)
        && realGw.includes(`${join(fsd, 'gw')} is group- or other-writable`)
        && realLink.includes(`${join(fsd, 'link')} is a symbolic link`)
        && realFile.includes(`${join(fsd, 'd', 'file.sock')} is not a socket`));
@@ -1721,7 +1728,13 @@ async function main() {
     } };
     const swapSrv = await standIn('good', out(good(A)));
     const { e: swapE } = await tryRun({ socketPath: swapSrv.path, ...swapped }, out({ executedClassId: A }));
+    // Run as root, the stand-ins' directory is handed to an unprivileged uid for this look, so the
+    // refusal is the same one a user's directory gets, whoever runs the selftest.
+    const { chown: chownTo } = await import('node:fs/promises');
+    const owner = process.getuid();
+    if (owner === 0) await chownTo(sdir, 65534, 65534);
     const { e: untrustedE } = await tryRun({ socketPath: swapSrv.path, trustedUid: 0, lstat: lstatSync }, out({ executedClassId: A }));
+    if (owner === 0) await chownTo(sdir, 0, 0);
     const sentBefore = seen.length;
     await swapSrv.close();
     ck('…the socket is looked at again once connected, and one that is not the inode checked is '
