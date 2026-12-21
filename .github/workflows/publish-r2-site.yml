@@ -100,7 +100,9 @@ jobs:
 
   check-edge:
     needs: guard
-    runs-on: ["self-hosted", "linux", "x64"]
+    # `ephemeral`: this job reads the Cloudflare credential, so it runs only on a GARM guest that
+    # exists for this one job, never on a persistent host that pull-request jobs also use.
+    runs-on: ["self-hosted", "linux", "x64", "ephemeral"]
     timeout-minutes: 15
     # Read-only, but it reads with the credential, so it names the Environment too (the header).
     environment:
@@ -161,7 +163,9 @@ jobs:
 
   publish:
     needs: check-edge
-    runs-on: ["self-hosted", "linux", "x64"]
+    # `ephemeral`: this job reads the Cloudflare credential, so it runs only on a GARM guest that
+    # exists for this one job, never on a persistent host that pull-request jobs also use.
+    runs-on: ["self-hosted", "linux", "x64", "ephemeral"]
     timeout-minutes: 300
     # ONE WRITER PER BUCKET, NEVER CANCELLED MID-PUBLISH. deploy.yml's own concurrency group is
     # per branch or PR; every pull request shares the preview bucket, so it is serialised here.

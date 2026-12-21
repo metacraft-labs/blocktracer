@@ -57,7 +57,9 @@ env:
 
 jobs:
   check-edge:
-    runs-on: ["self-hosted", "linux", "x64"]
+    # `ephemeral`: this job reads the Cloudflare credential, so it runs only on a GARM guest that
+    # exists for this one job, never on a persistent host that pull-request jobs also use.
+    runs-on: ["self-hosted", "linux", "x64", "ephemeral"]
     timeout-minutes: 15
     # The Cloudflare credential and R2_ENDPOINT are secrets of the `staging` Environment only,
     # which admits only the `staging` branch (declared in metacraft-labs/infra). A dispatch on
@@ -119,7 +121,9 @@ jobs:
 
   publish:
     needs: check-edge
-    runs-on: ["self-hosted", "linux", "x64"]
+    # `ephemeral`: this job reads the Cloudflare credential, so it runs only on a GARM guest that
+    # exists for this one job, never on a persistent host that pull-request jobs also use.
+    runs-on: ["self-hosted", "linux", "x64", "ephemeral"]
     timeout-minutes: 300
     environment:
       name: staging
