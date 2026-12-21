@@ -521,11 +521,18 @@ proc copyCapture(dest: string) =
     let name = path.extractFilename
     if kind == pcDir: copyDir(path, dest / name)
     elif kind == pcFile: copyFile(path, dest / name)
+  # THE CASES START FROM A CLASS WHOSE RECORDS STATE NO BINDING. The committed capture's
+  # FeeJuice records are bound (`tools/chain/bind-pinned-records.mjs`: the pinned
+  # release's binding and pin, and its debug information re-derived from the release),
+  # so the copy removes `binding` and `pin` from them, which is the capture as the runtime
+  # that recorded it wrote it; each case then states what it tests. The committed,
+  # bound capture is ingested as it is by its own case ("the committed capture, bound
+  # to the pinned release, is shown").
+  #
   # THE FeeJuice BUNDLE CARRIES ITS DEBUG INFORMATION, as a bundle the current runtime
   # writes does (aztec-avm-runtime `SourceBundle.debugSymbols` / `fileMap`), and every
-  # record states the digest the shared rule gives over it. The committed capture
-  # predates both: its 32 files are byte-identical to the release's file map, and its
-  # recorded digest was computed by an earlier rule. Restated here, once, so a case
+  # record states the digest the shared rule gives over it. Re-derived here from the
+  # release, independently of the tool that bound the committed records, so a case
   # that shows the class is about the rule it tests and not about the digest.
   const feeJuiceClass = "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4"
   for kind, sp in walkDir(dest / "sources"):
@@ -534,6 +541,8 @@ proc copyCapture(dest: string) =
     var touched = false
     for b in doc{"bundles"}.getElems:
       if b{"codeHash"}.getStr == feeJuiceClass:
+        for k in ["binding", "pin"]:
+          if b.hasKey(k): b.delete(k)
         b["debugSymbols"] = feeJuice53.debugSymbols.copy
         b["fileMap"] = feeJuice53.fileMap.copy
         b["debugDigest"] = %feeJuice53.debugDigest
@@ -545,6 +554,8 @@ proc copyCapture(dest: string) =
     if t{"artifacts"} == nil or t["artifacts"].kind != JArray: continue
     for a in t["artifacts"]:
       if a{"contractClassId"}.getStr == feeJuiceClass and a.hasKey("debugDigest"):
+        for k in ["binding", "pin"]:
+          if a.hasKey(k): a.delete(k)
         a["debugDigest"] = %feeJuice53.debugDigest
   writeFile(snapPath, pretty(snap, 1))
 
@@ -3233,10 +3244,25 @@ suite "source is shown only for a class whose records state a listed pinned rele
     expectShown(r, true)
     ck sourceFindings(r.outDir).len == 0
 
-  test "the committed capture, which states no binding, is shown at the bytecode level":
+  test "the capture as its runtime wrote it, which states no binding, is shown at the bytecode level":
     let r = ingestWith("asis", proc (d: string) = discard)
     defer: removeDir r.outDir
     expectShown(r, false)
+    ck sourceFindings(r.outDir).len == 0
+
+  test "the committed capture, bound to the pinned release, is shown":
+    # As committed, with no edit: `tools/chain/bind-pinned-records.mjs` stated the
+    # pinned binding and pin on its FeeJuice records, with the debug information
+    # re-derived from the release, so the class is admitted by the ordinary decision.
+    let inDir = tempOut("shown-in-committed")
+    var r = ShownRun(ok: true, outDir: tempOut("shown-out-committed"))
+    copyDir(framesCapture, inDir)
+    defer:
+      removeDir inDir
+      removeDir r.outDir
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: r.outDir,
+                                        snapshotDir: inDir, generation: "1", scope: isFull))
+    expectShown(r, true)
     ck sourceFindings(r.outDir).len == 0
 
   # THE CASES THAT MUST NOT BE SHOWN. Each states its records consistently on both
@@ -3277,8 +3303,9 @@ suite "source is shown only for a class whose records state a listed pinned rele
 
   test "assertion count":
     # `expectShown` is 9 assertions. 2 controls x (9 + the validator's 1), the
-    # committed capture's 9 + 1, and 12 withheld cases x 9.
-    expectCount(2 * 10 + 10 + 12 * 9)
+    # unbound capture's 9 + 1, the committed (bound) capture's 9 + 1, and 12 withheld
+    # cases x 9.
+    expectCount(2 * 10 + 10 + 10 + 12 * 9)
 
 # ───────────────────────────────────────────────────────────────────────────
 # A RESOLUTION MEASURED AFTERWARDS MAY FILL A MISSING BINDING, NEVER REPLACE ONE
@@ -5059,6 +5086,12 @@ proc boundCaptureAt(tag: string): string =
   copyCapture(result)
   bindPinned(result)
 
+proc unboundCaptureAt(tag: string): string =
+  ## The capture as its runtime wrote it, stating no binding (`copyCapture`): the
+  ## committed capture states one, so a run that must withhold the class ingests this.
+  result = tempOut(tag)
+  copyCapture(result)
+
 proc servedOver(base, delta, tag: string): string =
   ## The tree a reader is served after `delta` is published over `base`.
   result = tempOut(tag)
@@ -5145,8 +5178,10 @@ suite "a class a later run withholds is withdrawn from the served tree":
     discard ingestInto(bound, outDir, "", "1")
     ck servedShowsSource(outDir)
     let admitted = servedPointer(outDir)["sourceBundleId"].getStr
-    # The same capture as committed, which states no binding: the class is withheld.
-    discard ingestInto(framesCapture, outDir, "", "2")
+    # The same capture stating no binding: the class is withheld.
+    let unbound = unboundCaptureAt("wd-full-unbound")
+    defer: removeDir unbound
+    discard ingestInto(unbound, outDir, "", "2")
     expectWithdrawn(outDir, admitted)
 
   test "DELTA: a delta that withholds a class its base admits withdraws it":
@@ -5159,7 +5194,9 @@ suite "a class a later run withholds is withdrawn from the served tree":
       removeDir delta
     discard ingestInto(bound, base, "", "1")
     let admitted = servedPointer(base)["sourceBundleId"].getStr
-    discard ingestInto(framesCapture, delta, base, "2")
+    let unbound = unboundCaptureAt("wd-delta-unbound")
+    defer: removeDir unbound
+    discard ingestInto(unbound, delta, base, "2")
     # The delta itself carries the withdrawal: the base is not edited in place.
     ck servedPointer(base)["sourceBundleId"].getStr == admitted
     ck servedPointer(delta) == %*{"chain": ShownChain, "codeHash": ShownClass,
@@ -5357,7 +5394,10 @@ suite "a class withheld only in transactions without a trace is withdrawn too":
     defer:
       removeDir capture
       removeDir outDir
-    let unbound = shownEntryOf(parseJson(readFile(framesCapture / "snapshot.json")))
+    # The entry as the capture's runtime wrote it, with no binding.
+    let unboundDir = unboundCaptureAt("wu-mixed-unbound")
+    defer: removeDir unboundDir
+    let unbound = shownEntryOf(parseJson(readFile(unboundDir / "snapshot.json")))
     addToUntraced(capture, unbound)
     var said = ""
     try:

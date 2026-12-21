@@ -47,13 +47,34 @@
 //
 // Test files are not covered: they build or stub the binary on purpose.
 //
+// THE MISSING PUBLISHER, RUN. Each of the four drivers is run from a copy of `tools/chain`
+// under a temporary root that holds no in-repo build, with no `--publish-bin`. Each must
+// refuse at once: a non-zero exit, one line naming the missing path and `--publish-bin`, and
+// nothing written (not the state directory it was given). A given `--publish-bin` that does
+// not exist, or is not executable, is refused the same way. Controls: a run given an
+// existing executable `--publish-bin`, and an `ingest-range.mjs --no-publish` run, are not
+// refused for it.
+//
 // Mutants (in memory): a forbidden flag appended to an R2 workflow's invocation, that
 // workflow's build line removed, a new unclassified flag added to the CLI, a driver's
 // default put back to a PATH lookup, a direct `aws s3 cp site/ s3://…` step, and
-// publish-r2-site.yml renamed each turn the suite red. Offline, node only.
+// publish-r2-site.yml renamed each turn the suite red. A driver copy with its
+// `publishBinRefusal` check removed runs past the missing default, and the arm above
+// turns red for each of the four.
+//
+// THE LEDGER NEVER RECORDS '' FOR A MISSING BINARY. `binDigestFields` (lib/publish-bin.mjs)
+// records an unreadable binary as `{<name>Digest: null, <name>Missing: true}`, and an
+// existing one by its digest; `ingest-range.mjs` and `eth-ingest-range.mjs` record both
+// binaries through it and keep no digest helper of their own that answers ''. Mutants: the
+// helper answering '' for a missing file, and a driver given back its own swallowing
+// digest, each turn the suite red. Offline, node only: the runs name a loopback endpoint
+// that refuses connections and never reach a network.
 
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { binDigestFields } from './lib/publish-bin.mjs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -509,7 +530,107 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   ok(m7.findings.some((f) => f.startsWith(r2) && f.includes('writes to a bucket directly')) && m7.findings.some((f) => f.includes('is gone')),
     'MUTANT: a listed read turned into an object write is refused, and its stale listing is named');
 
+  // THE MISSING DEFAULT, RUN (see the header). A copy of tools/chain under a root with
+  // no `blocktracer-publish`, so `defaultPublishBin()` names a file that does not exist.
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'publish-bin-default-'));
+  try {
+    cpSync(HERE, join(root, 'tools', 'chain'), { recursive: true,
+      filter: (src) => !src.includes(`${HERE}/fixtures`) && !src.includes(`${HERE}/measurements`) });
+    const NOWHERE = 'http://127.0.0.1:9';
+    const runs = (st) => ({
+      'tools/chain/ingest-range.mjs': ['--url', NOWHERE, '--from', '1', '--to', '2', '--state', st],
+      'tools/chain/eth-ingest-range.mjs': ['--snapshot', join(root, 'no-snapshot'), '--state', st],
+      'tools/chain/follow-eth-chain.mjs': ['--url', NOWHERE, '--state', st, '--no-capture'],
+      'tools/chain/scanned-publish.mjs': ['--', '--tree', join(root, 'no-tree'), '--backend', 'local', '--dest', st],
+    });
+    const run = (rel, args) => spawnSync(process.execPath, [join(root, rel), ...args],
+      { encoding: 'utf8', timeout: 60_000, env: { ...process.env, XDG_CACHE_HOME: join(root, 'cache') } });
+    /** The refusal holds for `rel` (as it is now on disk under `root`). */
+    const refusesMissing = (rel) => {
+      const st = join(root, 'state', rel.replace(/\W/g, '_'));
+      const r = run(rel, runs(st)[rel]);
+      const lines = r.stderr.trim().split('\n');
+      return r.status === 2 && lines.length === 1 && lines[0].includes('--publish-bin')
+        && lines[0].includes(`no publisher at ${join(root, 'blocktracer-publish')}`) && !existsSync(st);
+    };
+    for (const d of DRIVERS) {
+      ok(refusesMissing(d), `${d}: the in-repo build missing and no --publish-bin => one-line refusal naming --publish-bin, nothing written`);
+    }
+    const stub = join(root, 'stub-publisher');
+    writeFileSync(stub, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const plain = join(root, 'plain-file');
+    writeFileSync(plain, 'not executable\n', { mode: 0o644 });
+    const ethWith = (bin, st) => run('tools/chain/eth-ingest-range.mjs', ['--snapshot', join(root, 'no-snapshot'),
+      '--state', join(root, st), '--publish-bin', bin]);
+    const refusedFor = (r, bin, st) => r.status === 2 && r.stderr.trim().split('\n').length === 1
+      && r.stderr.includes(`no publisher at ${bin}`) && r.stderr.includes('--publish-bin') && !existsSync(join(root, st));
+    ok(refusedFor(ethWith(join(root, 'nowhere'), 'g1'), join(root, 'nowhere'), 'g1')
+       && refusedFor(ethWith(plain, 'g2'), plain, 'g2'),
+    'a given --publish-bin that does not exist, or is not executable, is refused the same way');
+    const given = ethWith(stub, 'g3');
+    const unpub = run('tools/chain/ingest-range.mjs', ['--url', NOWHERE, '--state', join(root, 'u'), '--no-publish']);
+    ok(!/no publisher/.test(given.stderr) && /no snapshot/.test(given.stderr)
+       && !/no publisher/.test(unpub.stderr) && unpub.status !== 0,
+    'CONTROL: a run given an existing executable --publish-bin, and an ingest-range --no-publish run, are not refused for it');
+    // MUTANT: each driver with its publishBinRefusal check removed.
+    for (const d of DRIVERS) {
+      const p = join(root, d);
+      const orig = readFileSync(p, 'utf8');
+      const cut = orig.split('\n').filter((l) => !/publishBinRefusal\(/.test(l) && !/if \(noPublisher\)/.test(l)).join('\n');
+      assert.notEqual(cut, orig, `the mutation has a target in ${d}`);
+      writeFileSync(p, cut);
+      ok(!refusesMissing(d), `MUTANT: ${d} without its publishBinRefusal check runs past the missing default`);
+      writeFileSync(p, orig);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // THE LEDGER'S BINARY DIGESTS (see the header).
+  /** Findings: a code-version block that can record '' for a missing binary. */
+  const ledgerFindings = (rel, text) => {
+    const f = [];
+    if (/catch\s*\{\s*return\s*''\s*;?\s*\}/.test(text)) f.push(`${rel}: a digest helper answers '' when it cannot read`);
+    for (const b of ['ingestBin', 'publishBin']) {
+      if (!text.includes(`...binDigestFields('${b}', `)) f.push(`${rel}: ${b} is not recorded through binDigestFields`);
+    }
+    return f;
+  };
+  const LEDGER_DRIVERS = ['tools/chain/ingest-range.mjs', 'tools/chain/eth-ingest-range.mjs'];
+  ok(LEDGER_DRIVERS.every((d) => ledgerFindings(d, mjs[d]).length === 0),
+    'ingest-range.mjs and eth-ingest-range.mjs record both binaries through binDigestFields, with no digest that swallows a missing file',
+    LEDGER_DRIVERS.flatMap((d) => ledgerFindings(d, mjs[d])).join('\n'));
+  const bdir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'bin-digest-'));
+  try {
+    const present = join(bdir, 'present');
+    writeFileSync(present, 'bytes');
+    const gone = binDigestFields('publishBin', join(bdir, 'absent'));
+    const there = binDigestFields('publishBin', present);
+    ok(gone.publishBinDigest === null && gone.publishBinMissing === true
+       && /^[0-9a-f]{16}$/.test(there.publishBinDigest) && !('publishBinMissing' in there),
+    "a missing binary is recorded as {publishBinDigest: null, publishBinMissing: true}, never ''; an existing one by its digest");
+    // MUTANT: the helper answering '' for a missing file.
+    const libText = readFileSync(join(HERE, 'lib', 'publish-bin.mjs'), 'utf8');
+    const swallowed = libText.replace("return { [`${name}Digest`]: null, [`${name}Missing`]: true };", "return { [`${name}Digest`]: '' };");
+    assert.notEqual(swallowed, libText, 'the mutation has a target in lib/publish-bin.mjs');
+    const mutLib = join(HERE, 'lib', `.publish-bin-mutant-${process.pid}.mjs`);
+    writeFileSync(mutLib, swallowed);
+    try {
+      const m = await import(`${mutLib}?m`);
+      const g = m.binDigestFields('publishBin', join(bdir, 'absent'));
+      ok(!(g.publishBinDigest === null && g.publishBinMissing === true),
+        "MUTANT: the helper answering '' for a missing binary fails the ledger arm");
+    } finally { rmSync(mutLib, { force: true }); }
+    // MUTANT: each ledger driver given back its own swallowing digest.
+    for (const d of LEDGER_DRIVERS) {
+      const back = mjs[d].replace("...binDigestFields('publishBin', resolveBin(publishBin)),",
+        "publishBinDigest: (() => { try { return sha(readFileSync(resolveBin(publishBin))).slice(0, 16); } catch { return ''; } })(),");
+      assert.notEqual(back, mjs[d], `the mutation has a target in ${d}`);
+      ok(ledgerFindings(d, back).length > 0, `MUTANT: ${d} with a digest that swallows a missing publisher is refused`);
+    }
+  } finally { rmSync(bdir, { recursive: true, force: true }); }
+
   console.log(`\nassertion count: ${n}`);
-  assert.equal(n, 3 + 2 + 1 + Object.keys(FORBIDDEN).length + 2 + DRIVERS.length + 3);
+  assert.equal(n, 3 + 2 + 1 + Object.keys(FORBIDDEN).length + 2 + DRIVERS.length + 3 + DRIVERS.length * 2 + 2 + 3 + LEDGER_DRIVERS.length);
   console.log('PASS');
 }

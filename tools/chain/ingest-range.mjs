@@ -147,7 +147,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdir
          linkSync, copyFileSync } from 'node:fs';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { scannedPublishArgv } from './scanned-publish.mjs';
-import { defaultPublishBin } from './lib/publish-bin.mjs';
+import { binDigestFields, defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
   publishableProvenance } from './lib/node-trust.mjs';
@@ -412,6 +412,12 @@ if (registrySeed) {
   }
 }
 
+// THE PUBLISHER, after every argument has been read and checked (a bad argument, a missing
+// range and a re-decide left pending each keep their own answer) and before anything is
+// fetched, replayed or written: a missing or non-executable publisher is refused now, not
+// after the fetch, the replay and the ingest (lib/publish-bin.mjs).
+{ const why = publishBinRefusal(publishBin, { publishes: !noPublish }); if (why) die(why); }
+
 const say = (m) => { if (!jsonOnly) console.error(`ingest-range: ${m}`); };
 const padN = (n) => String(n).padStart(pad, '0');
 const rangeKey = `${padN(from)}-${padN(to)}`;
@@ -434,9 +440,6 @@ function codeVersion() {
     const r = spawnSync('git', a, { cwd: process.cwd(), encoding: 'utf8' });
     return r.status === 0 ? r.stdout.trim() : '';
   };
-  const digest = (p) => {
-    try { return sha(readFileSync(p)).slice(0, 16); } catch { return ''; }
-  };
   const resolveBin = (b) => {
     if (b.includes('/')) return resolve(b);
     const r = spawnSync('command', ['-v', b], { shell: true, encoding: 'utf8' });
@@ -445,8 +448,10 @@ function codeVersion() {
   return {
     commit: git(['rev-parse', 'HEAD']),
     dirty: git(['status', '--porcelain']).length > 0,
-    ingestBinDigest: digest(resolveBin(ingestBin)),
-    publishBinDigest: digest(resolveBin(publishBin)),
+    // A binary that cannot be read is recorded as absent (`null` and `…Missing: true`),
+    // never as the digest '' (lib/publish-bin.mjs `binDigestFields`).
+    ...binDigestFields('ingestBin', resolveBin(ingestBin)),
+    ...binDigestFields('publishBin', resolveBin(publishBin)),
   };
 }
 

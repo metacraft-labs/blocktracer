@@ -1800,16 +1800,24 @@ suite "9 — Starknet's stream is read: a pc on every step, the kind by name":
 #
 # The tree above is ingested from bound copies. This suite holds both directions of
 # that choice over the real ingest and the shipping `debugSessionFor`: the bound tree
-# renders source for its positioned recordings (POSITIVE), and the same captures as
-# committed render every one of those recordings at the instruction level, with the
-# listing and no source document (NEGATIVE).
+# renders source for its positioned recordings (POSITIVE), and the same captures with
+# their binding removed (`unbindCapture`: the captures as their runtime wrote them, before
+# `tools/chain/bind-pinned-records.mjs` bound the committed frames capture) render every
+# one of those recordings at the instruction level, with the listing and no source
+# document (NEGATIVE).
 suite "10 — source beside the listing only where the rule shows the class":
   asserted = 0
   let committedDir = getTempDir() / ("blocktracer-instr-committed-" & $getCurrentProcessId())
   removeDir(committedDir)
   createDir(committedDir)
   for d in captureDirs:
-    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: committedDir, snapshotDir: d))
+    let unbound = getTempDir() / ("blocktracer-instr-unbound-" & d.extractFilename & "-" &
+                                  $getCurrentProcessId())
+    removeDir unbound
+    copyDir(d, unbound)
+    unbindCapture(unbound)
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: committedDir, snapshotDir: unbound))
+    removeDir unbound
   let committed = newDataRoot(committedDir)
 
   test "POSITIVE: the bound tree renders source for its positioned recordings":
@@ -1817,7 +1825,7 @@ suite "10 — source beside the listing only where the rule shows the class":
     for s in positionedSubjects:
       ck debugSessionFor(root, s.chain, s.tx).editor.availability == srcSourceLevel
 
-  test "NEGATIVE: the same recordings, as committed, are at the instruction level":
+  test "NEGATIVE: the same recordings, stating no binding, are at the instruction level":
     for s in positionedSubjects:
       let e = debugSessionFor(committed, s.chain, s.tx).editor
       ck e.availability != srcSourceLevel

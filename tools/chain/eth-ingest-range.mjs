@@ -200,7 +200,7 @@ import { spawnSync } from 'node:child_process';
 import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
 import { scannedPublishArgv } from './scanned-publish.mjs';
-import { defaultPublishBin } from './lib/publish-bin.mjs';
+import { binDigestFields, defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
 
 const HERE = 'tools/chain/eth-ingest-range.mjs';
 
@@ -315,6 +315,11 @@ export function main() {
       + `end this tool would have to invent, which is the opposite of checking a claim.`);
   }
 
+  // THE PUBLISHER, after the arguments are checked and before anything runs: a missing or
+  // non-executable publisher is refused now (lib/publish-bin.mjs).
+  const noPublisher = publishBinRefusal(publishBin, { publishes: !noPublish });
+  if (noPublisher) throw refuse(ConfigRefusal, noPublisher);
+
   const say = (m) => { if (!jsonOnly) console.error(`eth-ingest-range: ${m}`); };
   const padN = (n) => String(n).padStart(pad, '0');
 
@@ -398,9 +403,6 @@ export function main() {
       const r = spawnSync('git', a, { cwd: process.cwd(), encoding: 'utf8' });
       return r.status === 0 ? r.stdout.trim() : '';
     };
-    const digest = (p) => {
-      try { return sha(readFileSync(p)).slice(0, 16); } catch { return ''; }
-    };
     const resolveBin = (b) => {
       if (b.includes('/')) return resolve(b);
       const r = spawnSync('command', ['-v', b], { shell: true, encoding: 'utf8' });
@@ -409,8 +411,10 @@ export function main() {
     return {
       commit: git(['rev-parse', 'HEAD']),
       dirty: git(['status', '--porcelain']).length > 0,
-      ingestBinDigest: digest(resolveBin(ingestBin)),
-      publishBinDigest: digest(resolveBin(publishBin)),
+      // A binary that cannot be read is recorded as absent (`null` and `…Missing: true`),
+      // never as the digest '' (lib/publish-bin.mjs `binDigestFields`).
+      ...binDigestFields('ingestBin', resolveBin(ingestBin)),
+      ...binDigestFields('publishBin', resolveBin(publishBin)),
       snapshotDigest: sha(readFileSync(snapshotPath)).slice(0, 16),
       recorderCommit: snap.provenance?.runtimeCommit ?? '',
     };

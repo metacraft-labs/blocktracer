@@ -1367,7 +1367,11 @@
           # a NAMED refusal there and never a silent identity pass, so without
           # it this derivation fails loudly rather than publishing raw bytes
           # with no `Content-Encoding`.
-          nativeBuildInputs = [ pkgs.nim pkgs.bash pkgs.brotli ];
+          #
+          # `followerNodejs` BECAUSE THE INGEST RECOMPUTES DEBUG DIGESTS. `static_export.nim` gives
+          # its ingest `tools/chain/debug-digest.mjs`, run under `node`, as a production
+          # ingest does (SEC-962); without node every source bundle is withheld.
+          nativeBuildInputs = [ pkgs.nim pkgs.bash pkgs.brotli followerNodejs ];
           # The pinned trace-format library on the Nim path of the static export, which
           # compiles the ingest, as `site-publisher` has it (SEC-962).
           buildInputs = [ pkgs.zstd ];

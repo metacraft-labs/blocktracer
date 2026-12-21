@@ -584,6 +584,21 @@ sec962-selftest:
     node tools/chain/publish-invocations-selftest.mjs
     node tools/chain/chain-data-host-selftest.mjs
     node tools/chain/synthetic-sidecar-production-selftest.mjs
+    node tools/chain/bind-pinned-records-selftest.mjs
+    node tools/chain/transcript-endpoint-selftest.mjs
+
+# Re-resolve the committed Aztec captures' contract classes against the node's own
+# committed answers (fixtures/chain-inputs/aztec/<rollup>/), served on loopback inside a
+# network namespace with no route out, by the pinned capture runtime (`.#chain-runtime`)
+# with the pinned release set it is packaged with (SEC-962). `just resolve-from-transcripts
+# --json` reports; add `--write` to write the captures' `artifact-resolution.json` sidecars.
+resolve-from-transcripts *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runtime="$(nix build --no-link --print-out-paths .#chain-runtime)"
+    AZTEC_PINNED_RELEASE_FETCHES="$(nix eval --raw .#chain-runtime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES)"
+    export AZTEC_PINNED_RELEASE_FETCHES
+    tools/chain/resolve-from-transcripts.sh "$runtime" {{ARGS}}
 
 # The publisher's container scan over a whole built site (SEC-962): every container, trace
 # directory and facts object of TREE, with an empty store, as a whole-site deploy serves it.
