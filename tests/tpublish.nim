@@ -2314,7 +2314,9 @@ suite "SEC-962 — the container scan runs once per run, before anything is writ
     o.containerScanner = recording
     discard publisher.publishTree(newLocalObjectStore(storeDir), firstNoPtr, o)
     check calls == 1
-    let sameKeys = asked.sorted == allCt      # a bool, so a failure does not print the lists
+    # Every key the run serves; its containers are every container of the tree.
+    let sameKeys = asked.filterIt(it.endsWith(".ct")).sorted == allCt and
+      asked.anyIt(it.startsWith("t/") and it.endsWith("/manifest.json"))
     check sameKeys
     let untouched = storeAtCall == before
     check untouched

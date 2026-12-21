@@ -970,6 +970,7 @@ const passes = async (what, build, check = () => true) => {
 };
 const excusedOf = (r) => Number((/(\d+) upstream path finding\(s\) excused/.exec(r.text) ?? [0, -1])[1]);
 const HS = 'src/blocktracer_served_trees.nim';
+const STR = 'src/blocktracer/verify/served_trace_rules.nim';
 const CS = 'src/blocktracer/verify/container_scan.nim';
 const UP = 'src/blocktracer/verify/upstream_paths.nim';
 
@@ -1420,17 +1421,17 @@ for (const [what, replay, art] of [
 const W_ALL = W_ARMS.map((a) => a.name);
 const W_MUTANTS = [
   { name: 'the withheld-execution check removed', edits: [[HS, '  executedClassFindings()\n', '  discard\n']], arms: W_ALL },
-  { name: 'agreement rule removed', edits: [[HS, '      if not withheld:\n        fail("executed-class"', '      if false:\n        fail("executed-class"']],
+  { name: 'agreement rule removed', edits: [[STR, '  if not w.withheld:\n    result.add (factsRel, "native.replay.artifacts[', '  if false:\n    result.add (factsRel, "native.replay.artifacts[']],
     arms: ['a bindingRefusal without sourceWithheld'] },
   { name: 'the withheld trace\'s own container and sidecars not judged',
     edits: [[HS, '            judgeContainer(named, c{"encoding"}.getStr(""))', '            discard'],
-      [HS, '        for side in ["calltrace.json", "instructions.json"]:', '        for side in newSeq[string]():']],
+      [STR, '  for side in ["calltrace.json", "instructions.json"]:', '  for side in newSeq[string]():']],
     arms: W_ARMS.filter((a) => /trace's container carries|call-trace|call trace|instruction listing/.test(a.name)).map((a) => a.name) },
   { name: 'the tx compared as spelled',
     edits: [[HS, 'tracesOf.mgetOrPut(chain & "\\0" & (if k.ok: k.key else: m{"tx"}.getStr), @[])', 'tracesOf.mgetOrPut(chain & "\\0" & m{"tx"}.getStr, @[])']],
     arms: ['a trace manifest spelling the tx in upper case'] },
   { name: 'the withheld facts\' sources not judged',
-    edits: [[HS, '          if n > 0:\n            fail("executed-class", chain, rel, "names "', '          if false:\n            fail("executed-class", chain, rel, "names "']],
+    edits: [[STR, '      if n > 0:\n        result.add (factsRel, "names "', '      if false:\n        result.add (factsRel, "names "']],
     arms: ['the withheld facts name a relative source path'] },
   { name: 'only the named container judged',
     edits: [[HS, '        for crel in containersOfDir.getOrDefault(dir):', '        for crel in newSeq[string]():']],
@@ -1742,7 +1743,7 @@ console.log('the publisher scans the containers it serves in process, with no ve
     return bin;
   };
   const skipped = mutantPublisher('scan skipped', 'src/blocktracer/publish/publisher.nim',
-    '    result.findings.add opts.containerScanner(store, treeDir, containers)\n', '    discard\n');
+    '    result.findings.add opts.containerScanner(store, treeDir, served)\n', '    discard\n');
   const leak = rebuild(withDebug());
   const m1 = bare(leak, skipped);
   ok(m1.status === 0 && servedGen(leak.live) === '2',
@@ -1861,6 +1862,100 @@ console.log('the publisher scans the containers it serves in process, with no ve
     const mr = bare(md, ignores);
     ok(mr.status === 0 && servedGen(md.live) === '2',
       'MUTANT (the served txstate not consulted): the doubted transaction\'s debug data is published (the arm goes red)');
+  }
+
+  // ── THE OBJECTS BESIDE A WITHHELD TRANSACTION'S CONTAINER (Source-Resolution §4.4):
+  // the publisher's own scan judges every trace directory it writes into with the
+  // served-tree check's rules (`verify/served_trace_rules`), so a position stream, a call
+  // frame from debug information, a recommended bundle or a source-level claim served
+  // for a withheld transaction refuses the publish, as it fails the check. The container
+  // in each arm carries no debug data, so the object beside it is the only finding.
+  {
+    const FRAME = { name: 'Foo::bar', depth: 1, step: 0, path: '/contracts/foo/src/main.nr', line: 5, args: [] };
+    const withObjects = (b2d, { files = {}, sourceBundles = {}, manifest = {}, facts = null } = {}) => scenario((t) => {
+      generation(t.live, '1');
+      // Facts that refuse the class's binding go with its withdrawal (a pointer naming a
+      // bundle for a refused class is its own finding); otherwise the class is admitted.
+      if (facts) { put(t.live, `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`, facts); withdraw(t.live); } else {
+        txObject(t.live);
+        admit(t.live);
+      }
+      generation(t.site, '2', { withheld: b2d });
+      trace(t.site, bytecodeOnly, { sourceBundles, files });
+      const m = JSON.parse(readFileSync(join(t.site, TRACE, 'manifest.json'), 'utf8'));
+      put(t.site, `${TRACE}/manifest.json`, { ...m, ...manifest });
+    });
+    const B2D_ARMS = [
+      ['a position stream', { files: { 'positions.json': { positioned: 1, paths: ['/contracts/foo/src/main.nr'] } } },
+        'a position stream is published beside its container'],
+      ['a call frame from debug information', { files: { 'calltrace.json': { frame: [FRAME] } } },
+        'call frame(s) carry debug information'],
+      ['a recommended source bundle', { sourceBundles: { [CLS]: 'sha1:0123456789abcdef0123456789abcdef01234567' } },
+        'this manifest recommends 1 source bundle(s)'],
+      ['a source-level claim', { manifest: { execution: { sourceLevel: true } } }, 'this manifest claims sourceLevel'],
+    ];
+    for (const [what, over, needle] of B2D_ARMS) {
+      const t = withObjects('executed-class-unpinned', over);
+      const chk = await run(t);
+      const r = bare(t);
+      ok(failsWith(chk, '[withheld-trace]') && chk.text.includes(needle) && r.status !== 0
+         && r.stderr.includes('[withheld-trace]') && r.stderr.includes(needle) && servedGen(t.live) === '1',
+        `${what} served for a transaction the served txstate withholds: the check fails it and the publisher refuses it`,
+        `${chk.text}\n${r.stderr}`);
+    }
+    const ctl = withObjects('executed-class-unpinned');
+    const ctlR = bare(ctl);
+    ok(ctlR.status === 0 && servedGen(ctl.live) === '2',
+      'CONTROL: the withheld transaction with nothing beside its container but its manifest: the chain switches', ctlR.stderr);
+    const wFactsOf = (replay) => ({ chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }],
+      native: { replay: { sourceWithheld: 'executed-class-unpinned',
+        artifacts: [{ address: A, contractClassId: CLS, bindingRefusal: 'executed-class-unpinned' }], ...replay } } });
+    const EC_ARMS = [
+      ['a position stream that positions something', { files: { 'positions.json': { positioned: 2, paths: ['/x.nr'] } } },
+        'serves source positions for a transaction whose facts withhold source'],
+      ['a call frame with a source-level name', { files: { 'calltrace.json': { frame: [FRAME] } } },
+        'frame(s) with a source-level function name'],
+      ['the facts claiming source level', { facts: wFactsOf({ sourceLevel: true }) },
+        'claims native.replay.sourceLevel while native.replay.sourceWithheld is set'],
+    ];
+    for (const [what, over, needle] of EC_ARMS) {
+      const t = withObjects(null, { facts: wFactsOf({}), ...over });
+      const chk = await run(t);
+      const r = bare(t);
+      ok(failsWith(chk, '[executed-class]') && chk.text.includes(needle) && r.status !== 0
+         && r.stderr.includes('[executed-class]') && r.stderr.includes(needle) && servedGen(t.live) === '1',
+        `${what}, for a transaction whose facts withhold source: the check fails it and the publisher refuses it`,
+        `${chk.text}\n${r.stderr}`);
+    }
+    const ecCtl = withObjects(null, { facts: wFactsOf({}) });
+    const ecR = bare(ecCtl);
+    ok(ecR.status === 0 && servedGen(ecCtl.live) === '2',
+      'CONTROL: the transaction whose facts withhold source, serving none: the chain switches', ecR.stderr);
+    // Mutants: the publisher's trace-directory pass removed, and each shared rule disabled.
+    const MUTANTS = [
+      ['the trace-directory pass removed', 'src/blocktracer/verify/publish_scan.nim',
+        '  for d, bySide in dirs:\n', '  for d, bySide in initOrderedTable[string, bool]():\n', B2D_ARMS[0], 'executed-class-unpinned'],
+      ['the position-stream rule disabled', STR, '  if read(dir & "/positions.json").present:\n', '  if false:\n',
+        B2D_ARMS[0], 'executed-class-unpinned'],
+      ['the debug-frame rule disabled', STR,
+        '      if f.kind == JObject and frameFromDebug(f{"name"}, f{"path"}, f{"line"}, f{"args"}):\n', '      if false:\n',
+        B2D_ARMS[1], 'executed-class-unpinned'],
+      ['the recommended-bundle rule disabled', STR,
+        '  if sb != nil and sb.kind == JObject and sb.len > 0:\n    result.add (dir & "/manifest.json", why & " and this manifest recommends "',
+        '  if false:\n    result.add (dir & "/manifest.json", why & " and this manifest recommends "', B2D_ARMS[2], 'executed-class-unpinned'],
+      ['the source-level-claim rule disabled', STR,
+        '  if manifest != nil and manifest.kind == JObject and manifest{"execution"}{"sourceLevel"}.getBool:\n',
+        '  if false:\n', B2D_ARMS[3], 'executed-class-unpinned'],
+      ['the executed-class positions rule disabled', STR, '    if not none: result.add (posRel,',
+        '    if false: result.add (posRel,', EC_ARMS[0], null],
+    ];
+    for (const [name, file, from, to, [what, over], b2d] of MUTANTS) {
+      const bin = mutantPublisher(name, file, from, to);
+      const t = withObjects(b2d, b2d ? over : { facts: wFactsOf({}), ...over });
+      const r = bare(t, bin);
+      ok(r.status === 0 && servedGen(t.live) === '2',
+        `MUTANT (${name}): ${what} is published (the arm goes red)`, r.stderr);
+    }
   }
 }
 
@@ -2033,6 +2128,9 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // and --backend s3's zero writes on a failing scan with its control and mutant.
   + 10
   // A transaction the served generation withholds: five arms and a mutant.
-  + 6);
+  + 6
+  // The objects beside a withheld transaction's container: four arms and a control per
+  // withholding rule (one rule has three), and six mutants.
+  + 5 + 4 + 6);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

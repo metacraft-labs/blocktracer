@@ -34,13 +34,13 @@
 ## The patterns and the allow-list are the committed files unless the publish names
 ## others; a file that cannot be read or parsed refuses every switch.
 
-import std/[algorithm, json, os, sets, strutils, tables]
+import std/[algorithm, json, os, sequtils, sets, strutils, tables]
 import results
 
 import ../chain/[source_display, display_decision]
 import ../contract/[identifier_encoding, shards]
 import ../publish/[objectstore, publisher]
-import ./[container_scan, private_paths, upstream_paths]
+import ./[container_scan, private_paths, served_trace_rules, upstream_paths]
 
 const committedPatterns = staticRead("../../../tools/chain/private-path-patterns.json")
 const committedAllowlist = staticRead("../../../tools/chain/private-path-allowlist.json")
@@ -100,10 +100,6 @@ proc bundleReferences(v: ServedView, chain, cls: string): ValueReferences =
   result.paths.sort()
   result.sourceLines.sort()
 
-proc isSet(n: JsonNode): bool =
-  n != nil and n.kind != JNull and not (n.kind == JBool and not n.getBool) and
-    not (n.kind == JString and n.getStr.len == 0)
-
 type
   PublishScanInputs* = object
     ## The private-path patterns and upstream allow-list a publish scans under.
@@ -124,11 +120,13 @@ proc publishScanInputs*(patternsPath = "", allowlistPath = ""): PublishScanInput
   elif aWhy.len > 0: result.why = "the upstream allow-list cannot be used: " & aWhy
 
 proc servedContainerFindings*(store: ObjectStore, treeDir: string,
-                              containerKeys: seq[string],
+                              servedKeys: seq[string],
                               inputs: PublishScanInputs): seq[string] =
-  ## Every finding of the in-process scan (see the module comment) over the containers
-  ## `containerKeys` of `treeDir`, which a publish into `store` serves. `[]` passes.
+  ## Every finding of the in-process scan (see the module comment) over the keys
+  ## `servedKeys` of `treeDir` that a publish into `store` serves: each container among
+  ## them, and each trace directory they write into. `[]` passes.
   if inputs.why.len > 0: return @[inputs.why]
+  let containerKeys = servedKeys.filterIt(it.endsWith(".ct"))
   let v = ServedView(tree: treeDir, store: store)
   let read = v.reader
   let regRel = treeRegistryRel(treeDir)
@@ -265,27 +263,97 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
           (if whyNot.len > 0: "; the allow-listed upstream path is not excused here: " & whyNot
            else: ""))
     # A transaction whose facts withhold its source shows none in its container.
-    let replay = facts{"native"}{"replay"}
-    if replay != nil and replay.kind == JObject:
-      var refused = false
-      let arts = replay{"artifacts"}
-      if arts != nil and arts.kind == JArray:
-        for a in arts.getElems:
-          if a.kind == JObject and isSet(a{"bindingRefusal"}): refused = true
-      if isSet(replay{"sourceWithheld"}) or refused:
-        let own = recorderOwnPath(recorderId, tx)
-        var paths, funcs = 0
-        for p in cf.paths:
-          if own.len == 0 or p.toLowerAscii != own: inc paths
-        for n in cf.functions:
-          if not isRecorderFrameName(n): inc funcs
-        if paths > 0 or funcs > 0 or cf.sourceViewTexts.len > 0:
-          fail(crel, "[executed-class] its transaction's facts withhold its source, and it " &
-            "carries " & $paths & " source path(s), " & $funcs & " source-level function " &
-            "name(s) and " & $cf.sourceViewTexts.len & " source view(s)")
+    if factsWithholding(facts).withholds:
+      let own = recorderOwnPath(recorderId, tx)
+      var paths, funcs = 0
+      for p in cf.paths:
+        if own.len == 0 or p.toLowerAscii != own: inc paths
+      for n in cf.functions:
+        if not isRecorderFrameName(n): inc funcs
+      if paths > 0 or funcs > 0 or cf.sourceViewTexts.len > 0:
+        fail(crel, "[executed-class] its transaction's facts withhold its source, and it " &
+          "carries " & $paths & " source path(s), " & $funcs & " source-level function " &
+          "name(s) and " & $cf.sourceViewTexts.len & " source view(s)")
+
+  # ── THE OBJECTS BESIDE THE CONTAINERS, for a withheld transaction ─────────────────
+  #
+  # Every trace directory the run writes into (it serves a manifest, a position stream, a
+  # call trace, an instruction listing or a container there) is judged with the
+  # served-tree check's own rules (`verify/served_trace_rules`), over the origin as this
+  # publish leaves it: where the generation the chain will serve withholds the
+  # transaction (`txWithheldTraceFindings`), and where its served facts do
+  # (`executedClassFactsFindings`, `executedClassTraceFindings`,
+  # `executedClassPointerFindings`). A directory whose manifest, chain, tx or facts
+  # cannot be read is refused, since what it may serve cannot be judged; one reached
+  # only through a container is the container pass's finding above.
+  let served: ServedObjectRead = proc (rel: string): tuple[present: bool, node: JsonNode] =
+    let (found, data, why) = v.fetchRel(rel)
+    if not found: return (false, nil)
+    if why.len > 0: return (true, nil)
+    try: (true, parseJson(data)) except CatchableError: (true, nil)
+  const SideFiles = ["manifest.json", "positions.json", "calltrace.json", "instructions.json"]
+  var dirs = initOrderedTable[string, bool]()   # dir -> reached through a side file
+  for k in servedKeys:
+    if not k.startsWith("t/"): continue
+    let d = k.parentDir
+    if k.extractFilename in SideFiles: dirs[d] = true
+    elif k.endsWith(".ct") and d notin dirs: dirs[d] = false
+  var seen = initHashSet[string]()
+  template finding(obj, what: string) =
+    let line = obj & ": " & what
+    if line notin seen:
+      seen.incl line
+      result.add line
+  for d, bySide in dirs:
+    let m = v.jsonAt(d / "manifest.json")
+    if m == nil or m.kind != JObject:
+      if bySide:
+        finding(d / "manifest.json", "[trace] cannot be read, so what its trace directory " &
+          "serves cannot be judged")
+      continue
+    let chain = m{"chain"}.getStr
+    let tx = m{"tx"}.getStr
+    let row = rowOf(chain)
+    if chain.len == 0 or tx.len == 0 or row == nil:
+      if bySide:
+        finding(d / "manifest.json", "[trace] states no chain and tx of a chain the tree's " &
+          "registry lists, so what its trace directory serves cannot be judged")
+      continue
+    var enc: ChainIdentifierEncoding
+    var factsRel = ""
+    try:
+      enc = parseChainIdentifierEncoding(row)
+      let refusal = identifierKeyRefusal(enc, KindTransaction, tx)
+      if refusal.len > 0: raise newException(ValueError, refusal)
+      factsRel = txFactsPath(chain, tx, enc)
+    except CatchableError as e:
+      if bySide:
+        finding(d / "manifest.json", "[trace] its transaction cannot be keyed (" & e.msg &
+          "), so what its trace directory serves cannot be judged")
+      continue
+    let facts = v.jsonAt(factsRel)
+    if facts == nil or facts.kind != JObject:
+      if bySide:
+        finding(d / "manifest.json", "[trace] its transaction object " & factsRel &
+          " cannot be read, so what its trace directory serves cannot be judged")
+      continue
+    if chainJudgedBySourceDisplay(treeDir, chain):
+      let withheld = servedSourceWithheld(read, chain, tx, facts{"order"}{"height"}.getInt(-1), enc)
+      if withheld.len > 0:
+        for x in txWithheldTraceFindings(d, m, served, txWithheldReason(tx, withheld)):
+          finding(x.obj, "[withheld-trace] " & x.what)
+    let w = factsWithholding(facts)
+    if w.withholds:
+      for x in executedClassFactsFindings(factsRel, facts, w):
+        finding(x.obj, "[executed-class] " & x.what)
+      let own = recorderOwnPath(row{"recorder"}{"id"}.getStr, tx)
+      for x in executedClassTraceFindings(chain, d, m, own, served, factsRel, w):
+        finding(x.obj, "[executed-class] " & x.what)
+      for x in executedClassPointerFindings(chain, factsRel, facts, w, served):
+        finding(x.obj, "[executed-class] " & x.what)
 
 proc publishContainerScanner*(inputs: PublishScanInputs): ContainerScanner =
   ## The scanner `blocktracer-publish` hands `publisher.publishChain`
   ## (`PublishOptions.containerScanner`).
-  result = proc (store: ObjectStore, treeDir: string, containerKeys: seq[string]): seq[string] =
-    servedContainerFindings(store, treeDir, containerKeys, inputs)
+  result = proc (store: ObjectStore, treeDir: string, servedKeys: seq[string]): seq[string] =
+    servedContainerFindings(store, treeDir, servedKeys, inputs)

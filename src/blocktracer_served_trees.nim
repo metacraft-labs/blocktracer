@@ -102,7 +102,7 @@ import results
 import blocktracer/chain/[source_display, display_decision]
 import blocktracer/contract/[sha256, identifier_encoding, shards, container_encoding]
 import blocktracer/publish/[objectstore, publisher, encoding]
-import blocktracer/verify/[container_scan, private_paths, upstream_paths]
+import blocktracer/verify/[container_scan, private_paths, upstream_paths, served_trace_rules]
 
 const ServedTreesVersion* = "served-trees/8"
   ## /8: above both lines it joins, so no verdict cached by either is reused: the
@@ -283,6 +283,11 @@ proc main(): int =
     "+allow:" & allow.digest[0 ..< 16]
   let roots = @[site, live]
   let read = fileReader(roots)
+  let servedObject: ServedObjectRead = proc (rel: string): tuple[present: bool, node: JsonNode] =
+    ## An object as the origin serves it once the upload lands: the site's, else the live copy's.
+    for r in roots:
+      if fileExists(r / rel): return (true, readJsonAt([r], rel))
+    (false, nil)
   var findings: seq[Finding]
   proc fail(check, chain, obj, what: string) =
     findings.add Finding(check: check, chain: chain, obj: obj, what: what)
@@ -617,30 +622,8 @@ proc main(): int =
       # no recommended bundle, no source-level claim, no position stream, and no call
       # frame carrying a name, path, line or arguments from debug information.
       if txWithheld.len > 0:
-        let why = "transaction " & tx & " is withheld by the generation the chain " &
-          "will serve (" & txWithheld & ")"
-        let sb = m{"sourceBundles"}
-        if sb != nil and sb.kind == JObject and sb.len > 0:
-          fail("withheld-trace", chain, d / "manifest.json", why &
-            " and this manifest recommends " & $sb.len & " source bundle(s)")
-        if m{"execution"}{"sourceLevel"}.getBool:
-          fail("withheld-trace", chain, d / "manifest.json", why &
-            " and this manifest claims sourceLevel")
-        for r in roots:
-          if fileExists(r / d / "positions.json"):
-            fail("withheld-trace", chain, d / "positions.json", why &
-              " and a position stream is published beside its container")
-            break
-        let cf = readJsonAt(roots, d / "calltrace.json")
-        let frames = (if cf != nil and cf.kind == JObject: cf{"frame"} else: nil)
-        if frames != nil and frames.kind == JArray:
-          var fromDebug = 0
-          for f in frames:
-            if f.kind == JObject and frameFromDebug(f{"name"}, f{"path"}, f{"line"}, f{"args"}):
-              inc fromDebug
-          if fromDebug > 0:
-            fail("withheld-trace", chain, d / "calltrace.json", why & " and " &
-              $fromDebug & " call frame(s) carry debug information")
+        for x in txWithheldTraceFindings(d, m, servedObject, txWithheldReason(tx, txWithheld)):
+          fail("withheld-trace", chain, x.obj, x.what)
       if decisionError.len > 0 or decision.error.len > 0:
         fail("container", chain, crel, "the current decision of chain '" & chain &
           "' for its classes cannot be formed: " &
@@ -972,39 +955,6 @@ proc main(): int =
   #   any depth fails.
   #
   # Facts that do not parse fail, since whether they withhold cannot be read.
-  const DebugKeys = ["debug_symbols", "file_map"]
-  const SourceKeys = ["path", "paths", "line", "lines", "column", "file", "files", "source",
-    "sources", "sourceView", "sourceViews", "srcview", "srcviews", "sourceText"]
-  proc isSet(n: JsonNode): bool =
-    n != nil and n.kind != JNull and not (n.kind == JBool and not n.getBool)
-  proc deepKey(n: JsonNode, keys: openArray[string], at = ""): string =
-    ## The first key path at which `n` carries one of `keys`, at any depth, or `""`.
-    if n == nil: return ""
-    case n.kind
-    of JObject:
-      for k, v in n:
-        let here = (if at.len > 0: at & "." & k else: k)
-        if k in keys: return here
-        let below = deepKey(v, keys, here)
-        if below.len > 0: return below
-    of JArray:
-      for i, v in n.getElems:
-        let below = deepKey(v, keys, at & "[" & $i & "]")
-        if below.len > 0: return below
-    else: discard
-    ""
-  proc deepKeysSet(n: JsonNode, keys: openArray[string], at: string, acc: var seq[string]) =
-    ## Every key path at which `n` carries one of `keys` with a value other than `null`.
-    if n == nil: return
-    case n.kind
-    of JObject:
-      for k, v in n:
-        let here = (if at.len > 0: at & "." & k else: k)
-        if k in keys and v.kind != JNull: acc.add here
-        deepKeysSet(v, keys, here, acc)
-    of JArray:
-      for i, v in n.getElems: deepKeysSet(v, keys, at & "[" & $i & "]", acc)
-    else: discard
   proc nearestTraceDir(crel: string): string =
     var d = crel.parentDir.replace('\\', '/')
     while d.len > 0 and d != "." and d notin traceDirs: d = d.parentDir.replace('\\', '/')
@@ -1026,74 +976,21 @@ proc main(): int =
         fail("executed-class", chain, rel, "does not parse as a JSON object, so whether it " &
           "withholds the transaction's source cannot be read")
         continue
-      let replay = f{"native"}{"replay"}
-      if replay == nil or replay.kind != JObject: continue
-      let arts = replay{"artifacts"}
-      var refusedAt: seq[int]
-      if arts != nil and arts.kind == JArray:
-        for i, a in arts.getElems:
-          if a.kind == JObject and isSet(a{"bindingRefusal"}): refusedAt.add i
-      let withheld = isSet(replay{"sourceWithheld"})
-      if not withheld and refusedAt.len == 0: continue
-      let why = (if withheld: "native.replay.sourceWithheld is set"
-                 else: "native.replay.artifacts[" & $refusedAt[0] & "].bindingRefusal is set")
-      if not withheld:
-        fail("executed-class", chain, rel, "native.replay.artifacts[" & refusedAt.join(", ") &
-          "].bindingRefusal is set and native.replay.sourceWithheld is not")
-      if isSet(replay{"sourceLevel"}):
-        fail("executed-class", chain, rel, "claims native.replay.sourceLevel while " & why)
+      let w = factsWithholding(f)
+      if not w.withholds: continue
+      let why = w.why
       proc shows(at, what: string) =
         fail("executed-class", chain, at, what & " for a transaction whose facts withhold source (" & why & ")")
-      proc debugIn(at: string, n: JsonNode) =
-        let k = deepKey(n, DebugKeys)
-        if k.len > 0:
-          fail("executed-class", chain, at, "carries " & k & " for a transaction whose facts " &
-            "withhold source (" & rel & ": " & why & ")")
-      debugIn(rel, f)
-      # The facts themselves name no source path: every artifact's `sources` is absent,
-      # null or empty. A listed upstream path is no exception here.
-      if arts != nil and arts.kind == JArray:
-        for i, a in arts.getElems:
-          if a.kind != JObject: continue
-          let src = a{"sources"}
-          if src == nil or src.kind == JNull: continue
-          let n = (case src.kind
-                   of JArray: src.len
-                   of JObject: src.len
-                   else: 1)
-          if n > 0:
-            fail("executed-class", chain, rel, "names " & $n & " source path(s) in " &
-              "native.replay.artifacts[" & $i & "].sources while " & why)
-      proc bundleFile(bundleRel: string) =
-        # Only a path inside the tree: no absolute path, no `..` segment.
-        if bundleRel.len == 0 or bundleRel.startsWith("/") or ".." in bundleRel.split('/'): return
-        if not existsAny(bundleRel): return
-        let b = readJsonAt(roots, bundleRel)
-        if b != nil: debugIn(bundleRel, b)
+      for x in executedClassFactsFindings(rel, f, w): fail("executed-class", chain, x.obj, x.what)
       let txKey = keyOf(chain, rel.split('/')[4].changeFileExt(""))
       let tk = chain & "\0" & (if txKey.ok: txKey.key else: rel.split('/')[4].changeFileExt(""))
       let recorderId = recorderOf(chain)
       for (dir, manifest) in tracesOf.getOrDefault(tk):
-        let at = dir / "manifest.json"
-        let sb = manifest{"sourceBundles"}
-        if sb != nil and sb.kind == JObject and sb.len > 0:
-          shows(at, "names " & $sb.len & " source bundle(s)")
-          for codeHash, id in sb:
-            if id.kind == JString and ':' in id.getStr and '/' notin codeHash:
-              bundleFile(sourceBundleObjectPath(chain, codeHash, id.getStr))
-        if isSet(manifest{"execution"}{"sourceLevel"}):
-          shows(at, "claims execution.sourceLevel")
-        debugIn(at, manifest)
-        let posRel = dir / "positions.json"
-        if existsAny(posRel):
-          let p = readJsonAt(roots, posRel)
-          let none = p != nil and p.kind == JObject and p{"positioned"} != nil and
-            p{"positioned"}.kind == JInt and p{"positioned"}.getInt == 0 and
-            (p{"paths"} == nil or p{"paths"}.kind != JArray or p{"paths"}.len == 0)
-          if not none: shows(posRel, "serves source positions")
-          if p != nil: debugIn(posRel, p)
-        # The trace's own container, and every other container its directory holds.
+        # The manifest, positions, call trace and listing, and the bundles named.
         let own = recorderOwnPath(recorderId, manifest{"tx"}.getStr)
+        for x in executedClassTraceFindings(chain, dir, manifest, own, servedObject, rel, w):
+          fail("executed-class", chain, x.obj, x.what)
+        # The trace's own container, and every other container its directory holds.
         proc judgeContainer(crel: string, encoding: string) =
           var holderC = ""
           for r in roots:
@@ -1135,43 +1032,8 @@ proc main(): int =
             judgeContainer(named, c{"encoding"}.getStr(""))
         for crel in containersOfDir.getOrDefault(dir):
           if crel != named: judgeContainer(crel, "")
-        # The call trace and the instruction listing beside it.
-        for side in ["calltrace.json", "instructions.json"]:
-          let sRel = dir / side
-          if not existsAny(sRel): continue
-          let j = readJsonAt(roots, sRel)
-          if j == nil or j.kind != JObject:
-            shows(sRel, "does not parse as a JSON object, so what it shows cannot be read")
-            continue
-          debugIn(sRel, j)
-          if side == "calltrace.json" and j{"frame"} != nil and j{"frame"}.kind == JArray:
-            var named = 0
-            for fr in j{"frame"}.getElems:
-              if not (fr.kind == JObject and fr{"name"} != nil and fr{"name"}.kind == JString and
-                      isRecorderFrameName(fr{"name"}.getStr)):
-                inc named
-            if named > 0: shows(sRel, "holds " & $named & " frame(s) with a source-level function name")
-          var keys: seq[string]
-          deepKeysSet(j, SourceKeys, "", keys)
-          if side == "instructions.json" and "path" in keys:
-            keys.keepItIf(it != "path")
-            let p = j{"path"}
-            if p == nil or p.kind != JString or own.len == 0 or p.getStr.toLowerAscii != own:
-              shows(sRel, "names a path other than the transaction's own instruction path")
-          if keys.len > 0:
-            shows(sRel, "places " & $keys.len & " item(s) in source (" &
-              keys[0 ..< min(3, keys.len)].join(", ") & (if keys.len > 3: ", …" else: "") & ")")
-      for i in refusedAt:
-        let cls = arts[i]{"contractClassId"}.getStr
-        if cls.len == 0 or '/' in cls: continue
-        let ptrRel = sourcePointerPath(chain, cls)
-        if not existsAny(ptrRel): continue
-        let pj = readJsonAt(roots, ptrRel)
-        if pj == nil or pj.kind != JObject: continue   # the served-pointer check reports it
-        if isSet(pj{"bundle"}) or isSet(pj{"sourceBundleId"}):
-          fail("executed-class", chain, ptrRel, "names a source bundle for a class whose " &
-            "binding the transaction refuses (" & rel & ")")
-        bundleFile(pj{"bundle"}.getStr)
+      for x in executedClassPointerFindings(chain, rel, f, w, servedObject):
+        fail("executed-class", chain, x.obj, x.what)
   executedClassFindings()
 
   # ── NO PRIVATE PATH IN THE FACTS (`factsPrivatePathFindings`). Every string of every

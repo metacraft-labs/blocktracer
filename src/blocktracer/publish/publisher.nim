@@ -261,10 +261,11 @@ type
                                     ## source-display list no longer admits their bundle
 
   ContainerScanner* = proc (store: ObjectStore, treeDir: string,
-                            containerKeys: seq[string]): seq[string] {.closure.}
+                            servedKeys: seq[string]): seq[string] {.closure.}
     ## The container scan run IN THIS PROCESS, once per run and before the run writes
-    ## anything (`assertRunScanned`): every finding over the containers `containerKeys`
-    ## of `treeDir` that a publish into `store` serves, `[]` when they pass
+    ## anything (`assertRunScanned`): every finding over the keys `servedKeys` of
+    ## `treeDir` that a publish into `store` serves (its containers, and the trace
+    ## directories it writes into), `[]` when they pass
     ## (`verify/publish_scan.publishContainerScanner`). A type here so
     ## this module does not import the decoder; `blocktracer-publish` always sets one.
 
@@ -1420,7 +1421,7 @@ proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
   let served = servedKeysOfRun(treeDir, chains)
   let containers = served.filterIt(it.endsWith(".ct"))
   if opts.containerScanner != nil:
-    result.findings.add opts.containerScanner(store, treeDir, containers)
+    result.findings.add opts.containerScanner(store, treeDir, served)
     if opts.containerScanVerdict.len > 0:
       result.findings.add containerScanFindings(treeDir, generations, containers, opts)
   else:
