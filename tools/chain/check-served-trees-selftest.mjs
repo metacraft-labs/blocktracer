@@ -149,6 +149,39 @@ const withDebug = (over = {}) => ({
   ...over,
 });
 
+// ── THE FIXTURE WRITER IS BYTE-DETERMINISTIC ─────────────────────────────────────
+// The same spec, written twice (to two paths, a moment apart), gives the same bytes; the
+// arms that compare a stored copy with the tree's rely on it. The mutant lets the writer
+// mint its recording id again, and the two writes differ.
+console.log('the fixture container writer is byte-deterministic');
+{
+  const twice = (writer) => {
+    const outs = [join(WORK, 'det', `${writer === WRITER ? 'w' : 'm'}-1.ct`), join(WORK, 'det', `${writer === WRITER ? 'w' : 'm'}-2.ct`)];
+    for (const out of outs) {
+      const specPath = join(WORK, `spec-${specN++}.json`);
+      writeFileSync(specPath, JSON.stringify({ out, ...withDebug() }));
+      mkdirSync(dirname(out), { recursive: true });
+      assert.equal(spawnSync(writer, [specPath], { stdio: 'inherit' }).status, 0, `the writer writes ${out}`);
+    }
+    return outs.map((o) => readFileSync(o));
+  };
+  const [a, b] = twice(WRITER);
+  ok(a.length > 0 && a.equals(b), `one spec written twice gives identical bytes (${a.length} bytes)`);
+  const root = join(WORK, 'writer-mutant');
+  mkdirSync(join(root, 'tests'), { recursive: true });
+  const src = readFileSync(join(REPO, 'tests', 'served_trees_fixture.nim'), 'utf8');
+  const from = ',\n                                recordingId = fixtureRecordingId(spec)).get';
+  assert.equal(src.split(from).length, 2, 'the writer mutation has one target');
+  writeFileSync(join(root, 'tests', 'served_trees_fixture.nim'), src.replace(from, ').get'));
+  const lib = process.env.CT_TRACE_FORMAT_NIM_SRC;
+  const paths = [`-p:${lib}/src`, ...(process.env.CT_NIM_EXTRA_PATHS ?? '').split(':').filter(Boolean).map((q) => `-p:${q}`)];
+  const mbin = join(root, 'served-trees-fixture');
+  assert.equal(spawnSync('nim', ['c', '--hints:off', '-d:release', ...paths, `--nimcache:${root}/nimcache`,
+    `-o:${mbin}`, join(root, 'tests', 'served_trees_fixture.nim')], { stdio: 'inherit' }).status, 0, 'the mutant writer builds');
+  const [ma, mb] = twice(mbin);
+  ok(!ma.equals(mb), 'MUTANT (the writer mints its recording id): the two writes differ (the arm goes red)');
+}
+
 let caseN = 0;
 function scenario(build) {
   const root = join(WORK, `case-${caseN++}`);
@@ -2025,9 +2058,10 @@ console.log('the publisher scans the containers it serves in process, with no ve
     ok(r.status !== 0 && r.stderr.includes(`container ${TRACE}/trace.ct: the origin already holds different bytes`)
        && servedGen(t.live) === '1',
       'a stored container whose bytes differ from the tree\'s: refused, and generation 1 stays served', r.stderr);
+    // The origin's copy is written from the same spec, by the same (byte-deterministic)
+    // writer: the bytes are equal because the writer is, not because a file was copied.
     const same = rebuild(bytecodeOnly);
-    mkdirSync(join(same.live, TRACE), { recursive: true });
-    cpSync(join(same.site, TRACE, 'trace.ct'), join(same.live, TRACE, 'trace.ct'));
+    writeContainer(join(same.live, TRACE, 'trace.ct'), bytecodeOnly);
     const rs = bare(same);
     ok(rs.status === 0 && servedGen(same.live) === '2',
       'CONTROL: the same container already stored with the tree\'s bytes: the chain switches', rs.stderr);
@@ -2470,6 +2504,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // arms, and a mutant each.
   + 3 + 3
   // blocktracer-scan-site: its control, three refusals, and its mutant.
-  + 5);
+  + 5
+  // The fixture writer's determinism, and its mutant.
+  + 2);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');
