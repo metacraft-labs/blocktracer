@@ -1821,6 +1821,12 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     ['synthetic-sidecar-production-selftest.mjs', 'tools/chain/synthetic-sidecar-production-selftest.mjs'],
     // The Linux-only rule for chain data builds both entry points with the decoder.
     ['chain-data-host-selftest.mjs', 'tools/chain/chain-data-host-selftest.mjs'],
+    // The pinned-release binding tool: its suite re-derives FeeJuice from the release
+    // tarball, which the dev shell exports ($BT_PROTOCOL_CONTRACTS_53_TGZ).
+    ['bind-pinned-records-selftest.mjs', 'tools/chain/bind-pinned-records-selftest.mjs'],
+    // The loopback transcript endpoint: offline and node only, so it belongs in `declared`
+    // with a count in its own `ci.yml` step once that workflow change is reviewed.
+    ['transcript-endpoint-selftest.mjs', 'tools/chain/transcript-endpoint-selftest.mjs'],
   ];
   const terms = [];
   for (const [file, re] of declared) {
