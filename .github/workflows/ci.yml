@@ -4111,8 +4111,11 @@ jobs:
               echo "verified $url ($integrity)"
             ' fetch-upstream-artifact "$tgz"
           export BT_UPSTREAM_ARTIFACT_TGZ="$tgz"
-          export XDG_CACHE_HOME="${RUNNER_TEMP}/served-trees-xdg"
-          nix develop .#ci --command just check-served-trees-selftest
+          # The selftest's own cache, scoped to the selftest: nix keeps its fetcher
+          # cache under XDG_CACHE_HOME, so exporting it before `nix develop` made nix
+          # fetch the flake's inputs into an empty cache on every run.
+          nix develop .#ci --command env XDG_CACHE_HOME="${RUNNER_TEMP}/served-trees-xdg" \
+            just check-served-trees-selftest
 
       # ── What this run measured ──────────────────────────────────────────────
       - name: Write the report
