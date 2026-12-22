@@ -730,6 +730,11 @@ chain-selftest:
     # every row derived from a non-node body, the audit refuses a tree that publishes
     # one — and the history backfill's named rows, seal and refusals.
     node tools/chain/site-publish-selftest.mjs
+    # Offline: the daily FULL store-body re-verify (Chain-Data-Ingestion §6.2 ③b) — every
+    # store body re-read with no earlier run excusing a row, a result record written atomically
+    # on every outcome, and the read-back the site tick stops on (a refusal, a failed or missed
+    # run, a missing or unparseable record). Ten source mutants must redden it.
+    node tools/chain/reverify-selftest.mjs
     # Offline: the follower re-checks its block record at finality and replaces a block a
     # reorg replaced, with its rows re-decided (lib/finality.mjs), and bounds each tick so a
     # burst cannot hold off the next poll (lib/follower-tick.mjs).

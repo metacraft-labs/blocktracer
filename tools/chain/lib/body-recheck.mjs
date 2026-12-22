@@ -110,11 +110,13 @@ export function storeBodyFetcher(base, storePath) {
 }
 
 /**
- * Verify every store-body row's bytes; throw BodyRecheckMissing naming each that fails.
- * `verify` is null when no runtime was given: then every store-body row fails, so the default is
- * refusal. Retained bytes are preferred; a row without them is fetched.
+ * Verify every store-body row's bytes and return `{ checked, failures }`, each failure the row
+ * with `why`, in block order. Nothing is thrown for a row that fails: the publish refuses on
+ * any failure (assertStoreBodiesVerify), the full re-verify records them (site-publish.mjs
+ * reverify). `verify` is null when no runtime was given: then every store-body row fails, so
+ * the default is refusal. Retained bytes are preferred; a row without them is fetched.
  */
-export async function assertStoreBodiesVerify(rows, { verify, readRetained = () => null, fetchBody = null, concurrency = 8 } = {}) {
+export async function verifyStoreBodies(rows, { verify, readRetained = () => null, fetchBody = null, concurrency = 8 } = {}) {
   const todo = storeBodyRows(rows);
   const failures = [];
   let next = 0;
@@ -130,6 +132,13 @@ export async function assertStoreBodiesVerify(rows, { verify, readRetained = () 
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, concurrency) }, worker));
-  if (failures.length) throw new BodyRecheckMissing(failures.sort((a, b) => a.blockNumber - b.blockNumber));
-  return todo.length;
+  failures.sort((a, b) => a.blockNumber - b.blockNumber);
+  return { checked: todo.length, failures };
+}
+
+/** Verify every store-body row's bytes; throw BodyRecheckMissing naming each that fails. */
+export async function assertStoreBodiesVerify(rows, gate = {}) {
+  const { checked, failures } = await verifyStoreBodies(rows, gate);
+  if (failures.length) throw new BodyRecheckMissing(failures);
+  return checked;
 }
