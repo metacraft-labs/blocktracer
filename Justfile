@@ -733,7 +733,8 @@ chain-selftest:
     # Offline: the daily FULL store-body re-verify (Chain-Data-Ingestion §6.2 ③b) — every
     # store body re-read with no earlier run excusing a row, a result record written atomically
     # on every outcome, and the read-back the site tick stops on (a refusal, a failed or missed
-    # run, a missing or unparseable record). Ten source mutants must redden it.
+    # run, a missing or unparseable record, a run that covered other sets or nothing, a
+    # group/other-writable or symlinked record path). Every source mutant must redden it.
     node tools/chain/reverify-selftest.mjs
     # Offline: the follower re-checks its block record at finality and replaces a block a
     # reorg replaced, with its rows re-decided (lib/finality.mjs), and bounds each tick so a

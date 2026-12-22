@@ -2,19 +2,24 @@
 // a reader takes from it (Chain-Data-Ingestion §6.2 ③b).
 //
 // One writer: `site-publish.mjs reverify`, which writes a record on EVERY run, whatever its outcome,
-// to <dir>/<chain>/runs/<endedAt>.json and then <dir>/<chain>/last.json, each to a temporary file
-// in the same directory and then renamed, so a reader never sees a partial record. Mode 0644: the
-// record names transactions, blocks, sets by basename and the verifier's identity; it carries no
-// credential and no path.
+// to <dir>/<chain>/runs/<endedAt>.json and then <dir>/<chain>/last.json. Each is written to a
+// uniquely named temporary file in the same directory, fsynced, renamed, and the directory fsynced,
+// so a reader never sees a partial record. Mode 0644: the record names transactions, blocks, sets by
+// basename and the verifier's identity; it carries no credential and no path.
 //
 // Two readers: `reverify-report.mjs` (a person over ssh), and the site tick, which runs that
-// reporter as its first check and refuses to publish on anything but GREEN. So the verdict is
-// strict: a record that is missing, unreadable, malformed, for another chain, refused, failed,
-// older than the allowed age or dated in the future is an INCIDENT.
+// reporter as its first check with what it expects the run to have covered, and refuses to publish
+// on anything but GREEN. So the verdict is strict. An INCIDENT is a record that is:
+// - missing, unreadable, malformed, or for another chain;
+// - reached through a symlink, or a group/other-writable file or directory, anywhere on its path;
+// - refused, failed, empty (no store-body row checked), or older than the allowed age;
+// - dated in the future;
+// - covering other sets or another start block than the reader expects.
 
 import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync,
          writeSync, chmodSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
 
 export const REVERIFY_FORMAT = 'blocktracer/reverify-result@1';
 /** A record lists at most this many refused rows; `refusalCount` is the whole count. */
@@ -27,37 +32,78 @@ const MAX_RECORD_BYTES = 1 << 20;
 
 const CHAIN_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const TX_RE = /^0x[0-9a-f]{64}$/;
-const SET_RE = /^[A-Za-z0-9._-]{1,128}$/;
+export const SET_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const GEN_RE = /^r[0-9a-f]{12}$/;
+const IDENT_RE = /^[A-Za-z0-9._/-]{1,128}$/;     // verifier repo, rev, body_store sha256
+const WHY_RE = /^[A-Za-z0-9 ._:()/-]{1,80}$/;     // a refusal reason: no control or escape character
 
-export class RecordDirRefused extends Error {
-  constructor(msg) { super(msg); this.name = 'RecordDirRefused'; this.exitCode = 74; }
+export class RecordPathRefused extends Error {
+  constructor(msg) { super(msg); this.name = 'RecordPathRefused'; this.exitCode = 74; }
 }
 
 export const isChainName = (c) => typeof c === 'string' && CHAIN_RE.test(c);
 
-/** `2026-12-22T03:10:00.000Z` -> `2026-12-22T03-10-00.000Z`: a file name with no colon. */
-const datedName = (iso) => `${iso.replace(/:/g, '-')}.json`;
+/** Anything a terminal could take as a control: replaced, so no record can drive the reader's tty. */
+export const printable = (s) => String(s).replace(/[^ -~]/g, '?');
+
+/**
+ * Why `p` may not be trusted as part of a record path, or null. `kind` is 'dir' or 'file'. A
+ * symlink, the wrong kind, or a group/other-writable entry (unless a sticky directory, like /tmp,
+ * where others cannot replace what is ours) is refused.
+ */
+function entryProblem(p, kind) {
+  let st;
+  try { st = lstatSync(p); } catch (e) { return e.code === 'ENOENT' ? 'ENOENT' : `${p}: ${e.code ?? e.name}`; }
+  if (st.isSymbolicLink()) return `${p} is a symlink`;
+  if (kind === 'dir' ? !st.isDirectory() : !st.isFile()) return `${p} is not a ${kind === 'dir' ? 'directory' : 'regular file'}`;
+  const sticky = kind === 'dir' && (st.mode & 0o1000);
+  if ((st.mode & 0o022) && !sticky) return `${p} is group- or other-writable (mode ${(st.mode & 0o7777).toString(8)})`;
+  return null;
+}
+
+/**
+ * Every ancestor of `dir`, itself included, is a real directory not writable by others: each is
+ * lstat'ed, so a symlink ANYWHERE on the path (the root, or any parent) is refused by name.
+ */
+function ancestorProblem(dir) {
+  for (let p = resolve(dir); ; p = dirname(p)) {
+    const why = entryProblem(p, 'dir');
+    if (why) return why === 'ENOENT' ? `${p}: ENOENT` : why;
+    if (dirname(p) === p) return null;
+  }
+}
 
 function writeAtomic(dir, name, text) {
-  const tmp = join(dir, `.${name}.${process.pid}.tmp`);
+  const tmp = join(dir, `.${name}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   const fd = openSync(tmp, 'wx', 0o644);
   try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
   chmodSync(tmp, 0o644); // the unit's umask must not narrow it: the reader is another account
   renameSync(tmp, join(dir, name));
+  const dfd = openSync(dir, 'r');
+  try { fsyncSync(dfd); } finally { closeSync(dfd); }
 }
+
+/** `dir` exists as a trusted directory (created 0755 when absent); refused if it is anything else. */
+function trustedDir(dir) {
+  let why = entryProblem(dir, 'dir');
+  if (why === 'ENOENT') { mkdirSync(dir, { mode: 0o755 }); chmodSync(dir, 0o755); why = entryProblem(dir, 'dir'); }
+  if (why) throw new RecordPathRefused(why);
+}
+
+/** `2026-12-22T03:10:00.000Z` -> `2026-12-22T03-10-00.000Z`: a file name with no colon. */
+const datedName = (iso) => `${iso.replace(/:/g, '-')}.json`;
 
 /**
  * Write `record` as <dir>/<chain>/runs/<endedAt>.json, then as <dir>/<chain>/last.json, each
- * atomically. The chain directory must not be a symlink.
+ * atomically. Every directory on the path is checked BEFORE anything is created under it.
  */
 export function writeReverifyRecord(dir, record) {
-  if (!isChainName(record.chain)) throw new RecordDirRefused(`chain name ${JSON.stringify(record.chain)} is not [a-z0-9-]`);
+  if (!isChainName(record.chain)) throw new RecordPathRefused(`chain name ${JSON.stringify(record.chain)} is not [a-z0-9-]`);
+  const why = ancestorProblem(dir);
+  if (why) throw new RecordPathRefused(why);
   const chainDir = join(dir, record.chain);
-  mkdirSync(join(chainDir, 'runs'), { recursive: true, mode: 0o755 });
-  for (const d of [chainDir, join(chainDir, 'runs')]) {
-    const st = lstatSync(d);
-    if (st.isSymbolicLink() || !st.isDirectory()) throw new RecordDirRefused(`${d} is not a plain directory`);
-  }
+  trustedDir(chainDir);
+  trustedDir(join(chainDir, 'runs'));
   const text = JSON.stringify(record, null, 1) + '\n';
   writeAtomic(join(chainDir, 'runs'), datedName(record.endedAt), text);
   writeAtomic(chainDir, 'last.json', text);
@@ -72,17 +118,22 @@ const isIso = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d
 export function recordProblems(r, chain) {
   const p = [];
   if (r === null || typeof r !== 'object' || Array.isArray(r)) return ['not a JSON object'];
-  if (r.format !== REVERIFY_FORMAT) p.push(`format is ${JSON.stringify(r.format)}, not ${REVERIFY_FORMAT}`);
-  if (r.chain !== chain) p.push(`names chain ${JSON.stringify(r.chain)}, not ${chain}`);
+  if (r.format !== REVERIFY_FORMAT) p.push(`format is not ${REVERIFY_FORMAT}`);
+  if (r.chain !== chain) p.push(`names another chain than ${chain}`);
   if (!isIso(r.startedAt)) p.push('startedAt is not an ISO UTC time');
   if (!isIso(r.endedAt)) p.push('endedAt is not an ISO UTC time');
   if (isIso(r.startedAt) && isIso(r.endedAt) && Date.parse(r.startedAt) > Date.parse(r.endedAt)) p.push('startedAt is after endedAt');
   if (!Number.isSafeInteger(r.exitCode) || r.exitCode < 0 || r.exitCode > 255) p.push('exitCode is not 0..255');
   if (!isInt(r.storeBodyRows)) p.push('storeBodyRows is not a count');
   if (!isInt(r.refusalCount)) p.push('refusalCount is not a count');
+  if (r.fromBlock !== null && !isInt(r.fromBlock)) p.push('fromBlock is not a block number or null');
+  if (r.generation !== null && !(typeof r.generation === 'string' && GEN_RE.test(r.generation))) p.push('generation is not r<12 hex> or null');
+  if (r.verifier !== null && !(r.verifier && ['repo', 'rev', 'bodyStoreSha256'].every((k) => typeof r.verifier[k] === 'string' && IDENT_RE.test(r.verifier[k])))) {
+    p.push('verifier is not {repo, rev, bodyStoreSha256} of [A-Za-z0-9._/-] or null');
+  }
   if (!Array.isArray(r.refusals) || r.refusals.length > MAX_LISTED_REFUSALS
-      || r.refusals.some((x) => !x || !TX_RE.test(x.txHash ?? '') || !isInt(x.blockNumber) || typeof x.why !== 'string')) {
-    p.push('refusals is not a list of {txHash, blockNumber, why}');
+      || r.refusals.some((x) => !x || !TX_RE.test(x.txHash ?? '') || !isInt(x.blockNumber) || typeof x.why !== 'string' || !WHY_RE.test(x.why))) {
+    p.push('refusals is not a list of {txHash, blockNumber, why} with a plain reason');
   } else if (isInt(r.refusalCount) && r.refusals.length !== Math.min(r.refusalCount, MAX_LISTED_REFUSALS)) {
     p.push('refusals does not list the first refusalCount rows');
   }
@@ -99,27 +150,35 @@ export function recordProblems(r, chain) {
     if (r.refusalCount !== 0) p.push('exitCode 0 with refusals');
     if (r.error !== null) p.push('exitCode 0 with an error');
     if (r.range === null) p.push('exitCode 0 over no range');
-    if (!r.verifier || typeof r.verifier.rev !== 'string') p.push('exitCode 0 with no verifier');
+    if (r.fromBlock === null) p.push('exitCode 0 with no fromBlock');
+    if (r.generation === null) p.push('exitCode 0 with no generation');
+    if (r.verifier === null) p.push('exitCode 0 with no verifier');
   }
   return p;
 }
 
+const sameMultiset = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+
 /**
- * The verdict on <dir>/<chain>/last.json at `now`: { chain, green, flags: [..], record }.
- * flags: MISSING, UNREADABLE, MALFORMED, REFUSED, FAILED, MISSED, FUTURE. GREEN iff no flag.
+ * The verdict on <dir>/<chain>/last.json at `now`: { chain, green, flags, detail, record }.
+ * flags: MISSING, UNREADABLE, MALFORMED, REFUSED, FAILED, EMPTY, MISSED, FUTURE, COVERAGE.
+ * GREEN iff no flag. `expect`, when given, is what the run must have covered:
+ * { fromBlock, history: [name], redecided: [name], minRows } — the sets compared EXACTLY.
  */
-export function judgeRecord(dir, chain, { now = Date.now(), maxAgeHours = DEFAULT_MAX_AGE_HOURS } = {}) {
+export function judgeRecord(dir, chain, { now = Date.now(), maxAgeHours = DEFAULT_MAX_AGE_HOURS, expect = null } = {}) {
   const out = { chain, green: false, flags: [], record: null, detail: [] };
   const flag = (f, d) => { out.flags.push(f); if (d) out.detail.push(d); };
-  if (!isChainName(chain)) { flag('MALFORMED', `chain name ${JSON.stringify(chain)} is not [a-z0-9-]`); return out; }
-  const f = join(dir, chain, 'last.json');
-  let st;
-  try { st = lstatSync(f); } catch (e) {
-    flag(e.code === 'ENOENT' ? 'MISSING' : 'UNREADABLE', `${f}: ${e.code ?? e.name}`);
-    return out;
+  if (!isChainName(chain)) { flag('MALFORMED', 'the chain name is not [a-z0-9-]'); return out; }
+  const anc = ancestorProblem(dir);
+  if (anc) { flag('UNREADABLE', anc); return out; }
+  const chainDir = join(dir, chain);
+  const f = join(chainDir, 'last.json');
+  for (const [p, kind] of [[chainDir, 'dir'], [f, 'file']]) {
+    const why = entryProblem(p, kind);
+    if (why === 'ENOENT') { flag('MISSING', `${p}: ENOENT`); return out; }
+    if (why) { flag('UNREADABLE', why); return out; }
   }
-  if (!st.isFile()) { flag('UNREADABLE', `${f} is not a regular file`); return out; }
-  if (st.size > MAX_RECORD_BYTES) { flag('UNREADABLE', `${f} is ${st.size} bytes`); return out; }
+  if (lstatSync(f).size > MAX_RECORD_BYTES) { flag('UNREADABLE', `${f} is over ${MAX_RECORD_BYTES} bytes`); return out; }
   let r;
   try { r = JSON.parse(readFileSync(f, 'utf8')); } catch (e) { flag('UNREADABLE', `${f}: ${e.name}`); return out; }
   const problems = recordProblems(r, chain);
@@ -127,9 +186,18 @@ export function judgeRecord(dir, chain, { now = Date.now(), maxAgeHours = DEFAUL
   out.record = r;
   if (r.refusalCount > 0) flag('REFUSED', `${r.refusalCount} store-body row(s) did not verify`);
   if (r.exitCode !== 0) flag('FAILED', `exit ${r.exitCode}${r.error ? ` (${r.error})` : ''}`);
+  if (r.exitCode === 0 && r.storeBodyRows === 0) flag('EMPTY', 'the run checked no store-body row');
   const ended = Date.parse(r.endedAt);
   if (ended > now + FUTURE_SLACK_MS) flag('FUTURE', `ended ${r.endedAt}, after now`);
   else if (now - ended > maxAgeHours * 3600 * 1000) flag('MISSED', `no run in ${maxAgeHours} h; last ended ${r.endedAt}`);
+  if (expect) {
+    const miss = [];
+    if (r.fromBlock !== expect.fromBlock) miss.push(`start block ${r.fromBlock}, expected ${expect.fromBlock}`);
+    if (!sameMultiset(r.sets.history, expect.history)) miss.push(`history sets [${r.sets.history}], expected [${expect.history}]`);
+    if (!sameMultiset(r.sets.redecided, expect.redecided)) miss.push(`re-decided sets [${r.sets.redecided}], expected [${expect.redecided}]`);
+    if (r.storeBodyRows < (expect.minRows ?? 1)) miss.push(`${r.storeBodyRows} store-body rows, expected at least ${expect.minRows ?? 1}`);
+    if (miss.length) flag('COVERAGE', `the run did not cover what is published: ${miss.join('; ')}`);
+  }
   out.green = out.flags.length === 0;
   return out;
 }

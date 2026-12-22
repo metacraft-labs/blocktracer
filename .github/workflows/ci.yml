@@ -1442,13 +1442,16 @@ jobs:
         run: node tools/chain/site-publish-selftest.mjs
 
       - name: Does the daily full store-body re-verify record every outcome, and does its read-back fail on each incident?
-        # 42 arms, host-independent: a stub verifier over a computed delta, the reporter run as a CLI.
+        # 57 arms, host-independent: a stub verifier over computed deltas (one over a real sealed
+        # history), the reporter run as a CLI; plus one per source mutant.
         #
         # Chain-Data-Ingestion §6.2 ③b: the full run refuses --base and re-reads every store body;
         # it writes <dir>/<chain>/last.json (and a dated copy) atomically, mode 0644, on EVERY
         # outcome; the reporter, which the site tick runs as its first check, fails on a refusal,
         # a non-zero exit, a run older than 26 h, and a missing, unparseable, malformed or
-        # symlinked record. Ten of them rewrite the shipped source and must redden the suite.
+        # symlinked record, a run that covered other sets or nothing, and a group/other-writable
+        # record path. Seventeen source mutants (eighteen where the tick's incremental skip has
+        # landed) must each redden the suite.
         run: node tools/chain/reverify-selftest.mjs
 
       - name: Does the follower replace a block a reorg replaced?

@@ -619,25 +619,33 @@ const setName = (dir) => basename(String(dir).replace(/\/+$/, '')).replace(/[^A-
  */
 export async function runReverify({ chain, recordDir, load, now = () => new Date() }) {
   const rec = { format: REVERIFY_FORMAT, chain, startedAt: now().toISOString(), endedAt: null,
-                exitCode: 1, error: null, generation: null, range: null,
+                exitCode: 1, error: null, generation: null, fromBlock: null, range: null,
                 sets: { history: [], redecided: [] }, verifier: null,
                 storeBodyRows: 0, refusalCount: 0, refusals: [] };
   try {
-    const { d, gate, historyDirs = [], redecidedDirs = [] } = await load();
+    const { d, gate, historyDirs = [], redecidedDirs = [], fromBlock = null } = await load();
     rec.sets = { history: historyDirs.map(setName), redecided: redecidedDirs.map(setName) };
+    rec.fromBlock = Number.isSafeInteger(fromBlock) && fromBlock >= 0 ? fromBlock : null;
     rec.generation = `r${sha256(JSON.stringify(d.snapshot, null, 1) + '\n').slice(0, 12)}`;
     rec.range = blockRange(d.snapshot);
     if (!rec.range) throw new ReverifyRefused('the computed site covers no block, so nothing was verified', 66);
     if (!gate?.verify) throw new ReverifyRefused('no verifier (--runtime): a full re-verify cannot pass without one', 2);
     const pin = gate.verify.pin ?? {};
-    rec.verifier = { repo: String(pin.repo ?? ''), rev: String(pin.rev ?? ''), bodyStoreSha256: String(pin.bodyStoreSha256 ?? '') };
-    const { checked, failures } = await verifyStoreBodies(d.snapshot.transactions, gate);
+    const ident = (x) => String(x ?? '').replace(/[^A-Za-z0-9._/-]/g, '_').slice(0, 128) || '_';
+    rec.verifier = { repo: ident(pin.repo), rev: ident(pin.rev), bodyStoreSha256: ident(pin.bodyStoreSha256) };
+    // FULL, EXPLICITLY: `previous: null`, whatever the caller's gate holds. The shared verifier may
+    // skip a row an earlier verified run recorded (the tick's incremental rule); this run never does.
+    const { verify, readRetained, fetchBody, concurrency } = gate;
+    const { checked, failures } = await verifyStoreBodies(d.snapshot.transactions,
+      { verify, readRetained, fetchBody, concurrency, previous: null });
     rec.storeBodyRows = checked;
     rec.refusalCount = failures.length;
     rec.refusals = failures.slice(0, MAX_LISTED_REFUSALS).map((f) => ({
       txHash: String(f.txHash).toLowerCase(), blockNumber: f.blockNumber,
-      why: String(f.why).replace(/[^ -~]/g, '?').slice(0, 80) }));
-    rec.exitCode = failures.length ? 65 : 0;
+      why: String(f.why).replace(/[^A-Za-z0-9 ._:()/-]/g, '_').slice(0, 80) || '_' }));
+    // A run that checked NO store-body row covered nothing: never green.
+    rec.exitCode = failures.length ? 65 : checked === 0 ? 66 : 0;
+    if (!failures.length && checked === 0) rec.error = 'ReverifyRefused';
   } catch (e) {
     rec.exitCode = Number.isSafeInteger(e?.exitCode) && e.exitCode > 0 && e.exitCode < 256 ? e.exitCode : 1;
     rec.error = /^[A-Za-z0-9_]{1,64}$/.test(e?.name ?? '') ? e.name : 'Error';
@@ -649,11 +657,37 @@ export async function runReverify({ chain, recordDir, load, now = () => new Date
 }
 
 /**
+ * The full re-verify's inputs from its flags (`reverify …` minus --chain/--record): the delta's
+ * inputs with NO base, history bodies always fetched, and refusals for --base/--out/--recheck and
+ * --refused-input. Exported so the selftest runs the real loader over real sealed sets.
+ */
+export function reverifyLoader(rest) {
+  const a = parseArgs(rest);
+  return async () => {
+    // The unit's script stopped before it could start the run (an unsafe input path, a missing
+    // file): recorded as a failed run, so it is never only a record that did not appear.
+    if (typeof a['refused-input'] === 'string') {
+      throw new ReverifyRefused(`the unit refused its inputs before the run: ${a['refused-input']}`, 66);
+    }
+    // FULL: no previous run's record may excuse a row, and nothing is written but the record.
+    for (const f of ['--base', '--recheck', '--out']) {
+      if (rest.includes(f)) throw new ReverifyRefused(`${f} is not accepted: a full re-verify ignores every earlier run and writes only its record`, 2);
+    }
+    if (!a.snapshot || !a.mirror || !a.instance) throw new ReverifyRefused('--snapshot, --mirror and --instance are required', 2);
+    const concurrency = Number(a.concurrency ?? 6);
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 64) throw new ReverifyRefused('--concurrency is not 1..64', 2);
+    const inputs = await loadDeltaInputs(a, rest, null, { historyBodies: false });
+    if (inputs.error) throw new ReverifyRefused('an input flag was refused', inputs.error);
+    return { ...inputs, fromBlock: Number(a['from-block'] ?? 0), gate: { ...inputs.gate, concurrency } };
+  };
+}
+
+/**
  * The inputs `delta` and `reverify` share: the follower, the sealed histories and re-decided sets,
  * the computed delta, and the body gate (retained bodies, the store, the pinned verifier). Returns
  * `{ d, gate, error }`, `error` an exit code for a refused flag.
  */
-async function loadDeltaInputs(a, rest, base) {
+async function loadDeltaInputs(a, rest, base, { historyBodies = true } = {}) {
   const follower = loadFollower(a.snapshot);
   // REPEATABLE: the history below the follower, then any sealed fill of its holes.
   const historyDirs = repeated(rest, '--history');
@@ -666,7 +700,9 @@ async function loadDeltaInputs(a, rest, base) {
                            slug: typeof a.slug === 'string' ? a.slug : '' });
   // Store bodies: the producers' retained copies first (the follower's and each set's
   // `bodies/`, plus any --bodies), then the store itself when --store-base is given.
-  const bodyDirs = [join(a.snapshot, 'bodies'), ...historyDirs.map((x) => join(x, 'bodies')),
+  // A history's bodies/ is NOT part of its seal, so the full re-verify never reads it
+  // (`historyBodies: false`): every history body is fetched from the store again.
+  const bodyDirs = [join(a.snapshot, 'bodies'), ...(historyBodies ? historyDirs.map((x) => join(x, 'bodies')) : []),
     ...repeated(rest, '--redecided').map((x) => join(x, 'bodies')), ...repeated(rest, '--bodies')];
   let fetchBody = null;
   if (typeof a['store-base'] === 'string') {
@@ -727,23 +763,7 @@ export async function main(argv) {
         + '[--from-block N] [--slug S] [--concurrency N] | reverify --chain CHAIN --record DIR --refused-input WHY');
       return 2;
     }
-    const rec = await runReverify({ chain: a.chain, recordDir: a.record, load: async () => {
-      // The unit's script stopped before it could start the run (an unsafe input path, a missing
-      // file): recorded as a failed run, so it is never only a record that did not appear.
-      if (typeof a['refused-input'] === 'string') {
-        throw new ReverifyRefused(`the unit refused its inputs before the run: ${a['refused-input']}`, 66);
-      }
-      // FULL: no previous run's record may excuse a row, and nothing is written but the record.
-      for (const f of ['--base', '--recheck', '--out']) {
-        if (rest.includes(f)) throw new ReverifyRefused(`${f} is not accepted: a full re-verify ignores every earlier run and writes only its record`, 2);
-      }
-      if (!a.snapshot || !a.mirror || !a.instance) throw new ReverifyRefused('--snapshot, --mirror and --instance are required', 2);
-      const concurrency = Number(a.concurrency ?? 6);
-      if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 64) throw new ReverifyRefused('--concurrency is not 1..64', 2);
-      const inputs = await loadDeltaInputs(a, rest, null);
-      if (inputs.error) throw new ReverifyRefused('an input flag was refused', inputs.error);
-      return { ...inputs, gate: { ...inputs.gate, concurrency } };
-    } });
+    const rec = await runReverify({ chain: a.chain, recordDir: a.record, load: reverifyLoader(rest) });
     console.log(JSON.stringify({ chain: rec.chain, exitCode: rec.exitCode, error: rec.error,
       generation: rec.generation, range: rec.range, storeBodyRows: rec.storeBodyRows,
       refusalCount: rec.refusalCount }));
