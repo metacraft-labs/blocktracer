@@ -63,7 +63,7 @@ import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused, awaitsRedec
   pendingRedecision }
   from './lib/redecided-set.mjs';
 import { assertStoreBodiesVerify, verifyStoreBodies, loadRuntimeVerifier, retainedBodyReader,
-  storeBodyFetcher }
+  storeBodyFetcher, previousVerified }
   from './lib/body-recheck.mjs';
 import { REVERIFY_FORMAT, MAX_LISTED_REFUSALS, writeReverifyRecord, isChainName }
   from './lib/reverify-record.mjs';
@@ -479,11 +479,18 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
  * delta. `gate.verify` null (no runtime) refuses every such row, so the default is refusal.
  */
 export async function publishDelta(outDir, d, gate) {
-  const verified = await assertStoreBodiesVerify(d.snapshot.transactions, gate);
-  // Which verifier decided: the pinned runtime's identity, or null when no store body needed one.
-  d.manifest.bodyVerifier = gate?.verify?.pin ?? null;
+  // Incremental only against the previous verified run of THIS verifier (its manifest's
+  // bodyVerifier); a missing, malformed or other-verifier manifest verifies every row.
+  const previous = previousVerified(gate?.previousBodyVerifier, gate?.verify?.pin);
+  const res = await assertStoreBodiesVerify(d.snapshot.transactions, { ...gate, previous });
+  // Which verifier decided, over which snapshot, and the set the next run may skip.
+  d.manifest.bodyVerifier = gate?.verify?.pin ? {
+    ...gate.verify.pin,
+    generation: `r${sha256(JSON.stringify(d.snapshot, null, 1) + '\n').slice(0, 12)}`,
+    checked: res.checked, skipped: res.skipped, rows: res.record,
+  } : null;
   writeDelta(outDir, d);
-  return verified;
+  return res;
 }
 
 function writeDelta(outDir, { snapshot, copies, manifest }) {
@@ -740,8 +747,11 @@ export async function main(argv) {
     const base = a.base && existsSync(a.base) ? readJson(a.base) : null;
     const { d, gate, error } = await loadDeltaInputs(a, rest, base);
     if (error) return error;
-    await publishDelta(a.out, d, gate);
-    console.log(JSON.stringify({ ...d.manifest, newTransactions: d.manifest.newTransactions.length,
+    await publishDelta(a.out, d, { ...gate, previousBodyVerifier: base?.bodyVerifier });
+    const bv = d.manifest.bodyVerifier;
+    console.log(JSON.stringify({ ...d.manifest,
+                                 bodyVerifier: bv && { rev: bv.rev, generation: bv.generation, checked: bv.checked, skipped: bv.skipped },
+                                 newTransactions: d.manifest.newTransactions.length,
                                  newBlocks: d.manifest.newBlocks.length,
                                  redecided: d.manifest.redecided.length }));
     return 0;

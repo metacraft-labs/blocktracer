@@ -1427,14 +1427,14 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 177 arms, host-independent: a stub node and body store on loopback, no network.
+        # 190 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
         # re-decided set (§6.2 ⑥) replaces only `runtime-refused` and (L6) `not-first-in-block` follower rows and undecided or `not-first-in-block`
         # history rows, and a generic-Error row still waiting for its set publishes as
         # `not-attempted`, never as its old `runtime-refused` verdict; the audit refuses, exit 65, a tree tracing a transaction no follower
-        # or history row records. Seventeen of them rewrite the shipped source and must redden the
+        # or history row records. Twenty-two of them rewrite the shipped source and must redden the
         # suite. §6.2 ⑤: the history backfill lists every transaction
         # as a named row, seals only a contiguous range from one rollup, and resumes. The
         # delta refuses a published range that is not one chain (a broken seam, a hole, a

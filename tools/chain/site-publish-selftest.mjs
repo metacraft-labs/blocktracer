@@ -696,6 +696,68 @@ test('a store-body row is published only after its bytes verify at publish');
      c.status === 2 && c.stderr.includes('allow-list') && !existsSync(cliOut));
 }
 
+test('a tick verifies only the store-body rows the previous verified run did not (SEC-930)');
+{
+  // S1, S2: follower rows whose bodies are retained here. H: a history row with no retained body
+  // (fetched). A stub verifier COUNTS its calls; `ALT` is a second body it accepts for S1.
+  const S1 = h(41), S2 = h(42), H = h(43), NEWR = h(44);
+  for (const tx of [S1, S2, H, NEWR]) {           // their traces are in the archive mirror
+    writeFileSync(join(cap, `${tx}.ct`), `CT-${tx}`);
+    writeFileSync(join(cap, `${tx}.json`), '{}');
+  }
+  const OK = { [S1]: Buffer.from('s1'), [S2]: Buffer.from('s2'), [H]: Buffer.from('hh'), [NEWR]: Buffer.from('nn') };
+  const ALT = Buffer.from('s1-alt');
+  let calls = 0;
+  const mkVerify = (pin) => { const v = async (tx, bytes) => { calls++;
+    const b = Buffer.from(bytes);
+    if (!(Buffer.compare(b, OK[tx] ?? Buffer.alloc(0)) === 0 || (tx === S1 && Buffer.compare(b, ALT) === 0))) {
+      throw Object.assign(new Error('refused'), { outcome: 'hash-recomputation-failed' });
+    }
+  }; v.pin = pin; return v; };
+  const PIN = { repo: 'stub', rev: 'stub-rev', bodyStoreSha256: 'stub-sha' };
+  const retained = (files) => {
+    const d = join(tmp, `inc-${Math.random().toString(36).slice(2)}`); mkdirSync(d, { recursive: true });
+    for (const [tx, b] of Object.entries(files)) writeFileSync(join(d, `${tx}.bin`), b);
+    return retainedBodyReader([d]);
+  };
+  const fetchBody = async (tx) => OK[tx] ?? null;
+  const rowsOf = (extra = [], s2 = {}) => ({ ...follower, transactions: [
+    traced(10, S1, { bodySource: 'store' }), traced(11, S2, { bodySource: 'store', ...s2 }),
+    traced(12, H, { bodySource: 'store' }), ...extra] });
+  const deltaOf = (f) => computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet' });
+  const tick = async (f, { pin = PIN, previous = null, files = { [S1]: OK[S1], [S2]: OK[S2] } } = {}) => {
+    calls = 0;
+    const out = join(tmp, `inc-out-${Math.random().toString(36).slice(2)}`);
+    const d = deltaOf(f);
+    // A throw is returned, not raised, so a broken rule reddens arms rather than ending the suite.
+    try {
+      const res = await publishDelta(out, d, { verify: mkVerify(pin), readRetained: retained(files), fetchBody,
+        previousBodyVerifier: previous });
+      return { res, calls, bv: JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8')).bodyVerifier };
+    } catch (err) { return { err, calls, res: {}, bv: { rows: {} } }; }
+  };
+  const first = await tick(rowsOf());
+  ck('a missing manifest verifies every store-body row (3), and records them', !first.err && first.calls === 3
+     && Object.keys(first.bv.rows).length === 3 && first.bv.rev === 'stub-rev' && /^r[0-9a-f]{12}$/.test(first.bv.generation));
+  const again = await tick(rowsOf(), { previous: first.bv });
+  ck('unchanged rows are skipped on an exact (row, body) match: 0 verified, 3 skipped',
+     again.calls === 0 && again.res.skipped === 3 && Object.keys(again.bv.rows).length === 3);
+  const added = await tick(rowsOf([traced(13, NEWR, { bodySource: 'store' })]), { previous: first.bv });
+  ck('a NEW row is verified, and only it', added.calls === 1 && added.res.checked === 1 && added.bv.rows[NEWR]);
+  const changedBody = await tick(rowsOf(), { previous: first.bv, files: { [S1]: ALT, [S2]: OK[S2] } });
+  ck('a retained body whose bytes changed is verified again, not trusted',
+     changedBody.calls === 1 && changedBody.bv.rows[S1].body !== first.bv.rows[S1].body);
+  const changedRow = await tick(rowsOf([], { transactionFee: '0x99' }), { previous: first.bv });
+  ck('a row that changed in any field is verified again', changedRow.calls === 1 && changedRow.bv.rows[S2].row !== first.bv.rows[S2].row);
+  const newPin = await tick(rowsOf(), { previous: first.bv, pin: { ...PIN, bodyStoreSha256: 'other-sha' } });
+  ck('a different runtime pin verifies every row again', newPin.calls === 3 && newPin.res.skipped === 0);
+  const malformed = await tick(rowsOf(), { previous: { rows: first.bv.rows } });
+  ck('a manifest with no verifier identity is no set at all: every row verified', malformed.calls === 3);
+  const e = (await tick(rowsOf(), { previous: first.bv, files: { [S1]: Buffer.from('forged'), [S2]: OK[S2] } })).err;
+  ck('a tampered retained body of an already-verified row still refuses, by name',
+     e instanceof BodyRecheckMissing && e.message.includes(S1) && e.exitCode === 65);
+}
+
 test('L3 — the audit reads the TREE against the snapshots as they lie on disk');
 {
   const tree = join(tmp, 'tree');
@@ -927,6 +989,16 @@ test('⑤ an interrupted backfill resumes without re-fetching what it saved');
 const MUTANTS = [
   ['ONE ROW PER TRANSACTION removed: overlapping histories publish a transaction twice',
    'site-publish.mjs', '  rows.length = 0; rows.push(...unique.rows);', '  void unique;'],
+  ['SEC-930 tick: a recorded row is trusted whatever its retained bytes now are',
+   'lib/body-recheck.mjs', 'if (known && bytes !== null && sha256(bytes) === prev.body)', 'if (known && bytes !== null)'],
+  ['SEC-930 tick: a recorded row is trusted even when the row changed',
+   'lib/body-recheck.mjs', 'const known = prev && prev.row === digest;', 'const known = !!prev;'],
+  ['SEC-930 tick: every row is trusted once any manifest exists (a new row skipped)',
+   'lib/body-recheck.mjs', 'const known = prev && prev.row === digest;', 'const known = previous !== null;'],
+  ['SEC-930 tick: NO manifest is read as "everything was verified" (an unretained row skipped)',
+   'lib/body-recheck.mjs', 'if (known && bytes === null) {', 'if ((known || previous === null) && bytes === null) {'],
+  ['SEC-930 tick: a manifest from another verifier (or none named) is accepted',
+   'lib/body-recheck.mjs', '  if (bodyVerifier.rev !== pin.rev || bodyVerifier.bodyStoreSha256 !== pin.bodyStoreSha256) return null;\n', ''],
   ['the store-only gate, re-added: a store or unlabelled trace is withheld again',
    'site-publish.mjs', `    const r = redecide(t0, 'follower');`,
    `    if (t0.bodySource !== 'node' && TRACED_OUTCOMES.includes(t0.outcome)) { rows.push({ txHash: t0.txHash, blockNumber: t0.blockNumber, txIndexInBlock: t0.txIndexInBlock, revertCode: t0.revertCode, outcome: 'pruned', bodySource: t0.bodySource ?? 'store', refusalReason: 'withheld-no-terms', reason: 'no terms' }); continue; }\n    const r = redecide(t0, 'follower');`],
@@ -1060,7 +1132,8 @@ rmSync(tmp, { recursive: true, force: true });
 // arm must redden).
 // +7 for ONE ROW PER TRANSACTION: 6 behaviour arms (the 74- and 5-shaped duplicates, decided over
 // not-attempted, the manifest, the seam, the no-rule refusal) and 1 source mutant.
-const BASE_ARMS = 177;
+// +13 for the SEC-930 tick's incremental re-verify (8 behaviour arms, 5 source mutants).
+const BASE_ARMS = 190;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
