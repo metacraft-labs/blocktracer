@@ -24,8 +24,9 @@
 #   * `raw` is the one bypass, and all 100-odd call sites take the string
 #     another `ui:` block already rendered — composition, not interpolation.
 #     The two hand-built markup strings in the client are `<!doctype html>` and
-#     the sitemap's XML envelope, and the JSON island escapes `<` itself
-#     (`debugger/source_island.nim:134`).
+#     the sitemap's XML envelope (`sitemap_xml.nim`, which XML-escapes every
+#     `<loc>`), and every JSON island is written by
+#     `contract/entrypage.escapeIsland`, which leaves no `<` in it.
 #   * Driven with a poisoned corpus, the payload reached 30 pages and was
 #     escaped on every one of them.
 #

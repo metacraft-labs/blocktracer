@@ -42,6 +42,7 @@ import reader
 import hash_index
 import debugger/replay_engine
 import components/layout   # `SearchBundle`/`SettingsBundle` — the URLs those <script>s name
+import sitemap_xml   # the sitemap's XML: escaped <loc>s, routes checked against the alphabet
 
 const
   DefaultSeed = "blocktracer-demo-0"
@@ -412,28 +413,22 @@ proc installSettingsBundle() =
   echo "  + settings bundle: " & SettingsBundle & " (" &
     $(getFileSize(built) div 1024) & " KB)"
 
-proc urlsetXml(routes: seq[string]): string =
-  result = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-  result.add "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
-  for route in routes:
-    result.add "  <url><loc>" & SiteDomain & route & "</loc></url>\n"
-  result.add "</urlset>\n"
-
 proc writeSitemapFiles(files: OrderedTable[string, seq[string]], only: HashSet[string]) =
   ## S1 (Rendering-And-Delivery §4.4): `sitemap.xml` is an INDEX of per-chain,
   ## per-epoch files, never one file — the single file had grown to 288,187 URLs,
   ## nearly six times the protocol's 50,000. A sealed epoch's file never changes, so
   ## a pack writes only the files it touched (`only`; empty = all) plus the index.
-  var index = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-  index.add "<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+  ##
+  ## The XML is written by `sitemap_xml`: every `<loc>` is XML-escaped, and a
+  ## route or file name outside the route alphabet raises, failing the export.
+  var names: seq[string]
   for file, routes in files:
     doAssert routes.len <= 50_000, file & " holds " & $routes.len & " URLs"
-    index.add "  <sitemap><loc>" & SiteDomain & "/" & file & "</loc></sitemap>\n"
+    names.add file
     if only.len == 0 or file in only:
       ensureDir(parentDir(OutputDir / file))
-      writeFile(OutputDir / file, urlsetXml(routes))
-  index.add "</sitemapindex>\n"
-  writeFile(OutputDir / "sitemap.xml", index)
+      writeFile(OutputDir / file, urlsetXml(SiteDomain, routes))
+  writeFile(OutputDir / "sitemap.xml", sitemapIndexXml(SiteDomain, names))
 
 proc generateSitemap(r: DataRoot) =
   writeSitemapFiles(sitemapFiles(r), initHashSet[string]())
