@@ -93,8 +93,18 @@ identity=$(node "$(dirname "${BASH_SOURCE[0]}")/tree-identity.mjs" "$dest") || {
   echo "stage-live-data-plane: the identity of $dest cannot be computed; refusing" >&2
   exit 1
 }
-echo "staged identity: $identity"
+# THE IDENTITY IS WRITTEN ONLY IN ITS ONE SHAPE, `sha256:` and 64 lowercase hex digits,
+# checked here, right before the write: GITHUB_ENV is read line by line, so a value
+# carrying a newline (or anything else) would set further variables of the deploy job.
+# The digits are listed, not a range, so no locale widens the class; bash's `=~` anchors
+# `$` at the end of the whole string, so an embedded newline does not match.
+identity_shape='^sha256:[0123456789abcdef]{64}$'
+if ! [[ "$identity" =~ $identity_shape ]]; then
+  echo "stage-live-data-plane: the identity of $dest is not sha256:<64 hex digits>; refusing" >&2
+  exit 1
+fi
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "LIVE_ORIGIN=$dest" >> "$GITHUB_ENV"
-  echo "LIVE_ORIGIN_IDENTITY=$identity" >> "$GITHUB_ENV"
+  printf 'LIVE_ORIGIN_IDENTITY=%s\n' "$identity" >> "$GITHUB_ENV"
 fi
+echo "staged identity: $identity"

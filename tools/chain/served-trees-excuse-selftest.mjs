@@ -12,9 +12,16 @@
 // written to this run's scratch directory; the arm that decision exists for must turn red on
 // it, and the real module must hold. The source is checked byte for byte after every mutant.
 //
+// THE STAGE SCRIPT'S IDENTITY WRITE. tools/chain/stage-live-data-plane.sh writes the staged
+// copy's identity to $GITHUB_ENV, which a deploy job reads line by line. Its arms run the real
+// script with two stand-ins on PATH: an `aws` that stages a fixed file per prefix (no test may
+// reach a bucket), and, where an arm needs a value no real tree yields, a `node` that prints
+// that value in place of tree-identity.mjs. Everything the script does with the value is real.
+//
 // Node only. Run: `node tools/chain/served-trees-excuse-selftest.mjs` (in `just sec962-selftest`).
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -130,6 +137,62 @@ console.log('it excuses exactly the listed keys, and nothing else');
   const after = real.applyExcuse([], e, { site });
   ok(after.stale.length === 2 && after.excused.length === 0,
      'the same listing after the delete is STALE: a reuse is a finding, not a silent pass');
+}
+
+console.log('the stage script writes the identity to GITHUB_ENV only in its one shape');
+const fakeBin = join(WORK, 'fake-bin');
+mkdirSync(fakeBin, { recursive: true });
+writeFileSync(join(fakeBin, 'aws'), `#!/usr/bin/env bash
+dest="$4"; prefix="\${3##*/}"
+mkdir -p "$dest" && echo x > "$dest/one-\${prefix}.json"
+`, { mode: 0o755 });
+const nodeBin = join(WORK, 'fake-node-bin');
+mkdirSync(nodeBin, { recursive: true });
+writeFileSync(join(nodeBin, 'node'), '#!/usr/bin/env bash\nprintf %s "$FAKE_IDENTITY"\n', { mode: 0o755 });
+let stageN = 0;
+/** Run `script` (the real stage script unless given) and return its exit and GITHUB_ENV's text. */
+function stage({ script = join(HERE, 'stage-live-data-plane.sh'), fakeIdentity } = {}) {
+  const dest = join(WORK, `staged-${stageN}`);
+  const env = join(WORK, `github-env-${stageN++}`);
+  writeFileSync(env, '');
+  const path = [fakeBin, ...(fakeIdentity === undefined ? [] : [nodeBin]), process.env.PATH].join(':');
+  const r = spawnSync('bash', [script, 'live-bucket', 'https://r2.invalid', dest], { encoding: 'utf8',
+    env: { ...process.env, PATH: path, AWS_ACCESS_KEY_ID: 'id', AWS_SECRET_ACCESS_KEY: 'secret',
+      GITHUB_ENV: env, FAKE_IDENTITY: fakeIdentity ?? '' } });
+  return { code: r.status, env: readFileSync(env, 'utf8'), dest, err: r.stderr };
+}
+const HEX = 'ab'.repeat(32);
+{
+  const r = stage();
+  ok(r.code === 0 && r.env === `LIVE_ORIGIN=${r.dest}\nLIVE_ORIGIN_IDENTITY=${real.treeIdentity(r.dest)}\n`,
+     'CONTROL: a real stage writes LIVE_ORIGIN and the copy\'s own identity, one line each, and nothing else');
+  const nl = stage({ fakeIdentity: `sha256:${HEX}\nEVIL=1` });
+  ok(nl.code === 1 && nl.env === '' && /not sha256:<64 hex digits>/.test(nl.err),
+     'an identity carrying a newline is refused, and nothing is written to GITHUB_ENV');
+  for (const [what, v] of [['63 digits', `sha256:${HEX.slice(1)}`], ['65 digits', `sha256:${HEX}a`],
+    ['upper case', `sha256:${HEX.toUpperCase()}`], ['no prefix', HEX], ['a trailing space', `sha256:${HEX} `],
+    ['empty', '']]) {
+    const r2 = stage({ fakeIdentity: v });
+    ok(r2.code === 1 && r2.env === '', `an identity of another shape (${what}) is refused, and nothing is written`);
+  }
+  const good = stage({ fakeIdentity: `sha256:${HEX}` });
+  ok(good.code === 0 && good.env.endsWith(`\nLIVE_ORIGIN_IDENTITY=sha256:${HEX}\n`),
+     'CONTROL: a value of the one shape is written as given');
+  // MUTATION identity-shape-unchecked: a copy of the script, beside a copy of the tool it runs,
+  // without the shape check writes the injected line, which the newline arm refuses.
+  const src = readFileSync(join(HERE, 'stage-live-data-plane.sh'), 'utf8');
+  const site = 'if ! [[ "$identity" =~ $identity_shape ]]; then';
+  assert.equal(src.split(site).length - 1, 1, 'mutation identity-shape-unchecked: its site is not exactly once');
+  const mdir = join(WORK, 'mutant-stage');
+  mkdirSync(mdir, { recursive: true });
+  writeFileSync(join(mdir, 'stage-live-data-plane.sh'), src.replace(site, 'if false; then'));
+  const m = stage({ script: join(mdir, 'stage-live-data-plane.sh'), fakeIdentity: `sha256:${HEX}\nEVIL=1` });
+  ok(m.code === 0 && m.env.split('\n').includes('EVIL=1'),
+     'MUTATION identity-shape-unchecked: without the check a newline in the value sets another variable, which the arm refuses');
+  const body = src.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  ok(!/GITHUB_OUTPUT|GITHUB_PATH|curl|wget/.test(body)
+     && (body.match(/>>\s*"\$GITHUB_ENV"/g) ?? []).length === 2,
+     'the script writes GITHUB_ENV in exactly two places, and no GITHUB_OUTPUT, GITHUB_PATH or other network call');
 }
 
 console.log('the mutations: each arm turns red when its decision is taken out');
