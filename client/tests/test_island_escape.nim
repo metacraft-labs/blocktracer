@@ -1,0 +1,157 @@
+## The two hand-written serialisations the static export puts into served
+## bytes outside the `ui:` DSL, and the property each must keep.
+##
+## 1. **The source island** (`debugger/source_island.encodeSourceIsland`). It
+##    is served as the contents of a `<script type="application/json">`
+##    element, and every string in it — file paths, file text, the pane's
+##    reason and notes — comes from a recording or a chain. The property is that
+##    the island NEVER contains a raw `<`, whatever those strings are, so
+##    `</script` and `<!--` cannot form inside the element; and that it still
+##    parses to the values it was built from. It is checked over a real
+##    `EditorPane` filled with hostile values from a fixed seed.
+##
+## 2. **The sitemap** (`sitemap_xml`). Every `<loc>` is XML-escaped, and a route
+##    segment outside the identifier alphabet the routes are built from is
+##    refused by name rather than written or dropped. The output must parse as
+##    XML.
+##
+## No mocks: both producers are pure functions over values this file builds.
+
+import std/[unittest, json, random, strutils, streams, xmlparser, xmltree]
+import ../src/debugger/session_view
+import ../src/debugger/source_document
+import ../src/debugger/source_island
+import ../src/sitemap_xml
+import ../../tests/island_hostile_pool
+
+const Seed = 0x5_1A_4D
+
+proc hostilePane(r: var Rand, p: seq[string]): EditorPane =
+  ## A pane whose every free-text field is hostile, built through the same
+  ## constructor the export uses for its documents.
+  result.availability = SourceAvailabilityView.srcSourceLevel
+  result.reason = randomString(r, p)
+  result.listingCaption = randomString(r, p)
+  result.attributionNote = randomString(r, p)
+  result.coverageNote = randomString(r, p)
+  for _ in 0 .. r.rand(0 .. 2):
+    var text = ""
+    for _ in 0 .. r.rand(0 .. 4): text.add randomString(r, p) & "\n"
+    result.documents.add newSourceDocument(
+      "src/" & randomString(r, p) & ".nr", "noir", text)
+
+proc islandInvariantBreaks(island: string): seq[string] =
+  ## The island's invariants, each stated by name here rather than only through
+  ## the shared `violations`: no raw `<`; no raw U+2028 or U+2029 (each is a line
+  ## terminator to an older JavaScript parser and invisible on the page); no
+  ## `<!--`; and no `</script` in ANY letter case, since the HTML tokenizer
+  ## matches the end tag case-insensitively.
+  if '<' in island: result.add "raw <"
+  if cps([0x2028]) in island: result.add "raw U+2028"
+  if cps([0x2029]) in island: result.add "raw U+2029"
+  if "<!--" in island: result.add "contains <!--"
+  if "</script" in island.toLowerAscii: result.add "contains </script (any case)"
+
+suite "the source island never carries a raw <":
+  test "for hostile path, text and reason fields, over a real EditorPane":
+    echo "  source island property seed: ", Seed
+    var r = initRand(Seed)
+    let p = pool()
+    var failures = 0
+    for i in 0 ..< 1500:
+      let pane = hostilePane(r, p)
+      let island = encodeSourceIsland(pane)
+      var bad: seq[string]
+      bad.add islandInvariantBreaks(island)
+      bad.add violations(island)
+      try:
+        let j = parseJson(island)
+        if j["reason"].getStr != pane.reason: bad.add "reason differs"
+        if j["coverageNote"].getStr != pane.coverageNote: bad.add "coverageNote differs"
+        for k, d in pane.documents:
+          if j["documents"][k]["path"].getStr != d.path: bad.add "path differs"
+          if j["documents"][k]["text"].getStr != documentText(d): bad.add "text differs"
+      except CatchableError as e:
+        bad.add "does not parse: " & e.msg
+      if bad.len > 0:
+        inc failures
+        if failures <= 5: echo "  iteration ", i, ": ", bad.join("; ")
+    check failures == 0
+
+  test "the fixed breakouts, one at a time":
+    for payload in ["</script>", "</script><script>alert(1)</script>", "<!--",
+                    "<!--<script>", "</SCRIPT >"]:
+      var pane: EditorPane
+      pane.availability = srcSourceLevel
+      pane.reason = payload
+      pane.documents = @[newSourceDocument(payload & ".nr", "noir", payload & "\n")]
+      let island = encodeSourceIsland(pane)
+      check '<' notin island
+      check islandInvariantBreaks(island).len == 0
+      check violations(island).len == 0
+      check parseJson(island)["reason"].getStr == payload
+
+  test "no raw line or paragraph separator, no <!--, no </script in any case":
+    let sep = cps([0x2028]) & "x" & cps([0x2029])
+    for payload in [sep, "a" & sep & "</ScRiPt>" & sep, "<!--" & sep & "-->",
+                    "</SCRIPT", "</script", "</sCrIpT >", "<!--<SCRIPT>"]:
+      var pane: EditorPane
+      pane.availability = srcSourceLevel
+      pane.reason = payload
+      pane.coverageNote = payload
+      pane.documents = @[newSourceDocument("d/" & payload & ".nr", "noir",
+                                           payload & "\n" & payload & "\n")]
+      let island = encodeSourceIsland(pane)
+      let breaks = islandInvariantBreaks(island)
+      check breaks.len == 0
+      if breaks.len > 0: echo "  breaks: ", breaks.join("; ")
+      let j = parseJson(island)
+      check j["reason"].getStr == payload
+      check j["documents"][0]["path"].getStr == "d/" & payload & ".nr"
+
+suite "the sitemap: every <loc> is XML-escaped, every route segment is in the alphabet":
+  const Domain = "https://blocktracer.org"
+
+  proc locs(xml: string): seq[string] =
+    var errors: seq[string]
+    let doc = parseXml(newStringStream(xml), "sitemap", errors)
+    check errors.len == 0
+    for loc in doc.findAll("loc"): result.add loc.innerText
+
+  test "a domain carrying & < > \" ' is escaped and re-parses to itself":
+    let domain = "https://h.example/?a=1&b=<2>\"'"
+    let xml = urlsetXml(domain, @["/", "/demo/tx/0xab", "/ton/tx/Ab-_c="])
+    check "&b=" notin xml
+    check "<2>" notin xml
+    check "&amp;b=&lt;2&gt;&quot;&apos;" in xml
+    check locs(xml) == @[domain & "/", domain & "/demo/tx/0xab",
+                         domain & "/ton/tx/Ab-_c="]
+    let index = sitemapIndexXml(domain, @["sitemap/site.xml", "sitemap/demo/e0.xml"])
+    check locs(index) == @[domain & "/sitemap/site.xml",
+                           domain & "/sitemap/demo/e0.xml"]
+
+  test "the alphabet the routes are built from is accepted":
+    let routes = @["/", "/chains", "/demo/blocks/from/120", "/demo/tx/0xabc",
+                   "/demo/address/0xab/seg/10-20", "/demo/address/0xab/code",
+                   "/solana/tx/5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnb",
+                   "/ton/tx/Ab-_c=", "/cardano/address/addr1qxy"]
+    check locs(urlsetXml(Domain, routes)).len == routes.len
+
+  test "a route segment carrying & or < is refused by name":
+    for bad in ["/demo/tx/a&b", "/demo/tx/a<b", "/demo/tx/a>b", "/demo/tx/a\"b",
+                "/demo/tx/a'b", "/de mo/tx/ab", "/demo/tx/a.b", "/demo//ab",
+                "demo/tx/ab", "/demo/tx/ab/"]:
+      var refused = false
+      try:
+        discard urlsetXml(Domain, @["/demo/tx/ok", bad])
+      except ValueError as e:
+        refused = bad in e.msg
+      check refused
+
+  test "a sitemap file name outside the alphabet is refused by name":
+    var refused = false
+    try:
+      discard sitemapIndexXml(Domain, @["sitemap/de&mo/e0.xml"])
+    except ValueError as e:
+      refused = "sitemap/de&mo/e0.xml" in e.msg
+    check refused

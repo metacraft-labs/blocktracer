@@ -518,6 +518,6 @@ proc debugPage*(s: DebugSessionView): string =
       # whose panes have a document to carry.
       if sourceIsland.len > 0:
         script(`type` = "application/json", id = SourceIslandId):
-          # Pre-escaped by `encodeSourceIsland` — every `<` is `<`, so the
-          # element cannot be closed early by its own contents.
+          # Pre-escaped by `encodeSourceIsland` (`escapeIsland`): no `<` is
+          # left, so the element cannot be closed early by its own contents.
           raw sourceIsland

@@ -24,8 +24,9 @@
 #   * `raw` is the one bypass, and all 100-odd call sites take the string
 #     another `ui:` block already rendered — composition, not interpolation.
 #     The two hand-built markup strings in the client are `<!doctype html>` and
-#     the sitemap's XML envelope, and the JSON island escapes `<` itself
-#     (`debugger/source_island.nim:134`).
+#     the sitemap's XML envelope (`sitemap_xml.nim`, which XML-escapes every
+#     `<loc>`), and every JSON island is written by
+#     `contract/entrypage.escapeIsland`, which leaves no `<` in it.
 #   * Driven with a poisoned corpus, the payload reached 30 pages and was
 #     escaped on every one of them.
 #
@@ -40,6 +41,8 @@
 # HOW IT RUNS
 # -----------
 #   1. derive a hostile chain corpus from a real capture (tools/ci/hostile-chain-corpus.mjs)
+#      and check it left every field an ingest rule reads as captured
+#      (tools/ci/hostile-corpus-precheck.mjs)
 #   2. stage it under client/fixtures/chain/ so the exporter ingests it
 #   3. compile and run src/static_export.nim into a scratch dist/
 #   4. tokenise every page and assert the payload never became markup, with a
@@ -51,9 +54,12 @@
 #
 # Exit codes:
 #   0  the boundary held
-#   1  a chain-controlled byte became markup
+#   1  a finding: a chain-controlled byte became markup, an island broke its
+#      invariants, or published JSON carried the payload raw. Findings are
+#      reported before any floor, so a finding is never reported as exit 3.
 #   2  the export did not build or run
-#   3  nothing was measured
+#   3  nothing was measured (REACHED 0, the corpus pre-check, too few carrying
+#      pages), or a floor was not met (the island or the non-vacuity floor)
 
 set -uo pipefail
 
@@ -68,6 +74,10 @@ slug="hostile-gate"
 # healthy run produces (30 measured) and comfortably over zero, which is the
 # number this floor exists to refuse.
 min_carriers=20
+# The island and non-vacuity floors are chosen by the manifest the generator
+# writes beside the corpus (`<staged>.manifest.json`, see
+# tools/ci/check-untrusted-text.mjs's header): never by this script.
+manifest="${staged}.manifest.json"
 
 if [ ! -d "${corpus_src}" ]; then
 	echo "untrusted-text.sh: no capture to derive a hostile corpus from" >&2
@@ -76,12 +86,19 @@ if [ ! -d "${corpus_src}" ]; then
 fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/untrusted-text.XXXXXX")"
-cleanup() { rm -rf "${staged}" "${work}"; }
+cleanup() { rm -rf "${staged}" "${manifest}" "${work}"; }
 trap cleanup EXIT
 
 echo "== deriving the hostile corpus =="
 node "${repo_root}/tools/ci/hostile-chain-corpus.mjs" \
 	"${corpus_src}" "${staged}" "${slug}" || exit 2
+
+echo "== checking the corpus left every rule-read field as captured =="
+# Node only, before the Nim build: a corpus that poisoned a field an ingest rule
+# reads would be refused or withheld by the export, which would then measure
+# nothing. This names the field instead (tools/ci/hostile-corpus-precheck.mjs).
+node "${repo_root}/tools/ci/hostile-corpus-precheck.mjs" \
+	"${corpus_src}" "${staged}" "${slug}" || exit 3
 
 echo "== exporting the site over it =="
 # No -d:searchBundle / -d:settingsBundle: those defines make the exporter
@@ -112,7 +129,8 @@ grep -F -- "/${slug}" "${work}/export.log" || {
 
 echo "== asserting the boundary held =="
 node "${repo_root}/tools/ci/check-untrusted-text.mjs" \
-	"${work}/dist" --min-carriers "${min_carriers}"
+	"${work}/dist" --min-carriers "${min_carriers}" \
+	--manifest "${manifest}"
 rc=$?
 if [ "${rc}" -eq 0 ]; then
 	echo "untrusted-text.sh: PASS"

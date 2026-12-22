@@ -143,6 +143,8 @@ test: recordings-test prepare-recordings
     # it runs only here. `ci/test/ci-coverage.sh` step 1c fails by name on one
     # that is missing there; four were, and three of them went red unseen.
     {{rq}} nim c -r --hints:off tests/tcontract.nim
+    # The inline JSON island writer, as a property over random hostile values.
+    {{rq}} nim c -r --hints:off tests/tislandescape.nim
     {{rq}} nim c -r --hints:off tests/tpublish.nim
     just test-publish-sigterm
     {{rq}} nim c -r --hints:off tests/tclientsdk.nim

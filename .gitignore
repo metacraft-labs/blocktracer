@@ -183,6 +183,7 @@ nimcache/
 # up, which for this particular fixture would mean publishing `<btprobe>` on a
 # real deploy.
 /client/fixtures/chain/.hostile-gate/
+/client/fixtures/chain/.hostile-gate.manifest.json
 
 # The recorder conformance kit, STAGED as a released artifact by
 # `just conformance-kit-release`: three built binaries plus a copy of the

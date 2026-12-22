@@ -17,12 +17,17 @@
 //
 //   * source bundle FILE PATHS and FILE CONTENTS — the largest surface by far,
 //     and the one the syntax highlighter and the document tabs read;
-//   * a bundle's `origin`, which is where a contract's own name arrives;
+//   * a bundle's `origin`, which is where a contract's own name arrives —
+//     for a capture the source-display rule does not judge (see the source
+//     bundles below; for one it judges, `origin` must name the pinned release
+//     and one identifier, so it is a rule-read field and is kept as captured);
 //   * every non-structural string on the snapshot — revert reasons, refusal
 //     detail, rung explanations, labels, endpoints, versions.
 //
-// Structural values are left EXACTLY as captured. Poisoning a hash, a path
-// reference or an enum spelling does not make the fixture hostile; it makes it
+// Structural values, and every field an ingest rule reads
+// (tools/ci/hostile-corpus-precheck.mjs), are left EXACTLY as captured.
+// Poisoning a hash, a path reference or an enum spelling does not make the
+// fixture hostile; it makes it
 // unpublishable, and an ingest that refuses it measures nothing. That
 // distinction was learned the hard way: the first version of this transform
 // poisoned `outcome`/`kind`/`origin` on the snapshot as well, and the contract's
@@ -33,6 +38,7 @@
 //   node tools/ci/hostile-chain-corpus.mjs <srcCaptureDir> <destDir> <chainSlug>
 import fs from "node:fs";
 import path from "node:path";
+import { SNAPSHOT_RULE_READ, sourceDisplayInScope } from "./hostile-corpus-precheck.mjs";
 
 const [src, dest, slug] = process.argv.slice(2);
 if (!src || !dest || !slug) {
@@ -47,6 +53,28 @@ if (!src || !dest || !slug) {
 //   javascript:…       a scheme, if the value lands in an href/src
 //   &btprobe;          an entity, if `&` is not escaped
 export const PAYLOAD = '<btprobe>" btprobe=1 x="javascript:btprobe()&btprobe;';
+
+// A second payload, for the INLINE JSON ISLANDS rather than the HTML around
+// them. An island is the contents of a `<script type="application/json">`
+// element, where `</script` ends the element and `<!--` changes how the rest of
+// it is tokenised, so both appear here, in the forms a source file or a revert
+// reason could carry them. Beside them are characters that change how text
+// LOOKS without changing what it says: bidi overrides and isolates, a C1
+// control, the line and paragraph separators, a zero-width space and a tag
+// character (above U+FFFF, so a writer must use a surrogate pair). They are
+// built from code points so this file carries none of them raw.
+// tools/ci/check-untrusted-text.mjs asserts that every island stays one
+// parseable JSON value and contains no `<!--`.
+export const ISLAND_PAYLOAD =
+  "</script><script>btprobe()</script><!--<script>" +
+  String.fromCodePoint(
+    0x202e, 0x2066, 0x2069, 0x200f, 0x061c, // bidi override, isolates, marks
+    0x0085, 0x009b,                         // C1
+    0x2028, 0x2029,                         // line / paragraph separator
+    0x200b, 0xfeff, 0x00ad,                 // invisible format characters
+    0xe0041,                                // a tag character
+  ) +
+  "@btprobe";
 
 // Keys whose value the ingest keys off. See the header.
 const STRUCTURAL_KEYS = new Set([
@@ -90,33 +118,62 @@ const STRUCTURAL_KEYS = new Set([
 // outside their closed set by `S5-IDENTIFIER-ENCODING-CLOSED`. No committed
 // capture declares the member yet, so this is not what is failing today; it is
 // the same landmine one fixture refresh away, and it costs one line to remove.
+//
 const STRUCTURAL_SUBTREES = new Set(["identifierEncoding"]);
+
+// AND EVERY PATH AN INGEST RULE READS, BY PATH. A member name cannot say it:
+// `reason` is a producer's sentence on a transaction and an enum on a skipped
+// entry, `name` is free text in one place and a pinned package in another, and a
+// recorder's `id` is a token the source-display table lists. So the paths the
+// rules read are listed once, in tools/ci/hostile-corpus-precheck.mjs with the
+// rule that reads each, and this transform leaves every one of them — and
+// everything under it — exactly as captured. The pre-check then asserts the
+// same list over the result, so the two cannot drift apart.
+const RULE_READ = new Set(SNAPSHOT_RULE_READ.map(([p]) => p));
+const ruleRead = (p) => {
+  for (const r of RULE_READ) if (p === r || p.startsWith(r + ".") || p.startsWith(r + "[]"))
+    return true;
+  return false;
+};
 
 const looksStructural = (s) =>
   /^0x[0-9a-fA-F]*$/.test(s) ||
   /^[0-9]+$/.test(s) ||
+  // A commit or a digest written without `0x`: 40 or 64 hex characters.
+  /^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(s) ||
   /^\d{4}-\d\d-\d\dT/.test(s) ||
   /^(ct|sources|instructions|calltrace|positions)\//.test(s);
 
-function poison(v, key) {
-  if (typeof v === "string")
-    return STRUCTURAL_KEYS.has(key) || looksStructural(v) ? v : v + PAYLOAD;
-  if (Array.isArray(v)) return v.map((x) => poison(x, key));
+// `p` is the value's path with array indices written `[]`, as the pre-check's
+// list spells them.
+// Every path this run actually poisoned, for the manifest below.
+const poisonedPaths = new Set();
+
+function poison(v, key, p) {
+  if (ruleRead(p)) return v;
+  if (typeof v === "string") {
+    if (STRUCTURAL_KEYS.has(key) || looksStructural(v)) return v;
+    poisonedPaths.add("snapshot.json " + p);
+    return v + PAYLOAD + ISLAND_PAYLOAD;
+  }
+  if (Array.isArray(v)) return v.map((x) => poison(x, key, p + "[]"));
   if (v && typeof v === "object") {
     if (STRUCTURAL_SUBTREES.has(key)) return v;
     const o = {};
-    for (const k of Object.keys(v)) o[k] = poison(v[k], k);
+    for (const k of Object.keys(v)) o[k] = poison(v[k], k, p ? p + "." + k : k);
     return o;
   }
   return v;
 }
 
 fs.rmSync(dest, { recursive: true, force: true });
+// A manifest left by an earlier run must not describe this one.
+fs.rmSync(dest + ".manifest.json", { force: true });
 fs.cpSync(src, dest, { recursive: true });
 
 // ── the snapshot ───────────────────────────────────────────────────────────
 const snap = JSON.parse(fs.readFileSync(path.join(src, "snapshot.json"), "utf8"));
-const out = poison(snap, "");
+const out = poison(snap, "", "");
 // The slug is NOT poisoned. It is a directory name and a URL segment written by
 // this repository's own capture configuration, not by a chain — a different
 // question from this gate's, and one whose answer is a path, not an escape.
@@ -148,9 +205,20 @@ if (fs.existsSync(arPath)) {
 // recording's position stream still resolves to a document and the source pane
 // still renders. A poisoned TWIN is added beside it for the tab strip, the file
 // tree and the anchor mangling to carry as well.
+//
+// ONLY FOR A CAPTURE THE SOURCE-DISPLAY RULE DOES NOT JUDGE. For one it judges
+// (tools/chain/source-display.json: a listed chain prefix, recorder or
+// instruction set), a bundle is shown only when its binding agrees with the
+// capture's artifact entries (S5-SOURCE-BINDING-AGREE) and the debug digest
+// recomputed over its files is the one every record states. Its files are the
+// pinned release's bytes, so no chain decides them: poisoned, the bundle would
+// be withheld or the capture refused, and the source pane would measure
+// nothing. Such a capture's hostile text arrives through the snapshot's
+// free-text members instead.
 const sdir = path.join(dest, "sources");
 let poisonedBundles = 0;
-if (fs.existsSync(sdir)) {
+const judged = sourceDisplayInScope(dest, slug);
+if (!judged && fs.existsSync(sdir)) {
   for (const f of fs.readdirSync(sdir)) {
     const p = path.join(sdir, f);
     const j = JSON.parse(fs.readFileSync(p, "utf8"));
@@ -159,16 +227,47 @@ if (fs.existsSync(sdir)) {
       if (b.files) {
         const nf = {};
         for (const [k, v] of Object.entries(b.files)) {
-          nf[k] = "// " + PAYLOAD + '\nlet probe = "' + PAYLOAD + '";\n' + v;
+          nf[k] = "// " + PAYLOAD + ISLAND_PAYLOAD + '\nlet probe = "' + PAYLOAD + '";\n' + v;
           nf[path.dirname(k) + "/" + PAYLOAD + ".nr"] = "// " + PAYLOAD;
         }
         b.files = nf;
       }
       poisonedBundles++;
+      if (b.origin) poisonedPaths.add("sources/*.json bundles[].origin");
+      if (b.files) poisonedPaths.add("sources/*.json bundles[].files");
     }
     fs.writeFileSync(p, JSON.stringify(j));
   }
 }
 
+// ── the manifest: what this run poisoned, and whether any of it reaches an island ──
+//
+// Written by this transform beside the corpus (`<dest>.manifest.json`), and read
+// by tools/ci/check-untrusted-text.mjs to choose its island floor, so the floor
+// follows what was actually poisoned rather than a flag a caller sets.
+//
+// ISLAND_REACHING is the set of corpus fields whose text reaches an inline JSON
+// island. The client's one island is the debug route's source island
+// (`debugger/source_island.encodeSourceIsland`), and the only chain-controlled
+// text in it is a source bundle's file paths and contents (its documents). Its
+// other members are built from counts, addresses and fixed sentences
+// (`demo_session`, `viewutil.unpositionedCauseNote`,
+// `instruction_listing.listingCaption`), and none of the snapshot's free-text
+// members reaches it. So a corpus whose bundles were left as captured — every
+// capture the source-display rule judges — poisons no island-reaching field.
+const ISLAND_REACHING = ["sources/*.json bundles[].files"];
+const poisoned = [...poisonedPaths].sort();
+const manifest = {
+  format: "blocktracer/hostile-corpus-manifest@1",
+  chain: slug,
+  judged,
+  payloads: { payload: PAYLOAD, island: ISLAND_PAYLOAD },
+  poisonedPaths: poisoned,
+  islandReaching: ISLAND_REACHING,
+  islandReachingPoisoned: poisoned.some((x) => ISLAND_REACHING.includes(x)),
+};
+fs.writeFileSync(dest + ".manifest.json", JSON.stringify(manifest, null, 1) + "\n");
+
 console.log(
-  `hostile corpus: ${dest} (chain '${slug}', ${poisonedBundles} source bundle(s) poisoned)`);
+  `hostile corpus: ${dest} (chain '${slug}', ${poisonedBundles} source bundle(s) poisoned` +
+  (judged ? "; the source-display rule judges this capture, so its bundles are as captured)" : ")"));

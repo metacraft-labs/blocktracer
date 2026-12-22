@@ -125,7 +125,7 @@ preview-live: export-hydrated replay-engine
 
 # Run the client suites: the static-export round trip, BlockTracer's own
 # ViewModel layer (M12), and the debug route (M8a/M8b).
-test: prepare-recordings test-email-shield test-ct-components-css test-export test-render-pack test-viewmodels test-debug-route test-entry-state test-hydration-tag test-explorer-breadth test-chain-provenance test-chain-reach test-capability-tour test-instruction-listing test-selection-detail test-noir-frame-folding test-frame-identity-jump test-chain-origins test-address-history test-solana-staging test-searchboot
+test: prepare-recordings test-email-shield test-island-escape test-ct-components-css test-export test-render-pack test-viewmodels test-debug-route test-entry-state test-hydration-tag test-explorer-breadth test-chain-provenance test-chain-reach test-capability-tour test-instruction-listing test-selection-detail test-noir-frame-folding test-frame-identity-jump test-chain-origins test-address-history test-solana-staging test-searchboot
 
 # The browser's half of search, run without a browser: `nim js -r`, which is how
 # `searchboot.nim` can be tested at all. Its `importjs` boundary procs make the
@@ -161,6 +161,13 @@ test-searchboot:
 # reference real /d demo data, and that the design-system token layer resolved.
 test-export: prepare-recordings
     {{rq}} nim c -r --mm:orc --hints:off tests/test_static_export.nim
+
+# The two hand-built serialisations in served bytes: the source island never
+# carries a raw `<` (a property over a real EditorPane with hostile fields), and
+# the sitemap's `<loc>`s are XML-escaped over routes checked against the route
+# alphabet. Needs no recordings.
+test-island-escape:
+    {{rq}} nim c -r --mm:orc --hints:off tests/test_island_escape.nim
 
 # Tier-1 tests for BlockTracer's OWN ViewModels (Front-End-Architecture.md §3):
 # every chain-shaped degraded state from Page-Descriptions.md §14, established
