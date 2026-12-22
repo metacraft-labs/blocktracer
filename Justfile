@@ -582,6 +582,7 @@ sec962-selftest:
     node tools/chain/frozen-bundles-selftest.mjs
     node tools/chain/follow-to-tip-raced-selftest.mjs
     node tools/chain/check-served-trees-selftest.mjs
+    node tools/chain/served-trees-excuse-selftest.mjs
     node tools/chain/scratch-attestation-guard-selftest.mjs
     node tools/chain/publish-invocations-selftest.mjs
     python3 -I tools/chain/registry-tree-gate-selftest.py

@@ -12,6 +12,7 @@
 //        --pointer-targets DIR [--cache DIR] [--drops FILE] [--helper BIN]
 //        [--private-path-patterns FILE] [--private-path-allowlist FILE]
 //        [--verdict-out FILE] [--new-chain C]...
+//        [--excuse-listing FILE --excuse-listing-sha256 HEX]
 //   node tools/chain/check-served-trees.mjs --origin URL|DIR --chain C \
 //        --generation G --upload-tree DIR --pointer-targets DIR …
 //
@@ -90,12 +91,44 @@
 // and a file already at that path is removed first, so a stale verdict never survives
 // a run that could not judge.
 //
+// THE ONE-DEPLOY EXCUSE (Publishing-And-Caching §7.1). A transaction that a generation newly
+// withholds still has the traces it was served before, at their old addresses, and rule 4
+// fails them in the live copy. The operator's removal publishes the withholding generation
+// first and deletes those traces after, so that one deploy runs with an excuse:
+//
+//   --excuse-listing FILE         the recorded `list-withheld-served-objects.mjs --json`
+//   --excuse-listing-sha256 HEX   the sha256 the operator recorded for exactly those bytes
+//
+// Both or neither. The listing itself states the trees it was made from: the lister writes
+// the staged copy's identity, the upload's identity and the generation the deploy will serve
+// INTO the listing, so the recorded sha256 covers them. The run is REFUSED (exit 2) when the
+// file's bytes do not hash to the recorded sha256, when the listing is not a complete one (it
+// lists something it could not cover, or names a chain this run does not check), when the
+// trees this run reads do not have the identities the listing states (each is recomputed here,
+// from `--pointer-targets` and `--site`; no identity is taken from the command line), or when
+// the generation this run would serve is not the one the listing states. A tree's identity is
+// `sha256:` over its sorted keys, one line `KEY\tSHA256-OF-BYTES\n` each (`treeIdentity`,
+// also printed by `tree-identity.mjs` and the stage script); a key holding a control
+// character has none, so no key can forge another's line. So the excuse can only be used on
+// the trees the listing was made from.
+//
+// A finding is excused only when it is a `withheld-trace` or `withheld-debug-data` finding
+// of the listing's chain, its object is EXACTLY one of the listed keys (never a prefix, a
+// directory or a transaction), and the upload does not carry that key's trace directory (the
+// lister's own rule, `uploadCarriesTraceDir`). Every other finding
+// fails the run as before. And every finding the listing records must still be reported: a
+// listing that names a finding this run does not see is stale (its keys were deleted, or it
+// was made for other trees), and that fails the run. The excuse is therefore usable for one
+// deploy only: after the delete it no longer matches, and a deploy that skips the delete
+// and runs without it is refused on the same keys. The verdict records the listing's sha256
+// and every finding it excused, so a reuse is visible.
+//
 // Exit 0 when every check passes, 1 on a finding, 2 on a usage error, a refused
-// `--pointer-targets`, a refused pattern file or a refused allow-list.
+// `--pointer-targets`, a refused pattern file, a refused allow-list or a refused excuse.
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -304,6 +337,178 @@ export function helperArgs({ site, live, chains, cacheDir, drops, patterns, allo
   return args;
 }
 
+/** The checks whose findings the one-deploy excuse may cover: rule 4's withheld kinds. */
+export const EXCUSABLE_CHECKS = new Set(['withheld-trace', 'withheld-debug-data']);
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR = /[\u0000-\u001f\u007f]/;
+
+/** The trace directory (`t/<a>/<b>/<id>`) a tree-relative key lies in, or null. */
+export function traceDirOf(rel) {
+  const parts = rel.split('/');
+  return parts.length >= 5 && parts[0] === 't' ? parts.slice(0, 4).join('/') : null;
+}
+
+/**
+ * Whether the upload `site` carries the trace directory `key` lies in (or `key` itself when it
+ * lies in none). A trace directory is one object to a reader, so a directory the upload carries
+ * is the new generation's own: the lister never lists it and the excuse never covers it.
+ */
+export function uploadCarriesTraceDir(site, key) {
+  return existsSync(join(site, traceDirOf(key) ?? key));
+}
+const IDENTITY = /^sha256:[0-9a-f]{64}$/;
+
+/**
+ * A tree's identity: `sha256:` over its sorted tree-relative keys, one line
+ * `KEY\tSHA256-OF-BYTES\n` each. Two trees have one identity exactly when they hold the
+ * same keys with the same bytes. Anything but a regular file or a directory (a symbolic
+ * link, a device) throws: no staged copy or upload holds one, and its bytes are not its own.
+ */
+export function treeIdentity(root) {
+  const lines = [];
+  const walk = (rel) => {
+    for (const n of readdirSync(rel ? join(root, rel) : root).sort()) {
+      const r = rel ? `${rel}/${n}` : n;
+      // A name holding a control character (a tab or a newline among them) could write a line
+      // that reads as another key's; no tree a deploy serves holds one, so it has no identity.
+      if (CONTROL_CHAR.test(n)) throw new Error(`${JSON.stringify(join(root, r))} holds a control character`);
+      const st = lstatSync(join(root, r));
+      if (st.isDirectory()) walk(r);
+      else if (st.isFile()) lines.push(`${r}\t${createHash('sha256').update(readFileSync(join(root, r))).digest('hex')}\n`);
+      else throw new Error(`${join(root, r)} is neither a file nor a directory`);
+    }
+  };
+  walk('');
+  // Sorted by code unit over the whole key, not per directory level, so the order does not
+  // depend on how the walk descends.
+  lines.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const h = createHash('sha256');
+  for (const l of lines) h.update(l);
+  return `sha256:${h.digest('hex')}`;
+}
+
+/**
+ * Why the trees are not the ones the excuse was recorded for, or `[]`: each recorded
+ * identity is recomputed and compared, and any difference refuses the run.
+ */
+export function identityRefusals({ site, live, stagedIdentity, uploadIdentity }) {
+  const out = [];
+  for (const [what, dir, want] of [['the staged live copy', live, stagedIdentity], ['the upload', site, uploadIdentity]]) {
+    if (!IDENTITY.test(want ?? '')) { out.push(`the recorded identity of ${what} is not sha256:<64 hex>`); continue; }
+    let got;
+    try { got = treeIdentity(dir); } catch (e) { out.push(`the identity of ${what} cannot be computed: ${e.message}`); continue; }
+    if (got !== want) out.push(`${what} (${dir}) has identity ${got}, not the recorded ${want}: it is not the tree the listing was made from`);
+  }
+  return out;
+}
+
+/**
+ * The generation a deploy of `site` serves for `chain`, as the check decides it with `live` as
+ * the origin (`servedGenerationFindings`): the upload's own pointer's, else the origin's. The
+ * lister records it in the listing; under the deploy lock the staged copy is the origin.
+ */
+export function servedGenerationOf(site, live, chain) {
+  const up = readLocal(site, `d/${chain}/current.json`);
+  const cur = readLocal(live, `d/${chain}/current.json`);
+  const gen = (typeof up?.generation === 'string' && up.generation) || (typeof cur?.generation === 'string' && cur.generation);
+  return gen || null;
+}
+
+/**
+ * Why this run may not use the excuse for the generation it serves, or `null`: the listing
+ * was made for the deploy of ONE generation of its chain (`servedGenerationOf`, as the
+ * lister read it), and `generations` maps each chain to the generation this run serves.
+ */
+export function excuseGenerationRefusal(excuse, generations) {
+  const serves = generations[excuse.chain];
+  if (serves === excuse.generation) return null;
+  return `this run serves generation ${serves ?? '(none)'} of ${excuse.chain}, and the excuse `
+    + `listing was made for generation ${excuse.generation}`;
+}
+
+/**
+ * Why the trees this run reads are not the ones the excuse's listing was made from, or `[]`:
+ * both identities are recomputed from the trees and compared with the values the LISTING
+ * states, which its recorded sha256 covers. Nothing given on the command line takes part.
+ */
+export function excuseTreeRefusals(excuse, { site, live }) {
+  return identityRefusals({ site, live, stagedIdentity: excuse.stagedIdentity, uploadIdentity: excuse.uploadIdentity });
+}
+
+/**
+ * Read the excuse: the recorded listing at `path`, which must hash to `sha256`. Returns
+ * `{ sha256, chain, generation, stagedIdentity, uploadIdentity, keys: Set, findings: Set }`
+ * (the trees and generation the listing states, every listed key, and every finding text it
+ * records), or throws why it is refused. Exported for the selftest.
+ */
+export function readExcuse(path, sha256) {
+  if (!SHA256_HEX.test(sha256 ?? '')) throw new Error('--excuse-listing-sha256 is not 64 lowercase hex digits');
+  let bytes;
+  try { bytes = readFileSync(path); } catch (e) { throw new Error(`the excuse listing cannot be read: ${e.message}`); }
+  const got = createHash('sha256').update(bytes).digest('hex');
+  if (got !== sha256) throw new Error(`the excuse listing hashes to ${got}, not the recorded ${sha256}`);
+  let doc;
+  try { doc = JSON.parse(bytes.toString('utf8')); } catch { throw new Error('the excuse listing is not JSON'); }
+  if (!doc || typeof doc !== 'object' || typeof doc.chain !== 'string' || !doc.chain
+      || !doc.listed || typeof doc.listed !== 'object' || Array.isArray(doc.listed) || !Array.isArray(doc.uncovered)) {
+    throw new Error('the excuse listing is not a list-withheld-served-objects.mjs --json document');
+  }
+  for (const f of ['stagedIdentity', 'uploadIdentity']) {
+    if (!IDENTITY.test(doc[f] ?? '')) throw new Error(`the excuse listing states no ${f} of the form sha256:<64 hex>`);
+  }
+  if (typeof doc.generation !== 'string' || !doc.generation) throw new Error('the excuse listing states no generation');
+  if (doc.uncovered.length) throw new Error('the excuse listing leaves findings uncovered: the lister did not exit 0, so nothing may be excused');
+  const keys = new Set();
+  const findings = new Set();
+  for (const [tx, dirs] of Object.entries(doc.listed)) {
+    if (!Array.isArray(dirs) || dirs.length === 0) throw new Error(`the excuse listing's entry for ${tx} is not a list of trace directories`);
+    for (const d of dirs) {
+      if (!d || typeof d.dir !== 'string' || !/^t\/[^/]+\/[^/]+\/[^/]+$/.test(d.dir)
+          || !Array.isArray(d.keys) || d.keys.length === 0 || !Array.isArray(d.findings) || d.findings.length === 0) {
+        throw new Error(`the excuse listing's entry for ${tx} is not a trace directory with keys and findings`);
+      }
+      for (const k of d.keys) {
+        if (typeof k !== 'string' || !k.startsWith(`${d.dir}/`) || CONTROL_CHAR.test(k)
+            || k.split('/').some((p) => p === '' || p === '.' || p === '..')) {
+          throw new Error(`the excuse listing names key ${JSON.stringify(k)}, which is not a file under ${d.dir}`);
+        }
+        keys.add(k);
+      }
+      for (const f of d.findings) {
+        if (typeof f !== 'string') throw new Error(`the excuse listing's findings for ${d.dir} are not strings`);
+        findings.add(f);
+      }
+    }
+  }
+  if (keys.size === 0) throw new Error('the excuse listing lists nothing');
+  return { sha256, chain: doc.chain, generation: doc.generation, stagedIdentity: doc.stagedIdentity,
+    uploadIdentity: doc.uploadIdentity, keys, findings };
+}
+
+/** A helper finding as the check and the lister both print it. */
+export const findingText = (f) => `[${f.check}] ${f.object}: ${f.what}`;
+
+/**
+ * Split the helper's findings by the excuse: `{ excused, kept, stale }`. A finding is excused
+ * only when it is of an excusable check, of the listing's chain, its object is EXACTLY a
+ * listed key, and the upload does not carry that key's trace directory. `stale` is every finding the listing
+ * records that the helper did not report. Pure over its inputs; exported for the selftest.
+ */
+export function applyExcuse(findings, excuse, { site }) {
+  const excused = [];
+  const kept = [];
+  for (const f of findings) {
+    const exact = excuse.keys.has(f.object);
+    if (EXCUSABLE_CHECKS.has(f.check) && f.chain === excuse.chain && exact
+        && !uploadCarriesTraceDir(site, f.object)) excused.push(f);
+    else kept.push(f);
+  }
+  const reported = new Set(findings.map(findingText));
+  const stale = [...excuse.findings].filter((t) => !reported.has(t)).sort();
+  return { excused, kept, stale };
+}
+
 function parseArgs(argv) {
   const o = { chains: [], newChains: [] };
   const take = (i) => { if (i + 1 >= argv.length) throw new Error(`${argv[i]} needs a value`); return argv[i + 1]; };
@@ -323,6 +528,8 @@ function parseArgs(argv) {
       case '--timeout-ms': o.timeoutMs = Number(take(i)); i++; break;
       case '--verdict-out': o.verdictOut = take(i); i++; break;
       case '--new-chain': o.newChains.push(take(i)); i++; break;
+      case '--excuse-listing': o.excuseListing = take(i); i++; break;
+      case '--excuse-listing-sha256': o.excuseSha256 = take(i); i++; break;
       default: throw new Error(`unknown argument ${a}`);
     }
   }
@@ -333,6 +540,9 @@ function parseArgs(argv) {
       + 'copy of what the origin serves now (tools/chain/stage-live-data-plane.sh)');
   }
   if (o.generation && o.chains.length !== 1) throw new Error('--generation needs exactly one --chain');
+  if ((o.excuseListing === undefined) !== (o.excuseSha256 === undefined)) {
+    throw new Error('--excuse-listing and --excuse-listing-sha256 are given together or not at all');
+  }
   return o;
 }
 
@@ -358,6 +568,20 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
     for (const r of refused) console.error(`check-served-trees: REFUSED: ${r}`);
     return 2;
   }
+  // THE EXCUSE, before anything is judged: a listing that is not the recorded one, or trees
+  // that are not the ones it was made from, refuse the run.
+  let excuse = null;
+  if (o.excuseListing !== undefined) {
+    const why = [];
+    try { excuse = readExcuse(o.excuseListing, o.excuseSha256); } catch (e) { why.push(e.message); }
+    if (excuse && !chains.includes(excuse.chain)) why.push(`the excuse listing is for chain ${excuse.chain}, which this run does not check`);
+    if (excuse) why.push(...excuseTreeRefusals(excuse, { site: o.site, live: o.live }));
+    if (why.length) {
+      for (const r of why) console.error(`check-served-trees: REFUSED: ${r}`);
+      return 2;
+    }
+  }
+  let excusedFindings = [];
   for (const c of o.chains) if (registered && !registered.includes(c)) fail(c, 'is not in the client registry');
   for (const c of o.newChains) if (registered && !registered.includes(c)) fail(c, 'is named new and is not in the client registry');
   // The allow-list's shape is checked by the helper, which is what reads it.
@@ -380,6 +604,12 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
     if (r.generation) generations[chain] = r.generation;
     console.error(`check-served-trees: ${chain}: serves generation ${r.generation ?? '(none)'}`
       + `${r.rebuilt ? ', rebuilt by this upload' : ''}`);
+  }
+  // The excuse is for the deploy of the generation its listing states, and no other.
+  const wrongGeneration = excuse ? excuseGenerationRefusal(excuse, generations) : null;
+  if (wrongGeneration) {
+    console.error(`check-served-trees: REFUSED: ${wrongGeneration}`);
+    return 2;
   }
   const cacheDir = o.cache ?? join(process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? '/tmp', '.cache'),
     'blocktracer', 'served-trees');
@@ -405,11 +635,25 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
     if (!out || (r.status !== 0 && r.status !== 1)) {
       fail('', `the tree check did not complete (exit ${r.status}${r.signal ? `, ${r.signal}` : ''})`);
     } else {
-      for (const f of out.findings) fail(f.chain, `[${f.check}] ${f.object}: ${f.what}`);
+      let treeFindings = out.findings;
+      if (excuse) {
+        const e = applyExcuse(out.findings, excuse, { site: o.site });
+        treeFindings = e.kept;
+        excusedFindings = e.excused.map((f) => `${f.chain}: ${findingText(f)}`);
+        for (const t of e.stale) {
+          fail(excuse.chain, `the excuse listing records "${t}", which this check does not report: the listing is stale or reused`);
+        }
+      }
+      for (const f of treeFindings) fail(f.chain, findingText(f));
       if (r.status === 1 && out.findings.length === 0) fail('', 'the tree check failed and named no finding');
       stats = out.stats;
       judged = out;
     }
+  }
+  if (excuse) {
+    console.error(`check-served-trees: EXCUSED ${excusedFindings.length} finding(s) by the listing with sha256 `
+      + `${excuse.sha256}, for this deploy only`);
+    for (const f of excusedFindings) console.error(`  excused  ${f}`);
   }
   if (stats) {
     console.error(`check-served-trees: ${stats.objects} objects, ${stats.containers} containers `
@@ -428,6 +672,11 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
       generations,
       containers: judged?.servedContainers ?? {},
     };
+    // The excuse this verdict was reached under, so a second use of one listing is visible.
+    if (excuse) {
+      verdict.excuse = { listingSha256: excuse.sha256, stagedIdentity: excuse.stagedIdentity,
+        uploadIdentity: excuse.uploadIdentity, generation: excuse.generation, excused: excusedFindings };
+    }
     const tmp = `${o.verdictOut}.tmp.${process.pid}`;
     try {
       writeFileSync(tmp, `${JSON.stringify(verdict, null, 1)}\n`);
