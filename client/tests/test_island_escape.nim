@@ -40,6 +40,18 @@ proc hostilePane(r: var Rand, p: seq[string]): EditorPane =
     result.documents.add newSourceDocument(
       "src/" & randomString(r, p) & ".nr", "noir", text)
 
+proc islandInvariantBreaks(island: string): seq[string] =
+  ## The island's invariants, each stated by name here rather than only through
+  ## the shared `violations`: no raw `<`; no raw U+2028 or U+2029 (each is a line
+  ## terminator to an older JavaScript parser and invisible on the page); no
+  ## `<!--`; and no `</script` in ANY letter case, since the HTML tokenizer
+  ## matches the end tag case-insensitively.
+  if '<' in island: result.add "raw <"
+  if cps([0x2028]) in island: result.add "raw U+2028"
+  if cps([0x2029]) in island: result.add "raw U+2029"
+  if "<!--" in island: result.add "contains <!--"
+  if "</script" in island.toLowerAscii: result.add "contains </script (any case)"
+
 suite "the source island never carries a raw <":
   test "for hostile path, text and reason fields, over a real EditorPane":
     echo "  source island property seed: ", Seed
@@ -50,7 +62,7 @@ suite "the source island never carries a raw <":
       let pane = hostilePane(r, p)
       let island = encodeSourceIsland(pane)
       var bad: seq[string]
-      if '<' in island: bad.add "raw <"
+      bad.add islandInvariantBreaks(island)
       bad.add violations(island)
       try:
         let j = parseJson(island)
@@ -75,8 +87,27 @@ suite "the source island never carries a raw <":
       pane.documents = @[newSourceDocument(payload & ".nr", "noir", payload & "\n")]
       let island = encodeSourceIsland(pane)
       check '<' notin island
+      check islandInvariantBreaks(island).len == 0
       check violations(island).len == 0
       check parseJson(island)["reason"].getStr == payload
+
+  test "no raw line or paragraph separator, no <!--, no </script in any case":
+    let sep = cps([0x2028]) & "x" & cps([0x2029])
+    for payload in [sep, "a" & sep & "</ScRiPt>" & sep, "<!--" & sep & "-->",
+                    "</SCRIPT", "</script", "</sCrIpT >", "<!--<SCRIPT>"]:
+      var pane: EditorPane
+      pane.availability = srcSourceLevel
+      pane.reason = payload
+      pane.coverageNote = payload
+      pane.documents = @[newSourceDocument("d/" & payload & ".nr", "noir",
+                                           payload & "\n" & payload & "\n")]
+      let island = encodeSourceIsland(pane)
+      let breaks = islandInvariantBreaks(island)
+      check breaks.len == 0
+      if breaks.len > 0: echo "  breaks: ", breaks.join("; ")
+      let j = parseJson(island)
+      check j["reason"].getStr == payload
+      check j["documents"][0]["path"].getStr == "d/" & payload & ".nr"
 
 suite "the sitemap: every <loc> is XML-escaped, every route segment is in the alphabet":
   const Domain = "https://blocktracer.org"
