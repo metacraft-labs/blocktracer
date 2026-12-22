@@ -395,27 +395,21 @@ proc releaseLease*(store: ObjectStore, chain, writer: string) =
 #   own   the writer id has this writer's unit AND this host's machine id, a pair
 #         only one unit on one host ever writes, and systemd never overlaps a
 #         oneshot with itself;
-#   dead  the holder's boot id is not this boot, or its pid is not alive.
+#   dead  on this unit and host, the holder's pid is gone (`kill(pid, 0)` fails
+#         with ESRCH), whatever boot it ran in; or this boot is known, both
+#         ids record a boot, and the holder's is not this boot.
 #
 # Writer ids that do not parse are never "own". Another writer's lease is never
 # deleted by anything in this module.
 #
-# A boot id this process cannot read (a unit with `ProcSubset=pid`, a restricted
-# /proc) is UNKNOWN, never stale: an unknown boot never makes a lease dead. The
-# one boot-independent proof left is the writer's own id. Its boot field is the
-# boot this process's unit stated when it built the id, at this process's
-# start, so a holder that records the SAME boot claims to have run in the same
-# boot as this process, and its pid can be checked. Deleting on that proof is
-# sound even if the stated boot were wrong: a holder from an older boot is dead
-# whatever its pid says. A holder that records a DIFFERENT boot cannot be judged
-# without reading this boot, so it is treated as live and the refusal is named
-# `boot-id-unknown`.
-#
-# A boot field that is EMPTY, in the lease or in this writer's own id, is unknown
-# in the same way: it is what an id built from an unreadable boot id carries.
-# When the unit and host match, such a lease is never dead and never deleted,
-# and the refusal is named `boot-id-unknown` too; with any other unit or host
-# it stays `not-own`.
+# A boot id is UNKNOWN when this process cannot read its own (a unit with
+# `ProcSubset=pid`, a restricted /proc) or when the lease or this writer's id
+# records an empty one (what an id built from an unreadable boot id carries).
+# An unknown boot never makes a lease dead, and it does not need to for the
+# one proof left: a missing pid is dead in any boot. What it leaves undecided
+# is a LIVE pid, which proves nothing across boots because pids are reused, so
+# that lease is kept and the refusal is named `boot-id-unknown`. This process's
+# own pid is always live.
 
 type WriterId* = object
   unit*, machine*, boot*: string
@@ -431,12 +425,15 @@ proc parseWriterIdFields(s: string, allowEmptyBoot: bool):
   if f[1].len == 0 and not allowEmptyBoot: return
   var pid = 0
   try: pid = parseInt(f[2]) except ValueError: return
-  if pid <= 0: return
+  # A pid is a positive pid_t: `pidAliveHere` hands it to kill(2), and a value
+  # outside pid_t's range would raise on the conversion instead of answering.
+  if pid <= 0 or pid > int(high(Pid)): return
   (WriterId(unit: w[0 ..< at], machine: f[0], boot: f[1], pid: pid), true)
 
 proc parseWriterId*(s: string): tuple[id: WriterId, ok: bool] =
   ## `<unit>@<machine-id>:<boot-id>:<pid>[:<nonce>]`. Every field but the nonce
-  ## must be present; an empty boot id does not parse.
+  ## must be present; an empty boot id does not parse, and neither does a pid
+  ## that is not a positive pid_t.
   parseWriterIdFields(s, allowEmptyBoot = false)
 
 type LeaseVerdict* = enum
@@ -445,33 +442,29 @@ type LeaseVerdict* = enum
   lvAbsent = "absent"               ## no lease to recover
   lvNotOwn = "not-own"              ## another unit's, another host's, or unparseable
   lvLive = "live"                   ## own, and its process may still be running
-  lvBootUnknown = "boot-id-unknown" ## own unit and host, but a boot id it would
-                                    ## take is unknown: this boot cannot be read
-                                    ## and the lease records another, or the
-                                    ## lease or this writer's id records an
-                                    ## empty one. Treated as live
+  lvBootUnknown = "boot-id-unknown" ## own unit and host, its pid is alive, and
+                                    ## the boot it ran in cannot be confirmed:
+                                    ## this boot cannot be read, or the lease or
+                                    ## this writer's id records an empty one.
+                                    ## Treated as live
   lvDead = "dead"                   ## own, and provably dead
 
 proc ownLeaseVerdict*(holder, mine: string, currentBoot: Option[string],
                       pidAlive: proc (pid: int): bool): LeaseVerdict =
   ## Pure: judge `holder` (a lease body) against `mine` (this writer's id).
   ## `currentBoot` is `none` when this process cannot read its boot id.
-  # Parsed allowing an empty boot field, so that a lease of this unit and host
-  # whose boot is unknown is named as such rather than as another writer's.
+  # Parsed allowing an empty boot field: on this unit and host such a lease is
+  # still own, and judged by its pid alone.
   let (h, hok) = parseWriterIdFields(holder, allowEmptyBoot = true)
   let (m, mok) = parseWriterIdFields(mine, allowEmptyBoot = true)
   if not (hok and mok): return lvNotOwn
   if h.unit != m.unit or h.machine != m.machine: return lvNotOwn
-  if h.boot.len == 0 or m.boot.len == 0: return lvBootUnknown
-  if currentBoot.isSome:
-    if h.boot != currentBoot.get: return lvDead
-  elif h.boot != m.boot:
-    # Unknown boot, and the holder claims a boot other than the one this
-    # writer's own id states: nothing that does not depend on the unreadable
-    # boot id proves it dead, and a pid from another boot would prove nothing.
-    return lvBootUnknown
+  let bootKnown = currentBoot.isSome and h.boot.len > 0 and m.boot.len > 0
+  if bootKnown and h.boot != currentBoot.get: return lvDead
   if h.pid == m.pid: return lvLive        # this very process: not dead
-  if pidAlive(h.pid): lvLive else: lvDead
+  if not pidAlive(h.pid): return lvDead   # gone: dead in any boot
+  # Alive. In this boot that is a live holder; across boots it proves nothing.
+  if bootKnown: lvLive else: lvBootUnknown
 
 proc ownDeadLease*(holder, mine: string, currentBoot: Option[string],
                    pidAlive: proc (pid: int): bool): bool =
