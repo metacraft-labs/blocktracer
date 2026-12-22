@@ -25,11 +25,11 @@
 //   + a raw-text breakout: the needle closing a <script> or <style> early.
 //   + an INLINE JSON ISLAND (`<script type="application/json">`) that is not
 //     one whole JSON value — it was closed early by a `</script` inside it — or
-//     that contains `</script` or `<!--` in any letter case, or a raw U+2028 or
-//     U+2029. Checked on EVERY page, carrier or not: an island's structure does
-//     not depend on where the payload landed. (The tokeniser ends an island at
-//     the first `</script`, in any case, as the HTML tokenizer does, so an
-//     island that held one shows up as "not one JSON value".)
+//     that contains `<!--`, or a raw U+2028 or U+2029. Checked on EVERY page,
+//     carrier or not: an island's structure does not depend on where the
+//     payload landed. (The tokeniser ends an island at the first `</script`, in
+//     any letter case, as the HTML tokenizer does, so an island that held one
+//     shows up as "not one JSON value".)
 //
 // POSITIVE CONTROL, BUILT IN
 // --------------------------
@@ -48,7 +48,7 @@
 //   generator derives from what it actually poisoned. When true, at least one
 //   island must carry the payload. When false — no field that reaches an island
 //   was poisoned — at least one island must exist, and the island detectors
-//   above (no `</script`, no `<!--`, no raw U+2028/U+2029, one JSON value) hold
+//   above (one JSON value, no `<!--`, no raw U+2028/U+2029) hold
 //   for every one of them.
 //
 //   NON-VACUITY FLOOR. Over the surfaces the poisoned fields do reach, the
@@ -217,12 +217,12 @@ for (const f of walk(root)) {
         if (/<!--/.test(t.text))
           findings.push([rel, "INLINE JSON ISLAND CONTAINS <!--",
                          t.text.slice(Math.max(0, t.text.indexOf("<!--") - 60), t.text.indexOf("<!--") + 80)]);
-        if (/<\/script/i.test(t.text))
-          findings.push([rel, "INLINE JSON ISLAND CONTAINS </script", t.text.slice(0, 140)]);
         for (const sep of LINE_SEPARATORS)
           if (t.text.includes(sep))
             findings.push([rel, "INLINE JSON ISLAND CONTAINS A RAW U+" +
                            sep.codePointAt(0).toString(16).toUpperCase(), t.text.slice(0, 140)]);
+        // A `</script` inside island text ends the script element (the tokeniser
+        // ends the body there), so what remains is caught as not one JSON value.
         let whole = true;
         try { JSON.parse(t.text); } catch { whole = false; }
         if (!whole)
