@@ -602,7 +602,17 @@ jobs:
                    "($attempt attempt(s))"
             done
           '
-          echo "LIVE_ORIGIN=$LIVE_ORIGIN" >> "$GITHUB_ENV"
+          # LIVE_ORIGIN IS WRITTEN TO GITHUB_ENV ONLY AS A PLAIN ABSOLUTE PATH (letters,
+          # digits, `.`, `_`, `-` and `/`), checked right before the write: the file is read
+          # line by line, so a value with a newline would set further variables of this job.
+          # The characters are listed, not ranges, so no locale widens the class, and the
+          # refusal does not print the value, so it cannot carry a workflow command either.
+          live_origin_shape='^/[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-]*$'
+          if ! [[ "$LIVE_ORIGIN" =~ $live_origin_shape ]]; then
+            echo "::error::the live origin directory is not a plain absolute path; refusing to write it to GITHUB_ENV."
+            exit 1
+          fi
+          printf 'LIVE_ORIGIN=%s\n' "$LIVE_ORIGIN" >> "$GITHUB_ENV"
           staged=$(find "$LIVE_ORIGIN" -type f | wc -l)
           echo "staged $staged object(s) from s3://$LIVE_BUCKET/{d,idx,t,src,registry}"
           # AN EMPTY STAGE IS A REFUSAL. Every later step treats `$LIVE_ORIGIN`
