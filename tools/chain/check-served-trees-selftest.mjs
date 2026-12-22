@@ -31,7 +31,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { main, resolveHelper, generationsReadBy, SOURCE_DECISION_RULE } from './check-served-trees.mjs';
+import { main, resolveHelper, generationsReadBy, SOURCE_DECISION_RULE, treeIdentity } from './check-served-trees.mjs';
 import { main as listWithheld } from './list-withheld-served-objects.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -921,6 +921,70 @@ console.log('the withheld-objects lister names exactly what the check fails on, 
      && /import \{ resolveHelper, liveCopyRefusals, helperArgs \} from '\.\/check-served-trees\.mjs'/.test(src)
      && /helperArgs\(/.test(src) && !/'--private-path-patterns', |'--drops', /.test(src),
      'the lister holds no verb that writes or deletes, and runs the check\'s helper with the check\'s own argument builder');
+}
+
+console.log('the one-deploy excuse: the recorded listing, by its sha256, on the recorded trees only');
+{
+  // End to end through the real helper: the trees of the lister arm above (a withheld
+  // transaction's served trace in the live copy, none in the upload), the listing the real
+  // lister writes, and the check run with it as its excuse. The pure decisions and their
+  // mutations are in served-trees-excuse-selftest.mjs.
+  const t = scenario((x) => {
+    servedMarked(x, withDebug());
+    const id = admit(x.live);
+    generation(x.live, '1', { withheld: 'executed-class-unpinned' });
+    generation(x.origin, '1', { withheld: 'executed-class-unpinned' });
+    put(x.live, `${TRACE}/manifest.json`, { schema: 1, chain: CHAIN, tx: TX,
+      sourceBundles: { [CLS]: id }, container: { file: 'trace.ct' } });
+    put(x.live, `${TRACE}/positions.json`, { steps: [] });
+  });
+  const out = [];
+  const orig = console.log;
+  console.log = (...a) => { out.push(a.join(' ')); };
+  let lcode;
+  try {
+    lcode = listWithheld(['--site', t.site, '--pointer-targets', t.live, '--chain', CHAIN,
+      '--cache', CACHE, '--helper', HELPER, '--json', '--tx', TX]);
+  } finally { console.log = orig; }
+  const listingPath = join(WORK, 'excuse-listing.json');
+  writeFileSync(listingPath, `${out.join('\n')}\n`);
+  const listingSha = createHash('sha256').update(readFileSync(listingPath)).digest('hex');
+  const ids = ['--staged-identity', treeIdentity(t.live), '--upload-identity', treeIdentity(t.site)];
+  const excuse = (s = listingSha, path = listingPath) => ['--excuse-listing', path, '--excuse-listing-sha256', s, ...ids];
+  const bare = await run(t);
+  ok(lcode === 0 && bare.code === 1 && bare.text.includes('[withheld-'),
+     'CONTROL: without the excuse the deploy is refused on the served trace');
+  const verdictOut = join(WORK, 'excuse-verdict.json');
+  const good = await run(t, [...excuse(), '--verdict-out', verdictOut]);
+  const verdict = JSON.parse(readFileSync(verdictOut, 'utf8'));
+  ok(good.code === 0 && verdict.verdict === 'pass' && verdict.excuse?.listingSha256 === listingSha
+     && verdict.excuse.excused.length > 0 && verdict.excuse.excused.every((f) => f.includes(TRACE)),
+     'the exact-key excuse passes the deploy, and its verdict records the listing\'s sha256 and every finding it excused');
+  const wrong = await run(t, excuse('0'.repeat(64)));
+  ok(wrong.code === 2 && /REFUSED: the excuse listing hashes to/.test(wrong.text), 'a wrong sha256 refuses the run');
+  const doc = JSON.parse(readFileSync(listingPath, 'utf8'));
+  for (const d of doc.listed[TX]) d.keys = [d.dir];
+  const prefixPath = join(WORK, 'excuse-prefix.json');
+  writeFileSync(prefixPath, `${JSON.stringify(doc)}\n`);
+  const prefix = await run(t, excuse(createHash('sha256').update(readFileSync(prefixPath)).digest('hex'), prefixPath));
+  ok(prefix.code === 2 && /not a file under/.test(prefix.text), 'a listing that names the trace directory, not its keys, is refused');
+  const oneKey = JSON.parse(readFileSync(listingPath, 'utf8'));
+  for (const d of oneKey.listed[TX]) d.keys = [`${TRACE}/positions.json`];
+  const oneKeyPath = join(WORK, 'excuse-one-key.json');
+  writeFileSync(oneKeyPath, `${JSON.stringify(oneKey)}\n`);
+  const narrow = await run(t, excuse(createHash('sha256').update(readFileSync(oneKeyPath)).digest('hex'), oneKeyPath));
+  ok(narrow.code === 1 && narrow.text.includes(`${TRACE}/trace.ct`),
+     'a finding on a key the listing does not name still refuses the deploy');
+  writeFileSync(join(t.site, 'extra.json'), '{}');
+  const moved = await run(t, excuse());
+  ok(moved.code === 2 && /the upload .* not the recorded/.test(moved.text), 'an upload that is not the recorded one refuses the run');
+  rmSync(join(t.site, 'extra.json'));
+  for (const k of ['manifest.json', 'positions.json', 'trace.ct']) rmSync(join(t.live, TRACE, k));
+  const reused = await run(t, [...excuse().slice(0, 4), '--staged-identity', treeIdentity(t.live), '--upload-identity', treeIdentity(t.site)]);
+  ok(reused.code === 1 && /stale or reused/.test(reused.text),
+     'the same listing after the delete is refused as stale, so it serves one deploy only');
+  const partial = await run(t, ['--excuse-listing', listingPath]);
+  ok(partial.code === 2 && /all together or not at all/.test(partial.text), 'an excuse without its sha256 and identities is refused');
 }
 
 // ══ SEC-962, the rules the served-tree check gained beyond the class decision ══

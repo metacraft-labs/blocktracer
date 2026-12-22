@@ -20,8 +20,14 @@
 # config file (`AWS_CONFIG_FILE`), adaptive retries ride out the bucket's rate limit, and
 # `sync` is resumable, so a failed attempt is retried and fetches only what is missing.
 #
-# Exit 0 with DEST staged; 1 when a prefix cannot be synced or nothing was staged; 2 on a
-# usage error. With GITHUB_ENV set, `LIVE_ORIGIN=DEST` is appended to it.
+# Last, it prints the staged copy's IDENTITY (`staged identity: sha256:…`, from
+# `tree-identity.mjs`): a digest over every staged key and the sha256 of its bytes. The
+# operator's removal of withheld traces (Publishing-And-Caching §7.1) records it beside the
+# listing, and the deploy that uses the listing is refused unless the copy still has it.
+#
+# Exit 0 with DEST staged; 1 when a prefix cannot be synced, nothing was staged or the
+# identity cannot be computed; 2 on a usage error. With GITHUB_ENV set, `LIVE_ORIGIN=DEST`
+# and `LIVE_ORIGIN_IDENTITY=sha256:…` are appended to it.
 set -euo pipefail
 
 if [ "$#" -ne 3 ] || [ -z "$1" ] || [ -z "$2" ] || [ -z "$3" ]; then
@@ -83,6 +89,12 @@ if [ "$staged" -eq 0 ]; then
        "name, the endpoint, and that the credential can LIST." >&2
   exit 1
 fi
+identity=$(node "$(dirname "${BASH_SOURCE[0]}")/tree-identity.mjs" "$dest") || {
+  echo "stage-live-data-plane: the identity of $dest cannot be computed; refusing" >&2
+  exit 1
+}
+echo "staged identity: $identity"
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "LIVE_ORIGIN=$dest" >> "$GITHUB_ENV"
+  echo "LIVE_ORIGIN_IDENTITY=$identity" >> "$GITHUB_ENV"
 fi
