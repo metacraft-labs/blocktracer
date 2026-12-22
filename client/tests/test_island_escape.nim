@@ -137,21 +137,37 @@ suite "the sitemap: every <loc> is XML-escaped, every route segment is in the al
                    "/ton/tx/Ab-_c=", "/cardano/address/addr1qxy"]
     check locs(urlsetXml(Domain, routes)).len == routes.len
 
+  # Each refusal names the route AND its reason, exactly as `sitemap_xml`
+  # words it, so a route refused by a different check — or not by the check
+  # this row is about — fails here.
+  const OutsideAlphabet = " outside the route alphabet"
+
   test "a route segment carrying & or < is refused by name":
-    for bad in ["/demo/tx/a&b", "/demo/tx/a<b", "/demo/tx/a>b", "/demo/tx/a\"b",
-                "/demo/tx/a'b", "/de mo/tx/ab", "/demo/tx/a.b", "/demo//ab",
-                "demo/tx/ab", "/demo/tx/ab/"]:
-      var refused = false
+    for (bad, reason) in [
+        ("/demo/tx/a&b", "carries the byte 0x26" & OutsideAlphabet),
+        ("/demo/tx/a<b", "carries the byte 0x3C" & OutsideAlphabet),
+        ("/demo/tx/a>b", "carries the byte 0x3E" & OutsideAlphabet),
+        ("/demo/tx/a\"b", "carries the byte 0x22" & OutsideAlphabet),
+        ("/demo/tx/a'b", "carries the byte 0x27" & OutsideAlphabet),
+        ("/de mo/tx/ab", "carries the byte 0x20" & OutsideAlphabet),
+        ("/demo/tx/a.b", "carries the byte 0x2E" & OutsideAlphabet),
+        ("/demo//ab", "has an empty segment"),
+        ("demo/tx/ab", "does not start with '/'"),
+        ("/demo/tx/ab/", "has an empty segment")]:
+      var msg = ""
       try:
         discard urlsetXml(Domain, @["/demo/tx/ok", bad])
       except ValueError as e:
-        refused = bad in e.msg
-      check refused
+        msg = e.msg
+      let want = "route '" & bad & "' " & reason
+      if want notin msg: echo "  ", bad, ": expected '", want, "', got '", msg, "'"
+      check want in msg
 
   test "a sitemap file name outside the alphabet is refused by name":
-    var refused = false
+    var msg = ""
     try:
       discard sitemapIndexXml(Domain, @["sitemap/de&mo/e0.xml"])
     except ValueError as e:
-      refused = "sitemap/de&mo/e0.xml" in e.msg
-    check refused
+      msg = e.msg
+    check ("sitemap file '/sitemap/de&mo/e0.xml' carries the byte 0x26" &
+           OutsideAlphabet) in msg
