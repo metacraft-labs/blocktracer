@@ -41,6 +41,8 @@
 # HOW IT RUNS
 # -----------
 #   1. derive a hostile chain corpus from a real capture (tools/ci/hostile-chain-corpus.mjs)
+#      and check it left every field an ingest rule reads as captured
+#      (tools/ci/hostile-corpus-precheck.mjs)
 #   2. stage it under client/fixtures/chain/ so the exporter ingests it
 #   3. compile and run src/static_export.nim into a scratch dist/
 #   4. tokenise every page and assert the payload never became markup, with a
@@ -69,6 +71,11 @@ slug="hostile-gate"
 # healthy run produces (30 measured) and comfortably over zero, which is the
 # number this floor exists to refuse.
 min_carriers=20
+# The same floor for the inline JSON islands: at least one island must carry
+# the payload, or the island checks measured nothing and the run fails (exit 3).
+# How many islands a healthy run carries it in has not been measured yet; the
+# floor is 1 until an export over this corpus has been run and counted.
+min_island_carriers=1
 
 if [ ! -d "${corpus_src}" ]; then
 	echo "untrusted-text.sh: no capture to derive a hostile corpus from" >&2
@@ -83,6 +90,13 @@ trap cleanup EXIT
 echo "== deriving the hostile corpus =="
 node "${repo_root}/tools/ci/hostile-chain-corpus.mjs" \
 	"${corpus_src}" "${staged}" "${slug}" || exit 2
+
+echo "== checking the corpus left every rule-read field as captured =="
+# Node only, before the Nim build: a corpus that poisoned a field an ingest rule
+# reads would be refused or withheld by the export, which would then measure
+# nothing. This names the field instead (tools/ci/hostile-corpus-precheck.mjs).
+node "${repo_root}/tools/ci/hostile-corpus-precheck.mjs" \
+	"${corpus_src}" "${staged}" "${slug}" || exit 3
 
 echo "== exporting the site over it =="
 # No -d:searchBundle / -d:settingsBundle: those defines make the exporter
@@ -113,7 +127,8 @@ grep -F -- "/${slug}" "${work}/export.log" || {
 
 echo "== asserting the boundary held =="
 node "${repo_root}/tools/ci/check-untrusted-text.mjs" \
-	"${work}/dist" --min-carriers "${min_carriers}"
+	"${work}/dist" --min-carriers "${min_carriers}" \
+	--min-island-carriers "${min_island_carriers}"
 rc=$?
 if [ "${rc}" -eq 0 ]; then
 	echo "untrusted-text.sh: PASS"

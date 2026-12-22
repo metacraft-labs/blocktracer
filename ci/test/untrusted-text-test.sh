@@ -19,6 +19,8 @@
 #   raw-text     the JSON island stops escaping `<`        → </script><btprobe>
 #   island       the island is closed early, or holds <!--  → </script> / <!--
 #   carriers     the hostile corpus stops being rendered   → --min-carriers
+#   islands      the payload stops reaching an island      → --min-island-carriers
+#   precheck     the corpus poisons a field a rule reads    → hostile-corpus-precheck.mjs
 #
 # The last case is the one that matters most and the one a checker of this shape
 # usually lacks: a run over a site the payload never reached is a PASS that
@@ -122,6 +124,57 @@ expect "a site the payload never reached, with a floor" 3 \
 
 expect "…and the same site with no floor is simply clean" 0 \
 	"${SHELL_HEAD}<p>nothing hostile here</p>${SHELL_TAIL}"
+
+# The island floor: pages carry the payload, but no island does, so the
+# island detectors measured nothing.
+expect "payload on the page but in no island, with an island floor" 3 \
+	"${SHELL_HEAD}<p>Foo&lt;btprobe&gt;</p><script type=\"application/json\" id=\"i\">{\"p\":1}</script>${SHELL_TAIL}" --min-island-carriers 1
+
+expect "…and an island that carries it meets the floor" 0 \
+	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"\\u003cbtprobe\\u003e\"}</script>${SHELL_TAIL}" --min-island-carriers 1
+
+echo "== the corpus pre-check: a poisoned rule-read field is refused by name =="
+
+precheck="${repo_root}/tools/ci/hostile-corpus-precheck.mjs"
+
+# precheck_case <name> <expected-rc> <must-name> <capture json> <corpus json>
+# Writes the two snapshots, runs the pre-check, and asserts its exit code and —
+# for a refusal — that the output names <must-name>.
+precheck_case() {
+	local name="$1" want="$2" must="$3" src="$4" corpus="$5"
+	local dir="${work}/precheck-${pass}-${fail}-$RANDOM"
+	mkdir -p "${dir}/src" "${dir}/corpus"
+	printf '%s' "${src}" >"${dir}/src/snapshot.json"
+	printf '%s' "${corpus}" >"${dir}/corpus/snapshot.json"
+	local out
+	out="$(node "${precheck}" "${dir}/src" "${dir}/corpus" hostile-gate 2>&1)"
+	local rc=$?
+	if [ "${rc}" -eq "${want}" ] && { [ -z "${must}" ] || printf '%s' "${out}" | grep -qF -- "${must}"; }; then
+		report_pass "${name} (rc=${rc})"
+	else
+		report_fail "${name}: expected rc=${want} naming '${must}', got rc=${rc}" "${out}"
+	fi
+}
+
+# A one-transaction capture by a recorder the source-display table does not
+# list, so the rule does not judge it and no bundle is needed.
+cap() { # <recorder id> <reason>
+	printf '{"provenance":{"recorder":{"id":"%s","traceSchema":"ctfs/v6"},"runtimeCommit":"%s"},"transactions":[{"txHash":"0x01","reason":"%s"}]}' \
+		"$1" "0123456789abcdef0123456789abcdef01234567" "$2"
+}
+
+precheck_case "a corpus that poisoned the recorder id is refused, naming the path" 1 \
+	"provenance.recorder" "$(cap test-recorder r)" "$(cap 'test-recorder<btprobe>' r)"
+precheck_case "a corpus that poisoned only free text passes" 0 "" \
+	"$(cap test-recorder r)" "$(cap test-recorder 'r<btprobe>')"
+precheck_case "two empty snapshots compare nothing and are refused" 1 \
+	"nothing was compared" '{}' '{}'
+precheck_case "a capture without a required path is refused, naming it" 1 \
+	"provenance.runtimeCommit is absent" \
+	'{"provenance":{"recorder":{"id":"test-recorder"}},"transactions":[{"txHash":"0x01"}]}' \
+	'{"provenance":{"recorder":{"id":"test-recorder"}},"transactions":[{"txHash":"0x01"}]}'
+precheck_case "a judged capture with no source bundle is refused" 1 \
+	"no source bundle" "$(cap aztec-avm r)" "$(cap aztec-avm r)"
 
 echo
 if [ "${fail}" -eq 0 ]; then

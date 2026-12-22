@@ -36,9 +36,16 @@
 // PASS over 0 measured pages, which is the shape of a check that passes by not
 // running.
 //
+// `--min-island-carriers N` is the same floor for the inline JSON islands: the
+// run fails when fewer than N `<script type="application/json">` islands carry
+// the payload. Without it the island detectors above could pass over a site
+// whose islands the payload never reached. Both counts are printed in the
+// summary line, and the failure names them.
+//
 // Usage:
 //   node tools/ci/check-untrusted-text.mjs <distDir> [--needle btprobe]
-//                                          [--min-carriers N] [--quiet]
+//                                          [--min-carriers N]
+//                                          [--min-island-carriers N] [--quiet]
 // Exit: 0 clean · 1 escapes found · 3 nothing measured · 2 bad usage
 import fs from "node:fs";
 import path from "node:path";
@@ -51,6 +58,7 @@ const flag = (n, d) => {
 };
 const NEEDLE = flag("needle", "btprobe");
 const MIN_CARRIERS = Number(flag("min-carriers", "0"));
+const MIN_ISLAND_CARRIERS = Number(flag("min-island-carriers", "0"));
 const QUIET = args.includes("--quiet");
 if (!root || !fs.existsSync(root)) {
   console.error("usage: check-untrusted-text.mjs <distDir> [--needle s] [--min-carriers n]");
@@ -141,7 +149,7 @@ function tokenise(s) {
 }
 
 const findings = [];
-let files = 0, carriers = 0;
+let files = 0, carriers = 0, islands = 0, islandCarriers = 0;
 
 for (const f of walk(root)) {
   if (!f.endsWith(".html")) continue;
@@ -155,6 +163,8 @@ for (const f of walk(root)) {
     if (t.kind === "rawtext" && t.owner === "script") {
       const type = (t.attrs.find(([k]) => k === "type") ?? [])[1] ?? "";
       if (/^application\/(ld\+)?json$/i.test(type.trim())) {
+        islands++;
+        if (t.text.includes(NEEDLE)) islandCarriers++;
         if (/<!--/.test(t.text))
           findings.push([rel, "INLINE JSON ISLAND CONTAINS <!--",
                          t.text.slice(Math.max(0, t.text.indexOf("<!--") - 60), t.text.indexOf("<!--") + 80)]);
@@ -188,12 +198,21 @@ for (const f of walk(root)) {
 }
 
 if (!QUIET)
-  console.log(`check-untrusted-text: ${files} page(s) scanned, ${carriers} carrying '${NEEDLE}'`);
+  console.log(`check-untrusted-text: ${files} page(s) scanned, ${carriers} carrying '${NEEDLE}'; ` +
+              `${islands} JSON island(s), ${islandCarriers} carrying it`);
 
 if (carriers < MIN_CARRIERS) {
   console.error(
     `check-untrusted-text: NOTHING MEASURED — ${carriers} page(s) carry the payload, ` +
     `expected at least ${MIN_CARRIERS}. The hostile corpus did not reach the render.`);
+  process.exit(3);
+}
+
+if (islandCarriers < MIN_ISLAND_CARRIERS) {
+  console.error(
+    `check-untrusted-text: NOTHING MEASURED — ${islandCarriers} of ${islands} JSON island(s) ` +
+    `carry the payload, expected at least ${MIN_ISLAND_CARRIERS}. The hostile corpus did not ` +
+    `reach an island.`);
   process.exit(3);
 }
 
