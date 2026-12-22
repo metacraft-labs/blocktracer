@@ -1225,10 +1225,13 @@ jobs:
           # existence. The containers those pages point at were already in the
           # bucket and byte-identical, so the publish was simultaneously
           # correct and useless.
-          REFRESH=""
+          #
+          # THE FLAGS ARE ARRAYS, each holding zero or more whole arguments, and are
+          # expanded quoted ("${REFRESH[@]}"), so no value is ever split or globbed.
+          REFRESH=()
           if [ "$RENDER_OVER_LIVE" = "true" ] || \
              [ "$REFRESH_INPUT" = "true" ]; then
-            REFRESH="--refresh"
+            REFRESH=(--refresh)
             echo "publishing with --refresh: every key-existence object is re-read" \
                  "and superseded where the bytes differ. Without it the entry pages" \
                  "are skipped, because their keys already exist in the bucket."
@@ -1236,39 +1239,53 @@ jobs:
           # ONE CHAIN OR EVERY CHAIN. Empty is every chain, which is what
           # every run before 2026-11-02 did; see the input's own description
           # for why a one-chain pass is worth having.
-          CHAIN_ARG=""
+          #
+          # THE INPUT IS A CHAIN NAME, CHECKED FIRST: one lowercase letter or digit, then
+          # lowercase letters, digits and `-`. That is every chain this site serves, and
+          # it excludes `.` and `..` (directories the tree test below would accept), a
+          # leading `-` (a flag), `/`, spaces and every control character. It reaches the
+          # script only through the step's env:, and the characters are listed, not a
+          # range, so no locale widens the class. No message prints the input: a refusal
+          # is a workflow command, which the runner would read the input's text into.
+          CHAIN_ARG=()
           if [ -n "$CHAIN_INPUT" ]; then
+            chain_shape='^[abcdefghijklmnopqrstuvwxyz0123456789][abcdefghijklmnopqrstuvwxyz0123456789-]*$'
+            if ! [[ "$CHAIN_INPUT" =~ $chain_shape ]]; then
+              echo "::error::the chain input is not a chain name (lowercase letters, digits and -," \
+                   "starting with a letter or digit); refusing."
+              exit 1
+            fi
             if [ ! -d "site/d/$CHAIN_INPUT" ]; then
-              # shellcheck disable=SC2012 # ls only lists the tree's chain directories in this error message
-              echo "::error::chain '$CHAIN_INPUT' is not in this tree." \
-                   "The tree carries: $(ls site/d 2>/dev/null | tr '\n' ' ')." \
+              carried=""
+              for c in site/d/*/; do [ -d "$c" ] && carried+="$(basename "$c") "; done
+              echo "::error::the chain input names no chain in this tree." \
+                   "The tree carries: ${carried:-nothing}." \
                    "A name that is not there would publish nothing and report" \
                    "success, which is the failure shape this workflow has been" \
                    "bitten by before."
               exit 1
             fi
-            CHAIN_ARG="--chain $CHAIN_INPUT"
+            CHAIN_ARG=(--chain "$CHAIN_INPUT")
             echo "publishing ONE chain: $CHAIN_INPUT"
           fi
 
           # STALE LEASES ARE BROKEN BY THE PUBLISHER, AFTER ITS CONTAINER SCAN HAS PASSED
           # (SEC-962): a run the scan refuses deletes nothing, where a separate `aws s3 rm`
           # step before the publish deleted the leases whatever the scan then said.
-          BREAK=""
+          BREAK=()
           if [ "$BREAK_STALE_LEASES" = "true" ]; then
-            BREAK="--break-stale-leases"
+            BREAK=(--break-stale-leases)
           fi
 
           if [ "$DRY_RUN" = "true" ]; then
             # The local backend mirrors the same key layout, so this exercises
             # classification, the lease and the pointer order without a
             # credential and without touching the bucket.
-            # shellcheck disable=SC2086 # unquoted on purpose: each holds zero or more whole flags, split into words
             ./blocktracer-publish --tree site --backend local --dest "$RUNNER_TEMP/dry" \
-              $REFRESH $CHAIN_ARG
+              "${REFRESH[@]}" "${CHAIN_ARG[@]}"
             echo "dry run: $(find "$RUNNER_TEMP/dry" -type f | wc -l) objects would be written" \
-                 "under the SAME flags the real run would use (${REFRESH:-no --refresh}," \
-                 "${CHAIN_ARG:-every chain})"
+                 "under the SAME flags the real run would use (${REFRESH[*]:-no --refresh}," \
+                 "${CHAIN_ARG[*]:-every chain})"
             exit 0
           fi
 
@@ -1324,13 +1341,12 @@ jobs:
             fi
           fi
 
-          # shellcheck disable=SC2086 # unquoted on purpose: each holds zero or more whole flags, split into words
           nix develop .#ci --command ./blocktracer-publish \
             --tree site \
             --backend s3 \
             --bucket "$BUCKET" \
             --endpoint "$ENDPOINT" \
-            $REFRESH $CHAIN_ARG $BREAK
+            "${REFRESH[@]}" "${CHAIN_ARG[@]}" "${BREAK[@]}"
 
       # A green publish is a claim about a process; the objects being served
       # is a claim about the bucket. This project has been bitten by that

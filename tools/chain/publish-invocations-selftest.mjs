@@ -75,6 +75,7 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { binDigestFields } from './lib/publish-bin.mjs';
+import { flagFragment, publishStepBody, publishStepInputEnv, render, runFragment } from '../deploy/check-publish-flags.mjs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -363,11 +364,17 @@ export function fileFindings(rel, text) {
     for (const m of l.matchAll(/-o:("[^"]*"|'[^']*'|\S+)/g)) built.add(unquote(m[1]));
   }
   const packaged = /#site-publisher\b/.test(text);
-  // `VAR=value` assignments, for a variable used as the binary or among the arguments.
+  // `VAR=value` assignments, for a variable used as the binary or among the arguments, and
+  // bash ARRAYS: `VAR=(a b)` and `VAR+=(c)` each add their words, so a flag kept in an array
+  // and expanded as "${VAR[@]}" is judged like one written on the command line.
   const assigned = {};
   for (const { text: l } of lines) {
     for (const m of l.matchAll(/(?:^|[\s;(])(?:local\s+|export\s+)?([A-Za-z_]\w*)=("[^"]*"|'[^']*'|\$\([^)]*\)|\S*)/g)) {
+      if (m[2].startsWith('(')) continue;               // an array, read below
       (assigned[m[1]] ??= []).push(m[2]);
+    }
+    for (const m of l.matchAll(/(?:^|[\s;(])(?:local\s+|declare\s+-a\s+)?([A-Za-z_]\w*)\+?=\(([^)]*)\)/g)) {
+      (assigned[m[1]] ??= []).push(...tokens(m[2]));
     }
   }
   const isInRepo = (bin, depth = 0) => {
@@ -382,7 +389,8 @@ export function fileFindings(rel, text) {
     const out = [];
     for (const a of args) {
       const t = unquote(a);
-      const v = /^\$\{?([A-Za-z_]\w*)\}?$/.exec(t);
+      const v = /^\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)(?:\[[@*]\])?\})$/.exec(t);
+      if (v) v[1] = v[1] ?? v[2];
       const parts = v ? (assigned[v[1]] ?? []).flatMap((x) => tokens(unquote(x))) : [t];
       for (const p of parts) {
         const f = /^--?([\w-]+)(?:[=:].*)?$/.exec(unquote(p));
@@ -481,6 +489,18 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     const m = repoFindings({ files: { ...files, [site]: files[site].replace(anchor, `${anchor} --${flag} x.json`) }, cliSrc });
     ok(m.findings.some((f) => f.startsWith(site) && f.includes(`--${flag}`)),
       `MUTANT: --${flag} added to ${site}'s publish is refused`);
+  }
+  // MUTANT: a forbidden flag kept in an ARRAY the publish expands ("${BREAK[@]}"), set at its
+  // assignment and appended with +=; each is judged like a flag on the command line.
+  const r2wf = '.github/workflows/publish-r2.yml';
+  const arr = 'BREAK=(--break-stale-leases)';
+  assert.equal(files[r2wf].split(arr).length, 2, 'the array mutation has one target');
+  for (const [how, text] of [
+    ['in the assignment', files[r2wf].replace(arr, `BREAK=(--break-stale-leases --${Object.keys(FORBIDDEN)[0]} x.json)`)],
+    ['appended with +=', files[r2wf].replace(arr, `${arr}\n            BREAK+=(--${Object.keys(FORBIDDEN)[0]} x.json)`)]]) {
+    const m = repoFindings({ files: { ...files, [r2wf]: text }, cliSrc });
+    ok(m.findings.some((f) => f.startsWith(r2wf) && f.includes(`--${Object.keys(FORBIDDEN)[0]}`)),
+      `MUTANT: a forbidden flag ${how} of an array the publish expands is refused`);
   }
   // MUTANT: the workflow's build line gone, so the binary it runs is not the in-repo build.
   const staging = '.github/workflows/r2-staging.yml';
@@ -631,6 +651,47 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } finally { rmSync(bdir, { recursive: true, force: true }); }
 
   console.log(`\nassertion count: ${n}`);
-  assert.equal(n, 3 + 2 + 1 + Object.keys(FORBIDDEN).length + 2 + DRIVERS.length + 3 + DRIVERS.length * 2 + 2 + 3 + LEDGER_DRIVERS.length);
+  // THE CHAIN INPUT, IN ITS ONE SHAPE. publish-r2.yml's Publish step takes the `chain` dispatch
+  // input through env: only, checks it against a chain name's shape before it reaches a path,
+  // a flag or a message, and never prints it in a workflow command. The step's flag assembly is
+  // taken out of the workflow as it stands (`check-publish-flags.mjs`) and RUN, with the
+  // publisher stubbed to record its argv, for each value the runner could be given.
+  console.log('publish-r2.yml takes the chain input only as a chain name, and never prints it');
+  {
+    const text = files['.github/workflows/publish-r2.yml'];
+    const frag = flagFragment(publishStepBody(text).body ?? '');
+    const env = publishStepInputEnv(text);
+    ok(!frag.error && env.CHAIN_INPUT === 'chain' && !/\$\{\{/.test(frag.fragment),
+      'the chain input reaches the step only through env: (CHAIN_INPUT), and the flag assembly holds no expression');
+    const base = { bucket: 'blocktracer-test', 'allow-foreign-chains': 'false', 'render-over-live': 'false',
+      refresh: 'false', 'dry-run': 'true', 'break-stale-leases': 'false' };
+    const runChain = (chain, fragment = frag.fragment) => {
+      const r = render(fragment, { ...base, chain }, env);
+      return r.error ? { status: -1, out: r.error, argv: '' } : runFragment(r.rendered, { chainsInTree: ['demo', 'aztec-testnet'] });
+    };
+    for (const c of ['demo', 'aztec-testnet']) {
+      const r = runChain(c);
+      ok(r.status === 0 && r.argv.includes(`--chain ${c}`), `CONTROL: the chain ${c} is published, named once in the argv`);
+    }
+    const INJECTED = '::error::injected';
+    for (const [what, v] of [['..', '..'], ['.', '.'], ['a leading dash', '-x'], ['a newline', `demo\n${INJECTED}`],
+      ['upper case', 'Demo'], ['a space', 'de mo']]) {
+      const r = runChain(v);
+      ok(r.status === 1 && r.argv === '' && /the chain input is not a chain name/.test(r.out) && !r.out.includes(INJECTED)
+         && !r.out.includes(`'${v}'`),
+        `a chain input of ${what} is refused before it reaches a path or the publisher, and the refusal does not print it`);
+    }
+    const absent = runChain('nosuch');
+    ok(absent.status === 1 && absent.argv === '' && /names no chain in this tree/.test(absent.out) && !absent.out.includes('nosuch'),
+      'a well-shaped chain the tree does not carry is refused without printing it');
+    const CHECK = 'if ! [[ "$CHAIN_INPUT" =~ $chain_shape ]]; then';
+    assert.equal(frag.fragment.split(CHECK).length, 2, 'mutation chain-shape-unchecked: its site is not exactly once');
+    const m = runChain('..', frag.fragment.replace(CHECK, 'if false; then'));
+    ok(m.status === 0 && /--chain \.\./.test(m.argv),
+      'MUTATION chain-shape-unchecked: without the check `..` passes the tree test and reaches the publisher, which the arm refuses');
+  }
+
+  assert.equal(n, 3 + 2 + 1 + Object.keys(FORBIDDEN).length + 2 + DRIVERS.length + 3 + DRIVERS.length * 2 + 2 + 3 + LEDGER_DRIVERS.length
+    + 2 + 1 + 2 + 6 + 1 + 1);
   console.log('PASS');
 }
