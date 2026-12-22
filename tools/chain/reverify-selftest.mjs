@@ -125,8 +125,19 @@ test('the full run: every store body is re-read, and the record is GREEN only wh
   const f2 = [];
   const bad = await runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0),
     load: ld({ verify, readRetained: retainedBodyReader([bodies]), fetchBody: store(GOOD, f2) }) });
-  ck('a retained body that does not verify is a refusal, not rescued by a fetch',
-     bad.exitCode === 65 && bad.refusalCount === 1 && bad.refusals[0].txHash === S1 && !f2.includes(S1));
+  ck('C1: a retained copy that differs from the store is a refusal (retained-copy-differs), and the store IS fetched',
+     bad.exitCode === 65 && bad.refusalCount === 1 && bad.refusals[0].txHash === S1 && bad.refusals[0].why === 'retained-copy-differs' && f2.includes(S1));
+  const same = newDir('bodies');
+  writeFileSync(join(same, `${S1}.bin`), GOOD[S1]);
+  const f3 = [];
+  const ok = await runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0),
+    load: ld({ verify, readRetained: retainedBodyReader([same]), fetchBody: store(GOOD, f3) }) });
+  ck('C1: a retained copy EQUAL to the store passes, and the store is still fetched (the copy never stands in)',
+     ok.exitCode === 0 && f3.includes(S1) && f3.includes(S2));
+  const gone2 = await runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0),
+    load: ld({ verify, readRetained: retainedBodyReader([same]), fetchBody: store({ [S2]: GOOD[S2] }, []) }) });
+  ck('C1: a body the store does not serve is a refusal even with a good retained copy',
+     gone2.exitCode === 65 && gone2.refusals[0].txHash === S1 && gone2.refusals[0].why === 'body unavailable');
 }
 
 test('a refusal is recorded by name, and the reporter flags it (INCIDENT, exit 1)');
@@ -213,7 +224,8 @@ test('COVERAGE: a run over a REAL sealed history; the reporter fails when it cov
       refusalReason: 'artifact-unresolvable', reason: 'r', refusal: 'Nope', detail: 'from the store body', bodySource: 'store' }] });
   writeFileSync(join(histDir, 'snapshot.json'), histSnap);
   writeFileSync(join(histDir, 'SEALED.json'), JSON.stringify({ sha256: sha(histSnap) }));
-  writeFileSync(join(histDir, 'bodies', `${H1}.bin`), GOOD[H1]);
+  // A TAMPERED copy in the history's bodies/: never read, so the run stays green on the store's bytes.
+  writeFileSync(join(histDir, 'bodies', `${H1}.bin`), Buffer.from('tampered-history-copy'));
   const snapDir = newDir('snap');
   writeFileSync(join(snapDir, 'snapshot.json'), JSON.stringify(follower));
   const real = (fetched, extra = []) => {
@@ -226,7 +238,7 @@ test('COVERAGE: a run over a REAL sealed history; the reporter fails when it cov
   ck('CONTROL: the real loader over a sealed history: exit 0, 3 store-body rows, blocks 8-12, the set named',
      rec.exitCode === 0 && rec.storeBodyRows === 3 && rec.range?.fromBlock === 8 && rec.range?.toBlock === 12
      && rec.sets.history.length === 1 && rec.sets.history[0] === 'history-8-9' && rec.fromBlock === 10);
-  ck('a history body is FETCHED even though <history>/bodies/ holds it (bodies/ is not sealed)', fetched.includes(H1));
+  ck('a history body is FETCHED, and a TAMPERED copy in <history>/bodies/ is never read (not sealed, not compared)', fetched.includes(H1) && rec.exitCode === 0);
   const exp = ['--expect-from-block', '10', '--expect-history', 'history-8-9'];
   let r = reportAt(dir, NOW, ...T, ...exp);
   ck('CONTROL: the reporter, expecting exactly that set and start: GREEN, coverage checked',
@@ -299,6 +311,18 @@ test('the record path: no symlink and nothing group/other-writable anywhere on i
   chmodSync(join(dir, 'aztec-testnet', 'last.json'), 0o666);
   r = reportAt(dir, NOW, ...T);
   ck('a group/other-writable record (0666): INCIDENT UNREADABLE', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout));
+  {
+    const last = join(dir, 'aztec-testnet', 'last.json');
+    const real = join(forged, 'aztec-testnet', 'last.json');
+    const keep = readFileSync(last);
+    rmSync(last);
+    symlinkSync(real, last);
+    const rs = reportAt(dir, NOW, ...T);
+    ck('N6: last.json as a symlink to a GREEN record is never followed (O_NOFOLLOW): INCIDENT UNREADABLE',
+       rs.status === 1 && /INCIDENT UNREADABLE/.test(rs.stdout) && /a symlink/.test(rs.stdout));
+    rmSync(last);
+    writeFileSync(last, keep);
+  }
   chmodSync(join(dir, 'aztec-testnet', 'last.json'), 0o644);
   chmodSync(join(dir, 'aztec-testnet'), 0o777);
   r = reportAt(dir, NOW, ...T);
@@ -329,7 +353,20 @@ test('the record path: no symlink and nothing group/other-writable anywhere on i
   await greenAt(under);
   ck('CONTROL: a sticky directory ABOVE an owned, non-writable record root is accepted (GREEN)', reportAt(under, NOW, ...T).status === 0);
   r = reportAt(dir, NOW, ...T, '--record-owner', String(process.getuid() + 1));
-  ck('a record root owned by another uid than --record-owner: INCIDENT UNREADABLE', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /owned by uid/.test(r.stdout));
+  ck('a record root owned by another uid than --record-owner: INCIDENT UNREADABLE, on the ROOT itself',
+     r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && r.stdout.includes(`${dir} is owned by uid`));
+  // The review's M-a and M-f: a record root that is NOT the running user's (here `/`, root's, 0755 or
+  // 0555, not sticky) with no chain directory under it, so ONLY the root's owner check can fire.
+  const rootOwned = '/';
+  if (process.getuid() === 0) console.log('  note  running as root: the next two arms use / and cannot show a foreign owner');
+  r = reportCli(rootOwned, ...T);
+  ck('M-a: with NO --record-owner, a root not owned by the running user is INCIDENT UNREADABLE (the default owner check is on)',
+     process.getuid() === 0 || (r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /owned by uid 0/.test(r.stdout)));
+  r = reportCli(rootOwned, ...T, '--record-owner', userInfo().username);
+  ck('M-f: --record-owner = the running user over a root another uid owns, no chain dir: INCIDENT UNREADABLE',
+     process.getuid() === 0 || (r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /owned by uid 0/.test(r.stdout)));
+  r = reportCli(dir, ...T, '--record-owner', 'no-such-user-xyz');
+  ck('M-b: an unknown --record-owner name is refused (exit 2), never "no owner check"', r.status === 2);
   ck('CONTROL: --record-owner as this uid: GREEN', reportAt(dir, NOW, ...T, '--record-owner', String(process.getuid())).status === 0);
   ck('CONTROL: --record-owner as this user NAME: GREEN', reportAt(dir, NOW, ...T, '--record-owner', userInfo().username).status === 0);
 }
@@ -476,6 +513,19 @@ const MUTANTS = [
    'lib/reverify-record.mjs', '  if (uid !== null && st.uid !== uid) return', '  if (false) return'],
   ['a verifier that skipped rows is accepted',
    'site-publish.mjs', '    if (skipped !== 0) throw', '    if (false) throw'],
+  ['C1: a retained copy that differs from the store is accepted',
+   'site-publish.mjs', '      if (kept !== null && Buffer.compare(', '      if (false && Buffer.compare('],
+  ['C1: a retained copy stands in for the store',
+   'site-publish.mjs', '{ verify: againstStore, readRetained: () => null,', '{ verify: againstStore, readRetained: retained,'],
+  ['N6: the record is opened following a symlink',
+   'lib/reverify-record.mjs', 'fsc.O_RDONLY | fsc.O_NOFOLLOW', 'fsc.O_RDONLY'],
+  // The review's N7 list.
+  ['M-a: the reporter\'s default owner check is off',
+   'reverify-report.mjs', '  let uid = process.getuid();', '  let uid = null;'],
+  ['M-b: an unknown --record-owner means no owner check',
+   'reverify-report.mjs', "&& v && ownerUid(v) !== null) { uid = ownerUid(v);", "&& v) { uid = ownerUid(v);"],
+  ['M-f: the record root\'s owner is not checked',
+   'lib/reverify-record.mjs', "p === root ? entryProblem(p, 'dir', { stickyOk: false, uid })", "p === root ? entryProblem(p, 'dir', { stickyOk: false })"],
   ['the start block is a constant (N3)',
    'site-publish.mjs', "return { ...inputs, fromBlock: Number(a['from-block'] ?? 0),", 'return { ...inputs, fromBlock: 10,'],
   ['the record is written in place, not by rename',
@@ -504,14 +554,23 @@ const MUTANTS = [
   ['the full run reads an unsealed <history>/bodies/',
    'site-publish.mjs', '{ historyBodies: false }', '{ historyBodies: true }'],
 ];
+// ACCEPTED, NOT RUN (the review's N7): each needs a SECOND uid to own a directory below the record
+// root, which an unprivileged test cannot create. Mitigated: the root itself must be owned by the
+// record owner and writable by nobody else, so no other account can create anything under it.
+//   M-c lib/reverify-record.mjs  the chain directory checked without `uid` (entryProblem(p, kind))
+//   M-d lib/reverify-record.mjs  the writer's chain directory checked without `uid` (trustedDir(chainDir, null))
+//   M-e lib/reverify-record.mjs  the chain directory allowed to be sticky ({ uid, stickyOk: true })
+//   (and the record file's own owner check is also covered by the fstat check, which M-a/M-f exercise)
+const ACCEPTED_MUTANTS = ['M-c', 'M-d', 'M-e'];
 // F2: only where the shared verifier has an incremental skip path can this arm bite.
 if (HAS_SKIP) {
   MUTANTS.push(['the full run passes the caller\'s previous through to the shared verifier',
-    'site-publish.mjs', '      { verify, readRetained, fetchBody, concurrency, previous: null });', '      gate);']);
+    'site-publish.mjs', '      { verify: againstStore, readRetained: () => null, fetchBody, concurrency, previous: null });', '      gate);']);
 }
 if (!IN_MUTANT) {
   test('falsifying mutations: each rewrite of the shipped source reddens this suite');
   if (!HAS_SKIP) console.log('  note  the previous:null arm is not run: this base\'s shared verifier has no incremental skip path');
+  console.log(`  note  accepted, not run (each needs a second uid): ${ACCEPTED_MUTANTS.join(', ')}`);
   for (const [label, file, needle, repl] of MUTANTS) {
     const root = mkdtempSync(join(tmpdir(), 'reverify-mutant-'));
     const chainCopy = join(root, 'tools', 'chain');
@@ -535,7 +594,7 @@ if (!IN_MUTANT) {
 
 rmSync(tmp, { recursive: true, force: true });
 // Behaviour arms; plus one per source mutation, the previous:null mutant only where it can bite.
-const BASE_ARMS = 69;
+const BASE_ARMS = 75;
 const EXPECTED = BASE_ARMS + (IN_MUTANT ? 0 : MUTANTS.length);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

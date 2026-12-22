@@ -643,8 +643,21 @@ export async function runReverify({ chain, recordDir, load, now = () => new Date
     // FULL, EXPLICITLY: `previous: null`, whatever the caller's gate holds. The shared verifier may
     // skip a row an earlier verified run recorded (the tick's incremental rule); this run never does.
     const { verify, readRetained, fetchBody, concurrency } = gate;
+    // C1: EVERY store-body row is FETCHED from the store on this run. No seal covers a retained
+    // copy (a re-decided set's seal covers ct/ and sources/; the follower's bodies/ has none), so a
+    // retained copy is CHECKED against the store's bytes, byte for byte, and never stands in for
+    // them: a copy that differs is a refusal (retained-copy-differs).
+    const retained = typeof readRetained === 'function' ? readRetained : () => null;
+    const againstStore = async (txHash, bytes) => {
+      const kept = retained(txHash);
+      if (kept !== null && Buffer.compare(Buffer.from(kept), Buffer.from(bytes)) !== 0) {
+        throw Object.assign(new Error('the retained copy differs from the store'), { outcome: 'retained-copy-differs' });
+      }
+      return verify(txHash, bytes);
+    };
+    againstStore.pin = verify.pin;
     const { checked, failures, skipped = 0 } = await verifyRows(d.snapshot.transactions,
-      { verify, readRetained, fetchBody, concurrency, previous: null });
+      { verify: againstStore, readRetained: () => null, fetchBody, concurrency, previous: null });
     // A full run skips NOTHING: a verifier that reports a skipped row was handed a record to
     // trust, so the run is refused rather than recorded as covering what it did not read.
     if (skipped !== 0) throw new ReverifyRefused(`the verifier skipped ${skipped} row(s); a full re-verify skips none`, 66);

@@ -16,8 +16,8 @@
 // - dated in the future;
 // - covering other sets or another start block than the reader expects.
 
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync,
-         writeSync, chmodSync } from 'node:fs';
+import { closeSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync,
+         writeSync, chmodSync, constants as fsc } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
@@ -53,7 +53,7 @@ export const printable = (s) => String(s).replace(/[^ -~]/g, '?');
  * `uid`, when given (from the record root DOWN), is the owner every entry must have: a sticky
  * /tmp lets anyone create a directory, and only its owner says who made it.
  */
-function entryProblem(p, kind, { stickyOk = false, uid = null } = {}) {
+function entryProblem(p, kind, { stickyOk = false, uid = null, owners = null } = {}) {
   let st;
   try { st = lstatSync(p); } catch (e) { return e.code === 'ENOENT' ? 'ENOENT' : `${p}: ${e.code ?? e.name}`; }
   if (st.isSymbolicLink()) return `${p} is a symlink`;
@@ -61,6 +61,7 @@ function entryProblem(p, kind, { stickyOk = false, uid = null } = {}) {
   const sticky = stickyOk && kind === 'dir' && (st.mode & 0o1000);
   if ((st.mode & 0o022) && !sticky) return `${p} is group- or other-writable (mode ${(st.mode & 0o7777).toString(8)})`;
   if (uid !== null && st.uid !== uid) return `${p} is owned by uid ${st.uid}, not ${uid}`;
+  if (owners !== null && !owners.includes(st.uid)) return `${p} is owned by uid ${st.uid}, neither root nor the record owner`;
   return null;
 }
 
@@ -72,7 +73,9 @@ function entryProblem(p, kind, { stickyOk = false, uid = null } = {}) {
 function ancestorProblem(dir, uid) {
   const root = resolve(dir);
   for (let p = root; ; p = dirname(p)) {
-    const why = p === root ? entryProblem(p, 'dir', { stickyOk: false, uid }) : entryProblem(p, 'dir', { stickyOk: true });
+    // Above the root: sticky allowed, and owned by root or by the record owner (N6).
+    const why = p === root ? entryProblem(p, 'dir', { stickyOk: false, uid })
+      : entryProblem(p, 'dir', { stickyOk: true, owners: [0, uid] });
     if (why) return why === 'ENOENT' ? `${p}: ENOENT` : why;
     if (dirname(p) === p) return null;
   }
@@ -190,14 +193,33 @@ export function judgeRecord(dir, chain, { now = Date.now(), maxAgeHours = DEFAUL
   if (anc) { flag('UNREADABLE', anc); return out; }
   const chainDir = join(dir, chain);
   const f = join(chainDir, 'last.json');
-  for (const [p, kind] of [[chainDir, 'dir'], [f, 'file']]) {
+  for (const [p, kind] of [[chainDir, 'dir']]) {
     const why = entryProblem(p, kind, { uid });
     if (why === 'ENOENT') { flag('MISSING', `${p}: ENOENT`); return out; }
     if (why) { flag('UNREADABLE', why); return out; }
   }
-  if (lstatSync(f).size > MAX_RECORD_BYTES) { flag('UNREADABLE', `${f} is over ${MAX_RECORD_BYTES} bytes`); return out; }
+  // THE RECORD ITSELF is opened with O_NOFOLLOW and judged on the OPEN file (fstat), so what is
+  // checked is exactly what is read: no symlink, a regular file, the record owner's, not
+  // group/other-writable, not oversized (N6).
+  let text;
+  {
+    let fd;
+    try { fd = openSync(f, fsc.O_RDONLY | fsc.O_NOFOLLOW); } catch (e) {
+      flag(e.code === 'ENOENT' ? 'MISSING' : 'UNREADABLE', `${f}: ${e.code === 'ELOOP' ? 'a symlink' : (e.code ?? e.name)}`);
+      return out;
+    }
+    try {
+      const st = fstatSync(fd);
+      const why = !st.isFile() ? 'not a regular file'
+        : (st.mode & 0o022) ? `group- or other-writable (mode ${(st.mode & 0o7777).toString(8)})`
+          : st.uid !== uid ? `owned by uid ${st.uid}, not ${uid}`
+            : st.size > MAX_RECORD_BYTES ? `over ${MAX_RECORD_BYTES} bytes` : null;
+      if (why) { flag('UNREADABLE', `${f} is ${why}`); return out; }
+      text = readFileSync(fd, 'utf8');
+    } finally { closeSync(fd); }
+  }
   let r;
-  try { r = JSON.parse(readFileSync(f, 'utf8')); } catch (e) { flag('UNREADABLE', `${f}: ${e.name}`); return out; }
+  try { r = JSON.parse(text); } catch (e) { flag('UNREADABLE', `${f}: ${e.name}`); return out; }
   const problems = recordProblems(r, chain);
   if (problems.length) { flag('MALFORMED', problems.join('; ')); return out; }
   out.record = r;
