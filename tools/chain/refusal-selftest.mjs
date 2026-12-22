@@ -1827,6 +1827,10 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // The loopback transcript endpoint: offline and node only, so it belongs in `declared`
     // with a count in its own `ci.yml` step once that workflow change is reviewed.
     ['transcript-endpoint-selftest.mjs', 'tools/chain/transcript-endpoint-selftest.mjs'],
+    // The one-deploy excuse's suite: offline and node only, run by `just sec962-selftest`.
+    // It belongs in `declared` with a count in its own `ci.yml` step once that workflow
+    // change is reviewed.
+    ['served-trees-excuse-selftest.mjs', 'tools/chain/served-trees-excuse-selftest.mjs'],
   ];
   const terms = [];
   for (const [file, re] of declared) {
