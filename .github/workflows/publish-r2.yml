@@ -414,6 +414,7 @@ jobs:
           ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2016 # single-quoted on purpose: the script runs, and expands, inside the dev shell's bash -c
           nix develop .#ci --command bash -euo pipefail -c '
             locks=$(aws s3 ls "s3://$BUCKET/_leases/" --endpoint-url "$ENDPOINT" 2>/dev/null || true)
             if [ -z "$locks" ]; then echo "leases: none held"; exit 0; fi
@@ -531,6 +532,7 @@ jobs:
           # of it. That is why the retry wraps the sync rather than replacing
           # the `set -e`: each attempt is idempotent, and the step still fails
           # loudly if the origin is genuinely unavailable.
+          # shellcheck disable=SC2016 # single-quoted on purpose: the script runs, and expands, inside the dev shell's bash -c
           nix develop .#ci --command bash -euo pipefail -c '
             # `registry` IS IN THIS LIST AND WITHOUT IT A render-over-live
             # PUBLISH SHIPS THE REAL CHAINS AS NON-DEBUGGABLE.
@@ -826,6 +828,7 @@ jobs:
           PIN_REPORT="$RUNNER_TEMP/pointer-pin.txt"
           : > "$PIN_REPORT"
           export LIVE_ORIGIN PIN_REPORT
+          # shellcheck disable=SC2016 # single-quoted on purpose: the script runs, and expands, inside the dev shell's bash -c
           nix develop .#ci --command bash -euo pipefail -c '
             [ -d "$LIVE_ORIGIN/d" ] || exit 0
             for chain_dir in "$LIVE_ORIGIN"/d/*/; do
@@ -1236,6 +1239,7 @@ jobs:
           CHAIN_ARG=""
           if [ -n "$CHAIN_INPUT" ]; then
             if [ ! -d "site/d/$CHAIN_INPUT" ]; then
+              # shellcheck disable=SC2012 # ls only lists the tree's chain directories in this error message
               echo "::error::chain '$CHAIN_INPUT' is not in this tree." \
                    "The tree carries: $(ls site/d 2>/dev/null | tr '\n' ' ')." \
                    "A name that is not there would publish nothing and report" \
@@ -1259,6 +1263,7 @@ jobs:
             # The local backend mirrors the same key layout, so this exercises
             # classification, the lease and the pointer order without a
             # credential and without touching the bucket.
+            # shellcheck disable=SC2086 # unquoted on purpose: each holds zero or more whole flags, split into words
             ./blocktracer-publish --tree site --backend local --dest "$RUNNER_TEMP/dry" \
               $REFRESH $CHAIN_ARG
             echo "dry run: $(find "$RUNNER_TEMP/dry" -type f | wc -l) objects would be written" \
@@ -1319,6 +1324,7 @@ jobs:
             fi
           fi
 
+          # shellcheck disable=SC2086 # unquoted on purpose: each holds zero or more whole flags, split into words
           nix develop .#ci --command ./blocktracer-publish \
             --tree site \
             --backend s3 \
@@ -1417,6 +1423,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2016 # single-quoted on purpose: the script runs, and expands, inside the dev shell's bash -c
           nix develop .#ci --command bash -euo pipefail -c '
             rc=0
             # ── DOES THE BUCKET EXIST AND CAN THIS IDENTITY READ IT? ───────
@@ -1565,6 +1572,7 @@ jobs:
           ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2016 # single-quoted on purpose: the script runs, and expands, inside the dev shell's bash -c
           nix develop .#ci --command bash -euo pipefail -c '
             if [ "$BUCKET" = "$LIVE_BUCKET" ]; then
               echo "target bucket vs live bucket: SAME NAME"
