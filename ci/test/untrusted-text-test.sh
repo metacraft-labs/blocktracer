@@ -126,6 +126,14 @@ expect_named "an island closed early on a page without the needle" 1 \
 	"INLINE JSON ISLAND IS NOT ONE JSON VALUE" \
 	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"</script>\"}</script>${SHELL_TAIL}"
 
+# There is no separate "island contains </script" detector: the tokeniser ends
+# the element at the first `</script` in any letter case, as the HTML tokenizer
+# does, so an early one inside a string is refused as not one JSON value. This
+# case pins that, with a mixed-case end tag and more JSON after it.
+expect_named "an early </script> inside island text is refused as not one JSON value" 1 \
+	"INLINE JSON ISLAND IS NOT ONE JSON VALUE" \
+	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"a</ScRiPt>b\",\"q\":[1,2]}</script>${SHELL_TAIL}"
+
 echo "== the controls, which must NOT be rejected =="
 
 # The exact shape the current tree emits: a contract name inside a
