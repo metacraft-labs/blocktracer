@@ -1760,6 +1760,9 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // THE SITE PATH'S TERMS GATE AND THE HISTORY BACKFILL, offline (stub HTTP on
     // loopback), so its `BASE_ARMS` is its total. Chain-Data-Ingestion §4.8 and §6.2 ⑤.
     ['site-publish-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE DAILY FULL STORE-BODY RE-VERIFY AND ITS READ-BACK, offline (a stub verifier), so its
+    // `BASE_ARMS` is its total. Chain-Data-Ingestion §6.2 ③b.
+    ['reverify-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     // THE FOLLOWER'S FINALITY RE-CHECK, offline (the node is a function). Its EXPECTED is
     // its total, the source mutant included. Issue 2026-12-16 (orphaned reorged blocks).
     ['follower-finality-selftest.mjs', /^const EXPECTED = (\d+);/m],

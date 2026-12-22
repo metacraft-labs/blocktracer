@@ -32,18 +32,28 @@
 //        [--base MANIFEST] [--slug S]
 //   node tools/chain/site-publish.mjs audit --tree DIR --snapshot SNAPDIR --chain SLUG
 //        [--history HISTDIR]...
+//   node tools/chain/site-publish.mjs reverify --chain CHAIN --record DIR --snapshot SNAPDIR
+//        --mirror DIR --instance I --runtime DIR [--history HISTDIR]... [--redecided SETDIR]...
+//        [--bodies DIR]... [--store-base URL] [--from-block N] [--slug S] [--concurrency N]
+//   node tools/chain/site-publish.mjs reverify --chain CHAIN --record DIR --refused-input WHY
 //
 // `delta` writes OUT/snap/{snapshot.json, ct/, sources/} — a snapshot `blocktracer-chain-
 // ingest` reads — and OUT/manifest.json, which says what is new relative to --base (the
 // manifest of the last published tick), which rows a re-decided set replaced, and what is
 // pending because its container has not reached the archive yet.
 //
-// Exit codes: 0 ok; 2 usage; 65 the tree audit refused (EX_DATAERR); 66 an input refused.
+// `reverify` is the daily FULL store-body re-verify (Chain-Data-Ingestion §6.2 ③b): the same
+// inputs as `delta`, NO --base (refused), every store-body row's bytes verified again, and a
+// result record written to DIR/<chain>/last.json whatever the outcome (lib/reverify-record.mjs).
+// It writes nothing else: no delta, no bucket.
+//
+// Exit codes: 0 ok; 2 usage; 65 the tree audit refused, or a store body did not verify
+// (EX_DATAERR); 66 an input refused; 74 the reverify record could not be written.
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readdirSync,
          statSync, renameSync } from 'node:fs';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 
 import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
@@ -52,8 +62,11 @@ import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
 import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused, awaitsRedecision,
   pendingRedecision }
   from './lib/redecided-set.mjs';
-import { assertStoreBodiesVerify, loadRuntimeVerifier, retainedBodyReader, storeBodyFetcher }
+import { assertStoreBodiesVerify, verifyStoreBodies, loadRuntimeVerifier, retainedBodyReader,
+  storeBodyFetcher, previousVerified }
   from './lib/body-recheck.mjs';
+import { REVERIFY_FORMAT, MAX_LISTED_REFUSALS, writeReverifyRecord, isChainName }
+  from './lib/reverify-record.mjs';
 import { storeUrlRefusal } from './lib/aztec-network-config.mjs';
 import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason,
   retiredRows, formatForGrownSnapshot, settleHeldFormat, assertWritableSnapshot }
@@ -466,11 +479,18 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
  * delta. `gate.verify` null (no runtime) refuses every such row, so the default is refusal.
  */
 export async function publishDelta(outDir, d, gate) {
-  const verified = await assertStoreBodiesVerify(d.snapshot.transactions, gate);
-  // Which verifier decided: the pinned runtime's identity, or null when no store body needed one.
-  d.manifest.bodyVerifier = gate?.verify?.pin ?? null;
+  // Incremental only against the previous verified run of THIS verifier (its manifest's
+  // bodyVerifier); a missing, malformed or other-verifier manifest verifies every row.
+  const previous = previousVerified(gate?.previousBodyVerifier, gate?.verify?.pin);
+  const res = await assertStoreBodiesVerify(d.snapshot.transactions, { ...gate, previous });
+  // Which verifier decided, over which snapshot, and the set the next run may skip.
+  d.manifest.bodyVerifier = gate?.verify?.pin ? {
+    ...gate.verify.pin,
+    generation: `r${sha256(JSON.stringify(d.snapshot, null, 1) + '\n').slice(0, 12)}`,
+    checked: res.checked, skipped: res.skipped, rows: res.record,
+  } : null;
   writeDelta(outDir, d);
-  return verified;
+  return res;
 }
 
 function writeDelta(outDir, { snapshot, copies, manifest }) {
@@ -576,6 +596,150 @@ function loadFollower(dir) {
   return s;
 }
 
+// ── the FULL RE-VERIFY (Chain-Data-Ingestion §6.2 ③b) ─────────────────────────────────────
+
+class ReverifyRefused extends Error {
+  constructor(msg, exitCode) { super(msg); this.name = 'ReverifyRefused'; this.exitCode = exitCode; }
+}
+
+/** The first and last block the computed site covers, or null when it covers none. */
+function blockRange(snapshot) {
+  // A loop, not Math.min(...ns): a mainnet site is ~100k numbers, past the argument limit.
+  let fromBlock = Infinity, toBlock = -Infinity;
+  for (const n of [...(snapshot.blocks ?? []).map((b) => b.number),
+                   ...(snapshot.transactions ?? []).map((t) => t.blockNumber)]) {
+    if (!Number.isSafeInteger(n)) continue;
+    if (n < fromBlock) fromBlock = n;
+    if (n > toBlock) toBlock = n;
+  }
+  return fromBlock <= toBlock ? { fromBlock, toBlock } : null;
+}
+
+const setName = (dir) => basename(String(dir).replace(/\/+$/, '')).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || '_';
+
+/**
+ * One full re-verify: `load()` gives `{ d, gate, historyDirs, redecidedDirs }` (computed with NO
+ * base); every store-body row of `d.snapshot` is verified by `gate.verify`; and a result record is
+ * written to `recordDir` WHATEVER happens: a refusal (exit 65), a refused input or a crash (its
+ * exit code, 1 by default) are recorded, never lost. Returns the record. A failure to write the
+ * record itself throws (RecordDirRefused, or the fs error): the reader then sees no new record.
+ */
+export async function runReverify({ chain, recordDir, load, now = () => new Date(), verifyRows = verifyStoreBodies }) {
+  const rec = { format: REVERIFY_FORMAT, chain, startedAt: now().toISOString(), endedAt: null,
+                exitCode: 1, error: null, generation: null, fromBlock: null, range: null,
+                sets: { history: [], redecided: [] }, verifier: null,
+                storeBodyRows: 0, refusalCount: 0, refusals: [] };
+  try {
+    const { d, gate, historyDirs = [], redecidedDirs = [], fromBlock = null } = await load();
+    rec.sets = { history: historyDirs.map(setName), redecided: redecidedDirs.map(setName) };
+    rec.fromBlock = Number.isSafeInteger(fromBlock) && fromBlock >= 0 ? fromBlock : null;
+    rec.generation = `r${sha256(JSON.stringify(d.snapshot, null, 1) + '\n').slice(0, 12)}`;
+    rec.range = blockRange(d.snapshot);
+    if (!rec.range) throw new ReverifyRefused('the computed site covers no block, so nothing was verified', 66);
+    if (!gate?.verify) throw new ReverifyRefused('no verifier (--runtime): a full re-verify cannot pass without one', 2);
+    const pin = gate.verify.pin ?? {};
+    const ident = (x) => String(x ?? '').replace(/[^A-Za-z0-9._/-]/g, '_').slice(0, 128) || '_';
+    rec.verifier = { repo: ident(pin.repo), rev: ident(pin.rev), bodyStoreSha256: ident(pin.bodyStoreSha256) };
+    // FULL, EXPLICITLY: `previous: null`, whatever the caller's gate holds. The shared verifier may
+    // skip a row an earlier verified run recorded (the tick's incremental rule); this run never does.
+    const { verify, readRetained, fetchBody, concurrency } = gate;
+    // C1: EVERY store-body row is FETCHED from the store on this run. No seal covers a retained
+    // copy (a re-decided set's seal covers ct/ and sources/; the follower's bodies/ has none), so a
+    // retained copy is CHECKED against the store's bytes, byte for byte, and never stands in for
+    // them: a copy that differs is a refusal (retained-copy-differs).
+    const retained = typeof readRetained === 'function' ? readRetained : () => null;
+    const againstStore = async (txHash, bytes) => {
+      const kept = retained(txHash);
+      if (kept !== null && Buffer.compare(Buffer.from(kept), Buffer.from(bytes)) !== 0) {
+        throw Object.assign(new Error('the retained copy differs from the store'), { outcome: 'retained-copy-differs' });
+      }
+      return verify(txHash, bytes);
+    };
+    againstStore.pin = verify.pin;
+    const { checked, failures, skipped = 0 } = await verifyRows(d.snapshot.transactions,
+      { verify: againstStore, readRetained: () => null, fetchBody, concurrency, previous: null });
+    // A full run skips NOTHING: a verifier that reports a skipped row was handed a record to
+    // trust, so the run is refused rather than recorded as covering what it did not read.
+    if (skipped !== 0) throw new ReverifyRefused(`the verifier skipped ${skipped} row(s); a full re-verify skips none`, 66);
+    rec.storeBodyRows = checked;
+    rec.refusalCount = failures.length;
+    rec.refusals = failures.slice(0, MAX_LISTED_REFUSALS).map((f) => ({
+      txHash: String(f.txHash).toLowerCase(), blockNumber: f.blockNumber,
+      why: String(f.why).replace(/[^A-Za-z0-9 ._:()/-]/g, '_').slice(0, 80) || '_' }));
+    // A run that checked NO store-body row covered nothing: never green.
+    rec.exitCode = failures.length ? 65 : checked === 0 ? 66 : 0;
+    if (!failures.length && checked === 0) rec.error = 'ReverifyRefused';
+  } catch (e) {
+    rec.exitCode = Number.isSafeInteger(e?.exitCode) && e.exitCode > 0 && e.exitCode < 256 ? e.exitCode : 1;
+    rec.error = /^[A-Za-z0-9_]{1,64}$/.test(e?.name ?? '') ? e.name : 'Error';
+    console.error(`site-publish reverify: ${rec.error}: ${e?.message ?? e}`);
+  }
+  rec.endedAt = now().toISOString();
+  writeReverifyRecord(recordDir, rec);
+  return rec;
+}
+
+/**
+ * The full re-verify's inputs from its flags (`reverify …` minus --chain/--record): the delta's
+ * inputs with NO base, history bodies always fetched, and refusals for --base/--out/--recheck and
+ * --refused-input. Exported so the selftest runs the real loader over real sealed sets.
+ */
+export function reverifyLoader(rest) {
+  const a = parseArgs(rest);
+  return async () => {
+    // The unit's script stopped before it could start the run (an unsafe input path, a missing
+    // file): recorded as a failed run, so it is never only a record that did not appear.
+    if (typeof a['refused-input'] === 'string') {
+      throw new ReverifyRefused(`the unit refused its inputs before the run: ${a['refused-input']}`, 66);
+    }
+    // FULL: no previous run's record may excuse a row, and nothing is written but the record.
+    for (const f of ['--base', '--recheck', '--out', '--bodies']) {
+      if (rest.includes(f)) throw new ReverifyRefused(`${f} is not accepted: a full re-verify ignores every earlier run, reads bodies only from the producers' own copies or the store, and writes only its record`, 2);
+    }
+    if (!a.snapshot || !a.mirror || !a.instance) throw new ReverifyRefused('--snapshot, --mirror and --instance are required', 2);
+    const concurrency = Number(a.concurrency ?? 6);
+    if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 64) throw new ReverifyRefused('--concurrency is not 1..64', 2);
+    const inputs = await loadDeltaInputs(a, rest, null, { historyBodies: false });
+    if (inputs.error) throw new ReverifyRefused('an input flag was refused', inputs.error);
+    return { ...inputs, fromBlock: Number(a['from-block'] ?? 0), gate: { ...inputs.gate, concurrency } };
+  };
+}
+
+/**
+ * The inputs `delta` and `reverify` share: the follower, the sealed histories and re-decided sets,
+ * the computed delta, and the body gate (retained bodies, the store, the pinned verifier). Returns
+ * `{ d, gate, error }`, `error` an exit code for a refused flag.
+ */
+async function loadDeltaInputs(a, rest, base, { historyBodies = true } = {}) {
+  const follower = loadFollower(a.snapshot);
+  // REPEATABLE: the history below the follower, then any sealed fill of its holes.
+  const historyDirs = repeated(rest, '--history');
+  const history = historyDirs.length
+    ? historyDirs.map((dir) => readSealedHistory(dir).snap) : null;
+  const redecided = repeated(rest, '--redecided').map((dir) => readSealedRedecidedSet(dir));
+  const d = computeDelta({ follower, history, redecided, mirrorDir: a.mirror,
+                           instance: a.instance,
+                           fromBlock: Number(a['from-block'] ?? 0), base,
+                           slug: typeof a.slug === 'string' ? a.slug : '' });
+  // Store bodies: the producers' retained copies first (the follower's and each set's
+  // `bodies/`, plus any --bodies), then the store itself when --store-base is given.
+  // A history's bodies/ is NOT part of its seal, so the full re-verify never reads it
+  // (`historyBodies: false`): every history body is fetched from the store again.
+  const bodyDirs = [join(a.snapshot, 'bodies'), ...(historyBodies ? historyDirs.map((x) => join(x, 'bodies')) : []),
+    ...repeated(rest, '--redecided').map((x) => join(x, 'bodies')), ...repeated(rest, '--bodies')];
+  let fetchBody = null;
+  if (typeof a['store-base'] === 'string') {
+    const why = storeUrlRefusal(a['store-base']);
+    if (why) { console.error(`site-publish: --store-base refused: ${why}`); return { error: 2 }; }
+    const p = follower.provenance ?? {};
+    const storePath = `aztec-${p.l1ChainId}-${p.rollupVersion}-${String(p.rollupAddress).toLowerCase()}`;
+    fetchBody = storeBodyFetcher(a['store-base'], storePath);
+  }
+  const verify = typeof a.runtime === 'string' ? await loadRuntimeVerifier(a.runtime) : null;
+  return { d, gate: { verify, readRetained: retainedBodyReader(bodyDirs), fetchBody }, historyDirs,
+           redecidedDirs: repeated(rest, '--redecided') };
+}
+
 export async function main(argv) {
   const [cmd, ...rest] = argv;
   const a = parseArgs(rest);
@@ -593,32 +757,14 @@ export async function main(argv) {
         + '(--runtime, --bodies, --store-base), and no marker file counts as evidence');
       return 2;
     }
-    const follower = loadFollower(a.snapshot);
-    // REPEATABLE: the history below the follower, then any sealed fill of its holes.
-    const historyDirs = repeated(rest, '--history');
-    const history = historyDirs.length
-      ? historyDirs.map((dir) => readSealedHistory(dir).snap) : null;
-    const redecided = repeated(rest, '--redecided').map((dir) => readSealedRedecidedSet(dir));
     const base = a.base && existsSync(a.base) ? readJson(a.base) : null;
-    const d = computeDelta({ follower, history, redecided, mirrorDir: a.mirror,
-                             instance: a.instance,
-                             fromBlock: Number(a['from-block'] ?? 0), base,
-                             slug: typeof a.slug === 'string' ? a.slug : '' });
-    // Store bodies: the producers' retained copies first (the follower's and each set's
-    // `bodies/`, plus any --bodies), then the store itself when --store-base is given.
-    const bodyDirs = [join(a.snapshot, 'bodies'), ...historyDirs.map((x) => join(x, 'bodies')),
-      ...repeated(rest, '--redecided').map((x) => join(x, 'bodies')), ...repeated(rest, '--bodies')];
-    let fetchBody = null;
-    if (typeof a['store-base'] === 'string') {
-      const why = storeUrlRefusal(a['store-base']);
-      if (why) { console.error(`site-publish: --store-base refused: ${why}`); return 2; }
-      const p = follower.provenance ?? {};
-      const storePath = `aztec-${p.l1ChainId}-${p.rollupVersion}-${String(p.rollupAddress).toLowerCase()}`;
-      fetchBody = storeBodyFetcher(a['store-base'], storePath);
-    }
-    const verify = typeof a.runtime === 'string' ? await loadRuntimeVerifier(a.runtime) : null;
-    await publishDelta(a.out, d, { verify, readRetained: retainedBodyReader(bodyDirs), fetchBody });
-    console.log(JSON.stringify({ ...d.manifest, newTransactions: d.manifest.newTransactions.length,
+    const { d, gate, error } = await loadDeltaInputs(a, rest, base);
+    if (error) return error;
+    await publishDelta(a.out, d, { ...gate, previousBodyVerifier: base?.bodyVerifier });
+    const bv = d.manifest.bodyVerifier;
+    console.log(JSON.stringify({ ...d.manifest,
+                                 bodyVerifier: bv && { rev: bv.rev, generation: bv.generation, checked: bv.checked, skipped: bv.skipped },
+                                 newTransactions: d.manifest.newTransactions.length,
                                  newBlocks: d.manifest.newBlocks.length,
                                  redecided: d.manifest.redecided.length }));
     return 0;
@@ -636,7 +782,20 @@ export async function main(argv) {
     if (r.problems.length) throw new TreeAuditFailed(r.problems);
     return 0;
   }
-  console.error('usage: site-publish.mjs delta|audit …');
+  if (cmd === 'reverify') {
+    if (!isChainName(a.chain) || typeof a.record !== 'string') {
+      console.error('usage: reverify --chain CHAIN --record DIR --snapshot DIR --mirror DIR --instance I '
+        + '--runtime DIR [--history DIR]... [--redecided DIR]... [--bodies DIR]... [--store-base URL] '
+        + '[--from-block N] [--slug S] [--concurrency N] | reverify --chain CHAIN --record DIR --refused-input WHY');
+      return 2;
+    }
+    const rec = await runReverify({ chain: a.chain, recordDir: a.record, load: reverifyLoader(rest) });
+    console.log(JSON.stringify({ chain: rec.chain, exitCode: rec.exitCode, error: rec.error,
+      generation: rec.generation, range: rec.range, storeBodyRows: rec.storeBodyRows,
+      refusalCount: rec.refusalCount }));
+    return rec.exitCode;
+  }
+  console.error('usage: site-publish.mjs delta|audit|reverify …');
   return 2;
 }
 
