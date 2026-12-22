@@ -904,7 +904,7 @@ console.log('the withheld-objects lister names exactly what the check fails on, 
   // MUTATION: a copy of the lister without the exclusion lists the upload's own directory,
   // which the arm above refuses, so the arm bites.
   const lister = readFileSync(join(HERE, 'list-withheld-served-objects.mjs'), 'utf8');
-  const exclusion = 'if (existsSync(join(site, dir))) { // the upload\'s own';
+  const exclusion = 'if (uploadCarriesTraceDir(site, dir)) { // the upload\'s own';
   const mutantPath = join(WORK, 'list-withheld-mutant.mjs');
   writeFileSync(mutantPath, lister.replace(exclusion, 'if (false) {')
     .replace("from './check-served-trees.mjs'", `from '${join(HERE, 'check-served-trees.mjs')}'`));
@@ -918,7 +918,7 @@ console.log('the withheld-objects lister names exactly what the check fails on, 
   const src = lister
     .split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
   ok(!/\b(rmSync|unlinkSync|rmdirSync|writeFileSync|renameSync|fetch|DELETE|s3)\b/.test(src)
-     && /import \{ resolveHelper, liveCopyRefusals, helperArgs \} from '\.\/check-served-trees\.mjs'/.test(src)
+     && /import \{ resolveHelper, liveCopyRefusals, helperArgs, servedGenerationOf, traceDirOf, treeIdentity,\s+uploadCarriesTraceDir \} from '\.\/check-served-trees\.mjs'/.test(src)
      && /helperArgs\(/.test(src) && !/'--private-path-patterns', |'--drops', /.test(src),
      'the lister holds no verb that writes or deletes, and runs the check\'s helper with the check\'s own argument builder');
 }
@@ -949,8 +949,11 @@ console.log('the one-deploy excuse: the recorded listing, by its sha256, on the 
   const listingPath = join(WORK, 'excuse-listing.json');
   writeFileSync(listingPath, `${out.join('\n')}\n`);
   const listingSha = createHash('sha256').update(readFileSync(listingPath)).digest('hex');
-  const ids = ['--staged-identity', treeIdentity(t.live), '--upload-identity', treeIdentity(t.site)];
-  const excuse = (s = listingSha, path = listingPath) => ['--excuse-listing', path, '--excuse-listing-sha256', s, ...ids];
+  const excuse = (s = listingSha, path = listingPath) => ['--excuse-listing', path, '--excuse-listing-sha256', s];
+  const listed = JSON.parse(readFileSync(listingPath, 'utf8'));
+  ok(lcode === 0 && listed.stagedIdentity === treeIdentity(t.live) && listed.uploadIdentity === treeIdentity(t.site)
+     && typeof listed.generation === 'string' && listed.generation.length > 0,
+     'the lister writes the staged identity, the upload identity and the generation into the listing');
   const bare = await run(t);
   ok(lcode === 0 && bare.code === 1 && bare.text.includes('[withheld-'),
      'CONTROL: without the excuse the deploy is refused on the served trace');
@@ -979,12 +982,24 @@ console.log('the one-deploy excuse: the recorded listing, by its sha256, on the 
   const moved = await run(t, excuse());
   ok(moved.code === 2 && /the upload .* not the recorded/.test(moved.text), 'an upload that is not the recorded one refuses the run');
   rmSync(join(t.site, 'extra.json'));
+  // A SKIPPED OR DONE DELETE, THEN ANOTHER DEPLOY WITH THE SAME LISTING: the trees changed, and the
+  // check recomputes their identities from the trees themselves, so nothing a caller computes on
+  // the spot can make the listing fit them.
   for (const k of ['manifest.json', 'positions.json', 'trace.ct']) rmSync(join(t.live, TRACE, k));
-  const reused = await run(t, [...excuse().slice(0, 4), '--staged-identity', treeIdentity(t.live), '--upload-identity', treeIdentity(t.site)]);
-  ok(reused.code === 1 && /stale or reused/.test(reused.text),
-     'the same listing after the delete is refused as stale, so it serves one deploy only');
+  const reused = await run(t, excuse());
+  ok(reused.code === 2 && /staged live copy .* not the recorded/.test(reused.text),
+     'the same listing on a changed tree is REFUSED: the excuse serves one deploy');
+  const refreshed = JSON.parse(readFileSync(listingPath, 'utf8'));
+  refreshed.stagedIdentity = treeIdentity(t.live);
+  writeFileSync(listingPath, `${JSON.stringify(refreshed, null, 1)}\n`);
+  const fresh = await run(t, excuse());
+  ok(fresh.code === 2 && /hashes to .* not the recorded/.test(fresh.text),
+     'a listing re-stating the changed tree\'s fresh identity no longer has the recorded sha256, and is refused');
+  const old = await run(t, ['--excuse-listing', listingPath, '--excuse-listing-sha256', listingSha,
+    '--staged-identity', treeIdentity(t.live)]);
+  ok(old.code === 2 && /unknown argument --staged-identity/.test(old.text), 'no identity is taken from the command line');
   const partial = await run(t, ['--excuse-listing', listingPath]);
-  ok(partial.code === 2 && /all together or not at all/.test(partial.text), 'an excuse without its sha256 and identities is refused');
+  ok(partial.code === 2 && /given together or not at all/.test(partial.text), 'an excuse without its sha256 is refused');
 }
 
 // ══ SEC-962, the rules the served-tree check gained beyond the class decision ══

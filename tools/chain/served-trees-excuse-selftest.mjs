@@ -52,8 +52,12 @@ function tree(name, files) {
   return root;
 }
 /** A listing document as list-withheld-served-objects.mjs --json writes it, saved to a file. */
-function listing(name, { chain = CHAIN, keys = KEYS, findings, uncovered = [] } = {}) {
-  const doc = { chain, listed: { [TX]: [{ dir: DIR, keys, findings }] }, uncovered };
+// By default it states the trees `live` and `site` below and the generation `site` serves, as
+// the lister writes them.
+function listing(name, { chain = CHAIN, keys = KEYS, findings, uncovered = [], generation = '2',
+  stagedIdentity = real.treeIdentity(live), uploadIdentity = real.treeIdentity(site), drop = [] } = {}) {
+  const doc = { chain, generation, stagedIdentity, uploadIdentity, listed: { [TX]: [{ dir: DIR, keys, findings }] }, uncovered };
+  for (const f of drop) delete doc[f];
   const path = join(WORK, `${name}.json`);
   writeFileSync(path, `${JSON.stringify(doc, null, 1)}\n`);
   return { path, sha256: sha(readFileSync(path)) };
@@ -112,6 +116,44 @@ console.log('the excuse is the recorded listing, by its sha256');
   ok(/not a file under/.test(refused(dotdot.path, dotdot.sha256)), 'a listed key with a .. segment is refused');
 }
 
+console.log('the listing states its trees, and the check recomputes them from the trees it reads');
+{
+  const e = real.readExcuse(...Object.values(listing('trees', { findings: texts })));
+  ok(e.stagedIdentity === real.treeIdentity(live) && e.uploadIdentity === real.treeIdentity(site) && e.generation === '2',
+     'the listing\'s sha256 covers the staged identity, the upload identity and the generation it states');
+  ok(real.excuseTreeRefusals(e, { site, live }).length === 0, 'CONTROL: the trees the listing states are accepted');
+  // A skipped delete, then a NEXT deploy: other trees, whose identities anyone can compute on the spot.
+  const live2 = tree('live-next', { [KEYS[0]]: '{"tx":1}', [KEYS[1]]: '{"steps":[]}', [KEYS[2]]: 'CT', 'd/aztec/current.json': '{"generation":"2"}' });
+  const site2 = tree('site-next', { 'd/aztec/current.json': '{"generation":"3"}' });
+  const next = real.excuseTreeRefusals(e, { site: site2, live: live2 });
+  ok(next.length === 2 && next.every((r) => /not the recorded/.test(r)),
+     'the same listing on changed trees is REFUSED, however their identities were computed: it serves one deploy');
+  const refused = (l) => { try { real.readExcuse(l.path, l.sha256); return ''; } catch (x) { return x.message; } };
+  for (const f of ['stagedIdentity', 'uploadIdentity', 'generation']) {
+    ok(refused(listing(`no-${f}`, { findings: texts, drop: [f] })) !== '', `a listing that states no ${f} is refused`);
+  }
+  ok(/stagedIdentity of the form/.test(refused(listing('bad-id', { findings: texts, stagedIdentity: 'sha256:xyz' }))),
+     'a listing whose stated identity is malformed is refused');
+}
+
+console.log('a key holding a control character has no identity, so no key forges another\'s line');
+{
+  const shaB = sha('B');
+  // One file whose NAME spells two lines, against two files whose lines those are.
+  const forged = tree('forged', { [`a\t${shaB}\nb`]: 'C' });
+  const honest = tree('honest', { a: 'B', b: 'C' });
+  ok((() => { try { real.treeIdentity(forged); return false; } catch (x) { return /control character/.test(x.message); } })(),
+     'a tree whose key holds a tab and a newline has no identity');
+  ok((() => { try { real.treeIdentity(tree('cr', { 'x\ry': '1' })); return false; } catch { return true; } })()
+     && (() => { try { real.treeIdentity(tree('esc', { 'x\u001by': '1' })); return false; } catch { return true; } })()
+     && (() => { try { real.treeIdentity(tree('del', { 'x\u007fy': '1' })); return false; } catch { return true; } })(),
+     'nor does one whose key holds a carriage return, an escape or a DEL');
+  const ctl = listing('ctl-key', { findings: texts, keys: [`${DIR}/a\tb`] });
+  ok((() => { try { real.readExcuse(ctl.path, ctl.sha256); return false; } catch (x) { return /not a file under/.test(x.message); } })(),
+     'a listing that names a key with a control character is refused');
+  globalThis.__forged = { forged, honest };
+}
+
 console.log('it excuses exactly the listed keys, and nothing else');
 {
   const e = real.readExcuse(...Object.values(listing('exact', { findings: texts })));
@@ -130,6 +172,15 @@ console.log('it excuses exactly the listed keys, and nothing else');
   const carrying = tree('site-carrying', { 'd/aztec/current.json': '{}', [KEYS[0]]: '{"tx":1}' });
   ok(real.applyExcuse(findingsOn, e, { site: carrying }).kept.some((f) => f.object === KEYS[0]),
      'a listed key the upload itself carries is never excused');
+  // The lister's rule is per trace DIRECTORY: one the upload carries is the new generation's own.
+  const sameDir = tree('site-same-dir', { 'd/aztec/current.json': '{}', [`${DIR}/other.json`]: '{}' });
+  const d = real.applyExcuse(findingsOn, e, { site: sameDir });
+  ok(d.excused.length === 0 && d.kept.length === 2,
+     'a listed key whose trace directory the upload carries (another file in it) is never excused');
+  const lister = readFileSync(join(HERE, 'list-withheld-served-objects.mjs'), 'utf8');
+  ok(/if \(uploadCarriesTraceDir\(site, dir\)\) \{ \/\/ the upload's own/.test(lister)
+     && /uploadCarriesTraceDir \} from '\.\/check-served-trees\.mjs'/.test(lister),
+     'the lister applies the same function, imported from the check');
   const extra = [...findingsOn, F('t/cc/dd/ccdd0000/trace.ct')];
   const x = real.applyExcuse(extra, e, { site });
   ok(x.excused.length === 2 && x.kept.length === 1 && x.kept[0].object.startsWith('t/cc/'),
@@ -151,14 +202,15 @@ mkdirSync(nodeBin, { recursive: true });
 writeFileSync(join(nodeBin, 'node'), '#!/usr/bin/env bash\nprintf %s "$FAKE_IDENTITY"\n', { mode: 0o755 });
 let stageN = 0;
 /** Run `script` (the real stage script unless given) and return its exit and GITHUB_ENV's text. */
-function stage({ script = join(HERE, 'stage-live-data-plane.sh'), fakeIdentity, dest = join(WORK, `staged-${stageN}`), cwd = WORK } = {}) {
+function stage({ script = join(HERE, 'stage-live-data-plane.sh'), fakeIdentity, dest = join(WORK, `staged-${stageN}`), cwd = WORK,
+  bucket = 'live-bucket', endpoint = 'https://r2.invalid' } = {}) {
   const env = join(WORK, `github-env-${stageN++}`);
   writeFileSync(env, '');
   const path = [fakeBin, ...(fakeIdentity === undefined ? [] : [nodeBin]), process.env.PATH].join(':');
-  const r = spawnSync('bash', [script, 'live-bucket', 'https://r2.invalid', dest], { encoding: 'utf8', cwd,
+  const r = spawnSync('bash', [script, bucket, endpoint, dest], { encoding: 'utf8', cwd,
     env: { ...process.env, PATH: path, AWS_ACCESS_KEY_ID: 'id', AWS_SECRET_ACCESS_KEY: 'secret',
       GITHUB_ENV: env, FAKE_IDENTITY: fakeIdentity ?? '' } });
-  return { code: r.status, env: readFileSync(env, 'utf8'), dest, err: r.stderr };
+  return { code: r.status, env: readFileSync(env, 'utf8'), dest, err: r.stderr, out: `${r.stdout}${r.stderr}` };
 }
 const HEX = 'ab'.repeat(32);
 {
@@ -188,6 +240,35 @@ const HEX = 'ab'.repeat(32);
   const m = stage({ script: join(mdir, 'stage-live-data-plane.sh'), fakeIdentity: `sha256:${HEX}\nEVIL=1` });
   ok(m.code === 0 && m.env.split('\n').includes('EVIL=1'),
      'MUTATION identity-shape-unchecked: without the check a newline in the value sets another variable, which the arm refuses');
+  // BUCKET and ENDPOINT are held to one shape each, and a refusal never prints the raw value.
+  const INJECT = '::error::injected';
+  for (const [what, args] of [
+    ['a bucket with a newline', { bucket: `live-bucket\n${INJECT}` }],
+    ['a bucket with a slash', { bucket: 'live/bucket' }], ['an s3: bucket', { bucket: 's3:live' }],
+    ['an upper-case bucket', { bucket: 'Live-bucket' }], ['a two-letter bucket', { bucket: 'ab' }],
+    ['a bucket ending in -', { bucket: 'live-' }],
+    ['an endpoint with a newline', { endpoint: `https://r2.invalid\n${INJECT}` }],
+    ['an http endpoint', { endpoint: 'http://r2.invalid' }], ['an endpoint with a path', { endpoint: 'https://r2.invalid/x' }],
+    ['an endpoint with a port', { endpoint: 'https://r2.invalid:443' }], ['an endpoint with credentials', { endpoint: 'https://u:p@r2.invalid' }],
+    ['a one-label endpoint', { endpoint: 'https://localhost' }]]) {
+    const r = stage(args);
+    ok(r.code === 2 && r.env === '' && !r.out.includes(INJECT) && !r.out.includes('live/bucket') && !r.out.includes('r2.invalid/x'),
+       `${what} is refused before anything runs, and the refusal does not print it`);
+  }
+  const cf = stage({ bucket: 'blocktracer-staging', endpoint: 'https://0123abcd.r2.cloudflarestorage.com' });
+  ok(cf.code === 0, 'CONTROL: a real bucket name and an R2 account endpoint are accepted');
+  {
+    const sites = ['if ! [[ "$bucket" =~ $bucket_shape ]]; then', 'if ! [[ "$endpoint" =~ $endpoint_shape ]]; then'];
+    for (const x of sites) assert.equal(src.split(x).length - 1, 1, `mutation bucket-endpoint-unchecked: ${x} is not exactly once`);
+    const bdir = join(WORK, 'mutant-bucket');
+    mkdirSync(bdir, { recursive: true });
+    writeFileSync(join(bdir, 'stage-live-data-plane.sh'), sites.reduce((t, x) => t.replace(x, 'if false; then'), src));
+    cpSync(join(HERE, 'tree-identity.mjs'), join(bdir, 'tree-identity.mjs'));
+    cpSync(join(HERE, 'check-served-trees.mjs'), join(bdir, 'check-served-trees.mjs'));
+    const mb = stage({ script: join(bdir, 'stage-live-data-plane.sh'), bucket: `live-bucket\n${INJECT}` });
+    ok(mb.out.includes(INJECT),
+       'MUTATION bucket-endpoint-unchecked: without the checks the raw value reaches the log, which the arms refuse');
+  }
   // DEST is written there too, so it is held to a plain path the same way.
   for (const [what, d, code] of [['a newline', join(WORK, 'x\nEVIL=1'), 2], ['a carriage return', join(WORK, 'x\rEVIL=1'), 2],
     ['a tab', join(WORK, 'x\tEVIL=1'), 2], ['a space', join(WORK, 'a b'), 2], ['an equals sign', join(WORK, 'a=b'), 2],
@@ -247,6 +328,23 @@ async function mutant(name, from, to) {
   const args = { site, live: other, stagedIdentity: real.treeIdentity(live), uploadIdentity: real.treeIdentity(site) };
   ok(real.identityRefusals(args).length === 1 && m.identityRefusals(args).length === 0,
      'MUTATION identity-unchecked: a staged copy other than the recorded one passes, which the arm refuses');
+}
+{
+  const m = await mutant('identity-from-cli',
+    'return identityRefusals({ site, live, stagedIdentity: excuse.stagedIdentity, uploadIdentity: excuse.uploadIdentity });',
+    'return identityRefusals({ site, live, stagedIdentity: treeIdentity(live), uploadIdentity: treeIdentity(site) });');
+  const e = real.readExcuse(...Object.values(listing('cli-m', { findings: texts })));
+  const other = { site: tree('site-cli-m', { 'd/aztec/current.json': '{"generation":"9"}' }), live: tree('live-cli-m', { 'x.json': '{}' }) };
+  ok(real.excuseTreeRefusals(e, other).length === 2 && m.excuseTreeRefusals(e, other).length === 0,
+     'MUTATION identity-from-cli: identities computed from the trees being judged pass any trees, which the arm refuses');
+}
+{
+  const m = await mutant('control-chars-allowed',
+    '      if (CONTROL_CHAR.test(n)) throw new Error(`${JSON.stringify(join(root, r))} holds a control character`);', '');
+  const { forged, honest } = globalThis.__forged;
+  ok((() => { try { real.treeIdentity(forged); return false; } catch { return true; } })()
+     && m.treeIdentity(forged) === m.treeIdentity(honest),
+     'MUTATION control-chars-allowed: a key spelling two lines gives another tree\'s identity, which the arm refuses');
 }
 {
   const m = await mutant('stale-ignored', '  const stale = [...excuse.findings].filter((t) => !reported.has(t)).sort();',

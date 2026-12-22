@@ -4,9 +4,10 @@
 #   tools/chain/stage-live-data-plane.sh BUCKET ENDPOINT DEST
 #
 # `tools/chain/check-served-trees.mjs --pointer-targets DIR` judges a deploy against a
-# copy of what the origin serves now, and refuses one without it. Every deploy workflow
-# stages that copy with this one script, so the copy is made the same way wherever it is
-# made: `d/`, `idx/`, `t/`, `src/` and `registry/`, the prefixes a data origin is read
+# copy of what the origin serves now, and refuses one without it. This script stages that
+# copy by hand (the operator's removal of withheld traces, Publishing-And-Caching §7.1, and
+# `scripts/go-live.sh` name it); no workflow runs it today, and `publish-r2.yml` stages its
+# own copy inline. It stages `d/`, `idx/`, `t/`, `src/` and `registry/`, the prefixes a data origin is read
 # through (`client/src/reader.nim` `DataRoot.dataStore`) plus the registry the client
 # reads its chains from. Nothing else the bucket holds is the data plane.
 #
@@ -24,6 +25,18 @@
 # `tree-identity.mjs`): a digest over every staged key and the sha256 of its bytes. The
 # operator's removal of withheld traces (Publishing-And-Caching §7.1) records it beside the
 # listing, and the deploy that uses the listing is refused unless the copy still has it.
+#
+# A WORKFLOW THAT RUNS THIS SCRIPT, or passes the one-deploy excuse to the check, is a
+# security-reviewed change: the first such workflow needs that review before it lands. And it
+# must NEVER feed `LIVE_ORIGIN_IDENTITY` (or any identity this script prints) to the check as
+# the expected identity of the trees: the check takes the expected identities from the
+# recorded listing only, and an identity computed from the trees being judged always matches.
+#
+# BUCKET and ENDPOINT are held to one shape each before anything runs: a bucket name of
+# 3 to 63 lowercase letters, digits and `-` (starting and ending with a letter or digit), and
+# an endpoint `https://HOST` with a host of lowercase dot-separated labels and nothing after
+# it (no port, path, query or credentials). A refusal never prints the value it refused, so a
+# value cannot carry a workflow command into a job's log.
 #
 # Exit 0 with DEST staged; 1 when a prefix cannot be synced, nothing was staged or the
 # identity cannot be computed; 2 on a usage error, a DEST that is not a plain path included. With GITHUB_ENV set, `LIVE_ORIGIN=DEST`
@@ -49,9 +62,18 @@ if ! [[ "$dest" =~ $dest_shape ]]; then
   echo "stage-live-data-plane: DEST must be a plain path (letters, digits, . _ - /, not starting with -); refusing" >&2
   exit 2
 fi
-case "$bucket" in
-  */* | s3:*) echo "stage-live-data-plane: BUCKET is a bucket name, not a URL: $bucket" >&2; exit 2 ;;
-esac
+lower_digit='abcdefghijklmnopqrstuvwxyz0123456789'
+bucket_shape="^[$lower_digit][$lower_digit-]{1,61}[$lower_digit]\$"
+if ! [[ "$bucket" =~ $bucket_shape ]]; then
+  echo "stage-live-data-plane: BUCKET must be a bucket name (3-63 of a-z 0-9 -, not starting or ending with -); refusing" >&2
+  exit 2
+fi
+label="[$lower_digit]([$lower_digit-]*[$lower_digit])?"
+endpoint_shape="^https://$label(\\.$label)+\$"
+if ! [[ "$endpoint" =~ $endpoint_shape ]]; then
+  echo "stage-live-data-plane: ENDPOINT must be https://HOST (lowercase dot-separated labels, nothing after the host); refusing" >&2
+  exit 2
+fi
 if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
   echo "stage-live-data-plane: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are needed to" \
        "read s3://$bucket; refusing to stage nothing" >&2
