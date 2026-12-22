@@ -24,7 +24,7 @@
 // that is checked to REDDEN (§4a: a negative assertion with no positive twin running through
 // the same code path has nothing to fail).
 
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -1639,37 +1639,36 @@ test('a `captures` that cannot be counted publishes `null`, and the key SURVIVES
      + `${KIT_TEMPLATE_SNAPSHOTS.length} carry it`, templatesCarrying.length === 0);
 }
 
-test('the recipe\'s declared assertion total is the one the suites declare');
+/** How many suites the `chain-selftest` registry below holds, set by the arm that owns it.
+ *
+ *  This file's OWN expected count depends on it: the registry arm spends exactly one
+ *  assertion per suite (the one that reads that suite's declared count), so `expectCount`
+ *  at the end of the file is `BASE_ARMS + registeredSuites`. Registering a suite therefore
+ *  never edits this file's `BASE_ARMS`, its CI step's comment, or any shared total. `NaN`
+ *  until the arm runs, so an arm that never reached its registry fails the count. */
+let registeredSuites = NaN;
+
+test('every chain selftest is registered, and each one\'s declared count is its CI step\'s');
 {
-  // ── WHY A CHECK FOR AN ARITHMETIC SENTENCE IN A JUSTFILE ────────────────────────────
+  // ── WHAT THIS ARM USED TO CHECK, AND WHY IT NO LONGER DOES ─────────────────────────────
   //
-  // Because it has been wrong three times, in the same way each time, and nothing ever
-  // compared it to anything. `chain-selftest`'s header states
-  // `A + B + C + D + E + F = T`, every term is a COPY of a number the suite itself
-  // declares, and the copy goes stale silently:
+  // `chain-selftest`'s Justfile header used to state every suite's count and their sum as
+  // one hand-summed line, and this arm checked it term by term: the suite word against the
+  // term count, the terms against the suites' own declarations in recipe order, and the
+  // arithmetic. That closed the drift — the line had been wrong three times, always a copy
+  // that nobody re-read — but it left ONE line every branch adding an assertion to ANY
+  // suite had to edit, so any two such branches conflicted on it. The line is gone. What
+  // it was checked against, each suite's own declared count, is still checked below
+  // against that suite's own `ci.yml` step, which only that suite's branch edits. The sum
+  // is PRINTED rather than stored, and a stored total coming back is a red.
+  // `git log -p -S'counted assertions' -- Justfile` is the line's history.
   //
-  //   * "three suites, 124" while the recipe ran four — the fold suite was wired in and
-  //     the sentence was not moved;
-  //   * 31 for the body verifier while that suite printed 57, its own CI step having said
-  //     57 for as long as the enumeration split;
-  //   * `87 + 19 + 24 + 24 + 57 + 102 = 313` at the pre-landing review, against a real
-  //     334 — `replay-selftest` had reached 93 and `refusal-selftest` 117.
-  //
-  // Correcting it a third time without closing the loop would guarantee a fourth. So the
-  // sentence is now CHECKED: each term is read out of the suite that owns it, and the
-  // arithmetic is checked as arithmetic.
-  //
-  // THE THIRTEEN DECLARATIONS ARE IN FIVE DIFFERENT PATTERNS, which is why each has its own
-  // rather than one generic sweep. A generic regex over the phrasings is the false-green
-  // this file exists to refuse: it would silently match most of them and score the rest as
-  // absent. If a suite rephrases its declaration this arm goes RED, which is correct — the
-  // declaration moved, and a checker that guessed where it went would be back to reading
-  // prose.
-  //
-  // (This sentence said "THE SIX DECLARATIONS … IN FIVE DIFFERENT SHAPES" while the array
-  // below had seven rows in four patterns, which is the same copy-goes-stale failure the
-  // header check was written to stop, one level in. Now it counts the rows and the
-  // patterns, both of which are visible in the array immediately below it.)
+  // THE DECLARATIONS ARE IN SEVERAL DIFFERENT PATTERNS, which is why each row has its own
+  // regex rather than one generic sweep. A generic regex over the phrasings is the
+  // false-green this file exists to refuse: it would silently match most of them and score
+  // the rest as absent. If a suite rephrases its declaration this arm goes RED, which is
+  // correct — the declaration moved, and a checker that guessed where it went would be
+  // back to reading prose.
   const declared = [
     ['replay-selftest.mjs', /^\s*expectCount\((\d+)\);/m],
     ['check-chain-compat-selftest.mjs', /asserted !== (\d+)\) \{/],
@@ -1680,7 +1679,9 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // In the recipe since 57bb8232 and missing here until it was found by the arm below:
     // the recipe ran it, and nothing counted it.
     ['aztec-network-config-selftest.mjs', /^const DECLARED = (\d+);/m],
-    ['refusal-selftest.mjs', /^expectCount\((\d+)\);/m],
+    // THIS FILE. Its term is its `BASE_ARMS`, the part of its count that does not grow with
+    // this registry; it also spends one assertion per row here (see `registeredSuites`).
+    ['refusal-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     ['coverage-contiguity-selftest.mjs', /asserted !== (\d+)\) \{/],
     ['identifier-encoding-selftest.mjs', /asserted !== (\d+)\) \{/],
     ['object-set-selftest.mjs', /asserted !== (\d+)\) \{/],
@@ -1689,9 +1690,9 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // `chain-health-selftest` runs a different number of arms in each of two host
     // configurations — the container reader `ct-print` is present or it is not — so it declares
     // a host-independent BASE plus one figure per configuration, and checks the base plus the
-    // configuration it actually ran in. The term below, and the Justfile header's and CI's
-    // copies of it, are the BASE: the only one of the three figures that is the same on every
-    // host, and therefore the only one a static cross-check can state.
+    // configuration it actually ran in. The term below, and CI's copy of it, are the
+    // BASE: the only one of the three figures that is the same on every host, and
+    // therefore the only one a static cross-check can state.
     ['chain-health-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     ['yield-method-selftest.mjs', /asserted !== (\d+)\) \{/],
     // The census comparator now tests its controlled positive cases without a
@@ -1710,7 +1711,7 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // is now an EXPRESSION — `20 + 10 * INPUT_SETS.length`, since Sepolia joined its
     // input sets — and this cross-check reads source text rather than evaluating it. It
     // matched nothing and read NaN, which failed three arms here and would otherwise have
-    // quietly excused the Justfile's copy of the figure, which was stale by ten.
+    // quietly excused the copy of the figure the Justfile then held, which was stale by ten.
     ['eth-rpc-transcript-selftest.mjs', /^const DECLARED_ARMS = (\d+);/m],
     // THE FOURTH SUITE IN PATTERN FIVE, for the third suite's reason: no host
     // configurations, so its `BASE_ARMS` is its total.
@@ -1742,10 +1743,11 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // THE INGEST-TO-SITE JOIN'S REFUSALS, offline, so its `BASE_ARMS` is its total.
     // Listed here because it was not listed anywhere: the suite shipped with no entry
     // in this registry, no `ci.yml` step and no line in the recipe body, so it never
-    // ran — and this list is a hard-coded set rather than a directory sweep, which is
-    // exactly why nothing went red. A converter whose refusals are untested publishes a
-    // snapshot with an invented `tip` or a `prestateStrategy` of "unknown", which
-    // ingests, publishes, and is wrong in a way no reader of the site can detect.
+    // ran — and this list was a hard-coded set rather than a directory sweep, which is
+    // exactly why nothing went red. (The registry arm now also sweeps the directory.)
+    // A converter whose refusals are untested publishes a snapshot with an invented
+    // `tip` or a `prestateStrategy` of "unknown", which ingests, publishes, and is wrong
+    // in a way no reader of the site can detect.
     ['snapshot-from-ingest-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     // THE TIP-FOLLOWER'S REFUSALS, offline, so its `BASE_ARMS` is its total. The two
     // that matter are about one measured hazard: BOTH Aztec networks were restarted
@@ -1764,6 +1766,41 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // THE EVM INSTANCE SET AND ITS IDENTITIES, offline, so its `BASE_ARMS` is its total.
     // Recorder-EVM CXP-EVM-1 (Arbitrum Sepolia declared, 2026-12-18).
     ['eth-producer-facts-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE REPLAY-NODE DECLARATION and THE BODY PROXY'S INTERIM CROSS-CHECK, both offline,
+    // so each `BASE_ARMS` is its total. Both ran only from their own recipes, listed below
+    // as run elsewhere, until their counts were carried in CI.
+    ['node-trust-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    ['body-proxy-crosscheck-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE ONE ROW WITH AN INVOCATION OF ITS OWN. `rerecord-snapshot-selftest.mjs` is not a
+    // program but a module `rerecord-snapshot.mjs` imports under `--selftest`, so the row is
+    // keyed by the FILE (that is what the directory sweep finds, and where the count is
+    // declared) and carries a third element: the command the recipe and `ci.yml` run,
+    // which is what their checks below match. Offline, with a stub driver.
+    ['rerecord-snapshot-selftest.mjs', /^const BASE_ARMS = (\d+);/m, 'rerecord-snapshot.mjs --selftest'],
+  ];
+  registeredSuites = declared.length;
+  // What the recipe and `ci.yml` run for a row: `tools/chain/<this>`. The file itself unless
+  // the row names an invocation.
+  const runOf = ([file, , run]) => run ?? file;
+
+  // The `tools/chain/*-selftest.{mjs,sh}` files DELIBERATELY not in `chain-selftest`, each
+  // with the command text that runs it instead. The sweep below requires every selftest
+  // file to be in exactly one of this list and `declared`, so a new suite nobody
+  // registered — or one dropped from both the registry and the recipe — is a red, not a
+  // test that silently never runs. And each entry's invoker must appear on a command line
+  // of the Justfile or `ci.yml`, so this list cannot account for a suite nothing runs.
+  // Adding to this list is a decision; say why.
+  const SELFTESTS_RUN_ELSEWHERE = [
+    // Needs a built chain runtime (`--runtime`): `just body-proxy-selftest <runtime>` and
+    // its own `ci.yml` step, after the runtime is built.
+    ['body-proxy-selftest.mjs', 'tools/chain/body-proxy-selftest.mjs'],
+    // Needs the current and a stale chain runtime: `just body-recheck-selftest` and its
+    // own `ci.yml` step.
+    ['body-recheck-selftest.mjs', 'tools/chain/body-recheck-selftest.mjs'],
+    // Only suites that need something `chain-selftest`'s job lacks belong here. A suite that
+    // is offline and needs only node is registered in `declared` instead, with its count in
+    // its own `ci.yml` step: `node-trust`, `body-proxy-crosscheck` and `rerecord-snapshot`
+    // were listed here, run only by their own recipes, until they were moved there.
   ];
   const terms = [];
   for (const [file, re] of declared) {
@@ -1772,64 +1809,78 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     ck(`${file} declares its own assertion count${m ? ` — ${m[1]}` : ''}`, m !== null);
     terms.push(m ? Number(m[1]) : NaN);
   }
-  // The recipe's sentence, parsed as the arithmetic it is. `Justfile` is two directories
-  // up from this file.
+  // THE SUM, PRINTED AND NOT STORED. Informative only: it is the figure the deleted header
+  // used to carry. This file's own term is its `BASE_ARMS`; it also spends one assertion
+  // per registered suite, which is added here so the printed figure is what actually ran.
+  console.error(`    ${declared.length} suites; their declared counts sum to `
+    + `${terms.reduce((a, b) => a + b, 0) + declared.length} assertions `
+    + `(refusal-selftest's term is its base, plus ${declared.length} — one per suite)`);
   const justfile = readFileSync(new URL('../../Justfile', import.meta.url), 'utf8');
-  // THE SUITE COUNT IS READ FROM THE HEADER RATHER THAN SPELLED IN THIS PATTERN.
+  const ciText = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+
+  // ── NO STORED TOTAL MAY COME BACK ──────────────────────────────────────────────────────
   //
-  // It used to be the literal `NINETEEN`, which made this regex a second place the number
-  // lived: adding a suite turned the arm into "header unparsed" rather than into "the
-  // header's terms disagree", and the diff pointed at this file instead of at the header.
-  // Changed deliberately 2026-10-22 when DEL-7 added two suites. The word is now captured
-  // and cross-checked against the number of terms below, so it still cannot go stale — a
-  // header reading `NINETEEN suites` with twenty-one terms is a red, which is the property
-  // the literal was there for.
-  const m = /# ([A-Z-]+) suites — ((?:\d+ \+ )+\d+) = (\d+) counted assertions/.exec(justfile);
-  ck('the `chain-selftest` header states the total as arithmetic over per-suite terms',
-     m !== null);
-  if (m) {
-    const WORDS = ['ZERO', 'ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT',
-                   'NINE', 'TEN', 'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', 'FIFTEEN',
-                   'SIXTEEN', 'SEVENTEEN', 'EIGHTEEN', 'NINETEEN', 'TWENTY', 'TWENTY-ONE',
-                   'TWENTY-TWO', 'TWENTY-THREE', 'TWENTY-FOUR', 'TWENTY-FIVE', 'TWENTY-SIX',
-                   'TWENTY-SEVEN', 'TWENTY-EIGHT', 'TWENTY-NINE', 'THIRTY', 'THIRTY-ONE',
-                   'THIRTY-TWO'];
-    const statedWord = m[1];
-    const stated = m[2].split(' + ').map(Number);
-    const statedTotal = Number(m[3]);
-    // THE WORD IS A COUNT TOO, so it is checked against the terms rather than trusted:
-    // `NINETEEN suites` above twenty-one terms is the staleness this header exists to
-    // refuse, and it would otherwise be the one figure in the sentence nothing read.
-    ck(`the header's suite word matches its term count — \`${statedWord}\` for `
-       + `${stated.length} term(s)`, WORDS[stated.length] === statedWord);
-    // ORDER MATTERS and is asserted, because the recipe runs the suites in that order and
-    // a reader matches term to suite by position. A header whose terms are the right
-    // multiset in the wrong order names the wrong suite in every diff.
-    ck(`the header's ${stated.length} terms are the suites' own declarations, in recipe `
-       + `order — [${stated.join(', ')}] vs [${terms.join(', ')}]`,
-       stated.length === terms.length && stated.every((n, i) => n === terms[i]));
-    ck(`…and the header's arithmetic closes — ${stated.join(' + ')} = ${statedTotal}`,
-       stated.reduce((a, b) => a + b, 0) === statedTotal);
-  } else {
-    ck('(header unparsed, so its suite word cannot be checked)', false);
-    ck('(header unparsed, so its terms cannot be checked)', false);
-    ck('(header unparsed, so its total cannot be checked)', false);
+  // Neither the Justfile nor `ci.yml` may hold a figure stated as `N counted assertions`,
+  // or a sum of three or more terms with its result (`a + b + c = d`). Either is the
+  // shared line this arm was rewritten to remove, and nothing would check it.
+  const storedTotals = [];
+  for (const [name, text] of [['Justfile', justfile], ['ci.yml', ciText]]) {
+    for (const re of [/\b\d+ counted assertions\b/g, /\b(?:\d+ \+ ){2,}\d+ = \d+/g]) {
+      for (const hit of text.match(re) ?? []) storedTotals.push(`${name}: \`${hit}\``);
+    }
   }
+  ck(`no stored assertion total in the Justfile or ci.yml — ${storedTotals.length} found`,
+     storedTotals.length === 0);
+  if (storedTotals.length) console.error(`    ${storedTotals.join('\n    ')}`);
+
+  // ── EVERY SELFTEST FILE IS EITHER REGISTERED OR DELIBERATELY ELSEWHERE ────────────────
+  //
+  // The registry is a hand-written list, and a list cannot notice a file that was never
+  // added to it: `snapshot-from-ingest-selftest` once shipped with no registry entry, no
+  // CI step and no recipe line, and never ran. So the directory is swept, and every
+  // `*-selftest.mjs` / `*-selftest.sh` must be in exactly one of the two lists.
+  const chainDir = dirname(new URL(import.meta.url).pathname);
+  const onDisk = readdirSync(chainDir).filter((f) => /-selftest\.(?:mjs|sh)$/.test(f)).sort();
+  const registered = new Set(declared.map(([f]) => f));
+  const elsewhere = new Set(SELFTESTS_RUN_ELSEWHERE.map(([f]) => f));
+  // ANTI-VACUITY: a sweep that found nothing would pass the next arm over an empty set.
+  ck(`the directory sweep finds the registered suites — ${onDisk.length} selftest file(s) `
+     + `for ${registered.size} registered`, onDisk.length >= registered.size && registered.size > 0);
+  const unregistered = onDisk.filter((f) => !registered.has(f) && !elsewhere.has(f));
+  ck(`every tools/chain selftest is registered or listed as run elsewhere — `
+     + `${unregistered.length} unaccounted for${unregistered.length ? `: ${unregistered.join(', ')}` : ''}`,
+     unregistered.length === 0);
+  const staleElsewhere = SELFTESTS_RUN_ELSEWHERE
+    .filter(([f]) => !onDisk.includes(f) || registered.has(f)).map(([f]) => f);
+  ck(`…and the run-elsewhere list names only files that exist and are not registered — `
+     + `${staleElsewhere.length} stale${staleElsewhere.length ? `: ${staleElsewhere.join(', ')}` : ''}`,
+     staleElsewhere.length === 0);
+  // …AND SOMETHING ACTUALLY RUNS EACH OF THEM. "Run elsewhere" is a claim, so it is
+  // checked: the entry's invoker must appear on a command line — a Justfile recipe line
+  // (indented, not a comment) or a `ci.yml` line that is neither a comment nor a step's
+  // `- name:`, which covers both `run:` lines and the continuation lines of a `run: |`
+  // block. Mentioning a suite in prose does not run it.
+  const commandLines = [
+    ...justfile.split('\n').filter((l) => /^[ \t]+\S/.test(l) && !/^[ \t]*#/.test(l)),
+    ...ciText.split('\n').filter((l) => !/^\s*#/.test(l) && !/^\s*- name:/.test(l)),
+  ];
+  const unrun = SELFTESTS_RUN_ELSEWHERE
+    .filter(([, invoker]) => !commandLines.some((l) => l.includes(invoker))).map(([f]) => f);
+  ck(`…and every run-elsewhere suite is invoked by a Justfile recipe or a ci.yml step — `
+     + `${unrun.length} with no invoker${unrun.length ? `: ${unrun.join(', ')}` : ''}`,
+     unrun.length === 0);
 
   // ── AND THE RECIPE BODY, WHICH IS THE THING THAT ACTUALLY RUNS ────────────────────
   //
-  // Everything above compares the ARRAY to the HEADER. Both are descriptions, and neither
-  // was ever compared to the eight lines the recipe executes — so the two documents could
-  // agree with each other perfectly while agreeing with the recipe about nothing. Add a
-  // ninth invocation to the body, touch neither the header nor the array, and all three
-  // checks above stay green while ten suites run: the tenth's declared count is verified
-  // by nobody, and a ninth that declares no count at all is invisible to this file
-  // entirely. That is the same false green the header check was written to refuse, one
-  // level out — the description was checked against a description.
+  // The registry and the directory sweep above are descriptions; the recipe body is what
+  // executes. When this arm still checked a Justfile header, the header and the registry
+  // were for a while compared only to EACH OTHER, so a ninth invocation added to the body
+  // with both left alone kept them consistent at eight while nine suites ran, and the
+  // ninth's declared count was verified by nobody — the description was checked against a
+  // description.
   //
-  // So the body is parsed and matched against the array's filenames, IN ORDER, for the
-  // same reason order is asserted above: the recipe runs them in that order and a reader
-  // matches term to suite by position.
+  // So the body is parsed and matched against the registry's filenames, IN ORDER: the
+  // recipe runs them in that order and a reader matches a suite's count to it by position.
   const recipe = /^chain-selftest:\n((?:[ \t]+.*\n)+)/m.exec(justfile);
   ck('the `chain-selftest` recipe body is found in the Justfile', recipe !== null);
   const bodyLines = recipe ? recipe[1].split('\n').filter((l) => l.trim() !== '') : [];
@@ -1845,7 +1896,11 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // the ONE exception, and it is narrow on purpose: a gate that reddens on a
     // harmless edit is a gate someone weakens.
     if (/^[ \t]*#/.test(line)) continue;
-    const inv = /^[ \t]+(?:node|bash) +tools\/chain\/(\S+)$/.exec(line);
+    // A path, then optionally `--flag`s: the one row that names an invocation of its own
+    // (`rerecord-snapshot.mjs --selftest`) is run that way. Anything else after the path
+    // is still unparsed, and a flag on a row that names no invocation fails the order
+    // comparison below, because the comparison is against each row's whole command.
+    const inv = /^[ \t]+(?:node|bash) +tools\/chain\/(\S+(?: --[a-z][a-z-]*)*)$/.exec(line);
     if (inv) invoked.push(inv[1]); else unparsed.push(line.trim());
   }
   ck(`every line of the recipe body is a recognised suite invocation — `
@@ -1859,18 +1914,19 @@ test('the recipe\'s declared assertion total is the one the suites declare');
   ck(`the recipe body parses to at least one invocation — ${invoked.length} found`,
      invoked.length > 0);
   ck(`the recipe RUNS exactly the suites the array names, in order — `
-     + `[${invoked.join(', ')}] vs [${declared.map(([f]) => f).join(', ')}]`,
-     invoked.length === declared.length && invoked.every((f, i) => f === declared[i][0]));
+     + `[${invoked.join(', ')}] vs [${declared.map(runOf).join(', ')}]`,
+     invoked.length === declared.length && invoked.every((f, i) => f === runOf(declared[i])));
 
   // ── AND CI'S COPY, WHICH IS A THIRD ONE OF THE SAME NUMBERS ──────────────────────
   //
   // `ci.yml` runs each of these suites as its own step, and every step's comment
   // states that suite's assertion count — in two phrasings, `N assertions` and `N
-  // arms`. That is a THIRD copy of the ten numbers, it was read by nobody until this
-  // arm, and it went stale the moment two of the suites grew: the copies in the Justfile
-  // header were caught by the arms above and CI's were not caught by anything. The
-  // register this repository already keeps of that failure lists three occasions; this is
-  // the same one in a second file.
+  // arms`. Those copies were read by nobody until this arm, and went stale the moment
+  // two of the suites grew. They are now the ONLY copy of each suite's count outside the
+  // suite, and deliberately so: each is that suite's own line, edited only by a branch that
+  // changes that suite, so two branches growing two different suites never touch the same
+  // line. (The Justfile header's hand-summed copy of every count, which all such branches
+  // had to edit, is gone; see the top of this arm.)
   //
   // THERE WAS A FOURTH COPY, AND IT IS GONE. A summary sentence above the first of these
   // steps stated the suite count and their sum. It was deleted rather than corrected on
@@ -1896,12 +1952,12 @@ test('the recipe\'s declared assertion total is the one the suites declare');
   // A STEP WITH NO NUMBER, OR WITH TWO, IS A FAILURE AND NOT A SKIP. A checker that
   // quietly passed over the steps it could not read would score nine of ten and
   // report nine, which is the shape the `declared` array above exists to refuse.
-  const ci = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const ciLines = ci.split('\n');
+  const ciLines = ciText.split('\n');
   const ciTerms = [];
   const ciProblems = [];
-  for (const [file] of declared) {
-    const at = ciLines.findIndex((l) => /^\s*run:/.test(l) && l.includes(`tools/chain/${file}`));
+  for (const row of declared) {
+    const [file] = row;
+    const at = ciLines.findIndex((l) => /^\s*run:/.test(l) && l.includes(`tools/chain/${runOf(row)}`));
     if (at < 0) {
       ciProblems.push(`${file}: no ci.yml step runs it`);
       ciTerms.push(NaN);
@@ -2123,9 +2179,9 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   // `runtime-budget-exceeded` joined the follower side on 2026-12-20: it is a fact about the
   // run's time budget, not the transaction, so `ingest-range --redecide` must be able to retry it.
   const want = { follower: ['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block',
-                            'not-attempted'],
+                            'not-attempted', 'l1-to-l2-message-unseedable'],
                  history: ['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',
-                           'not-first-in-block'] };
+                           'not-first-in-block', 'l1-to-l2-message-unseedable'] };
   for (const side of ['follower', 'history']) {
     const accepted = REFUSAL_REASON_IDS.filter((id) =>
       isRedecidable({ outcome: id === 'not-first-in-block' ? id : 'refused', refusalReason: id }, side));
@@ -2185,6 +2241,159 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
     ck('…and its row waits with a sentence that says the store was not asked and a re-run is deciding it',
        pend.outcome === 'not-attempted' && /store was not asked/.test(pend.reason) && /re-run that asks the store/.test(pend.reason)
        && pend.redecided.select === 'store-unasked');
+  }
+
+  // L1-TO-L2 ROWS: a re-decide PATH, gated until a reviewed runtime can seed the message.
+  {
+    const { selectionGateProblem } = await import('./lib/redecided-set.mjs');
+    const l1 = { txHash: '0x45', blockNumber: 9, txIndexInBlock: 0, outcome: 'refused',
+      refusalReason: 'l1-to-l2-message-unseedable', refusal: 'L1ToL2MessageReadUnanswerable' };
+    const sidePick = (side) => Object.entries(S).filter(([, v]) => v.side === side && v.pick(l1)).map(([k]) => k);
+    ck('an l1-to-l2-message-unseedable row is picked ONLY by l1-to-l2-pending (follower) and '
+       + 'history-l1-to-l2-pending (history): no generic-error, history-undecided or other overlap',
+       JSON.stringify(sidePick('follower')) === '["l1-to-l2-pending"]'
+       && JSON.stringify(sidePick('history')) === '["history-l1-to-l2-pending"]');
+    const capsUrl = new URL('./runtime-capabilities.json', import.meta.url);
+    const committed = JSON.parse(readFileSync(capsUrl, 'utf8'));
+    // THE REVIEWED SEEDING RUNTIMES: aztec-avm-runtime fee706d7, the first commit that seeds
+    // L1-to-L2 messages, and 44341aef, its descendant this repository pins now (the class
+    // recomputation's release; the seed unchanged), each with the module it needs beside it.
+    const SEEDING = 'fee706d780b464c863e584c02a7787ba4c466ac3';
+    const PINNED = '44341aef94c6822ddf298ab9ab5eb399b05c7210';
+    const PREVIOUS_PIN = '53aa86d8';
+    const entryOk = (e, commit) => e?.commit === commit
+       && JSON.stringify(e.capabilities) === '["l1-to-l2-seeding"]'
+       && typeof e.reviewedIn === 'string' && e.reviewedIn.length > 20
+       && e.module?.sha256 === 'ce867cfb8d6439dae8805dfaf027bdf841a4a3b4921418f255e9013fc307f123';
+    const lockedRev = JSON.parse(readFileSync(new URL('../../flake.lock', import.meta.url), 'utf8'))
+      .nodes['aztec-avm-runtime'].locked.rev;
+    ck('the committed runtime-capabilities.json lists exactly fee706d7 and 44341aef (the flake.lock pin), '
+       + 'each with l1-to-l2-seeding, a review and the module it needs (avm-wasm-ce867cfb)',
+       committed.format === 'blocktracer/runtime-capabilities@1' && committed.runtimes.length === 2
+       && entryOk(committed.runtimes[0], SEEDING) && entryOk(committed.runtimes[1], PINNED)
+       && lockedRev === PINNED);
+    ck('the committed file opens both l1-to-l2 selections for fee706d7 and 44341aef, and for the runtime flake.lock pins',
+       selectionGateProblem('l1-to-l2-pending', SEEDING) === ''
+       && selectionGateProblem('history-l1-to-l2-pending', SEEDING) === ''
+       && selectionGateProblem('l1-to-l2-pending', PINNED) === ''
+       && selectionGateProblem('history-l1-to-l2-pending', PINNED) === ''
+       && selectionGateProblem('l1-to-l2-pending', lockedRev) === '');
+    ck('…and keeps them closed for the previous pin (53aa86d8, no seeding) and for an abbreviated commit',
+       /stay pending/.test(selectionGateProblem('l1-to-l2-pending', PREVIOUS_PIN))
+       && /stay pending/.test(selectionGateProblem('history-l1-to-l2-pending', PREVIOUS_PIN))
+       && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING.slice(0, 8))));
+    {
+      // MUTATIONS of the committed entries, each in a scratch copy: the gate must close for the
+      // commit whose entry was doctored, fee706d7 and the pinned 44341aef alike.
+      const mdir = await mkdtemp(join(tmpdir(), 'l1caps-'));
+      const doctored = async (i, edit) => {
+        const d = JSON.parse(JSON.stringify(committed)); edit(d.runtimes[i]);
+        const p = join(mdir, `caps-${Math.random()}.json`); await writeFile(p, JSON.stringify(d)); return p;
+      };
+      const commitMoved = await doctored(0, (e) => { e.commit = `${SEEDING.slice(0, -1)}0`; });
+      const capDropped = await doctored(0, (e) => { e.capabilities = []; });
+      // The last digit changed to one it is not (44341aef ends in 0, so `0` would change nothing).
+      const pinMoved = await doctored(1, (e) => { e.commit = `${PINNED.slice(0, -1)}${PINNED.endsWith('1') ? '2' : '1'}`; });
+      const pinCapDropped = await doctored(1, (e) => { e.capabilities = []; });
+      bite('mutation: an entry with its commit changed by one digit, or with the capability dropped, '
+         + 'closes the gate for that commit (fee706d7, and the pinned 44341aef)',
+         /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING, commitMoved))
+         && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING, capDropped))
+         && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', PINNED, pinMoved))
+         && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', PINNED, pinCapDropped)));
+      await rm(mdir, { recursive: true, force: true });
+    }
+    ck('the gate keeps the rows pending on an unlisted runtime, for both l1-to-l2 selections, and '
+       + 'leaves ungated selections alone',
+       /stay pending/.test(selectionGateProblem('l1-to-l2-pending', 'cafe1234'))
+       && /stay pending/.test(selectionGateProblem('history-l1-to-l2-pending', 'cafe1234'))
+       && selectionGateProblem('generic-error', 'cafe1234') === '');
+    const dir = await mkdtemp(join(tmpdir(), 'l1gate-'));
+    const caps = join(dir, 'caps.json');
+    await writeFile(caps, JSON.stringify({ format: 'blocktracer/runtime-capabilities@1',
+      runtimes: [{ commit: 'cafe1234', capabilities: ['l1-to-l2-seeding'], reviewedIn: 'selftest' }] }));
+    ck('…CONTROL: a runtime listed with l1-to-l2-seeding opens the gate, and only that commit',
+       selectionGateProblem('l1-to-l2-pending', 'cafe1234', caps) === ''
+       && selectionGateProblem('l1-to-l2-pending', 'beef5678', caps) !== '');
+    // END TO END: ingest-range with the gated selection replays nothing, writes nothing, asks no node.
+    // A full commit id: a truncated stamp is refused as a revision (`lib/runtime-commit.mjs`).
+    await writeFile(join(dir, '.runtime-commit'), `${'cafe1234'.repeat(5)}\n`);
+    const r = spawnSync(process.execPath, [join(dirname(new URL(import.meta.url).pathname), 'ingest-range.mjs'),
+      '--redecide', '--select', 'l1-to-l2-pending', '--input', join(dir, 'in'), '--out', join(dir, 'out'),
+      '--runtime', dir], { encoding: 'utf8', timeout: 60000 });
+    ck(`ingest-range --redecide --select l1-to-l2-pending on an unlisted runtime exits 0, LEFT PENDING, writes no set (rc ${r.status})`,
+       r.status === 0 && /LEFT PENDING/.test(r.stderr) && !existsSync(join(dir, 'out')));
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // A RUNTIME'S REVISION IS READ FROM THE RUNTIME ITSELF. It keys the capability gate above,
+  // `recordedBy` and every `/t/**` address. `git rev-parse HEAD` in a directory that is not a
+  // repository walks up and answers, exit 0, with the HEAD of whatever repository encloses
+  // it; `runtimeCommitAt` trusts git only for a directory that is its own top level, and
+  // otherwise reads the `.runtime-commit` stamp or refuses.
+  {
+    const { readRuntimeCommit } = await import('./lib/runtime-commit.mjs');
+    const { runtimeCommitAt } = await import('./lib/redecided-set.mjs');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+    Object.assign(env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' });
+    const git = (d, ...a) => spawnSync('git', ['-C', d, ...a], { encoding: 'utf8', env });
+    const repo = (d, msg) => {
+      git(d, 'init', '-q');
+      git(d, '-c', 'user.name=selftest', '-c', 'user.email=selftest@invalid',
+          'commit', '-q', '--allow-empty', '--no-verify', '-m', msg);
+      return git(d, 'rev-parse', 'HEAD').stdout.trim();
+    };
+    const STAMP = '5eed0000c0ffee00000000000000000000000002';
+    const scratch = await mkdtemp(join(tmpdir(), 'rtcommit-'));
+    const outer = join(scratch, 'outer');
+    await mkdir(outer);
+    const outerHead = repo(outer, 'outer');
+    const nested = join(outer, 'runtime');
+    await mkdir(nested);
+    ck('…CONTROL: plain `git rev-parse HEAD` in a runtime nested inside a repository DOES '
+       + 'answer, exit 0, with the enclosing HEAD (the hazard is real here)',
+       /^[0-9a-f]{40}$/.test(outerHead) && git(nested, 'rev-parse', 'HEAD').stdout.trim() === outerHead);
+    const noStamp = readRuntimeCommit(nested);
+    ck('a nested runtime with NO stamp is refused, naming the enclosing repository, and does '
+       + 'not report its HEAD',
+       noStamp.commit === '' && runtimeCommitAt(nested) === ''
+       && /sits inside the repository/.test(noStamp.problem) && !noStamp.problem.includes(outerHead));
+    await writeFile(join(nested, '.runtime-commit'), `${STAMP}\n`);
+    const stamped = readRuntimeCommit(nested);
+    ck('a nested runtime WITH a stamp reports its stamp, not the enclosing HEAD',
+       stamped.commit === STAMP && stamped.source === 'stamp' && runtimeCommitAt(nested) === STAMP);
+    await writeFile(join(nested, '.runtime-commit'), '\n');
+    const empty = readRuntimeCommit(nested).problem;
+    await writeFile(join(nested, '.runtime-commit'), 'cafe1234\n');
+    const short = readRuntimeCommit(nested).problem;
+    ck('an empty or truncated stamp is refused, not reported',
+       runtimeCommitAt(nested) === '' && /is empty/.test(empty) && /not a full commit id/.test(short));
+    const own = join(outer, 'own');
+    await mkdir(own);
+    const ownHead = repo(own, 'own');
+    ck('a runtime that IS its own repository (even inside another) reports its own HEAD',
+       ownHead !== outerHead && runtimeCommitAt(own) === ownHead
+       && readRuntimeCommit(own).source === 'git');
+    await writeFile(join(own, '.runtime-commit'), `${STAMP}\n`);
+    ck('…and its HEAD wins over a stamp that could be stale', runtimeCommitAt(own) === ownHead);
+    const link = join(scratch, 'own-link');
+    await symlink(own, link);
+    ck('…and a symlinked path to it is the same repository (compared after realpath)',
+       runtimeCommitAt(link) === ownHead);
+    await rm(scratch, { recursive: true, force: true });
+  }
+
+  // THE ROWS AN OLDER HYDRATION BOUND STOPPED: picked by `hydration-unconverged` alone.
+  {
+    const hdnc = { txHash: '0x46', blockNumber: 89250, txIndexInBlock: 0, outcome: 'refused',
+      refusalReason: 'runtime-refused', refusal: 'HydrationDidNotConverge' };
+    const fp = Object.entries(S).filter(([, v]) => v.side === 'follower' && v.pick(hdnc)).map(([k]) => k);
+    ck('a runtime-refused HydrationDidNotConverge row is picked by hydration-unconverged and no other follower selection',
+       JSON.stringify(fp) === '["hydration-unconverged"]');
+    ck('…and hydration-unconverged picks no other runtime class, nor a traced row',
+       !S['hydration-unconverged'].pick({ ...hdnc, refusal: 'Error' })
+       && !S['hydration-unconverged'].pick({ ...hdnc, refusal: 'ModuleRefusedReplay' })
+       && !S['hydration-unconverged'].pick({ ...hdnc, outcome: 'replayed' }));
   }
 
   // ── 4. `@4`, the producer half ────────────────────────────────────────────────────────
@@ -2603,6 +2812,24 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //       the SettledTransactionNotFound rows by itself (2), not an asked, budget or generic row
 //       (1), and its waiting sentence is truthful (1). The follower side also replaces
 //       `not-attempted` now (the existing arm's list).
+//   +5  L1-to-L2 rows: picked only by the two gated selections (1), the committed capabilities
+//       file lists no runtime (1), the gate keeps rows pending and leaves ungated selections
+//       alone (1), a listed runtime opens it for that commit only (1), and ingest-range leaves
+//       them pending end to end (1). Both sides' lists include the member (existing arm).
+//   +2  `hydration-unconverged` picks a HydrationDidNotConverge row alone (1) and no other class or
+//       a traced row (1).
+// = 333 with thirty-two suites registered. Then the expected count became `BASE_ARMS` plus
+//   one per registered suite — 301 + 32, the same 333 — so the "+1 a suite joined" entries
+//   above stop here: registering a suite no longer edits this file's figure, its `ci.yml`
+//   comment or any total. In the same change the Justfile header's four arms (it parses;
+//   its suite word fits its term count; its terms are the suites' own; its arithmetic
+//   closes) were replaced by four that do not need a shared line: no stored total in the
+//   Justfile or `ci.yml`, the `tools/chain` selftest sweep finds files, every selftest file
+//   is registered or listed as run elsewhere, and that list names only real, unregistered
+//   files.
+//   +1  …and every run-elsewhere suite is invoked by a Justfile recipe or a `ci.yml` step,
+//       so the list cannot account for a suite nothing runs (it held one, which gained a
+//       recipe in the same change).
 // ── SettledTransactionNotFound is the NODE's answer, not a permanence ────────────────────────
 // The runtime class alone used to publish `body-unavailable` (PERMANENT) with the store never
 // asked; the served generations carried 48 such rows and the store served all 48.
@@ -2650,7 +2877,13 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   await rm(dir, { recursive: true, force: true });
 }
 
-expectCount(326);
+/** This file's assertions that do NOT depend on the `chain-selftest` registry. The registry
+ *  arm spends exactly one more per registered suite (the one that reads that suite's own
+ *  count), so the expected total is this base plus the registry's length, and registering
+ *  a suite moves neither this figure nor its CI step's comment. Bump this only when an
+ *  arm is added or removed here; the registry reads it as this suite's declared count. */
+const BASE_ARMS = 312;
+expectCount(BASE_ARMS + registeredSuites);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

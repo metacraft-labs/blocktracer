@@ -1,0 +1,30 @@
+{
+  "format": "blocktracer/runtime-capabilities@1",
+  "_comment": "REVIEWED, per runtime commit: what a pinned aztec-avm-runtime can do that a gated re-decide selection needs (tools/chain/lib/redecided-set.mjs SELECTION_NEEDS). An entry is {commit, capabilities: [...], reviewedIn}. The gate reads the runtime commit only; 'module' records the avm.wasm the capability needs at deploy time, which the gate does not check (see the entry's note).",
+  "runtimes": [
+    {
+      "commit": "fee706d780b464c863e584c02a7787ba4c466ac3",
+      "capabilities": [
+        "l1-to-l2-seeding"
+      ],
+      "reviewedIn": "aztec-avm-runtime fee706d7: the L1-to-L2 seed (d33dae01, verify-l7 passing), bound with this repository's runtime pin move to the same commit",
+      "module": {
+        "release": "avm-wasm-ce867cfb",
+        "sha256": "ce867cfb8d6439dae8805dfaf027bdf841a4a3b4921418f255e9013fc307f123"
+      },
+      "note": "Seeding needs BOTH this runtime and a module with the L1-to-L2 record and seed exports (avm-wasm-ce867cfb). On an older module (avm-wasm-0f2fb11e) this runtime refuses every L1-to-L2 read as L1ToL2MessageReadUnanswerable, which maps to the reason the rows already carry, so a re-decide run before the follower's module moves re-refuses them identically and they stay pending: wasted replays, not a wrong decision."
+    },
+    {
+      "commit": "44341aef94c6822ddf298ab9ab5eb399b05c7210",
+      "capabilities": [
+        "l1-to-l2-seeding"
+      ],
+      "reviewedIn": "aztec-avm-runtime 44341aef: a linear descendant of fee706d7 (24 commits: the class recomputation's release runtime and tool; the replay and the L1-to-L2 seed unchanged), bound with this repository's runtime pin move to the same commit",
+      "module": {
+        "release": "avm-wasm-ce867cfb",
+        "sha256": "ce867cfb8d6439dae8805dfaf027bdf841a4a3b4921418f255e9013fc307f123"
+      },
+      "note": "Seeding needs BOTH this runtime and a module with the L1-to-L2 record and seed exports (avm-wasm-ce867cfb). On an older module (avm-wasm-0f2fb11e) this runtime refuses every L1-to-L2 read as L1ToL2MessageReadUnanswerable, which maps to the reason the rows already carry, so a re-decide run before the follower's module moves re-refuses them identically and they stay pending: wasted replays, not a wrong decision."
+    }
+  ]
+}

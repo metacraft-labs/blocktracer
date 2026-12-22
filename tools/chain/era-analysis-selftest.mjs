@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs';
 import { judgeEra, pointsFromEraProbe } from './lib/era-analysis.mjs';
 
 // The assertion count this suite declares, which `refusal-selftest.mjs` cross-checks
-// against the `chain-selftest` header. No host configurations, so the base is the total.
+// against its `ci.yml` step. No host configurations, so the base is the total.
 const BASE_ARMS = 7;
 
 let passed = 0;

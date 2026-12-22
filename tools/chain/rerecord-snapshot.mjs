@@ -61,12 +61,12 @@ import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
   from './lib/node-trust.mjs';
 import { existsSync, readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import { join, resolve, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 import { replayTransaction } from './lib/replay.mjs';
+import { readRuntimeCommit } from './lib/runtime-commit.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -272,14 +272,15 @@ async function main() {
   // REFUSED RATHER THAN GUESSED. A runtime whose revision cannot be read is a
   // runtime whose output cannot be addressed honestly, and the all-or-nothing
   // rule above means refusing costs nothing: no container is installed.
+  //
+  // FROM THE RUNTIME ITSELF: its own git HEAD, or a packaged runtime's `.runtime-commit`
+  // stamp. Never the HEAD of a repository the runtime directory merely sits inside — git
+  // walks up and answers with that one, exit 0 (`lib/runtime-commit.mjs`).
   let runtimeCommit = null;
   {
-    const r = spawnSync('git', ['-C', resolve(runtime), 'rev-parse', 'HEAD'],
-                        { encoding: 'utf8' });
-    const sha = (r.stdout ?? '').trim();
-    if (r.status !== 0 || !/^[0-9a-f]{40}$/.test(sha)) {
-      die(`cannot read the runtime's revision from ${resolve(runtime)} — `
-        + `git rev-parse HEAD exited ${r.status}${sha ? ` with [${sha}]` : ''}. `
+    const { commit: sha, problem } = readRuntimeCommit(runtime);
+    if (!sha) {
+      die(`cannot read the runtime's revision from ${resolve(runtime)} — ${problem}. `
         + `That revision becomes provenance.runtimeCommit, and every re-recorded `
         + `container's /t/** address derives from it (contract/ids.nim: `
         + `"changing the recorder must change the URL so a stale artifact cannot `
@@ -309,7 +310,7 @@ async function main() {
     const before = readFileSync(join(dir, ctRel));
     const beforeHdr = headerOf(before);
     const decided = await replayTransaction({
-      nodeBin, runtime, url, txHash: row.txHash,
+      nodeBin, runtime, url, txHash: row.txHash, blockNumber: row.blockNumber,
       ctPath: out, ctRelative: ctRel,
       sourcesPath: join(stage, `${row.txHash}.sources.json`),
       sourcesRelative: `sources/${row.txHash}.json`,

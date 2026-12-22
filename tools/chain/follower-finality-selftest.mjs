@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // follower-finality-selftest.mjs — the follower re-checks its block record at finality and
-// replaces a block a reorg replaced (lib/finality.mjs). Host-independent: the node is a
-// function over a canonical chain the test owns.
+// replaces a block a reorg replaced (lib/finality.mjs), and bounds each tick so a burst cannot
+// hold off the next poll (lib/follower-tick.mjs). Host-independent: the node is a function
+// over a canonical chain the test owns, and the tick arms run in fake time.
 
 import { reconcileFinalized } from './lib/finality.mjs';
 
@@ -248,8 +249,305 @@ test('mutation: lib/finality.mjs with its hash comparison disabled keeps the orp
   ck('the mutant replaces nothing and the orphaned blocks stay (so the arms above bite)', kept);
 }
 
+// ══ THE BOUNDED TICK (lib/follower-tick.mjs) ═════════════════════════════════════════════
+//
+// A burst once put 202 candidates in one window at ~3.5 min each, and the follower replayed
+// all of them before it polled again: ten hours, ~860 blocks behind. The arms below run the
+// follower's tick over a stub chain in FAKE time, through the same library calls
+// `follow-chain.mjs` makes (the source arms at the end pin that it makes them): poll, list the
+// window newest first (`windowCandidates`), offer the candidates (`runBoundedTick`), defer what
+// the tick left (`DeferredCandidates`), and extend the record no further than its ceiling
+// (`recordBlocks`). The runtime is a stub that only advances the clock: what is under test is
+// WHEN the follower polls and what it records, not what a replay decides.
+
+/** A chain that grows one block every `blockMs` of fake time from `tip0`, `lag` blocks deep. */
+function burstChain({ tip0, lag = 25, blockMs = 72_000, txs }) {
+  const tipAt = (t) => tip0 + Math.floor(t / blockMs);
+  const getBlock = async (n, full) => {
+    const list = txs.get(n) ?? [];
+    const ans = { hash: h(`b${n}`), archive: { root: h(`a${n}`) },
+      header: { totalManaUsed: list.length ? '0x5' : '0x0', lastArchive: { root: h(`a${n - 1}`) },
+        globalVariables: { timestamp: 1700000000 + n, coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+    if (full) ans.body = { txEffects: list.map((t) => ({ txHash: t, revertCode: 0, transactionFee: '0x2' })) };
+    return ans;
+  };
+  return { tipAt, lag, getBlock };
+}
+
+/**
+ * The follower's loop, in fake time: what `follow-chain.mjs main()` does per tick, with the
+ * stub runtime costing `costMs` per candidate. `lib` is the module set (a mutant may replace
+ * one). Returns everything a test may ask of the run.
+ */
+async function follow({ chainOf, costMs, intervalMs = 60_000, deadlineMs, bound, recordedTo, lib }) {
+  const { runBoundedTick, windowCandidates, DeferredCandidates, recordBlocks } = lib;
+  let t = 0;
+  const now = () => t;
+  const snap = { blocks: [], transactions: [] };
+  for (let n = recordedTo - 2; n <= recordedTo; n++) snap.blocks.push({ number: n, hash: h(`b${n}`), transactions: [] });
+  const knownBlocks = new Map(snap.blocks.map((b) => [b.number, b]));
+  const seen = new Set();
+  const deferred = new DeferredCandidates();
+  const ticks = [];
+  while (now() < deadlineMs) {
+    const tickStartedAt = now();
+    const tip = chainOf.tipAt(now());
+    const finalized = tip - chainOf.lag;
+    const candidates = [];
+    for (let n = tip; n > finalized; n--) {
+      candidates.push(...windowCandidates(n, await chainOf.getBlock(n, true), seen));
+    }
+    const offered = [];
+    const tick = await runBoundedTick(candidates, async (c) => {
+      offered.push(c);
+      t += costMs;                                            // the stub runtime's replay
+      snap.transactions.push({ ...traced(c.txHash, c.blockNumber, c.txIndexInBlock) });
+      seen.add(c.txHash);
+    }, { now, startedAt: tickStartedAt, deadline: deadlineMs,
+         maxCandidates: bound.maxCandidates, maxMs: bound.maxMs });
+    deferred.reached(candidates.slice(0, tick.done));
+    deferred.defer(tick.left);
+    const highest = Math.max(...snap.blocks.map((b) => b.number));
+    const to = deferred.ceiling(tip, finalized);
+    const rec = await recordBlocks(snap, { from: highest + 1, to, getBlock: chainOf.getBlock,
+                                           seen, knownBlocks, deferred });
+    ticks.push({ at: tickStartedAt, tip, finalized, offered, tick, recordHead: rec.head,
+                 rowsAfter: new Set(snap.transactions.map((x) => x.txHash)) });
+    if (tick.reason === 'deadline') break;
+    t += intervalMs;
+  }
+  return { ticks, snap, deferred };
+}
+
+const libs = {
+  ...(await import('./lib/finality.mjs')),
+  ...(await import('./lib/follower-tick.mjs')),
+};
+const MIN = 60_000;
+/** The production burst, scaled: 25 window blocks of 8 transactions, 3.5 min a candidate. */
+function productionBurst() {
+  const txs = new Map();
+  for (let n = 101; n <= 125; n++) txs.set(n, Array.from({ length: 8 }, (_, i) => h(`B${n}-${i}`)));
+  txs.set(140, [h('NEW')]);                  // reaches the tip 18 min into the first tick
+  return { chainOf: burstChain({ tip0: 125, txs }), txs };
+}
+const burstOf = (txs) => [...txs.entries()].filter(([n]) => n <= 125).flatMap(([, l]) => l);
+const defaults = libs.parseTickBound({});
+
+test('tick bound: the defaults, and the flags refuse what they cannot read');
+{
+  ck('defaults: 6 candidates or 20 minutes; "0" disables a bound',
+     defaults.maxCandidates === 6 && defaults.maxMs === 20 * MIN
+     && libs.parseTickBound({ maxCandidates: '0', maxMin: '0' }).maxMs === 0);
+  const refused = (v) => { try { libs.parseTickBound(v); return false; } catch { return true; } };
+  ck('a negative, fractional or non-numeric bound is refused',
+     refused({ maxCandidates: '-1' }) && refused({ maxMin: '1.5' }) && refused({ maxCandidates: 'abc' }));
+}
+
+test('BURST: the follower polls again after the bound, at a block boundary, and sees the new tip');
+{
+  const { chainOf, txs } = productionBurst();
+  const r = await follow({ chainOf, costMs: 3.5 * MIN, deadlineMs: 480 * MIN, bound: defaults,
+                           recordedTo: 100, lib: libs });
+  const [t1, t2] = r.ticks;
+  ck('the first tick is cut by the count bound and the follower polls again',
+     t1.tick.reason === 'candidates' && r.ticks.length >= 2);
+  ck('BLOCK BOUNDARY: the bound (6) is reached inside block 125, so the tick finishes it (8)',
+     t1.tick.done === 8 && t1.offered.every((c) => c.blockNumber === 125)
+     && t1.tick.left[0].blockNumber === 124);
+  ck('the second poll comes before the old batch is done (8 of 200 offered, not 200)',
+     t1.offered.length === 8 && burstOf(txs).length === 200);
+  ck('the block that reached the tip during the first tick is the second tick\'s first candidate',
+     t2?.offered[0]?.txHash === h('NEW') && t2.offered[0].blockNumber === 140);
+  const tickOf = new Map();
+  let split = false, order = true;
+  r.ticks.forEach((tk, k) => {
+    for (const c of tk.offered) {
+      if (tickOf.has(c.blockNumber) && tickOf.get(c.blockNumber) !== k) split = true;
+      tickOf.set(c.blockNumber, k);
+    }
+    for (let i = 1; i < tk.offered.length; i++) {
+      const [a, b] = [tk.offered[i - 1], tk.offered[i]];
+      if (b.blockNumber > a.blockNumber
+          || (b.blockNumber === a.blockNumber && b.txIndexInBlock !== a.txIndexInBlock + 1)) order = false;
+    }
+  });
+  ck('no block\'s transactions are split across ticks', !split);
+  ck('every tick offers blocks newest first and each block\'s transactions in index order', order);
+  const late = r.snap.transactions.filter((x) => x.observedAt);
+  ck('the old batch the chain finalized meanwhile gets one row each, saying it was in the window '
+     + 'and no tick reached it before it finalized',
+     burstOf(txs).every((x) => r.snap.transactions.filter((y) => y.txHash === x).length === 1)
+     && late.length === 192 && late.every((x) => x.narrative?.includes(libs.DEFERRED_OBSERVED_AS)
+       || JSON.stringify(x).includes('its block finalized before a tick reached it')));
+}
+
+test('PROGRESS: after a cut-short tick no progress figure passes the last complete block');
+{
+  // Slow enough that the cut candidates are still in the window next tick.
+  const txs = new Map();
+  for (let n = 121; n <= 125; n++) txs.set(n, Array.from({ length: 4 }, (_, i) => h(`P${n}-${i}`)));
+  const chainOf = burstChain({ tip0: 125, txs });
+  const r = await follow({ chainOf, costMs: 10_000, deadlineMs: 30 * MIN, recordedTo: 100,
+                           bound: { maxCandidates: 6, maxMs: 0 }, lib: libs });
+  const [t1, t2, t3] = r.ticks;
+  ck('the first tick completes blocks 125 and 124 and leaves 123..121',
+     t1?.tick.reason === 'candidates' && t1.tick.done === 8 && t1.tick.left.length === 12);
+  ck('the record\'s head stops at 120, below the oldest block the tick left — not at its tip '
+     + `(${t1.tip})`, t1.recordHead === 120);
+  ck('…and no candidate it left has a row, so none is marked as having an outcome',
+     t1.tick.left.every((c) => !t1.rowsAfter.has(c.txHash)));
+  const left1 = new Set(t1.tick.left.map((c) => c.txHash));
+  const again = [...(t2?.offered ?? []), ...(t3?.offered ?? [])].filter((c) => left1.has(c.txHash));
+  ck('the next ticks offer every candidate the first one left, once each, still in the window',
+     again.length === 12 && new Set(again.map((c) => c.txHash)).size === 12
+     && again.every((c) => c.blockNumber > t2?.finalized));
+  ck('when the last deferred block completes, the record reaches the tip, and each transaction '
+     + 'holds exactly one row, its replay',
+     t3?.tick.left.length === 0 && t3?.recordHead === t3.tip
+     && [...txs.values()].flat().every((x) => r.snap.transactions.filter((y) => y.txHash === x).length === 1
+       && r.snap.transactions.find((y) => y.txHash === x).outcome === 'replayed'));
+}
+
+test('DEADLINE: the run deadline is honoured between candidates, inside a tick');
+{
+  const { chainOf } = productionBurst();
+  const r = await follow({ chainOf, costMs: 3.5 * MIN, deadlineMs: 10 * MIN, recordedTo: 100,
+                           bound: { maxCandidates: 0, maxMs: 0 }, lib: libs });
+  const [t1] = r.ticks;
+  ck('with no tick bound, the deadline stops the tick after 3 candidates (0, 3.5, 7 min), '
+     + 'inside block 125: the deadline ends the run, so it may',
+     r.ticks.length === 1 && t1.tick.reason === 'deadline' && t1.tick.done === 3
+     && t1.tick.left[0].blockNumber === 125);
+  ck('…and what it left has no row, and the record did not move', t1.recordHead === 100
+     && t1.tick.left.every((c) => !t1.rowsAfter.has(c.txHash)));
+}
+
+/** Import the shipped `lib/<file>` with one needle rewritten (it must occur exactly once). */
+async function mutantOf(file, needle, replacement, use) {
+  // A NAME OF ITS OWN: an ES module is cached by URL, and the arms above import their own
+  // `finality.mjs` mutants, so a shared name would hand this arm a different mutant.
+  const { readFileSync, writeFileSync, rmSync } = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const lib = fileURLToPath(new URL(`./lib/${file}`, import.meta.url));
+  const src = readFileSync(lib, 'utf8');
+  if (src.split(needle).length !== 2) return null;
+  const mutant = lib.replace(/[^/]+$/, `.${file.replace(/\.mjs$/, '')}-tick-mutant-${process.pid}.mjs`);
+  writeFileSync(mutant, src.replace(needle, replacement));
+  try { return await use({ ...libs, ...(await import(mutant)) }); }
+  finally { rmSync(mutant, { force: true }); }
+}
+
+test('mutation: lib/follower-tick.mjs without its in-loop bound replays the burst unbroken');
+{
+  const red = await mutantOf('follower-tick.mjs',
+    "if (maxCandidates > 0 && done >= maxCandidates) return result('candidates', i + 1);\n"
+      + "      if (maxMs > 0 && now() - t0 >= maxMs) return result('time', i + 1);", '',
+    async (m) => {
+      const { chainOf } = productionBurst();
+      const r = await follow({ chainOf, costMs: 3.5 * MIN, deadlineMs: 480 * MIN, bound: defaults,
+                               recordedTo: 100, lib: m });
+      // The BURST arm's two claims, read off the mutant's run.
+      return r.ticks.length === 1 && r.ticks[0].tick.done > 100
+        && !r.ticks.some((tk) => tk.offered.some((c) => c.txHash === h('NEW')));
+    });
+  ck('the mutant polls once, never offers the new tip block, and runs until the deadline', red === true);
+}
+
+test('mutation: a ceiling that returns the tip lets the record claim the tick\'s tip');
+{
+  const red = await mutantOf('finality.mjs',
+    'return low === Infinity ? tip : Math.min(tip, low - 1);', 'return tip;',
+    async (m) => {
+      const txs = new Map();
+      for (let n = 121; n <= 125; n++) txs.set(n, Array.from({ length: 4 }, (_, i) => h(`P${n}-${i}`)));
+      const r = await follow({ chainOf: burstChain({ tip0: 125, txs }), costMs: 10_000,
+                               deadlineMs: 30 * MIN, recordedTo: 100,
+                               bound: { maxCandidates: 6, maxMs: 0 }, lib: m });
+      const t1 = r.ticks[0];
+      return t1.recordHead === t1.tip && t1.tick.left.some((c) => t1.rowsAfter.has(c.txHash));
+    });
+  ck('the mutant moves the head to the tip and gives the cut candidates rows (so the PROGRESS '
+     + 'arm bites)', red === true);
+}
+
+test('follow-chain.mjs drives its candidates through the bounded tick');
+{
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8')
+    .replace(/^[ \t]*\/\/.*$/gm, '');
+  ck('it has no unbounded `for (const c of replayable)` and calls `runBoundedTick` with the '
+     + 'run deadline and both bounds',
+     !/for \(const c of replayable\)/.test(code)
+     && /runBoundedTick\(replayable, offer, \{[\s\S]{0,120}deadline,[\s\S]{0,120}maxCandidates: tickBound\.maxCandidates, maxMs: tickBound\.maxMs/.test(code));
+  ck('it defers what the tick left, records no further than the ceiling, and logs the cut',
+     /deferred\.defer\(tick\.left\)/.test(code)
+     && /const recordTo = deferred\.ceiling\(tip, finalized\);/.test(code)
+     && /recordBlocks\(snap, \{\s*from, to: recordTo,/.test(code)
+     && /event: 'tick-bounded'[\s\S]{0,80}candidatesDone: tick\.done, candidatesLeft: tick\.left\.length/.test(code));
+}
+
+test('follow-chain.mjs end to end (--dry-run, stub node): the cut is on the record');
+{
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { mkdtemp, rm, readFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const txs = new Map([[8, [h('E8a'), h('E8b')]], [9, [h('E9a'), h('E9b')]], [10, [h('E10a'), h('E10b')]]]);
+  const c = burstChain({ tip0: 10, lag: 3, txs });
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (b) => { body += b; });
+    req.on('end', async () => {
+      const { id, method, params = [] } = JSON.parse(body);
+      let result = null;
+      if (method === 'node_getNodeInfo') result = { nodeVersion: 'stub' };
+      else if (method === 'node_getBlockNumber') result = params[0] === 'finalized' ? 7 : 10;
+      else if (method === 'node_getBlock') result = await c.getBlock(params[0], !!params[1]);
+      else if (method === 'node_getTxByHash') result = { txHash: params[0] };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const dir = await mkdtemp(join(tmpdir(), 'follower-tick-e2e-'));
+  const run = (extra) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [new URL('./follow-chain.mjs', import.meta.url).pathname,
+      '--dry-run', '--url', url, '--chain', 'aztec-testnet', '--snapshot', join(dir, 'snap'),
+      '--log', join(dir, 'follow.jsonl'), '--interval', '0', '--until', '0', ...extra],
+    { stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    p.stderr.on('data', (b) => { err += b; });
+    const kill = setTimeout(() => p.kill('SIGKILL'), 30000);
+    p.on('exit', (code) => { clearTimeout(kill); resolve({ code, err }); });
+  });
+  try {
+    const bad = await run(['--tick-max-candidates', 'abc', '--deadline-min', '0']);
+    ck('an unreadable --tick-max-candidates refuses, exit 2, naming the flag',
+       bad.code === 2 && /--tick-max-candidates must be a non-negative whole number/.test(bad.err));
+    await run(['--tick-max-candidates', '1', '--deadline-min', '0.02']);
+    const events = (await readFile(join(dir, 'follow.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+    const cut = events.find((e) => e.event === 'tick-bounded');
+    const catches = events.filter((e) => e.event === 'catch').map((e) => e.block);
+    ck('the first tick is cut at block 10\'s boundary (2 done, 4 left) and logged as such, and '
+       + 'the next poll offers block 9 then 8',
+       cut?.reason === 'candidates' && cut.candidatesDone === 2 && cut.candidatesLeft === 4
+       && catches.join() === '10,10,9,9,8,8'
+       && events.filter((e) => e.event === 'poll').length >= 3);
+  } finally {
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 // 23 → 24 (L6): the backfilled canonical rows carry no retired `not-first-in-block`.
-const EXPECTED = 24;
+// 24 → 46: the bounded tick (lib/follower-tick.mjs) — the flags, a burst in fake time (re-poll,
+// block boundary, the new tip seen first, order kept), progress held below a block a tick
+// left, the run deadline inside a tick, two source mutants, follow-chain's wiring by source,
+// and the cut on its own log end to end.
+const EXPECTED = 46;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
   console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`);

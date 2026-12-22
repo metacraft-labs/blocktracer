@@ -249,6 +249,10 @@ suite "the pack CLI: S2 delta shards make a tick's hashes findable before a rele
     check pack(packDir) == 0
     let declared = readFile(packDir / "_pack" / "declared-globals.txt")
     check "idx/hash/meta.json" in declared and "sitemap.xml" in declared
+    # S4: the pack writes and declares the site part, so the merged index never names a
+    # part that no pack wrote.
+    check fileExists(packDir / "sitemap" / "site.xml")
+    check "sitemap/site.xml" in declared.splitLines
 
   test "the descriptor gains ONE delta, and every new transaction is in its shards":
     let meta = parseJson(readFile(packDir / "idx" / "hash" / "meta.json"))

@@ -3830,7 +3830,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       #
       # Reproduced 2026-09-12 against the snapshot the real follower wrote
       # against Aztec MAINNET (`blocktracer-follow-chain`, node 5.2.0, 403
-      # blocks, `/build/bt-ingest/accidental-400block`):
+      # blocks, `<build-dir>/bt-ingest/accidental-400block`):
       #
       #     blocktracer-chain-ingest --snapshot … --out …
       #     { "ok": false, "error": "key not found: l1ChainId",

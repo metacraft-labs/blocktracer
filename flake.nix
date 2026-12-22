@@ -145,6 +145,45 @@
     # that infra's resident follower actually runs (`services/blocktracer-ingest`
     # binds both). The fixtures want it frozen; the follower wants it current.
     #
+    # MOVED 2026-12-20 TO 44341aef (aztec-avm-runtime `agents`), FOR THE CLASS RECOMPUTATION — a
+    # class the node no longer serves is recomputed from a pinned artifact (Source-Resolution §4.4).
+    # The move is linear (fee706d7 is an ancestor, 24 commits). The replay, the L1-to-L2 seed and
+    # `replay/tools/body_store.mjs` are unchanged, so the capability entry carries over and
+    # runtime-pin.json's verifier sha256 stays f96ae4e1. What moves:
+    #   * the recomputation's release runtime, `nix/replay-recomputer-runtime.nix`, which this flake
+    #     builds from the pinned source as `packages.aztec-recomputer-runtime` (its embedded pin,
+    #     its read-only install, the `bin/recompute-node` launcher with an environment and option
+    #     allowlist, and `replay/tools/recompute_executed_classes.mjs`, the unit's fixed script);
+    #   * `replay/package*.json`: the recomputation's release stdlib, `@aztec/stdlib` and
+    #     `@aztec/foundation` 5.3.0-nightly.20260819, which bring a SECOND bb.js (`@aztec/bb.js`)
+    #     with its own skylake binaries. So `avmRuntimeNpmDepsHash` moves (to the value the
+    #     runtime records for the same lock), the required packages gain the two, the bb.js strip
+    #     becomes a list over both, a scan fails the build if any bb.js keeps a native object, and
+    #     runtime-pin.json's package-lock sha256 moves (b12f6b78 -> 1dac37ef).
+    # The lock's narHash was computed from the commit's tree the way the `github:` fetcher does,
+    # and it is the value `nix flake update` locked.
+    #
+    # MOVED 2026-12-20 TO fee706d7 (aztec-avm-runtime `agents`), FOR L7 — THE L1-TO-L2 SEED
+    # REPLAYS BRIDGE CLAIMS. The move is linear (53aa86d8 is an ancestor). What it carries:
+    #   * d33dae01: an L1-to-L2 read the node does not confirm is refused only on a round that
+    #     changed nothing else, and deferred otherwise. A bridge hashes its portal address (read
+    #     from its own storage) into the message, so the round that first fetches that slot had
+    #     hashed with zero; two testnet claims now reproduce 21/21 where they were refused.
+    #   * 2c8b9fbc: the seed's leaf index goes to the module as an integer (a JS number of 2^32 or
+    #     more went as a float, which the module's unpack rejected).
+    #   * 84ac6fb2 (in the same range): a --body-file is recorded by its sha256, never its path, so
+    #     `replay/tools/body_store.mjs` changed and `tools/chain/lib/runtime-pin.json`'s verifier
+    #     sha256 moves with it (407fe5e1 -> f96ae4e1).
+    #   * 27a06d85: a `--control skip-l1-to-l2-seed` flag for L7's N4 control, refused beside every
+    #     flag a follower passes; nothing here passes it.
+    #   * the range also brings the 22-round discovery-chain regression fixture, L7's offline
+    #     checks (`verify-l7`), R1/R2 at the reactor level and re-measured REACTOR-ABI figures,
+    #     none of which the follower runs.
+    # `replay/package*.json`, `ct-writer/` and `pins.json` are byte-identical to 53aa86d8, so
+    # `avmRuntimeNpmDepsHash` and the writer's derivation are unchanged. The lock's narHash was
+    # computed from the commit's tree the way the `github:` fetcher does, and the same
+    # computation reproduces 53aa86d8's recorded narHash exactly.
+    #
     # MOVED 2026-12-19 TO f12b2495 (aztec-avm-runtime `agents`): THE MERGE OF THE CONTRACT
     # DEBUG-INFORMATION BINDING (79bf02fc) ONTO 539d347c, WHICH MAKES THE REPLAY REFUSE A FOREIGN
     # NATIVE `bb` AND NAME A BODY IT CANNOT DECODE.
@@ -240,7 +279,7 @@
     # `238a3a5b` is an ANCESTOR of 9e9ba381fd, and 9e9ba381fd is an ancestor of
     # 6c28eb93, so both moves are linear.
     aztec-avm-runtime = {
-      url = "github:metacraft-labs/aztec-avm-runtime/53aa86d8f11c512c54c46af49f156b7be39c79fa";
+      url = "github:metacraft-labs/aztec-avm-runtime/44341aef94c6822ddf298ab9ab5eb399b05c7210";
       flake = false;
     };
     # THE HISTORICAL RUNTIME, AND IT IS PINNED SEPARATELY BECAUSE THE WIRE FORMAT
@@ -733,11 +772,27 @@
           # the fetcher's output carries `package-lock.json` itself, so the hash moves with any
           # edit to that file. Taken from the fetcher run over the pinned lock
           # (`nix build --rebuild .#chain-runtime.npmDeps`, "got:").
-          avmRuntimeNpmDepsHash = "sha256-76ERwYjX8TNRQ1xrLNoQ0Dp+ng98RLHJSAL+7TaRMSI=";
-          avmRuntimeRequiredPackages = [ "@aztec-labs/stdlib" "@aztec-foundation/bb.js" ];
-          # v6 keeps bb.js under `@aztec-foundation/`; the strip in
-          # `tools/chain/nix` has to name the scope this revision installs.
-          avmRuntimeBbNativeDir = "@aztec-foundation/bb.js/build/amd64-linux";
+          # MOVED at `44341aef`: the lock adds the class recomputation's release stdlib
+          # (`@aztec/stdlib` and `@aztec/foundation` 5.3.0-nightly.20260819, with their own
+          # `@aztec/bb.js`). The value is the one the runtime's own `nix/replay-node-modules.nix`
+          # records for the same two files, and the fetcher here reproduces it.
+          avmRuntimeNpmDepsHash = "sha256-GXdTNVX+GXfnCgrYGu1Sq2n4/8DJU/mOShau5UO64t0=";
+          avmRuntimeRequiredPackages = [
+            "@aztec-labs/stdlib" "@aztec-foundation/bb.js"
+            # The recomputation's release stdlib, under the `@aztec/*` names (since `44341aef`):
+            # both DIRECT dependencies. Its `@aztec/bb.js` is transitive, so it is not asserted
+            # here (that would assert npm's hoisting); the strip below fails loudly without it.
+            "@aztec/stdlib" "@aztec/foundation"
+          ];
+          # EVERY bb.js this revision installs, each of which ships prebuilt x86-64 binaries:
+          # v6 keeps bb.js under `@aztec-foundation/`, and from `44341aef` the recomputation's
+          # release brings `@aztec/bb.js` 5.3 with its own `bb`, `nodejs_module.node` and
+          # `aztec-wsdb`. The strip in `tools/chain/nix` empties each, and its scan then fails
+          # the build if ANY bb.js package anywhere in the tree still holds a native object.
+          avmRuntimeBbNativeDirs = [
+            "@aztec-foundation/bb.js/build/amd64-linux"
+            "@aztec/bb.js/build/amd64-linux"
+          ];
           traceFormatSrc = codetracer-trace-format;
           traceFormatRev = codetracer-trace-format.rev;
           traceFormatNimSrc = aztec-trace-format-nim;
@@ -776,7 +831,7 @@
           # `@aztec/bb.js@5.3.0-nightly.20260819` ships
           # `build/amd64-linux/{bb,nodejs_module.node,aztec-wsdb}` — three
           # skylake binaries that SIGILL on an x86-64-v2 runner if they survive.
-          avmRuntimeBbNativeDir = "@aztec/bb.js/build/amd64-linux";
+          avmRuntimeBbNativeDirs = [ "@aztec/bb.js/build/amd64-linux" ];
           traceFormatSrc = codetracer-trace-format;
           traceFormatRev = codetracer-trace-format.rev;
           traceFormatNimSrc = aztec-trace-format-nim;
@@ -868,6 +923,8 @@
         #     runtime.avmWasm       = …;   # see tools/chain/nix — still not built here
         #     nodePackage           = bt.packages.${system}.chain-follower-nodejs;
         #   };
+        #
+        # and the class recomputation unit runs `aztec-recomputer-runtime` (below).
         #
         # `chain-follower` is the same composition as a runnable command, for a
         # person who wants to watch a chain without a NixOS host:
@@ -1051,6 +1108,21 @@
         # are v5. Nothing deployed resolves through it — the follower, the
         # published packages and every release come from `chain`.
         packages.chain-runtime-historical = chainHistorical.avmRuntime;
+        # THE CLASS RECOMPUTATION'S RELEASE RUNTIME (Source-Resolution §4.4, "where the class comes
+        # from"): the replay code with its recomputer pin embedded at build time, its read-only
+        # install, and the launcher `bin/recompute-node`. Built from the PINNED runtime source by
+        # the runtime's own `nix/replay-recomputer-runtime.nix`, so the install, its pin and the
+        # code that embeds it come from one derivation graph and the same revision as
+        # `chain-runtime`. It is what the recomputation unit runs, with fixed arguments and the
+        # script inside this output:
+        #
+        #   <out>/bin/recompute-node --experimental-strip-types \
+        #     <out>/replay/tools/recompute_executed_classes.mjs
+        #
+        # `chain-runtime` cannot do this itself, by design: it is a source tree with no embedded
+        # pin, so its `classRecomputers()` refuses.
+        packages.aztec-recomputer-runtime =
+          pkgs.callPackage "${aztec-avm-runtime}/nix/replay-recomputer-runtime.nix" { };
         packages.aztec-ct-writer-wasm = chain.ctWriterWasm;
         packages.chain-follower = chain.follower;
         packages.chain-follower-nodejs = chain.nodePackage;

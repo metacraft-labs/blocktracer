@@ -113,7 +113,13 @@
 //                 --replay-budget-s to give them more.
 //                 store-unasked: follower rows `pruned` / `not-attempted` with no `storeOutcome`
 //                 — the node had pruned the body and the file store was never asked — re-run
-//                 through the body proxy, which asks it.
+//                 through the body proxy, which asks it. l1-to-l2-pending /
+//                 history-l1-to-l2-pending: rows `l1-to-l2-message-unseedable`, GATED on a runtime
+//                 that tools/chain/runtime-capabilities.json lists as seeding L1-to-L2 messages;
+//                 on any other runtime they stay pending and nothing is replayed or written.
+//                 hydration-unconverged: follower rows
+//                 `runtime-refused` with class HydrationDidNotConverge, which an older runtime's
+//                 12-round hydration bound stopped; the current runtime's bound is 64.
 //   --limit       select only the first N rows (oldest first): the measured trial
 //   --max-load5   start a row only while the host's 5-minute load average is below L
 //                 (a shared host's co-tenant bound); a row in flight is never interrupted
@@ -154,7 +160,7 @@ import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
 import { storeBasePath } from './backfill-bodies.mjs';
 import { REDECIDED_FORMAT, sealRedecidedSet, RedecidedSetRefused,
   REDECIDE_SELECTIONS, pendingRedecision, admitWhenLoadBelow, admissionOpen, parseMaxLoad5,
-  leavePending }
+  leavePending, selectionGateProblem, runtimeCommitAt }
   from './lib/redecided-set.mjs';
 import { readSealedHistory, assertSameRollup } from './site-publish.mjs';
 import { rollupIdentity } from './backfill-history.mjs';
@@ -332,6 +338,17 @@ const redecideMode = flag('redecide');
 // it has fetched the range. The replay session checks again before it starts the proxy.
 // the re-decide's own arguments first: a usage error is reported without a node or a request
 if (redecideMode && redecideUsageProblem()) process.exit(2);
+// A GATED selection (l1-to-l2-pending) on a runtime that cannot answer it: nothing is replayed,
+// nothing is written, and no node is asked; the rows stay pending as published. Exit 0.
+if (redecideMode) {
+  const select = arg('select', 'generic-error');
+  const gate = selectionGateProblem(select, runtimeCommitAt(runtime));
+  if (gate) {
+    console.error(`ingest-range --redecide: LEFT PENDING: ${gate}`);
+    console.log(JSON.stringify({ select, pending: true, replayed: 0, reason: gate }));
+    process.exit(0);
+  }
+}
 if (doReplay || redecideMode) {
   const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
   if (problems.length) {
@@ -920,15 +937,10 @@ async function openReplaySession() {
     return { ok: false, problems: [e.message] };
   }
 
-  // A PACKAGED runtime has no `.git`; it stamps its pinned revision in `.runtime-commit`,
-  // which `follow-chain.mjs` already falls back to. Without the same fallback every row a
-  // nix-built run decided would claim no recorder version.
-  const runtimeCommit = (() => {
-    const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: runtime, encoding: 'utf8' });
-    if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
-    const stamp = join(runtime, '.runtime-commit');
-    return existsSync(stamp) ? readFileSync(stamp, 'utf8').trim() : '';
-  })();
+  // A PACKAGED runtime has no `.git`; it stamps its pinned revision in `.runtime-commit`.
+  // `runtimeCommitAt` reads the runtime's OWN HEAD or that stamp, never the HEAD of a
+  // repository the runtime merely sits inside, and answers '' otherwise.
+  const runtimeCommit = runtimeCommitAt(runtime);
 
   return { ok: true, pre, base, basePath, proxy, runtimeCommit };
 }
@@ -1068,7 +1080,7 @@ async function decideRow(t, ctx) {
   const ctRel = `ct/${t.txHash}.ct`;
   const srcRel = `sources/${t.txHash}.json`;
   const decided = await replayTransaction({
-    nodeBin, runtime, url: proxy.url, txHash: t.txHash,
+    nodeBin, runtime, url: proxy.url, txHash: t.txHash, blockNumber: t.blockNumber,
     ctPath: join(ctx.dir, ctRel), ctRelative: ctRel,
     sourcesPath: join(ctx.dir, srcRel), sourcesRelative: srcRel,
     avm, ctWriter, compactThreshold, budgetS: txBudgetS,

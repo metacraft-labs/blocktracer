@@ -925,7 +925,11 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
     declared.add "idx/hash/meta.json"
     echo "  + hash index delta " & dir & ": " & $entries.len & " entries"
   let files = sitemapFiles(root)
-  let touched = sitemapFilesOf(root, routes)
+  var touched = sitemapFilesOf(root, routes)
+  # Every pack writes the site part as well: it is tiny, every chain's pack can build it,
+  # and the publisher's merged index names every part in the store, so a part no pack
+  # writes would be the one the index cannot name (Publishing-And-Caching §2.5, S4).
+  if files.hasKey("sitemap/site.xml"): touched.incl "sitemap/site.xml"
   writeSitemapFiles(files, touched)
   for f in touched: declared.add f
   ensureDir(OutputDir / "_pack")

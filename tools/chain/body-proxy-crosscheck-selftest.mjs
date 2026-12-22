@@ -36,6 +36,10 @@ import { crossCheckUrlFromArgv, CrossCheckUrlRefused } from './lib/cross-check-u
 import { classifyRefusal } from './lib/refusal.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
+// THE DECLARED COUNT. Every arm below is offline and host-independent, so this is the total,
+// and `ci.yml`'s step for this suite states the same figure (`refusal-selftest.mjs` compares
+// the two). A run that executes a different number of arms fails.
+const BASE_ARMS = 44;
 let n = 0, failed = 0;
 const ok = (cond, what) => { n++; if (!cond) { failed++; console.log(`FAIL ${what}`); } else console.log(`ok   ${what}`); };
 const refusal = (f) => { try { f(); return null; } catch (e) { return e; } };
@@ -275,4 +279,8 @@ ok(crossCheckUrlFromArgv(['--cross-check-url', 'http://127.0.0.1:9'], P) === 'ht
 for (const s of [A.server, B.server]) s.close();
 await rm(rt, { recursive: true, force: true });
 console.log(`\n${n - failed}/${n} passed`);
+if (n !== BASE_ARMS) {
+  console.error(`body-proxy-crosscheck-selftest: ${n} arm(s) ran and ${BASE_ARMS} are declared`);
+  process.exit(1);
+}
 process.exit(failed ? 1 : 0);

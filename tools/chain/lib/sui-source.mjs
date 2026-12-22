@@ -370,17 +370,13 @@ export { isNonPublicAddress, validatedAddress };
 
 /**
  * The egress session every fetch and every git transfer here goes through unless a caller hands
- * its own (`openEgress`): the proxy's socket in a fresh private directory (`privateScratch`),
- * removed when the process exits. Made on first use, so a run that fetches nothing starts no
- * proxy and needs no sandbox.
+ * its own (`openEgress`): the proxy's socket in a fresh private directory the proxy makes for
+ * itself, short enough for a UNIX socket path whatever TMPDIR is, and removed when the process
+ * exits. Made on first use, so a run that fetches nothing starts no proxy and needs no sandbox.
  */
 let egressSession = null;
 export function defaultEgress() {
-  if (egressSession === null) {
-    let made = null;
-    egressSession = openEgress({ dir: () => (made = privateScratch('sui-egress')) });
-    process.once('exit', () => { if (made !== null) rmSync(made, { recursive: true, force: true }); });
-  }
+  egressSession ??= openEgress();
   return egressSession;
 }
 

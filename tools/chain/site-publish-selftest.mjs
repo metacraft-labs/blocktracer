@@ -74,7 +74,9 @@ const follower = {
     { txHash: NFIB, blockNumber: 11, txIndexInBlock: 1, revertCode: 0, outcome:
       'not-first-in-block', refusalReason: 'not-first-in-block', reason: 'index 1' },
     { txHash: STORE_REFUSED, blockNumber: 12, txIndexInBlock: 0, revertCode: 0,
-      outcome: 'refused', refusalReason: 'l1-to-l2-message-unseedable', reason: 'r',
+      // a member NO re-decided set may replace (l1-to-l2-message-unseedable became replaceable
+      // by its gated selections, so this row names one that is still not)
+      outcome: 'refused', refusalReason: 'artifact-unresolvable', reason: 'r',
       refusal: 'Nope', detail: 'derived from the store body', bodySource: 'store' },
     { txHash: RR, blockNumber: 13, txIndexInBlock: 0, revertCode: 0, outcome: 'refused',
       refusalReason: 'runtime-refused', reason: 'Error', refusal: 'Error',
@@ -105,7 +107,7 @@ test('L2 — the delta publishes every trace, node, store and unlabelled, with i
        && !('refusalReason' in r && r.refusalReason));
   }
   ck('a store-sourced refusal is published as the follower recorded it',
-     row(STORE_REFUSED).refusalReason === 'l1-to-l2-message-unseedable'
+     row(STORE_REFUSED).refusalReason === 'artifact-unresolvable'
      && row(STORE_REFUSED).detail === 'derived from the store body');
   ck('no row anywhere is withheld-no-terms, and the manifest withholds nothing',
      !d.snapshot.transactions.some((t) => t.refusalReason === 'withheld-no-terms')
@@ -160,6 +162,47 @@ test('L2 — a trace that has not reached the archive holds back its block and a
      && d.manifest.pending?.fromBlock === 12);
   ck('…and no row at or above it is in the snapshot',
      d.snapshot.transactions.every((t) => t.blockNumber <= 11));
+}
+
+test('ONE ROW PER TRANSACTION: duplicates from overlapping histories are resolved by rule');
+{
+  const D74 = h(30), D5 = h(31), DEC = h(32), SEAM = h(33);
+  const na = (tx, n) => ({ txHash: tx, blockNumber: n, txIndexInBlock: 0, revertCode: 0, outcome: 'not-attempted',
+    refusalReason: 'not-attempted', reason: 'the history pass has not reached it' });
+  const nfib = (tx, n) => ({ txHash: tx, blockNumber: n, txIndexInBlock: 1, revertCode: 0, outcome: 'not-first-in-block',
+    refusalReason: 'not-first-in-block', reason: 'index 1' });
+  const refused = (tx, n) => ({ txHash: tx, blockNumber: n, txIndexInBlock: 0, revertCode: 0, outcome: 'refused',
+    refusalReason: 'runtime-refused', refusal: 'ModuleRefusedReplay', reason: 'r' });
+  const hist = (txs) => ({ format: SNAPSHOT_FORMAT, provenance: { ...prov, kind: 'history-backfill' },
+    blocks: [7, 8, 9, 10].map(block), transactions: txs });
+  // the 74-shape: one transaction in TWO overlapping histories, `not-attempted` in both
+  const a = hist([na(D74, 8), na(D5, 9), na(DEC, 9)]);
+  const b = hist([na(D74, 8), nfib(D5, 9), refused(DEC, 9)]);
+  const d = computeDelta({ follower, history: [a, b], mirrorDir: mirror, instance: 'aztec-testnet',
+                          fromBlock: 10, base: { head: 11 } });
+  const rowsOf = (tx) => d.snapshot.transactions.filter((t) => t.txHash === tx);
+  ck('a transaction in two overlapping histories (the 74-shape, `not-attempted` twice) publishes ONE row',
+     rowsOf(D74).length === 1 && rowsOf(D74)[0].refusalReason === 'not-attempted');
+  ck('…a `not-first-in-block` row beats a `not-attempted` one for the same transaction (the 5-shape)',
+     rowsOf(D5).length === 1 && rowsOf(D5)[0].refusalReason === 'not-first-in-block');
+  ck('…a DECIDED refusal beats `not-attempted`, whichever history holds it',
+     rowsOf(DEC).length === 1 && rowsOf(DEC)[0].refusalReason === 'runtime-refused');
+  ck('…and the manifest names each resolution, with what was kept and what was dropped',
+     d.manifest.duplicateRowsResolved.map((x) => x.txHash).sort().join() === [D74, D5, DEC].sort().join()
+     && d.manifest.duplicateRowsResolved.find((x) => x.txHash === DEC).kept.refusalReason === 'runtime-refused');
+  // AT THE SEAM: the follower's row beats a history's of the same standing
+  const { oneRowPerTransaction } = await import('./site-publish.mjs');
+  const fRow = { ...na(SEAM, 11), reason: 'follower' }, hRow = { ...na(SEAM, 11), reason: 'history' };
+  const side = new Map([[fRow, 'follower'], [hRow, 'history']]);
+  const seam = oneRowPerTransaction([hRow, fRow], (r) => side.get(r));
+  ck('at the seam the follower\'s row beats a history\'s row of the same standing',
+     seam.rows.length === 1 && seam.rows[0].reason === 'follower');
+  // NO RULE: two different rows of equal standing from one side are refused, naming both
+  const two = [refused(SEAM, 11), { ...refused(SEAM, 11), refusal: 'NodeUnreachable' }];
+  let msg = '';
+  try { oneRowPerTransaction(two, () => 'history'); } catch (e) { msg = e.message; }
+  ck('two DIFFERENT rows of equal standing from one side are refused, naming the transaction',
+     msg.includes(SEAM) && /no rule says which/.test(msg));
 }
 
 test('the history join: one rollup, one hash per height, base-relative newness');
@@ -882,6 +925,8 @@ test('⑤ an interrupted backfill resumes without re-fetching what it saved');
 // red. The needle is checked to be present exactly once BEFORE the rewrite, so an arm that a
 // later edit moved fails loudly instead of being silently unkillable.
 const MUTANTS = [
+  ['ONE ROW PER TRANSACTION removed: overlapping histories publish a transaction twice',
+   'site-publish.mjs', '  rows.length = 0; rows.push(...unique.rows);', '  void unique;'],
   ['the store-only gate, re-added: a store or unlabelled trace is withheld again',
    'site-publish.mjs', `    const r = redecide(t0, 'follower');`,
    `    if (t0.bodySource !== 'node' && TRACED_OUTCOMES.includes(t0.outcome)) { rows.push({ txHash: t0.txHash, blockNumber: t0.blockNumber, txIndexInBlock: t0.txIndexInBlock, revertCode: t0.revertCode, outcome: 'pruned', bodySource: t0.bodySource ?? 'store', refusalReason: 'withheld-no-terms', reason: 'no terms' }); continue; }\n    const r = redecide(t0, 'follower');`],
@@ -944,12 +989,12 @@ const MUTANTS = [
    'lib/redecided-set.mjs', '      && GENERIC_ERROR_CLASSES.includes(t.refusal),', ','],
   // L6 (Chain-Data-Ingestion §6.2 ⑤ and ⑥, as amended; Data-Contract §5.2a).
   ['L6: a follower `not-first-in-block` row is not replaceable',
-   'lib/redecided-set.mjs', "  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block',\n    'not-attempted']),",
-   "  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded',\n    'not-attempted']),"],
+   'lib/redecided-set.mjs', "  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block',\n    'not-attempted', 'l1-to-l2-message-unseedable']),",
+   "  follower: Object.freeze(['runtime-refused', 'runtime-budget-exceeded',\n    'not-attempted', 'l1-to-l2-message-unseedable']),"],
   ['L6: a history `not-first-in-block` row is not replaceable',
    'lib/redecided-set.mjs',
-   "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',\n    'not-first-in-block']),",
-   "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded']),"],
+   "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',\n    'not-first-in-block', 'l1-to-l2-message-unseedable']),",
+   "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',\n    'l1-to-l2-message-unseedable']),"],
   ['L6: the delta stamps the follower\'s `@4` over joined rows it prohibits',
    'site-publish.mjs', '    format: joinedFormat,', '    format: followerFormat,'],
   ['L6: the history backfill seals an index > 0 row `not-first-in-block` again',
@@ -1013,7 +1058,9 @@ rmSync(tmp, { recursive: true, force: true });
 // and, for the L6 `@3` hold, the join's `@3` -> `@4` exit with its control (+1), and two mutants
 // (+2): the settle removed (the writer gate must refuse) and settle and gate removed (the exit
 // arm must redden).
-const BASE_ARMS = 170;
+// +7 for ONE ROW PER TRANSACTION: 6 behaviour arms (the 74- and 5-shaped duplicates, decided over
+// not-attempted, the manifest, the seam, the no-rule refusal) and 1 source mutant.
+const BASE_ARMS = 177;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

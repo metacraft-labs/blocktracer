@@ -203,13 +203,14 @@
   # for its own revision.
   avmRuntimeRequiredPackages,
 
-  # WHERE THIS REVISION'S bb.js KEEPS ITS PREBUILT x86-64 BINARIES, relative to
+  # WHERE THIS REVISION'S bb.js PACKAGES KEEP THEIR PREBUILT x86-64 BINARIES (a list: one entry
+  # per bb.js the revision installs, two since `44341aef`), relative to
   # `replay/node_modules`, supplied by the caller for the same reason as the two
   # arguments above. The strip below is SAFETY-CRITICAL and scope-dependent: v6
   # puts bb.js under `@aztec-foundation/`, the historical pin under `@aztec/`,
   # and a path that names the wrong one fails `test -d` SILENTLY — which is
   # exactly how it failed when this file served one revision and was handed two.
-  avmRuntimeBbNativeDir,
+  avmRuntimeBbNativeDirs,
   traceFormatSrc,
   traceFormatRev,
   traceFormatNimSrc,
@@ -410,16 +411,58 @@ let
       # ships `build/amd64-linux/{bb,nodejs_module.node,aztec-wsdb}` and
       # `@aztec-foundation/bb.js@6.0.0` ships the first two, which is why this
       # empties the directory instead of naming files.
-      bbNative="$out/replay/node_modules/${avmRuntimeBbNativeDir}"
-      if [ ! -d "$bbNative" ]; then
-        echo "the runtime at ${avmRuntimeRev} has no replay/node_modules/${avmRuntimeBbNativeDir}," \
-             "so the prebuilt x86-64 barretenberg binaries were NOT stripped. Leaving them is the" \
-             "empty-stderr SIGILL on every x86-64-v2 runner, so this is a build failure rather" \
-             "than a skipped step. Either the pin moved scopes or the caller named the wrong path." >&2
-        exit 1
-      fi
-      find "$bbNative" -type f -delete
-      test -z "$(find "$bbNative" -type f)"
+      # A LIST SINCE `44341aef`: that revision installs a SECOND bb.js (`@aztec/bb.js` 5.3, the
+      # class recomputation's release), with its own `bb`, `nodejs_module.node` and `aztec-wsdb`.
+      # A single path would have stripped one and left the other's skylake binaries in place.
+      for dir in ${lib.escapeShellArgs avmRuntimeBbNativeDirs}; do
+        bbNative="$out/replay/node_modules/$dir"
+        if [ ! -d "$bbNative" ]; then
+          echo "the runtime at ${avmRuntimeRev} has no replay/node_modules/$dir," \
+               "so the prebuilt x86-64 barretenberg binaries were NOT stripped. Leaving them is the" \
+               "empty-stderr SIGILL on every x86-64-v2 runner, so this is a build failure rather" \
+               "than a skipped step. Either the pin moved scopes or the caller named the wrong path." >&2
+          exit 1
+        fi
+        find "$bbNative" -type f -delete
+        test -z "$(find "$bbNative" -type f)"
+      done
+
+      # NO NATIVE OBJECT SURVIVES IN ANY bb.js, wherever npm put it. The list above names the
+      # directories this revision is KNOWN to ship x86-64 binaries in, and asserts each exists so a
+      # scope rename cannot turn the strip into a no-op. This pass is what catches the rest: every
+      # bb.js package also ships other platforms' prebuilds (arm64 Linux ELF, macOS Mach-O), and
+      # the next lock change may add a bb.js nested under another package or a binary outside
+      # `build/amd64-linux`. Every `.node` addon and every file with ELF or Mach-O magic (thin or
+      # fat) under any `bb.js` package is removed, on every platform: bb.js falls back to its WASM
+      # backend, which is the path the replay already takes (see above). Then the same test runs
+      # again and fails the build, naming the file, if anything native is left. Other packages'
+      # prebuilds are not touched: leveldown's addon is the one node selects for it.
+      isNative() {
+        local magic
+        case "$1" in *.node) return 0 ;; esac
+        magic="$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')"
+        case "$magic" in
+          7f454c46|cffaedfe|cefaedfe|feedfacf|feedface|cafebabe|bebafeca) return 0 ;;
+        esac
+        return 1
+      }
+      bbNativePass() {
+        local pkg f found=""
+        while IFS= read -r -d "" pkg; do
+          while IFS= read -r -d "" f; do
+            if isNative "$f"; then
+              if [ "$1" = strip ]; then rm -f "$f"; else found="$found $f"; fi
+            fi
+          done < <(find "$pkg" -type f -print0)
+        done < <(find "$out/replay/node_modules" -type d -name bb.js -print0)
+        if [ "$1" = check ] && [ -n "$found" ]; then
+          echo "native code survived in a bb.js package of the runtime at ${avmRuntimeRev}:$found." \
+               "On an x86-64-v2 runner it is the empty-stderr SIGILL above." >&2
+          return 1
+        fi
+      }
+      bbNativePass strip
+      bbNativePass check || exit 1
       runHook postInstall
     '';
 
