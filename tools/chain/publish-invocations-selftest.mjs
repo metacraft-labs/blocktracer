@@ -630,7 +630,58 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     }
   } finally { rmSync(bdir, { recursive: true, force: true }); }
 
+  // THE LIVE ORIGIN IS WRITTEN TO GITHUB_ENV ONLY AFTER ITS SHAPE CHECK. publish-r2.yml's
+  // staging step writes `LIVE_ORIGIN` to $GITHUB_ENV, which the runner reads line by line, so
+  // the write must be preceded, immediately, by the exact check, and be the step's only write
+  // of that name. The check is then RUN: the lines from the pattern to the write, taken out of
+  // the workflow as they stand, run under bash -e with a value the runner would not give.
+  console.log('publish-r2.yml writes LIVE_ORIGIN to GITHUB_ENV only after its exact shape check');
+  {
+    const wf = readFileSync(join(REPO, '.github', 'workflows', 'publish-r2.yml'), 'utf8').split('\n');
+    const WRITE = `printf 'LIVE_ORIGIN=%s\\n' "$LIVE_ORIGIN" >> "$GITHUB_ENV"`;
+    const CHECK = [
+      `live_origin_shape='^/[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-]*$'`,
+      'if ! [[ "$LIVE_ORIGIN" =~ $live_origin_shape ]]; then',
+      'echo "::error::the live origin directory is not a plain absolute path; refusing to write it to GITHUB_ENV."',
+      'exit 1',
+      'fi',
+    ];
+    const at = wf.findIndex((l) => l.trim() === WRITE);
+    const before = at < CHECK.length ? [] : wf.slice(at - CHECK.length, at).map((l) => l.trim());
+    ok(at >= 0 && JSON.stringify(before) === JSON.stringify(CHECK),
+       'the LIVE_ORIGIN write is a fixed-name printf, immediately preceded by the exact shape check');
+    const writes = wf.filter((l) => /GITHUB_ENV/.test(l) && /LIVE_ORIGIN=/.test(l) && !/^\s*#/.test(l));
+    ok(writes.length === 1 && writes[0].trim() === WRITE, 'it is the workflow\'s only write of LIVE_ORIGIN to GITHUB_ENV');
+    const block = wf.slice(at - CHECK.length, at + 1).map((l) => l.trim()).join('\n');
+    const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'live-origin-write-'));
+    try {
+      const run = (value, body = block) => {
+        const env = join(dir, `env-${Math.random().toString(36).slice(2)}`);
+        writeFileSync(env, '');
+        const r = spawnSync('bash', ['-e', '-c', body], { encoding: 'utf8',
+          env: { PATH: process.env.PATH, GITHUB_ENV: env, LIVE_ORIGIN: value } });
+        return { code: r.status, env: readFileSync(env, 'utf8'), out: `${r.stdout}${r.stderr}` };
+      };
+      const good = run('/home/runner/work/_temp/live-origin');
+      ok(good.code === 0 && good.env === 'LIVE_ORIGIN=/home/runner/work/_temp/live-origin\n',
+         'CONTROL: the runner\'s directory is written as given, one line');
+      const nl = run('/home/runner/work/_temp/live-origin\nEVIL=1');
+      ok(nl.code === 1 && nl.env === '' && !nl.out.includes('EVIL'),
+         'a value with a newline is refused, GITHUB_ENV stays empty, and the refusal does not print the value');
+      for (const [what, v] of [['a relative path', 'live-origin'], ['a space', '/tmp/a b'], ['a carriage return', '/tmp/a\rEVIL=1'],
+        ['a dollar sign', '/tmp/a$b'], ['nothing in it', '']]) {
+        const r = run(v);
+        ok(r.code === 1 && r.env === '', `a value with ${what} is refused, and GITHUB_ENV stays empty`);
+      }
+      const mutant = block.replace(CHECK[1], 'if false; then');
+      const m = run('/tmp/x\nEVIL=1', mutant);
+      ok(mutant !== block && m.code === 0 && m.env.split('\n').includes('EVIL=1'),
+         'MUTATION live-origin-shape-unchecked: without the check a newline sets another variable, which the arm refuses');
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+
   console.log(`\nassertion count: ${n}`);
-  assert.equal(n, 3 + 2 + 1 + Object.keys(FORBIDDEN).length + 2 + DRIVERS.length + 3 + DRIVERS.length * 2 + 2 + 3 + LEDGER_DRIVERS.length);
+  assert.equal(n, 3 + 2 + 1 + Object.keys(FORBIDDEN).length + 2 + DRIVERS.length + 3 + DRIVERS.length * 2 + 2 + 3 + LEDGER_DRIVERS.length
+    + 2 + 2 + 5 + 1);
   console.log('PASS');
 }
