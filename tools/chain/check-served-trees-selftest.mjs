@@ -2667,6 +2667,11 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // blocktracer-scan-site: its control, three refusals, and its mutant.
   + 5
   // The fixture writer's determinism, and its mutant.
-  + 2);
+  + 2
+  // The one-deploy excuse: the listing's identities and generation, the control, the
+  // pass and its verdict, a wrong sha256, another generation, a directory key, a key
+  // not listed, a moved upload, the reused listing, its re-stated identity, no identity
+  // flag, and an excuse without its sha256.
+  + 12);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');
