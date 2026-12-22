@@ -26,7 +26,7 @@
 # listing, and the deploy that uses the listing is refused unless the copy still has it.
 #
 # Exit 0 with DEST staged; 1 when a prefix cannot be synced, nothing was staged or the
-# identity cannot be computed; 2 on a usage error. With GITHUB_ENV set, `LIVE_ORIGIN=DEST`
+# identity cannot be computed; 2 on a usage error, a DEST that is not a plain path included. With GITHUB_ENV set, `LIVE_ORIGIN=DEST`
 # and `LIVE_ORIGIN_IDENTITY=sha256:…` are appended to it.
 set -euo pipefail
 
@@ -37,6 +37,18 @@ fi
 bucket=$1
 endpoint=$2
 dest=$3
+# DEST IS A PLAIN PATH: letters, digits, `.`, `_`, `-` and `/`, not starting with `-`. That
+# is every directory a caller stages into (an operator's working directory, a runner's
+# `$RUNNER_TEMP/live-origin`), and it excludes every newline, control character, space,
+# `=`, quote and `$`. DEST is written to GITHUB_ENV, which is read line by line, so a value
+# outside this shape could set further variables of the job; it is refused before anything
+# is staged, and checked again right before the write. The characters are listed, not a
+# range, so no locale widens the class.
+dest_shape='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/][ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-]*$'
+if ! [[ "$dest" =~ $dest_shape ]]; then
+  echo "stage-live-data-plane: DEST must be a plain path (letters, digits, . _ - /, not starting with -); refusing" >&2
+  exit 2
+fi
 case "$bucket" in
   */* | s3:*) echo "stage-live-data-plane: BUCKET is a bucket name, not a URL: $bucket" >&2; exit 2 ;;
 esac
@@ -103,8 +115,12 @@ if ! [[ "$identity" =~ $identity_shape ]]; then
   echo "stage-live-data-plane: the identity of $dest is not sha256:<64 hex digits>; refusing" >&2
   exit 1
 fi
+if ! [[ "$dest" =~ $dest_shape ]]; then
+  echo "stage-live-data-plane: DEST is not a plain path; refusing" >&2
+  exit 1
+fi
 if [ -n "${GITHUB_ENV:-}" ]; then
-  echo "LIVE_ORIGIN=$dest" >> "$GITHUB_ENV"
+  printf 'LIVE_ORIGIN=%s\n' "$dest" >> "$GITHUB_ENV"
   printf 'LIVE_ORIGIN_IDENTITY=%s\n' "$identity" >> "$GITHUB_ENV"
 fi
 echo "staged identity: $identity"

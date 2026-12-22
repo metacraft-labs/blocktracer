@@ -23,7 +23,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -151,12 +151,11 @@ mkdirSync(nodeBin, { recursive: true });
 writeFileSync(join(nodeBin, 'node'), '#!/usr/bin/env bash\nprintf %s "$FAKE_IDENTITY"\n', { mode: 0o755 });
 let stageN = 0;
 /** Run `script` (the real stage script unless given) and return its exit and GITHUB_ENV's text. */
-function stage({ script = join(HERE, 'stage-live-data-plane.sh'), fakeIdentity } = {}) {
-  const dest = join(WORK, `staged-${stageN}`);
+function stage({ script = join(HERE, 'stage-live-data-plane.sh'), fakeIdentity, dest = join(WORK, `staged-${stageN}`), cwd = WORK } = {}) {
   const env = join(WORK, `github-env-${stageN++}`);
   writeFileSync(env, '');
   const path = [fakeBin, ...(fakeIdentity === undefined ? [] : [nodeBin]), process.env.PATH].join(':');
-  const r = spawnSync('bash', [script, 'live-bucket', 'https://r2.invalid', dest], { encoding: 'utf8',
+  const r = spawnSync('bash', [script, 'live-bucket', 'https://r2.invalid', dest], { encoding: 'utf8', cwd,
     env: { ...process.env, PATH: path, AWS_ACCESS_KEY_ID: 'id', AWS_SECRET_ACCESS_KEY: 'secret',
       GITHUB_ENV: env, FAKE_IDENTITY: fakeIdentity ?? '' } });
   return { code: r.status, env: readFileSync(env, 'utf8'), dest, err: r.stderr };
@@ -189,10 +188,33 @@ const HEX = 'ab'.repeat(32);
   const m = stage({ script: join(mdir, 'stage-live-data-plane.sh'), fakeIdentity: `sha256:${HEX}\nEVIL=1` });
   ok(m.code === 0 && m.env.split('\n').includes('EVIL=1'),
      'MUTATION identity-shape-unchecked: without the check a newline in the value sets another variable, which the arm refuses');
+  // DEST is written there too, so it is held to a plain path the same way.
+  for (const [what, d, code] of [['a newline', join(WORK, 'x\nEVIL=1'), 2], ['a carriage return', join(WORK, 'x\rEVIL=1'), 2],
+    ['a tab', join(WORK, 'x\tEVIL=1'), 2], ['a space', join(WORK, 'a b'), 2], ['an equals sign', join(WORK, 'a=b'), 2],
+    ['a dollar sign', join(WORK, 'a$b'), 2], ['a leading dash', '-x', 2], ['a NUL-free control character', join(WORK, 'a\x1bb'), 2]]) {
+    const r = stage({ dest: d });
+    ok(r.code === code && r.env === '' && !readdirSync(WORK).some((n) => n.includes('EVIL')),
+       `a DEST with ${what} is refused before anything is staged, and GITHUB_ENV stays empty`);
+  }
+  const rel = stage({ dest: 'staged-relative.dir_1/x-y' });
+  // The script writes the absolute path it staged into, so the check before the write is on that.
+  ok(rel.code === 0 && rel.env.startsWith(`LIVE_ORIGIN=${join(WORK, 'staged-relative.dir_1/x-y')}\n`),
+     'CONTROL: a relative plain path is staged, and its absolute path is written');
+  // MUTATION dest-shape-unchecked: both checks taken out, a newline in DEST sets another variable.
+  const both = src.split('if ! [[ "$dest" =~ $dest_shape ]]; then').length - 1;
+  assert.equal(both, 2, 'mutation dest-shape-unchecked: its two sites are not in the source');
+  const ddir = join(WORK, 'mutant-dest');
+  mkdirSync(ddir, { recursive: true });
+  writeFileSync(join(ddir, 'stage-live-data-plane.sh'), src.replaceAll('if ! [[ "$dest" =~ $dest_shape ]]; then', 'if false; then'));
+  cpSync(join(HERE, 'tree-identity.mjs'), join(ddir, 'tree-identity.mjs'));
+  cpSync(join(HERE, 'check-served-trees.mjs'), join(ddir, 'check-served-trees.mjs'));
+  const md = stage({ script: join(ddir, 'stage-live-data-plane.sh'), dest: join(WORK, 'm\nEVIL=1') });
+  ok(md.code === 0 && md.env.split('\n').includes('EVIL=1'),
+     'MUTATION dest-shape-unchecked: without the check a newline in DEST sets another variable, which the arms refuse');
   const body = src.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
   ok(!/GITHUB_OUTPUT|GITHUB_PATH|curl|wget/.test(body)
-     && (body.match(/>>\s*"\$GITHUB_ENV"/g) ?? []).length === 2,
-     'the script writes GITHUB_ENV in exactly two places, and no GITHUB_OUTPUT, GITHUB_PATH or other network call');
+     && (body.match(/>>\s*"\$GITHUB_ENV"/g) ?? []).length === 2 && !/echo[^\n]*>>\s*"\$GITHUB_ENV"/.test(body),
+     'the script writes GITHUB_ENV in exactly two places, both through printf, and no GITHUB_OUTPUT, GITHUB_PATH or other network call');
 }
 
 console.log('the mutations: each arm turns red when its decision is taken out');
