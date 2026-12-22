@@ -270,6 +270,10 @@
           {
             "path": "tools/ci/hostile-chain-corpus.mjs",
             "why": "EXEMPTS the member rather than reading it. The generator poisons every snapshot string it does not recognise as structural, and `provenance.identifierEncoding` is a closed-set enum spelling (Configuration.md §2.1) in the same category as `outcome`, `kind`, `refusalReason` and `prestateStrategy` beside it — no chain decides a byte of it, so there is no escaping question to ask of it, and poisoning it only makes the ingest refuse on the closed-set rule before a single page renders. It names the member to leave it alone; it derives nothing from the encoding. Joined this set on 2026-09-29 with the fix for that refusal (ci/test/untrusted-text.sh had been exiting 2 with 0 pages scanned, so the gate was measuring nothing)."
+          },
+          {
+            "path": "tools/ci/hostile-corpus-precheck.mjs",
+            "why": "LISTS the member among the snapshot paths an ingest rule reads (S5-IDENTIFIER-ENCODING-CLOSED), which the hostile corpus must leave exactly as captured. It reads the member only to compare the derived corpus with its capture, and refuses a corpus in which it differs; it derives nothing from the encoding."
           }
         ]
       }

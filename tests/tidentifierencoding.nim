@@ -2507,7 +2507,10 @@ suite "the boundary: who knows about each half of the seam":
     #
     # ELEVEN AND NOT TEN (2026-12-20): `check-served-trees-selftest.mjs` writes the
     # registry row of its fixture trees, so it declares the member (hex for every kind).
-    ck expectedLen("declaration", "tools") == 11
+    #
+    # TWELVE AND NOT ELEVEN (2026-12-22): `hostile-corpus-precheck.mjs` lists the member
+    # among the snapshot paths an ingest rule reads, and compares it with the capture.
+    ck expectedLen("declaration", "tools") == 12
     ck expectedLen("caseRule", "src") == 6
     ck expectedLen("caseRule", "client") == 3
     ck expectedLen("caseRule", "tools") == 1
@@ -2781,4 +2784,7 @@ suite "the boundary: who knows about each half of the seam":
 # 925 -> 926 (2026-12-20): `check-served-trees-selftest.mjs` joined the
 # `declaration`/`tools` census (SEC-962), one more `ck fileExists(...)` by the same
 # arithmetic. The census size above moved to eleven with it; this total did not.
-expectCount(926)
+# 926 -> 927 (2026-12-22): `hostile-corpus-precheck.mjs` joined the `declaration`/`tools`
+# census, one more `ck fileExists(...)` by the same arithmetic; the census size moved to
+# twelve with it.
+expectCount(927)
