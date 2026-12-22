@@ -965,6 +965,15 @@ console.log('the one-deploy excuse: the recorded listing, by its sha256, on the 
      'the exact-key excuse passes the deploy, and its verdict records the listing\'s sha256 and every finding it excused');
   const wrong = await run(t, excuse('0'.repeat(64)));
   ok(wrong.code === 2 && /REFUSED: the excuse listing hashes to/.test(wrong.text), 'a wrong sha256 refuses the run');
+  // THE GENERATION: a listing of the same trees, made for another generation of the chain,
+  // recorded with its own sha256. The identities match; the generation this run serves does not.
+  const genDoc = JSON.parse(readFileSync(listingPath, 'utf8'));
+  genDoc.generation = `${genDoc.generation}-other`;
+  const genPath = join(WORK, 'excuse-generation.json');
+  writeFileSync(genPath, `${JSON.stringify(genDoc, null, 1)}\n`);
+  const otherGen = await run(t, excuse(createHash('sha256').update(readFileSync(genPath)).digest('hex'), genPath));
+  ok(otherGen.code === 2 && /REFUSED: this run serves generation .* and the excuse listing was made for generation .*-other/.test(otherGen.text),
+     'a listing made for another generation of the chain refuses the run, though both identities match');
   const doc = JSON.parse(readFileSync(listingPath, 'utf8'));
   for (const d of doc.listed[TX]) d.keys = [d.dir];
   const prefixPath = join(WORK, 'excuse-prefix.json');

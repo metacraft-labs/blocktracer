@@ -22,15 +22,23 @@
 # `sync` is resumable, so a failed attempt is retried and fetches only what is missing.
 #
 # Last, it prints the staged copy's IDENTITY (`staged identity: sha256:…`, from
-# `tree-identity.mjs`): a digest over every staged key and the sha256 of its bytes. The
-# operator's removal of withheld traces (Publishing-And-Caching §7.1) records it beside the
-# listing, and the deploy that uses the listing is refused unless the copy still has it.
+# `tree-identity.mjs`): a digest over every staged key and the sha256 of its bytes, for the
+# operator to read. In the removal of withheld traces (Publishing-And-Caching §7.1) the
+# lister writes the staged copy's identity into the listing itself, and the deploy that uses
+# the listing recomputes it from the copy it reads; no identity is passed on a command line.
 #
 # A WORKFLOW THAT RUNS THIS SCRIPT, or passes the one-deploy excuse to the check, is a
 # security-reviewed change: the first such workflow needs that review before it lands. And it
 # must NEVER feed `LIVE_ORIGIN_IDENTITY` (or any identity this script prints) to the check as
 # the expected identity of the trees: the check takes the expected identities from the
 # recorded listing only, and an identity computed from the trees being judged always matches.
+#
+# THE TRUST ROOT IS THE LISTING'S SHA256. It binds the listing, and through it both
+# identities and the generation, so whoever sets `--excuse-listing-sha256` decides what the
+# check excuses. Such a workflow takes it only from a place its own inputs cannot write: a
+# value the operator sets from the recorded removal (§7.1, step 3), such as a protected
+# environment's variable, never a dispatch input, a pull request's content, or anything
+# the job or the run that triggered it produced.
 #
 # BUCKET and ENDPOINT are held to one shape each before anything runs: a bucket name of
 # 3 to 63 lowercase letters, digits and `-` (starting and ending with a letter or digit), and
@@ -55,7 +63,7 @@ dest=$3
 # `$RUNNER_TEMP/live-origin`), and it excludes every newline, control character, space,
 # `=`, quote and `$`. DEST is written to GITHUB_ENV, which is read line by line, so a value
 # outside this shape could set further variables of the job; it is refused before anything
-# is staged, and checked again right before the write. The characters are listed, not a
+# is staged, checked again once resolved to an absolute path, and again right before the write. The characters are listed, not a
 # range, so no locale widens the class.
 dest_shape='^[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/][ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-]*$'
 if ! [[ "$dest" =~ $dest_shape ]]; then
@@ -81,6 +89,13 @@ if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
 fi
 mkdir -p "$dest"
 dest=$(cd "$dest" && pwd)
+# THE RESOLVED PATH IS CHECKED AGAIN, before anything prints or uses it: a relative DEST is
+# resolved against the working directory, which is not held to the shape. Nothing below
+# prints DEST, so no message carries it into a job's log either.
+if ! [[ "$dest" =~ $dest_shape ]]; then
+  echo "stage-live-data-plane: DEST resolves to a path that is not plain (letters, digits, . _ - /); refusing" >&2
+  exit 1
+fi
 
 # Tuning only; credentials stay in the environment. Written with printf so the file's own
 # columns are where configparser needs them.
@@ -124,7 +139,7 @@ if [ "$staged" -eq 0 ]; then
   exit 1
 fi
 identity=$(node "$(dirname "${BASH_SOURCE[0]}")/tree-identity.mjs" "$dest") || {
-  echo "stage-live-data-plane: the identity of $dest cannot be computed; refusing" >&2
+  echo "stage-live-data-plane: the identity of the staged copy cannot be computed; refusing" >&2
   exit 1
 }
 # THE IDENTITY IS WRITTEN ONLY IN ITS ONE SHAPE, `sha256:` and 64 lowercase hex digits,
@@ -134,7 +149,7 @@ identity=$(node "$(dirname "${BASH_SOURCE[0]}")/tree-identity.mjs" "$dest") || {
 # `$` at the end of the whole string, so an embedded newline does not match.
 identity_shape='^sha256:[0123456789abcdef]{64}$'
 if ! [[ "$identity" =~ $identity_shape ]]; then
-  echo "stage-live-data-plane: the identity of $dest is not sha256:<64 hex digits>; refusing" >&2
+  echo "stage-live-data-plane: the identity of the staged copy is not sha256:<64 hex digits>; refusing" >&2
   exit 1
 fi
 if ! [[ "$dest" =~ $dest_shape ]]; then

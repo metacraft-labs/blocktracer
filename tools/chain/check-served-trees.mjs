@@ -416,6 +416,18 @@ export function servedGenerationOf(site, live, chain) {
 }
 
 /**
+ * Why this run may not use the excuse for the generation it serves, or `null`: the listing
+ * was made for the deploy of ONE generation of its chain (`servedGenerationOf`, as the
+ * lister read it), and `generations` maps each chain to the generation this run serves.
+ */
+export function excuseGenerationRefusal(excuse, generations) {
+  const serves = generations[excuse.chain];
+  if (serves === excuse.generation) return null;
+  return `this run serves generation ${serves ?? '(none)'} of ${excuse.chain}, and the excuse `
+    + `listing was made for generation ${excuse.generation}`;
+}
+
+/**
  * Why the trees this run reads are not the ones the excuse's listing was made from, or `[]`:
  * both identities are recomputed from the trees and compared with the values the LISTING
  * states, which its recorded sha256 covers. Nothing given on the command line takes part.
@@ -594,9 +606,9 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
       + `${r.rebuilt ? ', rebuilt by this upload' : ''}`);
   }
   // The excuse is for the deploy of the generation its listing states, and no other.
-  if (excuse && generations[excuse.chain] !== excuse.generation) {
-    console.error(`check-served-trees: REFUSED: this run serves generation ${generations[excuse.chain] ?? '(none)'} `
-      + `of ${excuse.chain}, and the excuse listing was made for generation ${excuse.generation}`);
+  const wrongGeneration = excuse ? excuseGenerationRefusal(excuse, generations) : null;
+  if (wrongGeneration) {
+    console.error(`check-served-trees: REFUSED: ${wrongGeneration}`);
     return 2;
   }
   const cacheDir = o.cache ?? join(process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? '/tmp', '.cache'),

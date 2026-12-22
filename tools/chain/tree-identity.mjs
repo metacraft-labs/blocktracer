@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Print a tree's identity (Publishing-And-Caching §7.1): `sha256:` over its sorted
 // tree-relative keys, one line `KEY\tSHA256-OF-BYTES\n` each, as
-// `check-served-trees.mjs` recomputes it for `--staged-identity` / `--upload-identity`.
-// The operator records the staged live copy's and the upload's identity beside the
-// withheld-objects listing, and the deploy that uses the listing as its excuse is refused
-// unless both trees still have them.
+// `check-served-trees.mjs` computes it (`treeIdentity`). The withheld-objects lister writes
+// the staged live copy's and the upload's identity into its listing, and the deploy that
+// uses the listing as its excuse recomputes both from the trees it reads and is refused
+// unless they match. This tool only prints an identity, for an operator to read.
 //
 //   node tools/chain/tree-identity.mjs DIR
 //

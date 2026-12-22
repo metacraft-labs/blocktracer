@@ -23,7 +23,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -281,9 +281,35 @@ const HEX = 'ab'.repeat(32);
   // The script writes the absolute path it staged into, so the check before the write is on that.
   ok(rel.code === 0 && rel.env.startsWith(`LIVE_ORIGIN=${join(WORK, 'staged-relative.dir_1/x-y')}\n`),
      'CONTROL: a relative plain path is staged, and its absolute path is written');
-  // MUTATION dest-shape-unchecked: both checks taken out, a newline in DEST sets another variable.
+  // A RELATIVE DEST IS RESOLVED AGAINST THE WORKING DIRECTORY, which is not held to the shape:
+  // the resolved path is refused before anything is synced, and no message prints it.
+  const INJECTED = '::error::injected';
+  const weird = join(WORK, `w ${INJECTED}`);
+  mkdirSync(weird, { recursive: true });
+  const wr = stage({ dest: 'staged-here', cwd: weird });
+  ok(wr.code === 1 && wr.env === '' && !existsSync(join(weird, 'staged-here', 'd', 'one-d.json'))
+     && !wr.out.includes(INJECTED) && /DEST resolves to a path that is not plain/.test(wr.err),
+     'a relative DEST under a working directory outside the shape is refused once resolved, before any sync, and never printed');
+  // MUTATION dest-recheck-late: without the check on the resolved path the sync runs into it
+  // (the check before the write still refuses, later, after the bucket was read).
+  {
+    const site = 'if ! [[ "$dest" =~ $dest_shape ]]; then\n  echo "stage-live-data-plane: DEST resolves';
+    assert.equal(src.split(site).length - 1, 1, 'mutation dest-recheck-late: its site is not exactly once');
+    const rdir = join(WORK, 'mutant-recheck');
+    mkdirSync(rdir, { recursive: true });
+    writeFileSync(join(rdir, 'stage-live-data-plane.sh'),
+      src.replace(site, 'if false; then\n  echo "stage-live-data-plane: DEST resolves'));
+    cpSync(join(HERE, 'tree-identity.mjs'), join(rdir, 'tree-identity.mjs'));
+    cpSync(join(HERE, 'check-served-trees.mjs'), join(rdir, 'check-served-trees.mjs'));
+    const weird2 = join(WORK, `w2 ${INJECTED}`);
+    mkdirSync(weird2, { recursive: true });
+    stage({ script: join(rdir, 'stage-live-data-plane.sh'), dest: 'staged-here', cwd: weird2 });
+    ok(existsSync(join(weird2, 'staged-here', 'd', 'one-d.json')),
+       'MUTATION dest-recheck-late: without the check on the resolved path the sync writes into it, which the arm refuses');
+  }
+  // MUTATION dest-shape-unchecked: every check taken out, a newline in DEST sets another variable.
   const both = src.split('if ! [[ "$dest" =~ $dest_shape ]]; then').length - 1;
-  assert.equal(both, 2, 'mutation dest-shape-unchecked: its two sites are not in the source');
+  assert.equal(both, 3, 'mutation dest-shape-unchecked: its three sites are not in the source');
   const ddir = join(WORK, 'mutant-dest');
   mkdirSync(ddir, { recursive: true });
   writeFileSync(join(ddir, 'stage-live-data-plane.sh'), src.replaceAll('if ! [[ "$dest" =~ $dest_shape ]]; then', 'if false; then'));
@@ -296,6 +322,28 @@ const HEX = 'ab'.repeat(32);
   ok(!/GITHUB_OUTPUT|GITHUB_PATH|curl|wget/.test(body)
      && (body.match(/>>\s*"\$GITHUB_ENV"/g) ?? []).length === 2 && !/echo[^\n]*>>\s*"\$GITHUB_ENV"/.test(body),
      'the script writes GITHUB_ENV in exactly two places, both through printf, and no GITHUB_OUTPUT, GITHUB_PATH or other network call');
+}
+
+console.log('the excuse is for the deploy of the one generation its listing states');
+{
+  const g = (gen) => (gen === undefined ? '{}' : JSON.stringify({ generation: gen }));
+  const at = (name, up, cur) => ({ s: tree(`gen-site-${name}`, up === null ? { 'x.json': '{}' } : { 'd/aztec/current.json': g(up) }),
+    l: tree(`gen-live-${name}`, cur === null ? { 'x.json': '{}' } : { 'd/aztec/current.json': g(cur) }) });
+  const both = at('both', '3', '2');
+  ok(real.servedGenerationOf(both.s, both.l, CHAIN) === '3', 'the generation is the upload\'s, when the upload carries the chain\'s pointer');
+  const liveOnly = at('live', null, '2');
+  ok(real.servedGenerationOf(liveOnly.s, liveOnly.l, CHAIN) === '2', 'otherwise the live copy\'s: the generation the deploy keeps serving');
+  const none = at('none', null, null);
+  ok(real.servedGenerationOf(none.s, none.l, CHAIN) === null, 'with neither, there is none (the lister then refuses to write a listing)');
+  const odd = at('odd', 3, '');
+  ok(real.servedGenerationOf(odd.s, odd.l, CHAIN) === null, 'a generation that is not a non-empty string is none');
+  const e = real.readExcuse(...Object.values(listing('gen', { findings: texts })));
+  ok(real.excuseGenerationRefusal(e, { [CHAIN]: '2' }) === null, 'CONTROL: the generation the listing states is accepted');
+  const other = real.excuseGenerationRefusal(e, { [CHAIN]: '3' });
+  ok(/serves generation 3 of aztec, and the excuse listing was made for generation 2/.test(other ?? ''),
+     'a deploy of another generation is refused, naming both');
+  ok(/serves generation \(none\)/.test(real.excuseGenerationRefusal(e, {}) ?? ''), 'a run that serves no generation of the chain is refused');
+  ok(real.excuseGenerationRefusal(e, { other: '2' }) !== null, 'the listing\'s generation of ANOTHER chain does not count');
 }
 
 console.log('the mutations: each arm turns red when its decision is taken out');
@@ -328,6 +376,12 @@ async function mutant(name, from, to) {
   const args = { site, live: other, stagedIdentity: real.treeIdentity(live), uploadIdentity: real.treeIdentity(site) };
   ok(real.identityRefusals(args).length === 1 && m.identityRefusals(args).length === 0,
      'MUTATION identity-unchecked: a staged copy other than the recorded one passes, which the arm refuses');
+}
+{
+  const m = await mutant('generation-unchecked', '  if (serves === excuse.generation) return null;', '  return null;');
+  const e = real.readExcuse(...Object.values(listing('gen-m', { findings: texts })));
+  ok(real.excuseGenerationRefusal(e, { [CHAIN]: '3' }) !== null && m.excuseGenerationRefusal(e, { [CHAIN]: '3' }) === null,
+     'MUTATION generation-unchecked: a deploy of another generation passes, which the arm refuses');
 }
 {
   const m = await mutant('identity-from-cli',
