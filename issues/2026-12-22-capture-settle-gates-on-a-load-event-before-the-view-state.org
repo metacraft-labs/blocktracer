@@ -1,0 +1,62 @@
+#+TITLE: The capture's settle step fails on a load-timing wait before it checks the state the view asserts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-22
+  :observed_in: blocktracer @ 26314d81
+  :area: tools/capture/lib/determinism.mjs (settlePage), tools/capture/capture.mjs, tools/capture/views.mjs
+  :END:
+
+* Observed
+
+  In the visual-design canary's self-test regeneration (Actions run 50855273844,
+  attempt 1, job 156962492820), one image of the corpus failed, and the job failed
+  with it:
+
+  #+begin_example
+  FAILED 1:
+    debugger--engine-worker-missing @ laptop/dark: page.waitForLoadState: Timeout 15000ms exceeded.
+  #+end_example
+
+  The re-run of the same job (job 157494261662) captured it, so the timing of the
+  runner decides the result.
+
+* Expected
+
+  Not specified. Proposed: a capture is gated on the state its view asserts, not
+  on a load event. For this view the asserted state is the engine-failure banner
+  naming the worker path that could not be loaded (=views.mjs= gives the view
+  =setup: requireEngineFailure({ needle: "could not be loaded" })=, and its
+  expectation is "the page says so, within a second of load, in a banner"). A
+  slow page load then delays the capture, and only a page that never reaches
+  that state fails it.
+
+* Evidence
+
+  - =tools/capture/capture.mjs= navigates with =waitUntil: "commit"= (line 395)
+    and calls =settlePage(page)= (line 412) before the view's =setup= runs.
+  - =tools/capture/lib/determinism.mjs:167=, the first line of =settlePage=:
+    =await page.waitForLoadState("domcontentloaded", { timeout: timeoutMs })=
+    with a 15 000 ms default, and no =catch=. A timeout there throws, and the
+    view's own state check, =requireEngineFailure= (=views.mjs:390=, which polls
+    =#dbg-engine-failure= for the sentence), is never reached.
+  - =domcontentloaded= waits for the document to parse and for its deferred
+    scripts, the hydration bundle among them, to run. Inferred, not measured:
+    on a loaded runner that took longer than 15 s for this page. The log
+    records no page timing.
+
+* Suggested direction
+
+  Let a view declare the state its capture waits for (a selector and the text it
+  must carry), and have the capture wait for that state in place of the
+  =domcontentloaded= gate. The load waits that follow it (=load=, fonts, the
+  frozen clock's fixed advance, =networkidle=) stay as they are, and the view's
+  =setup= keeps its post-conditions. The trade-off: a view with no declared state
+  still needs a gate, and keeps the current one until it gets a state. A retry
+  of the navigation, or a longer timeout, would make a slow load pass more
+  often, but neither would make the capture wait on what it checks.
+
+* Related
+
+  None.
