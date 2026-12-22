@@ -63,10 +63,10 @@ export function publishStepBody(text) {
   return { body: out.join("\n") };
 }
 
-/** From `REFRESH=""` through the end of the dry-run branch: the decision under test. */
+/** From `REFRESH=()` through the end of the dry-run branch: the decision under test. */
 export function flagFragment(body) {
-  const start = body.indexOf('REFRESH=""');
-  if (start < 0) return { error: 'the body no longer contains `REFRESH=""`' };
+  const start = body.indexOf('REFRESH=()');
+  if (start < 0) return { error: 'the body no longer contains `REFRESH=()`' };
   const marker = 'if [ "$DRY_RUN" = "true" ]; then';
   const dry = body.indexOf(marker, start);
   if (dry < 0) return { error: "the dry-run branch is not below the flag assembly — " +
@@ -190,7 +190,7 @@ const CASES = [
   { name: "a chain that is not in the tree is REFUSED, in a dry run too",
     inputs: { "render-over-live": "false", refresh: "false", chain: "nosuch", "dry-run": "true", "break-stale-leases": "false" },
     wantStatus: 1, want: [], notWant: [/blocktracer-publish/],
-    says: /chain 'nosuch' is not in this tree/ },
+    says: /the chain input names no chain in this tree/, notSays: /nosuch/ },
 ];
 
 export function main() {
@@ -240,6 +240,7 @@ export function main() {
     for (const re of c.want ?? []) if (!re.test(got.argv)) problems.push(`argv did not match ${re}`);
     for (const re of c.notWant ?? []) if (re.test(got.argv)) problems.push(`argv matched ${re} and should not`);
     if (c.says && !c.says.test(got.out)) problems.push(`output did not match ${c.says}`);
+    if (c.notSays && c.notSays.test(got.out)) problems.push(`output matched ${c.notSays} and should not`);
     if (problems.length) {
       failures += 1;
       console.log(`  FAIL  ${c.name}`);
