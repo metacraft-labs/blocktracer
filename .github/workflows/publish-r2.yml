@@ -293,6 +293,21 @@ jobs:
     # timeout to decide it.
     timeout-minutes: 600
     steps:
+      # The live bucket takes only a render-over-live publish; this step refuses anything
+      # else before any build or write (checked by tools/deploy/check-publish-flags.mjs).
+      - name: Publishes into the live bucket require render-over-live
+        env:
+          BUCKET: ${{ inputs.bucket }}
+          LIVE_BUCKET: ${{ secrets.R2_BUCKET || 'blocktracer' }}
+          RENDER_OVER_LIVE: ${{ inputs.render-over-live }}
+        run: |
+          set -euo pipefail
+          if [ "$BUCKET" = "$LIVE_BUCKET" ] && [ "$RENDER_OVER_LIVE" != "true" ]; then
+            echo "::error::refusing: publishes into the live bucket require render-over-live."
+            exit 1
+          fi
+          echo "target bucket: not the live bucket, or a render-over-live publish"
+
       # BEFORE the checkout, because the checkout is what dies. A tree copied
       # out of the Nix store keeps the store's 0555, and nothing can be
       # unlinked from a directory that has no write bit -- so actions/checkout

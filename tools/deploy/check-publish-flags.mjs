@@ -193,6 +193,109 @@ const CASES = [
     says: /the chain input names no chain in this tree/, notSays: /nosuch/ },
 ];
 
+// ── THE LIVE BUCKET TAKES ONLY A RENDER-OVER-LIVE PUBLISH ──────────────────────────────
+//
+// The job's first step refuses any other publish into the live bucket, before any build or
+// write. Like the flag assembly above, the step is RUN here, not read: its script is
+// extracted, given the env: its step maps, and executed under bash.
+
+export const LIVE_GUARD_STEP = "Publishes into the live bucket require render-over-live";
+
+/** The `- name:` lines of the job's steps, in order. */
+export function stepNames(text) {
+  return text.split("\n").map((l) => /^\s{6}- name: (.*)$/.exec(l)).filter(Boolean).map((m) => m[1].trim());
+}
+
+/** The named step's `run: |` body, dedented, and its `env:` lines as written (name -> expression). */
+export function namedStep(text, name) {
+  const lines = text.split("\n");
+  const i = lines.findIndex((l) => l.trim() === `- name: ${name}`);
+  if (i < 0) return { error: `no \`- name: ${name}\` step in the workflow` };
+  const env = {};
+  let inEnv = false, runIdx = -1;
+  for (let k = i + 1; k < lines.length; k++) {
+    const l = lines[k];
+    if (/^\s{6}- /.test(l)) break;
+    if (/^\s*run: \|/.test(l)) { runIdx = k; break; }
+    if (/^\s{8}env:\s*$/.test(l)) { inEnv = true; continue; }
+    if (inEnv && /^\s{8}\S/.test(l)) inEnv = false;
+    const m = inEnv && /^\s{10}([A-Z_][A-Z0-9_]*):\s*(.*?)\s*$/.exec(l);
+    if (m) env[m[1]] = m[2];
+  }
+  if (runIdx < 0) return { error: `the \`${name}\` step has no \`run: |\` block` };
+  const indent = lines[runIdx + 1].match(/^\s*/)[0].length;
+  const out = [];
+  for (let k = runIdx + 1; k < lines.length; k++) {
+    const l = lines[k];
+    if (l.trim() === "") { out.push(""); continue; }
+    if (l.match(/^\s*/)[0].length < indent) break;
+    out.push(l.slice(indent));
+  }
+  return { body: out.join("\n"), env };
+}
+
+/** What the guard step's env: must map, exactly: the two inputs and the same live-bucket
+ *  expression the workflow's other steps compare against. */
+export const LIVE_GUARD_ENV = {
+  BUCKET: "${{ inputs.bucket }}",
+  LIVE_BUCKET: "${{ secrets.R2_BUCKET || 'blocktracer' }}",
+  RENDER_OVER_LIVE: "${{ inputs.render-over-live }}",
+};
+
+const LIVE_GUARD_CASES = [
+  { name: "the live bucket WITHOUT render-over-live is REFUSED",
+    vars: { BUCKET: "blocktracer", LIVE_BUCKET: "blocktracer", RENDER_OVER_LIVE: "false" },
+    wantStatus: 1, says: /refusing: publishes into the live bucket require render-over-live\./ },
+  { name: "the live bucket WITH render-over-live proceeds",
+    vars: { BUCKET: "blocktracer", LIVE_BUCKET: "blocktracer", RENDER_OVER_LIVE: "true" },
+    wantStatus: 0 },
+  { name: "a staging bucket without render-over-live proceeds",
+    vars: { BUCKET: "blocktracer-staging", LIVE_BUCKET: "blocktracer", RENDER_OVER_LIVE: "false" },
+    wantStatus: 0 },
+  { name: "a live bucket set by the R2_BUCKET secret is the one compared",
+    vars: { BUCKET: "blocktracer-prod-x", LIVE_BUCKET: "blocktracer-prod-x", RENDER_OVER_LIVE: "false" },
+    wantStatus: 1, says: /refusing: publishes into the live bucket require render-over-live\./ },
+];
+
+/** Run the guard step's body with `vars`; nothing else on PATH is stubbed, because the step
+ *  calls nothing. */
+export function runGuard(body, vars) {
+  const dir = mkdtempSync(join(tmpdir(), "liveguard-"));
+  try {
+    const sets = Object.entries(vars).map(([k, v]) => `${k}='${String(v).replace(/'/g, "'\\''")}'`).join("\n");
+    const script = join(dir, "guard.sh");
+    writeFileSync(script, `${sets}\n${body}\n`);
+    const r = spawnSync("bash", [script], { cwd: dir, encoding: "utf8", timeout: 20_000 });
+    return { status: r.status, out: `${r.stdout}${r.stderr}` };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Every assertion about the guard over `text`; returns the failure lines. */
+export function liveGuardFindings(text) {
+  const bad = [];
+  const step = namedStep(text, LIVE_GUARD_STEP);
+  if (step.error) return [step.error];
+  if (/\$\{\{/.test(step.body)) bad.push("the guard's run: script holds a ${{ … }} expression");
+  for (const [k, v] of Object.entries(LIVE_GUARD_ENV)) {
+    if (step.env[k] !== v) bad.push(`the guard's env: maps ${k} to ${step.env[k] ?? "nothing"}, expected ${v}`);
+  }
+  // FIRST: before any step builds, stages or writes anything.
+  const names = stepNames(text);
+  if (names[0] !== LIVE_GUARD_STEP) bad.push(`the guard is step ${names.indexOf(LIVE_GUARD_STEP) + 1} of the job, not the first`);
+  for (const c of LIVE_GUARD_CASES) {
+    const got = runGuard(step.body, c.vars);
+    const problems = [];
+    if (got.status !== c.wantStatus) problems.push(`exit ${got.status}, wanted ${c.wantStatus}`);
+    if (c.says && !c.says.test(got.out)) problems.push(`output did not match ${c.says}`);
+    // No message names the bucket: a refusal is a workflow command the runner reads.
+    if (/blocktracer-prod-x/.test(got.out)) problems.push("the output names the bucket");
+    if (problems.length) bad.push(`${c.name}: ${problems.join("; ")}\n        output: ${got.out.trim().replace(/\n/g, " | ")}`);
+  }
+  return bad;
+}
+
 export function main() {
   let text;
   try { text = readFileSync(WORKFLOW, "utf8"); }
@@ -250,6 +353,19 @@ export function main() {
       console.log(`  ok    ${c.name}`);
     }
   }
+  // THE LIVE-BUCKET GUARD, and its mutant: the same workflow with the guard's condition
+  // replaced by `false`, a guard that never refuses, must be caught.
+  const guard = liveGuardFindings(text);
+  if (guard.length) { failures += guard.length; for (const g of guard) console.log(`  FAIL  live-bucket guard: ${g}`); }
+  else console.log(`  ok    the live bucket takes only a render-over-live publish (${LIVE_GUARD_CASES.length} cases; the guard is the first step)`);
+  const neutered = text.replace('if [ "$BUCKET" = "$LIVE_BUCKET" ] && [ "$RENDER_OVER_LIVE" != "true" ]; then',
+                                'if false; then');
+  if (neutered === text || liveGuardFindings(neutered).length === 0) {
+    console.log("  FAIL  MUTANT: a guard that never refuses is not caught"); failures += 1;
+  } else {
+    console.log("  ok    MUTANT: a guard that never refuses is caught");
+  }
+
   const asserted = CASES.length;
   if (asserted !== 5) { console.log(`  FAIL  this check declares 5 cases and ran ${asserted}`); failures += 1; }
   console.log(failures === 0
