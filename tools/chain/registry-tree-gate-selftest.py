@@ -20,9 +20,18 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 GATE = os.path.join(HERE, 'registry-tree-gate.py')
 FIX = os.path.join(HERE, 'fixtures', 'registry-tree-gate')
-EXPECTED = 17
+EXPECTED = 19
 
 passed = failed = 0
+
+
+# The gate's refusal of a path outside the tree, as it states it. An escape arm requires this
+# reason as well as the path, so an unrelated exit-2 failure that prints the path does not pass.
+REFUSAL_REASON = 'which is absolute or climbs with ..; not read'
+
+
+def escape_refused(code, text, path):
+    return code == 2 and repr(path) in text and REFUSAL_REASON in text
 
 
 def ok(claim, cond):
@@ -93,11 +102,24 @@ try:
 
     # Directory mode: a path the tree names outside itself is refused, by name.
     code, text = run(GATE, '--origin', os.path.join(FIX, 'escape-dotdot'))
-    ok("a txstate path that climbs with '..' is refused (exit 2), naming it",
-       code == 2 and "'../outside/txstate/e1.json'" in text)
+    ok("a txstate path that climbs with '..' is refused (exit 2), naming it and why",
+       escape_refused(code, text, '../outside/txstate/e1.json'))
     code, text = run(GATE, '--origin', os.path.join(FIX, 'escape-absolute'))
-    ok('an absolute txstate path is refused (exit 2), naming it',
-       code == 2 and "'/registry-tree-gate-fixture-absolute/txstate/e1.json'" in text)
+    ok('an absolute txstate path is refused (exit 2), naming it and why',
+       escape_refused(code, text, '/registry-tree-gate-fixture-absolute/txstate/e1.json'))
+
+    # MUTANT: the outside-path refusal replaced by an UNRELATED exit-2 failure that still
+    # prints the path. The escape arms must not accept it: they require the refusal reason.
+    target = ("                raise Refused(f'the tree names {rel!r}, which is absolute or climbs "
+              "with ..; not read')\n")
+    ok('mutation "an unrelated exit-2 names the path": its target occurs in the directory-mode read',
+       src.count(target) == 2)
+    with open(mutant, 'w', encoding='utf-8') as f:
+        f.write(src.replace(target, "                raise Unanswered(f'{rel!r}: no answer')\n", 1))
+    code, text = run(mutant, '--origin', os.path.join(FIX, 'escape-dotdot'))
+    ok('mutation "an unrelated exit-2 names the path": exit 2 naming the path, and the escape arm refuses it (red)',
+       code == 2 and "'../outside/txstate/e1.json'" in text
+       and not escape_refused(code, text, '../outside/txstate/e1.json'))
 
     # MUTANT: the outside-path check removed. The gate then reads outside/txstate/e1.json.
     target = "    return os.path.isabs(rel) or rel.startswith('/') or '..' in rel.replace('\\\\', '/').split('/')\n"
