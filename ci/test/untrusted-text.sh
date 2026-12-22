@@ -54,9 +54,12 @@
 #
 # Exit codes:
 #   0  the boundary held
-#   1  a chain-controlled byte became markup
+#   1  a finding: a chain-controlled byte became markup, an island broke its
+#      invariants, or published JSON carried the payload raw. Findings are
+#      reported before any floor, so a finding is never reported as exit 3.
 #   2  the export did not build or run
-#   3  nothing was measured
+#   3  nothing was measured (REACHED 0, the corpus pre-check, too few carrying
+#      pages), or a floor was not met (the island or the non-vacuity floor)
 
 set -uo pipefail
 
@@ -71,11 +74,10 @@ slug="hostile-gate"
 # healthy run produces (30 measured) and comfortably over zero, which is the
 # number this floor exists to refuse.
 min_carriers=20
-# The same floor for the inline JSON islands: at least one island must carry
-# the payload, or the island checks measured nothing and the run fails (exit 3).
-# How many islands a healthy run carries it in has not been measured yet; the
-# floor is 1 until an export over this corpus has been run and counted.
-min_island_carriers=1
+# The island and non-vacuity floors are chosen by the manifest the generator
+# writes beside the corpus (`<staged>.manifest.json`, see
+# tools/ci/check-untrusted-text.mjs's header): never by this script.
+manifest="${staged}.manifest.json"
 
 if [ ! -d "${corpus_src}" ]; then
 	echo "untrusted-text.sh: no capture to derive a hostile corpus from" >&2
@@ -84,7 +86,7 @@ if [ ! -d "${corpus_src}" ]; then
 fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/untrusted-text.XXXXXX")"
-cleanup() { rm -rf "${staged}" "${work}"; }
+cleanup() { rm -rf "${staged}" "${manifest}" "${work}"; }
 trap cleanup EXIT
 
 echo "== deriving the hostile corpus =="
@@ -128,7 +130,7 @@ grep -F -- "/${slug}" "${work}/export.log" || {
 echo "== asserting the boundary held =="
 node "${repo_root}/tools/ci/check-untrusted-text.mjs" \
 	"${work}/dist" --min-carriers "${min_carriers}" \
-	--min-island-carriers "${min_island_carriers}"
+	--manifest "${manifest}"
 rc=$?
 if [ "${rc}" -eq 0 ]; then
 	echo "untrusted-text.sh: PASS"

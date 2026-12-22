@@ -146,10 +146,16 @@ const looksStructural = (s) =>
 
 // `p` is the value's path with array indices written `[]`, as the pre-check's
 // list spells them.
+// Every path this run actually poisoned, for the manifest below.
+const poisonedPaths = new Set();
+
 function poison(v, key, p) {
   if (ruleRead(p)) return v;
-  if (typeof v === "string")
-    return STRUCTURAL_KEYS.has(key) || looksStructural(v) ? v : v + PAYLOAD + ISLAND_PAYLOAD;
+  if (typeof v === "string") {
+    if (STRUCTURAL_KEYS.has(key) || looksStructural(v)) return v;
+    poisonedPaths.add("snapshot.json " + p);
+    return v + PAYLOAD + ISLAND_PAYLOAD;
+  }
   if (Array.isArray(v)) return v.map((x) => poison(x, key, p + "[]"));
   if (v && typeof v === "object") {
     if (STRUCTURAL_SUBTREES.has(key)) return v;
@@ -161,6 +167,8 @@ function poison(v, key, p) {
 }
 
 fs.rmSync(dest, { recursive: true, force: true });
+// A manifest left by an earlier run must not describe this one.
+fs.rmSync(dest + ".manifest.json", { force: true });
 fs.cpSync(src, dest, { recursive: true });
 
 // ── the snapshot ───────────────────────────────────────────────────────────
@@ -225,10 +233,40 @@ if (!judged && fs.existsSync(sdir)) {
         b.files = nf;
       }
       poisonedBundles++;
+      if (b.origin) poisonedPaths.add("sources/*.json bundles[].origin");
+      if (b.files) poisonedPaths.add("sources/*.json bundles[].files");
     }
     fs.writeFileSync(p, JSON.stringify(j));
   }
 }
+
+// ── the manifest: what this run poisoned, and whether any of it reaches an island ──
+//
+// Written by this transform beside the corpus (`<dest>.manifest.json`), and read
+// by tools/ci/check-untrusted-text.mjs to choose its island floor, so the floor
+// follows what was actually poisoned rather than a flag a caller sets.
+//
+// ISLAND_REACHING is the set of corpus fields whose text reaches an inline JSON
+// island. The client's one island is the debug route's source island
+// (`debugger/source_island.encodeSourceIsland`), and the only chain-controlled
+// text in it is a source bundle's file paths and contents (its documents). Its
+// other members are built from counts, addresses and fixed sentences
+// (`demo_session`, `viewutil.unpositionedCauseNote`,
+// `instruction_listing.listingCaption`), and none of the snapshot's free-text
+// members reaches it. So a corpus whose bundles were left as captured — every
+// capture the source-display rule judges — poisons no island-reaching field.
+const ISLAND_REACHING = ["sources/*.json bundles[].files"];
+const poisoned = [...poisonedPaths].sort();
+const manifest = {
+  format: "blocktracer/hostile-corpus-manifest@1",
+  chain: slug,
+  judged,
+  payloads: { payload: PAYLOAD, island: ISLAND_PAYLOAD },
+  poisonedPaths: poisoned,
+  islandReaching: ISLAND_REACHING,
+  islandReachingPoisoned: poisoned.some((x) => ISLAND_REACHING.includes(x)),
+};
+fs.writeFileSync(dest + ".manifest.json", JSON.stringify(manifest, null, 1) + "\n");
 
 console.log(
   `hostile corpus: ${dest} (chain '${slug}', ${poisonedBundles} source bundle(s) poisoned` +
