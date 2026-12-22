@@ -617,7 +617,7 @@ const setName = (dir) => basename(String(dir).replace(/\/+$/, '')).replace(/[^A-
  * exit code, 1 by default) are recorded, never lost. Returns the record. A failure to write the
  * record itself throws (RecordDirRefused, or the fs error): the reader then sees no new record.
  */
-export async function runReverify({ chain, recordDir, load, now = () => new Date() }) {
+export async function runReverify({ chain, recordDir, load, now = () => new Date(), verifyRows = verifyStoreBodies }) {
   const rec = { format: REVERIFY_FORMAT, chain, startedAt: now().toISOString(), endedAt: null,
                 exitCode: 1, error: null, generation: null, fromBlock: null, range: null,
                 sets: { history: [], redecided: [] }, verifier: null,
@@ -636,8 +636,11 @@ export async function runReverify({ chain, recordDir, load, now = () => new Date
     // FULL, EXPLICITLY: `previous: null`, whatever the caller's gate holds. The shared verifier may
     // skip a row an earlier verified run recorded (the tick's incremental rule); this run never does.
     const { verify, readRetained, fetchBody, concurrency } = gate;
-    const { checked, failures } = await verifyStoreBodies(d.snapshot.transactions,
+    const { checked, failures, skipped = 0 } = await verifyRows(d.snapshot.transactions,
       { verify, readRetained, fetchBody, concurrency, previous: null });
+    // A full run skips NOTHING: a verifier that reports a skipped row was handed a record to
+    // trust, so the run is refused rather than recorded as covering what it did not read.
+    if (skipped !== 0) throw new ReverifyRefused(`the verifier skipped ${skipped} row(s); a full re-verify skips none`, 66);
     rec.storeBodyRows = checked;
     rec.refusalCount = failures.length;
     rec.refusals = failures.slice(0, MAX_LISTED_REFUSALS).map((f) => ({
@@ -670,8 +673,8 @@ export function reverifyLoader(rest) {
       throw new ReverifyRefused(`the unit refused its inputs before the run: ${a['refused-input']}`, 66);
     }
     // FULL: no previous run's record may excuse a row, and nothing is written but the record.
-    for (const f of ['--base', '--recheck', '--out']) {
-      if (rest.includes(f)) throw new ReverifyRefused(`${f} is not accepted: a full re-verify ignores every earlier run and writes only its record`, 2);
+    for (const f of ['--base', '--recheck', '--out', '--bodies']) {
+      if (rest.includes(f)) throw new ReverifyRefused(`${f} is not accepted: a full re-verify ignores every earlier run, reads bodies only from the producers' own copies or the store, and writes only its record`, 2);
     }
     if (!a.snapshot || !a.mirror || !a.instance) throw new ReverifyRefused('--snapshot, --mirror and --instance are required', 2);
     const concurrency = Number(a.concurrency ?? 6);

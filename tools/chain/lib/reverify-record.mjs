@@ -48,29 +48,46 @@ export const printable = (s) => String(s).replace(/[^ -~]/g, '?');
 
 /**
  * Why `p` may not be trusted as part of a record path, or null. `kind` is 'dir' or 'file'. A
- * symlink, the wrong kind, or a group/other-writable entry (unless a sticky directory, like /tmp,
- * where others cannot replace what is ours) is refused.
+ * symlink, the wrong kind, or a group/other-writable entry is refused. `stickyOk` (only ABOVE the
+ * record root) lets a sticky directory such as /tmp pass, where others cannot replace what is ours.
+ * `uid`, when given (from the record root DOWN), is the owner every entry must have: a sticky
+ * /tmp lets anyone create a directory, and only its owner says who made it.
  */
-function entryProblem(p, kind) {
+function entryProblem(p, kind, { stickyOk = false, uid = null } = {}) {
   let st;
   try { st = lstatSync(p); } catch (e) { return e.code === 'ENOENT' ? 'ENOENT' : `${p}: ${e.code ?? e.name}`; }
   if (st.isSymbolicLink()) return `${p} is a symlink`;
   if (kind === 'dir' ? !st.isDirectory() : !st.isFile()) return `${p} is not a ${kind === 'dir' ? 'directory' : 'regular file'}`;
-  const sticky = kind === 'dir' && (st.mode & 0o1000);
+  const sticky = stickyOk && kind === 'dir' && (st.mode & 0o1000);
   if ((st.mode & 0o022) && !sticky) return `${p} is group- or other-writable (mode ${(st.mode & 0o7777).toString(8)})`;
+  if (uid !== null && st.uid !== uid) return `${p} is owned by uid ${st.uid}, not ${uid}`;
   return null;
 }
 
 /**
- * Every ancestor of `dir`, itself included, is a real directory not writable by others: each is
+ * The record root is a real directory owned by `uid` and writable by nobody else (never sticky);
+ * every ancestor above it is a real directory not writable by others unless sticky. Each is
  * lstat'ed, so a symlink ANYWHERE on the path (the root, or any parent) is refused by name.
  */
-function ancestorProblem(dir) {
-  for (let p = resolve(dir); ; p = dirname(p)) {
-    const why = entryProblem(p, 'dir');
+function ancestorProblem(dir, uid) {
+  const root = resolve(dir);
+  for (let p = root; ; p = dirname(p)) {
+    const why = p === root ? entryProblem(p, 'dir', { stickyOk: false, uid }) : entryProblem(p, 'dir', { stickyOk: true });
     if (why) return why === 'ENOENT' ? `${p}: ENOENT` : why;
     if (dirname(p) === p) return null;
   }
+}
+
+/** A --record-owner value: a uid, or a user name looked up in /etc/passwd. null when unknown. */
+export function ownerUid(spec) {
+  if (/^\d{1,10}$/.test(String(spec))) return Number(spec);
+  try {
+    for (const line of readFileSync('/etc/passwd', 'utf8').split('\n')) {
+      const f = line.split(':');
+      if (f[0] === spec && /^\d+$/.test(f[2] ?? '')) return Number(f[2]);
+    }
+  } catch { /* no passwd: unknown */ }
+  return null;
 }
 
 function writeAtomic(dir, name, text) {
@@ -83,10 +100,10 @@ function writeAtomic(dir, name, text) {
   try { fsyncSync(dfd); } finally { closeSync(dfd); }
 }
 
-/** `dir` exists as a trusted directory (created 0755 when absent); refused if it is anything else. */
-function trustedDir(dir) {
-  let why = entryProblem(dir, 'dir');
-  if (why === 'ENOENT') { mkdirSync(dir, { mode: 0o755 }); chmodSync(dir, 0o755); why = entryProblem(dir, 'dir'); }
+/** `dir` exists as a trusted directory owned by `uid` (created 0755 when absent); refused otherwise. */
+function trustedDir(dir, uid) {
+  let why = entryProblem(dir, 'dir', { uid });
+  if (why === 'ENOENT') { mkdirSync(dir, { mode: 0o755 }); chmodSync(dir, 0o755); why = entryProblem(dir, 'dir', { uid }); }
   if (why) throw new RecordPathRefused(why);
 }
 
@@ -97,13 +114,13 @@ const datedName = (iso) => `${iso.replace(/:/g, '-')}.json`;
  * Write `record` as <dir>/<chain>/runs/<endedAt>.json, then as <dir>/<chain>/last.json, each
  * atomically. Every directory on the path is checked BEFORE anything is created under it.
  */
-export function writeReverifyRecord(dir, record) {
+export function writeReverifyRecord(dir, record, { uid = process.getuid() } = {}) {
   if (!isChainName(record.chain)) throw new RecordPathRefused(`chain name ${JSON.stringify(record.chain)} is not [a-z0-9-]`);
-  const why = ancestorProblem(dir);
+  const why = ancestorProblem(dir, uid);
   if (why) throw new RecordPathRefused(why);
   const chainDir = join(dir, record.chain);
-  trustedDir(chainDir);
-  trustedDir(join(chainDir, 'runs'));
+  trustedDir(chainDir, uid);
+  trustedDir(join(chainDir, 'runs'), uid);
   const text = JSON.stringify(record, null, 1) + '\n';
   writeAtomic(join(chainDir, 'runs'), datedName(record.endedAt), text);
   writeAtomic(chainDir, 'last.json', text);
@@ -165,16 +182,16 @@ const sameMultiset = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify(
  * GREEN iff no flag. `expect`, when given, is what the run must have covered:
  * { fromBlock, history: [name], redecided: [name], minRows } — the sets compared EXACTLY.
  */
-export function judgeRecord(dir, chain, { now = Date.now(), maxAgeHours = DEFAULT_MAX_AGE_HOURS, expect = null } = {}) {
+export function judgeRecord(dir, chain, { now = Date.now(), maxAgeHours = DEFAULT_MAX_AGE_HOURS, expect = null, uid = process.getuid() } = {}) {
   const out = { chain, green: false, flags: [], record: null, detail: [] };
   const flag = (f, d) => { out.flags.push(f); if (d) out.detail.push(d); };
   if (!isChainName(chain)) { flag('MALFORMED', 'the chain name is not [a-z0-9-]'); return out; }
-  const anc = ancestorProblem(dir);
+  const anc = ancestorProblem(dir, uid);
   if (anc) { flag('UNREADABLE', anc); return out; }
   const chainDir = join(dir, chain);
   const f = join(chainDir, 'last.json');
   for (const [p, kind] of [[chainDir, 'dir'], [f, 'file']]) {
-    const why = entryProblem(p, kind);
+    const why = entryProblem(p, kind, { uid });
     if (why === 'ENOENT') { flag('MISSING', `${p}: ENOENT`); return out; }
     if (why) { flag('UNREADABLE', why); return out; }
   }

@@ -26,6 +26,8 @@ import { computeDelta, runReverify, reverifyLoader } from './site-publish.mjs';
 import * as bodyRecheck from './lib/body-recheck.mjs';
 import { REVERIFY_FORMAT, RecordPathRefused, writeReverifyRecord } from './lib/reverify-record.mjs';
 import { STATED_FACTS_FORMAT } from './lib/snapshot-format.mjs';
+import { sealRedecidedSet, REDECIDED_FORMAT } from './lib/redecided-set.mjs';
+import { userInfo } from 'node:os';
 
 const { retainedBodyReader, verifyStoreBodies } = bodyRecheck;
 const here = dirname(fileURLToPath(import.meta.url));
@@ -56,7 +58,7 @@ const traced = (n, tx, extra) => ({ txHash: tx, blockNumber: n, txIndexInBlock: 
   container: `ct/${tx}.ct`, containerBytes: 4, effects: { matched: 3, mismatched: 0 },
   recording: { steps: 9 }, recordedBy: 'abc', ...extra });
 
-const NODE = h(11), S1 = h(12), S2 = h(13), H1 = h(9);
+const NODE = h(11), S1 = h(12), S2 = h(13), H1 = h(9), RR = h(17);
 const follower = {
   format: STATED_FACTS_FORMAT, provenance: prov, captures: [],
   blocks: [10, 11, 12].map(block),
@@ -72,7 +74,7 @@ for (const tx of [NODE, S1, S2]) {
 const d = () => computeDelta({ follower, mirrorDir: mirror, instance: 'aztec-testnet' });
 
 // The stub verifier admits exactly GOOD[txHash].
-const GOOD = { [S1]: Buffer.from('body-1'), [S2]: Buffer.from('body-2'), [H1]: Buffer.from('body-h') };
+const GOOD = { [S1]: Buffer.from('body-1'), [S2]: Buffer.from('body-2'), [H1]: Buffer.from('body-h'), [RR]: Buffer.from('body-rr') };
 const verify = async (tx, bytes) => {
   if (!GOOD[tx] || Buffer.compare(Buffer.from(bytes), GOOD[tx]) !== 0) {
     throw Object.assign(new Error('refused'), { outcome: 'hash-recomputation-failed' });
@@ -311,6 +313,62 @@ test('the record path: no symlink and nothing group/other-writable anywhere on i
   chmodSync(dir, 0o755);
   r = reportAt(dir, NOW, ...T);
   ck('CONTROL: the same record with its modes restored is GREEN', r.status === 0);
+  // N1: a sticky directory is tolerated only ABOVE the record root, and from the root down every
+  // entry must be the record owner's.
+  chmodSync(dir, 0o1777);
+  r = reportAt(dir, NOW, ...T);
+  ck('a STICKY world-writable record root (a planted /tmp-style root): INCIDENT UNREADABLE', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout));
+  threw = null;
+  try { await greenAt(dir); } catch (e) { threw = e; }
+  ck('the writer refuses a sticky record root', threw instanceof RecordPathRefused);
+  chmodSync(dir, 0o755);
+  const stickyParent = newDir('sticky');
+  chmodSync(stickyParent, 0o1777);
+  const under = join(stickyParent, 'records');
+  mkdirSync(under); chmodSync(under, 0o755);
+  await greenAt(under);
+  ck('CONTROL: a sticky directory ABOVE an owned, non-writable record root is accepted (GREEN)', reportAt(under, NOW, ...T).status === 0);
+  r = reportAt(dir, NOW, ...T, '--record-owner', String(process.getuid() + 1));
+  ck('a record root owned by another uid than --record-owner: INCIDENT UNREADABLE', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /owned by uid/.test(r.stdout));
+  ck('CONTROL: --record-owner as this uid: GREEN', reportAt(dir, NOW, ...T, '--record-owner', String(process.getuid())).status === 0);
+  ck('CONTROL: --record-owner as this user NAME: GREEN', reportAt(dir, NOW, ...T, '--record-owner', userInfo().username).status === 0);
+}
+
+test('a full run refuses a verifier that SKIPPED a row, and records it');
+{
+  const rec = await runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0), load: ld({ verify, fetchBody: store(GOOD, []) }),
+    verifyRows: async () => ({ checked: 2, skipped: 1, failures: [] }) });
+  ck('skipped 1: a failed run (exit 66), never green', rec.exitCode === 66 && rec.error === 'ReverifyRefused');
+}
+
+test('a REAL sealed re-decided set through the real loader; and the start block is the one given');
+{
+  const follower2 = { ...follower, blocks: [10, 11, 12, 13].map(block), transactions: [...follower.transactions,
+    { txHash: RR, blockNumber: 13, txIndexInBlock: 0, revertCode: 0, outcome: 'refused', refusalReason: 'runtime-refused',
+      reason: 'Error', refusal: 'Error', detail: 'Error: x', recordedBy: '238a3a5b' }] };
+  const snap2 = newDir('snap2');
+  writeFileSync(join(snap2, 'snapshot.json'), JSON.stringify(follower2));
+  const setDir = join(newDir('sets'), 'redecided-13-13');
+  mkdirSync(join(setDir, 'ct'), { recursive: true });
+  writeFileSync(join(setDir, 'ct', `${RR}.ct`), `SET-${RR}`);
+  writeFileSync(join(setDir, 'snapshot.json'), JSON.stringify({ format: REDECIDED_FORMAT, chain: 'aztec-testnet', provenance: prov,
+    runtimeCommit: 'abd5aade', transactions: [traced(13, RR, { bodySource: 'store', recordedBy: 'abd5aade', redecided: { from: 'runtime-refused' } })] }));
+  sealRedecidedSet(setDir);
+  const fetched = [];
+  const load0 = reverifyLoader(['--snapshot', snap2, '--mirror', mirror, '--instance', 'aztec-testnet', '--from-block', '10', '--redecided', setDir]);
+  const dir = newDir('rec');
+  const rec = await runReverify({ chain: 'aztec-testnet', recordDir: dir, now: at(T0),
+    load: async () => { const x = await load0(); return { ...x, gate: { ...x.gate, verify, fetchBody: store(GOOD, fetched) } }; } });
+  ck('the set\'s row is verified with the follower\'s: exit 0, 3 store-body rows, the set named, its body fetched',
+     rec.exitCode === 0 && rec.storeBodyRows === 3 && rec.sets.redecided.join() === 'redecided-13-13' && fetched.includes(RR));
+  ck('CONTROL: the reporter expecting exactly that re-decided set: GREEN',
+     reportAt(dir, NOW, ...T, '--expect-from-block', '10', '--expect-redecided', 'redecided-13-13').status === 0);
+  const r = reportAt(dir, NOW, ...T, '--expect-from-block', '10');
+  ck('the tick publishing NO re-decided set while the run covered one: INCIDENT COVERAGE', r.status === 1 && /INCIDENT COVERAGE/.test(r.stdout));
+  const load1 = reverifyLoader(['--snapshot', snap2, '--mirror', mirror, '--instance', 'aztec-testnet', '--from-block', '11']);
+  const r11 = await runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0),
+    load: async () => { const x = await load1(); return { ...x, gate: { ...x.gate, verify, fetchBody: store(GOOD, []) } }; } });
+  ck('the real loader records the start block it was GIVEN (11), not a constant', r11.fromBlock === 11);
 }
 
 test('nothing a record or a path holds reaches the terminal as a control character');
@@ -385,6 +443,10 @@ test('the CLI: a full run refuses --base, and records the refusal');
   ck('--refused-input (the unit script stopped before the run) is RECORDED as a failed run (exit 66)',
      c.status === 66 && lastOf(dir).exitCode === 66 && reportCli(dir, ...T).status === 1);
   dir = newDir('rec');
+  c = cli(...T, '--record', dir, ...inputs, '--bodies', join(tmp, 'extra-bodies'));
+  ck('--bodies is refused (exit 2) and recorded: no extra body directory can stand in for the store',
+     c.status === 2 && c.stderr.includes('--bodies is not accepted') && lastOf(dir).exitCode === 2);
+  dir = newDir('rec');
   c = cli('--chain', '../x', '--record', dir, ...inputs);
   ck('a chain name that is not [a-z0-9-] is refused (exit 2) and nothing is written', c.status === 2 && !existsSync(join(dir, '..', 'x')));
 }
@@ -405,7 +467,17 @@ const MUTANTS = [
   ['a refused run exits 0',
    'site-publish.mjs', '    rec.exitCode = failures.length ? 65 : checked === 0 ? 66 : 0;', '    rec.exitCode = checked === 0 ? 66 : 0;'],
   ['the full run honours --base',
-   'site-publish.mjs', "    for (const f of ['--base', '--recheck', '--out']) {", "    for (const f of ['--recheck', '--out']) {"],
+   'site-publish.mjs', "    for (const f of ['--base', '--recheck', '--out', '--bodies']) {", "    for (const f of ['--recheck', '--out', '--bodies']) {"],
+  ['the full run accepts --bodies',
+   'site-publish.mjs', "    for (const f of ['--base', '--recheck', '--out', '--bodies']) {", "    for (const f of ['--base', '--recheck', '--out']) {"],
+  ['a sticky record root is accepted (N1)',
+   'lib/reverify-record.mjs', "p === root ? entryProblem(p, 'dir', { stickyOk: false, uid })", "p === root ? entryProblem(p, 'dir', { stickyOk: true, uid })"],
+  ['no owner check from the record root down (N1)',
+   'lib/reverify-record.mjs', '  if (uid !== null && st.uid !== uid) return', '  if (false) return'],
+  ['a verifier that skipped rows is accepted',
+   'site-publish.mjs', '    if (skipped !== 0) throw', '    if (false) throw'],
+  ['the start block is a constant (N3)',
+   'site-publish.mjs', "return { ...inputs, fromBlock: Number(a['from-block'] ?? 0),", 'return { ...inputs, fromBlock: 10,'],
   ['the record is written in place, not by rename',
    'lib/reverify-record.mjs', '  renameSync(tmp, join(dir, name));\n',
    "  writeSync(openSync(join(dir, name), 'w'), readFileSync(tmp)); renameSync(tmp, `${tmp}.gone`);\n"],
@@ -463,7 +535,7 @@ if (!IN_MUTANT) {
 
 rmSync(tmp, { recursive: true, force: true });
 // Behaviour arms; plus one per source mutation, the previous:null mutant only where it can bite.
-const BASE_ARMS = 57;
+const BASE_ARMS = 69;
 const EXPECTED = BASE_ARMS + (IN_MUTANT ? 0 : MUTANTS.length);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
