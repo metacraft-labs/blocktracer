@@ -188,9 +188,11 @@ ESCAPED_TEXT="<p>Foo&lt;btprobe&gt;</p>"
 LS="$(printf '\342\200\250')"
 PS="$(printf '\342\200\251')"
 
-expect_m "a missing manifest is refused, never a weaker floor" 3 "manifest" missing \
+expect_m "a missing manifest is refused, never a weaker floor" 3 \
+	"is missing, unreadable or not a blocktracer/hostile-corpus-manifest@1" missing \
 	"${SHELL_HEAD}${ESCAPED_TEXT}${ISLAND_CLEAN}${SHELL_TAIL}"
-expect_m "an unreadable manifest is refused" 3 "manifest" "not json" \
+expect_m "an unreadable manifest is refused" 3 \
+	"is missing, unreadable or not a blocktracer/hostile-corpus-manifest@1" "not json" \
 	"${SHELL_HEAD}${ESCAPED_TEXT}${ISLAND_CLEAN}${SHELL_TAIL}"
 expect_m "REACHED: nothing poisoned in the output is refused by name" 3 "NOTHING REACHED" \
 	"$(mf false)" ""
@@ -257,7 +259,8 @@ cap() { # <recorder id> <reason>
 }
 
 precheck_case "a corpus that poisoned the recorder id is refused, naming the path" 1 \
-	"provenance.recorder" "$(cap test-recorder r)" "$(cap 'test-recorder<btprobe>' r)"
+	"snapshot.json provenance.recorder differs from the capture (read by S5-SOURCE-RECORDER-KNOWN" \
+	"$(cap test-recorder r)" "$(cap 'test-recorder<btprobe>' r)"
 precheck_case "a corpus that poisoned only free text passes" 0 "" \
 	"$(cap test-recorder r)" "$(cap test-recorder 'r<btprobe>')"
 precheck_case "two empty snapshots compare nothing and are refused" 1 \
