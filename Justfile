@@ -2250,15 +2250,18 @@ aptos-yield-windows *ARGS:
 # Publish a generated tree into a local object-store directory (M8 delta publisher).
 # Idempotent + resumable: re-run to upload only new objects and flip current.json.
 # SIGTERM releases the publisher's held lease (Publishing-And-Caching §2.5),
-# against a stand-in `aws` that blocks mid-publish, with SIGKILL as the negative
-# control. Builds the CLI and a demo tree into a temp dir.
+# against a stand-in `aws` that names the moment the lease is held and blocks
+# after it, with SIGKILL as the negative control. `--mutants` also builds two
+# publisher variants and checks that each check bites on its own line (no
+# SIGTERM handler; a store that never grants the lease; a lease put without
+# `--if-none-match`). Builds the CLI and a demo tree into a temp dir.
 test-publish-sigterm:
     #!/usr/bin/env bash
     set -euo pipefail
     w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
     nim c --hints:off --warnings:off -o:"$w/blocktracer-publish" src/blocktracer_publish.nim
     nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
-    tests/publish-sigterm-selftest.sh "$w/blocktracer-publish" "$w/tree"
+    tests/publish-sigterm-selftest.sh --mutants "$w/blocktracer-publish" "$w/tree"
 
 # Behind the container scan of the tree over the store (`tools/chain/scanned-publish.mjs`,
 # SEC-962): the publisher switches no chain without that scan's passing verdict.
