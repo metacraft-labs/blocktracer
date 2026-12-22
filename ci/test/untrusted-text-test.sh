@@ -65,37 +65,65 @@ expect() {
 	fi
 }
 
+# expect_named <name> <expected-rc> <must-name> <page-body> [extra checker args...]
+# `expect`, and the checker's output must also contain <must-name>: the finding
+# or refusal it prints for this case. A case that is rejected for some other
+# reason — or whose detector is gone while another one still fires — fails.
+expect_named() {
+	local name="$1" want="$2" must="$3" body="$4"
+	shift 4
+	local dir="${work}/ncase-${pass}-${fail}-$RANDOM"
+	mkdir -p "${dir}"
+	printf '%s' "${body}" >"${dir}/index.html"
+	local out
+	out="$(node "${checker}" "${dir}" --quiet "$@" 2>&1)"
+	local rc=$?
+	if [ "${rc}" -eq "${want}" ] && printf '%s' "${out}" | grep -qF -- "${must}"; then
+		report_pass "${name} (rc=${rc}, names '${must}')"
+	else
+		report_fail "${name}: expected rc=${want} naming '${must}', got rc=${rc}" "${out}"
+	fi
+}
+
 SHELL_HEAD='<!doctype html><html><head><title>t</title></head><body>'
 SHELL_TAIL='</body></html>'
 
 echo "== the five breakouts, each of which must be rejected =="
 
-expect "an injected element" 1 \
+expect_named "an injected element" 1 \
+	"INJECTED ELEMENT <btprobe>" \
 	"${SHELL_HEAD}<p>name: <btprobe>x</btprobe></p>${SHELL_TAIL}"
 
-expect "an injected attribute" 1 \
+expect_named "an injected attribute" 1 \
+	"INJECTED ATTRIBUTE btprobe on <span>" \
 	"${SHELL_HEAD}<span title=\"name\" btprobe=\"1\">x</span>${SHELL_TAIL}"
 
-expect "a javascript: URL" 1 \
+expect_named "a javascript: URL" 1 \
+	"DANGEROUS URL SCHEME in href" \
 	"${SHELL_HEAD}<a href=\"javascript:btprobe()\">open</a>${SHELL_TAIL}"
 
-expect "an event-handler attribute" 1 \
+expect_named "an event-handler attribute" 1 \
+	"EVENT HANDLER onclick on <div>" \
 	"${SHELL_HEAD}<div onclick=\"btprobe()\">x</div>${SHELL_TAIL}"
 
-expect "a breakout from the JSON island" 1 \
+expect_named "a breakout from the JSON island" 1 \
+	"INLINE JSON ISLAND IS NOT ONE JSON VALUE" \
 	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"</script><btprobe>\"}</script>${SHELL_TAIL}"
 
 # The island cases carry no `<btprobe>` element after the break, so only the
 # island detector can catch them: one is closed early by a `</script>` inside a
 # string (what remains is not one JSON value), one contains `<!--`, and one is
 # closed early on a page that does not carry the needle at all.
-expect "an island closed early by </script> in a string" 1 \
+expect_named "an island closed early by </script> in a string" 1 \
+	"INLINE JSON ISLAND IS NOT ONE JSON VALUE" \
 	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"btprobe</script>\"}</script>${SHELL_TAIL}"
 
-expect "an island containing <!--" 1 \
+expect_named "an island containing <!--" 1 \
+	"INLINE JSON ISLAND CONTAINS <!--" \
 	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"btprobe<!--<script>\"}</script>${SHELL_TAIL}"
 
-expect "an island closed early on a page without the needle" 1 \
+expect_named "an island closed early on a page without the needle" 1 \
+	"INLINE JSON ISLAND IS NOT ONE JSON VALUE" \
 	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"</script>\"}</script>${SHELL_TAIL}"
 
 echo "== the controls, which must NOT be rejected =="
@@ -119,7 +147,8 @@ expect "a payload inside a JSON island with every breakout escaped" 0 \
 
 echo "== the vacuity floor: a clean site must not pass as if it were measured =="
 
-expect "a site the payload never reached, with a floor" 3 \
+expect_named "a site the payload never reached, with a floor" 3 \
+	"NOTHING MEASURED — 0 page(s) carry the payload" \
 	"${SHELL_HEAD}<p>nothing hostile here</p>${SHELL_TAIL}" --min-carriers 1
 
 expect "…and the same site with no floor is simply clean" 0 \
@@ -157,6 +186,7 @@ ISLAND_CLEAN="<script type=\"application/json\" id=\"i\">{\"p\":1}</script>"
 ISLAND_CARRIES="<script type=\"application/json\" id=\"i\">{\"p\":\"\\u003cbtprobe\\u003e\"}</script>"
 ESCAPED_TEXT="<p>Foo&lt;btprobe&gt;</p>"
 LS="$(printf '\342\200\250')"
+PS="$(printf '\342\200\251')"
 
 expect_m "a missing manifest is refused, never a weaker floor" 3 "manifest" missing \
 	"${SHELL_HEAD}${ESCAPED_TEXT}${ISLAND_CLEAN}${SHELL_TAIL}"
@@ -172,8 +202,12 @@ expect_m "no island-reaching field poisoned, and no island at all" 3 "island flo
 	"$(mf false)" "${SHELL_HEAD}${ESCAPED_TEXT}${SHELL_TAIL}"
 expect_m "…and one clean island meets the floor" 0 "" \
 	"$(mf false)" "${SHELL_HEAD}${ESCAPED_TEXT}${ISLAND_CLEAN}${SHELL_TAIL}"
-expect_m "an island holding a raw U+2028 is rejected" 1 "U+2028" \
+expect_m "an island holding a raw U+2028 is rejected" 1 \
+	"INLINE JSON ISLAND CONTAINS A RAW U+2028" \
 	"$(mf false)" "${SHELL_HEAD}${ESCAPED_TEXT}<script type=\"application/json\" id=\"i\">{\"p\":\"a${LS}b\"}</script>${SHELL_TAIL}"
+expect_m "an island holding a raw U+2029 is rejected" 1 \
+	"INLINE JSON ISLAND CONTAINS A RAW U+2029" \
+	"$(mf false)" "${SHELL_HEAD}${ESCAPED_TEXT}<script type=\"application/json\" id=\"i\">{\"p\":\"a${PS}b\"}</script>${SHELL_TAIL}"
 expect_m "a raw payload is a finding (exit 1), never 'nothing measured'" 1 "INJECTED ELEMENT" \
 	"$(mf false)" "${SHELL_HEAD}<p>x<btprobe>y</btprobe></p>${ISLAND_CLEAN}${SHELL_TAIL}"
 expect_m "non-vacuity: reached, but escaped 0 times and raw 0 times" 3 "non-vacuity floor" \
