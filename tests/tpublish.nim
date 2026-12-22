@@ -1105,7 +1105,10 @@ suite "§2.5 — a writer may recover only its OWN, provably dead lease":
   # Under `ProcSubset=pid` the boot id file cannot be read, while the writer id
   # the unit built still carries a real boot id. The boot is then unknown, and
   # a LIVE lease held by a concurrent publisher of the unit is kept and named.
-  proc unreadableBootKeepsLiveLease(path: string) =
+  # A template, not a proc: its checks must expand inside the calling test, so
+  # that a failing one marks THAT case failed. From a proc, a failed check only
+  # sets the exit code and the case still reports OK.
+  template unreadableBootKeepsLiveLease(path: string) =
     let boot = currentBootId(path)
     check boot.isNone                                  # UNKNOWN, not ""
     let store = newLocalObjectStore(tmp("restricted-proc-store"))
