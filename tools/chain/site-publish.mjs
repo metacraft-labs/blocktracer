@@ -35,6 +35,7 @@
 //   node tools/chain/site-publish.mjs reverify --chain CHAIN --record DIR --snapshot SNAPDIR
 //        --mirror DIR --instance I --runtime DIR [--history HISTDIR]... [--redecided SETDIR]...
 //        [--bodies DIR]... [--store-base URL] [--from-block N] [--slug S] [--concurrency N]
+//   node tools/chain/site-publish.mjs reverify --chain CHAIN --record DIR --refused-input WHY
 //
 // `delta` writes OUT/snap/{snapshot.json, ct/, sources/} — a snapshot `blocktracer-chain-
 // ingest` reads — and OUT/manifest.json, which says what is new relative to --base (the
@@ -723,10 +724,15 @@ export async function main(argv) {
     if (!isChainName(a.chain) || typeof a.record !== 'string') {
       console.error('usage: reverify --chain CHAIN --record DIR --snapshot DIR --mirror DIR --instance I '
         + '--runtime DIR [--history DIR]... [--redecided DIR]... [--bodies DIR]... [--store-base URL] '
-        + '[--from-block N] [--slug S] [--concurrency N]');
+        + '[--from-block N] [--slug S] [--concurrency N] | reverify --chain CHAIN --record DIR --refused-input WHY');
       return 2;
     }
     const rec = await runReverify({ chain: a.chain, recordDir: a.record, load: async () => {
+      // The unit's script stopped before it could start the run (an unsafe input path, a missing
+      // file): recorded as a failed run, so it is never only a record that did not appear.
+      if (typeof a['refused-input'] === 'string') {
+        throw new ReverifyRefused(`the unit refused its inputs before the run: ${a['refused-input']}`, 66);
+      }
       // FULL: no previous run's record may excuse a row, and nothing is written but the record.
       for (const f of ['--base', '--recheck', '--out']) {
         if (rest.includes(f)) throw new ReverifyRefused(`${f} is not accepted: a full re-verify ignores every earlier run and writes only its record`, 2);

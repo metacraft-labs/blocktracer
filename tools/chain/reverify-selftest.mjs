@@ -225,6 +225,10 @@ test('the CLI: a full run refuses --base, and records the refusal');
   ck('with no --runtime the run fails (exit 2) and is recorded, never green',
      c.status === 2 && lastOf(dir).exitCode === 2 && reportCli(dir, '--chain', 'aztec-testnet').status === 1);
   dir = newDir('rec');
+  c = cli('--chain', 'aztec-testnet', '--record', dir, '--refused-input', 'unsafe input path');
+  ck('--refused-input (the unit script stopped before the run) is RECORDED as a failed run (exit 66)',
+     c.status === 66 && lastOf(dir).exitCode === 66 && reportCli(dir, '--chain', 'aztec-testnet').status === 1);
+  dir = newDir('rec');
   c = cli('--chain', '../x', '--record', dir, ...inputs);
   ck('a chain name that is not [a-z0-9-] is refused (exit 2) and nothing is written', c.status === 2 && !existsSync(join(dir, '..', 'x')));
 }
@@ -278,7 +282,7 @@ if (!IN_MUTANT) {
 }
 
 rmSync(tmp, { recursive: true, force: true });
-const BASE_ARMS = 41;
+const BASE_ARMS = 42;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

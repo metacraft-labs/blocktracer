@@ -1442,7 +1442,7 @@ jobs:
         run: node tools/chain/site-publish-selftest.mjs
 
       - name: Does the daily full store-body re-verify record every outcome, and does its read-back fail on each incident?
-        # 41 arms, host-independent: a stub verifier over a computed delta, the reporter run as a CLI.
+        # 42 arms, host-independent: a stub verifier over a computed delta, the reporter run as a CLI.
         #
         # Chain-Data-Ingestion §6.2 ③b: the full run refuses --base and re-reads every store body;
         # it writes <dir>/<chain>/last.json (and a dated copy) atomically, mode 0644, on EVERY
