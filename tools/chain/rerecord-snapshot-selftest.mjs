@@ -52,11 +52,83 @@ function container(version, { profile = null, size = 4096 } = {}) {
   return b;
 }
 
+// THE LAST CHILD RUN, so a failed expectation can say WHY. An arm that checks a child's exit
+// code or output and fails used to print only `[FAILED] <claim>`, and on a runner that is all
+// there was to read: the child's own refusal, which names the cause, went nowhere.
+let lastChild = null;
+let lastChildShown = null;
+
 function run(args, env = {}) {
   return new Promise((res) => {
     execFile(process.execPath, [TOOL, ...args], { env: { ...process.env, ...env } },
-      (err, stdout, stderr) => res({ code: err?.code ?? 0, stdout, stderr }));
+      (err, stdout, stderr) => {
+        // A child killed by a signal has `err.code === null` and `err.signal` set; it did NOT
+        // exit 0. A spawn failure has a string `err.code` (ENOENT, ERR_CHILD_PROCESS_STDIO_MAXBUFFER).
+        const r = {
+          code: err ? (typeof err.code === 'number' ? err.code : null) : 0,
+          signal: err?.signal ?? null,
+          error: err && typeof err.code !== 'number' && !err.signal ? String(err.code ?? err.message) : null,
+          stdout, stderr,
+        };
+        lastChild = r;
+        res(r);
+      });
   });
+}
+
+// WHAT A CHILD'S OUTPUT MAY NOT PUT ON THE TERMINAL AS IT IS, by the display rule: C0 and C1
+// controls (a newline stays a line break), the bidirectional controls (U+202A-202E,
+// U+2066-2069, U+200E/F, U+061C), the zero-width characters (U+200B-200D, U+2060, U+FEFF),
+// the line and paragraph separators (U+2028/9) and the TAG block (U+E0000-E007F). Each is
+// shown as an escape, so a reader sees that it was there and nothing reorders or hides text.
+const UNSAFE_TO_SHOW = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
+
+/** The display rule above, checked before any arm runs: one of each class is escaped, and a
+ *  printable non-ASCII letter is not. Returns the problems (empty when it holds). Not an arm:
+ *  it guards the diagnostics, so the declared count is unchanged. */
+export function displayEscapeProblems() {
+  const must = [0x00, 0x1b, 0x7f, 0x80, 0x9f, 0x09, 0x0d, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e,
+    0x2066, 0x2067, 0x2068, 0x2069, 0x200e, 0x200f, 0x061c, 0x200b, 0x200c, 0x200d, 0x2060,
+    0xfeff, 0x2028, 0x2029, 0xe0000, 0xe0041, 0xe007f];
+  const problems = [];
+  for (const cp of must) {
+    const out = boundedTail(`a${String.fromCodePoint(cp)}b`, { indent: '' });
+    if ([...out].some((c) => c.codePointAt(0) === cp)) {
+      problems.push(`U+${cp.toString(16).toUpperCase().padStart(4, '0')} is printed as it is`);
+    }
+  }
+  const letter = String.fromCodePoint(0xe9);
+  if (boundedTail(`caf${letter}`, { indent: '' }) !== `caf${letter}`) {
+    problems.push('CONTROL: a printable non-ASCII letter (U+00E9) was escaped too');
+  }
+  return problems;
+}
+
+/** `text` made safe to print: what `UNSAFE_TO_SHOW` names escaped (a newline stays a line break),
+ *  cut to its last `max` characters and `lines` lines, each indented. */
+export function boundedTail(text, { max = 4000, lines = 40, indent = '        ' } = {}) {
+  const t = String(text ?? '');
+  let tail = t.length > max ? t.slice(-max) : t;
+  let ls = tail.split('\n');
+  if (ls.length && ls[ls.length - 1] === '') ls.pop();
+  const cutLines = ls.length > lines;
+  if (cutLines) ls = ls.slice(-lines);
+  const esc = (l) => l.replace(UNSAFE_TO_SHOW, (c) => {
+    const cp = c.codePointAt(0);
+    return cp <= 0xff ? `\\x${cp.toString(16).padStart(2, '0')}`
+      : `\\u{${cp.toString(16).padStart(4, '0')}}`;
+  });
+  const head = t.length > max || cutLines ? `${indent}... (${t.length} chars in all; the last shown)\n` : '';
+  return ls.length === 0 ? `${indent}(empty)` : head + ls.map((l) => indent + esc(l)).join('\n');
+}
+
+/** What the child run `r` did, for a failed expectation about it. */
+export function describeChild(r) {
+  if (!r) return '      (no child run precedes this check)';
+  const how = r.signal ? `killed by signal ${r.signal}` : r.error ? `did not run: ${r.error}` : `exit code ${r.code}`;
+  return `      the child run before this check: ${how}\n`
+    + `      its stderr:\n${boundedTail(r.stderr)}\n`
+    + `      its stdout (tail):\n${boundedTail(r.stdout, { max: 2000, lines: 20 })}`;
 }
 
 /** A snapshot dir with one traced transaction and one untraced one. */
@@ -113,19 +185,28 @@ async function stubDriver(dir, behaviour, { version = 6, profile = 1, size = 204
     },
     roots: {}, rootsAnyAgree: true, skipped: [],
   });
-  const hdr = [...container(version, { profile, size: 17 })].slice(0, 17)
-    .map((b) => `\\x${b.toString(16).padStart(2, '0')}`).join('');
+  // THE BYTES ARE WRITTEN HERE, BY NODE, and the stub only copies them. The stub used to
+  // `printf '\xc0\xde...'` its header, and `\x` is not a POSIX printf escape: bash honours it,
+  // dash (the /bin/sh of a Debian or Ubuntu runner) does not, so there the stub wrote other
+  // bytes, the tool refused them as no CTFS container, and the base case failed.
+  // A file the stub `cat`s holds no escape for any shell to read differently.
+  const bytesFile = `${stub}.bytes`;
+  if (behaviour !== 'nothing') await writeFile(bytesFile, container(version, { profile, size }));
+  const sq = (t) => `'${String(t).replace(/'/g, `'\\''`)}'`;
   const writeIt = behaviour === 'nothing' ? '' :
-    // `printf` the 17-byte header then pad with A's to `size`.
     `ct=""\nwhile [ "$#" -gt 0 ]; do\n  [ "$1" = "--ct" ] && ct="$2"\n  shift\ndone\n`
-    + `printf '${hdr}' > "$ct"\n`
-    + `i=17\nwhile [ "$i" -lt ${size} ]; do printf 'A' >> "$ct"; i=$((i+1)); done\n`;
+    + `cat ${sq(bytesFile)} > "$ct"\n`;
   await writeFile(stub, `#!/bin/sh\n${writeIt}cat <<'JSON'\n${payload}\nJSON\nexit 0\n`);
   await chmod(stub, 0o755);
   return stub;
 }
 
 export async function selftest() {
+  const shown = displayEscapeProblems();
+  if (shown.length) {
+    console.error(`rerecord-snapshot-selftest: the child-output display rule does not hold: ${shown.join('; ')}`);
+    return 1;
+  }
   // EVERY SCRATCH DIRECTORY THIS SUITE MAKES IS REMOVED, by the exact path it was given, in the
   // `finally` below — so an arm that throws leaves nothing in the OS temp directory either. The
   // tool's own staging directory is not one of these: the one path that keeps it (`--dry-run`)
@@ -139,7 +220,13 @@ export async function selftest() {
   let pass = 0, fail = 0;
   const ck = (claim, ok) => {
     if (ok) { pass++; console.log(`  [OK]     ${claim}`); }
-    else { fail++; console.log(`  [FAILED] ${claim}`); }
+    else {
+      fail++;
+      console.log(`  [FAILED] ${claim}`);
+      // Once per child run: the following failures about the same run point back to it.
+      if (lastChild !== lastChildShown) { console.log(describeChild(lastChild)); lastChildShown = lastChild; }
+      else if (lastChild) console.log('      (the same child run as the failure above)');
+    }
   };
 
   const common = async (d, stub, extra = [], env = {}) => run([
