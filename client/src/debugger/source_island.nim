@@ -50,6 +50,7 @@
 ## position in the page for the client to have to ignore.
 
 import std/[json, strutils]
+import blocktracer/contract/entrypage
 import ./session_view
 import ./source_document
 
@@ -81,16 +82,16 @@ func documentText*(d: SourceDocument): string =
   parts.join("\n")
 
 proc encodeSourceIsland*(p: EditorPane): string =
-  ## The island's JSON.
+  ## The island's JSON, written through `contract/entrypage.escapeIsland`.
   ##
-  ## `<` is escaped to `<` on the way out. The island is served inside a
-  ## `<script type="application/json">`, whose content model is raw text with
-  ## exactly one terminator — a literal `</script` anywhere in a source file
-  ## would end the element early and spill the rest of the trace's source into
-  ## the document as markup. Escaping every `<` is the blunt form of that fix
-  ## and costs nothing here: it is still valid JSON, `JSON.parse` and Nim's
-  ## `parseJson` both unescape it, and source code that contains no `<` pays
-  ## nothing at all.
+  ## The island is served inside a `<script type="application/json">`, whose
+  ## content model is raw text with exactly one terminator — a literal `</script`
+  ## anywhere in a source file would end the element early and spill the rest of
+  ## the trace's source into the document as markup. `escapeIsland` writes no `<`
+  ## at all, and also escapes `>`, `&`, `@`, the controls and the invisible and
+  ## bidirectional formatting characters. The result is still valid JSON:
+  ## `JSON.parse` and Nim's `parseJson` both read it back to the same value, and
+  ## source code that contains none of those characters pays nothing at all.
   var docs = newJArray()
   for d in p.documents:
     var executed = newJArray()
@@ -168,7 +169,7 @@ proc encodeSourceIsland*(p: EditorPane): string =
     "activeIndex": p.activeIndex,
     "documents": docs,
   }
-  ($payload).replace("<", "\\u003c")
+  escapeIsland($payload)
 
 func availabilityFromWire*(s: string): SourceAvailabilityView =
   ## The enum's own spelling, back. Total by construction: an unrecognised

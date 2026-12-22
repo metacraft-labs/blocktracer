@@ -48,7 +48,7 @@ proc renderPage*(title, description, canonicalPath: string, robots: Robots,
   ## Assemble one entry page. `canonicalPath` is site-absolute (e.g. `/aztec/tx/0x…`).
   ## `data` is inlined verbatim (compact, escaped) as the `#bt-data` island — the
   ## materialised copy client-side navigation would otherwise fetch (§4.2).
-  let inlined = escapeInline($data)   # compact JSON, deterministic key order preserved
+  let inlined = escapeIsland($data)   # compact JSON, deterministic key order preserved
   result = "<!doctype html>\n<html lang=\"en\">\n<head>\n"
   result.add "<meta charset=\"utf-8\">\n"
   result.add "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"

@@ -17,6 +17,7 @@
 #   URL scheme   an href is built from a chain string      → javascript:…
 #   handler      an on* attribute is emitted from data     → onclick="…"
 #   raw-text     the JSON island stops escaping `<`        → </script><btprobe>
+#   island       the island is closed early, or holds <!--  → </script> / <!--
 #   carriers     the hostile corpus stops being rendered   → --min-carriers
 #
 # The last case is the one that matters most and the one a checker of this shape
@@ -82,6 +83,19 @@ expect "an event-handler attribute" 1 \
 expect "a breakout from the JSON island" 1 \
 	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"</script><btprobe>\"}</script>${SHELL_TAIL}"
 
+# The island cases carry no `<btprobe>` element after the break, so only the
+# island detector can catch them: one is closed early by a `</script>` inside a
+# string (what remains is not one JSON value), one contains `<!--`, and one is
+# closed early on a page that does not carry the needle at all.
+expect "an island closed early by </script> in a string" 1 \
+	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"btprobe</script>\"}</script>${SHELL_TAIL}"
+
+expect "an island containing <!--" 1 \
+	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"btprobe<!--<script>\"}</script>${SHELL_TAIL}"
+
+expect "an island closed early on a page without the needle" 1 \
+	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"</script>\"}</script>${SHELL_TAIL}"
+
 echo "== the controls, which must NOT be rejected =="
 
 # The exact shape the current tree emits: a contract name inside a
@@ -97,6 +111,9 @@ expect "a payload correctly escaped in a text node" 0 \
 
 expect "a payload inside a JSON island with < escaped" 0 \
 	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"\\u003cbtprobe\\u003e\"}</script>${SHELL_TAIL}"
+
+expect "a payload inside a JSON island with every breakout escaped" 0 \
+	"${SHELL_HEAD}<script type=\"application/json\" id=\"i\">{\"p\":\"btprobe\\u003c/script\\u003e\\u003c!--\"}</script>${SHELL_TAIL}"
 
 echo "== the vacuity floor: a clean site must not pass as if it were measured =="
 

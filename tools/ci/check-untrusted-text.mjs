@@ -23,6 +23,10 @@
 //   3. any `on*` event-handler attribute (this site emits none)
 //   4. `javascript:`/`vbscript:`/`data:` in href/src/action/poster
 //   + a raw-text breakout: the needle closing a <script> or <style> early.
+//   + an INLINE JSON ISLAND (`<script type="application/json">`) that is not
+//     one whole JSON value — it was closed early by a `</script` inside it — or
+//     that contains `<!--`. Checked on EVERY page, carrier or not: an island's
+//     structure does not depend on where the payload landed.
 //
 // POSITIVE CONTROL, BUILT IN
 // --------------------------
@@ -127,7 +131,7 @@ function tokenise(s) {
     if (RAW_TEXT.has(name) && !body.startsWith("/")) {
       const close = s.toLowerCase().indexOf("</" + name, j);
       const e = close < 0 ? s.length : close;
-      out.push({ kind: "rawtext", owner: name, text: s.slice(j + 1, e) });
+      out.push({ kind: "rawtext", owner: name, attrs, text: s.slice(j + 1, e) });
       i = e;
       continue;
     }
@@ -143,10 +147,25 @@ for (const f of walk(root)) {
   if (!f.endsWith(".html")) continue;
   files++;
   const s = fs.readFileSync(f, "utf8");
-  if (!s.includes(NEEDLE)) continue;
-  carriers++;
+  const carries = s.includes(NEEDLE);
+  if (!carries && !/application\/(ld\+)?json/i.test(s)) continue;
+  if (carries) carriers++;
   const rel = path.relative(root, f);
   for (const t of tokenise(s)) {
+    if (t.kind === "rawtext" && t.owner === "script") {
+      const type = (t.attrs.find(([k]) => k === "type") ?? [])[1] ?? "";
+      if (/^application\/(ld\+)?json$/i.test(type.trim())) {
+        if (/<!--/.test(t.text))
+          findings.push([rel, "INLINE JSON ISLAND CONTAINS <!--",
+                         t.text.slice(Math.max(0, t.text.indexOf("<!--") - 60), t.text.indexOf("<!--") + 80)]);
+        let whole = true;
+        try { JSON.parse(t.text); } catch { whole = false; }
+        if (!whole)
+          findings.push([rel, "INLINE JSON ISLAND IS NOT ONE JSON VALUE (closed early by </script?)",
+                         t.text.slice(-140)]);
+      }
+    }
+    if (!carries) continue;
     if (t.kind === "tag") {
       if (t.name.includes(NEEDLE))
         findings.push([rel, "INJECTED ELEMENT <" + t.name + ">", t.raw.slice(0, 140)]);

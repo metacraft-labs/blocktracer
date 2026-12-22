@@ -48,6 +48,28 @@ if (!src || !dest || !slug) {
 //   &btprobe;          an entity, if `&` is not escaped
 export const PAYLOAD = '<btprobe>" btprobe=1 x="javascript:btprobe()&btprobe;';
 
+// A second payload, for the INLINE JSON ISLANDS rather than the HTML around
+// them. An island is the contents of a `<script type="application/json">`
+// element, where `</script` ends the element and `<!--` changes how the rest of
+// it is tokenised, so both appear here, in the forms a source file or a revert
+// reason could carry them. Beside them are characters that change how text
+// LOOKS without changing what it says: bidi overrides and isolates, a C1
+// control, the line and paragraph separators, a zero-width space and a tag
+// character (above U+FFFF, so a writer must use a surrogate pair). They are
+// built from code points so this file carries none of them raw.
+// tools/ci/check-untrusted-text.mjs asserts that every island stays one
+// parseable JSON value and contains no `<!--`.
+export const ISLAND_PAYLOAD =
+  "</script><script>btprobe()</script><!--<script>" +
+  String.fromCodePoint(
+    0x202e, 0x2066, 0x2069, 0x200f, 0x061c, // bidi override, isolates, marks
+    0x0085, 0x009b,                         // C1
+    0x2028, 0x2029,                         // line / paragraph separator
+    0x200b, 0xfeff, 0x00ad,                 // invisible format characters
+    0xe0041,                                // a tag character
+  ) +
+  "@btprobe";
+
 // Keys whose value the ingest keys off. See the header.
 const STRUCTURAL_KEYS = new Set([
   "format", "chain", "container", "sourceBundles", "txHash", "hash",
@@ -100,7 +122,7 @@ const looksStructural = (s) =>
 
 function poison(v, key) {
   if (typeof v === "string")
-    return STRUCTURAL_KEYS.has(key) || looksStructural(v) ? v : v + PAYLOAD;
+    return STRUCTURAL_KEYS.has(key) || looksStructural(v) ? v : v + PAYLOAD + ISLAND_PAYLOAD;
   if (Array.isArray(v)) return v.map((x) => poison(x, key));
   if (v && typeof v === "object") {
     if (STRUCTURAL_SUBTREES.has(key)) return v;
@@ -159,7 +181,7 @@ if (fs.existsSync(sdir)) {
       if (b.files) {
         const nf = {};
         for (const [k, v] of Object.entries(b.files)) {
-          nf[k] = "// " + PAYLOAD + '\nlet probe = "' + PAYLOAD + '";\n' + v;
+          nf[k] = "// " + PAYLOAD + ISLAND_PAYLOAD + '\nlet probe = "' + PAYLOAD + '";\n' + v;
           nf[path.dirname(k) + "/" + PAYLOAD + ".nr"] = "// " + PAYLOAD;
         }
         b.files = nf;
