@@ -640,9 +640,10 @@ jobs:
         run: node tools/chain/calltrace-fold-selftest.mjs
 
       - name: Does a post-hoc resolution publish source only for a bound class?
-        # 19 assertions over stand-in resolutions: a pinned-package class gets a bundle
-        # carrying its binding and pin, an unbound or refused one gets none, and a
-        # runtime that exports no `isSourceLevel` is bytecode-only. Offline, plain node.
+        # Over stand-in resolutions: a pinned-package class gets a bundle carrying its
+        # binding and pin, an unbound or refused one gets none, and a runtime that
+        # exports no `isSourceLevel` is bytecode-only. The suite prints its own
+        # assertion count. Offline, plain node.
         run: node tools/chain/frozen-bundles-selftest.mjs
 
       - name: Does the body verifier refuse, and does the counter count?
