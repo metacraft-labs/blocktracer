@@ -279,8 +279,14 @@ proc main() =
   proc recoverOwnLeases() =
     let chains = if opts.chain.len > 0: @[opts.chain] else: @[]
     for name in chains & @[registryLeaseName]:
-      if recoverOwnLease(store, name, opts.writer):
+      let (recovered, reason) = tryRecoverOwnLease(store, name, opts.writer)
+      if recovered:
         echo "recovered own dead lease ", leaseKey(name)
+      elif reason == lvBootUnknown:
+        stderr.writeLine "lease ", leaseKey(name), " not recovered: ", $reason,
+          " (its pid is alive, but its boot cannot be confirmed: the boot id is",
+          " unreadable here, or empty in the lease or in --writer; it is treated",
+          " as live)"
   proc breakLeases() =
     for (key, holder) in breakStaleLeases(store):
       echo "broke stale lease ", key, " (was held by: ",

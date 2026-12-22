@@ -32,7 +32,7 @@
 ## `tools/chain/check-served-trees-selftest.mjs` runs the real scan over real
 ## containers into the real publisher.
 
-import std/[unittest, os, strutils, sha1, sequtils, sets, json, algorithm]
+import std/[unittest, os, strutils, sha1, sequtils, sets, json, algorithm, options]
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
 import ../src/blocktracer/publish/objectstore
@@ -938,25 +938,209 @@ suite "§2.5 — the pointer is a compare-and-set":
 suite "§2.5 — a writer may recover only its OWN, provably dead lease":
   let me = "blocktracer-ingest-aztec@m1:bootA:100:n1"
   let alive = proc (pid: int): bool = pid == 200
+  let bootA = some("bootA")
+  let unknown = none(string)
+  proc heldBy(store: ObjectStore, body: string): bool =
+    ## The lease is still there AND is the same lease: its body is `body`.
+    let (data, ok) = store.get(leaseKey("aztec"))
+    ok and data == body & "\n"
   test "own, previous boot: dead":
-    check ownDeadLease("blocktracer-ingest-aztec@m1:bootOLD:200:n0", me, "bootA", alive)
+    check ownDeadLease("blocktracer-ingest-aztec@m1:bootOLD:200:n0", me, bootA, alive)
   test "own, this boot, pid gone: dead":
-    check ownDeadLease("blocktracer-ingest-aztec@m1:bootA:300:n0", me, "bootA", alive)
+    check ownDeadLease("blocktracer-ingest-aztec@m1:bootA:300:n0", me, bootA, alive)
   test "own, this boot, pid alive: NOT dead":
-    check not ownDeadLease("blocktracer-ingest-aztec@m1:bootA:200:n0", me, "bootA", alive)
+    check not ownDeadLease("blocktracer-ingest-aztec@m1:bootA:200:n0", me, bootA, alive)
   test "another unit, another host, or an unparseable id: never touched":
-    check not ownDeadLease("blocktracer-ingest-aztec-testnet@m1:bootOLD:1:n", me, "bootA", alive)
-    check not ownDeadLease("blocktracer-ingest-aztec@m2:bootOLD:1:n", me, "bootA", alive)
-    check not ownDeadLease("publisher-1234", me, "bootA", alive)
-    check not ownDeadLease("ci-run-77", me, "bootA", alive)
+    check not ownDeadLease("blocktracer-ingest-aztec-testnet@m1:bootOLD:1:n", me, bootA, alive)
+    check not ownDeadLease("blocktracer-ingest-aztec@m2:bootOLD:1:n", me, bootA, alive)
+    check not ownDeadLease("publisher-1234", me, bootA, alive)
+    check not ownDeadLease("ci-run-77", me, bootA, alive)
+  test "an empty boot id, in the lease or in --writer, with a live pid: kept and named":
+    # An id built from an unreadable boot id carries an empty boot field. (Its
+    # pid-gone cases are dead: see the tests after the restricted-/proc one.)
+    check not parseWriterId("blocktracer-ingest-aztec@m1::300:n0").ok
+    let meNoBoot = "blocktracer-ingest-aztec@m1::100:n1"
+    for cb in [bootA, unknown]:
+      # empty boot in the lease, pid alive
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m1::200:n0", me, cb, alive) == lvBootUnknown
+      # empty boot in this writer's own id, against an old, current or empty boot
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m1:bootOLD:200:n0", meNoBoot, cb, alive) == lvBootUnknown
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m1:bootA:200:n0", meNoBoot, cb, alive) == lvBootUnknown
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m1::200:n0", meNoBoot, cb, alive) == lvBootUnknown
+      # another unit or host stays not-own, empty boot or not
+      check ownLeaseVerdict("blocktracer-ingest-aztec-testnet@m1::300:n0", me, cb, alive) == lvNotOwn
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m2::300:n0", me, cb, alive) == lvNotOwn
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m2:bootOLD:300:n0", meNoBoot, cb, alive) == lvNotOwn
+      # and the lease is never deleted, with the reason named
+      for (holder, mine) in [("blocktracer-ingest-aztec@m1::200:n0", me),
+                             ("blocktracer-ingest-aztec@m1:bootOLD:200:n0", meNoBoot)]:
+        let store = newLocalObjectStore(tmp("recover-empty-boot"))
+        check store.putIfAbsent(leaseKey("aztec"), holder & "\n")
+        let r = tryRecoverOwnLease(store, "aztec", mine, cb, alive)
+        check not r.recovered
+        check $r.reason == "boot-id-unknown"
+        check heldBy(store, holder)
   test "recoverOwnLease deletes its own dead lease and leaves CI's alone":
     let store = newLocalObjectStore(tmp("recover-store"))
     check store.putIfAbsent(leaseKey("aztec"), "blocktracer-ingest-aztec@m1:bootOLD:7:n\n")
-    check recoverOwnLease(store, "aztec", me, "bootA", alive)
+    check recoverOwnLease(store, "aztec", me, bootA, alive)
     check not store.exists(leaseKey("aztec"))
     check store.putIfAbsent(leaseKey("aztec"), "publisher-4242\n")
-    check not recoverOwnLease(store, "aztec", me, "bootA", alive)
-    check store.exists(leaseKey("aztec"))
+    check tryRecoverOwnLease(store, "aztec", me, bootA, alive) == (false, lvNotOwn)
+    check not recoverOwnLease(store, "aztec", me, bootA, alive)
+    check heldBy(store, "publisher-4242")
+
+  # An unreadable boot id is UNKNOWN, never stale: it never makes a lease dead
+  # by itself. A live pid behind such a lease is kept and the reason named.
+  test "unknown boot: a LIVE lease of this unit, recorded under another boot, is kept and the reason named":
+    # The concurrent holder's boot differs from the one this writer's own id
+    # states, and its pid is alive: it may be a live holder, so it is kept.
+    let store = newLocalObjectStore(tmp("recover-unknown-live"))
+    let body = "blocktracer-ingest-aztec@m1:bootB:200:n0"
+    check store.putIfAbsent(leaseKey("aztec"), body & "\n")
+    let r = tryRecoverOwnLease(store, "aztec", me, unknown, alive)
+    check not r.recovered
+    check r.reason == lvBootUnknown
+    check $r.reason == "boot-id-unknown"
+    check heldBy(store, body)
+    check not recoverOwnLease(store, "aztec", me, unknown, alive)
+    check heldBy(store, body)
+  test "unknown boot: a lease recording this writer's own boot, pid gone, is recovered":
+    let store = newLocalObjectStore(tmp("recover-unknown-sameboot-dead"))
+    check store.putIfAbsent(leaseKey("aztec"), "blocktracer-ingest-aztec@m1:bootA:300:n0\n")
+    let r = tryRecoverOwnLease(store, "aztec", me, unknown, alive)
+    check r.recovered and r.reason == lvDead
+    check not store.exists(leaseKey("aztec"))
+  test "unknown boot: a lease recording this writer's own boot, pid alive, is kept":
+    # Its boot cannot be confirmed (this writer's stated boot is not this
+    # boot's id read back), so it is kept and named like any other live pid.
+    let store = newLocalObjectStore(tmp("recover-unknown-sameboot-live"))
+    check store.putIfAbsent(leaseKey("aztec"), "blocktracer-ingest-aztec@m1:bootA:200:n0\n")
+    let r = tryRecoverOwnLease(store, "aztec", me, unknown, alive)
+    check (not r.recovered) and r.reason == lvBootUnknown
+    check heldBy(store, "blocktracer-ingest-aztec@m1:bootA:200:n0")
+    # ... and this very process's own lease is never dead.
+    check ownLeaseVerdict(me, me, unknown, alive) == lvLive
+  # On the same unit and host, a MISSING pid (kill(pid, 0) fails with ESRCH)
+  # proves the holder dead whatever its boot. Only a LIVE pid proves nothing
+  # across boots, since pids are reused: that is the one case a boot id that
+  # is unknown (unreadable here, or empty in an id) leaves undecided.
+  let meNoBoot = "blocktracer-ingest-aztec@m1::100:n1"
+  test "unknown boot: a reboot-left lease (another boot, pid gone) is dead and deleted":
+    # /proc unreadable, and the lease left by a holder that died with the
+    # previous boot: its pid is gone, so the lease is dead and recovered.
+    check ownLeaseVerdict("blocktracer-ingest-aztec@m1:bootOLD:300:n0", me, unknown, alive) == lvDead
+    let store = newLocalObjectStore(tmp("recover-unknown-reboot"))
+    check store.putIfAbsent(leaseKey("aztec"), "blocktracer-ingest-aztec@m1:bootOLD:300:n0\n")
+    check tryRecoverOwnLease(store, "aztec", me, unknown, alive) == (true, lvDead)
+    check not store.exists(leaseKey("aztec"))
+  test "an empty-boot lease whose pid is gone is dead and deleted, boot known or not":
+    for cb in [bootA, unknown]:
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m1::300:n0", me, cb, alive) == lvDead
+      let store = newLocalObjectStore(tmp("recover-empty-lease-boot-dead"))
+      check store.putIfAbsent(leaseKey("aztec"), "blocktracer-ingest-aztec@m1::300:n0\n")
+      check recoverOwnLease(store, "aztec", me, cb, alive)
+      check not store.exists(leaseKey("aztec"))
+  test "an empty --writer boot: a holder whose pid is gone is dead and deleted":
+    for cb in [bootA, unknown]:
+      for holder in ["blocktracer-ingest-aztec@m1:bootOLD:300:n0",
+                     "blocktracer-ingest-aztec@m1:bootA:300:n0",
+                     "blocktracer-ingest-aztec@m1::300:n0"]:
+        check ownLeaseVerdict(holder, meNoBoot, cb, alive) == lvDead
+        let store = newLocalObjectStore(tmp("recover-empty-writer-boot-dead"))
+        check store.putIfAbsent(leaseKey("aztec"), holder & "\n")
+        check recoverOwnLease(store, "aztec", meNoBoot, cb, alive)
+        check not store.exists(leaseKey("aztec"))
+  test "a live pid under an unknown or empty boot is kept as boot-id-unknown":
+    # unknown current boot: another boot, and the writer's own stated boot
+    for holder in ["blocktracer-ingest-aztec@m1:bootB:200:n0",
+                   "blocktracer-ingest-aztec@m1:bootA:200:n0"]:
+      check ownLeaseVerdict(holder, me, unknown, alive) == lvBootUnknown
+    for cb in [bootA, unknown]:
+      # empty boot in the lease, or in --writer
+      for (holder, mine) in [("blocktracer-ingest-aztec@m1::200:n0", me),
+                             ("blocktracer-ingest-aztec@m1:bootOLD:200:n0", meNoBoot),
+                             ("blocktracer-ingest-aztec@m1::200:n0", meNoBoot)]:
+        check ownLeaseVerdict(holder, mine, cb, alive) == lvBootUnknown
+        let store = newLocalObjectStore(tmp("recover-unknown-boot-live"))
+        check store.putIfAbsent(leaseKey("aztec"), holder & "\n")
+        let r = tryRecoverOwnLease(store, "aztec", mine, cb, alive)
+        check (not r.recovered) and $r.reason == "boot-id-unknown"
+        check heldBy(store, holder)
+  test "this process's own pid is live, under an unknown or empty boot":
+    for cb in [bootA, unknown]:
+      check ownLeaseVerdict(meNoBoot, meNoBoot, cb, alive) == lvLive
+      check ownLeaseVerdict("blocktracer-ingest-aztec@m1::100:n9", me, cb, alive) == lvLive
+    check ownLeaseVerdict(me, me, unknown, alive) == lvLive
+    check ownLeaseVerdict("blocktracer-ingest-aztec@m1:bootOLD:100:n9", me, unknown, alive) == lvLive
+  test "a pid outside pid_t's range does not parse: not-own, and no crash":
+    # `kill(2)` takes a pid_t; a larger pid in a lease must be refused at the
+    # parse, never converted (which would raise and stop the publisher).
+    let over = $(int64(high(int32)) + 1)
+    for pid in [over, "99999999999"]:
+      let huge = "blocktracer-ingest-aztec@m1:bootA:" & pid & ":n0"
+      check not parseWriterId(huge).ok
+      for cb in [bootA, unknown]:
+        check ownLeaseVerdict(huge, me, cb, pidAliveHere) == lvNotOwn
+        check ownLeaseVerdict(me, huge, cb, pidAliveHere) == lvNotOwn
+        let store = newLocalObjectStore(tmp("recover-huge-pid"))
+        check store.putIfAbsent(leaseKey("aztec"), huge & "\n")
+        check tryRecoverOwnLease(store, "aztec", me, cb, pidAliveHere) == (false, lvNotOwn)
+        check heldBy(store, huge)
+    # the largest pid_t still parses
+    check parseWriterId("blocktracer-ingest-aztec@m1:bootA:" & $high(int32) & ":n0").ok
+  test "known boot: verdicts and reasons for the ordinary cases":
+    check ownLeaseVerdict("blocktracer-ingest-aztec@m1:bootOLD:200:n0", me, bootA, alive) == lvDead
+    check ownLeaseVerdict("blocktracer-ingest-aztec@m1:bootA:300:n0", me, bootA, alive) == lvDead
+    check ownLeaseVerdict("blocktracer-ingest-aztec@m1:bootA:200:n0", me, bootA, alive) == lvLive
+    check ownLeaseVerdict("publisher-4242", me, bootA, alive) == lvNotOwn
+    let store = newLocalObjectStore(tmp("recover-reasons"))
+    check tryRecoverOwnLease(store, "aztec", me, bootA, alive).reason == lvAbsent
+    check store.putIfAbsent(leaseKey("aztec"), "blocktracer-ingest-aztec@m1:bootA:200:n0\n")
+    check tryRecoverOwnLease(store, "aztec", me, bootA, alive) == (false, lvLive)
+    check heldBy(store, "blocktracer-ingest-aztec@m1:bootA:200:n0")
+  test "currentBootId is none, never empty":
+    let b = currentBootId()
+    check b.isNone or b.get.len > 0
+  # Under `ProcSubset=pid` the boot id file cannot be read, while the writer id
+  # the unit built still carries a real boot id. The boot is then unknown, and
+  # a LIVE lease held by a concurrent publisher of the unit is kept and named.
+  # A template, not a proc: its checks must expand inside the calling test, so
+  # that a failing one marks THAT case failed. From a proc, a failed check only
+  # sets the exit code and the case still reports OK.
+  template unreadableBootKeepsLiveLease(path: string) =
+    let boot = currentBootId(path)
+    check boot.isNone                                  # UNKNOWN, not ""
+    let store = newLocalObjectStore(tmp("restricted-proc-store"))
+    # A concurrent publisher of this unit, recorded under a boot other than
+    # the one this writer's id states, and alive.
+    let body = "blocktracer-ingest-aztec@m1:bootB:200:n0"
+    check store.putIfAbsent(leaseKey("aztec"), body & "\n")
+    let r = tryRecoverOwnLease(store, "aztec", me, boot, alive)
+    check not r.recovered
+    check $r.reason == "boot-id-unknown"
+    check heldBy(store, body)
+    check not recoverOwnLease(store, "aztec", me, boot, alive)
+    check heldBy(store, body)
+  test "a restricted /proc (unreadable boot id) never deletes a live lease":
+    let dir = tmp("restricted-proc")
+    let unreadable = dir / "boot_id"
+    writeFile(unreadable, "bootA\n")
+    setFilePermissions(unreadable, {})                 # chmod 000
+    defer: setFilePermissions(unreadable, {fpUserRead, fpUserWrite})
+    var readable = true
+    try: discard readFile(unreadable) except IOError: readable = false
+    if readable:
+      # e.g. run as root, which reads a mode-000 file: it cannot stand in for
+      # a restricted /proc here, so this arm proves nothing and is skipped.
+      # The missing-file arm below does not need it and still runs.
+      echo "    SKIP: a mode-000 file is readable to this user (root?): ",
+           "it cannot stand in for an unreadable boot id"
+      skip()
+    else:
+      unreadableBootKeepsLiveLease(unreadable)
+  test "a missing boot id file never deletes a live lease":
+    unreadableBootKeepsLiveLease(tmp("restricted-proc-missing") / "no-such-boot_id")
 
 suite "§2.5 — mutable pages: rewritten after the pointer, guarded by bt-head":
   let tree = tmp("pages-tree")
