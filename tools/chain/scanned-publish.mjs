@@ -48,6 +48,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { main as checkServedTrees, siteRegistry } from './check-served-trees.mjs';
+import { defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
 
 /**
  * The publisher flags that take a value (`blocktracer_publish.nim` `valueFlags`), and the
@@ -178,7 +179,7 @@ export function parseCli(argv) {
   const sep = argv.indexOf('--');
   if (sep < 0) throw new Error('the publisher arguments follow `--`');
   const own = argv.slice(0, sep);
-  const o = { publishBin: 'blocktracer-publish', liveCopy: '', cache: undefined, scanOnly: '',
+  const o = { publishBin: defaultPublishBin(), liveCopy: '', cache: undefined, scanOnly: '',
              publishArgv: argv.slice(sep + 1) };
   for (let i = 0; i < own.length; i++) {
     const take = () => { if (i + 1 >= own.length) throw new Error(`${own[i]} needs a value`); return own[++i]; };
@@ -207,5 +208,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       + '[--live-copy DIR] [--scan-cache DIR] [--scan-only VERDICT] -- <blocktracer-publish arguments>');
     process.exit(2);
   }
+  // Before the scan runs: a missing in-repo publisher (lib/publish-bin.mjs).
+  const noPublisher = publishBinRefusal(o.publishBin, { publishes: !o.scanOnly });
+  if (noPublisher) { console.error(`scanned-publish: REFUSED: ${noPublisher}`); process.exit(2); }
   process.exitCode = await scannedPublish(o);
 }

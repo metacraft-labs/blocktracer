@@ -254,6 +254,23 @@ type
       ## a host whose binding resource is disk write bandwidth. The caller merges
       ## `outDir` into `baseDir` after a successful publish.
     snapshotDir*: string  ## a directory holding snapshot.json and ct/
+    syntheticSidecars*: bool
+      ## ── A TEST-ONLY SWITCH (SEC-962) ─────────────────────────────────────────
+      ##
+      ## Whether an `artifact-resolution.json` sidecar marked SYNTHETIC
+      ## (`measuredBy.synthetic: true`) is read, in place of the trust table's
+      ## verdict on the runtime revision it names. The committed sidecars under
+      ## `client/fixtures/chain/` carry that mark: they stand in for what a trusted
+      ## runtime would answer, and are not evidence of any real chain capture.
+      ##
+      ## false, the zero value, is the production behaviour: a sidecar that carries
+      ## the mark at all is ignored for EVERY transaction, inside or outside the
+      ## source-display rule's scope, and reported in `sidecarNotices`.
+      ##
+      ## true is honoured only by a build that defines `btSyntheticSidecars`, which
+      ## only the test targets do (`tests/config.nims`, `client/tests/config.nims`);
+      ## any other build refuses the ingest rather than read a synthetic sidecar.
+      ## No production entry point sets it (`tests/tchainsnapshot.nim` checks both).
     generation*: string   ## "" => "1"
     scope*: IngestScope   ## see `IngestScope`; the zero value is `isFull`
     containerEncoding*: ContainerEncoding
@@ -1951,9 +1968,32 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     let inputNode = side{"measuredBy"}{"flakeInput"}
     let inputStated = inputNode != nil and inputNode.kind != JNull
     let resolverInput = (if inputStated: inputNode.getStr else: "")
-    sidecarAccepted = sidecarRuntimeAccepted(postHocResolver, resolverInput) and
-                      (not inputStated or resolverInput.len > 0)
-    if not sidecarAccepted:
+    # ── A SYNTHETIC SIDECAR IS A TEST FIXTURE, NEVER EVIDENCE (SEC-962) ──
+    #
+    # A sidecar that carries `measuredBy.synthetic` at all — whatever its value —
+    # claims to be a stand-in rather than a resolver's answer, so production reads
+    # nothing from it: not for a judged transaction, not for one outside the rule's
+    # scope, and not its positions. Only a test build, asked by its caller, reads one
+    # marked exactly `true`, as if a listed runtime had written it.
+    let syntheticNode = side{"measuredBy"}{"synthetic"}
+    let syntheticMarked = syntheticNode != nil and syntheticNode.kind != JNull
+    when not defined(btSyntheticSidecars):
+      if cfg.syntheticSidecars:
+        raise newException(ValueError,
+          "IngestConfig.syntheticSidecars is set, and this build does not define " &
+          "btSyntheticSidecars: only a test build reads a synthetic sidecar")
+    let syntheticRead = syntheticMarked and cfg.syntheticSidecars and
+                        syntheticNode.kind == JBool and syntheticNode.getBool
+    if syntheticMarked:
+      sidecarAccepted = syntheticRead
+    else:
+      sidecarAccepted = sidecarRuntimeAccepted(postHocResolver, resolverInput) and
+                        (not inputStated or resolverInput.len > 0)
+    if syntheticMarked and not syntheticRead:
+      sidecarNotices.add sidecarPath & ": marked synthetic (measuredBy.synthetic = " &
+        $syntheticNode & "), a test fixture rather than a resolver's answer; ignored " &
+        "for every transaction"
+    elif not sidecarAccepted:
       let input = (if not inputStated: ""
                    elif inputNode.kind == JString: " of flake input '" & resolverInput & "'"
                    else: " of flake input " & $inputNode)
@@ -1973,7 +2013,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # after `provenance.l1ChainId` (a `KeyError`), `execSelectors[-1]` (an
     # `IndexDefect`, which is not even catchable) and the position stream's
     # `positioned`/`paths` (a nil stored into `%*` and dereferenced by `toPretty`).
-    let answered = side{"transactions"}
+    # A synthetic sidecar production may not read contributes no answer at all.
+    var answered: JsonNode = nil
+    if not syntheticMarked or syntheticRead: answered = side{"transactions"}
     for e in (if answered != nil and answered.kind == JArray: answered
               else: newJArray()):
       let h = e{"txHash"}.getStr

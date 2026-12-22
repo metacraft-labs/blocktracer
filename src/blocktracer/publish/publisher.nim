@@ -36,7 +36,7 @@
 ##   published `current.json`, so a killed-and-restarted run re-diffs against the
 ##   store and resumes with no gap and no double-upload.
 
-import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, times, random, options]
+import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, times, random, options, tempfiles]
 import ../chain/source_display
 import ../verify/checker_version
 import ../contract/sha256
@@ -262,13 +262,17 @@ type
                                     ## source-display list no longer admits their bundle
 
   ContainerScanner* = proc (store: ObjectStore, treeDir: string,
-                            servedKeys: seq[string]): seq[string] {.closure.}
+                            servedKeys: seq[string],
+                            fromStore: HashSet[string]): seq[string] {.closure.}
     ## The container scan run IN THIS PROCESS, once per run and before the run writes
     ## anything (`assertRunScanned`): every finding over the keys `servedKeys` of
     ## `treeDir` that a publish into `store` serves (its containers, and the trace
     ## directories it writes into), `[]` when they pass
-    ## (`verify/publish_scan.publishContainerScanner`). A type here so
-    ## this module does not import the decoder; `blocktracer-publish` always sets one.
+    ## (`verify/publish_scan.publishContainerScanner`). `fromStore` names the tree keys
+    ## the origin already holds and the run leaves in place (`storedCopiesKept`): the
+    ## scan reads those from the store, since the stored copy is what stays served. A
+    ## type here so this module does not import the decoder; `blocktracer-publish`
+    ## always sets one.
 
   PublishOptions* = object
     chain*: string             ## "" ⇒ discover chains under d/
@@ -304,6 +308,11 @@ type
       ## checked IN ADDITION and never instead. `blocktracer-publish` always sets it.
       ## Nil only for a library caller (the publisher's own suites, the rehearsal
       ## drill over scratch stores), which must then hand a verdict.
+    afterScan*: proc () {.closure.}
+      ## Run once the run's container scan has passed (`assertRunScanned`) and before
+      ## the run's first write; nil runs nothing. `blocktracer-publish --recover-own-lease`
+      ## recovers its own dead leases here, so a lease is deleted only by a run whose scan
+      ## passed: a refused run writes and deletes nothing (SEC-962).
     containerScanVerdict*: string
       ## The container scan's verdict document (`tools/chain/check-served-trees.mjs
       ## --verdict-out FILE`). A run writes anything only when it states PASS for exactly
@@ -506,6 +515,21 @@ proc recoverOwnLease*(store: ObjectStore, name, mine: string,
                       pidAlive: proc (pid: int): bool = pidAliveHere): bool =
   ## `tryRecoverOwnLease`, answering only whether the lease was deleted.
   tryRecoverOwnLease(store, name, mine, currentBoot, pidAlive).recovered
+
+proc breakStaleLeases*(store: ObjectStore): seq[tuple[key, holder: string]] =
+  ## Delete EVERY lease under `_leases/`, whoever holds it, and return each key with the
+  ## holder it named. This is the operator's "a lease present now is stale" step, for an
+  ## origin that only one serialized workflow writes (its concurrency group runs one
+  ## publish at a time, so a lease left there belongs to a run that was killed). It
+  ## breaks the single-writer guarantee for any writer that is in fact running, which is
+  ## why it is only ever an explicit choice (`blocktracer-publish --break-stale-leases`),
+  ## and it runs only after the run's container scan has passed (`afterScan`), so a run
+  ## the scan refuses deletes nothing (SEC-962).
+  for key in store.list(leasePrefix & "/"):
+    if not key.endsWith(".lock"): continue
+    let (data, ok) = store.get(key)
+    store.del(key)
+    result.add (key, (if ok: data.strip() else: ""))
 
 # ---------------------------------------------------------------------------
 # Tree enumeration.
@@ -1447,29 +1471,73 @@ proc containerScanFindings*(treeDir: string, generations: OrderedTable[string, s
 type StoredBytes* = Table[string, tuple[data: string, ok: bool]]
   ## Stored objects' bytes, as `ObjectStore.getMany` answers.
 
-proc storedContainerConflicts*(store: ObjectStore, treeDir: string,
-                               containers: seq[string]): tuple[findings: seq[string],
-                                                               stored: StoredBytes] =
-  ## THE BYTES THE ORIGIN WILL SERVE ARE THE BYTES THE SCAN JUDGED (SEC-962). A
-  ## container the origin already holds is never overwritten: under `/t/**` a differing
-  ## copy is a determinism incident (§2.8a), and any other `.ct` key is skipped when
-  ## present. So for every container of `containers` the origin holds, its stored bytes
+proc storedTraceConflicts*(store: ObjectStore, treeDir: string,
+                           keys: seq[string]): tuple[findings: seq[string],
+                                                     stored: StoredBytes] =
+  ## THE BYTES THE ORIGIN WILL SERVE ARE THE BYTES THE SCAN JUDGED (SEC-962), for every
+  ## trace object. A container the origin already holds is never overwritten: under
+  ## `/t/**` a differing copy is a determinism incident (§2.8a), and any other `.ct` key
+  ## is skipped when present. The rest of a trace directory, its manifest, position
+  ## stream, call trace and instruction listing, is judged with its container as ONE
+  ## UNIT (the container is read through the manifest beside it, and the objects beside
+  ## it are judged against the same transaction), so a stored copy of any of them that
+  ## differs from the tree's is refused too, whatever `--refresh` says: a unit made of
+  ## the tree's container and a stored manifest was never judged. So for every key of
+  ## `keys` (the run's `/t/**` keys and containers) the origin holds, its stored bytes
   ## must equal the tree's, the bytes the scan reads; one that differs, or that the
   ## origin lists and cannot return, is a finding and the run is refused. `stored` is
   ## what was read, handed to the cycle so it does not read the same objects again.
-  if containers.len == 0: return
-  let listed = listScoped(store, listingPrefixes(containers))
-  let present = containers.filterIt(listed.hasKey(it))
+  if keys.len == 0: return
+  let listed = listScoped(store, listingPrefixes(keys))
+  let present = keys.filterIt(listed.hasKey(it))
   result.stored = store.getMany(present)
   for k in present:
+    let what = (if k.endsWith(".ct"): "container " else: "trace object ")
     let (sd, sok) = result.stored[k]
     if not sok:
-      result.findings.add "container " & k & " is held by the origin and cannot be read " &
+      result.findings.add what & k & " is held by the origin and cannot be read " &
         "back, so the bytes it would serve cannot be compared with the ones the scan judged"
     elif sd != readFile(treeDir / k):
-      result.findings.add "container " & k & ": the origin already holds different bytes " &
-        "at this key, and a container is never overwritten (a determinism incident), so " &
-        "the origin would serve bytes the scan did not judge"
+      result.findings.add what & k & ": the origin already holds different bytes " &
+        "at this key, and a trace directory is judged as one unit and never " &
+        "overwritten (a determinism incident), so the origin would serve bytes the " &
+        "scan did not judge"
+
+proc keepsStoredCopy*(key: string, opts: PublishOptions): bool =
+  ## Whether a run with `opts` leaves the origin's copy of tree key `key` in place when
+  ## the origin already holds one, so that the STORED bytes, not the tree's, are what
+  ## the key serves after the run (SEC-962). Read from the cycle's own strategy:
+  ##
+  ## * a pointer and `current.json` (`stUnconditional`) are rewritten from the tree, and
+  ##   so is a page `overwritePages` names (rewritten after the switch; a stored page
+  ##   whose `bt-head` mark is ahead is kept, and no scan reads a page);
+  ## * `/t/**` containers and manifests (`stContentHash`) are never overwritten;
+  ## * any other content (`stKeyExistence`) is skipped when present, unless the run
+  ##   supersedes it: under `refreshContent`, and for a block object always
+  ##   (`supersedableKey`), a differing stored copy is replaced by the tree's bytes.
+  if key in opts.overwritePages: return false
+  case strategyOf(classOf(key))
+  of stUnconditional: false
+  of stContentHash: true
+  of stKeyExistence: not (opts.refreshContent or supersedableKey(key))
+
+proc storedCopiesKept*(store: ObjectStore, servedKeys: seq[string],
+                       opts: PublishOptions): HashSet[string] =
+  ## THE NON-CONTAINER OBJECTS THE ORIGIN WILL GO ON SERVING FROM ITS OWN COPY
+  ## (SEC-962): every JSON key of `servedKeys` the origin already holds and the run
+  ## leaves in place (`keepsStoredCopy`). The in-process scan reads these from the
+  ## store, so the facts, manifests, position streams, call traces, instruction
+  ## listings, bundles and generation maps it judges are the bytes the origin serves
+  ## after the run, not the tree's. Trace objects (`/t/**`) and containers are not here:
+  ## a stored one must equal the tree's (`storedTraceConflicts`), so the tree's bytes are
+  ## the served ones. The scan reads only JSON objects and containers, so a page or an asset is
+  ## never asked for. One scoped listing; it reads nothing and writes nothing.
+  let candidates = servedKeys.filterIt(it.endsWith(".json") and not it.startsWith("t/") and
+                                       keepsStoredCopy(it, opts))
+  if candidates.len == 0: return
+  let listed = listScoped(store, listingPrefixes(candidates))
+  for k in candidates:
+    if listed.hasKey(k): result.incl k
 
 proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
                       opts: PublishOptions): tuple[subject: string, findings: seq[string],
@@ -1478,6 +1546,9 @@ proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
   ## `chains` from `treeDir` serves (`servedKeysOfRun`), from the in-process scanner
   ## when one is set (a verdict, when given too, is checked in addition) and otherwise
   ## from the verdict alone. `subject` names what the run switches, for the refusal.
+  ## The in-process scanner judges the stored copy of every object the run leaves in
+  ## place (`storedCopiesKept`); a verdict binds containers only, and judges none of
+  ## them, which is one reason a verdict alone is for library callers.
   ## Reads only: nothing is written to `store`.
   var generations = initOrderedTable[string, string]()
   var subjects: seq[string]
@@ -1500,11 +1571,13 @@ proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
   if result.findings.len > 0: return
   let served = servedKeysOfRun(treeDir, chains)
   let containers = served.filterIt(it.endsWith(".ct"))
-  let conflicts = storedContainerConflicts(store, treeDir, containers)
+  let conflicts = storedTraceConflicts(store, treeDir,
+                                       served.filterIt(it.startsWith("t/") or it.endsWith(".ct")))
   result.findings.add conflicts.findings
   result.stored = conflicts.stored
   if opts.containerScanner != nil:
-    result.findings.add opts.containerScanner(store, treeDir, served)
+    let fromStore = storedCopiesKept(store, served, opts)
+    result.findings.add opts.containerScanner(store, treeDir, served, fromStore)
     if opts.containerScanVerdict.len > 0:
       result.findings.add containerScanFindings(treeDir, generations, containers, opts)
   else:
@@ -1712,7 +1785,16 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
     if batch.len == 0: return
     if opts.progress:
       stderr.writeLine "  ", chain, ": uploading ", batch.len, " object(s) of rank ", batchRank
-    store.putMany(batch)             # raises on a partial or failed transfer
+    # raises on a partial or failed transfer, and on a create-only trace object that
+    # appeared in the store after the run read it back (`ObjectAppearedError`): that
+    # object is not overwritten, and the run is refused before anything references it.
+    try:
+      store.putMany(batch)
+    except ObjectAppearedError as e:
+      raise newException(PublishError, "the origin now holds " & e.keys.join(", ") &
+        ", which it did not hold when this run read it back; a trace object is never " &
+        "overwritten, and the run's scan did not judge the stored bytes, so the run is " &
+        "refused before its pointer moves")
     for it in batch: confirmed.add it.key
     batch.setLen 0
 
@@ -1749,7 +1831,11 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
     let cc = cacheControlFor(key)
     let bad = immutableCacheProblem(key, cc)
     if bad.len > 0: raise newException(PublishError, bad)
-    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key), cacheControl: cc)
+    # A `/t/**` container or manifest is written CREATE-ONLY (SEC-962): it is never
+    # overwritten, so one another writer put there after this run's read-back is
+    # refused instead of replaced.
+    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key), cacheControl: cc,
+             createOnly: strategyOf(classOf(key)) == stContentHash)
 
   let overwrite = toHashSet(opts.overwritePages)
 
@@ -1772,7 +1858,7 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
       if (opts.refreshContent or supersedableKey(key)) and not (etagsAreMd5 and stored[key].md5Known):
         needBytes.add key
     of stUnconditional: discard
-  # Containers the run's scan already read back (`storedContainerConflicts`) are not
+  # Trace objects the run's scan already read back (`storedTraceConflicts`) are not
   # read again.
   var storedBytes = store.getMany(needBytes.filterIt(it notin prefetched))
   for k in needBytes:
@@ -2063,11 +2149,40 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
            result.pointersWritten & result.determinismIncidents:
     if siteLevel(k): done.incl k
 
+proc snapshotTree*(treeDir: string): string =
+  ## A PRIVATE COPY OF THE TREE, TAKEN ONCE BEFORE THE SCAN, that the whole run then
+  ## reads: the scan, the gates and every upload (SEC-962). The scan judges bytes it
+  ## reads from files, and the upload transfers files, so a tree file rewritten between
+  ## the two (by another process, or a build still writing) would be uploaded without
+  ## ever being judged. Judged and uploaded from this copy, the bytes judged are the
+  ## bytes put. Every container and JSON object, the objects the scan reads, is COPIED
+  ## byte for byte into a fresh 0700 directory; any other file (a page, an asset, which
+  ## no scan reads) is hard-linked, or copied where a link cannot be made. The caller
+  ## removes the directory.
+  result = createTempDir("bt-publish-snapshot-", "")
+  setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec})
+  for p in walkDirRec(treeDir, yieldFilter = {pcFile, pcDir}, relative = true):
+    let src = treeDir / p
+    let dst = result / p
+    if dirExists(src) and not fileExists(src):
+      createDir dst
+      continue
+    createDir parentDir(dst)
+    if p.endsWith(".ct") or p.endsWith(".json"):
+      writeFile(dst, readFile(src))
+    else:
+      try: createHardlink(src, dst)
+      except CatchableError: writeFile(dst, readFile(src))
+
 proc publishChain*(store: ObjectStore, treeDir, chain: string,
                    opts: PublishOptions): PublishResult =
   ## Publish one chain: the container scan over every key the cycle serves, BEFORE
-  ## anything is written (`assertRunScanned`), then the cycle.
+  ## anything is written (`assertRunScanned`), then the cycle, both over one private
+  ## snapshot of the tree (`snapshotTree`).
+  let treeDir = snapshotTree(treeDir)
+  defer: removeDir treeDir
   let prefetched = assertRunScanned(store, treeDir, @[chain], opts)
+  if opts.afterScan != nil: opts.afterScan()
   var done = initHashSet[string]()
   publishChainCycle(store, treeDir, chain, opts, done, prefetched)
 
@@ -2239,7 +2354,10 @@ proc publishTree*(store: ObjectStore, treeDir: string,
                   opts = defaultOptions()): seq[PublishResult] =
   ## Publish every chain found in `treeDir` (or just `opts.chain`). Each chain is a
   ## strictly-ordered cycle under its own single-writer lease; different chains are
-  ## independent (§2.3).
+  ## independent (§2.3). The run reads one private snapshot of the tree, taken before
+  ## anything else (`snapshotTree`), so the bytes its scan judges are the bytes it puts.
+  let treeDir = snapshotTree(treeDir)
+  defer: removeDir treeDir
   var chains =
     if opts.chain.len > 0: @[opts.chain] else: discoverChains(treeDir)
   if chains.len == 0:
@@ -2272,6 +2390,7 @@ proc publishTree*(store: ObjectStore, treeDir: string,
   # no `current.json`, a `haltBeforePointer` run and every site-level object an earlier
   # cycle settled went up unscanned.
   let prefetched = assertRunScanned(store, treeDir, chains, opts)
+  if opts.afterScan != nil: opts.afterScan()
   var done = initHashSet[string]()
   for chain in chains:
     if opts.takeLease and not acquireLease(store, chain, opts.writer):

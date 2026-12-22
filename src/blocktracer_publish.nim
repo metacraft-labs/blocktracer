@@ -43,10 +43,18 @@
 ##   --overwrite-pages F     the pages a render pack re-rendered (one key per line):
 ##                           written after the pointer even when present, and a
 ##                           page whose stored `bt-head` mark is ahead is skipped
-##   --recover-own-lease     before taking leases, delete this writer's OWN dead
-##                           chain and registry leases (writer id
+##   --recover-own-lease     once the container scan has passed and before taking
+##                           leases, delete this writer's OWN dead chain and
+##                           registry leases (writer id
 ##                           `<unit>@<machine-id>:<boot-id>:<pid>[:<nonce>]`);
-##                           never another writer's
+##                           never another writer's. A run the scan refuses
+##                           deletes nothing
+##   --break-stale-leases    once the container scan has passed and before taking
+##                           leases, delete EVERY `_leases/*.lock`, whoever holds
+##                           it, printing each holder: for an origin only one
+##                           serialized workflow writes, where a lease present at
+##                           the start belongs to a killed run. A run the scan
+##                           refuses deletes nothing
 ##   --forget-sitemap-part P --reason TEXT
 ##                           the operator's RECORDED step for a sitemap part that is lost
 ##                           or deliberately removed (a demoted chain): writes the tombstone
@@ -190,6 +198,7 @@ proc main() =
                       "parallelism", "transfer-concurrency", "forget-sitemap-part", "reason",
                       "drops", "container-scan-verdict"]
   var recoverOwn = false
+  var breakStale = false
   var p = initOptParser()
   for kind, key, val in p.getopt():
     case kind
@@ -203,6 +212,7 @@ proc main() =
       of "pointer-cas": opts.pointerCas = true
       of "withdraw-unadmitted-unjudged": opts.withdrawUnadmittedUnjudged = true
       of "recover-own-lease": recoverOwn = true
+      of "break-stale-leases": breakStale = true
       of "private-path-patterns", "private-path-allowlist":
         # REMOVED, AND REFUSED BY NAME rather than ignored as an unknown flag would be:
         # a caller passing one expects it to take effect, and it never does.
@@ -262,7 +272,11 @@ proc main() =
   leaseDropped = onDropped
   signal(SIGTERM, onTerm)
 
-  if recoverOwn:
+  # OWN-LEASE RECOVERY RUNS ONLY AFTER THE SCAN HAS PASSED (SEC-962). Deleting a lease
+  # is a write, and nothing is written before the run's container scan passes, so the
+  # recovery is handed to the publisher, which runs it after `assertRunScanned` and
+  # before its first write. A run the scan refuses leaves its own dead lease in place.
+  proc recoverOwnLeases() =
     let chains = if opts.chain.len > 0: @[opts.chain] else: @[]
     for name in chains & @[registryLeaseName]:
       let (recovered, reason) = tryRecoverOwnLease(store, name, opts.writer)
@@ -273,6 +287,15 @@ proc main() =
           " (its pid is alive, but its boot cannot be confirmed: the boot id is",
           " unreadable here, or empty in the lease or in --writer; it is treated",
           " as live)"
+  proc breakLeases() =
+    for (key, holder) in breakStaleLeases(store):
+      echo "broke stale lease ", key, " (was held by: ",
+        (if holder.len > 0: holder else: "<unreadable>"), ")"
+  proc afterScan() =
+    if breakStale: breakLeases()
+    if recoverOwn: recoverOwnLeases()
+  if recoverOwn or breakStale:
+    opts.afterScan = afterScan
 
   var incidents = 0
   try:

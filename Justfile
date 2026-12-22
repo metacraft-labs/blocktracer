@@ -582,7 +582,34 @@ sec962-selftest:
     node tools/chain/check-served-trees-selftest.mjs
     node tools/chain/scratch-attestation-guard-selftest.mjs
     node tools/chain/publish-invocations-selftest.mjs
+    python3 -I tools/chain/registry-tree-gate-selftest.py
     node tools/chain/chain-data-host-selftest.mjs
+    node tools/chain/synthetic-sidecar-production-selftest.mjs
+    node tools/chain/bind-pinned-records-selftest.mjs
+    node tools/chain/transcript-endpoint-selftest.mjs
+
+# Re-resolve the committed Aztec captures' contract classes against the node's own
+# committed answers (fixtures/chain-inputs/aztec/<rollup>/), served on loopback inside a
+# network namespace with no route out, by the pinned capture runtime (`.#chain-runtime`)
+# with the pinned release set it is packaged with (SEC-962). `just resolve-from-transcripts
+# --json` reports; add `--write` to write the captures' `artifact-resolution.json` sidecars.
+resolve-from-transcripts *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runtime="$(nix build --no-link --print-out-paths .#chain-runtime)"
+    AZTEC_PINNED_RELEASE_FETCHES="$(nix eval --raw .#chain-runtime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES)"
+    export AZTEC_PINNED_RELEASE_FETCHES
+    tools/chain/resolve-from-transcripts.sh "$runtime" {{ARGS}}
+
+# The publisher's container scan over a whole built site (SEC-962): every container, trace
+# directory and facts object of TREE, with an empty store, as a whole-site deploy serves it.
+# `packages.default` runs the same scan over its own output. `just scan-site result`.
+scan-site tree="result":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+    nim c --hints:off --warnings:off -d:release --nimcache:"$w/nimcache" -o:"$w/scan-site" src/blocktracer_scan_site.nim
+    "$w/scan-site" --tree "{{tree}}"
 
 # The replay-node declaration (Chain-Data-Ingestion §4.9): offline. Also a row of
 # `chain-selftest`; this recipe runs it alone.
@@ -704,6 +731,12 @@ chain-selftest:
     # every row derived from a non-node body, the audit refuses a tree that publishes
     # one — and the history backfill's named rows, seal and refusals.
     node tools/chain/site-publish-selftest.mjs
+    # Offline: the daily FULL store-body re-verify (Chain-Data-Ingestion §6.2 ③b) — every
+    # store body re-read with no earlier run excusing a row, a result record written atomically
+    # on every outcome, and the read-back the site tick stops on (a refusal, a failed or missed
+    # run, a missing or unparseable record, a run that covered other sets or nothing, a
+    # group/other-writable or symlinked record path). Every source mutant must redden it.
+    node tools/chain/reverify-selftest.mjs
     # Offline: the follower re-checks its block record at finality and replaces a block a
     # reorg replaced, with its rows re-decided (lib/finality.mjs), and bounds each tick so a
     # burst cannot hold off the next poll (lib/follower-tick.mjs).

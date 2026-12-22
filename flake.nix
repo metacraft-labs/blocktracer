@@ -553,6 +553,36 @@
             url = release.tarball;
             hash = release.integrity;
           };
+        # ── THE 6.0.0 PROTOCOL CONTRACTS RELEASE, FOR THE ALLOW-LIST PROOF ──
+        #
+        # `@aztec-labs/protocol-contracts@6.0.0` is the release the allow-list's
+        # FeeJuice and ContractInstanceRegistry 6.0.0 entries cite. The served-tree
+        # selftest proves each entry's paths are exactly its artifact's absolute
+        # file_map paths, reading the tarball from $BT_AZTEC_LABS_PROTOCOL_CONTRACTS_600_TGZ
+        # and from nowhere else, so that proof never touches the network.
+        #
+        # ONE SOURCE OF TRUTH, as above: URL and integrity are read from the
+        # allow-list, and every entry citing this release must cite the same tarball
+        # and integrity.
+        protocolContracts600 =
+          let
+            name = "@aztec-labs/protocol-contracts";
+            version = "6.0.0";
+            allowlist = builtins.fromJSON (builtins.readFile ./tools/chain/private-path-allowlist.json);
+            cited = builtins.filter (e: e.release.package == name && e.release.version == version)
+              allowlist.entries;
+            release = (builtins.head cited).release;
+            same = builtins.all (e: e.release.tarball == release.tarball && e.release.integrity == release.integrity) cited;
+          in
+          assert pkgs.lib.assertMsg (builtins.length cited >= 1)
+            "private-path-allowlist.json must cite ${name}@${version}";
+          assert pkgs.lib.assertMsg same
+            "every private-path-allowlist.json entry citing ${name}@${version} must cite one tarball and integrity";
+          pkgs.fetchurl {
+            name = "aztec-labs-protocol-contracts-${version}.tgz";
+            url = release.tarball;
+            hash = release.integrity;
+          };
 
         fixtureAvm = pkgs.fetchurl {
           name = "blocktracer-fixture-avm.wasm";
@@ -643,6 +673,8 @@
           # The pinned release tarball the SEC-962 suites re-derive FeeJuice from
           # (`protocolContracts53` above). The only place a test reads it from.
           BT_PROTOCOL_CONTRACTS_53_TGZ = "${protocolContracts53}";
+          # The 6.0.0 release the allow-list's 6.0.0 entries cite (`protocolContracts600`).
+          BT_AZTEC_LABS_PROTOCOL_CONTRACTS_600_TGZ = "${protocolContracts600}";
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # ── THE SUI COMPILER'S SANDBOX ────────────────────────────────────
           #
@@ -1231,6 +1263,9 @@
         # The 5.3.0-nightly protocol contracts tarball, fetched by its cited sha512
         # (`protocolContracts53`); the dev shells export it as BT_PROTOCOL_CONTRACTS_53_TGZ.
         packages.protocol-contracts-5-3-0-tarball = protocolContracts53;
+        # The 6.0.0 tarball (`protocolContracts600`); the dev shells export it as
+        # BT_AZTEC_LABS_PROTOCOL_CONTRACTS_600_TGZ.
+        packages.protocol-contracts-6-0-0-tarball = protocolContracts600;
         # THE CLASS RECOMPUTATION'S RELEASE RUNTIME (Source-Resolution §4.4, "where the class comes
         # from"): the replay code with its recomputer pin embedded at build time, its read-only
         # install, and the launcher `bin/recompute-node`. Built from the PINNED runtime source by
@@ -1367,7 +1402,11 @@
           # a NAMED refusal there and never a silent identity pass, so without
           # it this derivation fails loudly rather than publishing raw bytes
           # with no `Content-Encoding`.
-          nativeBuildInputs = [ pkgs.nim pkgs.bash pkgs.brotli ];
+          #
+          # `followerNodejs` BECAUSE THE INGEST RECOMPUTES DEBUG DIGESTS. `static_export.nim` gives
+          # its ingest `tools/chain/debug-digest.mjs`, run under `node`, as a production
+          # ingest does (SEC-962); without node every source bundle is withheld.
+          nativeBuildInputs = [ pkgs.nim pkgs.bash pkgs.brotli followerNodejs ];
           # The pinned trace-format library on the Nim path of the static export, which
           # compiles the ingest, as `site-publisher` has it (SEC-962).
           buildInputs = [ pkgs.zstd ];

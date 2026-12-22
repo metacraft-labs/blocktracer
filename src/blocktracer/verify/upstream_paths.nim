@@ -148,11 +148,20 @@ proc loadUpstreamAllowlist*(path: string): tuple[allow: UpstreamAllowlist, why: 
     return (UpstreamAllowlist(), path & " cannot be read (" & e.msg & ")")
   parseUpstreamAllowlist(bytes, path)
 
-proc allowEntryFor*(a: UpstreamAllowlist, text: string): string =
-  ## The name of the entry that lists `text` exactly, byte for byte; `""` when none.
+proc allowEntriesFor*(a: UpstreamAllowlist, text: string): seq[string] =
+  ## The names of EVERY entry that lists `text` exactly, byte for byte, in the file's
+  ## order; empty when none. Two artifacts of one release share build paths (a library
+  ## both were compiled against), so one text can be listed by several entries, and
+  ## any one of them may excuse it in a given container (`chooseExcusing`).
   for e in a.entries:
-    if text in e.paths: return e.name
-  ""
+    if text in e.paths: result.add e.name
+
+proc allowEntryFor*(a: UpstreamAllowlist, text: string): string =
+  ## The name of the first entry that lists `text` exactly, byte for byte; `""` when
+  ## none. Whether `text` is listed at all; which entry may excuse it is decided per
+  ## container (`allowEntriesFor`, `chooseExcusing`).
+  let all = a.allowEntriesFor(text)
+  if all.len > 0: all[0] else: ""
 
 proc entryNamed*(a: UpstreamAllowlist, name: string): tuple[found: bool, entry: UpstreamEntry] =
   for e in a.entries:
@@ -170,6 +179,40 @@ proc resolvesTo*(artifact: JsonNode, e: UpstreamEntry): bool =
     artifact{"resolved"}.getBool and
     artifact{"origin"} != nil and artifact{"origin"}.kind == JString and
     artifact{"origin"}.getStr == e.origin
+
+proc chooseExcusing*(a: UpstreamAllowlist, replay: JsonNode,
+                     groups: openArray[seq[string]]): tuple[es: seq[UpstreamEntry], why: string] =
+  ## The entries that may excuse a finding here, or why none can. `groups` holds, per
+  ## excusable text of the finding (a path-table entry, or one excused range of the
+  ## path table's stored bytes), the names of every entry that lists it
+  ## (`allowEntriesFor`). An entry is CHOSEN when the served facts `replay`
+  ## (`native.replay`) carry an artifact that resolves its class to its origin
+  ## (`resolvesTo`); every text needs at least one chosen entry that lists it. The
+  ## caller then holds every other condition against ALL chosen entries together
+  ## (`replayExcuseWhyNot`, the withheld transaction, the current decision), exactly
+  ## as for a single entry, so a second entry can only excuse what its own class's
+  ## artifact lists, in a transaction whose facts name that class.
+  let arts = (if replay != nil and replay.kind == JObject: replay{"artifacts"} else: nil)
+  var chosen: seq[string]
+  for g in groups:
+    var listedHere = false
+    for n in g:
+      let (found, e) = a.entryNamed(n)
+      if not found: return (@[], "the allow-list has no entry " & n)
+      var resolved = false
+      if arts != nil and arts.kind == JArray:
+        for art in arts.getElems:
+          if resolvesTo(art, e):
+            resolved = true
+            break
+      if resolved:
+        listedHere = true
+        if n notin chosen: chosen.add n
+    if not listedHere:
+      return (@[], "no allow-list entry that lists it (" & g.join(", ") &
+        ") has its class resolved (resolved: true) to the entry's origin in the served facts")
+  for e in a.entries:
+    if e.name in chosen: result.es.add e
 
 proc replayExcuseWhyNot*(replay: JsonNode, factsRel: string,
                          es: openArray[UpstreamEntry]): string =

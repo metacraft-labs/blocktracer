@@ -331,16 +331,19 @@ for (const dir of snapshotDirs) {
     for (const address of addresses) {
       // THE EXECUTED CLASS, NOT THE CURRENT ONE (lib/executed-class.mjs): the row's own
       // block-pinned record, else a query pinned to the row's block, else a named refusal. An
-      // unpinned `node_getContract([address])` answers an upgraded contract's LATER class.
+      // unpinned `aztec_getContract([address])` answers an upgraded contract's LATER class.
+      // THE `aztec_` NAMESPACE. A 5.x node serves its API as `aztec_<method>`, the namespace
+      // upstream's `createAztecNodeClient` uses and the one the committed capture-time
+      // transcripts (fixtures/chain-inputs/aztec/) record; `node_<method>` is not answered there.
       const executed = await executedClassIdFor(t, address,
-        (a, block) => rpc(url, 'node_getContract', [a, block]));
+        (a, block) => rpc(url, 'aztec_getContract', [a, block]));
       if ('refused' in executed) {
         rows.push({ chain, txHash: t.txHash, blockNumber: t.blockNumber, address,
                     refusal: executed.refused, note: executed.detail });
         continue;
       }
       const classId = executed.classId;
-      let cc = await rpc(url, 'node_getContractClass', [classId]);
+      let cc = await rpc(url, 'aztec_getContractClass', [classId]);
       // Where the class came from, when the node did not serve it: the recomputation's own
       // record (release, artifact, tarball hashes, the read-only install). Null for a node answer.
       let classSource = null;

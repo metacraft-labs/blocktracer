@@ -203,11 +203,14 @@ doAssert captureDirs.len > 0, "no chain captures under " & chainFixtures
 # Each capture is ingested from a bound COPY (`bound_capture.boundCopy`, whose header
 # justifies the edit): the suites in this file are about how a page shows source it
 # IS allowed to show. Suites 20 and 21 keep the arms over the capture as committed,
-# which is shown at the bytecode level.
+# which is shown at the bytecode level. The committed `artifact-resolution.json`
+# sidecars are SYNTHETIC fixtures (client/fixtures/chain/README.md), so the ingest is
+# asked to read them (`syntheticSidecars`), which only a test build can be.
 var ingests: seq[IngestResult]
 for d in captureDirs:
   let bound = boundCopy(d, "chainprov")
-  ingests.add ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: workDir, snapshotDir: bound))
+  ingests.add ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: workDir, snapshotDir: bound,
+                                          syntheticSidecars: true))
   removeDir bound
 var ing: IngestResult
 for r in ingests:
@@ -3228,14 +3231,20 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
     let md = getTempDir() / ("bt-pos-mut-" & $getCurrentProcessId())
     removeDir(md); createDir(md)
     copyDir(snapshotDir, md / "cap")
-    # The committed sidecar's runtime revision is not one the trust table lists, so
-    # the copy names the pinned one (`bound_capture.restampSidecar`); otherwise the
-    # ingest would ignore the sidecar and never read the column under test.
-    ck restampSidecar(md / "cap")
+    # The committed sidecar is a SYNTHETIC fixture, so the ingest below is asked to
+    # read it (`syntheticSidecars`); otherwise it would ignore the sidecar, as
+    # production does, and never read the column under test.
     let side = md / "cap" / "artifact-resolution.json"
+    ck parseJson(readFile(side))["measuredBy"]{"synthetic"} == %true
     var doc = parseJson(readFile(side))
     var mutated = 0
     for e in doc["transactions"]:
+      # Its entries predate `executedClassFrom`; the source a pinned writer states
+      # (`node-at-block`) is stated, so the binder does not doubt the row and the
+      # positions column is read (as `bound_capture.bindCapture` does).
+      if e{"artifacts"} != nil and e["artifacts"].kind == JArray:
+        for a in e["artifacts"]:
+          if a{"executedClassFrom"}.getStr.len == 0: a["executedClassFrom"] = %"node-at-block"
       let p = e{"positions"}
       if p == nil or p.kind != JObject: continue
       # Drop one entry from a single column — the smallest lie the file can tell.
@@ -3247,7 +3256,7 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
     var msg = ""
     try:
       discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: md / "tree",
-                                          snapshotDir: md / "cap"))
+                                          snapshotDir: md / "cap", syntheticSidecars: true))
     except ValueError as e:
       raised = true
       msg = e.msg
@@ -5678,16 +5687,29 @@ const
   GateTx = "0x0a807e4e9909fc66ceeb52e4192406077a06ce378ab9e00717555fbd41b50592"
   GateClass = "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4"
 
-proc gateTree(tag: string, bound: bool): string =
+proc gateTree(tag: string, bound: bool, asCommitted = false): string =
+  ## `bound` binds the copy (`bindCapture`); otherwise its binding is removed
+  ## (`unbindCapture`), which is the capture as its runtime wrote it. `asCommitted`
+  ## ingests the committed capture with neither edit.
   let src = chainFixtures / GateChain
   let inDir = getTempDir() / ("bt-gate-in-" & tag)
   result = getTempDir() / ("bt-gate-out-" & tag)
   removeDir inDir
   removeDir result
   copyDir(src, inDir)
-  if bound: bindCapture(inDir)
+  if not asCommitted:
+    if bound: bindCapture(inDir) else: unbindCapture(inDir)
   discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result, snapshotDir: inDir))
   removeDir inDir
+
+proc unboundCopyOf(tag: string): string =
+  ## A copy of the committed capture with its binding removed (`unbindCapture`): the
+  ## capture as its runtime wrote it, for a run that must withhold the class. The caller
+  ## removes it.
+  result = getTempDir() / ("bt-gate-unbound-" & tag)
+  removeDir result
+  copyDir(chainFixtures / GateChain, result)
+  unbindCapture(result)
 
 proc noirDocuments(outDir: string): int =
   let s = debugSessionFor(newDataRoot(outDir), GateChain, GateTx)
@@ -5772,12 +5794,21 @@ suite "21 — the source pane reads the class decision":
     ck "FeeJuice::public_dispatch" in gateFrameNames(outDir)
     ck gateBadge(outDir) != "Bytecode only"
 
-  test "the committed capture, which states no binding, shows none of them":
+  test "the capture as its runtime wrote it, which states no binding, shows none of them":
     let outDir = gateTree("asis", bound = false)
     defer: removeDir outDir
     ck noirDocuments(outDir) == 0
     ck "FeeJuice::public_dispatch" notin gateFrameNames(outDir)
     ck gateBadge(outDir) == "Bytecode only"
+
+  test "the committed capture, bound to the pinned release, shows all three":
+    # As committed: `tools/chain/bind-pinned-records.mjs` stated the pinned binding on
+    # its FeeJuice records, with debug information re-derived from the release.
+    let outDir = gateTree("committed", bound = false, asCommitted = true)
+    defer: removeDir outDir
+    ck noirDocuments(outDir) > 0
+    ck "FeeJuice::public_dispatch" in gateFrameNames(outDir)
+    ck gateBadge(outDir) != "Bytecode only"
 
   test "a transaction object that states a decision is not read":
     let outDir = gateTree("txonly", bound = true)
@@ -5828,13 +5859,16 @@ suite "21 — the source pane reads the class decision":
 
   test "a later full generation that withholds the class withdraws it from the pane":
     # A published object is never deleted, so the first generation's pointer is still
-    # in the tree; the second generation, from the capture as committed (no binding),
-    # replaces it with a withdrawal.
+    # in the tree; the second generation, from the capture stating no binding, replaces
+    # it with a withdrawal.
     let outDir = gateTree("full-withdraw", bound = true)
-    defer: removeDir outDir
+    let unbound = unboundCopyOf("full-withdraw")
+    defer:
+      removeDir outDir
+      removeDir unbound
     ck noirDocuments(outDir) > 0
     discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, generation: "2",
-                                        snapshotDir: chainFixtures / GateChain))
+                                        snapshotDir: unbound))
     ck noirDocuments(outDir) == 0
     ck "FeeJuice::public_dispatch" notin gateFrameNames(outDir)
     ck gateBadge(outDir) == "Bytecode only"
@@ -5842,12 +5876,14 @@ suite "21 — the source pane reads the class decision":
   test "a delta that withholds the class its base admits withdraws it from the pane":
     let served = gateTree("delta-withdraw", bound = true)
     let delta = getTempDir() / "bt-gate-out-delta-withdraw-delta"
+    let unbound = unboundCopyOf("delta-withdraw")
     removeDir delta
     defer:
       removeDir served
       removeDir delta
+      removeDir unbound
     discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: delta, baseDir: served, generation: "2",
-                                        snapshotDir: chainFixtures / GateChain))
+                                        snapshotDir: unbound))
     # The delta published over its base, as the caller merges them.
     for p in walkDirRec(delta):
       let rel = relativePath(p, delta)
@@ -5874,4 +5910,5 @@ suite "21 — the source pane reads the class decision":
       ck gateBadge(outDir) == "Bytecode only"
 
   test "assertion count":
-    expectCount(3 + 3 + 2 + 3 + 5 + 2 + 4 + 3 + 3 * 2)
+    # The second 3 is the committed (bound) capture's arm.
+    expectCount(3 + 3 + 3 + 2 + 3 + 5 + 2 + 4 + 3 + 3 * 2)

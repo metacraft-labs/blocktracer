@@ -21,8 +21,13 @@
 ## Any value may carry `type: NAME`: it, and the values nested in it, are written
 ## with that type, registered in the type table under NAME (e.g. `[u8; 5]`,
 ## `str<5>`); otherwise the type is `Field`.
+##
+## BYTE-DETERMINISTIC: the same spec, written to any `out`, gives the same bytes. The
+## writer otherwise mints a fresh UUIDv7 `recording_id` for every container (its
+## metadata member), so two writes of one spec differed; the id is derived from the
+## spec instead (`fixtureRecordingId`).
 
-import std/[json, os, strutils, tables]
+import std/[json, os, sha1, strutils, tables]
 import results
 import codetracer_trace_types
 import codetracer_ctfs/[compact, base40]
@@ -81,11 +86,25 @@ proc registerValueTypes(w: var MultiStreamTraceWriter, j: JsonNode) =
     for x in j: registerValueTypes(w, x)
   else: discard
 
+proc fixtureRecordingId*(spec: JsonNode): string =
+  ## The container's `recording_id`, derived from the spec (its `out` left out): the
+  ## SHA-1 of the spec's canonical JSON, laid out as a canonical UUIDv7 (version
+  ## nibble 7, variant bits 10, lowercase, hyphenated), which the writer requires.
+  var s = spec.copy
+  if s.kind == JObject and s.hasKey("out"): s.delete("out")
+  let h = ($secureHash($s)).toLowerAscii   # 40 hex digits
+  var hex = h[0 ..< 32]
+  hex[12] = '7'                                                   # version
+  hex[16] = "89ab"[parseHexInt($hex[16]) and 3]                   # variant 10
+  hex[0 ..< 8] & "-" & hex[8 ..< 12] & "-" & hex[12 ..< 16] & "-" & hex[16 ..< 20] &
+    "-" & hex[20 ..< 32]
+
 proc main(): int =
   let spec = parseJson(readFile(paramStr(1)))
   let outPath = spec["out"].getStr
   let fullPath = outPath & ".full"
-  var w = initMultiStreamWriter(fullPath, "aztec-live-chain-replay").get
+  var w = initMultiStreamWriter(fullPath, "aztec-live-chain-replay",
+                                recordingId = fixtureRecordingId(spec)).get
   doAssert w.setWorkdir("/aztec").isOk
   let table = spec{"lineCountTable"}.getBool
   if table: doAssert w.enableLineCountTable().isOk

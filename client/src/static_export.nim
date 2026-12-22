@@ -28,6 +28,7 @@ import blocktracer/contract/chain_profile  # `dsDeclared`: whether a registry ro
 import blocktracer/contract/versionidx  # the per-chain ledger-version index (globalVersion chains)
 import blocktracer/demo/generator
 import blocktracer/chain/ingest
+import blocktracer/chain/rederive  # `nodeDebugDigester`: the digest tool a production ingest runs
 import blocktracer/contract/container_encoding
 
 const PublishedEncoding* = ceBrotli
@@ -582,10 +583,20 @@ proc exportSite() =
     # brotli has no magic number, the manifest's `encoding`/`storedBytes`/
     # `storedHash` are what say so — which is exactly why those three fields
     # exist.
+    # THE DEBUG DIGEST TOOL, AS A PRODUCTION INGEST RUNS IT (SEC-962). The ingest shows a
+    # bundle the capture offers only when its debug digest, recomputed by the shared rule
+    # from the debug information the bundle carries, equals every recorded digest
+    # (`tools/chain/debug-digest.mjs`, which `ingest-range.mjs` passes the chain ingest).
+    # Without a digester every such bundle is withheld, so a class whose records state the
+    # pinned binding would be published at the bytecode level here while the chain ingest
+    # admits it. `node` is on the build's PATH (`packages.default`'s `nodejs`); a missing
+    # one makes the digester answer "not recomputed", which withholds, never admits.
     let ing = ingestSnapshot(IngestConfig(outDir: OutputDir,
                                           snapshotDir: snapshotDir,
                                           scope: isCuratedIfWhole,
-                                          containerEncoding: PublishedEncoding))
+                                          containerEncoding: PublishedEncoding,
+                                          debugDigest: nodeDebugDigester(
+                                            repoRoot() / "tools" / "chain" / "debug-digest.mjs")))
     # A chain with NO traces is reported as such rather than omitted. It is the
     # expected outcome on a chain whose transactions arrive further apart than
     # the replay window is wide, and a build log that quietly said nothing about

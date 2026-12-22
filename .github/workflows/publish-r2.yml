@@ -225,9 +225,11 @@ on:
           publish was KILLED — the lease is released by its holder and a
           SIGKILLed process releases nothing, which `publisher.nim` records as
           "a stale lease is a manual/operational concern, deliberately not
-          auto-broken here to keep single-writer honest". The step prints each
-          lock's holder before removing it, and the step below it prints the
-          lease state on EVERY run whether or not this is set.
+          auto-broken here to keep single-writer honest". The publisher breaks
+          them itself (`--break-stale-leases`), only after its container scan
+          has passed, and prints each lock's holder as it removes it; the
+          "Who holds the publish leases?" step prints the lease state on EVERY
+          run whether or not this is set.
         type: boolean
         default: false
       verify-origin:
@@ -291,6 +293,21 @@ jobs:
     # timeout to decide it.
     timeout-minutes: 600
     steps:
+      # The live bucket takes only a render-over-live publish; this step refuses anything
+      # else before any build or write (checked by tools/deploy/check-publish-flags.mjs).
+      - name: Publishes into the live bucket require render-over-live
+        env:
+          BUCKET: ${{ inputs.bucket }}
+          LIVE_BUCKET: ${{ secrets.R2_BUCKET || 'blocktracer' }}
+          RENDER_OVER_LIVE: ${{ inputs.render-over-live }}
+        run: |
+          set -euo pipefail
+          if [ "$BUCKET" = "$LIVE_BUCKET" ] && [ "$RENDER_OVER_LIVE" != "true" ]; then
+            echo "::error::refusing: publishes into the live bucket require render-over-live."
+            exit 1
+          fi
+          echo "target bucket: not the live bucket, or a render-over-live publish"
+
       # BEFORE the checkout, because the checkout is what dies. A tree copied
       # out of the Nix store keeps the store's 0555, and nothing can be
       # unlinked from a directory that has no write bit -- so actions/checkout
@@ -412,6 +429,7 @@ jobs:
           ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2016 # single-quoted on purpose: the script runs, and expands, inside the dev shell's bash -c
           nix develop .#ci --command bash -euo pipefail -c '
             locks=$(aws s3 ls "s3://$BUCKET/_leases/" --endpoint-url "$ENDPOINT" 2>/dev/null || true)
             if [ -z "$locks" ]; then echo "leases: none held"; exit 0; fi
@@ -529,6 +547,7 @@ jobs:
           # of it. That is why the retry wraps the sync rather than replacing
           # the `set -e`: each attempt is idempotent, and the step still fails
           # loudly if the origin is genuinely unavailable.
+          # shellcheck disable=SC2016 # single-quoted on purpose: the script runs, and expands, inside the dev shell's bash -c
           nix develop .#ci --command bash -euo pipefail -c '
             # `registry` IS IN THIS LIST AND WITHOUT IT A render-over-live
             # PUBLISH SHIPS THE REAL CHAINS AS NON-DEBUGGABLE.
@@ -600,7 +619,17 @@ jobs:
                    "($attempt attempt(s))"
             done
           '
-          echo "LIVE_ORIGIN=$LIVE_ORIGIN" >> "$GITHUB_ENV"
+          # LIVE_ORIGIN IS WRITTEN TO GITHUB_ENV ONLY AS A PLAIN ABSOLUTE PATH (letters,
+          # digits, `.`, `_`, `-` and `/`), checked right before the write: the file is read
+          # line by line, so a value with a newline would set further variables of this job.
+          # The characters are listed, not ranges, so no locale widens the class, and the
+          # refusal does not print the value, so it cannot carry a workflow command either.
+          live_origin_shape='^/[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-]*$'
+          if ! [[ "$LIVE_ORIGIN" =~ $live_origin_shape ]]; then
+            echo "::error::the live origin directory is not a plain absolute path; refusing to write it to GITHUB_ENV."
+            exit 1
+          fi
+          printf 'LIVE_ORIGIN=%s\n' "$LIVE_ORIGIN" >> "$GITHUB_ENV"
           staged=$(find "$LIVE_ORIGIN" -type f | wc -l)
           echo "staged $staged object(s) from s3://$LIVE_BUCKET/{d,idx,t,src,registry}"
           # AN EMPTY STAGE IS A REFUSAL. Every later step treats `$LIVE_ORIGIN`
@@ -824,6 +853,7 @@ jobs:
           PIN_REPORT="$RUNNER_TEMP/pointer-pin.txt"
           : > "$PIN_REPORT"
           export LIVE_ORIGIN PIN_REPORT
+          # shellcheck disable=SC2016 # single-quoted on purpose: the script runs, and expands, inside the dev shell's bash -c
           nix develop .#ci --command bash -euo pipefail -c '
             [ -d "$LIVE_ORIGIN/d" ] || exit 0
             for chain_dir in "$LIVE_ORIGIN"/d/*/; do
@@ -1045,9 +1075,11 @@ jobs:
         #
         # So the flag follows the publish shape, and the sidecar gap is named
         # here rather than hidden behind a passing gate.
+        env:
+          RENDER_OVER_LIVE: ${{ inputs.render-over-live }}
         run: |
           set -euo pipefail
-          if [ "${{ inputs.render-over-live }}" = "true" ]; then
+          if [ "$RENDER_OVER_LIVE" = "true" ]; then
             echo "A3: NOT REQUIRED — the containers are the live bucket's and this" \
                  "tree does not carry them. See the comment above for what the live" \
                  "tree's artifacts are missing and why it does not block the design."
@@ -1132,37 +1164,21 @@ jobs:
           nix develop .#ci --command node tools/deploy/check-recordings-named.mjs \
             --dir site --live-origin "$LIVE_ORIGIN"
 
-      - name: Break stale publish leases
-        if: ${{ inputs.dry-run == false && inputs.break-stale-leases == true }}
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-          BUCKET: ${{ inputs.bucket }}
-          ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-        run: |
-          set -euo pipefail
-          nix develop .#ci --command bash -euo pipefail -c '
-            locks=$(aws s3 ls "s3://$BUCKET/_leases/" --endpoint-url "$ENDPOINT" 2>/dev/null || true)
-            if [ -z "$locks" ]; then
-              echo "break-stale-leases: nothing is held — no lock to break."
-              echo "That is not an error: it means the state this input exists for"
-              echo "is not the state the bucket is in."
-              exit 0
-            fi
-            printf "%s\n" "$locks" | awk "{print \$4}" | while read -r k; do
-              [ -n "$k" ] || continue
-              who=$(aws s3 cp "s3://$BUCKET/_leases/$k" - --endpoint-url "$ENDPOINT" 2>/dev/null | tr -d "\n" || true)
-              echo "breaking _leases/$k (was held by: ${who:-<unreadable>})"
-              aws s3 rm "s3://$BUCKET/_leases/$k" --endpoint-url "$ENDPOINT"
-            done
-          '
-
       - name: Publish
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
+          # The inputs this step reads, passed as environment variables rather than
+          # written into the script as expressions, so the script text is fixed.
+          BUCKET: ${{ inputs.bucket }}
+          ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          RENDER_OVER_LIVE: ${{ inputs.render-over-live }}
+          REFRESH_INPUT: ${{ inputs.refresh }}
+          CHAIN_INPUT: ${{ inputs.chain }}
+          BREAK_STALE_LEASES: ${{ inputs.break-stale-leases }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          ALLOW_FOREIGN_CHAINS: ${{ inputs.allow-foreign-chains }}
         run: |
           set -euo pipefail
           nix develop .#ci --command nim c --hints:off -d:release \
@@ -1234,10 +1250,13 @@ jobs:
           # existence. The containers those pages point at were already in the
           # bucket and byte-identical, so the publish was simultaneously
           # correct and useless.
-          REFRESH=""
-          if [ "${{ inputs.render-over-live }}" = "true" ] || \
-             [ "${{ inputs.refresh }}" = "true" ]; then
-            REFRESH="--refresh"
+          #
+          # THE FLAGS ARE ARRAYS, each holding zero or more whole arguments, and are
+          # expanded quoted ("${REFRESH[@]}"), so no value is ever split or globbed.
+          REFRESH=()
+          if [ "$RENDER_OVER_LIVE" = "true" ] || \
+             [ "$REFRESH_INPUT" = "true" ]; then
+            REFRESH=(--refresh)
             echo "publishing with --refresh: every key-existence object is re-read" \
                  "and superseded where the bytes differ. Without it the entry pages" \
                  "are skipped, because their keys already exist in the bucket."
@@ -1245,29 +1264,53 @@ jobs:
           # ONE CHAIN OR EVERY CHAIN. Empty is every chain, which is what
           # every run before 2026-11-02 did; see the input's own description
           # for why a one-chain pass is worth having.
-          CHAIN_ARG=""
-          if [ -n "${{ inputs.chain }}" ]; then
-            if [ ! -d "site/d/${{ inputs.chain }}" ]; then
-              echo "::error::chain '${{ inputs.chain }}' is not in this tree." \
-                   "The tree carries: $(ls site/d 2>/dev/null | tr '\n' ' ')." \
+          #
+          # THE INPUT IS A CHAIN NAME, CHECKED FIRST: one lowercase letter or digit, then
+          # lowercase letters, digits and `-`. That is every chain this site serves, and
+          # it excludes `.` and `..` (directories the tree test below would accept), a
+          # leading `-` (a flag), `/`, spaces and every control character. It reaches the
+          # script only through the step's env:, and the characters are listed, not a
+          # range, so no locale widens the class. No message prints the input: a refusal
+          # is a workflow command, which the runner would read the input's text into.
+          CHAIN_ARG=()
+          if [ -n "$CHAIN_INPUT" ]; then
+            chain_shape='^[abcdefghijklmnopqrstuvwxyz0123456789][abcdefghijklmnopqrstuvwxyz0123456789-]*$'
+            if ! [[ "$CHAIN_INPUT" =~ $chain_shape ]]; then
+              echo "::error::the chain input is not a chain name (lowercase letters, digits and -," \
+                   "starting with a letter or digit); refusing."
+              exit 1
+            fi
+            if [ ! -d "site/d/$CHAIN_INPUT" ]; then
+              carried=""
+              for c in site/d/*/; do [ -d "$c" ] && carried+="$(basename "$c") "; done
+              echo "::error::the chain input names no chain in this tree." \
+                   "The tree carries: ${carried:-nothing}." \
                    "A name that is not there would publish nothing and report" \
                    "success, which is the failure shape this workflow has been" \
                    "bitten by before."
               exit 1
             fi
-            CHAIN_ARG="--chain ${{ inputs.chain }}"
-            echo "publishing ONE chain: ${{ inputs.chain }}"
+            CHAIN_ARG=(--chain "$CHAIN_INPUT")
+            echo "publishing ONE chain: $CHAIN_INPUT"
           fi
 
-          if [ "${{ inputs.dry-run }}" = "true" ]; then
+          # STALE LEASES ARE BROKEN BY THE PUBLISHER, AFTER ITS CONTAINER SCAN HAS PASSED
+          # (SEC-962): a run the scan refuses deletes nothing, where a separate `aws s3 rm`
+          # step before the publish deleted the leases whatever the scan then said.
+          BREAK=()
+          if [ "$BREAK_STALE_LEASES" = "true" ]; then
+            BREAK=(--break-stale-leases)
+          fi
+
+          if [ "$DRY_RUN" = "true" ]; then
             # The local backend mirrors the same key layout, so this exercises
             # classification, the lease and the pointer order without a
             # credential and without touching the bucket.
             ./blocktracer-publish --tree site --backend local --dest "$RUNNER_TEMP/dry" \
-              $REFRESH $CHAIN_ARG
+              "${REFRESH[@]}" "${CHAIN_ARG[@]}"
             echo "dry run: $(find "$RUNNER_TEMP/dry" -type f | wc -l) objects would be written" \
-                 "under the SAME flags the real run would use (${REFRESH:-no --refresh}," \
-                 "${CHAIN_ARG:-every chain})"
+                 "under the SAME flags the real run would use (${REFRESH[*]:-no --refresh}," \
+                 "${CHAIN_ARG[*]:-every chain})"
             exit 0
           fi
 
@@ -1287,8 +1330,8 @@ jobs:
           # `aws` on PATH — the guard calls it directly and
           # `publish/objectstore.nim`'s `S3ObjectStore.putMany` shells out to
           # `aws s3 cp --recursive`, once per Content-Encoding.
-          export BUCKET='${{ inputs.bucket }}'
-          export ENDPOINT='${{ secrets.R2_ENDPOINT }}'
+          # Both come from the step's env:, so they are exported already.
+          export BUCKET ENDPOINT
 
           # THE GUARD THAT MAKES THIS SAFE TO POINT AT PRODUCTION.
           #
@@ -1311,7 +1354,7 @@ jobs:
             # column zero, and everything here is indented inside a YAML block
             # scalar, so the quoted form would never terminate.
             missing=$(nix develop .#ci --command python3 -c 'import json,sys; live=set(json.loads(sys.argv[1]).get("chains",{})); here=set(json.load(open("site/registry/chains.v1.json"))["chains"]); print(",".join(sorted(live-here)))' "$live")
-            if [ -n "$missing" ] && [ "${{ inputs.allow-foreign-chains }}" != "true" ]; then
+            if [ -n "$missing" ] && [ "$ALLOW_FOREIGN_CHAINS" != "true" ]; then
               echo "::error::s3://$BUCKET already serves chain(s) this tree does" \
                    "not contain: $missing. This tree is a subset of what is" \
                    "live, and the site objects it would overwrite (index.html," \
@@ -1328,7 +1371,7 @@ jobs:
             --backend s3 \
             --bucket "$BUCKET" \
             --endpoint "$ENDPOINT" \
-            $REFRESH $CHAIN_ARG
+            "${REFRESH[@]}" "${CHAIN_ARG[@]}" "${BREAK[@]}"
 
       # A green publish is a claim about a process; the objects being served
       # is a claim about the bucket. This project has been bitten by that
@@ -1418,8 +1461,10 @@ jobs:
           AWS_DEFAULT_REGION: auto
           BUCKET: ${{ inputs.bucket }}
           ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          DRY_RUN: ${{ inputs.dry-run }}
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2016 # single-quoted on purpose: the script runs, and expands, inside the dev shell's bash -c
           nix develop .#ci --command bash -euo pipefail -c '
             rc=0
             # ── DOES THE BUCKET EXIST AND CAN THIS IDENTITY READ IT? ───────
@@ -1511,7 +1556,7 @@ jobs:
               fi
               if [ "$n_missing" -gt 0 ]; then
                 printf "%s\n" "$missing" | awk -v c=$cap "NF && ++i<=c {print \"    MISSING \" \$0}"
-                if [ "${{ inputs.dry-run }}" = "true" ] && \
+                if [ "$DRY_RUN" = "true" ] && \
                    case "$content_hashed" in *" $prefix "*) true;; *) false;; esac; then
                   echo "    the $n_missing key(s) above are content-hashed names this" \
                        "tree invented and this DRY RUN did not upload. Not a finding —" \
@@ -1568,6 +1613,7 @@ jobs:
           ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         run: |
           set -euo pipefail
+          # shellcheck disable=SC2016 # single-quoted on purpose: the script runs, and expands, inside the dev shell's bash -c
           nix develop .#ci --command bash -euo pipefail -c '
             if [ "$BUCKET" = "$LIVE_BUCKET" ]; then
               echo "target bucket vs live bucket: SAME NAME"
@@ -1715,7 +1761,9 @@ jobs:
       # thing to be red about: the remedy is another publish, not a retry.
       - name: Does the published tree carry CodeTracer's design?
         if: ${{ inputs.dry-run == false }}
+        env:
+          VERIFY_ORIGIN: ${{ inputs.verify-origin }}
         run: |
           set -euo pipefail
           nix develop .#ci --command node tools/deploy/check-design-parity.mjs \
-            --origin "${{ inputs.verify-origin }}"
+            --origin "$VERIFY_ORIGIN"

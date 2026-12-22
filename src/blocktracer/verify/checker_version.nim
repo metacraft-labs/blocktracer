@@ -15,7 +15,7 @@
 
 import std/os
 
-const ContainerScanVersion* = "container-scan/7"
+const ContainerScanVersion* = "container-scan/8"
   ## Part of every cache key a caller derives from this module's verdict: a change
   ## to what is decoded or how it is judged changes this, so no verdict reached by
   ## an older rule is reused (`verify/container_scan`'s rules). `/2`: variable values are decoded and judged. `/3`:
@@ -24,13 +24,17 @@ const ContainerScanVersion* = "container-scan/7"
   ## and withheld function names in events are judged too. `/7`: `meta.dat`'s
   ## strings and every member's stored bytes are matched against the private-path
   ## patterns, and a path-table entry an upstream allow-list entry lists is marked
-  ## excusable rather than reported outright.
+  ## excusable rather than reported outright. `/8`: an excusable text carries EVERY
+  ## allow-list entry that lists it (`excuseGroups`), not only the first.
 
-const ServedTreesVersion* = "served-trees/8"
+const ServedTreesVersion* = "served-trees/9"
   ## /8: above both lines it joins, so no verdict cached by either is reused: the
   ## private-path checks (/7) and the per-transaction withholding (/4 on its own line).
   ## A transaction the served generation withholds is judged with every class
   ## withheld, and no allow-listed upstream path excuses anything in its containers.
+  ## /9: a text listed by several entries is excused by any one whose class the served
+  ## facts resolve (`chooseExcusing`), all other conditions holding for every chosen
+  ## entry; the verdict's `excuse` is per text.
 const TraceFormatSrc* {.strdefine.} = ""
   ## The pinned library's source path the build was handed (its store path names
   ## its content), part of the checker version.

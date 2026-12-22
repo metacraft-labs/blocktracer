@@ -1760,6 +1760,9 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // THE SITE PATH'S TERMS GATE AND THE HISTORY BACKFILL, offline (stub HTTP on
     // loopback), so its `BASE_ARMS` is its total. Chain-Data-Ingestion §4.8 and §6.2 ⑤.
     ['site-publish-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE DAILY FULL STORE-BODY RE-VERIFY AND ITS READ-BACK, offline (a stub verifier), so its
+    // `BASE_ARMS` is its total. Chain-Data-Ingestion §6.2 ③b.
+    ['reverify-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     // THE FOLLOWER'S FINALITY RE-CHECK, offline (the node is a function). Its EXPECTED is
     // its total, the source mutant included. Issue 2026-12-16 (orphaned reorged blocks).
     ['follower-finality-selftest.mjs', /^const EXPECTED = (\d+);/m],
@@ -1813,11 +1816,20 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // The scratch attestation's guard compiles every production entry point with the
     // trace-format library on the path, so it needs the dev shell too.
     ['scratch-attestation-guard-selftest.mjs', 'tools/chain/scratch-attestation-guard-selftest.mjs'],
-    // Offline and node only, but registering it in `chain-selftest` is a workflow change;
-    // until that lands, `just sec962-selftest` runs it.
+    // Offline and node only. ci.yml runs it in its own step, and `just sec962-selftest`
+    // runs it too.
     ['publish-invocations-selftest.mjs', 'tools/chain/publish-invocations-selftest.mjs'],
+    // Builds the production ingest (`nim`, the dev shell) to show it never reads a
+    // sidecar marked synthetic; `just sec962-selftest` runs it.
+    ['synthetic-sidecar-production-selftest.mjs', 'tools/chain/synthetic-sidecar-production-selftest.mjs'],
     // The Linux-only rule for chain data builds both entry points with the decoder.
     ['chain-data-host-selftest.mjs', 'tools/chain/chain-data-host-selftest.mjs'],
+    // The pinned-release binding tool: its suite re-derives FeeJuice from the release
+    // tarball, which the dev shell exports ($BT_PROTOCOL_CONTRACTS_53_TGZ).
+    ['bind-pinned-records-selftest.mjs', 'tools/chain/bind-pinned-records-selftest.mjs'],
+    // The loopback transcript endpoint: offline and node only, so it belongs in `declared`
+    // with a count in its own `ci.yml` step once that workflow change is reviewed.
+    ['transcript-endpoint-selftest.mjs', 'tools/chain/transcript-endpoint-selftest.mjs'],
   ];
   const terms = [];
   for (const [file, re] of declared) {

@@ -1,0 +1,15 @@
+{
+ "chain": "gate-fixture",
+ "epoch": 1,
+ "states": {
+  "0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a": {
+   "canonical": true
+  },
+  "0x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b": {
+   "canonical": true
+  },
+  "0x0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c": {
+   "canonical": true
+  }
+ }
+}

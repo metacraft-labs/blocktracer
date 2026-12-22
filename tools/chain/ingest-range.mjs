@@ -65,7 +65,7 @@
 //   node tools/chain/ingest-range.mjs --from N --to M \
 //     [--url https://aztec-testnet.drpc.org] [--chain aztec-testnet] \
 //     [--state .chain-state/<chain>] [--ingest-bin ./blocktracer-chain-ingest] \
-//     [--publish-bin ./blocktracer-publish] \
+//     [--publish-bin ./blocktracer-publish (default: the in-repo build)] \
 //     [--backend local|s3] [--dest DIR | --bucket B --endpoint U --prefix P \
 //      --live-copy DIR] \
 //     [--no-publish] [--no-merge] [--refetch] [--pad 9] [--json] \
@@ -147,6 +147,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdir
          linkSync, copyFileSync } from 'node:fs';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { scannedPublishArgv } from './scanned-publish.mjs';
+import { binDigestFields, defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
   publishableProvenance } from './lib/node-trust.mjs';
@@ -212,7 +213,7 @@ const to = Number(arg('to', undefined));
 const pad = Number(arg('pad', 9));
 const stateDir = resolve(arg('state', `.chain-state/${chain}`));
 const ingestBin = arg('ingest-bin', 'blocktracer-chain-ingest');
-const publishBin = arg('publish-bin', 'blocktracer-publish');
+const publishBin = arg('publish-bin', defaultPublishBin());
 // `blocktracer-publish`'s "re-run" status (`ExitPublishRaced` in publisher.nim).
 const EXIT_PUBLISH_RACED = 4;
 const backend = arg('backend', 'local');
@@ -411,6 +412,12 @@ if (registrySeed) {
   }
 }
 
+// THE PUBLISHER, after every argument has been read and checked (a bad argument, a missing
+// range and a re-decide left pending each keep their own answer) and before anything is
+// fetched, replayed or written: a missing or non-executable publisher is refused now, not
+// after the fetch, the replay and the ingest (lib/publish-bin.mjs).
+{ const why = publishBinRefusal(publishBin, { publishes: !noPublish }); if (why) die(why); }
+
 const say = (m) => { if (!jsonOnly) console.error(`ingest-range: ${m}`); };
 const padN = (n) => String(n).padStart(pad, '0');
 const rangeKey = `${padN(from)}-${padN(to)}`;
@@ -433,9 +440,6 @@ function codeVersion() {
     const r = spawnSync('git', a, { cwd: process.cwd(), encoding: 'utf8' });
     return r.status === 0 ? r.stdout.trim() : '';
   };
-  const digest = (p) => {
-    try { return sha(readFileSync(p)).slice(0, 16); } catch { return ''; }
-  };
   const resolveBin = (b) => {
     if (b.includes('/')) return resolve(b);
     const r = spawnSync('command', ['-v', b], { shell: true, encoding: 'utf8' });
@@ -444,8 +448,10 @@ function codeVersion() {
   return {
     commit: git(['rev-parse', 'HEAD']),
     dirty: git(['status', '--porcelain']).length > 0,
-    ingestBinDigest: digest(resolveBin(ingestBin)),
-    publishBinDigest: digest(resolveBin(publishBin)),
+    // A binary that cannot be read is recorded as absent (`null` and `…Missing: true`),
+    // never as the digest '' (lib/publish-bin.mjs `binDigestFields`).
+    ...binDigestFields('ingestBin', resolveBin(ingestBin)),
+    ...binDigestFields('publishBin', resolveBin(publishBin)),
   };
 }
 

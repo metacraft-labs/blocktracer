@@ -1427,19 +1427,32 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 177 arms, host-independent: a stub node and body store on loopback, no network.
+        # 190 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
         # re-decided set (§6.2 ⑥) replaces only `runtime-refused` and (L6) `not-first-in-block` follower rows and undecided or `not-first-in-block`
         # history rows, and a generic-Error row still waiting for its set publishes as
         # `not-attempted`, never as its old `runtime-refused` verdict; the audit refuses, exit 65, a tree tracing a transaction no follower
-        # or history row records. Seventeen of them rewrite the shipped source and must redden the
+        # or history row records. Twenty-two of them rewrite the shipped source and must redden the
         # suite. §6.2 ⑤: the history backfill lists every transaction
         # as a named row, seals only a contiguous range from one rollup, and resumes. The
         # delta refuses a published range that is not one chain (a broken seam, a hole, a
         # fork), and a second sealed history fills a hole in the follower's range.
         run: node tools/chain/site-publish-selftest.mjs
+
+      - name: Does the daily full store-body re-verify record every outcome, and does its read-back fail on each incident?
+        # 75 arms, host-independent: a stub verifier over computed deltas (one over a real sealed
+        # history), the reporter run as a CLI; plus one per source mutant.
+        #
+        # Chain-Data-Ingestion §6.2 ③b: the full run refuses --base and re-reads every store body;
+        # it writes <dir>/<chain>/last.json (and a dated copy) atomically, mode 0644, on EVERY
+        # outcome; the reporter, which the site tick runs as its first check, fails on a refusal,
+        # a non-zero exit, a run older than 26 h, and a missing, unparseable, malformed or
+        # symlinked record, a run that covered other sets or nothing, and a group/other-writable
+        # record path. Twenty-eight source mutants (twenty-nine where the tick's incremental skip
+        # has landed) must each redden the suite.
+        run: node tools/chain/reverify-selftest.mjs
 
       - name: Does the follower replace a block a reorg replaced?
         # 46 assertions, host-independent: the node is a function over a canonical chain
@@ -1467,6 +1480,13 @@ jobs:
         # that replays refuses an undeclared node before it sends that node a single
         # request, each refusal beside the control that is admitted.
         run: node tools/chain/node-trust-selftest.mjs
+
+      - name: Does every publish run the in-repo publisher, and nothing else write a bucket?
+        # Offline, node only (SEC-962). Every workflow, script and chain driver runs the
+        # in-repo blocktracer-publish with no flag that relaxes its container scan; the
+        # three R2 upload paths are pinned by name; and no bucket command outside the
+        # publisher uploads content (each one is listed, exactly, with its class).
+        run: node tools/chain/publish-invocations-selftest.mjs
 
       - name: Does the body proxy's cross-check refuse a second node that disagrees?
         # 44 assertions, offline: two local nodes and a stub runtime. Every historic answer

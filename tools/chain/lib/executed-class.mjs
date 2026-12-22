@@ -27,7 +27,7 @@ const sameHex = (a, b) => typeof a === 'string' && typeof b === 'string' && a.to
 /**
  * The executed class id of `address` in traced row `row`, and where it came from:
  * `{ classId, from: 'capture' | 'node-at-block' }`, or `{ refused: EXECUTED_CLASS_UNKNOWN, detail }`.
- * `getContractAtBlock(address, blockNumber)` is a block-pinned instance query (`node_getContract`
+ * `getContractAtBlock(address, blockNumber)` is a block-pinned instance query (`aztec_getContract`
  * with the block); it is never called without the row's block.
  */
 export async function executedClassIdFor(row, address, getContractAtBlock) {

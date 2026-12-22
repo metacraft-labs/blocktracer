@@ -136,8 +136,8 @@ console.log('MUTANT: a module the publisher imports imports the attestation');
   cpSync(join(REPO, 'config.nims'), join(root, 'config.nims'));
   const target = join(root, 'src/blocktracer/verify/publish_scan.nim');
   const before = readFileSync(target, 'utf8');
-  const after = before.replace('import ./[container_scan, private_paths, served_trace_rules, upstream_paths]\n',
-    'import ./[container_scan, private_paths, served_trace_rules, upstream_paths]\nimport ../rehearse/scan_attestation\n');
+  const after = before.replace('import ./[container_scan, private_paths, served_facts_rules, served_trace_rules, upstream_paths]\n',
+    'import ./[container_scan, private_paths, served_facts_rules, served_trace_rules, upstream_paths]\nimport ../rehearse/scan_attestation\n');
   assert.notEqual(after, before, 'the mutation applies');
   writeFileSync(target, after);
   const r = modulesRead(root, 'src/blocktracer_publish.nim');
