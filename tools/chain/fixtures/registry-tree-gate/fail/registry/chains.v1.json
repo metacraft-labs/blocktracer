@@ -1,0 +1,21 @@
+{
+ "chains": {
+  "gate-fixture": {
+   "identifierEncoding": {
+    "address": "hex",
+    "block": "hex",
+    "transaction": "hex"
+   },
+   "profile": {
+    "hash": "sha1:2222222222222222222222222222222222222222",
+    "name": "default"
+   },
+   "recorder": {
+    "build": "sha1:1111111111111111111111111111111111111111",
+    "id": "fixture-recorder"
+   },
+   "traceSchema": "ctfs/v6"
+  }
+ },
+ "version": 1
+}
