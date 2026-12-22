@@ -28,6 +28,10 @@
 //      the new generation's own and is never listed: a finding there is a defect in the upload,
 //      reported separately and failing this run.
 //
+// The --json document also states the trees and the generation it was made for (`stagedIdentity`,
+// `uploadIdentity`, `generation`), so the sha256 an operator records covers them: a deploy that
+// takes the listing as its excuse is refused unless the trees it reads have those identities.
+//
 // Output, per transaction: each listed trace directory, the findings that name it, and every
 // key the live copy holds under it (the manifest, container, positions and call trace together,
 // because a trace directory is one object to a reader). Any other finding of the check is
@@ -41,7 +45,11 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveHelper, liveCopyRefusals, helperArgs } from './check-served-trees.mjs';
+import { resolveHelper, liveCopyRefusals, helperArgs, servedGenerationOf, traceDirOf, treeIdentity,
+  uploadCarriesTraceDir } from './check-served-trees.mjs';
+
+// The trace-directory rule is the check's own, so the lister and the excuse cannot disagree.
+export { traceDirOf };
 
 const WITHHELD_CHECKS = new Set(['withheld-trace', 'withheld-debug-data']);
 const TX = /^0x[0-9a-fA-F]{64}$/;
@@ -73,12 +81,6 @@ function parseArgs(argv) {
   return o;
 }
 
-/** The trace directory (`t/<a>/<b>/<id>`) a tree-relative object path lies in, or null. */
-export function traceDirOf(rel) {
-  const parts = rel.split('/');
-  return parts.length >= 5 && parts[0] === 't' ? parts.slice(0, 4).join('/') : null;
-}
-
 /** Every file under `root/dir`, as tree-relative keys, sorted. */
 function keysUnder(root, dir) {
   const out = [];
@@ -107,7 +109,7 @@ export function listFromFindings(findings, { site, live, chain, txs }) {
   for (const f of findings) {
     const dir = WITHHELD_CHECKS.has(f.check) ? traceDirOf(f.object) : null;
     if (dir === null) { uncovered.push({ ...f, why: 'not a withheld-trace finding' }); continue; }
-    if (existsSync(join(site, dir))) { // the upload's own
+    if (uploadCarriesTraceDir(site, dir)) { // the upload's own
       uncovered.push({ ...f, why: 'the upload itself carries this trace directory' });
       continue;
     }
@@ -162,8 +164,25 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
   const { listed, uncovered } = listFromFindings(out.findings, { site: o.site, live: o.live, chain: o.chain, txs: o.txs });
+  // THE TREES AND THE GENERATION THE LISTING WAS MADE FOR, inside it, so the sha256 the operator
+  // records covers them: a deploy that uses the listing as its excuse recomputes both identities
+  // from the trees it reads and is refused unless they are these (check-served-trees.mjs).
+  let stagedIdentity;
+  let uploadIdentity;
+  try {
+    stagedIdentity = treeIdentity(o.live);
+    uploadIdentity = treeIdentity(o.site);
+  } catch (e) {
+    console.error(`list-withheld-served-objects: a tree has no identity: ${e.message}`);
+    return 2;
+  }
+  const generation = servedGenerationOf(o.site, o.live, o.chain);
+  if (!generation) {
+    console.error(`list-withheld-served-objects: neither tree names a generation of ${o.chain}`);
+    return 2;
+  }
   if (o.json) {
-    console.log(JSON.stringify({ chain: o.chain,
+    console.log(JSON.stringify({ chain: o.chain, generation, stagedIdentity, uploadIdentity,
       listed: Object.fromEntries([...listed].map(([tx, dirs]) => [tx, dirs.map((d) => ({
         dir: d.dir, keys: d.keys, findings: d.findings.map((f) => `[${f.check}] ${f.object}: ${f.what}`) }))])),
       uncovered: uncovered.map((f) => ({ finding: `[${f.check}] ${f.object}: ${f.what}`, why: f.why })) }, null, 1));
