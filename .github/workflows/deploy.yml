@@ -6,8 +6,22 @@ name: Deploy
 #   staging -> nothing here: R2, staging.blocktracer.org      (r2-staging.yml; the
 #              blocktracer-staging Pages deploy was retired 2026-10-25)
 #   dev     -> R2 bucket `blocktracer-dev`, dev.blocktracer.org         (job `deploy-r2`)
-#   PR      -> R2 bucket `blocktracer-preview`, preview.blocktracer.org (job `deploy-r2`),
-#              same-repository pull requests only
+#   PR      -> nothing for now (see "THE CREDENTIALS LIVE IN ENVIRONMENTS" below)
+#
+# THE CREDENTIALS LIVE IN ENVIRONMENTS, NOT IN THE REPOSITORY. CLOUDFLARE_API_TOKEN,
+# CLOUDFLARE_ACCOUNT_ID and the R2_* values are secrets of the `dev`, `staging` and `live`
+# Environments only, and each of those admits exactly its own branch (custom deployment-branch
+# policy, declared in metacraft-labs/infra terraform/github/metacraft-governance-prod). A job
+# receives them only by naming one of those Environments, and GitHub refuses that deployment
+# unless the run's GITHUB_REF is that branch: a pull request runs as refs/pull/N/merge, a
+# dispatch as the ref it was dispatched on, so neither gets a credential, whatever its own
+# workflow file says. So the callers below pass `secrets: inherit` (repository-level secrets,
+# which hold none of these) and the called job reads the Environment's copy.
+#
+# PULL-REQUEST PREVIEWS DO NOT PUBLISH until they have an Environment of their own holding a
+# credential that can write the preview bucket and nothing else. The `dev` credential is not
+# that, and `preview` holds no secret by policy. The preview paths in publish-r2-site.yml stay
+# for that day; `deploy-r2` no longer calls it for a pull request.
 #
 # DEV AND PREVIEWS LEFT PAGES ON 2026-12-03 (operator ruling). Pages accepts at most 20,000
 # files per deployment; since d9cb5be the site builds 23,258, and the blocktracer-dev deploy
@@ -28,10 +42,11 @@ name: Deploy
 # spec/BlockTracer/Deployment-And-Operations.md §6c.4). Nothing is cleaned up when a pull
 # request closes: the next preview supersedes it.
 #
-# A FORK'S PULL REQUEST DOES NOT PUBLISH. `deploy-r2` runs only when the head repository is
-# this one, and publish-r2-site.yml refuses again. `pull_request` gives a fork no secrets in
-# any case; this also keeps a fork's code off the self-hosted runners. Never move this file
-# to `pull_request_target`.
+# A FORK'S PULL REQUEST DOES NOT PUBLISH, and neither does a same-repository one (above).
+# publish-r2-site.yml refuses a fork again. `pull_request` gives a fork no secrets in any
+# case; this also keeps a fork's code off the self-hosted runners. Never move this file to
+# `pull_request_target`: that event runs as the BASE branch's ref, which is exactly what the
+# Environments admit.
 #
 # `live`'s Pages deploy and its apex are a separate matter: blocktracer.org is served from the
 # `blocktracer` R2 bucket, written by publish-r2.yml (docs/PRODUCTION-DATA-PLANE.md). The
@@ -116,9 +131,9 @@ jobs:
       code: ${{ steps.gate.outputs.code }}
       reason: ${{ steps.gate.outputs.reason }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           # 22, matching flake.nix's `nodejs_22`. Same reasoning as the
           # GitHub-hosted jobs in ci.yml: this must not need the Nix runner.
@@ -176,12 +191,12 @@ jobs:
       # The generated fixture recordings are F4's source of container bytes: the
       # checkout contains inputs, not committed containers.
       produced-target: fixture-recordings
-    secrets:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    # The Cloudflare credential is a secret of the `live` Environment, which the called job names
+    # (see the header). Nothing credential-bearing is passed from here.
+    secrets: inherit
 
-  # DEV AND PR PREVIEWS, ON R2. See the header. Behind the same gate as `deploy`, for the same
-  # three reasons; the gate publishes every pull request (G1), so previews stay ungated.
+  # DEV ON R2. See the header. Behind the same gate as `deploy`, for the same three reasons.
+  # Pull-request previews are off until they have their own Environment and credential (header).
   #
   # PAUSED unless the repository variable ENABLE_BUCKET_PUBLISH is exactly 'true'. An unset
   # variable reads as '' (https://docs.github.com/en/actions/learn-github-actions/contexts#vars-context),
@@ -192,23 +207,19 @@ jobs:
     if: >-
       vars.ENABLE_BUCKET_PUBLISH == 'true'
       && needs.ci-verdict.outputs.publish == 'true'
-      && ((github.event_name == 'push' && github.ref_name == 'dev')
-          || (github.event_name == 'pull_request'
-              && github.event.pull_request.head.repo.full_name == github.repository))
+      && github.event_name == 'push' && github.ref == 'refs/heads/dev'
     uses: ./.github/workflows/publish-r2-site.yml
     permissions:
       contents: read
       deployments: write
     with:
-      bucket: ${{ github.event_name == 'push' && 'blocktracer-dev' || 'blocktracer-preview' }}
-      host: ${{ github.event_name == 'push' && 'dev.blocktracer.org' || 'preview.blocktracer.org' }}
-      environment: ${{ github.event_name == 'push' && 'dev' || 'preview' }}
+      bucket: blocktracer-dev
+      host: dev.blocktracer.org
       # `site-staging` is `default` plus the chains cleared for staging and not for production,
       # and `all-produced-recordings` their produced captures — what dev and previews built on
       # Pages.
       flake-target: site-staging
       produced-target: all-produced-recordings
-    secrets:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+    # The Cloudflare credential and R2_ENDPOINT are secrets of the `dev` Environment, which the
+    # called jobs name. Nothing credential-bearing is passed from here.
+    secrets: inherit

@@ -473,8 +473,11 @@ check(
   PUBLISH_BRANCHES.every((b) => new RegExp(`branches:.*${b}`).test(deployCode)),
 );
 
+// D8 used to say "previews are preserved". Pull-request previews no longer publish (deploy.yml's
+// `deploy-r2` runs only for a push to `dev` until previews have an Environment and a credential of
+// their own), but the trigger stays: it is what runs `ci-verdict`, the gate, for every pull request.
 check(
-  "D8  deploy.yml still triggers on pull_request (previews are preserved)",
+  "D8  deploy.yml still triggers on pull_request (the gate runs for every pull request)",
   /^\s*pull_request:\s*$/m.test(deployCode),
 );
 
