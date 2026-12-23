@@ -29,10 +29,18 @@ name: Publish the site to an R2 environment (reusable)
 # managing-web-site-content.md §4). `check-edge` fails, naming what is missing, and never writes.
 #
 # CREDENTIALS. The same derived S3 credential staging uses (account R2 write, from
-# CLOUDFLARE_API_TOKEN). A fork's pull request never reaches this workflow: deploy.yml calls it
-# only when the head repository is this one, and `guard` below refuses again in case a caller
-# forgets. A fork PR gets no secrets from `pull_request` anyway; the guard keeps it off the
-# self-hosted runner too.
+# CLOUDFLARE_API_TOKEN). They are secrets of the `dev` Environment and of no other scope this
+# workflow can reach: no repository-level copy exists, and nothing is declared under
+# `workflow_call.secrets`, so a caller cannot hand one in. The two jobs that use them name the
+# Environment, and the NAME IS NOT AN INPUT: it is `dev` for a push to refs/heads/dev and
+# `preview` otherwise, derived from the run itself. A caller could still choose freely by
+# editing this file, which is why the property does not rest on it: the `dev` Environment
+# admits only the `dev` branch (custom deployment-branch policy, declared in
+# metacraft-labs/infra), so a job of a pull-request run (GITHUB_REF refs/pull/N/merge) or of a
+# dispatch on another ref that names it is refused before it starts, and `preview` holds no
+# secret. `guard` also refuses a bucket that does not belong to the derived Environment.
+# A fork's pull request never reaches this workflow: deploy.yml calls it only for a push to
+# `dev`, and `guard` refuses a fork's pull request again in case a caller forgets.
 
 on:
   workflow_call:
@@ -45,10 +53,6 @@ on:
         description: "Custom domain the bucket is served at, read back over HTTPS."
         required: true
         type: string
-      environment:
-        description: "GitHub deployment environment name (dev / preview)."
-        required: true
-        type: string
       flake-target:
         description: "Flake package to build; its result/ is the complete site."
         required: false
@@ -59,13 +63,6 @@ on:
         required: false
         default: "all-produced-recordings"
         type: string
-    secrets:
-      CLOUDFLARE_API_TOKEN:
-        required: true
-      CLOUDFLARE_ACCOUNT_ID:
-        required: true
-      R2_ENDPOINT:
-        required: true
 
 permissions:
   contents: read
@@ -86,11 +83,30 @@ jobs:
             exit 1
           fi
           echo "ok: $EVENT from ${HEAD_REPO:-$REPO}"
+      - name: Refuse a bucket that is not the derived Environment's
+        # The Environment is `dev` for a push to refs/heads/dev and `preview` otherwise (the
+        # header); each publishes one bucket.
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BUCKET: ${{ inputs.bucket }}
+        run: |
+          if [ "$EVENT" = push ] && [ "$REF" = refs/heads/dev ]; then want=blocktracer-dev; else want=blocktracer-preview; fi
+          if [ "$BUCKET" != "$want" ]; then
+            echo "::error::$EVENT on $REF publishes $want, not $BUCKET"
+            exit 1
+          fi
+          echo "ok: $EVENT on $REF -> $BUCKET"
 
   check-edge:
     needs: guard
-    runs-on: ["self-hosted", "linux", "x64"]
+    # `ephemeral`: this job reads the Cloudflare credential, so it runs only on a GARM guest that
+    # exists for this one job, never on a persistent host that pull-request jobs also use.
+    runs-on: ["self-hosted", "linux", "x64", "ephemeral"]
     timeout-minutes: 15
+    # Read-only, but it reads with the credential, so it names the Environment too (the header).
+    environment:
+      name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && 'dev' || 'preview' }}
     steps:
       - name: Bucket, custom domain and index rewrite exist for the host (read-only)
         env:
@@ -147,7 +163,9 @@ jobs:
 
   publish:
     needs: check-edge
-    runs-on: ["self-hosted", "linux", "x64"]
+    # `ephemeral`: this job reads the Cloudflare credential, so it runs only on a GARM guest that
+    # exists for this one job, never on a persistent host that pull-request jobs also use.
+    runs-on: ["self-hosted", "linux", "x64", "ephemeral"]
     timeout-minutes: 300
     # ONE WRITER PER BUCKET, NEVER CANCELLED MID-PUBLISH. deploy.yml's own concurrency group is
     # per branch or PR; every pull request shares the preview bucket, so it is serialised here.
@@ -156,13 +174,14 @@ jobs:
     concurrency:
       group: publish-r2-${{ inputs.bucket }}
       cancel-in-progress: false
+    # Derived, not an input (the header): `dev` admits only refs/heads/dev.
     environment:
-      name: ${{ inputs.environment }}
+      name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && 'dev' || 'preview' }}
       url: https://${{ inputs.host }}/
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        uses: metacraft-labs/devops-modules/.github/setup-nix@d23a2edd79e82d5812a1a161e88fa3c46dddb00b # dev, 2026-12-11
         with:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
