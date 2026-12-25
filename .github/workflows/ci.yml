@@ -1215,7 +1215,7 @@ jobs:
         run: node tools/chain/starknet-producer-selftest.mjs
 
       - name: Does the Solana producer state its chain's facts, and do its committed inputs hold?
-        # 15 assertions, host-independent: every arm is offline and needs only node.
+        # 16 assertions, host-independent: every arm is offline and needs only node.
         #
         # The Solana producer's fee / compute-unit / cost-unit vector, the fee payer as
         # sender, the first non-ComputeBudget program as target, and the committed window's
@@ -1234,8 +1234,13 @@ jobs:
         # whose redistribution terms are not recorded (sol-source-terms.json), and publishes
         # the same capture once they are. One reads a window's address history back from
         # parts written under the 1024 KB file ceiling, refusing a duplicate address or a
-        # missing part. Traced rows need the recorder and are
-        # built by `nix build .#sol-capture-tree`.
+        # missing part. One requires the rows refused as prestate-unavailable to be exactly
+        # the transactions the capture recorded lacking accounts for, each naming those
+        # accounts, with no transaction whose pinned bundle holds every key its wire message
+        # names among them; a held transaction reaches the trace step instead, and a held
+        # transaction misreported as lacking, a lacking one refused for another reason, and
+        # a reason naming other accounts are each caught. Traced rows need the recorder and
+        # are built by `nix build .#sol-capture-tree`.
         run: node tools/chain/solana-producer-selftest.mjs
 
       - name: Does a NEVER RAN say WHY the journey stopped, not only where?

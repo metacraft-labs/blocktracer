@@ -689,8 +689,9 @@ chain-selftest:
     node tools/chain/starknet-producer-selftest.mjs
     # Offline and toolchain-free: the Solana producer's facts (fee / compute-unit /
     # cost-unit vector, fee-payer sender, ComputeBudget-skipping target), the committed
-    # window's content-addressed inputs refusing a tampered object, and the prestate
-    # token still outside §1.4's set. Traced rows need the recorder and are exercised
+    # window's content-addressed inputs refusing a tampered object, the prestate token
+    # in §1.4's set, and the prestate-unavailable rows being exactly the transactions
+    # the capture lacked accounts for. Traced rows need the recorder and are exercised
     # by `nix build .#sol-capture-tree`.
     node tools/chain/solana-producer-selftest.mjs
     # Chain-Delivery DEL-7's two verification entries. Offline; both read the tree and

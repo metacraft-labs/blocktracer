@@ -24,7 +24,7 @@ import { readHistory, writeHistory } from './lib/solana-history-files.mjs';
 
 // The assertion count this suite declares, which `refusal-selftest.mjs` cross-checks
 // against its `ci.yml` step. No host configurations, so the base is the total.
-const BASE_ARMS = 15;
+const BASE_ARMS = 16;
 
 let passed = 0;
 const arm = (name, fn) => {
@@ -349,6 +349,205 @@ arm('a precompile is placed by the accounts the transaction carries, not by its 
   assert.equal(census([withIt]).cells.find((c) => c.cell === cell).covered, 1);
   // Control: the same bundle without that account reads uncovered.
   assert.equal(census([base]).cells.find((c) => c.cell === cell).covered, 0);
+});
+
+// ── the prestate route, per transaction (CXP-SOL-3) ─────────────────────────────────────
+//
+// Two sides, from two sources. The HELD side is not the producer's input: it is the pinned
+// replay bundle, which exists only for a transaction the replay executed, and the account
+// keys that transaction's own wire message names, decoded here independently of the
+// producer. The LACKING side is the producer's input: the capture's results.jsonl, whose
+// missingState lists the accounts it lacked (capture-sol-window.mjs writes that list from the
+// same text as the reason). So for a lacking transaction the arm checks that the producer
+// carries the capture's record through to the row unchanged; it cannot check the record
+// against the wire, because the capture keeps no wire message for a transaction it did not
+// replay.
+
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const base58 = (bytes) => {
+  let n = BigInt('0x' + (Buffer.from(bytes).toString('hex') || '0'));
+  let s = '';
+  while (n > 0n) { s = B58[Number(n % 58n)] + s; n /= 58n; }
+  for (const b of bytes) { if (b === 0) s = '1' + s; else break; }
+  return s;
+};
+// Solana's compact-u16 ("shortvec") length prefix: 7 bits per byte, high bit = more.
+// https://solana.com/docs/core/transactions#compact-array-format
+const shortvec = (buf, at) => {
+  let value = 0;
+  for (let i = 0, shift = 0; ; i++, shift += 7) {
+    const b = buf[at + i];
+    if (b === undefined || i > 2) throw new Error(`malformed shortvec at byte ${at}`);
+    value |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return [value, at + i + 1];
+  }
+};
+/**
+ * A transaction's wire bytes, split into its first signature and every account key it
+ * names: the message's static keys, then the addresses its lookup tables loaded, which the
+ * wire names only by table and the metadata states. Two layouts occur in the pinned bundles.
+ *
+ *   * Legacy and v0 (https://solana.com/docs/core/transactions): a shortvec of 64-byte
+ *     signatures, then the message: a version prefix byte (high bit set) for v0, the
+ *     three-byte header, and a shortvec of 32-byte keys.
+ *   * A message that STARTS with the byte 0x81 (19 of the 60 pinned bundles): the version
+ *     byte, the three-byte header, a 4-byte configuration mask, the 32-byte blockhash, a
+ *     one-byte instruction count, a one-byte key count and the keys; the signatures come
+ *     last, 64 bytes each, as many as the header's first byte requires. This layout was read
+ *     off these bundles, not from a published document, so the arm checks every decode
+ *     against three facts stated elsewhere: the signature, the fee payer, and the number of
+ *     balances the metadata lists.
+ *
+ * Anything else is refused rather than guessed at.
+ */
+function decodeWire(tx) {
+  const buf = Buffer.from(tx.wire, 'base64');
+  let at;
+  let count;
+  let signature;
+  if (buf[0] === 0x81) {
+    const signers = buf[1];
+    signature = base58(buf.subarray(buf.length - 64 * signers, buf.length - 64 * (signers - 1)));
+    at = 1 + 3 + 4 + 32 + 1;
+    count = buf[at];
+    at += 1;
+  } else if ((buf[0] & 0x80) === 0) {
+    let signatures;
+    [signatures, at] = shortvec(buf, 0);
+    signature = base58(buf.subarray(at, at + 64));
+    at += 64 * signatures;
+    if (buf[at] & 0x80) {
+      if (buf[at] !== 0x80) throw new Error(`${tx.signature}: message version byte ${buf[at]} is not v0`);
+      at += 1;
+    }
+    at += 3;
+    [count, at] = shortvec(buf, at);
+  } else {
+    throw new Error(`${tx.signature}: wire starts with byte ${buf[0]}, a layout this decoder does not know`);
+  }
+  if (!(count > 0) || at + 32 * count > buf.length) throw new Error(`${tx.signature}: wire too short for ${count} keys`);
+  const keys = Array.from({ length: count }, (_, i) => base58(buf.subarray(at + 32 * i, at + 32 * (i + 1))));
+  return { signature,
+    keys: [...keys, ...(tx.meta?.loadedAddresses?.writable ?? []), ...(tx.meta?.loadedAddresses?.readonly ?? [])] };
+}
+const accountKeysNamedBy = (tx) => decodeWire(tx).keys;
+
+/**
+ * What is wrong with a snapshot's `prestate-unavailable` rows, against the capture's own
+ * record of what it lacked (`missingState`, written beside each refusal) and the pinned
+ * bundles of what it held. Empty when the rows are EXACTLY the transactions naming an
+ * account the capture did not hold, each naming those accounts, and no held one is among them.
+ */
+function prestateRouteProblems(snapshot, resultsText, heldBundles) {
+  const problems = [];
+  const results = new Map(resultsText.split('\n').filter(Boolean).map((l) => JSON.parse(l))
+    .filter((r) => r.op === 'tx').map((r) => [r.signature, r]));
+  const lacked = new Map([...results].filter(([, r]) => !r.executed && (r.missingState ?? []).length > 0));
+  const rowsByHash = new Map(snapshot.transactions.map((t) => [t.txHash, t]));
+  const flagged = new Set(snapshot.transactions.filter((t) => t.refusalReason === 'prestate-unavailable').map((t) => t.txHash));
+  const held = new Map(heldBundles.map((b) => [b.transactions[0].signature, b]));
+  for (const sig of lacked.keys()) {
+    if (!flagged.has(sig)) problems.push(`${sig}: the capture lacked ${lacked.get(sig).missingState.length} account(s), and its row is ${rowsByHash.get(sig)?.refusalReason ?? rowsByHash.get(sig)?.outcome ?? 'absent'}`);
+  }
+  for (const sig of flagged) {
+    const r = lacked.get(sig);
+    if (!r) { problems.push(`${sig}: refused as prestate-unavailable, and the capture recorded no account it lacked`); continue; }
+    const wanted = r.missingState.map((m) => m.k).sort();
+    const named = (/\(([^()]*)\)\.$/.exec(rowsByHash.get(sig).reason ?? '')?.[1] ?? '').split(', ').filter(Boolean).sort();
+    if (JSON.stringify(named) !== JSON.stringify(wanted)) problems.push(`${sig}: its reason names [${named}], and the capture lacked [${wanted}]`);
+    const heldThere = held.has(sig) ? new Set(held.get(sig).accounts.map((a) => a.pubkey)) : new Set();
+    const contradicted = wanted.filter((k) => heldThere.has(k) || r.missingState.find((m) => m.k === k).state === 'held');
+    if (contradicted.length > 0) problems.push(`${sig}: refused for want of [${contradicted}], which the capture held`);
+  }
+  for (const [sig, b] of held) {
+    if (flagged.has(sig)) problems.push(`${sig}: refused as prestate-unavailable, and the capture replayed it from a pinned bundle`);
+    const have = new Set(b.accounts.map((a) => a.pubkey));
+    const absent = accountKeysNamedBy(b.transactions[0]).filter((k) => !have.has(k));
+    if (absent.length > 0) problems.push(`${sig}: its bundle does not hold [${absent}], which its message names`);
+  }
+  return problems;
+}
+
+arm('test_the_prestate_route_is_readable_per_transaction: the prestate-unavailable rows are exactly the transactions naming an account the capture did not hold', () => {
+  const resultsText = readFileSync(join(FIXTURE, 'results.jsonl'), 'utf8');
+  const s = produced.snapshot;
+  // Every row is under the snapshot's one route.
+  assert.equal(s.provenance.prestateStrategy, PRESTATE_STRATEGY);
+  const listed = new Map(rows.map((t) => [t.signature, t]));
+  // Every pinned bundle is one of this window's rows, so all of them are the held side.
+  const inWindow = bundles;
+  for (const b of inWindow) assert.ok(listed.has(b.transactions[0].signature), b.transactions[0].signature);
+  const flagged = s.transactions.filter((t) => t.refusalReason === 'prestate-unavailable');
+  // Not vacuous: the window has both kinds.
+  assert.ok(flagged.length > 0 && inWindow.length > 0, `${flagged.length} refused, ${inWindow.length} held`);
+  // The decoder reads the wire it is given, checked against facts stated elsewhere: the
+  // signature it finds is the transaction's; its first key is the fee payer the block
+  // listing states; it finds one key per balance the metadata lists and as many keys as the
+  // listing counts; and the layout it chose agrees with the version the listing states
+  // (0x81 for version 1, otherwise legacy or 0).
+  for (const b of inWindow) {
+    const tx = b.transactions[0];
+    const row = listed.get(tx.signature);
+    const { signature, keys } = decodeWire(tx);
+    assert.equal(signature, tx.signature);
+    assert.equal(keys[0], row.feePayer, tx.signature);
+    assert.equal(keys.length, tx.meta.preBalances.length, tx.signature);
+    assert.equal(keys.length, row.accounts, tx.signature);
+    assert.equal(Buffer.from(tx.wire, 'base64')[0] === 0x81, String(row.version) === '1', tx.signature);
+  }
+  // Both layouts the window's bundles carry are exercised: legacy and 0x81. The window
+  // replayed no v0 transaction, so the decoder's v0 branch and its loaded-address append
+  // are not exercised here.
+  const v1 = inWindow.filter((b) => Buffer.from(b.transactions[0].wire, 'base64')[0] === 0x81).length;
+  assert.ok(v1 > 0 && v1 < inWindow.length, `${v1} of ${inWindow.length} in the 0x81 layout`);
+  assert.deepEqual(prestateRouteProblems(s, resultsText, inWindow), []);
+
+  // CONTROL: a transaction whose accounts the capture held is not refused for its prestate;
+  // it reaches the trace step, which here stops only at the absent container (the stub
+  // ct-print never runs). Its tracing is exercised by `nix build .#sol-capture-tree`.
+  const heldTx = inWindow[0].transactions[0].signature;
+  const heldRow = s.transactions.find((t) => t.txHash === heldTx);
+  assert.equal(heldRow.refusalReason, 'no-container-written');
+  assert.match(heldRow.reason, /verdict `match`/);
+
+  // The check bites in each direction. (1) A HELD transaction reported as lacking one of
+  // the accounts its own bundle holds.
+  const heldKey = inWindow[0].accounts.find((a) => !a.executable).pubkey;
+  const lie = (text) => text.split('\n').map((l) => {
+    if (!l.includes(heldTx)) return l;
+    const { verdict, trace, invocations, computeUnitsConsumed, fee, ...r } = JSON.parse(l);
+    return JSON.stringify({ ...r, executed: false,
+      reason: `prestate-unavailable: the replay holds no state for 1 account(s): ${heldKey}`,
+      missingState: [{ k: heldKey, state: 'unseen', readAt: null }] });
+  }).join('\n');
+  const misheld = produce(lie);
+  assert.equal(misheld.ok, true, misheld.stderr);
+  assert.deepEqual(prestateRouteProblems(misheld.snapshot, lie(resultsText), inWindow),
+    [`${heldTx}: refused for want of [${heldKey}], which the capture held`,
+      `${heldTx}: refused as prestate-unavailable, and the capture replayed it from a pinned bundle`]);
+  // (1b) The same held transaction reported as lacking an account its bundle does NOT hold
+  // and its message does not name: only the bundle's existence contradicts the refusal.
+  const strangerKey = '11111111111111111111111111111112';
+  assert.ok(!inWindow[0].accounts.some((a) => a.pubkey === strangerKey) && !accountKeysNamedBy(inWindow[0].transactions[0]).includes(strangerKey));
+  const lie2 = (text) => lie(text).split('\n').map((l) => (l.includes(heldTx) ? l.split(heldKey).join(strangerKey) : l)).join('\n');
+  const misheld2 = produce(lie2);
+  assert.equal(misheld2.ok, true, misheld2.stderr);
+  assert.deepEqual(prestateRouteProblems(misheld2.snapshot, lie2(resultsText), inWindow),
+    [`${heldTx}: refused as prestate-unavailable, and the capture replayed it from a pinned bundle`]);
+  // (2) A transaction the capture lacked accounts for, refused for another reason.
+  const lackedTx = flagged[0].txHash;
+  const relabel = (text) => text.split('\n').map((l) => (l.includes(lackedTx)
+    ? l.replace('"reason":"prestate-unavailable:', '"reason":"selftest-relabelled:') : l)).join('\n');
+  const relabelled = produce(relabel);
+  assert.equal(relabelled.ok, true, relabelled.stderr);
+  const p2 = prestateRouteProblems(relabelled.snapshot, relabel(resultsText), inWindow);
+  assert.equal(p2.length, 1, p2.join('\n'));
+  assert.match(p2[0], new RegExp(`^${lackedTx}: the capture lacked \\d+ account\\(s\\), and its row is runtime-refused$`));
+  // (3) A refusal whose reason names other accounts than the ones the capture lacked.
+  const truncated = { ...s, transactions: s.transactions.map((t) => (t.txHash === lackedTx
+    ? { ...t, reason: t.reason.replace(/\(([^,()]*), [^()]*\)\.$/, '($1).') } : t)) };
+  assert.notEqual(truncated.transactions.find((t) => t.txHash === lackedTx).reason, flagged[0].reason);
+  assert.match(prestateRouteProblems(truncated, resultsText, inWindow)[0], new RegExp(`^${lackedTx}: its reason names`));
 });
 if (passed !== BASE_ARMS) {
   console.error(`FAIL — ${passed} of ${BASE_ARMS} declared arm(s) ran`);
