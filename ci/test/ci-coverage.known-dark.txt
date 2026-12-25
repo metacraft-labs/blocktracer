@@ -191,16 +191,3 @@ fixtures/trace/tour/check-corpus.sh
 # demand it the moment the gate becomes reachable. Run it today with
 # `just test-runquota-bridge`.
 ci/test/runquota-bridge-test.sh
-
-# MISSING CAPABILITY: a CI step that runs it. It is a mutation sweep over the
-# executed-class suite of tests/tchainsnapshot.nim (that suite itself runs in
-# the `contract` job through `nimble test`): it recompiles tchainsnapshot once
-# unmutated and once per mutation, seven compiles in all, so it is its own
-# step rather than part of `nimble test`, for the reason step 1b gives. Adding
-# that step is a workflow change, which this register cannot make.
-#
-# WHAT WOULD MAKE THIS ENTRY DELETABLE: a step in the `contract` job, inside
-# the `.#ci` shell and after `nimble test`, running
-# `bash tools/chain/executed-class-gate-mutation-test.sh`; the guard will then
-# demand this line's deletion. Run it today with the root `just test`.
-tools/chain/executed-class-gate-mutation-test.sh

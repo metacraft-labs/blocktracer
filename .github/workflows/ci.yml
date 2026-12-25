@@ -1706,6 +1706,27 @@ jobs:
           CT_PRINT="$(nix build --no-link --print-out-paths .#sol-ct-print)/bin/ct-print" \
             nix develop .#ci --command nimble test -y
 
+      - name: CI runs the served-trees decoder and allow-list suite
+        # tests/tservedtrees.nim: the served-trees check's decoder, loader, key
+        # derivation and allow-list refuse malformed members and malformed
+        # transaction ids. It is not in `nimble test`'s task and no other step
+        # ran it, so until now it ran in no job. It needs only the `.#ci` shell
+        # and reads no secret.
+        run: nix develop .#ci --command nim c -r --hints:off tests/tservedtrees.nim
+
+      - name: CI runs the executed-class mutation sweep
+        # tools/chain/executed-class-gate-mutation-test.sh mutates the
+        # executed-class binding rule, its ingest gate, the client and the
+        # validator in a scratch copy of src/ (never this tree), recompiles
+        # tests/tchainsnapshot.nim once per mutation and requires each mutation
+        # to make the suite FAIL. Eight compiles (the unmutated suite and seven
+        # mutations), so it is its own step rather than part of `nimble test`
+        # (ci-coverage.sh step 1b gives the reason).
+        # After `nimble test`, so the fixture recordings it reads are prepared.
+        # It reads no secret. Its line in ci/test/ci-coverage.known-dark.txt is
+        # deleted with this step, as that register requires.
+        run: nix develop .#ci --command bash tools/chain/executed-class-gate-mutation-test.sh
+
       - name: Demo generator emits a contract-conformant tree
         run: |
           nix develop .#ci --command bash -c '
