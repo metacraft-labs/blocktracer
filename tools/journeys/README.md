@@ -217,6 +217,9 @@ exits 0, because landing one arm should not require re-proving sixty-one others,
 but it prints `RESULT: OK OVER n OF m ARMS` — the full set is the suite's claim
 and "OK" is the word someone quotes later.
 
+To run one arm on your own machine, see
+[Running one journey selftest arm locally](../../docs/Running-A-Journey-Arm-Locally.md).
+
 ## The suite does not fit in an hour, so it shards
 
 Every run prints its wall clock broken down by journey. Each arm rebuilds the
