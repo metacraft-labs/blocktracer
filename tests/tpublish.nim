@@ -2043,6 +2043,27 @@ suite "a block object is recognised by its EXACT key shape, and is never uploade
     check not supersedableKey("d//block/0xab.json")
     check not supersedableKey("xd/aztec/block/0xab.json")
 
+  test "a trace record d/{chain}/ts/{version}/{shard}/{id}.json, and look-alikes that are not":
+    check supersedableKey("d/aztec/ts/1/17c9/0x17c9.json")
+    check supersedableKey("d/aztec/ts/2-0123456789ab/17c9/0x17c9.json")
+    check not supersedableKey("d/aztec/ts/1/0x17c9.json")          # no shard
+    check not supersedableKey("d/aztec/ts/1/17c9/x/0x17c9.json")   # one segment too many
+    check not supersedableKey("d/aztec/ts//17c9/0x17c9.json")      # no version
+    check not supersedableKey("d/aztec/tx/17c9/0x17c9.json")       # the facts keep skip-if-present
+    check not supersedableKey("d/aztec/g/g1/txstate/e1.json")
+    check not supersedableKey("t/aztec/ts/1/17c9/0x17c9.json")
+
+  test "a differing trace record is superseded only under --pointer-cas; a block object always":
+    var o = defaultOptions()
+    check not supersedes("d/aztec/ts/1/17c9/0x17c9.json", o)
+    check supersedes("d/aztec/block/0xab.json", o)
+    o.pointerCas = true
+    check supersedes("d/aztec/ts/1/17c9/0x17c9.json", o)
+    check not supersedes("d/aztec/tx/17c9/0x17c9.json", o)
+
+  test "a trace record keeps the edge's immutable rule: the header guard is for block objects":
+    check immutableCacheProblem("d/aztec/ts/1/17c9/0x17c9.json", "public, max-age=31536000, immutable") == ""
+
   test "the guard refuses an immutable or long-lived header on a block object, and only there":
     check immutableCacheProblem("d/aztec/block/0xab.json", "public, max-age=31536000, immutable").len > 0
     check immutableCacheProblem("d/aztec/block/0xab.json", "public, s-maxage=86400").len > 0

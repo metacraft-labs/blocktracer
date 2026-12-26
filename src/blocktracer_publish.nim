@@ -40,6 +40,12 @@
 ##                           at start (If-None-Match when it was absent)
 ##   --base-generation G     with --pointer-cas: the generation this tree built
 ##                           on; the run refuses unless the store still names it
+##   --report F              write a JSON report of the run to F on success: per chain, its
+##                           published generation and EVERY trace record superseded (an
+##                           edge may hold the old bytes: purge these keys), kept or
+##                           left uncompared. The log shows only counts and first keys.
+##                           A run that fails, or races (exit 4), writes no report, and
+##                           a report already at F is removed when the run starts.
 ##   --overwrite-pages F     the pages a render pack re-rendered (one key per line):
 ##                           written after the pointer even when present, and a
 ##                           page whose stored `bt-head` mark is ahead is skipped
@@ -64,7 +70,7 @@
 ## SIGTERM releases every lease this process holds before exiting 143, so a
 ## stopped or timed-out unit does not wedge its chain for every other writer.
 
-import std/[os, parseopt, strutils, posix]
+import std/[os, parseopt, strutils, posix, json]
 import blocktracer/publish/objectstore
 import blocktracer/publish/chain_host
 import blocktracer/publish/publisher
@@ -168,6 +174,7 @@ proc main() =
   opts.progress = true
   # Accept both `--flag value` (space) and `--flag:value` / `--flag=value` (colon).
   var pending = ""
+  var reportPath = ""
   proc assign(k, v: string) =
     case k
     of "tree", "t": tree = v
@@ -188,6 +195,7 @@ proc main() =
     of "reason": forgetReason = v
     of "drops": opts.dropsAllowList = v
     of "container-scan-verdict": opts.containerScanVerdict = v
+    of "report": reportPath = v
     of "overwrite-pages":
       for ln in readFile(v).splitLines():
         if ln.strip().len > 0: opts.overwritePages.add ln.strip()
@@ -196,7 +204,7 @@ proc main() =
                       "endpoint", "prefix", "chain", "c", "writer", "w",
                       "declared-globals", "base-generation", "overwrite-pages",
                       "parallelism", "transfer-concurrency", "forget-sitemap-part", "reason",
-                      "drops", "container-scan-verdict"]
+                      "drops", "container-scan-verdict", "report"]
   var recoverOwn = false
   var breakStale = false
   var p = initOptParser()
@@ -298,6 +306,9 @@ proc main() =
     opts.afterScan = afterScan
 
   var incidents = 0
+  # A report left by an earlier run must not be read as this one's: it goes before anything
+  # is published, and only a run that succeeds writes a new one.
+  if reportPath.len > 0 and fileExists(reportPath): removeFile(reportPath)
   try:
     let results = publishTree(store, tree, opts)
     for r in results:
@@ -319,10 +330,36 @@ proc main() =
         echo "  pages guarded (newer)   : ", r.pagesGuarded.len
       if r.haltedBeforePointer:
         echo "  HALTED before pointer flip (content is in place, not yet visible)"
+      if r.traceRecordsSuperseded.len > 0:
+        echo "  trace records superseded: ", r.traceRecordsSuperseded.len,
+          " (every key in the --report file, for an edge purge)"
+        for k in r.traceRecordsSuperseded[0 ..< min(5, r.traceRecordsSuperseded.len)]: echo "    > ", k
+      if r.traceRecordsKept.len > 0:
+        echo "  TRACE RECORDS KEPT      : ", r.traceRecordsKept.len,
+          " stored with other bytes, not superseded without --pointer-cas"
+        for k in r.traceRecordsKept[0 ..< min(5, r.traceRecordsKept.len)]: echo "    ~ ", k
+      if r.traceRecordsUncompared > 0:
+        echo "  trace records uncompared: ", r.traceRecordsUncompared,
+          " kept as stored (no MD5 ETag to compare with)"
       if r.determinismIncidents.len > 0:
         incidents += r.determinismIncidents.len
         echo "  DETERMINISM INCIDENTS   : ", r.determinismIncidents.len
         for k in r.determinismIncidents: echo "    ! ", k
+    if reportPath.len > 0:
+      # Written whole or not at all (a temporary file moved into place): a reader of the
+      # report never sees half of one. After the summary above, so a report that cannot be
+      # written loses nothing: the run has published, and every key the report would have
+      # listed for the edge purge is printed instead.
+      try:
+        let tmp = reportPath & ".partial"
+        writeFile(tmp, pretty(publishReport(results)) & "\n")
+        moveFile(tmp, reportPath)
+      except IOError, OSError:
+        stderr.writeLine "published; report not written to " & reportPath & ": " &
+          getCurrentExceptionMsg()
+        for r in results:
+          for k in r.traceRecordsSuperseded: echo "  superseded (purge): ", k
+        quit 1
   except PublishRaceError as e:
     # EXIT 4 MEANS "RE-RUN": the chain was switched, and a concurrent publish then
     # changed a source pointer this one wrote (Static-Site-Architecture.md §2.1a).

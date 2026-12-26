@@ -107,6 +107,7 @@ export const ALLOWED = {
   'break-stale-leases': 'every lease, after the scan has passed; for a bucket one serialized workflow writes',
   quiet: 'progress output', help: 'usage', h: 'usage',
   'container-scan-verdict': 'checked IN ADDITION to the in-process scan, never instead',
+  report: 'writes a run report after a successful publish; relaxes no gate',
 };
 /** Flags that relax the scan or a gate beside it: no workflow or script may pass one. */
 export const FORBIDDEN = {

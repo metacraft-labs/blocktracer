@@ -40,6 +40,7 @@ import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, t
 import ../chain/source_display
 import ../verify/checker_version
 import ../contract/sha256
+from ../contract/shards import txStateShardEpoch
 
 import ./objectstore
 
@@ -117,6 +118,13 @@ func strategyOf*(cls: ObjClass): Strategy =
   of ocPointer, ocCurrent: stUnconditional
   else: stKeyExistence
 
+func isTraceRecordKey*(k: string): bool =
+  ## A trace record, EXACTLY: six segments, `d`, a chain, `ts`, a version, a shard and a
+  ## `.json` name (`shards.nim`, `traceSelectionPath`).
+  let p = k.split('/')
+  p.len == 6 and p[0] == "d" and p[1].len > 0 and p[2] == "ts" and p[3].len > 0 and
+    p[4].len > 0 and p[5].len > ".json".len and p[5].endsWith(".json")
+
 func supersedableKey*(k: string): bool =
   ## A BLOCK OBJECT (`d/{chain}/block/{hash}.json`) is keyed by the block, and its content is
   ## the producer's rendering of it, including the block's transaction list. That list can
@@ -128,15 +136,29 @@ func supersedableKey*(k: string): bool =
   ## still not rewritten.
   ## EXACTLY that shape: four segments, `d`, a chain, `block`, a `.json` name. A look-alike
   ## (`d/x/blocks/…`, `d/x/y/block/…`, `t/…/block/…`) is not a block object.
+  ##
+  ## A TRACE RECORD (`isTraceRecordKey`) is superseded too, but only where no served generation
+  ## lists its transaction, and `assertTraceRecordsSupersedable` decides that before the run
+  ## writes anything. The case it is for: a publish stopped before its pointer moved
+  ## leaves the records of transactions no served generation lists yet; if the row changes
+  ## before the next tick, that tick writes the same key with other bytes, and skipping it
+  ## would serve the stopped tick's record from then on in place of the one this run decided.
   let p = k.split('/')
-  p.len == 4 and p[0] == "d" and p[1].len > 0 and p[2] == "block" and p[3].endsWith(".json")
-
+  isTraceRecordKey(k) or
+    (p.len == 4 and p[0] == "d" and p[1].len > 0 and p[2] == "block" and p[3].endsWith(".json"))
 
 func immutableCacheProblem*(key, cacheControl: string): string =
-  ## A SUPERSEDED key (a block object) must never be uploaded with a header that lets an edge
-  ## keep it unchanged: `immutable`, or a max-age / s-maxage above one hour. A cached old block
-  ## object would outlive the supersede. "" when acceptable.
-  if not supersedableKey(key) or cacheControl.len == 0: return ""
+  ## A SUPERSEDED BLOCK OBJECT must never be uploaded with a header that lets an edge keep it
+  ## unchanged: `immutable`, or a max-age / s-maxage above one hour. A cached old block object
+  ## would outlive the supersede. "" when acceptable.
+  ##
+  ## A trace record is left out on purpose: `/ts/**` IS immutable at the edge (one version, one
+  ## content), and the only record ever superseded is one whose transaction no served
+  ## generation lists (`assertTraceRecordsSupersedable`). What that leaves open: the client
+  ## reads a transaction's record whenever its facts exist, listed or not, so a reader who
+  ## looked the transaction up by hash between a stopped publish and the next tick may have
+  ## the stopped publish's record in an edge cache.
+  if isTraceRecordKey(key) or not supersedableKey(key) or cacheControl.len == 0: return ""
   let c = cacheControl.toLowerAscii
   if "immutable" in c:
     return key & " would be uploaded as immutable (" & cacheControl & ") and it is superseded when its content changes"
@@ -246,6 +268,14 @@ type
     contentRefreshed*: seq[string] ## present with DIFFERENT bytes and rewritten (§refresh)
     pointersWritten*: seq[string]  ## ◆ objects rewritten unconditionally
     determinismIncidents*: seq[string]  ## input-addressed key present with different bytes
+    traceRecordsSuperseded*: seq[string] ## trace records stored with other bytes and rewritten from
+                                   ## the tree (under `pointerCas`, or `refreshContent`). An edge
+                                   ## may still hold the old bytes (`/ts/**` is immutable there),
+                                   ## so the caller's report lists every one for a purge.
+    traceRecordsKept*: seq[string] ## trace records stored with OTHER bytes and kept, since the
+                                   ## run had no `--pointer-cas` (`supersedes`): served as stored
+    traceRecordsUncompared*: int   ## …stored trace records kept and not compared: the listing
+                                   ## gave no MD5 ETag, and a compare would cost a read each
     pointerFlipped*: bool          ## did `current.json` get (re)written this run
     haltedBeforePointer*: bool     ## crash simulated before the visibility flip
     registryMerged*: bool          ## the registry row was merged into the stored one (§2.5)
@@ -360,6 +390,14 @@ proc defaultOptions*(): PublishOptions =
                  takeLease: true, haltBeforePointer: false, maxContentUploads: 0,
                  refreshContent: false, mergeRegistry: false, allowNewChain: false,
                  pointerCas: false)
+
+func supersedes*(key: string, opts: PublishOptions): bool =
+  ## Whether a stored key whose bytes differ is rewritten by this run without `--refresh`. A
+  ## block object always is. A trace record only under `--pointer-cas`: that is the run that
+  ## states the generation it was built on, which `assertTraceRecordsSupersedable` needs to
+  ## tell a stopped publish's leftover from a record a reader read. Without it a differing
+  ## record is kept, as it always was, and named in `traceRecordsKept`.
+  supersedableKey(key) and (opts.pointerCas or not isTraceRecordKey(key))
 
 # ---------------------------------------------------------------------------
 # Lease (§2.3): one writer per chain, enforced by an atomic putIfAbsent.
@@ -1513,13 +1551,14 @@ proc keepsStoredCopy*(key: string, opts: PublishOptions): bool =
   ##   whose `bt-head` mark is ahead is kept, and no scan reads a page);
   ## * `/t/**` containers and manifests (`stContentHash`) are never overwritten;
   ## * any other content (`stKeyExistence`) is skipped when present, unless the run
-  ##   supersedes it: under `refreshContent`, and for a block object always
-  ##   (`supersedableKey`), a differing stored copy is replaced by the tree's bytes.
+  ##   supersedes it: under `refreshContent`, for a block object always, and for a trace
+  ##   record under `pointerCas` (`supersedes`), a differing stored copy is replaced by the
+  ##   tree's bytes.
   if key in opts.overwritePages: return false
   case strategyOf(classOf(key))
   of stUnconditional: false
   of stContentHash: true
-  of stKeyExistence: not (opts.refreshContent or supersedableKey(key))
+  of stKeyExistence: not (opts.refreshContent or supersedes(key, opts))
 
 proc storedCopiesKept*(store: ObjectStore, servedKeys: seq[string],
                        opts: PublishOptions): HashSet[string] =
@@ -1614,6 +1653,111 @@ proc withdrawDroppedClasses*(store: ObjectStore, treeDir, chain: string): seq[st
       store.put(key, pretty(withdrawalPointer(chain, codeHash)) & "\n")
       result.add key
 
+proc assertTraceRecordsSupersedable*(store: ObjectStore, chain: string,
+                                     differing: seq[string], opts: PublishOptions,
+                                     servedPointer: tuple[read, found: bool, data: string]) =
+  ## Raise `PublishError` unless every trace record in `differing` (stored, with bytes
+  ## other than this tree's) is one whose transaction no served generation lists. Called before the cycle's
+  ## first write, under the chain's lease, so one refusal leaves every byte of THIS CHAIN as
+  ## it was. In a run of several chains, a chain whose cycle finished before has its own
+  ## pointer and lease, and what it published is a complete, valid state of its own.
+  ##
+  ## ONE VERSION, ONE CONTENT. A record a reader read may be held by any cache as
+  ## immutable, so under its version it never changes: a delta ingest that finds a record
+  ## in its base changed moves the whole layer to a new version (`ingest.nim`,
+  ## `nextTraceSelection`). The base mirror keeps every record a moved pointer ever
+  ## served, so that covers a transaction an earlier generation served, a reorganisation
+  ## removed and a later block brings back. What it cannot cover is a record a publish
+  ## stopped before its pointer: the base never saw it. So a differing record may be
+  ## superseded only when ALL of these hold, and the run is refused by name otherwise:
+  ##   * the chain serves nothing (no pointer: no reader), or
+  ##   * the tree was built on the generation the store serves (`--pointer-cas` with that
+  ##     `--base-generation`; the pointer read here is the one the switch compares), and
+  ##   * the record is of the version that generation reads (another version was read by
+  ##     another generation, or, if newer, is named by its content and cannot differ), and
+  ##   * that generation lists no state for the transaction, in ANY of its txstate shards
+  ##     (a transaction's state is in the epoch it is in now, which its facts may not say).
+  ## A tree that is not a delta over the served base, such as a full ingest, which always
+  ## writes the first version, is refused rather than mixed into what is served. A pointer,
+  ## root or shard that cannot be read or decoded refuses too: it never means "not served".
+  ##
+  ## WHAT IT TRUSTS: the base mirror. `--base-generation` is the tree's declaration that it
+  ## was built on the served generation; the guard checks the store serves that generation,
+  ## not that the tree's base mirror really held it. A delta built on a stale or wrong base
+  ## would not have moved the version for a record an earlier generation served.
+  if differing.len == 0: return
+  proc refuse(why: string) =
+    raise newException(PublishError, "trace-record-supersede refused: " & differing[0] &
+      (if differing.len > 1: " and " & $(differing.len - 1) & " more" else: "") &
+      " hold other bytes in the store, and " & why & "; nothing is published")
+  let ck = "d" / chain / "current.json"
+  var pointer = servedPointer
+  if not pointer.read:
+    let (d, o) = store.fetch(ck)
+    case o
+    of foUnreadable: refuse("the store's " & ck & " cannot be read")
+    of foAbsent: pointer = (true, false, "")
+    of foFound: pointer = (true, true, d)
+  if not pointer.found: return
+  var gen = ""
+  try: gen = parseJson(pointer.data){"generation"}.getStr
+  except CatchableError: discard
+  if gen.len == 0: refuse("the store's " & ck & " names no generation that can be decoded")
+  if not opts.pointerCas or opts.baseGeneration != gen:
+    refuse("this tree is not declared built on the served generation '" & gen &
+      "' (--pointer-cas --base-generation " & gen & ")")
+  let rk = "d" / chain / "g" / gen / "root.json"
+  var root: JsonNode
+  let (rd, ro) = store.fetch(rk)
+  if ro != foFound: refuse("the served generation's " & rk & " cannot be read")
+  try: root = parseJson(rd)
+  except CatchableError: refuse("the served generation's " & rk & " cannot be decoded")
+  # Read the way the client reads it (`blocktracer_client/decode.nim`, `decodeGenerationRoot`;
+  # `entities.nim`, the transaction's state): the version is required, the txstate listing
+  # is `maps.txstate`. With epoch shards listed, a transaction is served when ANY of them
+  # has its key. With none, the client reads the per-transaction object at this
+  # generation's own path, listed or not, so that object is what is looked for.
+  let version = (if root.kind == JObject: root{"traceSelectionVersion"}.getStr else: "")
+  let maps = (if root.kind == JObject: root{"maps"} else: nil)
+  if version.len == 0 or maps == nil or maps.kind != JObject:
+    refuse("the served generation's " & rk & " states no trace version or maps")
+  let paths = maps{"txstate"}
+  if paths != nil and paths.kind != JArray:
+    refuse("the served generation's " & rk & " lists its txstate as something other than a list")
+  var listed = initHashSet[string]()      # state keys of every epoch shard
+  var shards = 0
+  if paths != nil:
+    for pn in paths:
+      if pn.kind != JString: refuse("the served generation's " & rk & " lists a txstate path that is not a string")
+      let sp = pn.getStr
+      if txStateShardEpoch(sp) < 0: continue
+      inc shards
+      let (sd, so) = store.fetch(sp)
+      if so != foFound: refuse("the served txstate shard " & sp & " cannot be read")
+      var states: JsonNode
+      try: states = parseJson(sd){"states"}
+      except CatchableError: refuse("the served txstate shard " & sp & " cannot be decoded")
+      if states == nil or states.kind != JObject:
+        refuse("the served txstate shard " & sp & " has no states")
+      for k in states.keys: listed.incl k
+  for key in differing:
+    let p = key.split('/')
+    if p[1] != chain: refuse(key & " is not a record of chain '" & chain & "'")
+    let (v, shard, id) = (p[3], p[4], p[5][0 ..< ^".json".len])
+    if v != version:
+      refuse(key & " is of version '" & v & "', and the served generation '" & gen &
+        "' reads version '" & version & "': a version another generation read is never rewritten")
+    var served = id in listed
+    if shards == 0:
+      # The same shard and name segments as the record's (`shards.nim`, `txStatePath`).
+      let tk = "d/" & chain & "/g/" & gen & "/txstate/" & shard & "/" & id & ".json"
+      let (_, to) = store.fetch(tk)
+      if to == foUnreadable: refuse("the served state object " & tk & " cannot be read")
+      served = to == foFound
+    if served:
+      refuse("the served generation '" & gen & "' lists the transaction of " & key)
+
+
 proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
                        opts: PublishOptions, done: var HashSet[string],
                        prefetched: StoredBytes): PublishResult =
@@ -1643,6 +1787,9 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
   # ETag. A concurrent flip therefore fails this run instead of being overwritten
   # by it — which is how an older render would otherwise roll a chain back.
   var casEtag = ""
+  # The pointer as the CAS read it: `assertTraceRecordsSupersedable` judges against this
+  # same read, so what it calls served is what the switch's ETag compare holds to.
+  var casPointer: tuple[read, found: bool, data: string]
   if opts.pointerCas:
     let ck = "d" / chain / "current.json"
     let (cdata, coutcome, ctag) = store.fetchTagged(ck)
@@ -1654,6 +1801,7 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
       if opts.baseGeneration.len > 0:
         raise newException(PublishError, "pointer-cas: " & ck & " is absent but " &
           "this tree was built on generation '" & opts.baseGeneration & "'")
+      casPointer = (true, false, "")
     of foFound:
       var g = ""
       try: g = parseJson(cdata){"generation"}.getStr
@@ -1664,6 +1812,7 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
           opts.baseGeneration & "'. Another writer moved the chain; rebuild on " &
           "what is there.")
       casEtag = ctag
+      casPointer = (true, true, cdata)
 
   # Order the additions by rank; `current.json` is separated out so it is written
   # strictly last, and only after everything it could reference is in place.
@@ -1855,7 +2004,7 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
     case strategyOf(cls)
     of stContentHash: needBytes.add key
     of stKeyExistence:
-      if (opts.refreshContent or supersedableKey(key)) and not (etagsAreMd5 and stored[key].md5Known):
+      if (opts.refreshContent or supersedes(key, opts)) and not (etagsAreMd5 and stored[key].md5Known):
         needBytes.add key
     of stUnconditional: discard
   # Trace objects the run's scan already read back (`storedTraceConflicts`) are not
@@ -1867,6 +2016,26 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
     stderr.writeLine "  ", chain, ": ", keys.len, " tree keys, ", stored.len,
       " stored under ", result.listedPrefixes.len, " prefixes, ", needBytes.len,
       " read back for a byte compare"
+
+  # EVERY TRACE RECORD THIS RUN WOULD SUPERSEDE IS JUDGED HERE, BEFORE THE FIRST WRITE,
+  # with the same compare the loop below makes. One that a reader may have read refuses
+  # the run, so a refusal writes nothing of this chain, `haltBeforePointer` or not. Only
+  # under `--pointer-cas` (`supersedes`); `--refresh` is the operator's own overwrite and
+  # is left as it was.
+  if opts.pointerCas and not opts.refreshContent:
+    var differing: seq[string]
+    for key in keys:
+      if not isTraceRecordKey(key) or not stored.hasKey(key): continue
+      if key in overwrite or not fileExists(treeDir / key): continue
+      let data = readFile(treeDir / key)
+      let m = stored[key]
+      let same =
+        if etagsAreMd5 and m.md5Known: m.etag == getMD5(data)
+        else:
+          let (sd, sok) = storedBytes[key]
+          sok and sd == data
+      if not same: differing.add key
+    assertTraceRecordsSupersedable(store, chain, differing, opts, casPointer)
 
   var deferredPages: seq[string]
   for key in keys:
@@ -1897,7 +2066,7 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
     case strategyOf(cls)
     of stKeyExistence:
       if stored.hasKey(key):
-        if opts.refreshContent or supersedableKey(key):
+        if opts.refreshContent or supersedes(key, opts):
           let data = readFile(srcPath)
           let m = stored[key]
           let same =
@@ -1917,8 +2086,18 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
             batch.add item(key, srcPath)
             inc contentPuts
             result.contentRefreshed.add key
+            if isTraceRecordKey(key): result.traceRecordsSuperseded.add key
         else:
           result.contentSkipped.add key
+          # A TRACE RECORD KEPT WITHOUT `--pointer-cas` IS NAMED, NOT HIDDEN: its stored bytes
+          # are served in place of the tree's. Compared only where the listing's MD5 ETag
+          # makes it free; elsewhere it would cost one read per record, so it is counted.
+          if isTraceRecordKey(key) and not opts.pointerCas:
+            let m = stored[key]
+            if etagsAreMd5 and m.md5Known:
+              if m.etag != getMD5(readFile(srcPath)): result.traceRecordsKept.add key
+            else:
+              inc result.traceRecordsUncompared
       else:
         if opts.maxContentUploads > 0 and contentPuts >= opts.maxContentUploads:
           halted = true; break
@@ -2349,6 +2528,20 @@ proc assertEveryObjectIsClaimed(treeDir: string) =
       orphans[0 ..< min(5, orphans.len)].join(", ") &
       ". Either the owning chain is missing from d/, or the key is misfiled. Do not add " &
       "them to an allowlist by name: that is what dropped `404.html` and `replay-engine/**`.")
+
+proc publishReport*(results: openArray[PublishResult]): JsonNode =
+  ## The machine-readable report of a run (`blocktracer-publish --report`): per chain, the
+  ## generation it published and EVERY trace record it superseded, kept or left uncompared.
+  ## The superseded list is complete on purpose: `/ts/**` is immutable at the edge, so an
+  ## edge may still hold an old copy of each, and the deployment purges exactly these keys.
+  var chains = newJArray()
+  for r in results:
+    chains.add %*{"chain": r.chain, "publishedGeneration": r.publishedGeneration,
+                  "pointerFlipped": r.pointerFlipped, "haltedBeforePointer": r.haltedBeforePointer,
+                  "traceRecordsSuperseded": r.traceRecordsSuperseded,
+                  "traceRecordsKept": r.traceRecordsKept,
+                  "traceRecordsUncompared": r.traceRecordsUncompared}
+  %*{"report": "blocktracer-publish", "version": 1, "chains": chains}
 
 proc publishTree*(store: ObjectStore, treeDir: string,
                   opts = defaultOptions()): seq[PublishResult] =

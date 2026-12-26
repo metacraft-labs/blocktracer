@@ -57,7 +57,7 @@ import { defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
 const PUBLISH_VALUE_FLAGS = new Set(['tree', 't', 'backend', 'b', 'dest', 'd', 'bucket', 'endpoint',
   'prefix', 'chain', 'c', 'writer', 'w', 'declared-globals', 'base-generation', 'overwrite-pages',
   'parallelism', 'transfer-concurrency', 'forget-sitemap-part', 'reason', 'drops',
-  'container-scan-verdict', 'private-path-patterns', 'private-path-allowlist']);
+  'container-scan-verdict', 'report', 'private-path-patterns', 'private-path-allowlist']);
 
 /**
  * The publisher's own arguments, read the way it reads them (`--flag value`, `--flag=value`,
