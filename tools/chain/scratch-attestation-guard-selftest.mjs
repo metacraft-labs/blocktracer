@@ -19,7 +19,7 @@
 // module through `rehearse/drill`), and a mutant adds the import to a module the
 // publisher imports, in a scratch copy of the sources, and must turn the check red.
 //
-// Needs the dev shell (`nim`, `$CT_TRACE_FORMAT_NIM_SRC`). Run: `just sec962-selftest`.
+// Needs the dev shell (`nim`, `$CT_TRACE_FORMAT_NIM_SRC`). Run: `just publish-safety-selftest`.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

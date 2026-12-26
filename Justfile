@@ -576,8 +576,9 @@ check-chain-compat-selftest:
 # Every workflow and script running `blocktracer-publish` runs the in-repo build with no
 # flag that relaxes the scan (offline, node only).
 # They are kept out of `chain-selftest` because that recipe's membership and
-# counts are mirrored in the CI workflow, which this change does not edit.
-sec962-selftest:
+# counts are mirrored in the CI workflow. CI runs this recipe as its own step in
+# the `contract` job instead.
+publish-safety-selftest:
     node tools/chain/release-rederive-selftest.mjs
     node tools/chain/frozen-bundles-selftest.mjs
     node tools/chain/follow-to-tip-raced-selftest.mjs

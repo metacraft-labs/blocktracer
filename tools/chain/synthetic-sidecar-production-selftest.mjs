@@ -20,7 +20,7 @@
 //  * a mutant whose production build honours the mark (`synthetic: true` read without
 //    the test switch) puts the class ids in the output for the `true` arm: red.
 //
-// Needs the dev shell (`nim`). Run: `just sec962-selftest`. Offline.
+// Needs the dev shell (`nim`). Run: `just publish-safety-selftest`. Offline.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

@@ -1742,6 +1742,19 @@ jobs:
             nim c --hints:off --warnings:off -o:blocktracer-publish src/blocktracer_publish.nim &&
             tests/publish-sigterm-selftest.sh ./blocktracer-publish demo-site'
 
+      - name: Do the served-tree, release and publish-scan selftests hold? (just publish-safety-selftest)
+        # Eleven of the recipe's twelve selftests ran in no job before this
+        # step (ci-coverage.sh scans *-test.sh, *-selftest.sh and check-*.sh,
+        # not these .mjs/.py ones): the pinned-release re-derivation, frozen
+        # bundles, the raced follower, the served-tree check and its one-deploy
+        # excuse, the scratch attestation guard, the registry-vs-tree gate, the
+        # chain-data host, the synthetic sidecars, the pinned-record binding and
+        # the transcript endpoint. The twelfth, the publish invocations, also
+        # has its own step in deploy-gates. Offline. Inside the `.#ci` shell
+        # because check-served-trees builds its helper against
+        # $CT_TRACE_FORMAT_NIM_SRC.
+        run: nix develop .#ci --command just publish-safety-selftest
+
       - name: Determinism — regenerate and diff
         # BOTH HALVES INSIDE THE SHELL, and the `diff` is why this step is being
         # touched at all. It sat on its own line, outside the `nix develop`, and

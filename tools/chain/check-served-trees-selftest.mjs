@@ -21,7 +21,7 @@
 // there, never beside the sources; it is handed the committed data files by path. The
 // sources and data files are checked byte for byte (sha256) after every mutant.
 //
-// Needs the dev shell (`$CT_TRACE_FORMAT_NIM_SRC`, `nim`). Run: `just sec962-selftest`.
+// Needs the dev shell (`$CT_TRACE_FORMAT_NIM_SRC`, `nim`). Run: `just publish-safety-selftest`.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

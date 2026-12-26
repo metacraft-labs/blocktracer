@@ -1804,7 +1804,7 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // is offline and needs only node is registered in `declared` instead, with its count in
     // its own `ci.yml` step: `node-trust`, `body-proxy-crosscheck` and `rerecord-snapshot`
     // were listed here, run only by their own recipes, until they were moved there.
-    // SEC-962's suites, run by `just sec962-selftest`. check-served-trees needs the dev
+    // The publish-safety suites, run by `just publish-safety-selftest`. check-served-trees needs the dev
     // shell (it builds its helper against the trace-format library), which this job lacks.
     // The other three are offline and need only node, so they belong in `declared` with a
     // count in their own `ci.yml` step; that is a workflow change, which waits for its own
@@ -1816,11 +1816,11 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // The scratch attestation's guard compiles every production entry point with the
     // trace-format library on the path, so it needs the dev shell too.
     ['scratch-attestation-guard-selftest.mjs', 'tools/chain/scratch-attestation-guard-selftest.mjs'],
-    // Offline and node only. ci.yml runs it in its own step, and `just sec962-selftest`
+    // Offline and node only. ci.yml runs it in its own step, and `just publish-safety-selftest`
     // runs it too.
     ['publish-invocations-selftest.mjs', 'tools/chain/publish-invocations-selftest.mjs'],
     // Builds the production ingest (`nim`, the dev shell) to show it never reads a
-    // sidecar marked synthetic; `just sec962-selftest` runs it.
+    // sidecar marked synthetic; `just publish-safety-selftest` runs it.
     ['synthetic-sidecar-production-selftest.mjs', 'tools/chain/synthetic-sidecar-production-selftest.mjs'],
     // The Linux-only rule for chain data builds both entry points with the decoder.
     ['chain-data-host-selftest.mjs', 'tools/chain/chain-data-host-selftest.mjs'],
@@ -1830,7 +1830,7 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // The loopback transcript endpoint: offline and node only, so it belongs in `declared`
     // with a count in its own `ci.yml` step once that workflow change is reviewed.
     ['transcript-endpoint-selftest.mjs', 'tools/chain/transcript-endpoint-selftest.mjs'],
-    // The one-deploy excuse's suite: offline and node only, run by `just sec962-selftest`.
+    // The one-deploy excuse's suite: offline and node only, run by `just publish-safety-selftest`.
     // It belongs in `declared` with a count in its own `ci.yml` step once that workflow
     // change is reviewed.
     ['served-trees-excuse-selftest.mjs', 'tools/chain/served-trees-excuse-selftest.mjs'],

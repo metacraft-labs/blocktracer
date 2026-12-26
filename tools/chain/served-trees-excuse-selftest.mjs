@@ -18,7 +18,7 @@
 // reach a bucket), and, where an arm needs a value no real tree yields, a `node` that prints
 // that value in place of tree-identity.mjs. Everything the script does with the value is real.
 //
-// Node only. Run: `node tools/chain/served-trees-excuse-selftest.mjs` (in `just sec962-selftest`).
+// Node only. Run: `node tools/chain/served-trees-excuse-selftest.mjs` (in `just publish-safety-selftest`).
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

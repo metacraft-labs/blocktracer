@@ -17,7 +17,7 @@
 //    the store (red).
 //
 // Needs the dev shell (`nim`, `$CT_TRACE_FORMAT_NIM_SRC`: the publisher links the
-// container scan). Run: `just sec962-selftest`.
+// container scan). Run: `just publish-safety-selftest`.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
