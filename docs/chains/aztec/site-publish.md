@@ -491,7 +491,7 @@ and ΔF (blocks newly finalized) can change:
 | `/<slug>/tx/<t>` for t in a ΔF block | its finality badge | — | ΔF's transactions |
 | `/<slug>/blocks/from/H`, `/<slug>/txs/from/H` | **the whole cursor chain re-anchors** unless the head moves by a multiple of 25: page 1 is head…head-24, so its `nextFrom` moves with the head (`reader.nim:785-806`) | O(chain/25) | **P2: aligned cursors.** Page 1 is head…the next multiple of 25, and every `from/H` page has H ≡ 24 (mod 25), so its content is fixed. Per publish: page 1 plus at most ⌈ΔB/25⌉ newly sealed pages |
 | `/<slug>`, `/<slug>/blocks`, `/<slug>/txs`, `/`, `/chains`, `/about` | head, counts, reach and summary figures | 6 pages | 6 pages, **and** `/`, `/chains` need the *other* chains' summaries (§8.3) |
-| `/<slug>/address/<a>` (+ `/code`, newest segment) for a touched by ΔT | address history | per address | per address touched |
+| `/<slug>/address/<a>` (+ `/code`, and each segment page the publish adds) for a touched by ΔT | address history | per address | per address touched |
 | `sitemap.xml` | **one global object: 288,187 URLs, 37 MB**, which is also nearly 6× the protocol's 50,000-URL limit per file | 1 × 37 MB | **S1:** a sitemap index plus per-chain, per-epoch sitemaps. Sealed epochs are immutable; per publish the open epoch's file and the index change |
 | `idx/hash/**` (global hash search) | new hashes; shards are version-addressed and immutable (Search-And-Routing §5) | full rebuild | **S2:** a delta layer. `idx/hash/meta.json` lists the base version plus ordered delta shards, and `searchboot` reads both. A periodic release folds the deltas |
 

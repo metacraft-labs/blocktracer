@@ -153,6 +153,43 @@ suite "the dependency set is proven where block pages state their position":
     if g.removed.len > 0: checkpoint "removed: " & g.removed.join(", ")
     check g.phantom.len == 0 and g.removed.len == 0
 
+  test "one publish that adds two segments to an address leaves no segment without a page":
+    # Blocks 103 and 104 at once, both paid by the same address, whose newest segment
+    # was 102. Until now that page was the address itself, so 102 needs its own as well.
+    discard generate(DemoConfig(outDir: work / "D3", seed: "pack",
+      traceFixturePath: trace / "zk_shields.ct", traceSourcesDir: trace / "sources",
+      generation: "3", extraBlocks: @[103, 104]))
+    let two = gate(work / "D1", work / "D3", "demo")
+    check two.added.countIt(it.endsWith("/seg/103-103")) == 1
+    if two.missing.len > 0: checkpoint "missing: " & two.missing.join(", ")
+    check two.missing.len == 0
+    check two.phantom.len == 0 and two.removed.len == 0
+    let base = two.added.filterIt(it.endsWith("/seg/103-103"))[0].rsplit('/', maxsplit = 1)[0]
+    proc segmentsAt(tree: string, prevHead: int): HashSet[string] =
+      for route in routesAffectedBy(newDataRoot(tree),
+          RenderDelta(chain: "demo", prevHead: prevHead, prevFinalized: prevHead)):
+        if route.startsWith(base & "/"): result.incl route[base.len + 1 .. ^1]
+    # The previous head may have been replaced, so its own segment does not end the walk.
+    check segmentsAt(work / "D3", 102) == ["103-103", "102-102", "100-100"].toHashSet
+    # It does end: an older segment has its page.
+    check segmentsAt(work / "D3", 103) == ["103-103", "102-102"].toHashSet
+
+    # History below the window that arrives later: its page, and the one that links to it.
+    let tree = work / "D3-history"
+    copyDir(work / "D3", tree)
+    let address = base.split('/')[3]
+    var index = ""
+    for f in walkDirRec(tree / "d" / "demo" / "g" / "3" / "addr"):
+      if f.endsWith(address & ".json"): index = f
+    let j = parseJson(readFile(index))
+    let older = j["segments"][0].getStr.rsplit('/', maxsplit = 1)[0] & "/1-2.json"
+    writeFile(tree / older, $(%*{"chain": "demo", "address": address, "fromBlock": 1,
+      "toBlock": 2, "transactions": [], "untraced": [], "complete": true, "limit": 1}))
+    j["segments"].add %older
+    writeFile(index, $j)
+    check segmentsAt(tree, 103) == ["103-103", "102-102", "100-100", "1-2"].toHashSet
+    check renderRoute(newDataRoot(tree), base & "/1-2").status == 200
+
   test "only the addresses the NEW transactions touch have pages that changed":
     # The demo rewrites every address index under the new generation, so the
     # pack's address rule over-approximates here; this asks the stronger thing

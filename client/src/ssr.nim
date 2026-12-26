@@ -986,6 +986,11 @@ type RenderDelta* = object
   prevHead*: int
   prevFinalized*: int
 
+func segmentEnd(id: string): int =
+  ## The last block of a segment id, `from-to`; -1 when it does not read as one.
+  let to = id.rsplit('-', maxsplit = 1)[^1]
+  if to.len in 1 .. 18 and to.allCharsInSet(Digits): parseInt(to) else: -1
+
 proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
   let chain = d.chain
   if d.prevHead < 0:
@@ -1036,8 +1041,11 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
   for c in cells: add blocksFromUrl(chain, c)
   for c in txCells: add txsFromUrl(chain, c)
   # Addresses this generation wrote an index for (a carried-forward index sits
-  # under an earlier generation): the address, its code, and the segment that
-  # stopped being the newest.
+  # under an earlier generation): the address, its code, and every segment but the newest
+  # that may have no page of its own yet. Those are the ones at or above the previous
+  # head (it can have been replaced by a block that adds one), and the one before them,
+  # whose page was the address itself.
+  let windowStart = if refs.len > 0: refs[^1].height else: 0
   for rel in info.session.root.addrPaths:
     if ("/g/" & info.generation & "/addr/") notin rel: continue
     let res = info.store.getJson(rel)
@@ -1048,8 +1056,15 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
     add addressUrl(chain, address)
     add addressCodeUrl(chain, address)
     let listed = addressSegmentPaths(r, info, address)
-    if listed.paths.len > 1:
-      add addressSegmentUrl(chain, address, segmentIdOf(listed.paths[1]))
+    for i in 1 ..< listed.paths.len:
+      let id = segmentIdOf(listed.paths[i])
+      add addressSegmentUrl(chain, address, id)
+      if segmentEnd(id) in 0 ..< d.prevHead: break
+    # The chain's history below the window can arrive, or change its range, after the
+    # address is known: its page, and the page that links to it.
+    if listed.paths.len > 1 and segmentEnd(segmentIdOf(listed.paths[^1])) in 0 ..< windowStart:
+      for i in max(1, listed.paths.len - 2) ..< listed.paths.len:
+        add addressSegmentUrl(chain, address, segmentIdOf(listed.paths[i]))
   result = acc
 
 proc sitemapRoutes*(r: DataRoot): seq[string] =
