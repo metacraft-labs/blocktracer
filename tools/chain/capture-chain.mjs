@@ -68,6 +68,7 @@ import { join, resolve } from 'node:path';
 import { REPLAY_KILL_GRACE_S, parseReplayBudgetS, resolverPresence, refusalName, refusalDetail,
          run } from './lib/replay.mjs';
 import { reasonForRuntimeClass } from './lib/refusal.mjs';
+import { headerAnswerProblem, transactionsAnswerProblem } from './lib/block-answer.mjs';
 import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
          refuseBodyNotSoughtFromStore, positionInBlock } from './lib/refusal.mjs';
 import { SNAPSHOT_FORMAT, assertWritableSnapshot } from './lib/snapshot-format.mjs';
@@ -200,7 +201,10 @@ const blocks = [];
 const rows = [];
 for (let n = tip; n > tip - depth; n--) {
   const head = await rpc('node_getBlock', [n]);
-  if (!head || head.__err) continue;
+  // A block is recorded only from answers FOR it (lib/block-answer.mjs): one that cannot be had
+  // ends the capture's window there, newest first, so nothing below it is recorded around a hole.
+  const hp = headerAnswerProblem(n, head);
+  if (hp) { console.error(`capture-chain: block ${n}: ${hp}; the window stops above it`); break; }
   const mana = String(head.header.totalManaUsed);
   const empty = /^0x0*$/.test(mana);
   const blockRow = {
@@ -216,7 +220,9 @@ for (let n = tip; n > tip - depth; n--) {
   };
   if (!empty) {
     const full = await rpc('node_getBlock', [n, { includeTransactions: true }]);
-    for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
+    const tp = transactionsAnswerProblem(n, head, full);
+    if (tp) { console.error(`capture-chain: block ${n}: ${tp}; the window stops above it`); break; }
+    for (const [i, eff] of full.body.txEffects.entries()) {
       // The two calls are asked separately and BOTH answers are kept, because their disagreement is
       // the finding: `getTxByHash` reads the mempool, which is emptied at finalization, while
       // `getTxEffect` reads the archive, which is not. A transaction can therefore be perfectly

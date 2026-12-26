@@ -62,7 +62,9 @@ export function report(argv, { now = Date.now(), log = console.log } = {}) {
       `blocks=${r.range ? `${r.range.fromBlock}-${r.range.toBlock}` : 'none'}`,
       `sets=${r.sets.history.length}h+${r.sets.redecided.length}r`,
       `storeBodyRows=${r.storeBodyRows}`, `refused=${r.refusalCount}`,
-      `verifier=${r.verifier?.rev ?? 'none'}`, expect ? 'coverage=checked' : 'coverage=unchecked'] : [];
+      `verifier=${r.verifier?.rev ?? 'none'}`, expect ? 'coverage=checked' : 'coverage=unchecked',
+      `start=${r.recordStart ?? 'none'}`, `continuityFrom=${r.continuityFrom ?? 'none'}`,
+      `historyBelowStart=${r.historyBelow ?? 'none'}`] : [];
     if (v.green) { say(`${chain} GREEN ${facts.join(' ')}`); continue; }
     incident = true;
     say(`${chain} INCIDENT ${v.flags.join(',')} ${facts.join(' ')}`.trimEnd());

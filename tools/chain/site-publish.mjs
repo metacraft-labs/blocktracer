@@ -65,7 +65,8 @@ import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused, awaitsRedec
 import { assertStoreBodiesVerify, verifyStoreBodies, loadRuntimeVerifier, retainedBodyReader,
   storeBodyFetcher, previousVerified }
   from './lib/body-recheck.mjs';
-import { REVERIFY_FORMAT, MAX_LISTED_REFUSALS, writeReverifyRecord, isChainName }
+import { GENESIS_BLOCK, recordStartProblems, continuityFrom } from './lib/record-start.mjs';
+import { REVERIFY_FORMAT, MAX_LISTED_REFUSALS, writeReverifyRecord, isChainName, CONTINUITY_REASONS, readFloorHistory }
   from './lib/reverify-record.mjs';
 import { storeUrlRefusal } from './lib/aztec-network-config.mjs';
 import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason,
@@ -74,7 +75,12 @@ import { assertReadableSnapshotFormat, SNAPSHOT_FORMAT, requiresRefusalReason,
 import { recountSnapshot } from './lib/recount.mjs';
 
 export class InputRefused extends Error {
-  constructor(msg) { super(msg); this.name = 'InputRefused'; this.exitCode = 66; }
+  constructor(msg, { continuityReason = null } = {}) {
+    super(msg); this.name = 'InputRefused'; this.exitCode = 66;
+    // A refusal that IS a continuity finding (a missing height, a broken link) says which: the
+    // full re-verify records it as BlockContinuityRefused with that reason (exit 67).
+    this.continuityReason = continuityReason;
+  }
 }
 export class TreeAuditFailed extends Error {
   constructor(problems) {
@@ -157,18 +163,18 @@ export function assertContiguous(blocks) {
     throw new InputRefused(`the published range ${nums[0]}..${nums[nums.length - 1]} is not `
       + `contiguous: no block at ${missing.join(', ')}${missing.length === 10 ? ', …' : ''}. `
       + `Fill the hole with a sealed history (backfill-history.mjs over those heights, `
-      + `passed as another --history) before publishing`);
+      + `passed as another --history) before publishing`, { continuityReason: 'missing-height' });
   }
   for (let i = 1; i < nums.length; i++) {
     const b = blocks.get(nums[i]), p = blocks.get(nums[i - 1]);
     if (!b.parentArchiveRoot || !p.archiveRoot) {
       throw new InputRefused(`block ${b.number}: cannot check its link to block ${p.number} `
         + `(parentArchiveRoot ${b.parentArchiveRoot ?? 'absent'}, archiveRoot `
-        + `${p.archiveRoot ?? 'absent'})`);
+        + `${p.archiveRoot ?? 'absent'})`, { continuityReason: 'broken-link' });
     }
     if (b.parentArchiveRoot !== p.archiveRoot) {
       throw new InputRefused(`block ${b.number}'s parentArchiveRoot ${b.parentArchiveRoot} is `
-        + `not block ${p.number}'s archiveRoot ${p.archiveRoot}: the range is not one chain`);
+        + `not block ${p.number}'s archiveRoot ${p.archiveRoot}: the range is not one chain`, { continuityReason: 'broken-link' });
     }
   }
 }
@@ -624,22 +630,131 @@ function blockRange(snapshot) {
   return fromBlock <= toBlock ? { fromBlock, toBlock } : null;
 }
 
+export { GENESIS_BLOCK };
+
+/** A continuity refusal names its reason from a closed set (lib/reverify-record.mjs
+ *  CONTINUITY_REASONS), carried in the record as `errorReason`, so a reader sees WHY. */
+class BlockContinuityRefused extends Error {
+  constructor(reason, msg) {
+    super(msg);
+    if (!CONTINUITY_REASONS.includes(reason)) throw new TypeError(`unknown continuity reason ${reason}`);
+    this.name = 'BlockContinuityRefused'; this.exitCode = 67; this.reason = reason;
+  }
+}
+
+/**
+ * THE COMPUTED SITE HOLDS EVERY BLOCK FROM `from` TO ITS HEAD, AS ONE CHAIN. Checked by the full
+ * re-verify on its own, whatever path built the inputs. `from` is the follower record's recorded
+ * start, or genesis once the history below it is complete (lib/record-start.mjs `continuityFrom`).
+ * The site's lowest block is at or below `from` and never below genesis; each height from there
+ * to the highest block appears exactly once; each block's `parentArchiveRoot` is the
+ * `archiveRoot` of the block below it; and every transaction row sits in a block the site holds.
+ * TRANSACTION PRESENCE, per block: a block states `totalManaUsed` and a `transactions` list; one
+ * that used gas lists at least one transaction; every transaction a block lists has a row in that
+ * block; and every row is listed by its block. Throws BlockContinuityRefused (exit 67), naming
+ * what is missing.
+ */
+export function assertBlockContinuity(snapshot, from) {
+  const byNumber = new Map();
+  let low = Infinity, top = -Infinity;
+  for (const b of snapshot?.blocks ?? []) {
+    if (!Number.isSafeInteger(b?.number)) throw new BlockContinuityRefused('bad-height', 'a block has no whole-number height');
+    if (byNumber.has(b.number)) throw new BlockContinuityRefused('repeated-height', `block ${b.number} appears twice`);
+    byNumber.set(b.number, b);
+    if (b.number < low) low = b.number;
+    if (b.number > top) top = b.number;
+  }
+  if (!byNumber.size) throw new BlockContinuityRefused('no-block', 'the computed site holds no block');
+  if (low < GENESIS_BLOCK) {
+    throw new BlockContinuityRefused('below-genesis', `the computed site holds block ${low}, below genesis block ${GENESIS_BLOCK}`);
+  }
+  if (low > from) {
+    throw new BlockContinuityRefused('above-start', `the computed site starts at block ${low}, above block ${from}, `
+      + `where continuity is required from`);
+  }
+  const missing = [];
+  for (let n = low; n <= top && missing.length < 10; n++) if (!byNumber.has(n)) missing.push(n);
+  if (missing.length) {
+    throw new BlockContinuityRefused('missing-height', `the computed site ${low}..${top} has no block at `
+      + `${missing.join(', ')}${missing.length === 10 ? ', …' : ''}`);
+  }
+  for (let n = low + 1; n <= top; n++) {
+    const b = byNumber.get(n), prev = byNumber.get(n - 1);
+    if (!b.parentArchiveRoot || !prev.archiveRoot || b.parentArchiveRoot !== prev.archiveRoot) {
+      throw new BlockContinuityRefused('broken-link', `block ${n} does not link to block ${n - 1} (parentArchiveRoot `
+        + `${b.parentArchiveRoot ?? 'absent'}, archiveRoot ${prev.archiveRoot ?? 'absent'})`);
+    }
+  }
+  const rowsByBlock = new Map();
+  for (const t of snapshot.transactions ?? []) {
+    if (!byNumber.has(t?.blockNumber)) {
+      throw new BlockContinuityRefused('row-outside', `transaction ${String(t?.txHash).slice(0, 18)}… is in block `
+        + `${t?.blockNumber}, which the computed site does not hold`);
+    }
+    const k = String(t.txHash).toLowerCase();
+    if (!rowsByBlock.has(t.blockNumber)) rowsByBlock.set(t.blockNumber, new Set());
+    rowsByBlock.get(t.blockNumber).add(k);
+  }
+  // TRANSACTION PRESENCE, per block (never only heights and links).
+  for (const [n, b] of byNumber) {
+    if (b.totalManaUsed === undefined || b.totalManaUsed === null || !Array.isArray(b.transactions)) {
+      throw new BlockContinuityRefused('block-transactions-unverifiable', `block ${n} states no totalManaUsed or `
+        + 'transactions list, so its transactions cannot be checked');
+    }
+    const listed = new Set(b.transactions.map((x) => String(x).toLowerCase()));
+    if (!/^0x0*$|^0$/.test(String(b.totalManaUsed)) && listed.size === 0) {
+      throw new BlockContinuityRefused('block-transactions-missing', `block ${n} used gas (totalManaUsed `
+        + `${String(b.totalManaUsed).slice(0, 34)}) and lists no transaction`);
+    }
+    const rows = rowsByBlock.get(n) ?? new Set();
+    for (const x of listed) {
+      if (!rows.has(x)) {
+        throw new BlockContinuityRefused('transaction-row-missing', `block ${n} lists transaction ${x.slice(0, 18)}…, `
+          + 'which has no row');
+      }
+    }
+    for (const x of rows) {
+      if (!listed.has(x)) {
+        throw new BlockContinuityRefused('row-not-in-block', `transaction ${x.slice(0, 18)}… has a row in block ${n}, `
+          + 'which does not list it');
+      }
+    }
+  }
+}
+
 const setName = (dir) => basename(String(dir).replace(/\/+$/, '')).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || '_';
 
 /**
  * One full re-verify: `load()` gives `{ d, gate, historyDirs, redecidedDirs }` (computed with NO
  * base); every store-body row of `d.snapshot` is verified by `gate.verify`; and a result record is
- * written to `recordDir` WHATEVER happens: a refusal (exit 65), a refused input or a crash (its
- * exit code, 1 by default) are recorded, never lost. Returns the record. A failure to write the
+ * written to `recordDir` WHATEVER happens: a refusal (exit 65), a site that does not hold every
+ * block from the recorded start (genesis once the history below it is complete) to its head, or
+ * whose recorded start or floor does not hold (exit 67), a refused input or a crash (its exit
+ * code, 1 by default) are recorded, never lost. `initialiseFloor` is the explicit, logged
+ * first-run operation that establishes the floor where no record states one yet. Returns the record. A failure to write the
  * record itself throws (RecordDirRefused, or the fs error): the reader then sees no new record.
  */
-export async function runReverify({ chain, recordDir, load, now = () => new Date(), verifyRows = verifyStoreBodies }) {
+export async function runReverify({ chain, recordDir, load, now = () => new Date(), verifyRows = verifyStoreBodies,
+                                    initialiseFloor = false }) {
   const rec = { format: REVERIFY_FORMAT, chain, startedAt: now().toISOString(), endedAt: null,
                 exitCode: 1, error: null, generation: null, fromBlock: null, range: null,
                 sets: { history: [], redecided: [] }, verifier: null,
-                storeBodyRows: 0, refusalCount: 0, refusals: [] };
+                storeBodyRows: 0, refusalCount: 0, refusals: [],
+                recordStart: null, recordStartOrigin: null, historyBelow: null, continuityFrom: null,
+                errorReason: null, floorInitialised: false };
+  // THE FLOOR (lib/record-start.mjs, lib/reverify-record.mjs readFloorHistory), from EVERY record
+  // this unit wrote: last.json AND runs/. It fails closed: an absent floor is refused unless this is
+  // the explicit first-run initialisation, and an unreadable one is always refused. What it states
+  // is carried into THIS record first, whatever happens below.
+  let floor;
+  try { floor = readFloorHistory(recordDir, chain); } catch (e) { floor = { state: 'unreadable', why: `${e?.name}: ${e?.message}` }; }
+  if (floor.state === 'ok') {
+    rec.recordStartOrigin = floor.origin;
+    rec.recordStart = floor.lowest;
+    rec.historyBelow = floor.complete ? 'complete' : null;
+  }
   try {
-    const { d, gate, historyDirs = [], redecidedDirs = [], fromBlock = null } = await load();
+    const { d, gate, historyDirs = [], redecidedDirs = [], fromBlock = null, recordStart = null } = await load();
     rec.sets = { history: historyDirs.map(setName), redecided: redecidedDirs.map(setName) };
     rec.fromBlock = Number.isSafeInteger(fromBlock) && fromBlock >= 0 ? fromBlock : null;
     rec.generation = `r${sha256(JSON.stringify(d.snapshot, null, 1) + '\n').slice(0, 12)}`;
@@ -649,6 +764,57 @@ export async function runReverify({ chain, recordDir, load, now = () => new Date
     const pin = gate.verify.pin ?? {};
     const ident = (x) => String(x ?? '').replace(/[^A-Za-z0-9._/-]/g, '_').slice(0, 128) || '_';
     rec.verifier = { repo: ident(pin.repo), rev: ident(pin.rev), bodyStoreSha256: ident(pin.bodyStoreSha256) };
+    // CONTINUITY, before any body is read: a site with a block missing below its head is not
+    // verified at all, however its rows would fare. It runs from the follower record's recorded
+    // start (genesis once the history below it is complete), which is never raised.
+    const rsProblems = recordStartProblems(recordStart);
+    if (rsProblems.length) {
+      throw new BlockContinuityRefused('record-start-missing', `the follower record states no well-formed recorded start: ${rsProblems.join('; ')}`);
+    }
+    // The record's ORIGINAL start (before any explicit lowering), and its lowerings as one chain.
+    const origin = recordStart.lowered.length ? recordStart.lowered[0].from : recordStart.block;
+    for (let i = 0; i < recordStart.lowered.length; i++) {
+      const x = recordStart.lowered[i];
+      const from = i === 0 ? origin : recordStart.lowered[i - 1].to;
+      const last = i === recordStart.lowered.length - 1;
+      if (x.from !== from || (last && x.to !== recordStart.block)) {
+        throw new BlockContinuityRefused('lowering-inconsistent', `the recorded start's lowerings do not run from block `
+          + `${origin} to block ${recordStart.block} as one chain`);
+      }
+    }
+    if (floor.state === 'unreadable') {
+      throw new BlockContinuityRefused('floor-unreadable', `this unit's records cannot be read for the floor: ${floor.why}`);
+    }
+    if (floor.state === 'absent') {
+      if (!initialiseFloor) {
+        throw new BlockContinuityRefused('floor-absent', 'no record of this unit states a floor yet; only the explicit '
+          + 'first-run initialisation (--initialise-floor) may establish it');
+      }
+      rec.floorInitialised = true;
+      console.error(`site-publish reverify: floor INITIALISED for ${chain}: recorded start ${recordStart.block}, origin ${origin}, `
+        + `history below ${recordStart.history}`);
+    } else {
+      if (initialiseFloor) {
+        throw new BlockContinuityRefused('floor-exists', `a floor already exists (origin ${floor.origin}); --initialise-floor `
+          + 'establishes it only the first time');
+      }
+      if (origin !== floor.origin) {
+        throw new BlockContinuityRefused('start-origin-moved', `the recorded start's origin is block ${origin}, but this `
+          + `unit's records state ${floor.origin}: it is set once`);
+      }
+      if (recordStart.block > floor.lowest) {
+        throw new BlockContinuityRefused('start-raised', `the recorded start moved UP, from block ${floor.lowest} to `
+          + `${recordStart.block}: it is never raised`);
+      }
+      if (floor.complete && recordStart.history !== 'complete') {
+        throw new BlockContinuityRefused('history-uncompleted', 'the history below the recorded start was complete and no longer is');
+      }
+    }
+    rec.recordStartOrigin = origin;
+    rec.recordStart = recordStart.block;
+    rec.historyBelow = recordStart.history;
+    rec.continuityFrom = continuityFrom(recordStart);
+    assertBlockContinuity(d.snapshot, rec.continuityFrom);
     // FULL, EXPLICITLY: `previous: null`, whatever the caller's gate holds. The shared verifier may
     // skip a row an earlier verified run recorded (the tick's incremental rule); this run never does.
     const { verify, readRetained, fetchBody, concurrency } = gate;
@@ -678,9 +844,14 @@ export async function runReverify({ chain, recordDir, load, now = () => new Date
     // A run that checked NO store-body row covered nothing: never green.
     rec.exitCode = failures.length ? 65 : checked === 0 ? 66 : 0;
     if (!failures.length && checked === 0) rec.error = 'ReverifyRefused';
-  } catch (e) {
+  } catch (e0) {
+    // ONE ANSWER FOR ONE FINDING: a continuity refusal the delta raised while building the inputs
+    // is recorded exactly as the run's own continuity check records it (exit 67, its reason).
+    const e = e0 instanceof InputRefused && e0.continuityReason
+      ? new BlockContinuityRefused(e0.continuityReason, e0.message) : e0;
     rec.exitCode = Number.isSafeInteger(e?.exitCode) && e.exitCode > 0 && e.exitCode < 256 ? e.exitCode : 1;
     rec.error = /^[A-Za-z0-9_]{1,64}$/.test(e?.name ?? '') ? e.name : 'Error';
+    rec.errorReason = e instanceof BlockContinuityRefused ? e.reason : null;
     console.error(`site-publish reverify: ${rec.error}: ${e?.message ?? e}`);
   }
   rec.endedAt = now().toISOString();
@@ -746,7 +917,7 @@ async function loadDeltaInputs(a, rest, base, { historyBodies = true } = {}) {
   }
   const verify = typeof a.runtime === 'string' ? await loadRuntimeVerifier(a.runtime) : null;
   return { d, gate: { verify, readRetained: retainedBodyReader(bodyDirs), fetchBody }, historyDirs,
-           redecidedDirs: repeated(rest, '--redecided') };
+           redecidedDirs: repeated(rest, '--redecided'), recordStart: follower.recordStart ?? null };
 }
 
 export async function main(argv) {
@@ -795,10 +966,11 @@ export async function main(argv) {
     if (!isChainName(a.chain) || typeof a.record !== 'string') {
       console.error('usage: reverify --chain CHAIN --record DIR --snapshot DIR --mirror DIR --instance I '
         + '--runtime DIR [--history DIR]... [--redecided DIR]... [--bodies DIR]... [--store-base URL] '
-        + '[--from-block N] [--slug S] [--concurrency N] | reverify --chain CHAIN --record DIR --refused-input WHY');
+        + '[--from-block N] [--slug S] [--concurrency N] [--initialise-floor] | reverify --chain CHAIN --record DIR --refused-input WHY');
       return 2;
     }
-    const rec = await runReverify({ chain: a.chain, recordDir: a.record, load: reverifyLoader(rest) });
+    const rec = await runReverify({ chain: a.chain, recordDir: a.record, load: reverifyLoader(rest),
+                                    initialiseFloor: rest.includes('--initialise-floor') });
     console.log(JSON.stringify({ chain: rec.chain, exitCode: rec.exitCode, error: rec.error,
       generation: rec.generation, range: rec.range, storeBodyRows: rec.storeBodyRows,
       refusalCount: rec.refusalCount }));

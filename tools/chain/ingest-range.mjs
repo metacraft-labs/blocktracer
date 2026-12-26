@@ -164,6 +164,7 @@ import { BlockBudgets, blockBudgetSpent, parseBlockBudgetS, parseReplayBudgetS, 
          replayTransaction } from './lib/replay.mjs';
 import { startBodyProxy } from './lib/body-proxy.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
+import { headerAnswerProblem, transactionsAnswerProblem } from './lib/block-answer.mjs';
 import { SNAPSHOT_FORMAT, settleHeldFormat, assertWritableSnapshot, formatForGrownSnapshot }
   from './lib/snapshot-format.mjs';
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
@@ -685,7 +686,8 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
     // It is recorded separately and the range is reported short, so the ledger
     // cannot later be read as "the chain has no block here".
     if (isThrottle(head)) { throttledOut.push(n); continue; }
-    if (!head || head.__err) {
+    // An answer for another block (lib/block-answer.mjs) is no answer for this one.
+    if (headerAnswerProblem(n, head)) {
       // A height the node does not serve is RECORDED as not served, never
       // written as an empty block: an invented row is indistinguishable from a
       // real block that settled nothing, and the ledger has to be able to say
@@ -713,12 +715,14 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
       // with an empty transaction list — a block that silently loses its
       // contents is worse than a block that is missing, because nothing
       // downstream can tell it apart from a genuinely empty one.
-      if (isThrottle(full) || !full || full.__err || !full.body) {
+      // ...nor with a list for another block, nor an empty list for a block that used gas
+      // (lib/block-answer.mjs).
+      if (isThrottle(full) || transactionsAnswerProblem(n, head, full)) {
         // `row` is not appended until the end of the iteration, so skipping
         // here leaves nothing behind to undo beyond the `served` tally.
         served--; throttledOut.push(n); continue;
       }
-      for (const [i, eff] of (full.body.txEffects ?? []).entries()) {
+      for (const [i, eff] of full.body.txEffects.entries()) {
         row.transactions.push(eff.txHash);
         // ── WHAT A ROW SAYS BEFORE ANYTHING IS REPLAYED ────────────────────
         //

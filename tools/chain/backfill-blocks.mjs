@@ -62,6 +62,7 @@ import { join } from 'node:path';
 
 import { assertRefusalsAreClosed, classifyRefusal, positionInBlock } from './lib/refusal.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
+import { headerAnswerProblem, transactionsAnswerProblem } from './lib/block-answer.mjs';
 import { assertReadableSnapshotFormat, settleHeldFormat, assertWritableSnapshot }
   from './lib/snapshot-format.mjs';
 // §5.3's cost vector and execution partition, stated by the producer that knows them.
@@ -196,18 +197,17 @@ const recount = recountSnapshot;
 
 let addedBlocks = 0;
 let addedTxs = 0;
+let stoppedAt = null;
 let sinceCheckpoint = 0;
 
 for (let n = from; n <= to; n++) {
   if (known.has(n)) continue;
   const head = await rpc('node_getBlock', [n]);
-  if (!head) {
-    // A height the node does not serve is reported and skipped, never written
-    // as an empty block: an invented row is indistinguishable from a real
-    // block that settled nothing, and one of those two is a lie.
-    console.error(`  block ${n}: not served, skipped`);
-    continue;
-  }
+  // A block is recorded only from answers FOR it (lib/block-answer.mjs). One that cannot be had
+  // STOPS the run there, by name, so the record never holds a block above one it lacks; a later
+  // run resumes at it.
+  const hp = headerAnswerProblem(n, head);
+  if (hp) { stoppedAt = { block: n, why: hp }; break; }
   const mana = String(head.header.totalManaUsed);
   const row = {
     number: n,
@@ -222,7 +222,9 @@ for (let n = from; n <= to; n++) {
   };
   if (!/^0x0*$/.test(mana)) {
     const full = await rpc('node_getBlock', [n, { includeTransactions: true }]);
-    for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
+    const tp = transactionsAnswerProblem(n, head, full);
+    if (tp) { stoppedAt = { block: n, why: tp }; break; }
+    for (const [i, eff] of full.body.txEffects.entries()) {
       row.transactions.push(eff.txHash);
       if (seen.has(eff.txHash)) continue;
       // Recorded traceless, with the reason, and never omitted — the explorer
@@ -295,4 +297,9 @@ console.log(JSON.stringify({
   added: { blocks: addedBlocks, transactions: addedTxs },
   contiguous: gaps.length === 0,
   gaps,
+  stoppedAt,
 }, null, 2));
+if (stoppedAt) {
+  console.error(`backfill-blocks: stopped at block ${stoppedAt.block}: ${stoppedAt.why}; nothing at or above it was recorded`);
+  process.exitCode = 75;
+}

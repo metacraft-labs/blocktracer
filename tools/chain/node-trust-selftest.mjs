@@ -36,7 +36,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // and `ci.yml`'s step for this suite states the same figure (`refusal-selftest.mjs` compares
 // the two). A run that executes a different number of arms fails, so an arm that stopped
 // running cannot pass by being absent.
-const BASE_ARMS = 187;
+const BASE_ARMS = 194;
 let n = 0, failed = 0;
 const ok = (cond, what) => { n++; if (!cond) { failed++; console.log(`FAIL ${what}`); } else console.log(`ok   ${what}`); };
 const N = 'https://node.example.org';
@@ -357,6 +357,43 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
   ok(writers >= 15 && missing.length === 0, `L4 every one of the ${writers} snapshot writers gates each write${missing.length ? `: ${missing.join(', ')}` : ''}`);
   ok((readFileSync(join(HERE, 'follow-chain.mjs'), 'utf8').match(/async function saveSnapshot\(s\) \{\n[^\n]*assertPublishableProvenance\(s,/) ?? []).length === 1,
     'L4 follow-chain gates inside saveSnapshot, the one place it writes');
+  // L4, BY NAME: follow-chain's every write site and every caller of the gated save, named, each
+  // with a mutant that turns it ungated and is red BY THAT NAME.
+  {
+    const fcSrc = readFileSync(join(HERE, 'follow-chain.mjs'), 'utf8');
+    const SAVE_CALLERS = {
+      'the per-replay save': /recount\(snap\);\n\s*await saveSnapshot\(snap\);\n\s*heartbeat\('replayed'/,
+      'the save after a recorded-start operation': /keptStart = keptRecordStart\(snap\);\n\s*if \(changed && !dryRun\) await saveSnapshot\(snap\);/,
+      'the backfill save': /recount\(snap\);\n\s*await saveSnapshot\(snap\);\n\s*\/\/ `highest` is the RECORD's head/,
+      'the gap-only save': /\} else if \(gapChanged\) \{\n[^\n]*\n\s*await saveSnapshot\(snap\);/,
+    };
+    // Problems with follow-chain's write sites, each naming its site.
+    const writeSiteProblems = (code) => {
+      const p = [];
+      const body = code.match(/async function saveSnapshot\(s\) \{\n([\s\S]*?)\n\}\n/)?.[1] ?? '';
+      if (!/^\s*assertPublishableProvenance\(s, /.test(body)) p.push('saveSnapshot: the provenance gate is not its first statement');
+      if (!/\n\s*assertRecordStartKept\(s, keptStart\);/.test(body)) p.push('saveSnapshot: the recorded-start gate is missing');
+      const writes = (code.match(/\bawait writeFile\(|\bwriteFileSync\(|\bawait rename\(|\brenameSync\(/g) ?? []).length;
+      const inSave = (body.match(/\bawait writeFile\(|\bawait rename\(/g) ?? []).length;
+      if (inSave !== 2 || writes !== 2) p.push(`the snapshot write: ${writes} write/rename call(s) in the file, ${inSave} inside saveSnapshot (want 2 and 2)`);
+      const calls = (code.match(/await saveSnapshot\(snap\)/g) ?? []).length;
+      for (const [name, re] of Object.entries(SAVE_CALLERS)) if (!re.test(code)) p.push(`${name}: not found going through saveSnapshot`);
+      if (calls !== Object.keys(SAVE_CALLERS).length) p.push(`saveSnapshot callers: ${calls}, named ${Object.keys(SAVE_CALLERS).length}`);
+      return p;
+    };
+    const real = writeSiteProblems(fcSrc);
+    ok(real.length === 0, `L4 follow-chain's ONE snapshot write is inside saveSnapshot behind both gates, and its ${Object.keys(SAVE_CALLERS).length} callers are named: ${Object.keys(SAVE_CALLERS).join('; ')}${real.length ? ` -- ${real.join('; ')}` : ''}`);
+    const direct = "await writeFile(join(snapDir, 'snapshot.json'), JSON.stringify(snap))";
+    for (const [name, re] of Object.entries(SAVE_CALLERS)) {
+      const m = fcSrc.replace(re, (whole) => whole.replace('await saveSnapshot(snap)', direct));
+      ok(m !== fcSrc && writeSiteProblems(m).some((x) => x.startsWith(`${name}:`)),
+         `L4 mutant: ${name} writing the snapshot directly (ungated) is red BY NAME`);
+    }
+    const noProv = fcSrc.replace("async function saveSnapshot(s) {\n  assertPublishableProvenance(s, 'tools/chain/follow-chain.mjs'); // §4.9, the write-time gate\n", 'async function saveSnapshot(s) {\n');
+    ok(noProv !== fcSrc && writeSiteProblems(noProv).some((x) => /provenance gate/.test(x)), 'L4 mutant: saveSnapshot without its provenance gate is red BY NAME');
+    const noStart = fcSrc.replace('  assertRecordStartKept(s, keptStart);\n', '');
+    ok(noStart !== fcSrc && writeSiteProblems(noStart).some((x) => /recorded-start gate/.test(x)), 'L4 mutant: saveSnapshot without its recorded-start gate is red BY NAME');
+  }
   // REAL BOUNDARY: a writer run as a process refuses a hostile snapshot and leaves the file as it was
   {
     const { mkdtempSync: mk, writeFileSync: wf, rmSync: rm } = await import('node:fs');

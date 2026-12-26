@@ -22,9 +22,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 
-import { computeDelta, runReverify, reverifyLoader } from './site-publish.mjs';
+import { computeDelta, runReverify as runReverifyFromRecord, reverifyLoader, GENESIS_BLOCK } from './site-publish.mjs';
 import * as bodyRecheck from './lib/body-recheck.mjs';
-import { REVERIFY_FORMAT, RecordPathRefused, writeReverifyRecord } from './lib/reverify-record.mjs';
+import { REVERIFY_FORMAT, RecordPathRefused, writeReverifyRecord, readFloorHistory } from './lib/reverify-record.mjs';
 import { STATED_FACTS_FORMAT } from './lib/snapshot-format.mjs';
 import { sealRedecidedSet, REDECIDED_FORMAT } from './lib/redecided-set.mjs';
 import { userInfo } from 'node:os';
@@ -52,7 +52,13 @@ const h = (n) => `0x${String(n).padStart(64, '0')}`;
 const prov = { kind: 'live-capture', chain: 'aztec-testnet', l1ChainId: '11155111',
                rollupVersion: '679261766', rollupAddress: '0x1f435a7f' };
 const block = (n) => ({ number: n, hash: h(1000 + n), archiveRoot: h(2000 + n),
-                        parentArchiveRoot: h(2000 + n - 1), transactions: [] });
+                        parentArchiveRoot: h(2000 + n - 1), totalManaUsed: '0x0', transactions: [] });
+// Each block lists the transactions of `rows` in it, and used gas when it lists any: a site whose
+// blocks and rows agree, as the full re-verify's transaction-presence check requires.
+const fill = (blocks, rows) => blocks.map((b) => {
+  const t = rows.filter((r) => r.blockNumber === b.number).map((r) => r.txHash);
+  return { ...b, transactions: t, totalManaUsed: t.length ? '0x5' : '0x0' };
+});
 const traced = (n, tx, extra) => ({ txHash: tx, blockNumber: n, txIndexInBlock: 0,
   revertCode: 0, transactionFee: '0x10', outcome: 'replayed', reason: 'replayed',
   container: `ct/${tx}.ct`, containerBytes: 4, effects: { matched: 3, mismatched: 0 },
@@ -65,6 +71,7 @@ const follower = {
   transactions: [traced(10, NODE, { bodySource: 'node' }), traced(11, S1, { bodySource: 'store' }),
                  traced(12, S2, { bodySource: 'store' })],
 };
+follower.blocks = fill(follower.blocks, follower.transactions);
 const mirror = join(tmp, 'mirror');
 mkdirSync(join(mirror, 'captures', 'aztec-testnet'), { recursive: true });
 for (const tx of [NODE, S1, S2]) {
@@ -90,6 +97,17 @@ const NOW = '2026-12-22T04:00:00Z';
 // A follower-only load (start block 10, no sets).
 const ld = (gate) => async () => ({ d: d(), gate, fromBlock: 10 });
 
+// The fixtures' follower record starts at block 10: where a load states no recorded start, the
+// arms below run with that one (history uncovered). The RECORDED START arms run
+// `runReverifyFromRecord` itself, with the start each one states.
+const START10 = { block: 10, setAt: T0, setFrom: 'existing-record', history: 'uncovered', lowered: [] };
+// The floor is initialised for a record directory that holds no floor yet, as the explicit
+// first-run operation does; the RECORDED START arms decide it themselves.
+const runReverify = (o) => runReverifyFromRecord({ ...o,
+  initialiseFloor: o.initialiseFloor ?? readFloorHistory(o.recordDir, o.chain).state === 'absent', load: async () => {
+  const x = await o.load();
+  return { ...x, recordStart: x.recordStart ?? START10 };
+} });
 const REPORT = join(here, 'reverify-report.mjs');
 const reportAt = (dir, nowIso, ...extra) => spawnSync(process.execPath,
   ['--input-type=module', '-e', `import { report } from ${JSON.stringify(`file://${REPORT}`)};
@@ -97,6 +115,13 @@ const reportAt = (dir, nowIso, ...extra) => spawnSync(process.execPath,
    '--', '--dir', dir, ...extra], { encoding: 'utf8' });
 const reportCli = (dir, ...extra) => spawnSync(process.execPath, [REPORT, '--dir', dir, ...extra], { encoding: 'utf8' });
 const T = ['--chain', 'aztec-testnet'];
+// What a run wrote to stderr (runReverify names a refusal's message there), with its result.
+const withStderr = async (fn) => {
+  const lines = [];
+  const orig = console.error;
+  console.error = (...a) => { lines.push(a.join(' ')); };
+  try { return { result: await fn(), stderr: lines.join('\n') }; } finally { console.error = orig; }
+};
 
 test('the full run: every store body is re-read, and the record is GREEN only when all verify');
 {
@@ -166,8 +191,9 @@ test('a run that fails is recorded (non-zero exit), and the reporter flags it');
      rec.exitCode === 1 && rec.error === 'TypeError' && lastOf(dir).exitCode === 1);
   const r = reportAt(dir, NOW, ...T);
   ck('the reporter: INCIDENT FAILED, exit 1', r.status === 1 && /INCIDENT FAILED /.test(r.stdout) && !/REFUSED/.test(r.stdout));
-  const nov = await runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0), load: ld({ verify: null }) });
-  ck('no verifier is a failed run (exit 2), never a green one', nov.exitCode === 2 && nov.refusalCount === 0);
+  const { result: nov, stderr: novErr } = await withStderr(() => runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0), load: ld({ verify: null }) }));
+  ck('no verifier is a failed run (exit 2) for that reason, never a green one',
+     nov.exitCode === 2 && nov.refusalCount === 0 && nov.error === 'ReverifyRefused' && /no verifier \(--runtime\)/.test(novErr));
 }
 
 test('the reporter fails on a MISSED run, and on a missing or unparseable record — not only a stale one');
@@ -177,9 +203,9 @@ test('the reporter fails on a MISSED run, and on a missing or unparseable record
   let r = reportAt(dir, '2026-12-23T04:59:00Z', ...T);
   ck('CONTROL: 25 h 59 min after the run it is still GREEN', r.status === 0);
   r = reportAt(dir, '2026-12-23T05:01:00Z', ...T);
-  ck('26 h after the run: INCIDENT MISSED, exit 1', r.status === 1 && /INCIDENT MISSED /.test(r.stdout));
+  ck('26 h after the run: INCIDENT MISSED, exit 1, for that reason', r.status === 1 && /INCIDENT MISSED /.test(r.stdout) && /no run in 26 h/.test(r.stdout));
   r = reportAt(dir, '2026-12-22T01:00:00Z', ...T);
-  ck('a record dated in the future: INCIDENT FUTURE, exit 1', r.status === 1 && /INCIDENT FUTURE/.test(r.stdout));
+  ck('a record dated in the future: INCIDENT FUTURE, exit 1, for that reason', r.status === 1 && /INCIDENT FUTURE/.test(r.stdout) && /after now/.test(r.stdout));
   r = reportAt(dir, NOW, ...T, '--chain', 'aztec-mainnet');
   ck('a chain with no record at all: INCIDENT MISSING, exit 1 (the other chain still GREEN)',
      r.status === 1 && /^aztec-mainnet INCIDENT MISSING/m.test(r.stdout) && /^aztec-testnet GREEN/m.test(r.stdout));
@@ -189,27 +215,28 @@ test('the reporter fails on a MISSED run, and on a missing or unparseable record
   const good = readFileSync(last, 'utf8');
   writeFileSync(last, good.slice(0, Math.floor(good.length / 2)));
   r = reportAt(dir, NOW, ...T);
-  ck('a truncated (half-written) record: INCIDENT UNREADABLE, exit 1', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout));
+  ck('a truncated (half-written) record: INCIDENT UNREADABLE, exit 1, because it does not parse', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /last\.json: SyntaxError/.test(r.stdout));
   writeFileSync(last, '');
   r = reportAt(dir, NOW, ...T);
-  ck('an empty record: INCIDENT UNREADABLE, exit 1', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout));
+  ck('an empty record: INCIDENT UNREADABLE, exit 1, because it does not parse', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /last\.json: SyntaxError/.test(r.stdout));
   const j = JSON.parse(good);
   writeFileSync(last, JSON.stringify({ ...j, chain: 'aztec-mainnet' }));
   r = reportAt(dir, NOW, ...T);
-  ck('a record for another chain: INCIDENT MALFORMED, exit 1', r.status === 1 && /INCIDENT MALFORMED/.test(r.stdout));
+  ck('a record for another chain: INCIDENT MALFORMED, exit 1, for that reason', r.status === 1 && /INCIDENT MALFORMED/.test(r.stdout) && /names another chain than aztec-testnet/.test(r.stdout));
   writeFileSync(last, JSON.stringify({ ...j, refusalCount: 3 }));
   r = reportAt(dir, NOW, ...T);
-  ck('exit 0 claimed with refusals: INCIDENT MALFORMED, exit 1', r.status === 1 && /INCIDENT MALFORMED/.test(r.stdout));
+  ck('exit 0 claimed with refusals: INCIDENT MALFORMED, exit 1, for that reason', r.status === 1 && /INCIDENT MALFORMED/.test(r.stdout) && /exitCode 0 with refusals/.test(r.stdout));
   writeFileSync(last, JSON.stringify({ ...j, exitCode: 0, verifier: null }));
   r = reportAt(dir, NOW, ...T);
-  ck('exit 0 claimed with no verifier: INCIDENT MALFORMED, exit 1', r.status === 1 && /INCIDENT MALFORMED/.test(r.stdout));
+  ck('exit 0 claimed with no verifier: INCIDENT MALFORMED, exit 1, for that reason', r.status === 1 && /INCIDENT MALFORMED/.test(r.stdout) && /exitCode 0 with no verifier/.test(r.stdout));
   writeFileSync(last, JSON.stringify({ ...j, storeBodyRows: 0 }));
   r = reportAt(dir, NOW, ...T);
   ck('a GREEN-looking record that checked 0 store-body rows: INCIDENT EMPTY, exit 1', r.status === 1 && /INCIDENT EMPTY/.test(r.stdout));
   r = reportCli(dir, ...T, '--max-age-hours', '48');
-  ck('--max-age-hours above 26 is refused (exit 2): the tick cannot widen the window', r.status === 2);
+  ck('--max-age-hours above 26 is refused (exit 2), by the usage naming its bound: the tick cannot widen the window',
+     r.status === 2 && /--max-age-hours H \(0 < H <= 26\)/.test(r.stdout));
   r = reportCli(dir);
-  ck('no --chain is refused (exit 2), never an empty GREEN', r.status === 2);
+  ck('no --chain is refused (exit 2) by the usage, never an empty GREEN', r.status === 2 && /^usage: reverify-report\.mjs --dir DIR --chain CHAIN/m.test(r.stdout));
 }
 
 test('COVERAGE: a run over a REAL sealed history; the reporter fails when it covered other sets, another start, or nothing');
@@ -219,7 +246,7 @@ test('COVERAGE: a run over a REAL sealed history; the reporter fails when it cov
   // bodies/ is not part of the seal, so the full run must not read it and must fetch H1.
   const histDir = join(newDir('hist'), 'history-8-9');
   mkdirSync(join(histDir, 'bodies'), { recursive: true });
-  const histSnap = JSON.stringify({ format: STATED_FACTS_FORMAT, provenance: prov, captures: [], blocks: [8, 9].map(block),
+  const histSnap = JSON.stringify({ format: STATED_FACTS_FORMAT, provenance: prov, captures: [], blocks: [block(8), { ...block(9), transactions: [H1], totalManaUsed: '0x5' }],
     transactions: [{ txHash: H1, blockNumber: 9, txIndexInBlock: 0, revertCode: 0, outcome: 'refused',
       refusalReason: 'artifact-unresolvable', reason: 'r', refusal: 'Nope', detail: 'from the store body', bodySource: 'store' }] });
   writeFileSync(join(histDir, 'snapshot.json'), histSnap);
@@ -244,22 +271,24 @@ test('COVERAGE: a run over a REAL sealed history; the reporter fails when it cov
   ck('CONTROL: the reporter, expecting exactly that set and start: GREEN, coverage checked',
      r.status === 0 && /GREEN .*coverage=checked/.test(r.stdout));
   r = reportAt(dir, NOW, ...T, '--expect-from-block', '10');
-  ck('the tick publishes NO history but the run covered one: INCIDENT COVERAGE', r.status === 1 && /INCIDENT COVERAGE/.test(r.stdout));
+  ck('the tick publishes NO history but the run covered one: INCIDENT COVERAGE, naming the sets', r.status === 1 && /INCIDENT COVERAGE/.test(r.stdout) && /history sets \[history-8-9\], expected \[\]/.test(r.stdout));
   r = reportAt(dir, NOW, ...T, '--expect-from-block', '11', '--expect-history', 'history-8-9');
-  ck('another start block than the tick\'s: INCIDENT COVERAGE', r.status === 1 && /INCIDENT COVERAGE/.test(r.stdout));
+  ck('another start block than the tick\'s: INCIDENT COVERAGE, naming the start blocks', r.status === 1 && /INCIDENT COVERAGE/.test(r.stdout) && /start block 10, expected 11/.test(r.stdout));
   r = reportAt(dir, NOW, ...T, ...exp, '--expect-min-rows', '4');
-  ck('fewer store-body rows than expected: INCIDENT COVERAGE', r.status === 1 && /INCIDENT COVERAGE/.test(r.stdout));
+  ck('fewer store-body rows than expected: INCIDENT COVERAGE, naming the counts', r.status === 1 && /INCIDENT COVERAGE/.test(r.stdout) && /3 store-body rows, expected at least 4/.test(r.stdout));
   const dir2 = newDir('rec');
   await runReverify({ chain: 'aztec-testnet', recordDir: dir2, now: at(T0), load: real([]) });
   r = reportAt(dir2, NOW, ...T, ...exp);
   ck('a run WITHOUT the history the tick publishes: INCIDENT COVERAGE (it is green on its own)',
-     r.status === 1 && /INCIDENT COVERAGE/.test(r.stdout) && reportAt(dir2, NOW, ...T).status === 0);
-  const nodeOnly = { ...follower, transactions: [traced(10, NODE, { bodySource: 'node' })] };
+     r.status === 1 && /INCIDENT COVERAGE/.test(r.stdout) && /history sets \[\], expected \[history-8-9\]/.test(r.stdout)
+     && reportAt(dir2, NOW, ...T).status === 0);
+  const nodeOnlyRows = [traced(10, NODE, { bodySource: 'node' })];
+  const nodeOnly = { ...follower, blocks: fill(follower.blocks, nodeOnlyRows), transactions: nodeOnlyRows };
   const z = await runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0),
     load: async () => ({ d: computeDelta({ follower: nodeOnly, mirrorDir: mirror, instance: 'aztec-testnet' }), gate: { verify }, fromBlock: 10 }) });
   ck('the writer: a run that checked NO store-body row is a failed run (exit 66), never green', z.exitCode === 66 && z.storeBodyRows === 0);
   r = reportCli(dir, ...T, '--expect-history', 'history-8-9');
-  ck('--expect-history without --expect-from-block is refused (exit 2)', r.status === 2);
+  ck('--expect-history without --expect-from-block is refused (exit 2), the usage naming the rule', r.status === 2 && /the --expect-\* flags need --expect-from-block/.test(r.stdout));
 }
 
 test('a full run passes previous:null EXPLICITLY: it re-reads a body an incremental run would skip');
@@ -292,25 +321,25 @@ test('the record path: no symlink and nothing group/other-writable anywhere on i
   let dir = newDir('rec');
   symlinkSync(join(forged, 'aztec-testnet'), join(dir, 'aztec-testnet'));
   let r = reportAt(dir, NOW, ...T);
-  ck('a symlinked chain directory (to a GREEN record): INCIDENT UNREADABLE', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout));
+  ck('a symlinked chain directory (to a GREEN record): INCIDENT UNREADABLE, because it is a symlink', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /aztec-testnet is a symlink/.test(r.stdout));
   const before = readdirSync(join(forged, 'aztec-testnet', 'runs')).length;
   let threw = null;
   try { await greenAt(dir); } catch (e) { threw = e; }
   ck('the writer refuses a symlinked chain directory BEFORE writing anything through it',
-     threw instanceof RecordPathRefused && readdirSync(join(forged, 'aztec-testnet', 'runs')).length === before);
+     threw instanceof RecordPathRefused && /is a symlink/.test(threw.message) && readdirSync(join(forged, 'aztec-testnet', 'runs')).length === before);
   const linkRoot = join(tmp, `root-link-${Math.random().toString(36).slice(2)}`);
   symlinkSync(forged, linkRoot);
   r = reportAt(linkRoot, NOW, ...T);
-  ck('a symlinked record root: INCIDENT UNREADABLE', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout));
+  ck('a symlinked record root: INCIDENT UNREADABLE, because it is a symlink', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /is a symlink/.test(r.stdout));
   const linkParent = join(tmp, `parent-link-${Math.random().toString(36).slice(2)}`);
   symlinkSync(dirname(forged), linkParent);
   r = reportAt(join(linkParent, basename(forged)), NOW, ...T);
-  ck('a record root under a symlinked PARENT directory: INCIDENT UNREADABLE', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout));
+  ck('a record root under a symlinked PARENT directory: INCIDENT UNREADABLE, because the parent is a symlink', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /parent-link-[a-z0-9]+ is a symlink/.test(r.stdout));
   dir = newDir('rec');
   await greenAt(dir);
   chmodSync(join(dir, 'aztec-testnet', 'last.json'), 0o666);
   r = reportAt(dir, NOW, ...T);
-  ck('a group/other-writable record (0666): INCIDENT UNREADABLE', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout));
+  ck('a group/other-writable record (0666): INCIDENT UNREADABLE, for that reason', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /last\.json is group- or other-writable \(mode 666\)/.test(r.stdout));
   {
     const last = join(dir, 'aztec-testnet', 'last.json');
     const real = join(forged, 'aztec-testnet', 'last.json');
@@ -326,14 +355,14 @@ test('the record path: no symlink and nothing group/other-writable anywhere on i
   chmodSync(join(dir, 'aztec-testnet', 'last.json'), 0o644);
   chmodSync(join(dir, 'aztec-testnet'), 0o777);
   r = reportAt(dir, NOW, ...T);
-  ck('a group/other-writable chain directory (0777): INCIDENT UNREADABLE', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout));
+  ck('a group/other-writable chain directory (0777): INCIDENT UNREADABLE, for that reason', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /aztec-testnet is group- or other-writable \(mode 777\)/.test(r.stdout));
   threw = null;
   try { await greenAt(dir); } catch (e) { threw = e; }
-  ck('the writer refuses a group/other-writable chain directory', threw instanceof RecordPathRefused);
+  ck('the writer refuses a group/other-writable chain directory, for that reason', threw instanceof RecordPathRefused && /group- or other-writable \(mode 777\)/.test(threw.message));
   chmodSync(join(dir, 'aztec-testnet'), 0o755);
   chmodSync(dir, 0o775);
   r = reportAt(dir, NOW, ...T);
-  ck('a group-writable record root (0775): INCIDENT UNREADABLE', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout));
+  ck('a group-writable record root (0775): INCIDENT UNREADABLE, for that reason', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /group- or other-writable \(mode 775\)/.test(r.stdout));
   chmodSync(dir, 0o755);
   r = reportAt(dir, NOW, ...T);
   ck('CONTROL: the same record with its modes restored is GREEN', r.status === 0);
@@ -341,10 +370,10 @@ test('the record path: no symlink and nothing group/other-writable anywhere on i
   // entry must be the record owner's.
   chmodSync(dir, 0o1777);
   r = reportAt(dir, NOW, ...T);
-  ck('a STICKY world-writable record root (a planted /tmp-style root): INCIDENT UNREADABLE', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout));
+  ck('a STICKY world-writable record root (a planted /tmp-style root): INCIDENT UNREADABLE, for that reason', r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /group- or other-writable \(mode 1777\)/.test(r.stdout));
   threw = null;
   try { await greenAt(dir); } catch (e) { threw = e; }
-  ck('the writer refuses a sticky record root', threw instanceof RecordPathRefused);
+  ck('the writer refuses a sticky record root, for that reason', threw instanceof RecordPathRefused && /mode 1777/.test(threw.message));
   chmodSync(dir, 0o755);
   const stickyParent = newDir('sticky');
   chmodSync(stickyParent, 0o1777);
@@ -366,23 +395,24 @@ test('the record path: no symlink and nothing group/other-writable anywhere on i
   ck('M-f: --record-owner = the running user over a root another uid owns, no chain dir: INCIDENT UNREADABLE',
      process.getuid() === 0 || (r.status === 1 && /INCIDENT UNREADABLE/.test(r.stdout) && /owned by uid 0/.test(r.stdout)));
   r = reportCli(dir, ...T, '--record-owner', 'no-such-user-xyz');
-  ck('M-b: an unknown --record-owner name is refused (exit 2), never "no owner check"', r.status === 2);
+  ck('M-b: an unknown --record-owner name is refused (exit 2), naming the flag, never "no owner check"', r.status === 2 && /unknown or invalid argument "--record-owner"/.test(r.stdout));
   ck('CONTROL: --record-owner as this uid: GREEN', reportAt(dir, NOW, ...T, '--record-owner', String(process.getuid())).status === 0);
   ck('CONTROL: --record-owner as this user NAME: GREEN', reportAt(dir, NOW, ...T, '--record-owner', userInfo().username).status === 0);
 }
 
 test('a full run refuses a verifier that SKIPPED a row, and records it');
 {
-  const rec = await runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0), load: ld({ verify, fetchBody: store(GOOD, []) }),
-    verifyRows: async () => ({ checked: 2, skipped: 1, failures: [] }) });
-  ck('skipped 1: a failed run (exit 66), never green', rec.exitCode === 66 && rec.error === 'ReverifyRefused');
+  const { result: rec, stderr } = await withStderr(() => runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0), load: ld({ verify, fetchBody: store(GOOD, []) }),
+    verifyRows: async () => ({ checked: 2, skipped: 1, failures: [] }) }));
+  ck('skipped 1: a failed run (exit 66) for that reason, never green', rec.exitCode === 66 && rec.error === 'ReverifyRefused' && /the verifier skipped 1 row/.test(stderr));
 }
 
 test('a REAL sealed re-decided set through the real loader; and the start block is the one given');
 {
-  const follower2 = { ...follower, blocks: [10, 11, 12, 13].map(block), transactions: [...follower.transactions,
+  const rows2 = [...follower.transactions,
     { txHash: RR, blockNumber: 13, txIndexInBlock: 0, revertCode: 0, outcome: 'refused', refusalReason: 'runtime-refused',
-      reason: 'Error', refusal: 'Error', detail: 'Error: x', recordedBy: '238a3a5b' }] };
+      reason: 'Error', refusal: 'Error', detail: 'Error: x', recordedBy: '238a3a5b' }];
+  const follower2 = { ...follower, blocks: fill([10, 11, 12, 13].map(block), rows2), transactions: rows2 };
   const snap2 = newDir('snap2');
   writeFileSync(join(snap2, 'snapshot.json'), JSON.stringify(follower2));
   const setDir = join(newDir('sets'), 'redecided-13-13');
@@ -401,7 +431,7 @@ test('a REAL sealed re-decided set through the real loader; and the start block 
   ck('CONTROL: the reporter expecting exactly that re-decided set: GREEN',
      reportAt(dir, NOW, ...T, '--expect-from-block', '10', '--expect-redecided', 'redecided-13-13').status === 0);
   const r = reportAt(dir, NOW, ...T, '--expect-from-block', '10');
-  ck('the tick publishing NO re-decided set while the run covered one: INCIDENT COVERAGE', r.status === 1 && /INCIDENT COVERAGE/.test(r.stdout));
+  ck('the tick publishing NO re-decided set while the run covered one: INCIDENT COVERAGE, naming the sets', r.status === 1 && /INCIDENT COVERAGE/.test(r.stdout) && /re-decided sets \[redecided-13-13\], expected \[\]/.test(r.stdout));
   const load1 = reverifyLoader(['--snapshot', snap2, '--mirror', mirror, '--instance', 'aztec-testnet', '--from-block', '11']);
   const r11 = await runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0),
     load: async () => { const x = await load1(); return { ...x, gate: { ...x.gate, verify, fetchBody: store(GOOD, []) } }; } });
@@ -417,12 +447,13 @@ test('nothing a record or a path holds reaches the terminal as a control charact
   writeFileSync(last, JSON.stringify({ ...j, exitCode: 65, refusalCount: 1,
     refusals: [{ txHash: S1, blockNumber: 11, why: `x${ESC}]0;owned${ESC}\\` }] }));
   let r = reportAt(dir, NOW, ...T);
-  ck('a refusal reason carrying an escape sequence: INCIDENT MALFORMED, and no ESC printed',
-     r.status === 1 && /INCIDENT MALFORMED/.test(r.stdout) && !r.stdout.includes(ESC));
+  ck('a refusal reason carrying an escape sequence: INCIDENT MALFORMED for that reason, and no ESC printed',
+     r.status === 1 && /INCIDENT MALFORMED/.test(r.stdout) && /refusals is not a list of \{txHash, blockNumber, why\} with a plain reason/.test(r.stdout)
+     && !r.stdout.includes(ESC));
   writeFileSync(last, JSON.stringify({ ...j, generation: `r${ESC}[2J` }));
   r = reportAt(dir, NOW, ...T);
-  ck('a generation carrying an escape sequence: INCIDENT MALFORMED, and no ESC printed',
-     r.status === 1 && /INCIDENT MALFORMED/.test(r.stdout) && !r.stdout.includes(ESC));
+  ck('a generation carrying an escape sequence: INCIDENT MALFORMED for that reason, and no ESC printed',
+     r.status === 1 && /INCIDENT MALFORMED/.test(r.stdout) && /generation is not r<12 hex> or null/.test(r.stdout) && !r.stdout.includes(ESC));
   const evil = join(tmp, `dir${ESC}[31m-${Math.random().toString(36).slice(2)}`);
   mkdirSync(evil); chmodSync(evil, 0o755);
   r = reportAt(evil, NOW, ...T);
@@ -474,18 +505,153 @@ test('the CLI: a full run refuses --base, and records the refusal');
   dir = newDir('rec');
   c = cli(...T, '--record', dir, ...inputs);
   ck('with no --runtime the run fails (exit 2) and is recorded, never green',
-     c.status === 2 && lastOf(dir).exitCode === 2 && reportCli(dir, ...T).status === 1);
+     c.status === 2 && /no verifier \(--runtime\)/.test(c.stderr) && lastOf(dir).exitCode === 2 && reportCli(dir, ...T).status === 1);
   dir = newDir('rec');
   c = cli(...T, '--record', dir, '--refused-input', 'unsafe input path');
   ck('--refused-input (the unit script stopped before the run) is RECORDED as a failed run (exit 66)',
-     c.status === 66 && lastOf(dir).exitCode === 66 && reportCli(dir, ...T).status === 1);
+     c.status === 66 && /refused its inputs before the run: unsafe input path/.test(c.stderr) && lastOf(dir).exitCode === 66 && reportCli(dir, ...T).status === 1);
   dir = newDir('rec');
   c = cli(...T, '--record', dir, ...inputs, '--bodies', join(tmp, 'extra-bodies'));
   ck('--bodies is refused (exit 2) and recorded: no extra body directory can stand in for the store',
      c.status === 2 && c.stderr.includes('--bodies is not accepted') && lastOf(dir).exitCode === 2);
   dir = newDir('rec');
   c = cli('--chain', '../x', '--record', dir, ...inputs);
-  ck('a chain name that is not [a-z0-9-] is refused (exit 2) and nothing is written', c.status === 2 && !existsSync(join(dir, '..', 'x')));
+  ck('a chain name that is not [a-z0-9-] is refused (exit 2) by the usage, and nothing is written', c.status === 2 && /usage: reverify --chain CHAIN/.test(c.stderr) && !existsSync(join(dir, '..', 'x')));
+}
+
+test('a block missing below the head, found while the REAL loader builds the site: exit 67 missing-height, as the run\'s own check records it');
+{
+  // The follower record lacks block 11 (and its row): the delta refuses it while the inputs are
+  // built, before the run's own continuity check is reached. Recorded the same way: 67, its reason.
+  const holed = { ...follower, blocks: follower.blocks.filter((b) => b.number !== 11),
+                  transactions: follower.transactions.filter((t) => t.blockNumber !== 11) };
+  const snapDir = newDir('snap-holed');
+  writeFileSync(join(snapDir, 'snapshot.json'), JSON.stringify(holed));
+  const load0 = reverifyLoader(['--snapshot', snapDir, '--mirror', mirror, '--instance', 'aztec-testnet', '--from-block', '10']);
+  const rec = await runReverify({ chain: 'aztec-testnet', recordDir: newDir('rec'), now: at(T0),
+    load: async () => { const x = await load0(); return { ...x, gate: { ...x.gate, verify, fetchBody: store(GOOD, []) } }; } });
+  ck('the real loader over a follower record missing block 11: exit 67, BlockContinuityRefused, missing-height (not the delta\'s exit 66)',
+     rec.exitCode === 67 && rec.error === 'BlockContinuityRefused' && rec.errorReason === 'missing-height');
+}
+
+test('RECORDED START: continuity from the follower record\'s start; never raised; genesis once the history is complete');
+{
+  const RS = (block, extra = {}) => ({ block, setAt: T0, setFrom: 'existing-record', history: 'uncovered', lowered: [], ...extra });
+  const DONE = { history: 'complete', historyCompleteAt: T0, historySets: ['history-1'], genesisArchiveRoot: h(2000) };
+  // A load over `blocks`, one store-body row in the lowest block, stating `recordStart`.
+  const site = (blocks, recordStart, extraRows = []) => {
+    const low = Math.min(...blocks.map((b) => b.number));
+    const rows = [traced(low, S1, { bodySource: 'store' }), ...extraRows];
+    return { blocks: fill(blocks, rows), recordStart, rows };
+  };
+  // `init` is the explicit first-run floor initialisation: by default, only for a directory that
+  // holds no floor yet; the FLOOR arms pass it themselves.
+  const run = async (s, dir = newDir('rec'), init = undefined) => {
+    const asked = [];
+    const rec = await runReverifyFromRecord({ chain: 'aztec-testnet', recordDir: dir, now: at(T0),
+      initialiseFloor: init ?? readFloorHistory(dir, 'aztec-testnet').state === 'absent',
+      load: async () => ({ d: { snapshot: { blocks: s.blocks, transactions: s.rows } },
+        gate: { verify, fetchBody: store(GOOD, asked) }, fromBlock: 1, recordStart: s.recordStart }) });
+    return { rec, asked, dir };
+  };
+  // A refusal FOR ITS STATED REASON: exit 67, the class, the reason code, and no body read.
+  const refused = (r, reason) => r.rec.exitCode === 67 && r.rec.error === 'BlockContinuityRefused'
+    && r.rec.errorReason === reason && r.asked.length === 0;
+  const bl = (...ns) => ns.map(block);
+  ck('the shipped genesis is block 1', GENESIS_BLOCK === 1);
+  const ok = await run(site(bl(5, 6, 7), RS(5)));
+  ck('CONTROL: start 5, blocks 5..7 linked: exit 0, its body checked; the record says start 5, continuity from 5, history below uncovered',
+     ok.rec.exitCode === 0 && ok.asked.join() === S1 && ok.rec.recordStart === 5 && ok.rec.continuityFrom === 5
+     && ok.rec.historyBelow === 'uncovered');
+  ck('…and the reporter prints it GREEN with start=5 continuityFrom=5 historyBelowStart=uncovered', (() => {
+    const r = reportAt(ok.dir, NOW, ...T);
+    return r.status === 0 && /GREEN .*start=5 continuityFrom=5 historyBelowStart=uncovered/.test(r.stdout);
+  })());
+  ck('CONTROL: a partial history below the start (3..7, start 5) is fine', (await run(site(bl(3, 4, 5, 6, 7), RS(5)))).rec.exitCode === 0);
+  const miss = await run(site(bl(5, 6, 8), RS(5)));
+  ck('a block missing below the head (7 of 5..8): exit 67 BlockContinuityRefused missing-height, and no body is read', refused(miss, 'missing-height'));
+  ck('…and the reporter reads that record as an INCIDENT (FAILED, exit 67)', (() => {
+    const r = reportAt(miss.dir, NOW, ...T);
+    return r.status === 1 && /INCIDENT FAILED/.test(r.stdout) && /exit 67 \(BlockContinuityRefused: missing-height\)/.test(r.stdout);
+  })());
+  ck('a site that starts above the recorded start (6..8, start 5): exit 67 above-start', refused(await run(site(bl(6, 7, 8), RS(5))), 'above-start'));
+  ck('a site that holds a block below genesis (0..3): exit 67 below-genesis', refused(await run(site(bl(0, 1, 2, 3), RS(1))), 'below-genesis'));
+  const broken = bl(5, 6, 7); broken[2] = { ...broken[2], parentArchiveRoot: h(9999) };
+  ck('a block that does not link to the one below it: exit 67 broken-link', refused(await run(site(broken, RS(5))), 'broken-link'));
+  ck('a height that appears twice: exit 67 repeated-height', refused(await run(site(bl(5, 6, 6, 7), RS(5))), 'repeated-height'));
+  ck('a transaction row in a block the site does not hold: exit 67 row-outside',
+     refused(await run(site(bl(5, 6, 7), RS(5), [traced(7, S2, { bodySource: 'store', blockNumber: 9 })])), 'row-outside'));
+  // TRANSACTION PRESENCE, per block.
+  const withBlocks = (s, edit) => ({ ...s, blocks: s.blocks.map(edit) });
+  ck('a block that used gas and lists no transaction: exit 67 block-transactions-missing',
+     refused(await run(withBlocks(site(bl(5, 6, 7), RS(5)), (b) => (b.number === 5 ? { ...b, transactions: [] } : b))), 'block-transactions-missing'));
+  ck('a block listing a transaction with no row: exit 67 transaction-row-missing',
+     refused(await run(withBlocks(site(bl(5, 6, 7), RS(5)), (b) => (b.number === 6 ? { ...b, transactions: [h(77)], totalManaUsed: '0x5' } : b))), 'transaction-row-missing'));
+  ck('a row its block does not list: exit 67 row-not-in-block',
+     refused(await run(withBlocks(site(bl(5, 6, 7), RS(5), [traced(6, h(78), { bodySource: 'node' }), traced(6, h(79), { bodySource: 'node' })]),
+       (b) => (b.number === 6 ? { ...b, transactions: [h(78)] } : b))), 'row-not-in-block'));
+  ck('a block that states no totalManaUsed: exit 67 block-transactions-unverifiable',
+     refused(await run(withBlocks(site(bl(5, 6, 7), RS(5)), (b) => (b.number === 7 ? { ...b, totalManaUsed: undefined } : b))), 'block-transactions-unverifiable'));
+  ck('a follower record that states no recorded start: exit 67 record-start-missing', refused(await run(site(bl(5, 6, 7), null)), 'record-start-missing'));
+  ck('a malformed recorded start (history "partial"): exit 67 record-start-missing', refused(await run(site(bl(5, 6, 7), RS(5, { history: 'partial' }))), 'record-start-missing'));
+  ck('history COMPLETE requires genesis: start 5 complete over 5..7: exit 67 above-start', refused(await run(site(bl(5, 6, 7), RS(5, DONE))), 'above-start'));
+  const full = await run(site(bl(1, 2, 3, 4, 5, 6, 7), RS(5, DONE)));
+  ck('…and over 1..7: exit 0, continuity from 1, history below complete',
+     full.rec.exitCode === 0 && full.rec.continuityFrom === 1 && full.rec.historyBelow === 'complete');
+  // THE FLOOR: one record directory across runs.
+  const dir = newDir('rec');
+  const r1 = await run(site(bl(5, 6, 7), RS(5)), dir);
+  const r2 = await run(site(bl(6, 7, 8), RS(6)), dir);
+  ck('a record whose start moved (5 -> 6, a new origin): exit 67 start-origin-moved, and the record keeps the floor 5',
+     r1.rec.exitCode === 0 && r1.rec.floorInitialised === true && r1.rec.recordStartOrigin === 5
+     && refused(r2, 'start-origin-moved') && r2.rec.recordStart === 5 && r2.rec.recordStartOrigin === 5);
+  const r3 = await run(site(bl(6, 7, 8), RS(6)), dir);
+  ck('…and the next run at 6 is refused again (the floor holds across runs)', refused(r3, 'start-origin-moved') && r3.rec.recordStart === 5);
+  const r4 = await run(site(bl(4, 5, 6, 7), RS(4, { lowered: [{ from: 5, to: 4, at: T0, reason: 'r' }] })), dir);
+  ck('a LOWERED start (5 -> 4, logged) is accepted, origin 5 kept, and the floor follows it down',
+     r4.rec.exitCode === 0 && r4.rec.recordStart === 4 && r4.rec.recordStartOrigin === 5 && r4.rec.floorInitialised === false);
+  const r5 = await run(site(bl(5, 6, 7), RS(5)), dir);
+  ck('…then back at 5 with no lowering logged: exit 67 start-raised (never raised past the floor 4)', refused(r5, 'start-raised'));
+  ck('a lowering not logged as one chain (5 -> 4 logged, start 3): exit 67 lowering-inconsistent',
+     refused(await run(site(bl(3, 4, 5, 6, 7), RS(3, { lowered: [{ from: 5, to: 4, at: T0, reason: 'r' }] })), dir), 'lowering-inconsistent'));
+  ck('a start lowered with nothing logged (origin 4 against the floor\'s 5): exit 67 start-origin-moved',
+     refused(await run(site(bl(4, 5, 6, 7), RS(4)), dir), 'start-origin-moved'));
+  // THE FLOOR FAILS CLOSED.
+  ck('an ABSENT floor without the initialisation: exit 67 floor-absent', refused(await run(site(bl(5, 6, 7), RS(5)), newDir('rec'), false), 'floor-absent'));
+  ck('the initialisation over a floor that exists: exit 67 floor-exists', refused(await run(site(bl(4, 5, 6, 7), RS(4, { lowered: [{ from: 5, to: 4, at: T0, reason: 'r' }] })), dir, true), 'floor-exists'));
+  const fromRuns = newDir('rec');
+  await run(site(bl(5, 6, 7), RS(5)), fromRuns, true);
+  rmSync(join(fromRuns, 'aztec-testnet', 'last.json'));
+  ck('the floor comes from runs/ too: last.json removed, a moved start is still refused (start-origin-moved), not initialised',
+     refused(await run(site(bl(6, 7, 8), RS(6)), fromRuns, false), 'start-origin-moved'));
+  const gone = newDir('rec');
+  await run(site(bl(5, 6, 7), RS(5)), gone, true);
+  rmSync(join(gone, 'aztec-testnet'), { recursive: true, force: true });
+  ck('every record removed: exit 67 floor-absent (only the explicit initialisation may establish it again)',
+     refused(await run(site(bl(6, 7, 8), RS(6)), gone, false), 'floor-absent'));
+  const unparse = newDir('rec');
+  await run(site(bl(5, 6, 7), RS(5)), unparse, true);
+  writeFileSync(join(unparse, 'aztec-testnet', 'runs', '2026-12-01T00-00-00.000Z.json'), '{not json', { mode: 0o644 });
+  ck('a run record that does not parse: exit 67 floor-unreadable', refused(await run(site(bl(5, 6, 7), RS(5)), unparse, false), 'floor-unreadable'));
+  const linked = newDir('rec');
+  await run(site(bl(5, 6, 7), RS(5)), linked, true);
+  symlinkSync(join(linked, 'aztec-testnet', 'last.json'), join(linked, 'aztec-testnet', 'runs', '2026-12-01T00-00-00.000Z.json'));
+  ck('a symlinked run record: exit 67 floor-unreadable', refused(await run(site(bl(5, 6, 7), RS(5)), linked, false), 'floor-unreadable'));
+  const odd = newDir('rec');
+  await run(site(bl(5, 6, 7), RS(5)), odd, true);
+  writeFileSync(join(odd, 'aztec-testnet', 'runs', 'notes.txt'), 'x', { mode: 0o644 });
+  ck('a file in runs/ that is not a run record\'s name: exit 67 floor-unreadable', refused(await run(site(bl(5, 6, 7), RS(5)), odd, false), 'floor-unreadable'));
+  const d2 = newDir('rec');
+  const c1 = await run(site(bl(1, 2, 3), RS(2, DONE)), d2);
+  const c2 = await run(site(bl(1, 2, 3), RS(2)), d2);
+  ck('history complete, then not: exit 67, and the record keeps historyBelow complete',
+     c1.rec.exitCode === 0 && refused(c2, 'history-uncompleted') && c2.rec.historyBelow === 'complete');
+  ck('the reporter takes a GREEN record with no recordStart as MALFORMED', (() => {
+    const d3 = newDir('rec');
+    writeReverifyRecord(d3, { ...ok.rec, recordStart: null });
+    const r = reportAt(d3, NOW, ...T);
+    return r.status === 1 && /INCIDENT MALFORMED/.test(r.stdout);
+  })());
 }
 
 const MUTANTS = [
@@ -495,6 +661,78 @@ const MUTANTS = [
    'lib/reverify-record.mjs', "  if (r.exitCode !== 0) flag('FAILED',", "  if (false) flag('FAILED',"],
   ['the reporter never flags a MISSED run',
    'lib/reverify-record.mjs', '  else if (now - ended > maxAgeHours * 3600 * 1000)', '  else if (false)'],
+  ['the full run skips its continuity check',
+   'site-publish.mjs', '    assertBlockContinuity(d.snapshot, rec.continuityFrom);\n', ''],
+  ['the continuity check accepts a site that starts above the recorded start',
+   'site-publish.mjs', '  if (low > from) {', '  if (false) {'],
+  ['the continuity check accepts a block below genesis',
+   'site-publish.mjs', '  if (low < GENESIS_BLOCK) {', '  if (false) {'],
+  ['the continuity check ignores a missing height',
+   'site-publish.mjs', '  for (let n = low; n <= top && missing.length < 10; n++) if (!byNumber.has(n)) missing.push(n);', ''],
+  ['the full run accepts a recorded start that moved up',
+   'site-publish.mjs', '      if (recordStart.block > floor.lowest) {', '      if (false) {'],
+  ['the floor is not carried into a refused run',
+   'site-publish.mjs', '    rec.recordStart = floor.lowest;\n', ''],
+  ['the full run accepts a history that was complete and no longer is',
+   'site-publish.mjs', "      if (floor.complete && recordStart.history !== 'complete') {", '      if (false) {'],
+  ['the floor reader follows a symlinked record',
+   'lib/reverify-record.mjs', '  try { fd = openSync(f, fsc.O_NOFOLLOW | fsc.O_RDONLY); } catch (e) {', '  try { fd = openSync(f, fsc.O_RDONLY); } catch (e) {'],
+  ['the floor is read from last.json only, not runs/',
+   'lib/reverify-record.mjs', '  if (!rp) {\n    for (const name of readdirSync(runs).sort()) {', '  if (false) {\n    for (const name of readdirSync(runs).sort()) {'],
+  ['an absent floor passes without the initialisation',
+   'site-publish.mjs', '      if (!initialiseFloor) {', '      if (false) {'],
+  ['an unreadable floor is not refused',
+   'site-publish.mjs', "    if (floor.state === 'unreadable') {", '    if (false) {'],
+  ['the initialisation is accepted over an existing floor',
+   'site-publish.mjs', '      if (initialiseFloor) {', '      if (false) {'],
+  ['the original start is not compared with the floor',
+   'site-publish.mjs', '      if (origin !== floor.origin) {', '      if (false) {'],
+  ['the lowerings are not checked as one chain',
+   'site-publish.mjs', '      if (x.from !== from || (last && x.to !== recordStart.block)) {', '      if (false) {'],
+  ['continuity runs from the start even when the history below is complete',
+   'lib/record-start.mjs', "export const continuityFrom = (rs) => (rs.history === 'complete' ? GENESIS_BLOCK : rs.block);",
+   'export const continuityFrom = (rs) => rs.block;'],
+  ['the continuity check skips the link check',
+   'site-publish.mjs', '    if (!b.parentArchiveRoot || !prev.archiveRoot || b.parentArchiveRoot !== prev.archiveRoot) {\n      throw new BlockContinuityRefused(\'broken-link\'',
+   '    if (false) {\n      throw new BlockContinuityRefused(\'broken-link\''],
+  ['the continuity check accepts a repeated height',
+   'site-publish.mjs', "    if (byNumber.has(b.number)) throw new BlockContinuityRefused('repeated-height',", "    if (false) throw new BlockContinuityRefused('repeated-height',"],
+  ['the continuity check accepts a row outside the held blocks',
+   'site-publish.mjs', '    if (!byNumber.has(t?.blockNumber)) {', '    if (false) {'],
+  ['a continuity refusal from the delta is recorded as its exit 66, not as continuity',
+   'site-publish.mjs', '    const e = e0 instanceof InputRefused && e0.continuityReason\n', '    const e = false && e0.continuityReason\n'],
+  ['the presence check accepts a gas-using block that lists nothing',
+   'site-publish.mjs', "    if (!/^0x0*$|^0$/.test(String(b.totalManaUsed)) && listed.size === 0) {", '    if (false) {'],
+  ['the presence check accepts a listed transaction with no row',
+   'site-publish.mjs', '      if (!rows.has(x)) {', '      if (false) {'],
+  ['the presence check accepts a row its block does not list',
+   'site-publish.mjs', '      if (!listed.has(x)) {', '      if (false) {'],
+  ['the presence check accepts a block that states no totalManaUsed',
+   'site-publish.mjs', '    if (b.totalManaUsed === undefined || b.totalManaUsed === null || !Array.isArray(b.transactions)) {', '    if (false) {'],
+  ['the full run accepts a follower record with no recorded start',
+   'site-publish.mjs', '    if (rsProblems.length) {', '    if (false) {'],
+  ['the reporter takes a green record with no recordStart as well formed',
+   'lib/reverify-record.mjs', '    if (r.recordStart == null || r.historyBelow == null || r.continuityFrom == null || r.recordStartOrigin == null) {', '    if (false) {'],
+  ['the reporter accepts a record for another chain',
+   'lib/reverify-record.mjs', '  if (r.chain !== chain) p.push(', '  if (false) p.push('],
+  ['the reporter accepts exit 0 with refusals',
+   'lib/reverify-record.mjs', "    if (r.refusalCount !== 0) p.push('exitCode 0 with refusals');", '    if (false) p.push();'],
+  ['the reporter accepts exit 0 with no verifier',
+   'lib/reverify-record.mjs', "    if (r.verifier === null) p.push('exitCode 0 with no verifier');", '    if (false) p.push();'],
+  ['the reporter never flags a FUTURE record',
+   'lib/reverify-record.mjs', "  if (ended > now + FUTURE_SLACK_MS) flag('FUTURE',", "  if (false) flag('FUTURE',"],
+  ['the reporter accepts --max-age-hours above 26',
+   'reverify-report.mjs', ' && maxAgeHours <= DEFAULT_MAX_AGE_HOURS)', ')'],
+  ['the reporter accepts the --expect-* flags without --expect-from-block',
+   'reverify-report.mjs', '      || (expectsSets && fromBlock === null) || (fromBlock !== null', '      || (fromBlock !== null'],
+  ['the writer accepts a chain name that is not [a-z0-9-]',
+   'site-publish.mjs', "    if (!isChainName(a.chain) || typeof a.record !== 'string') {", "    if (typeof a.record !== 'string') {"],
+  ['--refused-input is not recorded as a failed run',
+   'site-publish.mjs', "    if (typeof a['refused-input'] === 'string') {", '    if (false) {'],
+  ['the reporter does not judge the record file it opened (mode, owner, size)',
+   'lib/reverify-record.mjs', "      if (why) { flag('UNREADABLE', `${f} is ${why}`); return out; }", '      if (false) { return out; }'],
+  ['the reporter accepts a generation that is not r<12 hex>',
+   'lib/reverify-record.mjs', '  if (r.generation !== null && !(typeof r.generation', '  if (false && !(typeof r.generation'],
   ['the reporter takes a missing record as green',
    'lib/reverify-record.mjs', "    if (why === 'ENOENT') { flag('MISSING', `${p}: ENOENT`); return out; }",
    "    if (why === 'ENOENT') { out.green = true; return out; }"],
@@ -594,7 +832,7 @@ if (!IN_MUTANT) {
 
 rmSync(tmp, { recursive: true, force: true });
 // Behaviour arms; plus one per source mutation, the previous:null mutant only where it can bite.
-const BASE_ARMS = 75;
+const BASE_ARMS = 110;
 const EXPECTED = BASE_ARMS + (IN_MUTANT ? 0 : MUTANTS.length);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

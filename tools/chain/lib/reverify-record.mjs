@@ -17,13 +17,21 @@
 // - covering other sets or another start block than the reader expects.
 
 import { closeSync, fsyncSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync,
-         writeSync, chmodSync, constants as fsc } from 'node:fs';
+         writeSync, chmodSync, readdirSync, constants as fsc } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
 export const REVERIFY_FORMAT = 'blocktracer/reverify-result@1';
 /** A record lists at most this many refused rows; `refusalCount` is the whole count. */
 export const MAX_LISTED_REFUSALS = 20;
+
+/** The closed set of reasons a continuity refusal (exit 67, BlockContinuityRefused) names. */
+export const CONTINUITY_REASONS = Object.freeze([
+  'no-block', 'bad-height', 'repeated-height', 'below-genesis', 'above-start', 'missing-height',
+  'broken-link', 'row-outside', 'record-start-missing', 'start-raised', 'history-uncompleted',
+  'floor-absent', 'floor-unreadable', 'floor-exists', 'start-origin-moved', 'lowering-inconsistent',
+  'block-transactions-unverifiable', 'block-transactions-missing', 'transaction-row-missing', 'row-not-in-block',
+]);
 /** A day's timer plus slack: a record older than this is a MISSED run. */
 export const DEFAULT_MAX_AGE_HOURS = 26;
 /** Clock skew a record may be ahead of the reader by before it counts as dated in the future. */
@@ -110,6 +118,97 @@ function trustedDir(dir, uid) {
   if (why) throw new RecordPathRefused(why);
 }
 
+/** One record file read the way the reporter reads last.json: O_NOFOLLOW, judged on the open
+ *  file (a regular file, owned by `uid`, not group/other-writable, not oversized), then parsed.
+ *  Returns `{ record }`, or `{ why }` naming what could not be trusted. */
+function readOwnedRecord(f, uid) {
+  let fd;
+  try { fd = openSync(f, fsc.O_NOFOLLOW | fsc.O_RDONLY); } catch (e) {
+    return { why: `${f}: ${e.code === 'ELOOP' ? 'a symlink' : (e.code ?? e.name)}` };
+  }
+  let text;
+  try {
+    const st = fstatSync(fd);
+    const why = !st.isFile() ? 'not a regular file'
+      : (st.mode & 0o022) ? `group- or other-writable (mode ${(st.mode & 0o7777).toString(8)})`
+        : st.uid !== uid ? `owned by uid ${st.uid}, not ${uid}`
+          : st.size > MAX_RECORD_BYTES ? `over ${MAX_RECORD_BYTES} bytes` : null;
+    if (why) return { why: `${f} is ${why}` };
+    text = readFileSync(fd, 'utf8');
+  } finally { closeSync(fd); }
+  try { return { record: JSON.parse(text) }; } catch (e) { return { why: `${f}: ${e.name}` }; }
+}
+
+/** A dated run record's file name, as `datedName` writes it. */
+const RUN_NAME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(\.\d{1,3})?Z\.json$/;
+/** A temporary file an interrupted `writeAtomic` left behind: never renamed, so never a record. */
+const TMP_NAME_RE = /^\.[A-Za-z0-9._-]+\.\d+\.[0-9a-f]{12}\.tmp$/;
+
+/**
+ * THE FLOOR (lib/record-start.mjs), from EVERY record this unit wrote for `chain`: last.json and
+ * runs/*.json, each read with the reporter's trust. It fails closed:
+ *   { state: 'absent' }           no record states a recorded start: the record root, the chain
+ *                                 directory or both last.json and runs/ are absent, or no record
+ *                                 carries the field. Only an explicit, logged initialisation may
+ *                                 establish a floor then.
+ *   { state: 'unreadable', why }  any entry that cannot be trusted, parsed, or is for another
+ *                                 chain or format, or states the floor fields malformed.
+ *   { state: 'ok', origin, lowest, complete, records }
+ *       origin    the HIGHEST original recorded start any record states (recordStartOrigin, or
+ *                 recordStart where a record predates the origin field): the start is set once
+ *                 and only lowered, so every original start is the same, and the max is it.
+ *       lowest    the lowest recordStart any record states: a start is never raised past it.
+ *       complete  whether any record states historyBelow 'complete'.
+ */
+export function readFloorHistory(dir, chain, { uid = process.getuid() } = {}) {
+  if (!isChainName(chain)) return { state: 'unreadable', why: 'the chain name is not [a-z0-9-]' };
+  const root = resolve(dir);
+  const anc = ancestorProblem(root, uid);
+  if (anc) return anc === `${root}: ENOENT` ? { state: 'absent' } : { state: 'unreadable', why: anc };
+  const chainDir = join(root, chain);
+  const cd = entryProblem(chainDir, 'dir', { uid });
+  if (cd === 'ENOENT') return { state: 'absent' };
+  if (cd) return { state: 'unreadable', why: cd };
+  const files = [];
+  const last = join(chainDir, 'last.json');
+  const lp = entryProblem(last, 'file', { uid });
+  if (lp && lp !== 'ENOENT') return { state: 'unreadable', why: lp };
+  if (!lp) files.push(last);
+  const runs = join(chainDir, 'runs');
+  const rp = entryProblem(runs, 'dir', { uid });
+  if (rp && rp !== 'ENOENT') return { state: 'unreadable', why: rp };
+  if (!rp) {
+    for (const name of readdirSync(runs).sort()) {
+      if (TMP_NAME_RE.test(name)) continue;
+      if (!RUN_NAME_RE.test(name)) return { state: 'unreadable', why: `${join(runs, name)} is not a run record's name` };
+      files.push(join(runs, name));
+    }
+  }
+  const records = [];
+  let origin = null, lowest = null, complete = false;
+  for (const f of files) {
+    const { record: r, why } = readOwnedRecord(f, uid);
+    if (why) return { state: 'unreadable', why };
+    if (!r || typeof r !== 'object' || r.format !== REVERIFY_FORMAT || r.chain !== chain) {
+      return { state: 'unreadable', why: `${f} is not a ${REVERIFY_FORMAT} record for ${chain}` };
+    }
+    const isStart = (x) => Number.isSafeInteger(x) && x >= 1;
+    for (const k of ['recordStart', 'recordStartOrigin']) {
+      if (r[k] != null && !isStart(r[k])) return { state: 'unreadable', why: `${f}: ${k} is not a block number` };
+    }
+    if (r.historyBelow != null && !['uncovered', 'complete'].includes(r.historyBelow)) {
+      return { state: 'unreadable', why: `${f}: historyBelow is not uncovered or complete` };
+    }
+    records.push(f);
+    const o = r.recordStartOrigin ?? r.recordStart;
+    if (isStart(o) && (origin === null || o > origin)) origin = o;
+    if (isStart(r.recordStart) && (lowest === null || r.recordStart < lowest)) lowest = r.recordStart;
+    if (r.historyBelow === 'complete') complete = true;
+  }
+  if (origin === null) return { state: 'absent' };
+  return { state: 'ok', origin, lowest: lowest ?? origin, complete, records };
+}
+
 /** `2026-12-22T03:10:00.000Z` -> `2026-12-22T03-10-00.000Z`: a file name with no colon. */
 const datedName = (iso) => `${iso.replace(/:/g, '-')}.json`;
 
@@ -165,6 +264,15 @@ export function recordProblems(r, chain) {
     p.push('sets is not {history: [name], redecided: [name]}');
   }
   if (r.error !== null && (typeof r.error !== 'string' || !/^[A-Za-z0-9_]{1,64}$/.test(r.error))) p.push('error is not a name or null');
+  // THE RECORDED START (lib/record-start.mjs): what continuity ran from, and whether the history
+  // below the start is covered. A reader shows `historyBelow: 'uncovered'` as "not covered yet".
+  if (r.recordStart != null && !(Number.isSafeInteger(r.recordStart) && r.recordStart >= 1)) p.push('recordStart is not a block number or null');
+  if (r.historyBelow != null && !['uncovered', 'complete'].includes(r.historyBelow)) p.push('historyBelow is not uncovered, complete or null');
+  if (r.continuityFrom != null && !(Number.isSafeInteger(r.continuityFrom) && r.continuityFrom >= 1)) p.push('continuityFrom is not a block number or null');
+  if (r.recordStartOrigin != null && !(Number.isSafeInteger(r.recordStartOrigin) && r.recordStartOrigin >= 1)) p.push('recordStartOrigin is not a block number or null');
+  if (r.floorInitialised != null && typeof r.floorInitialised !== 'boolean') p.push('floorInitialised is not a boolean or null');
+  if (r.errorReason != null && !CONTINUITY_REASONS.includes(r.errorReason)) p.push('errorReason is not a continuity reason or null');
+  if (r.errorReason != null && r.error !== 'BlockContinuityRefused') p.push('errorReason without a BlockContinuityRefused error');
   // A GREEN run must have covered something, with a verifier, and refused nothing.
   if (r.exitCode === 0) {
     if (r.refusalCount !== 0) p.push('exitCode 0 with refusals');
@@ -173,6 +281,9 @@ export function recordProblems(r, chain) {
     if (r.fromBlock === null) p.push('exitCode 0 with no fromBlock');
     if (r.generation === null) p.push('exitCode 0 with no generation');
     if (r.verifier === null) p.push('exitCode 0 with no verifier');
+    if (r.recordStart == null || r.historyBelow == null || r.continuityFrom == null || r.recordStartOrigin == null) {
+      p.push('exitCode 0 with no recordStart, recordStartOrigin, historyBelow or continuityFrom');
+    }
   }
   return p;
 }
@@ -224,7 +335,7 @@ export function judgeRecord(dir, chain, { now = Date.now(), maxAgeHours = DEFAUL
   if (problems.length) { flag('MALFORMED', problems.join('; ')); return out; }
   out.record = r;
   if (r.refusalCount > 0) flag('REFUSED', `${r.refusalCount} store-body row(s) did not verify`);
-  if (r.exitCode !== 0) flag('FAILED', `exit ${r.exitCode}${r.error ? ` (${r.error})` : ''}`);
+  if (r.exitCode !== 0) flag('FAILED', `exit ${r.exitCode}${r.error ? ` (${r.error}${r.errorReason ? `: ${r.errorReason}` : ''})` : ''}`);
   if (r.exitCode === 0 && r.storeBodyRows === 0) flag('EMPTY', 'the run checked no store-body row');
   const ended = Date.parse(r.endedAt);
   if (ended > now + FUTURE_SLACK_MS) flag('FUTURE', `ended ${r.endedAt}, after now`);

@@ -681,7 +681,7 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 312 assertions plus one per suite in `refusal-selftest.mjs`'s
+        # ING-3, 316 assertions plus one per suite in `refusal-selftest.mjs`'s
         # chain-selftest registry (that registry arm reads one count per suite),
         # so registering a suite does not edit this line. The reason it is
         # offline is the reason it exists. A 400-block mainnet backfill exited 0
@@ -1432,7 +1432,7 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 190 arms, host-independent: a stub node and body store on loopback, no network.
+        # 194 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
@@ -1447,7 +1447,7 @@ jobs:
         run: node tools/chain/site-publish-selftest.mjs
 
       - name: Does the daily full store-body re-verify record every outcome, and does its read-back fail on each incident?
-        # 75 arms, host-independent: a stub verifier over computed deltas (one over a real sealed
+        # 110 arms, host-independent: a stub verifier over computed deltas (one over a real sealed
         # history), the reporter run as a CLI; plus one per source mutant.
         #
         # Chain-Data-Ingestion §6.2 ③b: the full run refuses --base and re-reads every store body;
@@ -1455,12 +1455,16 @@ jobs:
         # outcome; the reporter, which the site tick runs as its first check, fails on a refusal,
         # a non-zero exit, a run older than 26 h, and a missing, unparseable, malformed or
         # symlinked record, a run that covered other sets or nothing, and a group/other-writable
-        # record path. Twenty-eight source mutants (twenty-nine where the tick's incremental skip
-        # has landed) must each redden the suite.
+        # record path, and a site that does not hold every block from the follower record's
+        # recorded start (genesis once the history below it is complete) to its head, or whose
+        # recorded start moved up, each refusal naming its reason; the floor is read from
+        # every record (last.json and runs/) and fails closed; every block's transactions are
+        # present. Sixty-three source mutants (sixty-four where the tick's incremental skip has
+        # landed) must each redden the suite.
         run: node tools/chain/reverify-selftest.mjs
 
       - name: Does the follower replace a block a reorg replaced?
-        # 46 assertions, host-independent: the node is a function over a canonical chain
+        # 129 assertions, host-independent: the node is a function over a canonical chain
         # (one arm serves it on loopback to a --dry-run follower).
         #
         # The follower records blocks up to the proposed tip; lib/finality.mjs re-checks each
@@ -1469,7 +1473,12 @@ jobs:
         # with the hash comparison disabled must keep the orphan. A tick is bounded
         # (lib/follower-tick.mjs): a burst in fake time must re-poll at a block boundary, a
         # cut candidate keeps no outcome and the record stops below it, and a mutant without
-        # the in-loop bound must replay the burst unbroken.
+        # the in-loop bound must replay the burst unbroken. The record holds every block below
+        # its head, or stops with a named gap and resumes there; a mutant that records past an
+        # unanswered block must turn the suite red. A node's own error text is stored with no
+        # host, address or URL in it. The recorded start is set once, only by
+        # its explicit initialisation, never again after a wipe, and lowered or marked complete
+        # only explicitly.
         run: node tools/chain/follower-finality-selftest.mjs
 
       - name: Is the EVM instance set the declared one, each with its own identity?
@@ -1481,7 +1490,7 @@ jobs:
         run: node tools/chain/eth-producer-facts-selftest.mjs
 
       - name: Does a replay refuse a node that is not declared operator-run or trusted?
-        # 187 assertions, offline: local loopback nodes and a stub runtime. Every producer
+        # 194 assertions, offline: local loopback nodes and a stub runtime. Every producer
         # that replays refuses an undeclared node before it sends that node a single
         # request, each refusal beside the control that is admitted.
         run: node tools/chain/node-trust-selftest.mjs

@@ -23,7 +23,7 @@ function chain(n0, n1, fork, forkFrom = Infinity) {
     const pf = n - 1 >= forkFrom ? fork : 'c';
     out.set(n, { hash: h(`${f}${n}`), archive: { root: h(`a${f}${n}`) },
       header: { totalManaUsed: '0x0', lastArchive: { root: h(`a${pf}${n - 1}`) },
-        globalVariables: { timestamp: 1700000000 + n, coinbase: '0x0',
+        globalVariables: { blockNumber: n, timestamp: 1700000000 + n, coinbase: '0x0',
                            gasFees: { feePerL2Gas: '0x1' } } },
       txs: [] });
   }
@@ -267,7 +267,7 @@ function burstChain({ tip0, lag = 25, blockMs = 72_000, txs }) {
     const list = txs.get(n) ?? [];
     const ans = { hash: h(`b${n}`), archive: { root: h(`a${n}`) },
       header: { totalManaUsed: list.length ? '0x5' : '0x0', lastArchive: { root: h(`a${n - 1}`) },
-        globalVariables: { timestamp: 1700000000 + n, coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+        globalVariables: { blockNumber: n, timestamp: 1700000000 + n, coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
     if (full) ans.body = { txEffects: list.map((t) => ({ txHash: t, revertCode: 0, transactionFee: '0x2' })) };
     return ans;
   };
@@ -423,6 +423,7 @@ test('DEADLINE: the run deadline is honoured between candidates, inside a tick')
      && t1.tick.left.every((c) => !t1.rowsAfter.has(c.txHash)));
 }
 
+let mutantSeq = 0;
 /** Import the shipped `lib/<file>` with one needle rewritten (it must occur exactly once). */
 async function mutantOf(file, needle, replacement, use) {
   // A NAME OF ITS OWN: an ES module is cached by URL, and the arms above import their own
@@ -432,7 +433,8 @@ async function mutantOf(file, needle, replacement, use) {
   const lib = fileURLToPath(new URL(`./lib/${file}`, import.meta.url));
   const src = readFileSync(lib, 'utf8');
   if (src.split(needle).length !== 2) return null;
-  const mutant = lib.replace(/[^/]+$/, `.${file.replace(/\.mjs$/, '')}-tick-mutant-${process.pid}.mjs`);
+  mutantSeq += 1;   // and one per CALL: two mutants of one file would otherwise share a URL
+  const mutant = lib.replace(/[^/]+$/, `.${file.replace(/\.mjs$/, '')}-tick-mutant-${process.pid}-${mutantSeq}.mjs`);
   writeFileSync(mutant, src.replace(needle, replacement));
   try { return await use({ ...libs, ...(await import(mutant)) }); }
   finally { rmSync(mutant, { force: true }); }
@@ -542,12 +544,521 @@ test('follow-chain.mjs end to end (--dry-run, stub node): the cut is on the reco
   }
 }
 
+// ── THE RECORD HOLDS EVERY BLOCK BELOW ITS HEAD, OR STOPS WITH A NAMED GAP ───────────────────
+// `recordBlocks` over a node that will not answer for one block. Each tick is what
+// `follow-chain.mjs` does (the source arm below pins it): `from` is the highest recorded block + 1.
+
+/** A node over blocks 100..110, one transaction in each of 102..110. `fail` maps
+ *  `${n}:${full ? 'body' : 'header'}` to how many more answers fail (Infinity: all of them). */
+function gapNode(errText = 'stub: the node did not answer') {
+  const canon = chain(100, 110, 'c');
+  for (let n = 102; n <= 110; n++) withTxs(canon, n, [h(`G${n}`)]);
+  const inner = node(canon);
+  const fail = new Map();
+  const getBlock = async (n, full) => {
+    const k = `${n}:${full ? 'body' : 'header'}`;
+    const left = fail.get(k) ?? 0;
+    if (left > 0) { fail.set(k, left - 1); return { __err: errText }; }
+    return inner.getBlock(n, full);
+  };
+  return { canon, getBlock, fail };
+}
+/** Two-tick runs over `gapNode`, with `lib` (a mutant may replace it). */
+async function gapRun({ lib, before = () => {}, between = () => {}, attempts = 3, errText }) {
+  const nd = gapNode(errText);
+  const snap = { blocks: recordOf(new Map([...nd.canon].filter(([n]) => n <= 101))), transactions: [] };
+  const knownBlocks = new Map(snap.blocks.map((b) => [b.number, b]));
+  const seen = new Set();
+  const deferred = new lib.DeferredCandidates();
+  const sleeps = [];
+  let clock = Date.parse('2026-12-22T00:00:00Z');
+  const tick = async (to) => {
+    clock += 60_000;
+    const highest = Math.max(...snap.blocks.map((b) => b.number));
+    return lib.recordBlocks(snap, { from: highest + 1, to, getBlock: nd.getBlock, seen, knownBlocks,
+      deferred, attempts, retryMs: 2000, sleep: async (ms) => { sleeps.push(ms); },
+      now: () => new Date(clock) });
+  };
+  before(nd);
+  const t1 = await tick(108);
+  const gap1 = snap.recordGap ? { ...snap.recordGap } : null;
+  const nums1 = new Set(snap.blocks.map((b) => b.number));
+  between(nd);
+  const t2 = await tick(110);
+  const nums = new Set(snap.blocks.map((b) => b.number));
+  const contiguousTo = (top) => { for (let n = 100; n <= top; n++) if (!nums.has(n)) return false; return true; };
+  return { t1, t2, gap1, gap2: snap.recordGap ?? null, snap, nums, nums1, sleeps,
+           contiguous: contiguousTo(t2.head ?? 100), linked: linksHold(snap.blocks),
+           row: (n) => snap.transactions.some((t) => t.txHash === h(`G${n}`)),
+           block: (n) => snap.blocks.find((b) => b.number === n) };
+}
+
+test('CONTROL: every block answers, so the record reaches each tick\'s end with no gap');
+{
+  const r = await gapRun({ lib: libs });
+  ck('tick 1 reaches 108 and tick 2 reaches 110, contiguous and linked, with no gap and no retry',
+     r.t1.head === 108 && r.t2.head === 110 && r.t1.gap === null && r.t2.gap === null
+     && r.gap1 === null && r.gap2 === null && r.contiguous && r.linked && r.sleeps.length === 0);
+  ck('every transaction of 102..110 has a row', [102, 103, 104, 105, 106, 107, 108, 109, 110].every(r.row));
+}
+
+test('a block whose header the node never answers stops the record below it, by name');
+{
+  const r = await gapRun({ lib: libs,
+    before: (nd) => nd.fail.set('105:header', 3), between: () => {} });
+  ck('tick 1: the head stays at 104; nothing at or above 105 is recorded',
+     r.t1.head === 104 && r.t1.gap?.block === 105 && [102, 103, 104].every((n) => r.nums1.has(n))
+     && ![105, 106, 107, 108].some((n) => r.nums1.has(n)));
+  ck('tick 1: the gap names block 105, block-header-unanswered, after 3 tries, with the node\'s error',
+     r.gap1?.block === 105 && r.gap1.reason === 'block-header-unanswered' && r.gap1.attempts === 3
+     && /did not answer/.test(r.gap1.error) && r.gap1.firstAt === r.gap1.lastAt);
+  ck('tick 1: two pauses between the three tries (2 s, then 4 s)', r.sleeps.join() === '2000,4000');
+  ck('tick 2: it resumes at 105 and reaches 110; the gap is cleared',
+     r.t2.head === 110 && r.t2.gap === null && r.gap2 === null && r.nums.has(105));
+  ck('tick 2: the record is contiguous from 100 and linked, and 105\'s transaction has a row',
+     r.contiguous && r.linked && r.row(105) && r.block(105)?.transactions.join() === h('G105'));
+}
+
+test('a block whose transaction list the node never answers is not recorded as empty');
+{
+  const r = await gapRun({ lib: libs, before: (nd) => nd.fail.set('105:body', 3) });
+  ck('tick 1: the head stays at 104 and the gap names block 105, block-transactions-unanswered',
+     r.t1.head === 104 && r.gap1?.block === 105 && r.gap1.reason === 'block-transactions-unanswered');
+  ck('tick 2: block 105 is recorded with its transaction, and the transaction has a row',
+     r.t2.head === 110 && r.block(105)?.transactions.join() === h('G105') && r.row(105) && r.contiguous);
+}
+
+test('a node that blips is ridden out within the tick: no gap');
+{
+  const r = await gapRun({ lib: libs, before: (nd) => { nd.fail.set('105:header', 1); nd.fail.set('106:body', 2); } });
+  ck('tick 1 reaches 108 with no gap, after one retry for 105 and two for 106',
+     r.t1.head === 108 && r.gap1 === null && r.sleeps.join() === '2000,2000,4000' && r.row(105) && r.row(106));
+}
+
+test('a gap that persists holds the record across ticks and keeps its first moment');
+{
+  const r = await gapRun({ lib: libs, before: (nd) => nd.fail.set('105:header', Infinity) });
+  ck('tick 2: still at 104, the same gap, its attempts summed (6) and firstAt kept',
+     r.t2.head === 104 && r.gap2?.block === 105 && r.gap2.attempts === 6
+     && r.gap2.firstAt === r.gap1.firstAt && r.gap2.lastAt > r.gap1.lastAt && !r.nums.has(105));
+}
+
+test('fetchBlock counts a thrown call and a bodiless full answer as no answer');
+{
+  const thrown = await libs.fetchBlock(async () => { throw new TypeError('socket hang up'); }, 7, false,
+                                       { attempts: 2, sleep: async () => {} });
+  const head7 = { hash: h(1), header: { totalManaUsed: '0x5', globalVariables: { blockNumber: 7 } } };
+  const bodiless = await libs.fetchBlock(async () => ({ hash: h(1), header: { globalVariables: { blockNumber: 7 } } }), 7, true,
+                                         { attempts: 1, sleep: async () => {}, head: head7 });
+  ck('a throw is retried and named; a full answer with no transaction list is no answer',
+     thrown.answer === null && thrown.attempts === 2 && /TypeError: socket hang up/.test(thrown.error)
+     && bodiless.answer === null && /without a transaction list/.test(bodiless.error));
+}
+
+test('mutation: stepping over an unanswered header turns the arms red');
+{
+  const red = await mutantOf('finality.mjs',
+    'if (!got.answer) { gap = noteRecordGap(snap, n, RECORD_GAP_REASONS.header, got, now); break; }',
+    'if (!got.answer) continue;',
+    async (m) => {
+      const r = await gapRun({ lib: m, before: (nd) => nd.fail.set('105:header', 3) });
+      return r.t1.head === 108 && r.gap1 === null && !r.nums.has(105) && !r.contiguous && !r.row(105);
+    });
+  ck('the mutant\'s head passes 105, 105 is never recorded, and its transaction has no row', red === true);
+}
+
+test('mutation: stepping over an unanswered transaction list turns the arms red');
+{
+  const red = await mutantOf('finality.mjs',
+    'if (!body.answer) { gap = noteRecordGap(snap, n, RECORD_GAP_REASONS.body, body, now); break; }',
+    'if (!body.answer) continue;',
+    async (m) => {
+      const r = await gapRun({ lib: m, before: (nd) => nd.fail.set('105:body', 3) });
+      return r.t1.head === 108 && r.gap1 === null && !r.nums.has(105) && !r.row(105);
+    });
+  ck('the mutant\'s head passes 105 and 105\'s transaction has no row', red === true);
+}
+
+test('follow-chain.mjs resumes at the gap and logs it');
+{
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8')
+    .replace(/^[ \t]*\/\/.*$/gm, '');
+  ck('`from` is the highest recorded block + 1, the gap is logged as record-gap, and a gap-only '
+     + 'change is saved',
+     /const highest = known\.length \? Math\.max\(\.\.\.known\) : coldStartFrom - 1;/.test(code)
+     && /const from = highest \+ 1;/.test(code)
+     && /const \{ added, gap \} = await recordBlocks\(snap, \{/.test(code)
+     && /event: 'record-gap', block: gap\.block, reason: gap\.reason/.test(code)
+     && /\} else if \(gapChanged\) \{\s*await saveSnapshot\(snap\);/.test(code));
+}
+
+// ── A BLOCK IS RECORDED ONLY FROM ANSWERS FOR IT (lib/block-answer.mjs) ────────────────────────
+const ba = await import('./lib/block-answer.mjs');
+const hd = (n, mana = '0x5', hash = h(`b${n}`)) => ({ hash, archive: { root: h(`a${n}`) },
+  header: { totalManaUsed: mana, lastArchive: { root: h(`a${n - 1}`) }, globalVariables: { blockNumber: n } } });
+const fl = (n, txs, hash = h(`b${n}`)) => ({ ...hd(n, '0x5', hash), body: { txEffects: txs.map((t) => ({ txHash: t })) } });
+
+test('an answer is recorded as block n only when it is FOR block n and consistent with its header');
+{
+  ck('CONTROL: a header for 7, and its transaction list for 7 with the same hash, are accepted',
+     ba.headerAnswerProblem(7, hd(7)) === null && ba.transactionsAnswerProblem(7, hd(7), fl(7, [h('T')])) === null
+     && ba.transactionsAnswerProblem(7, hd(7, '0x0'), { ...hd(7, '0x0'), body: { txEffects: [] } }) === null);
+  ck('a header for block 8 asked as 7 is refused for that reason', /for block 8, not 7/.test(ba.headerAnswerProblem(7, hd(8)) ?? ''));
+  ck('a header with no hash, and one with no totalManaUsed, are refused for those reasons',
+     /without a block hash/.test(ba.headerAnswerProblem(7, { ...hd(7), hash: '' }) ?? '')
+     && /without totalManaUsed/.test(ba.headerAnswerProblem(7, { ...hd(7), header: { ...hd(7).header, totalManaUsed: undefined } }) ?? ''));
+  ck('a transaction list for another block hash is refused for that reason', /for block hash/.test(ba.transactionsAnswerProblem(7, hd(7), fl(7, [h('T')], h('other'))) ?? ''));
+  ck('a transaction list for another block number is refused for that reason', /for block 8, not 7/.test(ba.transactionsAnswerProblem(7, hd(7), { ...fl(8, [h('T')]), hash: h('b7') }) ?? ''));
+  ck('an EMPTY transaction list for a block that used gas is refused for that reason', /used gas .* no transaction/.test(ba.transactionsAnswerProblem(7, hd(7), fl(7, [])) ?? ''));
+  ck('a list entry without a txHash is refused for that reason', /without a txHash/.test(ba.transactionsAnswerProblem(7, hd(7), { ...fl(7, []), body: { txEffects: [{}] } }) ?? ''));
+}
+
+test('the follower\'s backfill never records a gas-using block empty, nor another block\'s answer');
+{
+  const emptyList = await gapRun({ lib: libs, before: (nd) => {
+    const g = nd.getBlock; nd.getBlock = async (n, full) => (n === 105 && full ? { ...(await g(n, full)), body: { txEffects: [] } } : g(n, full));
+  } });
+  ck('an empty list for 105 (which used gas): the record stops at 104, gap block-transactions-unanswered naming the reason, never an empty 105',
+     emptyList.t1.head === 104 && emptyList.gap1?.reason === 'block-transactions-unanswered' && /used gas/.test(emptyList.gap1.error)
+     && !emptyList.nums1.has(105));
+  const wrong = await gapRun({ lib: libs, before: (nd) => {
+    const g = nd.getBlock; nd.getBlock = async (n, full) => (n === 105 && !full ? g(106, false) : g(n, full));
+  } });
+  ck('block 106\'s header answered for 105: the record stops at 104, gap block-header-unanswered naming it',
+     wrong.t1.head === 104 && wrong.gap1?.reason === 'block-header-unanswered' && /for block 106, not 105/.test(wrong.gap1.error));
+  const other = await gapRun({ lib: libs, before: (nd) => {
+    const g = nd.getBlock; nd.getBlock = async (n, full) => (n === 105 && full ? { ...(await g(n, full)), hash: h('forked105') } : g(n, full));
+  } });
+  ck('a transaction list for another hash of 105: the record stops at 104, naming it',
+     other.t1.head === 104 && other.gap1?.reason === 'block-transactions-unanswered' && /for block hash/.test(other.gap1.error));
+}
+
+test('the finality re-check never replaces a block from a transaction list that is not its own');
+{
+  const canon = chain(1, 10, 'f', 6);              // forked from 6: the record holds the 'c' chain
+  const recorded = chain(1, 10, 'c');
+  withTxs(recorded, 6, [h('OLD6')]);
+  withTxs(canon, 6, [h('NEW6')]);
+  const run6 = async (lib, answer) => {
+    const snap = { blocks: recordOf(recorded), transactions: [traced(h('OLD6'), 6)], finalityCheckedTo: 5 };
+    const seen = new Set([h('OLD6')]);
+    const inner = node(canon);
+    const getBlock = async (n, full) => (n === 6 && full ? answer(await inner.getBlock(n, full)) : inner.getBlock(n, full));
+    const rep = await lib.reconcileFinalized(snap, { finalized: 7, getBlock, seen });
+    return { rep, snap, kept: snap.transactions.some((t) => t.txHash === h('OLD6')) };
+  };
+  const noList = await run6(libs, (a) => ({ ...a, body: undefined }));
+  ck('a replacement answered with NO transaction list: nothing replaced, the old row kept, asked again (stopped at 6)',
+     noList.rep.replaced.length === 0 && noList.kept && noList.rep.stoppedAt === 6);
+  const forked = await run6(libs, (a) => ({ ...a, hash: h('elsewhere') }));
+  ck('a replacement answered with another block\'s list: nothing replaced, the old row kept', forked.rep.replaced.length === 0 && forked.kept);
+  const good = await run6(libs, (a) => a);
+  ck('CONTROL: its own list replaces block 6 and re-decides its rows', good.rep.replaced.some((r) => r.number === 6) && !good.kept);
+  const red = await mutantOf('finality.mjs',
+    'if (!isEmptyBlock(head) && transactionsAnswerProblem(n, head, full)) { report.stoppedAt = n; break; }',
+    'if (!isEmptyBlock(head) && (!full || full.__err)) { report.stoppedAt = n; break; }',
+    async (m) => { const r = await run6(m, (a) => ({ ...a, body: undefined })); return r.rep.replaced.some((x) => x.number === 6) && !r.kept; });
+  ck('mutation: with the old presence-only check, a list-less answer replaces block 6 and drops its row', red === true);
+}
+
+test('mutation: each block-answer check, removed, turns its arm red');
+{
+  const gas = await mutantOf('block-answer.mjs', '  if (!usedNoGas(head) && effects.length === 0) {', '  if (false) {',
+    async (m) => m.transactionsAnswerProblem(7, hd(7), fl(7, [])) === null);
+  ck('without the gas check an empty list for a gas-using block is accepted', gas === true);
+  const hash = await mutantOf('block-answer.mjs', '  if (full.hash !== head.hash) return', '  if (false) return',
+    async (m) => m.transactionsAnswerProblem(7, hd(7), fl(7, [h('T')], h('other'))) === null);
+  ck('without the hash check another block\'s list is accepted', hash === true);
+  const num = await mutantOf('block-answer.mjs', '  if (Number(gv.blockNumber) !== n) return', '  if (false) return',
+    async (m) => m.headerAnswerProblem(7, hd(8)) === null);
+  ck('without the block-number check another block\'s header is accepted', num === true);
+}
+
+// A NODE'S OWN ERROR TEXT IS STORED (`snap.recordGap.error`, the `record-gap` event) and a
+// snapshot is published, so it reaches neither with the node's host, address or URL in it
+// (Chain-Data-Ingestion §4.9; lib/block-answer.mjs `plain`).
+test('a node\'s error text is stored with no host, address or URL in it');
+{
+  const nodeErr = 'fetch: connect ECONNREFUSED 10.9.8.7:8545 (https://rpc-7.node.example.net/v1) via aztec-node-b:8080';
+  const leaks = (s) => /10\.9\.8|example\.net|https:|aztec-node-b/.test(String(s ?? ''));
+  const hr = ba.headerAnswerProblem(7, { __err: nodeErr });
+  const tr = ba.transactionsAnswerProblem(7, hd(7), { __err: nodeErr });
+  ck('the header and the transaction reasons keep what failed (ECONNREFUSED) and drop every host, address and URL',
+     /ECONNREFUSED/.test(hr) && /ECONNREFUSED/.test(tr) && !leaks(hr) && !leaks(tr) && /<host>|<url>/.test(hr));
+  // An address that straddles the 200-character cut: cut first, and `10.9.8.` is left, which no
+  // pattern recognises as an address any more.
+  const longErr = `${'x'.repeat(192)} 10.9.8.7:8545 refused`;
+  ck('an address across the length cut leaves no fragment of itself (redacted, then cut)',
+     !leaks(ba.headerAnswerProblem(7, { __err: longErr })));
+  // …and across the redaction's own input cap: a long URL shrinks to `<url>` and would pull a
+  // fragment cut at the cap back under the length limit.
+  const capErr = `fetch: http://${'a'.repeat(1980)} 10.9.8.7:8545 refused`;   // the cap (2000) falls inside the address
+  ck('an address across the redaction\'s input cap leaves no fragment of itself either',
+     !/10\.9|8545/.test(ba.headerAnswerProblem(7, { __err: capErr })));
+  ck('a host with a non-ASCII letter is redacted whole, not left as a one-label fragment',
+     ['rpc.nöde-secret.example.net/v1 refused', 'dial nöde-01:8545 refused'].every((e) => {
+       const r = ba.headerAnswerProblem(7, { __err: e });
+       return /<host>/.test(r) && !/n.de|secret|example/.test(r);
+     }));
+  const r = await gapRun({ lib: libs, errText: nodeErr, before: (nd) => nd.fail.set('105:header', 3) });
+  ck('the stored gap (snap.recordGap) and the gap the record-gap event logs name block 105 and its reason, '
+     + 'and no host, address or URL',
+     r.gap1?.block === 105 && r.gap1.reason === 'block-header-unanswered' && /ECONNREFUSED/.test(r.gap1.error)
+     && !leaks(r.gap1.error) && r.t1.gap?.block === 105 && !leaks(r.t1.gap.error) && !leaks(JSON.stringify(r.snap)));
+  const PLAIN = String.raw`redactNodeRefs(bounded(String(s)).replace(/[^\x20-\x7e]/g, '-')).slice(0, 200)`;
+  const unredacted = await mutantOf('block-answer.mjs', PLAIN, String.raw`bounded(String(s)).replace(/[^\x20-\x7e]/g, '-').slice(0, 200)`,
+    async (m) => leaks(m.headerAnswerProblem(7, { __err: nodeErr })));
+  ck('mutation: without the redaction the reason names the node (so the arms above bite)', unredacted === true);
+  const cutFirst = await mutantOf('block-answer.mjs', PLAIN, String.raw`redactNodeRefs(bounded(String(s)).replace(/[^\x20-\x7e]/g, '-').slice(0, 200))`,
+    async (m) => leaks(m.headerAnswerProblem(7, { __err: longErr })));
+  ck('mutation: cut before the redaction, and a fragment of the address is left', cutFirst === true);
+  const capCut = await mutantOf('block-answer.mjs', String.raw`t.slice(0, REDACT_CAP).replace(/\S*$/, '')`, 't.slice(0, REDACT_CAP)',
+    async (m) => /10\.9/.test(m.headerAnswerProblem(7, { __err: capErr })));
+  ck('mutation: a cap cut that keeps the token it lands in leaves a fragment of the address', capCut === true);
+  const qMark = await mutantOf('block-answer.mjs', String.raw`.replace(/[^\x20-\x7e]/g, '-')`, String.raw`.replace(/[^\x20-\x7e]/g, '?')`,
+    async (m) => /n\?/.test(m.headerAnswerProblem(7, { __err: 'dial nöde-01:8545 refused' })));
+  ck('mutation: a non-ASCII letter made `?` splits the host and leaves a fragment of it', qMark === true);
+  // A REASON IS NEVER EMPTY: '' reads as "no problem", and the error would be accepted as an answer.
+  const oneToken = 'z'.repeat(2500);
+  const fb = await libs.fetchBlock(async () => ({ __err: oneToken }), 7, false, { attempts: 1, sleep: async () => {} });
+  ck('a single-token node error longer than the cap is still refused, and keeps its own (hard-cut) text',
+     fb.answer === null && /^z{20}/.test(fb.error ?? '') && /^z{20}/.test(ba.headerAnswerProblem(7, { __err: oneToken }) ?? ''));
+  ck('an error that redacts to nothing is refused as an unreadable node error, never accepted',
+     ba.headerAnswerProblem(7, { __err: '   ' }) === 'an unreadable node error'
+     && ba.transactionsAnswerProblem(7, hd(7), { __err: ' ' }) === 'an unreadable node error');
+  const noFallback = await mutantOf('block-answer.mjs', 'return atToken.trim() ? atToken : t.slice(0, REDACT_CAP);', 'return atToken;',
+    async (m) => m.headerAnswerProblem(7, { __err: oneToken }) === 'an unreadable node error');
+  ck('mutation: without the hard-cut fallback a long single-token error loses its own text', noFallback === true);
+  const noGuard = await mutantOf('block-answer.mjs', ".slice(0, 200).trim()\n  || 'an unreadable node error';", '.slice(0, 200).trim();',
+    async (m) => m.headerAnswerProblem(7, { __err: '   ' }) === '');
+  ck('mutation: without the never-empty guard an empty reason is read as "no problem"', noGuard === true);
+}
+
+// ── THE RECORDED START (lib/record-start.mjs): set once, never changed silently, never raised ───
+const rsLib = await import('./lib/record-start.mjs');
+const T0RS = () => new Date('2026-12-22T00:00:00Z');
+const rsRecord = (lo, hi) => ({ blocks: recordOf(chain(lo, hi, 'c')), transactions: [] });
+
+// A RecordStartRefused FOR ITS STATED REASON: the class AND a message matching `why`.
+const refusedRS = (f, why) => { try { f(); return false; } catch (e) { return e?.name === 'RecordStartRefused' && why.test(e.message); } };
+
+test('the recorded start is set ONCE, only by the explicit initialisation, and never again');
+{
+  const snap = rsRecord(100, 105);
+  const set = rsLib.initialiseRecordStart(snap, 100, { now: T0RS });
+  ck('an existing record, initialised at its lowest block 100: existing-record, history uncovered',
+     set.block === 100 && set.setFrom === 'existing-record' && set.history === 'uncovered'
+     && rsLib.recordStartProblems(snap.recordStart).length === 0);
+  ck('a second initialisation is refused for that reason (already states one)',
+     refusedRS(() => rsLib.initialiseRecordStart(snap, 100), /already states a recorded start/));
+  ck('an initialisation at a block other than the record\'s lowest (101) is refused for that reason',
+     refusedRS(() => rsLib.initialiseRecordStart(rsRecord(100, 105), 101), /lowest block is 100, not 101/));
+  ck('an initialisation of a record with no block is refused for that reason',
+     refusedRS(() => rsLib.initialiseRecordStart({ blocks: [], transactions: [] }, 7), /holds no block yet/));
+  const cold = rsRecord(7, 9);
+  const c = rsLib.initialiseRecordStart(cold, 7, { now: T0RS, setFrom: 'cold-start' });
+  ck('a cold start whose record begins at the named block 7: set, cold-start', c.block === 7 && c.setFrom === 'cold-start');
+  ck('a record that lost the field (a wipe, or a deleted field) is REFUSED, not set again',
+     refusedRS(() => rsLib.requireRecordStart({ blocks: recordOf(chain(100, 105, 'c')), transactions: [] }), /never set again/));
+  ck('a malformed recordStart on the record is refused for that reason',
+     refusedRS(() => rsLib.requireRecordStart({ blocks: [], recordStart: { block: 'x' } }), /recordStart is malformed/));
+}
+
+test('nothing changes the recorded start silently');
+{
+  const snap = rsRecord(100, 105);
+  rsLib.initialiseRecordStart(snap, 100, { now: T0RS });
+  const kept = rsLib.keptRecordStart(snap);
+  ck('CONTROL: unchanged passes', !refusedRS(() => rsLib.assertRecordStartKept(snap, kept), /./));
+  snap.recordStart.block = 101;
+  ck('a silent RAISE (100 -> 101) is refused for that reason', refusedRS(() => rsLib.assertRecordStartKept(snap, kept), /changed without an explicit operation/));
+  snap.recordStart.block = 99;
+  ck('a silent LOWER (100 -> 99) is refused too, for that reason', refusedRS(() => rsLib.assertRecordStartKept(snap, kept), /changed without an explicit operation/));
+}
+
+test('lowering is explicit: a reason, a lower block, and the record holding every block between');
+{
+  const mk = () => { const s = rsRecord(100, 105); rsLib.initialiseRecordStart(s, 100, { now: T0RS }); return s; };
+  // HELD: the record also holds 98..99, so the held-blocks check passes and only the guard under
+  // test can refuse; each refusal is asserted for its own reason.
+  const held = () => { const s = mk(); s.blocks.push(...recordOf(chain(98, 99, 'c'))); return s; };
+  ck('no reason, over HELD blocks 98..99: refused for that reason',
+     refusedRS(() => rsLib.lowerRecordStart(held(), 98, { reason: ' ' }), /needs a reason/));
+  ck('not below the start (100, 101): refused for that reason; it is never raised',
+     refusedRS(() => rsLib.lowerRecordStart(held(), 100, { reason: 'r' }), /is not below the recorded start 100; it is never raised/)
+     && refusedRS(() => rsLib.lowerRecordStart(held(), 101, { reason: 'r' }), /is not below the recorded start 100; it is never raised/));
+  ck('below genesis (0): refused for that reason', refusedRS(() => rsLib.lowerRecordStart(held(), 0, { reason: 'r' }), /is not a block number >= 1/));
+  ck('blocks 98..99 not held: refused for that reason', refusedRS(() => rsLib.lowerRecordStart(mk(), 98, { reason: 'r' }), /does not hold blocks 98, 99/));
+  const s = mk();
+  s.blocks.push(...recordOf(chain(98, 99, 'c')));
+  const e = rsLib.lowerRecordStart(s, 98, { reason: 'imported 98..99', now: T0RS });
+  ck('with 98..99 held: lowered to 98, the entry logged in lowered[], and the new value is what is kept',
+     s.recordStart.block === 98 && e.from === 100 && e.to === 98 && s.recordStart.lowered.length === 1
+     && rsLib.recordStartProblems(s.recordStart).length === 0
+     && !refusedRS(() => rsLib.assertRecordStartKept(s, rsLib.keptRecordStart(s)), /./));
+}
+
+test('the history below the start is marked complete only over REVIEWED seals that agree, reach genesis and link to its root');
+{
+  const canon = chain(1, 105, 'c');
+  const G = canon.get(1).header.lastArchive.root;                       // block 1's parent: the genesis root
+  const S = (lo, hi) => `${String(lo).padStart(32, '0')}${String(hi).padStart(32, '0')}`;
+  const hist = (lo, hi, extra = {}) => ({ name: `h-${lo}-${hi}`, sealSha256: S(lo, hi), expectedSha256: S(lo, hi),
+    snap: { blocks: recordOf(new Map([...canon].filter(([n]) => n >= lo && n <= hi))) }, ...extra });
+  const mk = () => { const s = { blocks: recordOf(new Map([...canon].filter(([n]) => n >= 100))), transactions: [] };
+                     rsLib.initialiseRecordStart(s, 100, { now: T0RS }); return s; };
+  const mark = (hs, root = G) => rsLib.markHistoryComplete(mk(), hs, { now: T0RS, genesisArchiveRoot: root });
+  ck('no history: refused for that reason', refusedRS(() => mark([]), /needs at least one sealed --history/));
+  ck('no genesis archive root given: refused for that reason',
+     refusedRS(() => rsLib.markHistoryComplete(mk(), [hist(1, 99)], { now: T0RS }), /needs the chain's genesis archive root/));
+  ck('a history with no reviewed seal given: refused for that reason', refusedRS(() => mark([hist(1, 99, { expectedSha256: null })]), /no reviewed seal sha256/));
+  ck('a history whose seal is not the reviewed one: refused for that reason',
+     refusedRS(() => mark([hist(1, 99, { expectedSha256: 'f'.repeat(64) })]), /is not the reviewed/));
+  const fork50 = hist(40, 60); fork50.snap.blocks = fork50.snap.blocks.map((b) => (b.number === 50 ? { ...b, hash: h('fork50') } : b));
+  ck('two histories that disagree about block 50: refused for that reason (never the first one taken)',
+     refusedRS(() => mark([hist(1, 60), fork50, hist(61, 99)]), /disagree about block 50/));
+  ck('histories missing block 50: refused for that reason', refusedRS(() => mark([hist(1, 49), hist(51, 99)]), /do not hold blocks 50/));
+  const forked = hist(1, 99); forked.snap.blocks = forked.snap.blocks.map((b) => (b.number === 99 ? { ...b, archiveRoot: h('fork99') } : b));
+  ck('a history whose block 99 does not link to the start block 100: refused for that reason', refusedRS(() => mark([forked]), /block 100 does not link/));
+  ck('block 1 not linked to the stated genesis root: refused for that reason', refusedRS(() => mark([hist(1, 99)], h('ee')), /does not link to the genesis archive root/));
+  const s = mk();
+  rsLib.markHistoryComplete(s, [hist(1, 60), hist(55, 99)], { now: T0RS, genesisArchiveRoot: G });
+  ck('1..60 + 55..99 (agreeing overlap), reviewed, linked to 100 and to genesis: complete, the sets, seals and root recorded, continuity from genesis',
+     s.recordStart.history === 'complete' && s.recordStart.historySets.join() === 'h-1-60,h-55-99'
+     && s.recordStart.historySeals.join() === `${S(1, 60)},${S(55, 99)}` && s.recordStart.genesisArchiveRoot === G
+     && rsLib.continuityFrom(s.recordStart) === 1 && rsLib.recordStartProblems(s.recordStart).length === 0);
+}
+
+test('mutation: the recorded start\'s guards, each removed, turn an arm red');
+{
+  const reinit = await mutantOf('record-start.mjs', '  if (snap.recordStart !== undefined) {\n    throw new RecordStartRefused(`the record already states',
+    '  if (false) {\n    throw new RecordStartRefused(`the record already states', async (m) => {
+      const s = rsRecord(100, 105); m.initialiseRecordStart(s, 100, { now: T0RS });
+      try { m.initialiseRecordStart(s, 100); return true; } catch { return false; }
+    });
+  ck('without the once-only check a record\'s start is initialised again', reinit === true);
+  const notLowest = await mutantOf('record-start.mjs', '  if (low !== n) throw new RecordStartRefused(', '  if (false) throw new RecordStartRefused(', async (m) => {
+    try { const s = rsRecord(100, 105); m.initialiseRecordStart(s, 101); return s.recordStart.block === 101; } catch { return false; }
+  });
+  ck('without the lowest-block check a start is initialised above the record\'s lowest block', notLowest === true);
+  const absent = await mutantOf('record-start.mjs', '  if (snap.recordStart === undefined) {\n    throw new RecordStartRefused(\'the record states no recorded start',
+    '  if (false) {\n    throw new RecordStartRefused(\'the record states no recorded start', async (m) => {
+      // The arm asserts the REASON: with the refusal removed, the record is refused for another
+      // one (malformed), or not at all; either way the arm's assertion no longer holds.
+      try { m.requireRecordStart({ blocks: recordOf(chain(100, 105, 'c')) }); return true; } catch (e) { return !/never set again/.test(e.message); }
+    });
+  ck('without the absent-start refusal a wiped record is no longer refused for that reason', absent === true);
+  const silent = await mutantOf('record-start.mjs', '  if (now !== kept) {', '  if (false) {', async (m) => {
+    const s = rsRecord(100, 105); m.initialiseRecordStart(s, 100, { now: T0RS }); const kept = m.keptRecordStart(s);
+    s.recordStart.block = 101;
+    try { m.assertRecordStartKept(s, kept); return true; } catch { return false; }
+  });
+  ck('without the kept-start comparison a silent raise is saved', silent === true);
+  const lowered = await mutantOf('record-start.mjs',
+    '  for (let n = to; n < rs.block && missing.length < 10; n++) if (!held.has(n)) missing.push(n);', '', async (m) => {
+      const s = rsRecord(100, 105); m.initialiseRecordStart(s, 100, { now: T0RS });
+      try { m.lowerRecordStart(s, 98, { reason: 'r' }); return s.recordStart.block === 98; } catch { return false; }
+    });
+  ck('without the held-blocks check the start is lowered over blocks the record does not hold', lowered === true);
+  const linked = await mutantOf('record-start.mjs',
+    '    if (!b.parentArchiveRoot || !prev.archiveRoot || b.parentArchiveRoot !== prev.archiveRoot) {\n      throw new RecordStartRefused(`block ${n} does not link',
+    '    if (false) {\n      throw new RecordStartRefused(`block ${n} does not link', async (m) => {
+      const canon = chain(1, 105, 'c');
+      const s = { blocks: recordOf(new Map([...canon].filter(([n]) => n >= 100))), transactions: [] };
+      m.initialiseRecordStart(s, 100, { now: T0RS });
+      const hs = { name: 'f', snap: { blocks: recordOf(new Map([...canon].filter(([n]) => n < 100))).map((b) => (b.number === 99 ? { ...b, archiveRoot: h('fork99') } : b)) } };
+      const G = canon.get(1).header.lastArchive.root;
+      hs.sealSha256 = hs.expectedSha256 = 'a'.repeat(64);
+      try { m.markHistoryComplete(s, [hs], { now: T0RS, genesisArchiveRoot: G }); return s.recordStart.history === 'complete'; } catch { return false; }
+    });
+  ck('without the link check a forked history marks the start complete', linked === true);
+  const markWith = async (needle, repl, edit) => mutantOf('record-start.mjs', needle, repl, async (m) => {
+    const canon = chain(1, 105, 'c');
+    const G = canon.get(1).header.lastArchive.root;
+    const s = { blocks: recordOf(new Map([...canon].filter(([n]) => n >= 100))), transactions: [] };
+    m.initialiseRecordStart(s, 100, { now: T0RS });
+    const hs = [{ name: 'a', sealSha256: 'a'.repeat(64), expectedSha256: 'a'.repeat(64),
+                  snap: { blocks: recordOf(new Map([...canon].filter(([n]) => n < 100))) } }];
+    const opts = { now: T0RS, genesisArchiveRoot: G };
+    edit(hs, opts);
+    try { m.markHistoryComplete(s, hs, opts); return s.recordStart.history === 'complete'; } catch { return false; }
+  });
+  ck('without the reviewed-seal check a history whose seal was never reviewed marks the start complete',
+     (await markWith('    if (x.sealSha256 !== x.expectedSha256) {', '    if (false) {', (hs) => { hs[0].expectedSha256 = 'b'.repeat(64); })) === true);
+  ck('without the disagreement check the first of two conflicting histories is taken',
+     (await markWith('      if (prior && !same(prior, b)) {', '      if (false) {', (hs) => {
+       hs.push({ ...hs[0], name: 'b', snap: { blocks: hs[0].snap.blocks.map((b) => (b.number === 50 ? { ...b, hash: h('x50') } : b)) } });
+     })) === true);
+  // Each lowering guard, removed: the arm asserting its reason no longer holds (the call passes,
+  // or is refused for another reason).
+  const lowerGuard = async (needle, to, reason, why) => mutantOf('record-start.mjs', needle, needle.replace(/^(\s*)if \((.*)\) (?=throw)/, '$1if (false) '), async (m) => {
+    const s = rsRecord(100, 105); m.initialiseRecordStart(s, 100, { now: T0RS }); s.blocks.push(...recordOf(chain(98, 99, 'c')));
+    try { m.lowerRecordStart(s, to, { reason }); return true; } catch (e) { return !why.test(e.message); }
+  });
+  ck('without the reason check the start is lowered with no reason',
+     (await lowerGuard("  if (typeof reason !== 'string' || !reason.trim()) throw", 98, ' ', /needs a reason/)) === true);
+  ck('without the not-below check a "lowering" to the start itself is no longer refused for that reason',
+     (await lowerGuard('  if (!(to < rs.block)) throw', 100, 'r', /is not below the recorded start/)) === true);
+  ck('without the block-number check a lowering to 0 is no longer refused for that reason',
+     (await lowerGuard('  if (!isBlock(to)) throw', 0, 'r', /is not a block number/)) === true);
+  ck('without the histories\' missing-block check, histories missing block 50 are no longer refused for that reason',
+     (await mutantOf('record-start.mjs', '  for (let n = GENESIS_BLOCK; n < rs.block && missing.length < 10; n++) if (!byNumber.has(n)) missing.push(n);', '', async (m) => {
+       const canon = chain(1, 105, 'c');
+       const s = { blocks: recordOf(new Map([...canon].filter(([n]) => n >= 100))), transactions: [] };
+       m.initialiseRecordStart(s, 100, { now: T0RS });
+       const hs = [{ name: 'a', sealSha256: 'a'.repeat(64), expectedSha256: 'a'.repeat(64),
+                     snap: { blocks: recordOf(new Map([...canon].filter(([n]) => n < 100 && n !== 50))) } }];
+       try { m.markHistoryComplete(s, hs, { now: T0RS, genesisArchiveRoot: canon.get(1).header.lastArchive.root }); return true; }
+       catch (e) { return !/do not hold blocks 50/.test(e.message); }
+     })) === true);
+  ck('without the genesis-root check block 1 need not link to the genesis root',
+     (await markWith('  if (first.parentArchiveRoot !== genesisArchiveRoot) {', '  if (false) {', (hs, opts) => { opts.genesisArchiveRoot = h('ee'); })) === true);
+}
+
+test('follow-chain.mjs sets the start only by --initialise-record-start, refuses a record without one, and changes it only by flag');
+{
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  ck('saveSnapshot checks the kept start first; a record with no start dies without the flag; the flag initialises an existing record or names a cold start; lowering and marking come only from their flags',
+     /async function saveSnapshot\(s\) \{\s*assertPublishableProvenance\(s, [^\n]*\n\s*assertRecordStartKept\(s, keptStart\);/.test(code)
+     && /const initArg = arg\('initialise-record-start', undefined\);/.test(code)
+     && /if \(initArg === undefined\) \{\s*die\('the record states no recorded start/.test(code)
+     && /initialiseRecordStart\(snap, Number\(initArg\), \{ setFrom: 'existing-record' \}\)/.test(code)
+     && /initialiseRecordStart\(snap, coldStartFrom, \{ setFrom: 'cold-start' \}\)/.test(code)
+     && /requireRecordStart\(snap\);/.test(code)
+     && /const from = highest \+ 1;/.test(code) && !/ensureRecordStart/.test(code)
+     && /arg\('lower-record-start', undefined\)/.test(code) && /lowerRecordStart\(snap, Number\(lowerTo\), \{ reason: arg\('record-start-reason', ''\) \}\)/.test(code)
+     && /flag\('mark-history-complete'\)/.test(code) && /markHistoryComplete\(snap, histories, \{ genesisArchiveRoot: arg\('genesis-archive-root', null\) \}\)/.test(code)
+     && (code.match(/keptStart = keptRecordStart\(snap\);/g) ?? []).length === 2);
+}
+
 // 23 → 24 (L6): the backfilled canonical rows carry no retired `not-first-in-block`.
 // 24 → 46: the bounded tick (lib/follower-tick.mjs) — the flags, a burst in fake time (re-poll,
 // block boundary, the new tip seen first, order kept), progress held below a block a tick
 // left, the run deadline inside a tick, two source mutants, follow-chain's wiring by source,
 // and the cut on its own log end to end.
-const EXPECTED = 46;
+// 46 → 61: the record holds every block below its head, or stops with a named gap — a control,
+// an unanswered header and an unanswered transaction list (each held, named, then resumed), a
+// blip ridden out, a persisting gap, fetchBlock's own answers, two source mutants and
+// follow-chain's resume-and-log wiring by source.
+// 61 → 80: the recorded start (lib/record-start.mjs) — set once, never changed silently, lowered
+// only explicitly over held blocks, marked complete only over linked histories to genesis, three
+// source mutants and follow-chain's wiring by source.
+// 80 → 87: the recorded start is set only by the explicit initialisation, never again (a wiped
+// record or a deleted field is refused), each refusal asserted for its reason, three more mutants.
+// 87 → 104: a block is recorded only from answers FOR it, consistent with its header
+// (lib/block-answer.mjs): seven unit arms, three backfill arms (an empty list for a gas-using
+// block, another block's header, another hash's list), the finality re-check never replacing a
+// block from a list that is not its own (two arms, a control, a mutant), three block-answer mutants.
+// 112 → 116: four more source mutants (the lowering's reason, not-below and block-number checks,
+// and the histories' missing-block check), and every RecordStartRefused asserted for its reason.
+// 104 → 112: marking the history complete needs REVIEWED seals that agree, reaching genesis and
+// linking to its stated root: five more refusals asserted for their reasons, three more mutants.
+// 116 → 129: a node's own error text is stored with no host, address or URL in it (the two
+// reasons, an address across the length cut and across the redaction's input cap, a host with a
+// non-ASCII letter, the stored gap end to end, a reason that is never empty) and six source mutants.
+const EXPECTED = 129;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
   console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`);

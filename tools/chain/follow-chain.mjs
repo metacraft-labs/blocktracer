@@ -113,6 +113,18 @@
 //   --replay-budget-s S  the time one replay may take (default 1200); past S + 120 s its
 //                    process group is stopped and the row is `runtime-budget-exceeded`
 //   --dry-run        watch and log, never replay and never write the snapshot
+//   --initialise-record-start N   set the record's recorded start ONCE (lib/record-start.mjs): N
+//                    must be the lowest block a record holds; a cold start records from N. Without
+//                    it, a record that states no recorded start (wiped, or the field deleted) stops
+//                    the follower instead of being set again.
+//   --lower-record-start N --record-start-reason TEXT   LOWER the record's recorded start to N,
+//                    explicitly and logged (lib/record-start.mjs); refused unless the record holds
+//                    every block from N up to the current start. A no-op once it has taken effect.
+//   --mark-history-complete --genesis-archive-root 0x… --history DIR=SHA256 [--history DIR=SHA256]...
+//                    mark the history below the recorded start complete, refused unless each
+//                    history's seal is the reviewed SHA256, no two disagree about a block, together
+//                    they hold every block from genesis up to the start, and block 1 links to the
+//                    genesis archive root; from then on continuity is from genesis.
 //   --log <file>     append one JSON object per poll. Written even when nothing is caught,
 //                    because "caught nothing" is only an honest claim if the looking is on
 //                    the record — an empty result set makes every universal statement
@@ -125,7 +137,7 @@ import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { existsSync } from 'node:fs';
 import { runtimeCommitAt } from './lib/runtime-commit.mjs';
 import { appendFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, basename } from 'node:path';
 
 import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers,
          parseReplayBudgetS, parseBlockBudgetS, BlockBudgets, blockBudgetSpent }
@@ -144,6 +156,9 @@ import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
 import { reconcileFinalized, windowCandidates, DeferredCandidates, recordBlocks }
   from './lib/finality.mjs';
 import { parseTickBound, runBoundedTick } from './lib/follower-tick.mjs';
+import { initialiseRecordStart, requireRecordStart, assertRecordStartKept, keptRecordStart, lowerRecordStart,
+  markHistoryComplete } from './lib/record-start.mjs';
+import { readSealedHistory } from './site-publish.mjs';
 import { assertReplayNodeDeclared, nodeDeclarationFromArgv, replayNodeProvenance, publishableProvenance }
   from './lib/node-trust.mjs';
 import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
@@ -306,7 +321,6 @@ const until = Number(arg('until', 1));
 const untilComplete = Number(arg('until-complete-blocks', 0));
 const logPath = arg('log', '');
 const dryRun = flag('dry-run');
-const backfillCap = Number(arg('backfill-cap', 400));
 
 // A FUNCTION DECLARATION, SO IT IS HOISTED. It was `const die = (m) => ...` here, below the
 // argument parsing that calls it, so a bad `--compact-threshold` died with "ReferenceError: Cannot
@@ -430,8 +444,16 @@ async function loadSnapshot() {
 /** Write the snapshot atomically. A follower is killed by whoever is running it, and a
  *  half-written committed fixture would be a corrupt data plane rather than a missed
  *  capture. */
+// THE RECORDED START AS LAST SET OR EXPLICITLY CHANGED (lib/record-start.mjs). Every save checks
+// the record still states it: nothing changes the start silently.
+let keptStart = 'null';
+// A COLD START's first block, from --initialise-record-start N; null otherwise.
+let coldStartFrom = null;
+
 async function saveSnapshot(s) {
   assertPublishableProvenance(s, 'tools/chain/follow-chain.mjs'); // §4.9, the write-time gate
+  // The recorded start as kept (lib/record-start.mjs), checked before anything is written too.
+  assertRecordStartKept(s, keptStart);
   // ING-3's GATE, and it is here rather than in `recount` on purpose: this is the moment
   // the claim becomes a committed file. `assertRefusalsAreClosed` throws
   // `UnexplainedAbsence` naming every transaction that is untraced with no reason from the
@@ -476,6 +498,63 @@ async function main() {
   await mkdir(join(snapDir, 'ct'), { recursive: true });
   await mkdir(join(snapDir, 'sources'), { recursive: true });
   const snap = await loadSnapshot();
+
+  // ── THE RECORDED START (lib/record-start.mjs) ──────────────────────────────────────────────
+  // Set ONCE, by the explicit, logged --initialise-record-start N: for a record that holds blocks,
+  // N must be its lowest block; for a cold start, the follower records from N. A record that
+  // states none, because it lost the field or was wiped, is never set again: the follower stops
+  // and says so. Changed afterwards only by --lower-record-start N --record-start-reason TEXT and
+  // by --mark-history-complete with the sealed --history directories. A flag left in place is a
+  // no-op once it has taken effect.
+  {
+    const initArg = arg('initialise-record-start', undefined);
+    let changed = false;
+    if (snap.recordStart === undefined && dryRun) {
+      log({ event: 'record-start-absent', consequence: '--dry-run writes no record, so none is set' });
+    } else if (snap.recordStart === undefined) {
+      if (initArg === undefined) {
+        die('the record states no recorded start (a wiped record, or a deleted field). It is never set again by '
+          + 'itself; the operator sets it once with --initialise-record-start N');
+      }
+      if (snap.blocks.length) {
+        const set = initialiseRecordStart(snap, Number(initArg), { setFrom: 'existing-record' });
+        log({ event: 'record-start-initialised', block: set.block, setFrom: set.setFrom, history: set.history });
+        changed = true;
+      } else {
+        coldStartFrom = Number(initArg);
+        if (!Number.isSafeInteger(coldStartFrom) || coldStartFrom < 1) die(`--initialise-record-start ${initArg} is not a block number`);
+        log({ event: 'record-start-pending', block: coldStartFrom, setFrom: 'cold-start' });
+      }
+    } else {
+      requireRecordStart(snap);
+      const origin = snap.recordStart.lowered.length ? snap.recordStart.lowered[0].from : snap.recordStart.block;
+      if (initArg !== undefined && Number(initArg) !== origin) {
+        die(`--initialise-record-start ${initArg}: the record's start was already set, at block ${origin}; it is set once`);
+      }
+    }
+    const lowerTo = arg('lower-record-start', undefined);
+    if (lowerTo !== undefined && snap.recordStart && Number(lowerTo) !== snap.recordStart.block) {
+      const e = lowerRecordStart(snap, Number(lowerTo), { reason: arg('record-start-reason', '') });
+      log({ event: 'record-start-lowered', ...e });
+      changed = true;
+    }
+    if (flag('mark-history-complete') && snap.recordStart && snap.recordStart.history !== 'complete') {
+      // Each as DIR=SHA256: the seal the operator reviewed, which the history's own seal must equal.
+      const specs = argv.flatMap((a, i) => (a === '--history' && i + 1 < argv.length ? [argv[i + 1]] : []));
+      const histories = specs.map((spec) => {
+        const at = spec.lastIndexOf('=');
+        const dir = at > 0 ? spec.slice(0, at) : spec;
+        const { snap: hs, seal } = readSealedHistory(dir);
+        return { name: basename(dir), snap: hs, sealSha256: seal?.sha256, expectedSha256: at > 0 ? spec.slice(at + 1) : null };
+      });
+      const rs = markHistoryComplete(snap, histories, { genesisArchiveRoot: arg('genesis-archive-root', null) });
+      log({ event: 'record-start-history-complete', block: rs.block, historySets: rs.historySets,
+            historySeals: rs.historySeals, genesisArchiveRoot: rs.genesisArchiveRoot });
+      changed = true;
+    }
+    keptStart = keptRecordStart(snap);
+    if (changed && !dryRun) await saveSnapshot(snap);
+  }
 
   const nodeInfo = await rpc('node_getNodeInfo');
   if (nodeInfo?.__err) die(`the node refused getNodeInfo: ${nodeInfo.__err}`);
@@ -704,6 +783,7 @@ async function main() {
     const replayable = candidates;
     log({ event: 'poll', n: polls, tip, finalized, windowBlocks: tip - finalized,
           inWindow: candidates.length, candidates: replayable.length,
+          recordGap: snap.recordGap?.block ?? null,
           caught, completeBlocks: completeBlockCount(snap),
           elapsedMin: Math.round((Date.now() - startedAt) / 60000) });
 
@@ -1029,26 +1109,40 @@ async function main() {
     // The explorer renders a block list; a snapshot with a hole in it would render one
     // too. Cheap when caught up (a block a minute), one larger catch-up on first run.
     if (!dryRun) {
-      // THE CAP BOUNDS A COLD START ONLY. Applying it to a snapshot that already has
-      // blocks in it puts a HOLE in the block record: the first run of this follower
-      // against the 2026-08-31T07:39Z mainnet snapshot (blocks 66745-67144, tip 67584)
-      // took `max(67145, 67185)` and left 67145-67184 missing — forty blocks the explorer
-      // would have rendered a list around without anything saying they were absent. A
-      // bounded catch-up is a performance choice; a hole is a wrong answer, so the two
-      // must not be spelled by one expression.
+      // FROM THE RECORD'S HEAD + 1, or, on a cold start, from the block the operator named
+      // (--initialise-record-start N). Never from a cap below the tip: a start the follower
+      // picked by itself would be a recorded start nobody set.
       const known = snap.blocks.map((b) => b.number);
-      const highest = known.length ? Math.max(...known) : tip - backfillCap;
-      const from = known.length ? highest + 1 : Math.max(1, tip - backfillCap + 1);
+      if (!known.length && coldStartFrom === null) {
+        die('the record holds no block and no cold-start block was named (--initialise-record-start N)');
+      }
+      const highest = known.length ? Math.max(...known) : coldStartFrom - 1;
+      const from = highest + 1;
       // THE RECORD STOPS BELOW THE OLDEST BLOCK A BOUNDED TICK LEFT IN THE WINDOW
       // (lib/finality.mjs `DeferredCandidates.ceiling`). The record's head is this follower's
       // progress, read by everything downstream, and a cut-short tick must not claim a block
       // it did not complete. The tip when nothing is deferred, as before.
       const recordTo = deferred.ceiling(tip, finalized);
-      const { added } = await recordBlocks(snap, {
+      const gapBefore = JSON.stringify(snap.recordGap ?? null);
+      const { added, gap } = await recordBlocks(snap, {
         from, to: recordTo,
         getBlock: (n, full) => rpc('node_getBlock', full ? [n, { includeTransactions: true }] : [n]),
         seen, knownBlocks, deferred, heartbeat,
       });
+      // THE RECORD HOLDS EVERY BLOCK BELOW ITS HEAD. A block the node would not answer for stops
+      // the backfill there, by name (lib/finality.mjs `recordBlocks`); the next tick resumes at it.
+      if (gap) {
+        log({ event: 'record-gap', block: gap.block, reason: gap.reason, attempts: gap.attempts,
+              firstAt: gap.firstAt, error: gap.error,
+              consequence: 'the record stops below this block; the next tick resumes at it' });
+      }
+      const gapChanged = JSON.stringify(snap.recordGap ?? null) !== gapBefore;
+      // A COLD START sets the recorded start once its first block (N) is recorded.
+      if (snap.recordStart === undefined && coldStartFrom !== null && snap.blocks.length) {
+        const set = initialiseRecordStart(snap, coldStartFrom, { setFrom: 'cold-start' });
+        keptStart = keptRecordStart(snap);
+        log({ event: 'record-start-initialised', block: set.block, setFrom: set.setFrom, history: set.history });
+      }
       // ── 3b. RE-CHECK WHAT HAS FINALIZED SINCE THE LAST TICK (lib/finality.mjs) ──────
       // The record above reaches the proposed tip (or the block below the oldest one a
       // bounded tick left), and a reorg or a pruned epoch can replace
@@ -1087,6 +1181,9 @@ async function main() {
         // the polled tip is on the `poll` event.
         log({ event: 'backfill', added, highest: snap.blocks[0]?.number ?? null,
               ...(recordTo < tip ? { heldBelowTip: tip - recordTo } : {}) });
+      } else if (gapChanged) {
+        // The gap is on the record even when no block was added: it is what the head waits on.
+        await saveSnapshot(snap);
       }
     }
 

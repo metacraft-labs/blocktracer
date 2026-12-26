@@ -26,6 +26,7 @@
 // opening's canonical re-fetch to repair (blocktracer #141), not a per-tick walk of history.
 
 import { refuseBodyNotSoughtFromStore } from './refusal.mjs';
+import { headerAnswerProblem, transactionsAnswerProblem } from './block-answer.mjs';
 import { costVectorForRow, executionsForRow } from './producer-facts.mjs';
 
 /** The block record row for a `node_getBlock` header answer. */
@@ -105,13 +106,17 @@ export async function reconcileFinalized(snap, { finalized, getBlock, seen, log 
     const at = byNumber.get(n);
     if (at === undefined) { snap.finalityCheckedTo = n; continue; }   // the backfill records it
     const head = await getBlock(n, false);
-    if (!head || head.__err) { report.stoppedAt = n; break; }        // asked again next tick
+    // Only an answer FOR block n (lib/block-answer.mjs); anything else is asked again next tick.
+    if (headerAnswerProblem(n, head)) { report.stoppedAt = n; break; }
     report.checked++;
     if (head.hash === snap.blocks[at].hash) { snap.finalityCheckedTo = n; continue; }
 
     // REPLACED. The canonical block, and its rows re-decided.
+    // A replacement is recorded only from a transaction list for THIS block that is consistent with
+    // its header (lib/block-answer.mjs): never an empty list for a block that used gas, and never a
+    // list for another block. Otherwise nothing is replaced or dropped, and it is asked again.
     const full = isEmptyBlock(head) ? null : await getBlock(n, true);
-    if (!isEmptyBlock(head) && (!full || full.__err)) { report.stoppedAt = n; break; }
+    if (!isEmptyBlock(head) && transactionsAnswerProblem(n, head, full)) { report.stoppedAt = n; break; }
     const row = blockRow(n, head);
     const effects = full?.body?.txEffects ?? [];
     const canonical = new Set(effects.map((e) => e.txHash));
@@ -163,11 +168,15 @@ async function rowReincluded(snap, report, { getBlock, seen, log }) {
   for (const t of want) {
     const n = where.get(t);
     if (n === undefined) continue;
-    if (!bodies.has(n)) bodies.set(n, await getBlock(n, true));
+    if (!bodies.has(n)) {
+      const head = await getBlock(n, false);
+      const full = headerAnswerProblem(n, head) ? null : await getBlock(n, true);
+      bodies.set(n, full && !transactionsAnswerProblem(n, head, full) ? full : null);
+    }
     const full = bodies.get(n);
     const effects = full?.body?.txEffects;
     const i = Array.isArray(effects) ? effects.findIndex((e) => e.txHash === t) : -1;
-    if (!full || full.__err || i < 0) { pending.push(t); continue; }
+    if (!full || i < 0) { pending.push(t); continue; }
     snap.transactions.push(lateTxRow(n, i, effects[i], 'lib/finality.mjs reconcileFinalized (re-included)'));
     seen.add(t);
     report.addedRows++;
@@ -251,23 +260,42 @@ export class DeferredCandidates {
  * the row of one seen too late. `to` is `deferred.ceiling(tip, finalized)`, never above it: the
  * record's head is the follower's progress, and a bounded tick must not move it past a block it
  * did not complete. `getBlock(n, full)` is the node. Mutates `snap`, `seen`, `knownBlocks` and
- * `deferred`. Returns how many blocks it added and the record's head after it.
+ * `deferred`. Returns how many blocks it added, the record's head after it, and the gap it
+ * stopped at (null when it reached `to`).
  *
- * Moved here from `follow-chain.mjs` unchanged but for `to` and the deferred wording, so a
- * selftest can drive the bound the record obeys.
+ * THE RECORD HOLDS EVERY BLOCK BELOW ITS HEAD, OR STOPS WITH A NAMED GAP. A block is recorded
+ * only from the node's own answers: its header, and, for a block that carries transactions, its
+ * transaction list. When either cannot be had after `attempts` tries, the backfill records
+ * nothing at or above that block on this call. It writes `snap.recordGap` (the block, which
+ * answer was missing, the attempts and the error) and returns. The next call starts at the
+ * highest recorded block + 1, which is the gap, and clears `snap.recordGap` once that block is
+ * recorded. A node that never answers for a block therefore holds the record below it, by name;
+ * it cannot make the block drop out of a record whose head is above it.
+ *
+ * Moved here from `follow-chain.mjs` unchanged but for `to`, the deferred wording and the gap,
+ * so a selftest can drive the bound the record obeys.
  */
 export async function recordBlocks(snap, { from, to, getBlock, seen, knownBlocks, deferred,
                                            where = 'follow-chain.mjs backfill',
-                                           heartbeat = () => {} }) {
+                                           heartbeat = () => {},
+                                           attempts = BLOCK_FETCH_ATTEMPTS,
+                                           retryMs = BLOCK_FETCH_RETRY_MS,
+                                           sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+                                           now = () => new Date() }) {
   let added = 0;
+  let gap = null;
+  const fetch = (n, full, head) => fetchBlock(getBlock, n, full, { attempts, retryMs, sleep, head });
   for (let n = from; n <= to; n++) {
     if (knownBlocks.has(n)) continue;
-    const head = await getBlock(n, false);
-    if (!head || head.__err) continue;
+    const got = await fetch(n, false);
+    if (!got.answer) { gap = noteRecordGap(snap, n, RECORD_GAP_REASONS.header, got, now); break; }
+    const head = got.answer;
     const row = blockRow(n, head);
     if (!isEmptyBlock(head)) {
-      const full = await getBlock(n, true);
-      for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
+      const body = await fetch(n, true, head);
+      if (!body.answer) { gap = noteRecordGap(snap, n, RECORD_GAP_REASONS.body, body, now); break; }
+      const full = body.answer;
+      for (const [i, eff] of full.body.txEffects.entries()) {
         row.transactions.push(eff.txHash);
         if (!seen.has(eff.txHash)) {
           // Seen too late to replay: it is below the window, at any index of its block.
@@ -293,7 +321,56 @@ export async function recordBlocks(snap, { from, to, getBlock, seen, knownBlocks
     added++;
     if (added % 100 === 0) heartbeat('backfill', { block: n, added });
   }
+  if (!gap && snap.recordGap && knownBlocks.has(snap.recordGap.block)) delete snap.recordGap;
   const head = snap.blocks.reduce((m, b) => Math.max(m, b.number), -Infinity);
   deferred?.prune(seen, head);
-  return { added, head: head === -Infinity ? null : head };
+  return { added, head: head === -Infinity ? null : head, gap };
+}
+
+/** How many times the backfill asks the node for one block's header, or its transaction list,
+ *  before it stops at that block with a named gap; and the pause before the k-th retry
+ *  (k x this). Three tries over about six seconds: a node blip is ridden out within the tick,
+ *  and a block that stays unanswered costs one tick a few seconds, not the record a block. */
+export const BLOCK_FETCH_ATTEMPTS = 3;
+export const BLOCK_FETCH_RETRY_MS = 2000;
+
+/** The names a record gap carries: which of the node's answers for the block was missing. */
+export const RECORD_GAP_REASONS = Object.freeze({
+  header: 'block-header-unanswered',
+  body: 'block-transactions-unanswered',
+});
+
+/**
+ * One block from the node, tried up to `attempts` times. An answer counts only when it may be
+ * recorded as block `n` (lib/block-answer.mjs): a header answer for block `n`, and, for `full`, a
+ * transaction list for the same block and hash as `head` that is consistent with it (never an
+ * empty list for a block that used gas). Resolves to `{ answer, attempts }`, with `answer` null and
+ * `error` set when every try failed.
+ */
+export async function fetchBlock(getBlock, n, full, { attempts = BLOCK_FETCH_ATTEMPTS,
+                                                      retryMs = BLOCK_FETCH_RETRY_MS,
+                                                      sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+                                                      head = null } = {}) {
+  const tries = Math.max(1, Math.floor(attempts));
+  if (full && !head) throw new TypeError('fetchBlock: a transaction list is checked against its header answer');
+  let error = null;
+  for (let k = 1; k <= tries; k++) {
+    let ans;
+    try { ans = await getBlock(n, full); }
+    catch (e) { ans = { __err: `${e?.name ?? 'Error'}: ${e?.message ?? e}` }; }
+    const problem = full ? transactionsAnswerProblem(n, head, ans) : headerAnswerProblem(n, ans);
+    if (!problem) return { answer: ans, attempts: k };
+    error = problem;
+    if (k < tries) await sleep(retryMs * k);
+  }
+  return { answer: null, attempts: tries, error: error.replace(/[^\x20-\x7e]/g, '?').slice(0, 200) };
+}
+
+/** Write `snap.recordGap` for block `n` (keeping `firstAt` while it is the same block) and return it. */
+function noteRecordGap(snap, n, reason, got, now) {
+  const at = now().toISOString();
+  const same = snap.recordGap?.block === n;
+  snap.recordGap = { block: n, reason, attempts: (same ? snap.recordGap.attempts : 0) + got.attempts,
+                     firstAt: same ? snap.recordGap.firstAt : at, lastAt: at, error: got.error };
+  return snap.recordGap;
 }

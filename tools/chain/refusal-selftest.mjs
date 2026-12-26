@@ -2540,7 +2540,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
   const block5 = { hash: `0x${'b5'.repeat(32)}`, archive: { root: `0x${'c5'.repeat(32)}` },
     header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'c4'.repeat(32)}` },
-      globalVariables: { timestamp: '1700000005', coinbase: '0x0',
+      globalVariables: { blockNumber: 5, timestamp: '1700000005', coinbase: '0x0',
                          gasFees: { feePerL2Gas: '0x1' } } } };
   const server = createServer((req, res) => {
     let body = '';
@@ -2594,6 +2594,90 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   rmSync(sdir, { recursive: true, force: true });
 }
 
+// ── capture-chain: A BLOCK THAT USED GAS IS NEVER RECORDED FROM AN EMPTY TRANSACTION LIST ──────
+// The node answers block 5's header (gas used) and then an EMPTY transaction list. The capture
+// must record no block 5 and no row, ask the runtime nothing, and say why (lib/block-answer.mjs).
+// The mutation runs a copy of the producer with the check removed: block 5 is then recorded empty.
+{
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync, existsSync } = await import('node:fs');
+  const sdir = mkdtempSync(join(tmpdir(), 'capture-empty-'));
+  const rt = join(sdir, 'runtime');
+  mkdirSync(join(rt, 'replay', 'src'), { recursive: true });
+  mkdirSync(join(rt, 'replay', 'tools'), { recursive: true });
+  writeFileSync(join(rt, 'replay', 'src', 'artifact_resolution.ts'), '// stub\n');
+  const asked = join(sdir, 'asked.txt');
+  writeFileSync(join(rt, 'replay', 'tools', 'replay_settled_transaction.mjs'),
+    `import { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(asked)}, 'asked\\n');\nprocess.exit(1);\n`);
+  for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
+  const block5 = { hash: `0x${'e5'.repeat(32)}`, archive: { root: `0x${'f5'.repeat(32)}` },
+    header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'f4'.repeat(32)}` },
+      globalVariables: { blockNumber: 5, timestamp: '1700000005', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const { id, method, params = [] } = JSON.parse(body);
+      let result = null;
+      if (method === 'node_getNodeInfo') result = { nodeVersion: 'stub', l1ChainId: 1, rollupVersion: 1 };
+      else if (method === 'node_getBlockNumber') result = params[0] === undefined ? 5 : 4;
+      else if (method === 'node_getBlock' && params[0] === 5) {
+        result = { ...block5, ...(params[1]?.includeTransactions ? { body: { txEffects: [] } } : {}) };
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const capture = (producer, out) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [producer, '--runtime', rt, '--url', url, '--chain', 'aztec-testnet',
+      '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer', join(sdir, 'ct_writer.wasm'), '--depth', '1',
+      '--max', '6', '--trusted-node', url, '--node-trust', 'operator-run'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let se = '';
+    p.stderr.on('data', (c) => { se += c; });
+    p.on('close', (code) => {
+      let snap = null;
+      try { snap = JSON.parse(readFileSync(join(out, 'snapshot.json'), 'utf8')); } catch { /* none written */ }
+      resolve({ code, se, block5: snap?.blocks?.find((b) => b.number === 5) ?? null });
+    });
+  });
+  const producer = new URL('./capture-chain.mjs', import.meta.url).pathname;
+  const fixed = await capture(producer, join(sdir, 'out'));
+  ck('capture-chain: block 5 (which used gas) answered with an empty transaction list is NOT recorded, the runtime is not asked, and the reason is named',
+     fixed.block5 === null && !existsSync(asked) && /block 5: a block that used gas .* answered with no transaction/.test(fixed.se));
+  const src = readFileSync(producer, 'utf8');
+  const guard = "    if (tp) { console.error(`capture-chain: block ${n}: ${tp}; the window stops above it`); break; }\n";
+  const copy = join(dirname(producer), `.capture-chain-emptylist-${process.pid}.mjs`);
+  try {
+    writeFileSync(copy, src.replace(guard, ''));
+    const broken = await capture(copy, join(sdir, 'out-mut'));
+    bite('mutation: without the transaction-list check capture-chain records the gas-using block 5 EMPTY',
+         src.split(guard).length === 2 && broken.block5 !== null && broken.block5.transactions.length === 0);
+  } finally {
+    rmSync(copy, { force: true });
+  }
+  server.close();
+  rmSync(sdir, { recursive: true, force: true });
+}
+
+// ── ingest-range: a block is recorded only from answers for it (lib/block-answer.mjs) ──────────
+// Pinned by SOURCE: the range ingest's block loop needs the publish toolchain to drive end to end,
+// which this offline suite does not have. Both gates are asserted to stand where the loop reads the
+// node, and a copy with the transaction-list gate removed is asserted NOT to pass the pin.
+{
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./ingest-range.mjs', import.meta.url), 'utf8');
+  const pin = (code) => /if \(headerAnswerProblem\(n, head\)\) \{/.test(code)
+    && /if \(isThrottle\(full\) \|\| transactionsAnswerProblem\(n, head, full\)\) \{\s*\/\/[^\n]*\n[^\n]*\n\s*served--; throttledOut\.push\(n\); continue;/.test(code)
+    && /for \(const \[i, eff\] of full\.body\.txEffects\.entries\(\)\) \{/.test(code);
+  ck('ingest-range: the header gate and the transaction-list gate (an empty list for a gas-using block is a short range, never an empty block) stand in its block loop',
+     pin(src));
+  bite('mutation: ingest-range without the transaction-list gate fails the pin',
+       !pin(src.replace('transactionsAnswerProblem(n, head, full)', 'false')));
+}
+
 // ── capture-chain: A STOPPED RUN IS NEVER A TRACE, whatever its stdout says ───────────────
 //
 // capture-chain parsed the driver's stdout BEFORE asking whether `run` had stopped the driver.
@@ -2626,7 +2710,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
   const block5 = { hash: `0x${'b5'.repeat(32)}`, archive: { root: `0x${'c5'.repeat(32)}` },
     header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'c4'.repeat(32)}` },
-      globalVariables: { timestamp: '1700000005', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+      globalVariables: { blockNumber: 5, timestamp: '1700000005', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
   const server = createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; });
@@ -2915,7 +2999,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
  *  count), so the expected total is this base plus the registry's length, and registering
  *  a suite moves neither this figure nor its CI step's comment. Bump this only when an
  *  arm is added or removed here; the registry reads it as this suite's declared count. */
-const BASE_ARMS = 312;
+const BASE_ARMS = 316;
 expectCount(BASE_ARMS + registeredSuites);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'

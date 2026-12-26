@@ -54,6 +54,7 @@ import { refuseBodyUnavailable, refuseBodySourceUnreachable,
          classifyRefusal, historicStoreBodyNotReplayed, assertRefusalsAreClosed,
          positionInBlock } from './lib/refusal.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
+import { headerAnswerProblem, transactionsAnswerProblem } from './lib/block-answer.mjs';
 import { SNAPSHOT_FORMAT, settleHeldFormat, assertWritableSnapshot }
   from './lib/snapshot-format.mjs';
 import { costVectorForRow, executionsForRow } from './lib/producer-facts.mjs';
@@ -198,7 +199,9 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, height
     const got = [];
     await pool(slice, concurrency, async (n) => {
       const head = await call('node_getBlock', [n]);
-      if (!head || head.__err) throw new HistoryRefused(`block ${n}: not served by the node`);
+      // Only an answer FOR block n is recorded as block n (lib/block-answer.mjs).
+      const hp = headerAnswerProblem(n, head);
+      if (hp) throw new HistoryRefused(`block ${n}: ${hp}`);
       const mana = String(head.header.totalManaUsed);
       const row = {
         number: n, hash: head.hash,
@@ -211,7 +214,10 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, height
       const txs = [];
       if (!/^0x0*$/.test(mana)) {
         const full = await call('node_getBlock', [n, { includeTransactions: true }]);
-        for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
+        // A block that used gas is recorded only with ITS transaction list, never an empty one.
+        const tp = transactionsAnswerProblem(n, head, full);
+        if (tp) throw new HistoryRefused(`block ${n}: ${tp}`);
+        for (const [i, eff] of full.body.txEffects.entries()) {
           row.transactions.push(eff.txHash);
           txs.push(await rowFor(n, i, eff));
         }

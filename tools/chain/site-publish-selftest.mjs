@@ -818,6 +818,8 @@ const chainTxs = { 2: [TX.s, TX.n1, TX.n2], 4: [TX.node], 5: [TX.gone], 6: [TX.o
 let rollupAddress = '0x1f435a7f';
 let nodeInfoCalls = 0;
 let flipAfter = Infinity;
+// Blocks whose transaction list the stub answers EMPTY although their header used gas.
+const emptyListFor = new Set();
 const server = createServer((req, res) => {
   let body = '';
   req.on('data', (c) => { body += c; });
@@ -843,10 +845,11 @@ const server = createServer((req, res) => {
       const txs = chainTxs[n] ?? [];
       result = { hash: h(1000 + n), archive: { root: h(2000 + n) },
         header: { totalManaUsed: txs.length ? '0x5' : '0x0', lastArchive: { root: h(2000 + n - 1) },
-          globalVariables: { timestamp: 1700000000 + n, coinbase: '0x0',
+          globalVariables: { blockNumber: n, timestamp: 1700000000 + n, coinbase: '0x0',
                              gasFees: { feePerL2Gas: '0x1' } } } };
       if (params[1]?.includeTransactions) {
-        result.body = { txEffects: txs.map((t) => ({ txHash: t, revertCode: 0, transactionFee: '0x2' })) };
+        result.body = { txEffects: emptyListFor.has(n) ? []
+          : txs.map((t) => ({ txHash: t, revertCode: 0, transactionFee: '0x2' })) };
       }
     } else if (method === 'node_getTxByHash') {
       result = params[0] === TX.node ? { txHash: TX.node } : null;
@@ -901,6 +904,48 @@ test('⑤ the history backfill lists every transaction as a named row, and seals
   ck('an edited sealed history is refused by the delta', throwsAs(() => readSealedHistory(out), InputRefused));
   const again = await runCli(out);
   ck('a sealed directory is never extended', again.code !== 0 && /already sealed/.test(again.se));
+}
+
+test('⑤ the history backfill never records a block that used gas with no transaction');
+{
+  emptyListFor.add(2);
+  const out = join(tmp, 'history-empty-list');
+  const r = await runCli(out);
+  emptyListFor.clear();
+  ck('block 2 (which used gas) answered with an empty list: the CLI refuses, naming block 2 and that reason, and seals nothing',
+     r.code !== 0 && /block 2: a block that used gas .* answered with no transaction/.test(r.se)
+     && !existsSync(join(out, 'SEALED.json')));
+}
+
+test('the block backfill never records a block that used gas with no transaction');
+{
+  // A snapshot of blocks 1..3 from the history backfill, then backfill-blocks over 4..6 with
+  // block 4's transaction list answered empty although it used gas.
+  const seed = join(tmp, 'blocks-seed');
+  await new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(here, 'backfill-history.mjs'), '--url', `${base}/rpc`,
+      '--store-base', `${base}/store`, '--out', seed, '--from', '1', '--to', '3', '--chain', 'aztec-testnet'],
+    { stdio: 'ignore' });
+    p.on('close', resolve);
+  });
+  const dir = join(tmp, 'blocks-repair');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'snapshot.json'), readFileSync(join(seed, 'snapshot.json')));
+  emptyListFor.add(4);
+  // ASYNC: the stub node answers from this process, so a synchronous spawn would starve it.
+  const r = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(here, 'backfill-blocks.mjs'), '--snapshot', dir, '--from', '4', '--to', '6',
+      '--url', `${base}/rpc`, '--checkpoint', '1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    p.stderr.on('data', (c) => { stderr += c; });
+    p.on('close', (status) => resolve({ status, stderr }));
+  });
+  emptyListFor.clear();
+  const after = JSON.parse(readFileSync(join(dir, 'snapshot.json'), 'utf8'));
+  const nums = after.blocks.map((b) => b.number);
+  ck(`block 4 (which used gas) answered with an empty list: the run stops there (exit 75), naming it, and records neither 4 nor anything above it (exit ${r.status}${r.status === 75 ? '' : `: ${String(r.stderr).split('\n').filter((l) => /Error|refus|usage/i.test(l)).slice(0, 3).join(' | ').slice(0, 400)}`})`,
+     r.status === 75 && /stopped at block 4: a block that used gas/.test(r.stderr)
+     && !nums.includes(4) && !nums.includes(5) && !nums.includes(6) && nums.includes(3));
 }
 
 test('⑤ a reorged follower block is replaced by a canonical re-fetch, never by an edit');
@@ -1072,6 +1117,10 @@ const MUTANTS = [
    'lib/redecided-set.mjs',
    "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',\n    'not-first-in-block', 'l1-to-l2-message-unseedable']),",
    "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',\n    'l1-to-l2-message-unseedable']),"],
+  ['the history backfill records a gas-using block from an empty transaction list',
+   'backfill-history.mjs', '        if (tp) throw new HistoryRefused(`block ${n}: ${tp}`);', ''],
+  ['the block backfill records a gas-using block from an empty transaction list',
+   'backfill-blocks.mjs', '    if (tp) { stoppedAt = { block: n, why: tp }; break; }', ''],
   ['L6: the delta stamps the follower\'s `@4` over joined rows it prohibits',
    'site-publish.mjs', '    format: joinedFormat,', '    format: followerFormat,'],
   ['L6: the history backfill seals an index > 0 row `not-first-in-block` again',
@@ -1138,7 +1187,9 @@ rmSync(tmp, { recursive: true, force: true });
 // +7 for ONE ROW PER TRANSACTION: 6 behaviour arms (the 74- and 5-shaped duplicates, decided over
 // not-attempted, the manifest, the seam, the no-rule refusal) and 1 source mutant.
 // +13 for the SEC-930 tick's incremental re-verify (8 behaviour arms, 5 source mutants).
-const BASE_ARMS = 190;
+// +4 for a block recorded only from answers for it: 2 behaviour arms (the history backfill and the
+// block backfill each refuse an empty transaction list for a block that used gas), 2 source mutants.
+const BASE_ARMS = 194;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
