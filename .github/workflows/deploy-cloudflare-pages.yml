@@ -574,6 +574,42 @@ jobs:
           echo "Stamped site/build-id.txt:"
           cat site/build-id.txt
 
+      - name: Verify the served trees carry no private path
+        # NOTHING IS UPLOADED THAT THE SERVED-TREE CHECK HAS NOT PASSED.
+        #
+        # `tools/chain/check-served-trees.mjs` decodes every trace container in
+        # the tree and judges every served transaction-facts object: no text may
+        # match a private-path pattern, a withheld execution shows no source, and
+        # every trace and facts object sits where its transaction keys it. It
+        # runs on `site/`, the exact directory the next step uploads, after
+        # every step that writes to it.
+        #
+        # This deploy replaces the whole Pages deployment and the built tree is
+        # self-contained (its own registry, `d/` pointers and `t/` traces), so
+        # the tree is also its own `--origin` and `--pointer-targets`. That
+        # needs no secret and no network.
+        #
+        # THE RULES ARE THE REVIEWED FILES, BYTE FOR BYTE. The patterns and the
+        # upstream allow-list are data the check reads at run time. Their
+        # sha256s are pinned here, so a changed file stops the deploy until this
+        # workflow is changed with it, under the same review.
+        #
+        # FAILS CLOSED. A finding (exit 1), a refused run (exit 2: a missing or
+        # malformed pattern or allow-list file, a bad argument), a missing tool
+        # or a helper that cannot be built all exit non-zero, and the step has
+        # no `continue-on-error`.
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' \
+            cf77b9869249ad30d06a05275b586aeee03aeaab7af76697edc141b0d0caba31 tools/chain/private-path-patterns.json \
+            7bdcb73fd84c77c022cb4660286c3d39dff2090a9bbf11e208869c79a9026a6f tools/chain/private-path-allowlist.json \
+            | sha256sum --check --strict
+          test -f tools/chain/check-served-trees.mjs
+          nix develop .#ci --command node tools/chain/check-served-trees.mjs \
+            --site site --origin site --pointer-targets site \
+            --cache "${RUNNER_TEMP:?}/served-trees"
+
       - name: Deploy to Cloudflare Pages
         id: deploy
         # The self-hosted runners are Nix runners with no preinstalled
