@@ -2614,6 +2614,11 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   const block5 = { hash: `0x${'e5'.repeat(32)}`, archive: { root: `0x${'f5'.repeat(32)}` },
     header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'f4'.repeat(32)}` },
       globalVariables: { blockNumber: 5, timestamp: '1700000005', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+  // For the partial-window arms: a tip 6 that did no work (answered, empty), above that block 5.
+  const block6 = { hash: `0x${'e6'.repeat(32)}`, archive: { root: `0x${'f6'.repeat(32)}` },
+    header: { totalManaUsed: '0x0', lastArchive: { root: `0x${'f5'.repeat(32)}` },
+      globalVariables: { blockNumber: 6, timestamp: '1700000006', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+  let tipNow = 5;
   const server = createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; });
@@ -2621,26 +2626,27 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
       const { id, method, params = [] } = JSON.parse(body);
       let result = null;
       if (method === 'node_getNodeInfo') result = { nodeVersion: 'stub', l1ChainId: 1, rollupVersion: 1 };
-      else if (method === 'node_getBlockNumber') result = params[0] === undefined ? 5 : 4;
+      else if (method === 'node_getBlockNumber') result = params[0] === undefined ? tipNow : 4;
       else if (method === 'node_getBlock' && params[0] === 5) {
         result = { ...block5, ...(params[1]?.includeTransactions ? { body: { txEffects: [] } } : {}) };
-      }
+      } else if (method === 'node_getBlock' && params[0] === 6 && tipNow === 6) result = block6;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const url = `http://127.0.0.1:${server.address().port}`;
-  const capture = (producer, out) => new Promise((resolve) => {
+  const capture = (producer, out, depth = 1) => new Promise((resolve) => {
     const p = spawn(process.execPath, [producer, '--runtime', rt, '--url', url, '--chain', 'aztec-testnet',
-      '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer', join(sdir, 'ct_writer.wasm'), '--depth', '1',
+      '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer', join(sdir, 'ct_writer.wasm'), '--depth', String(depth),
       '--max', '6', '--trusted-node', url, '--node-trust', 'operator-run'], { stdio: ['ignore', 'pipe', 'pipe'] });
     let se = '';
     p.stderr.on('data', (c) => { se += c; });
     p.on('close', (code) => {
       let snap = null;
       try { snap = JSON.parse(readFileSync(join(out, 'snapshot.json'), 'utf8')); } catch { /* none written */ }
-      resolve({ code, se, block5: snap?.blocks?.find((b) => b.number === 5) ?? null });
+      resolve({ code, se, written: snap !== null, window: snap?.window ?? null,
+                numbers: (snap?.blocks ?? []).map((b) => b.number), block5: snap?.blocks?.find((b) => b.number === 5) ?? null });
     });
   });
   const producer = new URL('./capture-chain.mjs', import.meta.url).pathname;
@@ -2648,7 +2654,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   ck('capture-chain: block 5 (which used gas) answered with an empty transaction list is NOT recorded, the runtime is not asked, and the reason is named',
      fixed.block5 === null && !existsSync(asked) && /block 5: a block that used gas .* answered with no transaction/.test(fixed.se));
   const src = readFileSync(producer, 'utf8');
-  const guard = "    if (tp) { console.error(`capture-chain: block ${n}: ${tp}; the window stops above it`); break; }\n";
+  const guard = "    if (tp) { stopped = { block: n, reason: tp }; console.error(`capture-chain: block ${n}: ${tp}; the window stops above it`); break; }\n";
   const copy = join(dirname(producer), `.capture-chain-emptylist-${process.pid}.mjs`);
   try {
     writeFileSync(copy, src.replace(guard, ''));
@@ -2658,6 +2664,28 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   } finally {
     rmSync(copy, { force: true });
   }
+  // A WINDOW THAT STOPS EARLY IS NEVER REPORTED AS COMPLETE. Above: the tip (5) itself could not be
+  // had, so nothing was captured; then a tip 6 that answers, over the same block 5, asked for depth 2.
+  ck('capture-chain: when the TIP itself cannot be had nothing is written and it exits 75, naming the tip',
+     fixed.code === 75 && fixed.written === false && /the tip block 5 itself could not be had/.test(fixed.se));
+  tipNow = 6;
+  const partial = await capture(producer, join(sdir, 'out-partial'), 2);
+  ck('capture-chain: a window stopped by block 5 below the tip 6 is written with 6 only, states enumeratedDepth 1 of requestedDepth 2 and stoppedAt block 5 with its reason, and exits 75',
+     partial.code === 75 && partial.written && partial.numbers.join() === '6'
+     && partial.window?.enumeratedDepth === 1 && partial.window?.requestedDepth === 2
+     && partial.window?.stoppedAt?.block === 5 && /used gas .* answered with no transaction/.test(partial.window?.stoppedAt?.reason ?? ''));
+  const mutantRun = async (needle, replacement, tag) => {
+    const c = join(dirname(producer), `.capture-chain-${tag}-${process.pid}.mjs`);
+    try {
+      if (src.split(needle).length !== 2) return null;
+      writeFileSync(c, src.replace(needle, replacement));
+      return await capture(c, join(sdir, `out-${tag}`), 2);
+    } finally { rmSync(c, { force: true }); }
+  };
+  const askedDepth = await mutantRun('const enumeratedDepth = stopped ? tip - stopped.block : depth;', 'const enumeratedDepth = depth;', 'askeddepth');
+  bite('mutation: writing the depth ASKED FOR, the stopped window claims enumeratedDepth 2', askedDepth?.window?.enumeratedDepth === 2);
+  const zero = await mutantRun("    + `${depth} blocks enumerated; exit 75`);\n  process.exit(75);", "    + `${depth} blocks enumerated; exit 75`);", 'exitzero');
+  bite('mutation: without the partial-window exit the stopped capture exits 0', zero?.code === 0 && zero?.written === true);
   server.close();
   rmSync(sdir, { recursive: true, force: true });
 }
@@ -2998,8 +3026,11 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
  *  arm spends exactly one more per registered suite (the one that reads that suite's own
  *  count), so the expected total is this base plus the registry's length, and registering
  *  a suite moves neither this figure nor its CI step's comment. Bump this only when an
- *  arm is added or removed here; the registry reads it as this suite's declared count. */
-const BASE_ARMS = 316;
+ *  arm is added or removed here; the registry reads it as this suite's declared count.
+ *  316 → 320: capture-chain's stopped window: the tip itself unanswered writes nothing and
+ *  exits 75 (1); a window stopped below the tip states the depth it reached, the depth asked
+ *  for and where it stopped, and exits 75 (1); two mutants (the asked-for depth, exit 0). */
+const BASE_ARMS = 320;
 expectCount(BASE_ARMS + registeredSuites);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'

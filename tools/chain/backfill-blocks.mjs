@@ -204,8 +204,10 @@ for (let n = from; n <= to; n++) {
   if (known.has(n)) continue;
   const head = await rpc('node_getBlock', [n]);
   // A block is recorded only from answers FOR it (lib/block-answer.mjs). One that cannot be had
-  // STOPS the run there, by name, so the record never holds a block above one it lacks; a later
-  // run resumes at it.
+  // STOPS the run there, by name: this run records nothing at or above it, and a later run resumes
+  // at it. Run at the record's head, that keeps the record below the hole. Run BELOW the record
+  // (a repair of a missed range), the record already holds blocks above it, so the hole stays
+  // between them until a run fills it: the run exits 75 and says so, and its report lists the gap.
   const hp = headerAnswerProblem(n, head);
   if (hp) { stoppedAt = { block: n, why: hp }; break; }
   const mana = String(head.header.totalManaUsed);
@@ -300,6 +302,11 @@ console.log(JSON.stringify({
   stoppedAt,
 }, null, 2));
 if (stoppedAt) {
-  console.error(`backfill-blocks: stopped at block ${stoppedAt.block}: ${stoppedAt.why}; nothing at or above it was recorded`);
+  const above = heights.filter((x) => x > stoppedAt.block);
+  console.error(above.length === 0
+    ? `backfill-blocks: stopped at block ${stoppedAt.block}: ${stoppedAt.why}; nothing at or above it was recorded`
+    : `backfill-blocks: stopped at block ${stoppedAt.block}: ${stoppedAt.why}; this run recorded nothing at or above it, `
+      + `but the record already holds ${above.length} block(s) above it (from ${above[0]}), so it has a hole from block `
+      + `${stoppedAt.block} until a run fills it (see gaps)`);
   process.exitCode = 75;
 }

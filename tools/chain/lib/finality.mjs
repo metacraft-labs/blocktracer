@@ -190,6 +190,10 @@ async function rowReincluded(snap, report, { getBlock, seen, log }) {
 /** What a deferred candidate's row says was observed of it, once its block left the window. */
 export const DEFERRED_OBSERVED_AS = 'it was in the replayable window when this follower saw it, '
   + 'and its block finalized before a tick reached it (the ticks that offered it were bounded)';
+/** The `observedAs` of a late row the backfill writes for a transaction whose earlier row named a
+ *  block a reorg replaced, recorded where its block had already finalized. */
+export const REORGED_OBSERVED_AS = 'this follower had written its row for a block a reorg replaced before that '
+  + 'height was recorded, and the block that lists it had finalized before it could be replayed there';
 
 /**
  * The window candidates a bounded tick did NOT reach (lib/follower-tick.mjs `runBoundedTick`),
@@ -260,8 +264,17 @@ export class DeferredCandidates {
  * the row of one seen too late. `to` is `deferred.ceiling(tip, finalized)`, never above it: the
  * record's head is the follower's progress, and a bounded tick must not move it past a block it
  * did not complete. `getBlock(n, full)` is the node. Mutates `snap`, `seen`, `knownBlocks` and
- * `deferred`. Returns how many blocks it added, the record's head after it, and the gap it
- * stopped at (null when it reached `to`).
+ * `deferred`. Returns how many blocks it added, the record's head after it, the gap it stopped
+ * at (null when it reached `to`), and the rows it dropped (`droppedRows`), moved (`replacedRows`)
+ * or deferred for a replay in their new block (`deferredByReorg`).
+ *
+ * THE ROWS FOLLOW THE BLOCK THAT IS RECORDED. The follower writes a row while its block is still
+ * proposed, before the height is recorded here, and a reorg can replace the block in between. So
+ * a row naming n that n does not list, or lists at another index, is dropped; a transaction n
+ * lists whose row names another height (that no recorded block lists it at) is placed again in
+ * n. While n is above `finalized` such a transaction is deferred and the record stops below n,
+ * so the next poll replays it in its new place; once n has finalized it gets a late row that
+ * says a reorg moved it (`REORGED_OBSERVED_AS`). Without `finalized` every such row is late.
  *
  * THE RECORD HOLDS EVERY BLOCK BELOW ITS HEAD, OR STOPS WITH A NAMED GAP. A block is recorded
  * only from the node's own answers: its header, and, for a block that carries transactions, its
@@ -272,18 +285,27 @@ export class DeferredCandidates {
  * recorded. A node that never answers for a block therefore holds the record below it, by name;
  * it cannot make the block drop out of a record whose head is above it.
  *
- * Moved here from `follow-chain.mjs` unchanged but for `to`, the deferred wording and the gap,
- * so a selftest can drive the bound the record obeys.
+ * Moved here from `follow-chain.mjs`, then given `to`, the deferred wording, the gap and the
+ * rows that follow the recorded block, so a selftest can drive the bound the record obeys.
  */
 export async function recordBlocks(snap, { from, to, getBlock, seen, knownBlocks, deferred,
                                            where = 'follow-chain.mjs backfill',
                                            heartbeat = () => {},
+                                           log = () => {},
+                                           finalized = undefined,
                                            attempts = BLOCK_FETCH_ATTEMPTS,
                                            retryMs = BLOCK_FETCH_RETRY_MS,
                                            sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
                                            now = () => new Date() }) {
   let added = 0;
   let gap = null;
+  const droppedRows = [], replacedRows = [], deferredByReorg = [];
+  // The rows by transaction (kept up to date as this call drops and adds rows), and the heights
+  // the rows named before this call (a row this call adds names a height it has just recorded).
+  const rowOf = new Map(snap.transactions.map((t) => [t.txHash, t]));
+  const rowHeights = new Set(snap.transactions.map((t) => t.blockNumber));
+  // Transactions whose row this call dropped or moved because the recorded block disagreed.
+  const reorged = new Set();
   const fetch = (n, full, head) => fetchBlock(getBlock, n, full, { attempts, retryMs, sleep, head });
   for (let n = from; n <= to; n++) {
     if (knownBlocks.has(n)) continue;
@@ -291,11 +313,72 @@ export async function recordBlocks(snap, { from, to, getBlock, seen, knownBlocks
     if (!got.answer) { gap = noteRecordGap(snap, n, RECORD_GAP_REASONS.header, got, now); break; }
     const head = got.answer;
     const row = blockRow(n, head);
+    let effects = [];
     if (!isEmptyBlock(head)) {
       const body = await fetch(n, true, head);
       if (!body.answer) { gap = noteRecordGap(snap, n, RECORD_GAP_REASONS.body, body, now); break; }
-      const full = body.answer;
-      for (const [i, eff] of full.body.txEffects.entries()) {
+      effects = body.answer.body.txEffects;
+    }
+    // A ROW WRITTEN WHILE THIS HEIGHT WAS ONLY PROPOSED MAY NAME A BLOCK A REORG HAS SINCE REPLACED.
+    // The replay loop writes a row before the height is recorded here; this is the block that is
+    // recorded, so the rows follow it. A row naming n that n does not list is dropped (and its
+    // transaction forgotten, so the block that does list it gives it a row). A transaction n lists
+    // whose row names ANOTHER height is re-placed in n, unless a recorded block lists it there:
+    // that conflict is the finality re-check's (reconcileFinalized). Without this, every re-verify
+    // refuses the record (row-not-in-block, transaction-row-missing) until it is repaired by hand.
+    const indexIn = new Map(effects.map((e, i) => [e.txHash, i]));
+    if (rowHeights.has(n)) {
+      const kept = [];
+      for (const t of snap.transactions) {
+        // A row naming n is kept only when n lists its transaction AT ITS INDEX: a replay at
+        // another position replayed another block's state.
+        const why = t.blockNumber !== n ? null
+          : !indexIn.has(t.txHash) ? 'not-listed'
+          : indexIn.get(t.txHash) !== t.txIndexInBlock ? 'other-index' : null;
+        if (why) {
+          droppedRows.push({ txHash: t.txHash, blockNumber: n, why });
+          log({ event: 'record-row-dropped', tx: t.txHash, block: n, why, outcome: t.outcome,
+                consequence: why === 'not-listed' ? 'the recorded block does not list it; the block that does gives it a row'
+                  : 'the recorded block lists it at another index; it is placed again there' });
+          seen.delete(t.txHash);
+          rowOf.delete(t.txHash);
+          reorged.add(t.txHash);
+          continue;
+        }
+        kept.push(t);
+      }
+      if (kept.length !== snap.transactions.length) snap.transactions = kept;
+    }
+    const listedBy = (m, tx) => knownBlocks.get(m)?.transactions?.includes(tx) === true;
+    for (const eff of effects) {
+      if (seen.has(eff.txHash)) {
+        const at = rowOf.get(eff.txHash);
+        if (at && at.blockNumber !== n && !listedBy(at.blockNumber, eff.txHash)) {
+          snap.transactions = snap.transactions.filter((t) => t !== at);
+          rowOf.delete(eff.txHash);
+          seen.delete(eff.txHash);
+          reorged.add(eff.txHash);
+          replacedRows.push({ txHash: eff.txHash, from: at.blockNumber, to: n });
+          log({ event: 'record-row-replaced', tx: eff.txHash, from: at.blockNumber, block: n, outcome: at.outcome,
+                consequence: 'its row named another height; it is placed again in the recorded block' });
+        }
+      }
+    }
+    // A TRANSACTION A REORG MOVED INTO n WHILE n IS STILL IN THE WINDOW is replayed again there,
+    // never written off as seen too late: it is deferred, and the record stops below n (exactly as
+    // for a candidate a bounded tick left), so the next poll lists it and replays it in its new
+    // place. Only once n has finalized does it get a late row, and that row says what happened.
+    const moved = effects.filter((e) => reorged.has(e.txHash) && !seen.has(e.txHash));
+    if (moved.length && deferred && Number.isInteger(finalized) && n > finalized) {
+      deferred.defer(moved.map((e) => ({ txHash: e.txHash, blockNumber: n })));
+      deferredByReorg.push(...moved.map((e) => ({ txHash: e.txHash, blockNumber: n })));
+      log({ event: 'record-stopped-for-replay', block: n, txs: moved.map((e) => e.txHash),
+            consequence: 'a reorg moved these into this block while it is in the window; the record stops below it '
+              + 'until they are replayed here' });
+      break;
+    }
+    if (effects.length) {
+      for (const [i, eff] of effects.entries()) {
         row.transactions.push(eff.txHash);
         if (!seen.has(eff.txHash)) {
           // Seen too late to replay: it is below the window, at any index of its block.
@@ -311,7 +394,10 @@ export async function recordBlocks(snap, { from, to, getBlock, seen, knownBlocks
           // AN INDEX > 0 ROW USED TO BE `refuseNotFirstInBlock` HERE. That member is retired
           // (L6, `chain-snapshot@4`): the runtime replays any index, so a transaction this
           // follower did not reach is the run not reaching it, whatever its index.
-          snap.transactions.push(lateTxRow(n, i, eff, where, deferred?.rowObservedAs(eff.txHash)));
+          const late = lateTxRow(n, i, eff, where,
+            deferred?.rowObservedAs(eff.txHash) ?? (reorged.has(eff.txHash) ? REORGED_OBSERVED_AS : undefined));
+          snap.transactions.push(late);
+          rowOf.set(eff.txHash, late);
           seen.add(eff.txHash);
         }
       }
@@ -324,7 +410,7 @@ export async function recordBlocks(snap, { from, to, getBlock, seen, knownBlocks
   if (!gap && snap.recordGap && knownBlocks.has(snap.recordGap.block)) delete snap.recordGap;
   const head = snap.blocks.reduce((m, b) => Math.max(m, b.number), -Infinity);
   deferred?.prune(seen, head);
-  return { added, head: head === -Infinity ? null : head, gap };
+  return { added, head: head === -Infinity ? null : head, gap, droppedRows, replacedRows, deferredByReorg };
 }
 
 /** How many times the backfill asks the node for one block's header, or its transaction list,

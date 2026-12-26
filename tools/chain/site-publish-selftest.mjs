@@ -948,6 +948,43 @@ test('the block backfill never records a block that used gas with no transaction
      && !nums.includes(4) && !nums.includes(5) && !nums.includes(6) && nums.includes(3));
 }
 
+test('the block backfill BELOW the record: a stop leaves the blocks the record held above it, and says so');
+{
+  // A record of 1..6 with 4 and 5 missing (the repair this tool exists for), then backfill-blocks over
+  // 4..5 with block 4's list answered empty: 6 was already held, so the hole stays below it.
+  const seed = join(tmp, 'blocks-seed-below');
+  await new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(here, 'backfill-history.mjs'), '--url', `${base}/rpc`,
+      '--store-base', `${base}/store`, '--out', seed, '--from', '1', '--to', '6', '--chain', 'aztec-testnet'],
+    { stdio: 'ignore' });
+    p.on('close', resolve);
+  });
+  const s = JSON.parse(readFileSync(join(seed, 'snapshot.json'), 'utf8'));
+  s.blocks = s.blocks.filter((b) => b.number !== 4 && b.number !== 5);
+  s.transactions = s.transactions.filter((t) => t.blockNumber !== 4 && t.blockNumber !== 5);
+  const dir = join(tmp, 'blocks-repair-below');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'snapshot.json'), JSON.stringify(s));
+  emptyListFor.add(4);
+  const r = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(here, 'backfill-blocks.mjs'), '--snapshot', dir, '--from', '4', '--to', '5',
+      '--url', `${base}/rpc`, '--checkpoint', '1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '', stdout = '';
+    p.stderr.on('data', (c) => { stderr += c; });
+    p.stdout.on('data', (c) => { stdout += c; });
+    p.on('close', (status) => resolve({ status, stderr, stdout }));
+  });
+  emptyListFor.clear();
+  const nums = JSON.parse(readFileSync(join(dir, 'snapshot.json'), 'utf8')).blocks.map((b) => b.number);
+  let rep = {};
+  try { rep = JSON.parse(r.stdout); } catch { /* reported below */ }
+  ck(`below the record, stopped at block 4: exit 75, block 6 still held above the hole, the run SAYS the record holds it and lists the gap (exit ${r.status})`,
+     r.status === 75 && nums.includes(6) && !nums.includes(4) && !nums.includes(5)
+     && /the record already holds 1 block\(s\) above it \(from 6\), so it has a hole from block 4/.test(r.stderr)
+     && !/nothing at or above it was recorded/.test(r.stderr)
+     && rep.contiguous === false && JSON.stringify(rep.gaps) === JSON.stringify([[3, 6]]));
+}
+
 test('⑤ a reorged follower block is replaced by a canonical re-fetch, never by an edit');
 {
   // The follower recorded block 12 above finality; a reorg replaced it, so its block 13
@@ -1189,7 +1226,9 @@ rmSync(tmp, { recursive: true, force: true });
 // +13 for the SEC-930 tick's incremental re-verify (8 behaviour arms, 5 source mutants).
 // +4 for a block recorded only from answers for it: 2 behaviour arms (the history backfill and the
 // block backfill each refuse an empty transaction list for a block that used gas), 2 source mutants.
-const BASE_ARMS = 194;
+// +1 for the block backfill run BELOW the record: a stop leaves the blocks held above it, and the
+// run says so instead of claiming nothing above it was recorded.
+const BASE_ARMS = 195;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

@@ -714,6 +714,26 @@ test('an answer is recorded as block n only when it is FOR block n and consisten
   ck('a list entry without a txHash is refused for that reason', /without a txHash/.test(ba.transactionsAnswerProblem(7, hd(7), { ...fl(7, []), body: { txEffects: [{}] } }) ?? ''));
 }
 
+test('a transaction list too short, but not empty, is refused: its fees do not sum to the header\'s totalFees');
+{
+  // The header states totalFees (as the node's block header does), the sum of its transactions' fees.
+  const fd = (n, total) => ({ ...hd(n), header: { ...hd(n).header, totalFees: total } });
+  const fx = (n, fees, head) => ({ ...head, body: { txEffects: fees.map((f, i) => ({ txHash: h(`F${i}`), transactionFee: f })) } });
+  const head = fd(7, '0x6');
+  ck('CONTROL: the whole list (fees 1, 2 and 3) summing to totalFees 6 is accepted, and a header without totalFees is checked as before',
+     ba.transactionsAnswerProblem(7, head, fx(7, ['0x1', '0x2', '0x3'], head)) === null
+     && ba.transactionsAnswerProblem(7, hd(7), fl(7, [h('T')])) === null);
+  ck('a list one transaction short (2 of 3, fees 1 and 2) is refused for that reason',
+     /a transaction list of 2 whose fees sum to 3, not the header's totalFees 6: a transaction is missing or extra/
+       .test(ba.transactionsAnswerProblem(7, head, fx(7, ['0x1', '0x2'], head)) ?? ''));
+  ck('an entry with no readable fee, under a header that states totalFees, is refused for that reason',
+     /without a readable transactionFee/.test(ba.transactionsAnswerProblem(7, head, fx(7, ['0x1', undefined, '0x3'], head)) ?? '')
+     && /totalFees 0xz is not a number/.test(ba.transactionsAnswerProblem(7, fd(7, '0xz'), fx(7, ['0x1'], fd(7, '0xz'))) ?? ''));
+  const short = await mutantOf('block-answer.mjs', '    if (sum !== total) {', '    if (false) {',
+    async (m) => m.transactionsAnswerProblem(7, head, fx(7, ['0x1', '0x2'], head)));
+  ck('mutation: without the sum check the short list is accepted (so the arms above bite)', short === null);
+}
+
 test('the follower\'s backfill never records a gas-using block empty, nor another block\'s answer');
 {
   const emptyList = await gapRun({ lib: libs, before: (nd) => {
@@ -930,6 +950,31 @@ test('the history below the start is marked complete only over REVIEWED seals th
      && rsLib.continuityFrom(s.recordStart) === 1 && rsLib.recordStartProblems(s.recordStart).length === 0);
 }
 
+test('a history that holds the start block too must hold the SAME block as the record');
+{
+  const canon = chain(1, 105, 'c');
+  const G = canon.get(1).header.lastArchive.root;
+  const S = '9'.repeat(64);
+  const hist100 = (hash100) => ({ name: 'h-1-100', sealSha256: S, expectedSha256: S,
+    snap: { blocks: recordOf(new Map([...canon].filter(([n]) => n <= 100)))
+      .map((b) => (b.number === 100 && hash100 ? { ...b, hash: hash100 } : b)) } });
+  const mk = () => { const s = { blocks: recordOf(new Map([...canon].filter(([n]) => n >= 100))), transactions: [] };
+                     rsLib.initialiseRecordStart(s, 100, { now: T0RS }); return s; };
+  ck('a history whose block 100 (the start) has another hash than the record\'s, all links intact: refused for that reason, naming it',
+     refusedRS(() => rsLib.markHistoryComplete(mk(), [hist100(h('other100'))], { now: T0RS, genesisArchiveRoot: G }),
+               /history h-1-100 disagrees with the record about the start block 100/));
+  const ok100 = mk();
+  rsLib.markHistoryComplete(ok100, [hist100(null)], { now: T0RS, genesisArchiveRoot: G });
+  ck('CONTROL: a history holding the same block 100 as the record is accepted: complete', ok100.recordStart.history === 'complete');
+  const kept = await mutantOf('record-start.mjs', '  if (theirs && !same(theirs, start)) {', '  if (false) {', async (m) => {
+    const s = { blocks: recordOf(new Map([...canon].filter(([n]) => n >= 100))), transactions: [] };
+    m.initialiseRecordStart(s, 100, { now: T0RS });
+    try { m.markHistoryComplete(s, [hist100(h('other100'))], { now: T0RS, genesisArchiveRoot: G }); return s.recordStart.history; }
+    catch { return 'refused'; }
+  });
+  ck('mutation: without the comparison the disagreeing history marks the record complete (so the arms above bite)', kept === 'complete');
+}
+
 test('mutation: the recorded start\'s guards, each removed, turn an arm red');
 {
   const reinit = await mutantOf('record-start.mjs', '  if (snap.recordStart !== undefined) {\n    throw new RecordStartRefused(`the record already states',
@@ -1033,6 +1078,203 @@ test('follow-chain.mjs sets the start only by --initialise-record-start, refuses
      && (code.match(/keptStart = keptRecordStart\(snap\);/g) ?? []).length === 2);
 }
 
+// ── --initialise-record-start IS SINGLE USE ─────────────────────────────────────────────────────
+// Left in the unit after its first run, the flag was a no-op only until the record was wiped:
+// then it started a new record from N by itself. A run that still carries it once the record
+// states a start is refused, whatever N it names, so the operator removes it after its first use.
+test('--initialise-record-start is single use: a run that still carries it once the start is set is refused');
+{
+  const set = () => { const s = rsRecord(100, 105); rsLib.initialiseRecordStart(s, 100, { now: T0RS }); return s; };
+  ck('the flag naming the SAME block as the set start (what used to be a no-op) is refused: single use, remove it',
+     refusedRS(() => rsLib.assertInitialiseFlagSpent(set(), '100'), /is single use, and this record's start was set already \(block 100\): remove the flag from the unit/));
+  ck('the flag naming another block is refused for the same reason',
+     refusedRS(() => rsLib.assertInitialiseFlagSpent(set(), '97'), /is single use, .*remove the flag from the unit/));
+  ck('CONTROL: no flag on a record with a start passes, and the flag on a record with no start passes (it is the initialisation)',
+     !refusedRS(() => rsLib.assertInitialiseFlagSpent(set(), undefined), /./)
+     && !refusedRS(() => rsLib.assertInitialiseFlagSpent(rsRecord(100, 105), '100'), /./));
+  const left = await mutantOf('record-start.mjs', '  if (initArg === undefined || snap.recordStart === undefined) return;',
+    '  return;', async (m) => { try { m.assertInitialiseFlagSpent(set(), '100'); return true; } catch { return false; } });
+  ck('mutation: without the check a left-over flag on a set record passes (so the arms above bite)', left === true);
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  ck('follow-chain.mjs refuses the left-over flag right after requireRecordStart, with its own exit 78, and the old no-op comparison is gone',
+     /requireRecordStart\(snap\);\s*try \{ assertInitialiseFlagSpent\(snap, initArg\); \} catch \(e\) \{ console\.error\(`follow-chain: \$\{e\.message\}`\); process\.exit\(78\); \}/.test(code)
+     && !/it is set once`\)/.test(code));
+}
+
+// ── THE LOWERING'S REASON IS PUBLISHED, SO IT IS REDACTED ──────────────────────────────────────
+test('--record-start-reason is stored redacted: no host, address or URL, and none cut in half');
+{
+  const lowerWith = (reason, lib = rsLib) => {
+    const s = rsRecord(100, 105); lib.initialiseRecordStart(s, 100, { now: T0RS });
+    s.blocks.push(...recordOf(chain(98, 99, 'c')));
+    return lib.lowerRecordStart(s, 98, { reason, now: T0RS }).reason;
+  };
+  const named = lowerWith('imported 98..99 from node-07.example.org:8545, 10.9.8.7:8080 and https://rpc.example.net/v1');
+  ck(`a reason naming a host:port, an address and a URL is stored with none of them (stored: ${named})`,
+     !/node-07|example|10\.9\.8\.7|rpc\./.test(named) && /<host>/.test(named) && /<url>/.test(named) && /^imported 98\.\.99 from /.test(named));
+  const straddle = lowerWith(`${'a'.repeat(190)} node-07.example.org:8545 was the source`);
+  ck('a host that straddles the 200-character cut is redacted before the cut, not left half there',
+     !/node-0|node-07\.ex/.test(straddle) && straddle.length <= 200);
+  ck('CONTROL: a plain reason is stored as given', lowerWith('imported 98..99 from the sealed history') === 'imported 98..99 from the sealed history');
+  const raw = await mutantOf('record-start.mjs', 'reason: redactedReason(reason.trim()) };', 'reason: plain(reason.trim()) };',
+    async (m) => lowerWith('imported 98..99 from node-07.example.org:8545', m));
+  ck('mutation: without the redaction the stored reason names the node (so the arms above bite)', /node-07\.example\.org/.test(raw ?? ''));
+}
+
+// ── A ROW SAVED FOR A PROPOSED BLOCK THAT A REORG REPLACED BEFORE ITS HEIGHT WAS RECORDED ──────
+// The follower writes a transaction's row while the block is still PROPOSED (follow-chain.mjs,
+// the replay loop), and records that height later in the tick (`recordBlocks`). If a reorg
+// replaces the block in between, the backfill records the NEW block. Unless it drops the rows
+// naming that height that the new block does not list, and re-places a transaction whose row
+// names another height, every re-verify then refuses the record (row-not-in-block,
+// transaction-row-missing) and the site stops publishing until somebody repairs it by hand.
+// The arms run the backfill as the follower does and then the very check re-verify applies
+// (site-publish.mjs `assertBlockContinuity`) over the record.
+const { assertBlockContinuity } = await import('./site-publish.mjs');
+/** Blocks 100..104 recorded (no transactions). Rows the follower wrote while 105..107 were
+ *  PROPOSED: K (index 0) and P (index 1) of the old 105, R of the old 106, U of the old 107. The
+ *  canonical 105 lists K, Q and R (R moved down from 106; P left; Q is new), 106 lists P, 107 U. */
+function staleRowCase({ rLowRecorded = false } = {}) {
+  const canon = chain(100, 107, 'c');
+  withTxs(canon, 105, [h('K'), h('Q'), h('R')]);
+  withTxs(canon, 106, [h('P')]);
+  withTxs(canon, 107, [h('U')]);
+  if (rLowRecorded) withTxs(canon, 104, [h('R')]);
+  // Recorded as the backfill records them (`blockRow`, with totalManaUsed), so the continuity
+  // check reads them as it reads the follower's own record.
+  const recorded = (n) => ({ ...libs.blockRow(n, canon.get(n)), transactions: [...canon.get(n).txs] });
+  const snap = { blocks: [100, 101, 102, 103, 104].map(recorded),
+                 transactions: [traced(h('K'), 105, 0), traced(h('P'), 105, 1), traced(h('U'), 107, 0),
+                                ...(rLowRecorded ? [traced(h('R'), 104, 0)] : [traced(h('R'), 106, 0)])] };
+  const knownBlocks = new Map(snap.blocks.map((b) => [b.number, b]));
+  const seen = new Set(snap.transactions.map((t) => t.txHash));
+  return { nd: node(canon), snap, knownBlocks, seen };
+}
+async function staleRowRun(lib, opts) {
+  const c = staleRowCase(opts);
+  const logged = [];
+  // No `finalized`: every moved row is placed late. The window case has its own arms below.
+  const rec = (from, to) => lib.recordBlocks(c.snap, { from, to, getBlock: c.nd.getBlock, seen: c.seen,
+    knownBlocks: c.knownBlocks, deferred: new lib.DeferredCandidates(), log: (e) => logged.push(e) });
+  const t1 = await rec(105, 105);
+  const upTo = (top) => ({ blocks: c.snap.blocks.filter((b) => b.number <= top),
+                           transactions: c.snap.transactions.filter((t) => t.blockNumber <= top) });
+  const why = (top) => { try { assertBlockContinuity(upTo(top), 100); return 'holds'; } catch (e) { return e?.reason ?? String(e); } };
+  const after105 = why(105);
+  const rows1 = new Map([h('K'), h('P'), h('Q'), h('R'), h('U')].map((t) => [t, rowsOf(c.snap, t)]));
+  const seenP1 = c.seen.has(h('P'));
+  const t2 = await rec(106, 107);
+  return { c, t1, t2, logged, after105, after107: why(107), rows1, seenP1 };
+}
+
+test('a row saved for block 105, then a different 105 recorded: the record still passes re-verify\'s check');
+{
+  const r = await staleRowRun(libs);
+  const [K, P, Q, R, U] = [h('K'), h('P'), h('Q'), h('R'), h('U')];
+  ck('the row for P, which the recorded 105 does not list, is dropped, and P may be placed again',
+     r.rows1.get(P).length === 0 && r.seenP1 === false);
+  ck('R, whose row named 106, has exactly one row, in 105 at its index there, placed late with a reason that says a reorg moved it',
+     r.rows1.get(R).length === 1 && r.rows1.get(R)[0].blockNumber === 105 && r.rows1.get(R)[0].txIndexInBlock === 2
+     && r.rows1.get(R)[0].outcome !== 'replayed' && r.rows1.get(R)[0].reason.includes(libs.REORGED_OBSERVED_AS)
+     && !r.rows1.get(R)[0].reason.includes('already below the replayable window'));
+  ck('CONTROL: K, listed by the recorded 105 at the index of its row, keeps its replayed row; Q gets a row in 105',
+     r.rows1.get(K).length === 1 && r.rows1.get(K)[0].outcome === 'replayed' && r.rows1.get(K)[0].container === `ct/${K}.ct`
+     && r.rows1.get(Q).length === 1 && r.rows1.get(Q)[0].blockNumber === 105);
+  ck('CONTROL: the row for U, at the still unrecorded 107, is not touched by recording 105',
+     r.rows1.get(U).length === 1 && r.rows1.get(U)[0].blockNumber === 107 && r.rows1.get(U)[0].outcome === 'replayed');
+  ck(`the record 100..105 passes the continuity check re-verify applies (it says: ${r.after105})`, r.after105 === 'holds');
+  ck('the backfill reports and logs what it dropped and re-placed, by transaction and height',
+     JSON.stringify(r.t1.droppedRows) === JSON.stringify([{ txHash: P, blockNumber: 105, why: 'not-listed' }])
+     && JSON.stringify(r.t1.replacedRows) === JSON.stringify([{ txHash: R, from: 106, to: 105 }])
+     && r.logged.some((e) => e.event === 'record-row-dropped' && e.tx === P && e.block === 105)
+     && r.logged.some((e) => e.event === 'record-row-replaced' && e.tx === R && e.from === 106 && e.block === 105));
+  ck(`P, recorded later in 106, gets its row there, and U keeps its own; 100..107 passes the check (it says: ${r.after107})`,
+     rowsOf(r.c.snap, P).length === 1 && rowsOf(r.c.snap, P)[0].blockNumber === 106
+     && rowsOf(r.c.snap, U).length === 1 && rowsOf(r.c.snap, U)[0].outcome === 'replayed' && r.after107 === 'holds');
+}
+
+test('CONTROL: a row at another height that a RECORDED block lists is left to the finality re-check');
+{
+  const r = await staleRowRun(libs, { rLowRecorded: true });
+  const R = h('R');
+  ck('R\'s row stays in the recorded 104 that lists it; the backfill writes no second row and moves nothing',
+     r.rows1.get(R).length === 1 && r.rows1.get(R)[0].blockNumber === 104 && r.rows1.get(R)[0].outcome === 'replayed'
+     && (r.t1.replacedRows ?? []).length === 0);
+}
+
+test('mutation: without the drop, or without the re-place, re-verify refuses the record');
+{
+  const noDrop = await mutantOf('finality.mjs', '        if (why) {\n          droppedRows.push(',
+    '        if (false) {\n          droppedRows.push(', (m) => staleRowRun(m));
+  ck('without the drop the record 100..105 is refused for row-not-in-block (so the arms above bite)',
+     noDrop?.after105 === 'row-not-in-block');
+  const noMove = await mutantOf('finality.mjs', 'if (at && at.blockNumber !== n && !listedBy(at.blockNumber, eff.txHash)) {',
+    'if (false) {', (m) => staleRowRun(m));
+  ck('without the re-place the record 100..105 is refused for transaction-row-missing (so the arms above bite)',
+     noMove?.after105 === 'transaction-row-missing');
+}
+
+test('a transaction a reorg moved into a block still IN THE WINDOW is replayed there, never written off');
+{
+  // The same case with finalized 100: 105 is in the window. R (moved down from 106) must not get a
+  // late row; it is deferred, the record stops below 105, and the next poll replays it in 105.
+  const run = async (lib) => {
+    const c = staleRowCase();
+    const deferred = new lib.DeferredCandidates();
+    const rec = (from, to) => lib.recordBlocks(c.snap, { from, to, getBlock: c.nd.getBlock, seen: c.seen,
+      knownBlocks: c.knownBlocks, deferred, finalized: 100 });
+    const t1 = await rec(105, 107);
+    const head1 = Math.max(...c.snap.blocks.map((b) => b.number));
+    const r1 = rowsOf(c.snap, h('R'));
+    const cont = (top) => { try { assertBlockContinuity({ blocks: c.snap.blocks.filter((b) => b.number <= top),
+      transactions: c.snap.transactions.filter((t) => t.blockNumber <= top) }, 100); return 'holds'; } catch (e) { return e?.reason ?? String(e); } };
+    const after1 = cont(head1);
+    // THE NEXT POLL, as follow-chain makes it: the window lists R in 105 (it is not seen), the tick
+    // replays it there, and the backfill then records 105 from the ceiling the deferral held down.
+    const listedAgain = lib.windowCandidates(105, await c.nd.getBlock(105, true), c.seen).map((x) => x.txHash);
+    c.snap.transactions.push(traced(h('R'), 105, 2)); c.seen.add(h('R')); deferred.reached([{ txHash: h('R') }]);
+    const t2 = await rec(head1 + 1, deferred.ceiling(107, 100));
+    return { t1, head1, r1, after1, deferred, listedAgain, t2, c, after2: cont(105) };
+  };
+  const r = await run(libs);
+  const R = h('R');
+  ck(`with 105 in the window the record stops below it (head ${r.head1}), R gets no late row and is deferred at 105, and 100..104 passes the check (${r.after1})`,
+     r.head1 === 104 && r.r1.length === 0 && JSON.stringify(r.t1.deferredByReorg) === JSON.stringify([{ txHash: R, blockNumber: 105 }])
+     && r.after1 === 'holds');
+  ck('the next poll lists R in 105 again, and once it is replayed there 105 is recorded with R\'s REPLAYED row; 100..105 passes the check',
+     r.listedAgain.includes(R) && rowsOf(r.c.snap, R).length === 1 && rowsOf(r.c.snap, R)[0].outcome === 'replayed'
+     && rowsOf(r.c.snap, R)[0].blockNumber === 105 && r.c.knownBlocks.has(105) && r.after2 === 'holds');
+  const noDefer = await mutantOf('finality.mjs', 'if (moved.length && deferred && Number.isInteger(finalized) && n > finalized) {',
+    'if (false) {', (m) => run(m));
+  ck('mutation: without the deferral R is written off with a late row while 105 is in the window (so the arms above bite)',
+     noDefer?.head1 === 107 && noDefer?.r1.length === 1 && noDefer?.r1[0].outcome !== 'replayed');
+}
+
+test('a row kept for block n must be AT ITS INDEX in the recorded n');
+{
+  // K's row was written at index 0 of the old 105; the recorded 105 lists Q first, then K.
+  const canon = chain(100, 105, 'c');
+  withTxs(canon, 105, [h('Q'), h('K')]);
+  const recorded = (n) => ({ ...libs.blockRow(n, canon.get(n)), transactions: [...canon.get(n).txs] });
+  const snap = { blocks: [100, 101, 102, 103, 104].map(recorded), transactions: [traced(h('K'), 105, 0)] };
+  const seen = new Set([h('K')]);
+  const t = await libs.recordBlocks(snap, { from: 105, to: 105, getBlock: node(canon).getBlock, seen,
+    knownBlocks: new Map(snap.blocks.map((b) => [b.number, b])), deferred: new libs.DeferredCandidates() });
+  const k = rowsOf(snap, h('K'));
+  ck('K\'s replayed row at index 0 is dropped as other-index, and K is placed again at index 1',
+     JSON.stringify(t.droppedRows) === JSON.stringify([{ txHash: h('K'), blockNumber: 105, why: 'other-index' }])
+     && k.length === 1 && k[0].txIndexInBlock === 1 && k[0].outcome !== 'replayed');
+}
+
+test('follow-chain.mjs passes its log and the finalized tip to the backfill');
+{
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  ck('the follower\'s recordBlocks call passes `log` and `finalized`, so a moved row is logged and replayed while in the window',
+     /recordBlocks\(snap, \{\s*from, to: recordTo,[\s\S]{0,200}?\n\s*seen, knownBlocks, deferred, heartbeat, log, finalized,\s*\}\)/.test(code));
+}
+
 // 23 → 24 (L6): the backfilled canonical rows carry no retired `not-first-in-block`.
 // 24 → 46: the bounded tick (lib/follower-tick.mjs) — the flags, a burst in fake time (re-poll,
 // block boundary, the new tip seen first, order kept), progress held below a block a tick
@@ -1058,7 +1300,22 @@ test('follow-chain.mjs sets the start only by --initialise-record-start, refuses
 // 116 → 129: a node's own error text is stored with no host, address or URL in it (the two
 // reasons, an address across the length cut and across the redaction's input cap, a host with a
 // non-ASCII letter, the stored gap end to end, a reason that is never empty) and six source mutants.
-const EXPECTED = 129;
+// 129 → 140: a row saved for block 105, then a different 105 recorded (the stale row dropped, a
+// moved transaction re-placed, the replayed and the pending rows kept, the record passing
+// re-verify's continuity check, what was done reported and logged, the dropped one placed when
+// its block comes), a row a recorded block lists left to the finality re-check, two source
+// mutants (without the drop, without the re-place) and follow-chain's log wiring by source.
+// 140 → 149: --initialise-record-start is single use (the same block and another refused for
+// that reason, two controls in one arm, a mutant, follow-chain's wiring by source), and the
+// lowering's reason stored redacted (a host:port, an address and a URL; a host across the cut;
+// a plain reason kept; a mutant).
+// 149 → 156: a transaction list too short but not empty is refused by the header's totalFees
+// (a control, the short list, an entry with no fee and a bad total, a mutant), and a history's
+// own copy of the start block must be the record's (refused naming it, a control, a mutant).
+// 156 → 160: a transaction a reorg moved into a block still in the window is deferred and the
+// record stops below it, then it is replayed there (two arms, a mutant); a row kept for n must
+// be at its index in n (one arm). The late row of a moved transaction now says a reorg moved it.
+const EXPECTED = 160;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
   console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`);

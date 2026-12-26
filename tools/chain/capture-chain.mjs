@@ -49,7 +49,13 @@
 //   --ct-writer <p>   aztec_ct_writer.wasm (or $CT_WRITER_WASM_PATH)
 //   --node <path>     a Node >= 24 binary; needs --experimental-wasm-exnref support
 //   --depth N         how many blocks below the tip to enumerate for the visible-but-pruned
-//                     population (default 220)
+//                     population (default 220). A block the node does not answer for ends the
+//                     window above it: the snapshot then states the depth it reached
+//                     (`window.enumeratedDepth`), the depth asked for (`window.requestedDepth`) and
+//                     where and why it stopped (`window.stoppedAt`), and the run exits 75. When the
+//                     TIP itself is not answered nothing is captured, nothing is written, and it
+//                     exits 75 as well: a snapshot.json an EARLIER run left in --out is then not
+//                     this run's, so read the exit code, never the file's presence.
 //   --max N           cap on transactions to REPLAY (default 6)
 //
 // EVERY VALUE IN THE SNAPSHOT IS MEASURED. Nothing here synthesises a hash, a gas figure or a step
@@ -199,12 +205,14 @@ console.error(`capture-chain: tip=${tip} finalized=${finalized} proven=${proven}
 // read every block as empty.
 const blocks = [];
 const rows = [];
+// WHERE THE WINDOW STOPPED, when a block could not be had: the snapshot says so, and the run exits 75.
+let stopped = null;
 for (let n = tip; n > tip - depth; n--) {
   const head = await rpc('node_getBlock', [n]);
   // A block is recorded only from answers FOR it (lib/block-answer.mjs): one that cannot be had
   // ends the capture's window there, newest first, so nothing below it is recorded around a hole.
   const hp = headerAnswerProblem(n, head);
-  if (hp) { console.error(`capture-chain: block ${n}: ${hp}; the window stops above it`); break; }
+  if (hp) { stopped = { block: n, reason: hp }; console.error(`capture-chain: block ${n}: ${hp}; the window stops above it`); break; }
   const mana = String(head.header.totalManaUsed);
   const empty = /^0x0*$/.test(mana);
   const blockRow = {
@@ -221,7 +229,7 @@ for (let n = tip; n > tip - depth; n--) {
   if (!empty) {
     const full = await rpc('node_getBlock', [n, { includeTransactions: true }]);
     const tp = transactionsAnswerProblem(n, head, full);
-    if (tp) { console.error(`capture-chain: block ${n}: ${tp}; the window stops above it`); break; }
+    if (tp) { stopped = { block: n, reason: tp }; console.error(`capture-chain: block ${n}: ${tp}; the window stops above it`); break; }
     for (const [i, eff] of full.body.txEffects.entries()) {
       // The two calls are asked separately and BOTH answers are kept, because their disagreement is
       // the finding: `getTxByHash` reads the mempool, which is emptied at finalization, while
@@ -253,6 +261,15 @@ for (let n = tip; n > tip - depth; n--) {
   blocks.push(blockRow);
 }
 console.error(`capture-chain: ${blocks.length} blocks, ${blocks.filter(b => b.transactions.length).length} with transactions, ${rows.length} transactions`);
+// THE TIP ITSELF NOT ANSWERED: nothing was captured, so nothing is written (a snapshot with no
+// block would read as an empty chain), and the run says so and exits 75, never 0.
+if (stopped && blocks.length === 0) {
+  console.error(`capture-chain: the tip block ${tip} itself could not be had (${stopped.reason}); nothing was captured `
+    + 'and no snapshot is written');
+  process.exit(75);
+}
+// The depth the window REACHED: from the tip down to the block above the one that stopped it.
+const enumeratedDepth = stopped ? tip - stopped.block : depth;
 
 // ---- replay ------------------------------------------------------------------------------------
 // A transaction is a replay candidate when the node still serves its body, AT ANY INDEX OF ITS
@@ -578,7 +595,10 @@ const snapshot = {
     replayableFrom: finalized + 1,
     replayableTo: tip,
     blocks: Math.max(0, tip - finalized),
-    enumeratedDepth: depth,
+    // What was REACHED, never what was asked for: a window a block stopped is that much shallower.
+    enumeratedDepth,
+    requestedDepth: depth,
+    ...(stopped ? { stoppedAt: { block: stopped.block, reason: stopped.reason } } : {}),
   },
   counts: {
     blocks: blocks.length,
@@ -607,3 +627,10 @@ console.error(`capture-chain: wrote ${join(outDir, 'snapshot.json')}`);
 console.error(`capture-chain: ${snapshot.counts.replayed} reproduced, ${snapshot.counts.divergent} divergent `
   + `(both carry containers), ${snapshot.counts.refused} refused, ${snapshot.counts.pruned} visible but pruned, `
   + `${snapshot.counts.transactions} transactions total`);
+// A WINDOW THAT STOPPED EARLY is a partial capture: written, and saying so (window.stoppedAt), but
+// never reported as a complete one by the exit code.
+if (stopped) {
+  console.error(`capture-chain: the window stopped at block ${stopped.block} (${stopped.reason}): ${enumeratedDepth} of `
+    + `${depth} blocks enumerated; exit 75`);
+  process.exit(75);
+}

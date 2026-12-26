@@ -12,7 +12,10 @@
 //   * the transaction answer has the same block number and the SAME hash as the header answer;
 //   * its `body.txEffects` is a list, each entry naming a txHash;
 //   * a header that used gas (`totalManaUsed` non-zero) has at least one transaction: an empty
-//     list for a non-empty block is a failed read, never an empty block.
+//     list for a non-empty block is a failed read, never an empty block;
+//   * when the header states `totalFees`, the entries' `transactionFee`s sum to it exactly: a list
+//     that is too short (or too long) but not empty is a failed read too. A header without
+//     `totalFees` is not checked this way.
 //
 // Each function returns null when the answer may be recorded, or a sentence naming what is wrong.
 
@@ -68,5 +71,31 @@ export function transactionsAnswerProblem(n, head, full) {
   if (!usedNoGas(head) && effects.length === 0) {
     return `a block that used gas (totalManaUsed ${plain(head.header.totalManaUsed)}) answered with no transaction`;
   }
+  // TOO SHORT, BUT NOT EMPTY. The header states the block's totalFees, the sum of its
+  // transactions' fees, so a list that misses a transaction (or carries one too many) does not
+  // sum to it. Checked whenever the header states totalFees; then an entry that states no
+  // readable fee leaves the list uncheckable, and it is refused for that.
+  const stated = head.header.totalFees;
+  if (stated !== undefined && stated !== null) {
+    const total = bigOf(stated);
+    if (total === null) return `a header whose totalFees ${plain(stated)} is not a number`;
+    let sum = 0n;
+    for (const e of effects) {
+      const f = bigOf(e.transactionFee);
+      if (f === null) return 'a transaction list entry without a readable transactionFee, so the list cannot be checked against the header\'s totalFees';
+      sum += f;
+    }
+    if (sum !== total) {
+      return `a transaction list of ${effects.length} whose fees sum to ${sum}, not the header's totalFees ${total}: a transaction is missing or extra`;
+    }
+  }
   return null;
+}
+
+/** A fee as a BigInt (hex or decimal, never negative), or null when it is not one. */
+function bigOf(x) {
+  if (typeof x !== 'string' && typeof x !== 'number' && typeof x !== 'bigint') return null;
+  const s = String(x).trim();
+  if (!/^(0x[0-9a-fA-F]+|[0-9]+)$/.test(s)) return null;
+  return BigInt(s);
 }

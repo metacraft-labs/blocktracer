@@ -16,7 +16,9 @@
 //
 // The rules:
 //   * Set once, by the explicit, logged `--initialise-record-start N`, never by itself: a record
-//     that lost the field, or was wiped, makes the follower stop and report. Nothing changes it
+//     that lost the field, or was wiped, makes the follower stop and report. The flag is single
+//     use: once the record states a start, a run that still carries it is refused
+//     (`assertInitialiseFlagSpent`), so it cannot be left in a unit to restart a wiped record. Nothing changes it
 //     silently: the follower refuses to save a record whose
 //     `recordStart` differs from the one it loaded or set, except through the two explicit,
 //     logged operations below.
@@ -28,6 +30,8 @@
 //   * `history: 'uncovered'` is what a reader (the site, the re-verify's record) uses to say that
 //     blocks below `block` are not covered yet, so their absence is never read as completeness.
 
+import { redactNodeRefs } from './redact-node-refs.mjs';
+
 /** The first block of an Aztec chain generation: a history covers heights from here (§6.2 ⑤). */
 export const GENESIS_BLOCK = 1;
 
@@ -38,6 +42,22 @@ export class RecordStartRefused extends Error {
 const isBlock = (n) => Number.isSafeInteger(n) && n >= GENESIS_BLOCK;
 const isIso = (x) => typeof x === 'string' && Number.isFinite(Date.parse(x));
 const plain = (s, max = 200) => String(s).replace(/[^\x20-\x7e]/g, '?').slice(0, max);
+
+// THE LOWERING'S REASON IS PUBLISHED. It is stored in `recordStart.lowered`, which the site
+// copies from the follower's record with the snapshot, and an operator's words can name a node
+// (a host, an address, a URL). So it is redacted (lib/redact-node-refs.mjs, Chain-Data-Ingestion
+// §4.9) as a node's own error text is (lib/block-answer.mjs): a character outside printable ASCII
+// becomes `-`, a host-label character, first; at most REASON_REDACT_CAP characters are redacted,
+// cut at a token; and only then is it cut to 200, so a cut cannot leave half a host behind.
+const REASON_REDACT_CAP = 2000;
+function redactedReason(s) {
+  let t = String(s).replace(/[^\x20-\x7e]/g, '-');
+  if (t.length > REASON_REDACT_CAP) {
+    const atToken = t.slice(0, REASON_REDACT_CAP).replace(/\S*$/, '');
+    t = atToken.trim() ? atToken : t.slice(0, REASON_REDACT_CAP);
+  }
+  return redactNodeRefs(t).slice(0, 200).trim();
+}
 
 /** The problems with a `recordStart` value, or [] when it is well formed. */
 export function recordStartProblems(rs) {
@@ -94,6 +114,20 @@ export function requireRecordStart(snap) {
   return snap.recordStart;
 }
 
+/**
+ * `--initialise-record-start` IS SINGLE USE. Once the record states a start, a run that still
+ * carries the flag is refused, whatever N it names: the operator removes the flag after its first
+ * use. Left in the unit it would be harmless only until the record is wiped; then it would start
+ * a NEW record from N by itself, and the floor catches that only when the start had been lowered
+ * or the history completed. `initArg` is the flag's value, undefined when it is absent.
+ */
+export function assertInitialiseFlagSpent(snap, initArg) {
+  if (initArg === undefined || snap.recordStart === undefined) return;
+  throw new RecordStartRefused(`--initialise-record-start ${plain(initArg)} is single use, and this record's start was `
+    + `set already (block ${plain(snap.recordStart?.block)}): remove the flag from the unit. Left in place, it would `
+    + 'start a new record by itself if this one were wiped');
+}
+
 /** What `assertRecordStartKept` compares: the recorded start as last set or explicitly changed. */
 export const keptRecordStart = (snap) => JSON.stringify(snap.recordStart ?? null);
 
@@ -126,7 +160,7 @@ export function lowerRecordStart(snap, to, { reason, now = () => new Date() } = 
     throw new RecordStartRefused(`the record does not hold blocks ${missing.join(', ')}${missing.length === 10 ? ', …' : ''}, `
       + `so its start cannot be lowered to ${to}`);
   }
-  const entry = { from: rs.block, to, at: now().toISOString(), reason: plain(reason.trim()) };
+  const entry = { from: rs.block, to, at: now().toISOString(), reason: redactedReason(reason.trim()) };
   rs.lowered.push(entry);
   rs.block = to;
   return entry;
@@ -164,6 +198,7 @@ export function markHistoryComplete(snap, histories, { now = () => new Date(), g
     }
   }
   const byNumber = new Map();
+  const whose = new Map();                     // block number -> the history that supplied it
   const same = (a, b) => a.hash === b.hash && a.archiveRoot === b.archiveRoot && a.parentArchiveRoot === b.parentArchiveRoot;
   for (const { name, snap: hs } of histories) {
     for (const b of hs?.blocks ?? []) {
@@ -173,11 +208,18 @@ export function markHistoryComplete(snap, histories, { now = () => new Date(), g
         throw new RecordStartRefused(`two histories disagree about block ${b.number} (${plain(name, 128)} has hash `
           + `${plain(b.hash, 66)}, another has ${plain(prior.hash, 66)})`);
       }
-      if (!prior) byNumber.set(b.number, b);
+      if (!prior) { byNumber.set(b.number, b); whose.set(b.number, name); }
     }
   }
   const start = (snap.blocks ?? []).find((b) => b.number === rs.block);
   if (!start) throw new RecordStartRefused(`the record does not hold its own start block ${rs.block}`);
+  // A HISTORY THAT HOLDS THE START BLOCK TOO must hold the SAME block: one that disagrees covers a
+  // different chain below it, whatever its links say. (The record's copy is the one kept.)
+  const theirs = byNumber.get(rs.block);
+  if (theirs && !same(theirs, start)) {
+    throw new RecordStartRefused(`history ${plain(whose.get(rs.block), 128)} disagrees with the record about the start `
+      + `block ${rs.block} (it has hash ${plain(theirs.hash, 66)}, the record has ${plain(start.hash, 66)})`);
+  }
   byNumber.set(rs.block, start);
   const missing = [];
   for (let n = GENESIS_BLOCK; n < rs.block && missing.length < 10; n++) if (!byNumber.has(n)) missing.push(n);

@@ -116,7 +116,11 @@
 //   --initialise-record-start N   set the record's recorded start ONCE (lib/record-start.mjs): N
 //                    must be the lowest block a record holds; a cold start records from N. Without
 //                    it, a record that states no recorded start (wiped, or the field deleted) stops
-//                    the follower instead of being set again.
+//                    the follower instead of being set again. SINGLE USE: remove it from the unit
+//                    once the record states its start (the log's `record-start-initialised`;
+//                    for a cold start that is after block N is recorded, which may take more
+//                    than one run). A run that still carries it then stops with exit 78
+//                    (name 78 in the unit's RestartPreventExitStatus so it does not loop).
 //   --lower-record-start N --record-start-reason TEXT   LOWER the record's recorded start to N,
 //                    explicitly and logged (lib/record-start.mjs); refused unless the record holds
 //                    every block from N up to the current start. A no-op once it has taken effect.
@@ -157,7 +161,7 @@ import { reconcileFinalized, windowCandidates, DeferredCandidates, recordBlocks 
   from './lib/finality.mjs';
 import { parseTickBound, runBoundedTick } from './lib/follower-tick.mjs';
 import { initialiseRecordStart, requireRecordStart, assertRecordStartKept, keptRecordStart, lowerRecordStart,
-  markHistoryComplete } from './lib/record-start.mjs';
+  markHistoryComplete, assertInitialiseFlagSpent } from './lib/record-start.mjs';
 import { readSealedHistory } from './site-publish.mjs';
 import { assertReplayNodeDeclared, nodeDeclarationFromArgv, replayNodeProvenance, publishableProvenance }
   from './lib/node-trust.mjs';
@@ -504,8 +508,10 @@ async function main() {
   // N must be its lowest block; for a cold start, the follower records from N. A record that
   // states none, because it lost the field or was wiped, is never set again: the follower stops
   // and says so. Changed afterwards only by --lower-record-start N --record-start-reason TEXT and
-  // by --mark-history-complete with the sealed --history directories. A flag left in place is a
-  // no-op once it has taken effect.
+  // by --mark-history-complete with the sealed --history directories. --initialise-record-start
+  // is SINGLE USE: once the record states a start, a run that still carries it stops and says
+  // to remove it, so it cannot restart a wiped record by itself. --lower-record-start and
+  // --mark-history-complete left in place are no-ops once they have taken effect.
   {
     const initArg = arg('initialise-record-start', undefined);
     let changed = false;
@@ -527,10 +533,10 @@ async function main() {
       }
     } else {
       requireRecordStart(snap);
-      const origin = snap.recordStart.lowered.length ? snap.recordStart.lowered[0].from : snap.recordStart.block;
-      if (initArg !== undefined && Number(initArg) !== origin) {
-        die(`--initialise-record-start ${initArg}: the record's start was already set, at block ${origin}; it is set once`);
-      }
+      // SINGLE USE: the start is set, so the flag must be gone from the unit (lib/record-start.mjs).
+      // Exit 78 (EX_CONFIG), its own code, so a unit can name it in RestartPreventExitStatus and
+      // stop restarting until the operator has removed the flag, instead of looping on it.
+      try { assertInitialiseFlagSpent(snap, initArg); } catch (e) { console.error(`follow-chain: ${e.message}`); process.exit(78); }
     }
     const lowerTo = arg('lower-record-start', undefined);
     if (lowerTo !== undefined && snap.recordStart && Number(lowerTo) !== snap.recordStart.block) {
@@ -1127,7 +1133,7 @@ async function main() {
       const { added, gap } = await recordBlocks(snap, {
         from, to: recordTo,
         getBlock: (n, full) => rpc('node_getBlock', full ? [n, { includeTransactions: true }] : [n]),
-        seen, knownBlocks, deferred, heartbeat,
+        seen, knownBlocks, deferred, heartbeat, log, finalized,
       });
       // THE RECORD HOLDS EVERY BLOCK BELOW ITS HEAD. A block the node would not answer for stops
       // the backfill there, by name (lib/finality.mjs `recordBlocks`); the next tick resumes at it.
