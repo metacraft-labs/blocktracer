@@ -51,6 +51,7 @@
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join, basename } from 'node:path';
+import { archiveNames } from './lib/stated-bytes.mjs';
 
 const args = process.argv.slice(2);
 const arg = (name, fallback = undefined) => {
@@ -110,15 +111,64 @@ if (observation.format !== 'blocktracer/ingest-observation@1') {
     obsDir, 'the follower\'s publish unit');
 }
 
-// ── The transactions: one published row per capture ───────────────────────────
-const rowFiles = listDir(capturesDir).filter((f) => f.endsWith('.tx.json'));
-const transactions = rowFiles.map((f) => readJson(join(capturesDir, f)));
+// ── The blocks: a height may hold more than one, and the one no other replaces is taken ──
+//
+// The archive keeps every block it was given: `<n>.json` is the first seen at a height, and a
+// block the follower installed in its place (a reorg it adopted) is `<n>.<hash:16>.json`, stating
+// `replaces: <the hash it replaced>` (S5-BLOCK-REPLACES). Nothing is overwritten, so this tool,
+// which is for the day the follower's own snapshot is lost, decides from the archive alone: per
+// height, the one block whose hash no other block there replaces. None left (A, then B, then A
+// again) or more than one is a refusal naming them, never a guess.
+class ReplacedBlocksUnresolved extends Error {
+  constructor(n, named) {
+    super(`height ${n}: ${named.length ? named.join(', ') : 'nothing'} — the archive does not say which `
+      + 'is the chain there (no block, or more than one, that no other replaces). Refusing to choose');
+    this.name = 'ReplacedBlocksUnresolved';
+  }
+}
+const byHeight = new Map();
+for (const f of listDir(blocksDir).filter((x) => x.endsWith('.json'))) {
+  const b = readJson(join(blocksDir, f));
+  const n = Number(b.number);
+  if (!byHeight.has(n)) byHeight.set(n, []);
+  byHeight.get(n).push(b);
+}
+const blockAt = new Map();      // height -> the block taken there
+for (const [n, there] of byHeight) {
+  const replaced = new Set(there.map((b) => b.replaces).filter((x) => typeof x === 'string'));
+  const left = [...new Map(there.filter((b) => !replaced.has(b.hash)).map((b) => [b.hash, b])).values()];
+  if (left.length !== 1) throw new ReplacedBlocksUnresolved(n, [...new Set(there.map((b) => b.hash))]);
+  blockAt.set(n, left[0]);
+}
+const blocks = [...blockAt.values()].sort((a, b) => Number(a.number) - Number(b.number));
 
-// ── The blocks ────────────────────────────────────────────────────────────────
-const blocks = listDir(blocksDir)
-  .filter((f) => f.endsWith('.json'))
-  .map((f) => readJson(join(blocksDir, f)))
-  .sort((a, b) => Number(a.number) - Number(b.number));
+// ── The transactions: the row of the block taken at its height ─────────────────────────
+//
+// A row that names its block (`blockHash`) is `<tx>.<blockHash:16>.<containerSha256:16>.tx.json`,
+// so a transaction a reorg moved has a row for each block it was in. The row taken is the one
+// whose block is the one taken at its height; a transaction none of whose rows is on that chain
+// is left out (counted, `notOnTheChain`), and two that are is a refusal naming them. A row naming
+// no block (the old `<tx>.tx.json`) is taken as before when it is the transaction's only row.
+const rowsByTx = new Map();
+for (const f of listDir(capturesDir).filter((x) => x.endsWith('.tx.json'))) {
+  const r = readJson(join(capturesDir, f));
+  if (!rowsByTx.has(r.txHash)) rowsByTx.set(r.txHash, []);
+  rowsByTx.get(r.txHash).push(r);
+}
+const transactions = [];
+const notOnTheChain = [];
+for (const [tx, rows] of rowsByTx) {
+  if (rows.length === 1 && typeof rows[0].blockHash !== 'string') { transactions.push(rows[0]); continue; }
+  const onChain = (r) => typeof r.blockHash === 'string'
+    && (blockAt.has(Number(r.blockNumber)) ? blockAt.get(Number(r.blockNumber)).hash === r.blockHash : rows.length === 1);
+  const on = [...new Map(rows.filter(onChain).map((r) => [`${r.blockHash}/${r.containerSha256 ?? ''}`, r])).values()];
+  if (on.length > 1) {
+    throw new ReplacedBlocksUnresolved(Number(on[0].blockNumber),
+      on.map((r) => `${tx}'s row in ${r.blockHash} with container ${r.containerSha256 ?? 'unstated'}`));
+  }
+  if (on.length === 0) { notOnTheChain.push(tx); continue; }
+  transactions.push(on[0]);
+}
 
 // ── What must be present, checked before anything is written ──────────────────
 if (transactions.length === 0 && (observation.captured ?? []).length > 0) {
@@ -255,12 +305,14 @@ let missingContainers = [];
 for (const tx of transactions) {
   if (tx.container == null) continue;
   const name = basename(tx.container);
-  const src = join(capturesDir, `${tx.txHash}.ct`);
+  // the row's own files: under the keys naming its bytes when it states them (archiveNames)
+  const names = archiveNames(tx);
+  const src = join(capturesDir, names.ct);
   if (!existsSync(src)) { missingContainers.push(tx.txHash); continue; }
   copyFileSync(src, join(outDir, 'ct', name));
   containers += 1;
-  const bundle = join(capturesDir, `${tx.txHash}.json`);
-  if (existsSync(bundle)) { copyFileSync(bundle, join(outDir, 'sources', `${tx.txHash}.json`)); sources += 1; }
+  const bundle = names.sources === null ? null : join(capturesDir, names.sources);
+  if (bundle !== null && existsSync(bundle)) { copyFileSync(bundle, join(outDir, 'sources', `${tx.txHash}.json`)); sources += 1; }
 }
 
 // A ROW NAMING A CONTAINER THAT IS NOT THERE IS A REFUSAL, not a thinner tree.
@@ -293,6 +345,7 @@ const report = {
   observed: (observation.observed ?? []).length,
   captured: (observation.captured ?? []).length,
   refusals: (observation.refusals ?? []).length,
+  notOnTheChain: notOnTheChain.length,
 };
 if (has('json')) console.log(JSON.stringify(report, null, 2));
 else console.error(`snapshot-from-ingest: ${transactions.length} transaction(s), ${blocks.length} block(s), `

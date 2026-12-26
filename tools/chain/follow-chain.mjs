@@ -144,7 +144,8 @@ import { appendFileSync } from 'node:fs';
 import { join, resolve, basename } from 'node:path';
 
 import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers,
-         parseReplayBudgetS, parseBlockBudgetS, BlockBudgets, blockBudgetSpent }
+         parseReplayBudgetS, parseBlockBudgetS, BlockBudgets, blockBudgetSpent,
+         metaDatV7Problem, ContainerConversionFailed }
   from './lib/replay.mjs';
 import { assertRefusalsAreClosed, chainPublishedNoPublicExecution } from './lib/refusal.mjs';
 import { startBodyProxy, nodeBodyPublicCalls } from './lib/body-proxy.mjs';
@@ -275,6 +276,12 @@ const compactThreshold = (() => {
   }
   return String(raw);
 })();
+
+// ── `--meta-dat-v7`, THE CONVERTER EVERY TRACED ROW'S BYTES COME FROM ─────────
+// The container is converted before its digest is stated (lib/replay.mjs convertToMetaDat7), so
+// the archive's copy, which the uploader converts again and leaves as it is, is the row's.
+const metaDatV7 = arg('meta-dat-v7', process.env.CT_META_DAT_V7 ?? '');
+{ const why = metaDatV7Problem(metaDatV7); if (why) die(why); }
 
 // ── `--replay-budget-s`, THE TIME A REPLAY MAY TAKE ───────────────────────────
 //
@@ -1010,7 +1017,10 @@ async function main() {
             storeOutcome: storeOutcome ?? undefined,
             ctPath: join(writeBase, ctRel), ctRelative: ctRel,
             sourcesPath: join(writeBase, srcRel), sourcesRelative: srcRel,
-            avm, ctWriter, compactThreshold, budgetS: txBudgetS,
+            avm, ctWriter, compactThreshold, budgetS: txBudgetS, metaDatV7,
+          }).catch((e) => {
+            if (!(e instanceof ContainerConversionFailed)) throw e;
+            return { conversionFailed: e.message };
           });
       // THE BLOCK'S TIME IS SPENT FIRST, before anything below can `continue`: a replay discarded
       // for a cross-check disagreement still ran, and its time counts against its block's budget.
@@ -1028,6 +1038,15 @@ async function main() {
           await rm(join(snapDir, ctRel), { force: true });
           await rm(join(snapDir, srcRel), { force: true });
         }
+        return;
+      }
+      // A CONVERSION THAT FAILED IS NO ROW: the container is dropped and the transaction is
+      // offered again, like any replay that ended without one.
+      if (decided.conversionFailed) {
+        log({ event: 'container-conversion-failed', tx: c.txHash, block: c.blockNumber, why: decided.conversionFailed,
+              consequence: 'no row written; the replay\'s files are dropped, and it is offered again' });
+        await rm(join(writeBase, ctRel), { force: true });
+        await rm(join(writeBase, srcRel), { force: true });
         return;
       }
       const moved = replayBlockMoved(c, blockBefore, await rpc('node_getBlock', [c.blockNumber]), decided);

@@ -38,6 +38,7 @@
 // produces `replayed` without a driver report whose own `verdict.reproduced` is true, and
 // no path that publishes a container the driver did not write.
 
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { redactNodeRefs } from './redact-node-refs.mjs';
 import { existsSync } from 'node:fs';
@@ -1231,6 +1232,56 @@ async function sourceBundleCount(path) {
   }
 }
 
+/** The meta.dat 7 converter (`--meta-dat-v7 PATH`, else `CT_META_DAT_V7`, the development
+ *  shell's), or why there is none: a producer that replays refuses to start without it, because
+ *  every row it would trace states the bytes of a converted container (`convertToMetaDat7`). */
+export function metaDatV7Problem(path) {
+  if (typeof path !== 'string' || path === '') {
+    return 'no meta.dat 7 converter: give --meta-dat-v7 PATH (tools/chain/meta_dat_v7.nim, '
+      + '`meta-dat-v7`) or CT_META_DAT_V7. A traced row states its container\'s bytes after the '
+      + 'conversion, so a replay is not started without it.';
+  }
+  if (!existsSync(path)) return `the meta.dat 7 converter ${path} does not exist`;
+  return null;
+}
+
+/** A conversion that did not happen: the replay is NOT a traced row. Its caller writes no row
+ *  and drops the container, and the transaction is offered again, like any replay that ended
+ *  without one (`event: 'container-conversion-failed'`). */
+export class ContainerConversionFailed extends Error {
+  constructor(where, why) {
+    super(`${where}: the meta.dat 7 conversion failed, so this replay is not stated as a trace: ${why}`);
+    this.name = 'ContainerConversionFailed';
+  }
+}
+
+/** Convert the container at `ctPath` to `meta.dat` 7 in place with `tool`
+ *  (tools/chain/meta_dat_v7.nim, `meta-dat-v7 FILE`, which leaves one already at 7 as it is).
+ *  Throws ContainerConversionFailed when the tool does not finish cleanly. */
+export async function convertToMetaDat7(tool, ctPath, where = ctPath) {
+  const c = await run(tool, [ctPath], undefined, { timeoutMs: 300_000 });
+  if (c.spawnFailed || c.code !== 0) {
+    const said = String(c.err ?? '').trim().split('\n').slice(-1)[0] ?? '';
+    throw new ContainerConversionFailed(where, c.spawnFailed
+      ? `${tool} could not be started (${c.spawnFailed})`
+      : `${tool} exited ${c.code ?? c.signal}${said ? `: ${said.slice(0, 300)}` : ''}`);
+  }
+}
+
+/** THE FILES' EXACT BYTES on a traced row (Data-Contract S5-CONTAINER-BYTES, the stronger check):
+ *  `containerSha256` of the container, and `sourcesSha256` of the sources file whenever one is
+ *  there (a reader reads `sources/<tx>.json` by default even for a row naming none; with no file,
+ *  no member, which a reader takes as "there is none"). A reader finding other bytes refuses them
+ *  as it refuses another size (src/blocktracer/chain/ingest.nim `readStated`, lib/stated-bytes.mjs):
+ *  the follower moves a replaced block's replay in after the save that names it
+ *  (lib/held-containers.mjs), and this makes a read in between a refusal, not a mix. */
+export function fileDigests(ct, sources) {
+  const out = {};
+  if (ct) out.containerSha256 = createHash('sha256').update(ct).digest('hex');
+  if (sources) out.sourcesSha256 = createHash('sha256').update(sources).digest('hex');
+  return out;
+}
+
 /** Replay one settled transaction and decide its outcome.
  *
  *  `ctRelative` is what the row will carry (e.g. `ct/0xabc….ct`); `ctPath` is where the
@@ -1242,11 +1293,15 @@ async function sourceBundleCount(path) {
  *  not knowable before the replay has run. */
 export async function replayTransaction({
   nodeBin, runtime, url, txHash, ctPath, ctRelative, sourcesPath, sourcesRelative,
-  avm, ctWriter, compactThreshold = 0, bodyStore = '', storeOutcome,
+  avm, ctWriter, compactThreshold = 0, bodyStore = '', storeOutcome, metaDatV7,
   // The block the transaction settled in, so refusal facts are recorded only for this row.
   blockNumber,
   budgetS = DEFAULT_REPLAY_BUDGET_S, killGraceS = REPLAY_KILL_GRACE_S,
 }) {
+  if (typeof metaDatV7 !== 'string' || metaDatV7 === '') {
+    throw new RangeError('replayTransaction: metaDatV7 (the meta.dat 7 converter) is required: a '
+      + 'container is stated, digest and all, only after it is converted (convertToMetaDat7)');
+  }
   if (!Number.isSafeInteger(budgetS) || budgetS <= 0 || !Number.isSafeInteger(killGraceS) || killGraceS < 0) {
     throw new RangeError(`replayTransaction: budgetS must be a positive whole number of seconds `
       + `and killGraceS a non-negative one, got ${budgetS} and ${killGraceS}`);
@@ -1311,8 +1366,18 @@ export async function replayTransaction({
   ], runtime, { timeoutMs: (budgetS + killGraceS) * 1000 });
 
   const onDisk = existsSync(ctPath);
-  const bytes = onDisk ? (await readFile(ctPath)).length : 0;
+  let ctBuf = onDisk ? await readFile(ctPath) : null;
+  const bytes = ctBuf ? ctBuf.length : 0;
   const decided = decideOutcome(r, ctRelative ?? ctPath, onDisk, bytes, { storeOutcome, txHash, blockNumber });
+  // THE ARCHIVE'S BYTES ARE THE ROW'S: the container is converted to `meta.dat` 7 HERE, before its
+  // label, size and digest are taken, because the engine the site pins reads 7 only and the
+  // uploader converts whatever it is given. A container already at 7 is left as it is, so the
+  // uploader then uploads exactly these bytes and the digest below names what the site serves.
+  if (onDisk && decided.replayed) {
+    await convertToMetaDat7(metaDatV7, ctPath, ctRelative ?? ctPath);
+    ctBuf = await readFile(ctPath);
+    decided.containerBytes = ctBuf.length;
+  }
   // THE LABEL IS THE BYTES: a container this recorder wrote must be the CTFS version the
   // producer publishes it under (`RECORDER.traceSchema`), because that string is a term of the
   // trace's address. A mismatch is a stale label, and every trace under it would be published
@@ -1323,6 +1388,11 @@ export async function replayTransaction({
   }
   if (decided.replayed) {
     decided.container = ctRelative ?? ctPath;
+    // THE CONTAINER'S EXACT BYTES (Data-Contract S5-CONTAINER-BYTES, the stronger check): a reader
+    // that finds another file at `container` refuses it, as it refuses one of another size. The
+    // follower moves a replaced block's replay in after the save that names it
+    // (lib/held-containers.mjs); this is what makes a read in between a refusal, not a mix.
+    Object.assign(decided, fileDigests(ctBuf, sourcesPath && existsSync(sourcesPath) ? await readFile(sourcesPath) : null));
     // Absent rather than empty when there is nothing: an absent key reads as "this capture
     // resolved no source", where `""` would read as "there is a file and it is nowhere".
     if (await sourceBundleCount(sourcesPath) > 0) {

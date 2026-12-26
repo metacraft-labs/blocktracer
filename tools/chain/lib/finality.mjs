@@ -223,6 +223,10 @@ export async function reconcileFinalized(snap, { finalized, getBlock, seen, log 
     const canonical = new Set(effects.map((e) => e.txHash));
     for (const e of effects) row.transactions.push(e.txHash);
     const orphan = snap.blocks[at];
+    // THE BLOCK IT REPLACES, named on the one installed (S5-BLOCK-REPLACES): the archive takes
+    // another block at a height it holds only under this name, and a rebuild from the archive
+    // picks, per height, the block no other replaces.
+    row.replaces = orphan.hash;
     snap.blocks[at] = row;
     const kept = [];
     const indexIn = new Map(effects.map((e, i) => [e.txHash, i]));
@@ -757,6 +761,8 @@ export class PendingReplacements {
     for (const p of [...this.byBlock.values()].sort((a, b) => a.n - b.n)) {
       const at = snap.blocks.findIndex((b) => b.number === p.n);
       if (at < 0) continue;
+      // the block it replaces, named on the one installed (S5-BLOCK-REPLACES; see reconcileFinalized)
+      p.row.replaces = snap.blocks[at].hash;
       snap.blocks[at] = p.row;
       knownBlocks.set(p.n, p.row);
       const held = new Set(p.rows.map((r) => r.txHash));

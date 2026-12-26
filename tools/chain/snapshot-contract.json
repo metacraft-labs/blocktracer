@@ -94,6 +94,10 @@
       "section": "§5.2",
       "statement": "`blocks` is newest first: every entry's height is at most its predecessor's. §5.2 has stated the order since it was written and nothing enforced it, so a producer that enumerated oldest-first published a tree whose order was the opposite of the one the contract promised."
     },
+    "S5-BLOCK-REPLACES": {
+      "section": "§5.2",
+      "statement": "A block that states `replaces` names, as a block identifier, the block the producer recorded at that height before it installed this one, which is never the block itself. An archive accepts another block at a height it already holds only under this member, so a chain that restarted is still refused."
+    },
     "S5-RECORDER-LABEL-UNIQUE": {
       "section": "§5.2",
       "statement": "Two recorder commits in one snapshot that shorten to one version label are refused; the label is what the build hash is derived from."
@@ -108,7 +112,7 @@
     },
     "S5-CONTAINER-BYTES": {
       "section": "§5.2",
-      "statement": "`containerBytes` is a measurement of the container the row names and must equal its size on disk; it is republished on the overlay row, so a figure that does not is a published number about a file nobody measured."
+      "statement": "`containerBytes` is a measurement of the container the row names and must equal its size on disk; it is republished on the overlay row, so a figure that does not is a published number about a file nobody measured. A row that also states `containerSha256` names the container's exact bytes and a file with other bytes is refused the same way; such a row names its sources file's bytes in `sourcesSha256`, or by its absence that it had none, and a sources file that is not those bytes is refused too. A row without `containerSha256` is checked by size alone."
     },
     "S5-REASON-REQUIRED": {
       "section": "§5.2",
@@ -570,6 +574,8 @@
                         "holds": "this block's own archive root, on a chain whose `parentArchiveRoot` names the parent by ARCHIVE ROOT rather than by hash (Aztec): the reader publishes as the parent the block whose `archiveRoot` that is, and keeps the stated value when no block in the capture has it"},
         "timestamp": {"required": false, "access": "optional",
                       "holds": "unix seconds; a block with none contributes nothing to the published coverage span rather than an invented date"},
+        "replaces": {"required": false, "access": "optional", "enforcedBy": "S5-BLOCK-REPLACES",
+                     "holds": "the identifier of the block the producer recorded at this height before it installed this one (a reorg it adopted); stated only by a producer that swapped the block, never by one that recorded it first"},
         "systemTransactions": {"required": false, "access": "optional", "enforcedBy": "S5-SYSTEM-TRANSACTIONS",
                                "holds": "the identifiers of the transactions the PROTOCOL ran in this block whose identifiers repeat from block to block, so they cannot be rows; in the chain's execution order, in the encoding of `transactions`. Republished verbatim on the block object and counted in no denominator. Absent and empty both mean this block settled none — §5.2"}
       }
@@ -619,6 +625,12 @@
         "containerBytes": {"required": true, "access": "required",
                            "onRows": "traced only",
                            "holds": "the container's size, republished on the overlay row"},
+        "containerSha256": {"required": false, "access": "optional", "enforcedBy": "S5-CONTAINER-BYTES",
+                            "onRows": "traced only, where the producer states it",
+                            "holds": "the sha256 of the container's exact bytes; a file with another digest is refused as one of another size"},
+        "sourcesSha256": {"required": false, "access": "optional", "enforcedBy": "S5-CONTAINER-BYTES",
+                          "onRows": "traced only, where the producer states containerSha256 and a sources file was there",
+                          "holds": "the sha256 of the sources file's exact bytes; read beside a container at another moment, it could be another block's"},
         "effects": {"required": true, "access": "required",
                     "onRows": "traced only",
                     "holds": "what the replay reproduced of what the block published"},

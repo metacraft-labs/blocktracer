@@ -37,8 +37,9 @@ import { decideOutcome, refusalName, refusalDetail, completeBlockCount, genericT
          completeBlockNumbers, preflightToolchain, resolverPresence, RESOLVER_PATH,
          replayTransaction, run, parseReplayBudgetS, DEFAULT_REPLAY_BUDGET_S,
          REPLAY_KILL_GRACE_S, BlockBudgets, blockBudgetSpent, parseBlockBudgetS,
-         DEFAULT_BLOCK_BUDGET_S }
+         DEFAULT_BLOCK_BUDGET_S, fileDigests, ContainerConversionFailed, metaDatV7Problem }
   from './lib/replay.mjs';
+import { writeMetaDatV7Stub, STUB_META_AT } from './lib/meta-dat-v7-stub.mjs';
 import { REDECIDABLE } from './lib/redecided-set.mjs';
 import { socketRecomputerForTests, socketPathProblemsForTests } from './test-support/recompute-socket.mjs';
 import { requestBatches, readAnswers, socketRecomputer, socketPathProblems, recomputedClassProblem, RecomputeFailed, printable,
@@ -104,6 +105,10 @@ const REFUSAL_STDERR =
 
 async function main() {
   const dir = await mkdtemp(join(tmpdir(), 'bt-replay-selftest-'));
+  // Every replay states its container after the meta.dat 7 conversion; a stand-in converter, in a
+  // folder of its own that lives to the end (`dir` is removed after case 11, and later cases convert).
+  const convDir = await mkdtemp(join(tmpdir(), 'bt-replay-conv-'));
+  const CONV = writeMetaDatV7Stub(convDir);
   const ctPath = join(dir, 'present.ct');
   await writeFile(ctPath, Buffer.alloc(188_416, 7));
   const REL = 'ct/0xdeadbeef.ct';
@@ -903,7 +908,7 @@ async function main() {
         nodeBin: stubNode, runtime: rt13, url: 'http://unused', txHash: '0xdead',
         ctPath: join(dir, 'unwritten.ct'), ctRelative: 'ct/0xdead.ct',
         sourcesPath: join(dir, 'unwritten.json'), sourcesRelative: 'sources/0xdead.json',
-        avm: stubNode, ctWriter: stubNode, ...opts,
+        avm: stubNode, ctWriter: stubNode, metaDatV7: CONV, ...opts,
       });
       return (await readFile(argvFile, 'utf8')).split('\n');
     };
@@ -1072,7 +1077,7 @@ async function main() {
     const slow = await replayTransaction({
       nodeBin: slowNode, runtime: rt15, url: 'http://unused', txHash: '0xbeef',
       ctPath: join(dir, 'unwritten15.ct'), ctRelative: 'ct/0xbeef.ct',
-      avm: slowNode, ctWriter: slowNode, budgetS: 1, killGraceS: 0,
+      avm: slowNode, ctWriter: slowNode, budgetS: 1, killGraceS: 0, metaDatV7: CONV,
     });
     const sent = (await readFile(argv15, 'utf8')).split('\n');
     ck('the budget is forwarded as --budget-s', sent[sent.indexOf('--budget-s') + 1] === '1');
@@ -1086,7 +1091,7 @@ async function main() {
          await writeFile(quickNode, `#!/bin/sh\nfor a in "$@"; do echo "$a"; done > ${argv15}\nexit 0\n`);
          await chmod(quickNode, 0o755);
          await replayTransaction({ nodeBin: quickNode, runtime: rt15, url: 'http://unused',
-           txHash: '0xbeef', ctPath: join(dir, 'unwritten15b.ct'), avm: quickNode, ctWriter: quickNode });
+           txHash: '0xbeef', ctPath: join(dir, 'unwritten15b.ct'), avm: quickNode, ctWriter: quickNode, metaDatV7: CONV });
          const a = (await readFile(argv15, 'utf8')).split('\n');
          return a[a.indexOf('--budget-s') + 1] === String(DEFAULT_REPLAY_BUDGET_S);
        })()) && REPLAY_KILL_GRACE_S === 120);
@@ -2017,7 +2022,68 @@ async function main() {
     } finally { await rm(join(repoTop, plantName), { force: true }); }
     bite('mutation: an untracked source with a raw U+202E planted in it is found', caught);
   }
-  expectCount(231);
+  console.error('\ncase 20 — a traced row names its files\' exact bytes (S5-CONTAINER-BYTES)');
+  {
+    const { createHash } = await import('node:crypto');
+    const sha = (b) => createHash('sha256').update(b).digest('hex');
+    const both = fileDigests(Buffer.from('CT'), Buffer.from('{"bundles":[]}'));
+    ck('the container and the sources file each get the sha256 of their bytes',
+       both.containerSha256 === sha('CT') && both.sourcesSha256 === sha('{"bundles":[]}'));
+    const noSrc = fileDigests(Buffer.from('CT'), null);
+    ck('with no sources file there is no sourcesSha256 (a reader then takes any sources file as not the row\'s)',
+       noSrc.containerSha256 === sha('CT') && !('sourcesSha256' in noSrc));
+    const src = await readFile(new URL('./lib/replay.mjs', import.meta.url), 'utf8');
+    const body = src.slice(src.indexOf('export async function replayTransaction'));
+    ck('replayTransaction states them on every traced row, from the bytes it measured containerBytes from',
+       /let ctBuf = onDisk \? await readFile\(ctPath\) : null;\s*const bytes = ctBuf \? ctBuf\.length : 0;/.test(body)
+       && /if \(onDisk && decided\.replayed\) \{\s*await convertToMetaDat7\(metaDatV7, ctPath, ctRelative \?\? ctPath\);\s*ctBuf = await readFile\(ctPath\);\s*decided\.containerBytes = ctBuf\.length;\s*\}/.test(body)
+       && /if \(decided\.replayed\) \{[\s\S]{0,900}Object\.assign\(decided, fileDigests\(ctBuf, sourcesPath && existsSync\(sourcesPath\) \? await readFile\(sourcesPath\) : null\)\);/.test(body));
+  }
+  console.error('\ncase 21 — the container is converted to meta.dat 7 before it is stated');
+  {
+    const { createHash } = await import('node:crypto');
+    const sha = (b) => createHash('sha256').update(b).digest('hex');
+    const ct6 = Buffer.alloc(64, 0x41);
+    Buffer.from([0xc0, 0xde, 0x72, 0xac, 0xe2]).copy(ct6, 0); ct6[5] = 6; ct6[16] = 1; ct6[STUB_META_AT] = 6;
+    await writeFile(join(dir, 'ct21.bytes'), ct6);
+    const payload = JSON.stringify({ l2BlockNumber: 13, txIndexInBlock: 0, preStateReadAt: 12,
+      contractReferenceBlock: 12, rounds: 1, seedSize: 64, instructionsExecuted: 7,
+      published: { revertCode: 0 }, replayed: { revertCode: 0 },
+      verdict: { reproduced: true, matched: 1, mismatched: 0 }, mismatches: [],
+      recording: { bytes: 64, steps: 7, logEvents: 6 }, roots: {}, rootsAnyAgree: true, skipped: [] });
+    const drv = join(dir, 'stub-driver-21');
+    await writeFile(drv, `#!/bin/sh\nct=""\nwhile [ "$#" -gt 0 ]; do\n  [ "$1" = "--ct" ] && ct="$2"\n  shift\ndone\n`
+      + `cat '${join(dir, 'ct21.bytes')}' > "$ct"\ncat <<'JSON'\n${payload}\nJSON\nexit 0\n`);
+    await chmod(drv, 0o755);
+    const replay = (tag, metaDatV7) => replayTransaction({ nodeBin: drv, runtime: dir, url: 'http://unused',
+      txHash: '0x21', blockNumber: 13, ctPath: join(dir, `ct21-${tag}.ct`), ctRelative: 'ct/0x21.ct',
+      sourcesPath: join(dir, `src21-${tag}.json`), sourcesRelative: 'sources/0x21.json', avm: drv, ctWriter: drv, metaDatV7 });
+    const ok = await replay('ok', CONV);
+    const onDisk = await readFile(join(dir, 'ct21-ok.ct'));
+    ck('a traced row states the converted container: the file is meta.dat 7 and the digest and size are of those bytes',
+       ok.replayed === true && onDisk[STUB_META_AT] === 7 && ok.containerSha256 === sha(onDisk)
+       && ok.containerSha256 !== sha(ct6) && ok.containerBytes === onDisk.length);
+    let missing = null;
+    try { await replay('none', undefined); } catch (e) { missing = e; }
+    ck('with no converter a replay is not started: replayTransaction refuses (RangeError), the driver is never run',
+       missing instanceof RangeError && /metaDatV7/.test(missing.message) && !existsSync(join(dir, 'ct21-none.ct')));
+    let failedConv = null;
+    try { await replay('fails', writeMetaDatV7Stub(dir, { fail: true })); } catch (e) { failedConv = e; }
+    ck('a conversion that fails is ContainerConversionFailed, naming the tool and its words, never a traced row',
+       failedConv instanceof ContainerConversionFailed && /exited 1/.test(failedConv.message)
+       && /not a compact container/.test(failedConv.message));
+    ck('the start-up check names the converter when none is given, and accepts one that exists',
+       /--meta-dat-v7/.test(metaDatV7Problem('') ?? '') && /does not exist/.test(metaDatV7Problem(join(dir, 'nope')) ?? '')
+       && metaDatV7Problem(CONV) === null);
+    // THE CLIs REFUSE TO START without it (exit 2, the sentence): run for real, no node asked.
+    const here = dirname(fileURLToPath(import.meta.url));
+    const fc = spawnSync(process.execPath, [join(here, 'follow-chain.mjs'), '--runtime', dir, '--avm', drv, '--ct-writer', drv,
+      '--url', 'http://127.0.0.1:9', '--out', join(dir, 'fc21')], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir } });
+    ck('follow-chain refuses to start with no converter (exit 2, naming --meta-dat-v7)',
+       fc.status === 2 && /no meta\.dat 7 converter: give --meta-dat-v7/.test(fc.stderr));
+  }
+  await rm(convDir, { recursive: true, force: true });
+  expectCount(239);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

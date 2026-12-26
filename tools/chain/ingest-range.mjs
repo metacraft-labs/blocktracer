@@ -161,7 +161,7 @@ import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
          refuseBodyUnavailable, refuseBodySourceUnreachable,
          chainPublishedNoPublicExecution, positionInBlock } from './lib/refusal.mjs';
 import { BlockBudgets, blockBudgetSpent, parseBlockBudgetS, parseReplayBudgetS, preflightToolchain,
-         replayTransaction } from './lib/replay.mjs';
+         replayTransaction, metaDatV7Problem, ContainerConversionFailed } from './lib/replay.mjs';
 import { startBodyProxy } from './lib/body-proxy.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { headerAnswerProblem, transactionsAnswerProblem } from './lib/block-answer.mjs';
@@ -260,6 +260,8 @@ catch (e) { console.error(`ingest-range: ${e.message}`); process.exit(e.exitCode
 const nodeBin = arg('node', process.execPath);
 const avm = arg('avm', process.env.AVM_WASM_PATH ?? '');
 const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH ?? '');
+// The meta.dat 7 converter, required wherever this replays (--replay, --redecide): see follow-chain.mjs.
+const metaDatV7 = arg('meta-dat-v7', process.env.CT_META_DAT_V7 ?? '');
 
 // ── `--compact-threshold`, the one lever CCP-6 made reachable ──────────────
 //
@@ -371,6 +373,8 @@ if (doReplay || redecideMode) {
     process.exit(2);
   }
   await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
+  const why = metaDatV7Problem(metaDatV7);
+  if (why) { console.error(`ingest-range: ${why}`); process.exit(2); }
 }
 if (!redecideMode
     && (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from)) {
@@ -985,7 +989,7 @@ async function decideRow(t, ctx) {
   // OBSERVATION about the transaction — hash, block, index, revertCode, fee —
   // is untouched, because those came from the chain and not from us.
   for (const k of ['refusal', 'refusalReason', 'reason', 'detail',
-                   'storeOutcome', 'storeReason', 'container', 'containerBytes',
+                   'storeOutcome', 'storeReason', 'container', 'containerBytes', 'containerSha256', 'sourcesSha256',
                    'sourceBundles', 'effects', 'recording', 'artifacts',
                    'skipped', 'roots', 'rootsAnyAgree', 'publicCalls']) {
     delete t[k];
@@ -1110,10 +1114,22 @@ async function decideRow(t, ctx) {
     nodeBin, runtime, url: proxy.url, txHash: t.txHash, blockNumber: t.blockNumber,
     ctPath: join(ctx.dir, ctRel), ctRelative: ctRel,
     sourcesPath: join(ctx.dir, srcRel), sourcesRelative: srcRel,
-    avm, ctWriter, compactThreshold, budgetS: txBudgetS,
+    avm, ctWriter, compactThreshold, budgetS: txBudgetS, metaDatV7,
     // the store's answer for this key (asked above): decides SettledTransactionNotFound's member
     storeOutcome: seen.outcome,
+  }).catch((e) => {
+    if (!(e instanceof ContainerConversionFailed)) throw e;
+    return { conversionFailed: e.message };
   });
+  // A CONVERSION THAT FAILED IS NO ROW: the row stays as it was (not attempted) and its files go;
+  // re-running the range offers it again.
+  if (decided.conversionFailed) {
+    ctx.attempted--;
+    say(`  ${t.txHash}: ${decided.conversionFailed}; left not attempted`);
+    rmSync(join(ctx.dir, ctRel), { force: true });
+    rmSync(join(ctx.dir, srcRel), { force: true });
+    return {};
+  }
   const ms = Date.now() - started;
   ctx.blocks.spend(t.blockNumber, ms);
 

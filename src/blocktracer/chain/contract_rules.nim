@@ -216,6 +216,7 @@ const
   RuleCountsRows* = cite("S5-COUNTS-ROWS")
   RuleCountsReconcile* = cite("S5-COUNTS-RECONCILE")
   RuleBlocksOrder* = cite("S5-BLOCKS-ORDER")
+  RuleBlockReplaces* = cite("S5-BLOCK-REPLACES")
   RuleContainerBytes* = cite("S5-CONTAINER-BYTES")
   RuleOutcomeClosed* = cite("S5-OUTCOME-CLOSED")
   RuleRecorderLabelUnique* = cite("S5-RECORDER-LABEL-UNIQUE")

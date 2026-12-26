@@ -41,6 +41,7 @@
       "parentArchiveRoot": "0x1212121212121212121212121212121212121212121212121212121212121212",
       "archiveRoot": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
       "timestamp": 1767225600,
+      "replaces": "0x1414141414141414141414141414141414141414141414141414141414141414",
       "transactions": [
         "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
         "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
@@ -126,6 +127,8 @@
       "revertCode": 0,
       "container": "ct/0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1.ct",
       "containerBytes": 229,
+      "containerSha256": "ae56f66f31341b89b1103deabff7593bdfbd79873e7810ae0fc1235169ba8388",
+      "sourcesSha256": "c256887336bfd01f0922b74b7773a7a808f717509132097ed2070c48b65fe61c",
       "contractReferenceBlock": 1002,
       "executedClassUnpinned": false,
       "effects": {

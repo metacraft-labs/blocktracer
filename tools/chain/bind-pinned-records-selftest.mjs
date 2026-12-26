@@ -22,6 +22,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -123,6 +124,24 @@ try {
       (d) => [...args(d).slice(0, 7), join(d, 'other.tgz'), '--expect-digest', b.digest],
       'a tarball that does not match the pin\'s integrity', /integrity/);
 
+    // THE ROW'S SOURCES DIGEST: restated from the bytes written when the row states one, and a
+    // row whose stated digest is not its file's is refused with nothing written.
+    {
+      const sha = (t) => createHash('sha256').update(t).digest('hex');
+      const statesIt = (d, digest) => rewrite(join(d, 'snapshot.json'), (sn) => {
+        sn.transactions.find((t) => t.txHash === b.tx).sourcesSha256 = digest ?? sha(readFileSync(join(d, srcRel)));
+      });
+      const d = unbound('restate');
+      statesIt(d);
+      const r = run(args(d));
+      const rowNow = JSON.parse(readFileSync(join(d, 'snapshot.json'), 'utf8')).transactions.find((t) => t.txHash === b.tx);
+      ok(r.status === 0 && rowNow.sourcesSha256 === sha(readFileSync(join(d, srcRel)))
+         && readFileSync(join(d, srcRel)).equals(readFileSync(join(committed, srcRel))),
+        `${b.capture}: a row stating sourcesSha256 has it restated from the sources file the tool wrote`, r.stderr);
+      refuses('stale-sources-digest', (dd) => statesIt(dd, 'cd'.repeat(32)), (dd) => args(dd),
+        'a row whose stated sourcesSha256 is not its sources file\'s', /states sourcesSha256 (cd){32} and /);
+    }
+
     // MUTANT: the expected-digest comparison removed.
     const mutTool = join(HERE, `.bind-pinned-records-mutant-${process.pid}.mjs`);
     const src = readFileSync(TOOL, 'utf8');
@@ -143,5 +162,5 @@ try {
   rmSync(work, { recursive: true, force: true });
 }
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 1 + BOUND.length * 11);
+assert.equal(n, 1 + BOUND.length * 11 + 2);   // + the sourcesSha256 restate and its refusal, once
 console.log('PASS');

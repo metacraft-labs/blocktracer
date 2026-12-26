@@ -16,7 +16,8 @@
 // must go red. A needle that is no longer in the source fails the arm rather than passing
 // it, so an arm a later edit made unkillable is reported, not counted.
 
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync }
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync, statSync, copyFileSync }
   from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -24,7 +25,10 @@ import { spawnSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
-import { computeDelta, publishDelta, auditTree, readSealedHistory, InputRefused } from './site-publish.mjs';
+import { computeDelta, publishDelta, auditTree, readSealedHistory, InputRefused, replacingTooLong } from './site-publish.mjs';
+import { archiveNames } from './lib/stated-bytes.mjs';
+import { replayTransaction } from './lib/replay.mjs';
+import { writeMetaDatV7Stub, STUB_META_AT } from './lib/meta-dat-v7-stub.mjs';
 import { BodyRecheckMissing, retainedBodyReader } from './lib/body-recheck.mjs';
 import { sealRedecidedSet, readSealedRedecidedSet, RedecidedSetRefused, REDECIDED_FORMAT,
   admitWhenLoadBelow, admissionOpen, parseMaxLoad5, leavePending }
@@ -34,6 +38,9 @@ import { deletionList, walkTxCursors, v5BlockCursors, DeletionListRefused }
   from './v5-deletion-list.mjs';
 import { SNAPSHOT_FORMAT, STATED_FACTS_FORMAT } from './lib/snapshot-format.mjs';
 import { CLEARED_BODY_SOURCES } from './lib/refusal.mjs';
+import { useMetaDatV7Stub } from './lib/meta-dat-v7-stub.mjs';
+// The replaying tools this runs as children refuse to start without a meta.dat 7 converter.
+useMetaDatV7Stub();
 
 const here = dirname(fileURLToPath(import.meta.url));
 let asserted = 0, failed = 0;
@@ -119,6 +126,100 @@ test('L2 — the delta publishes every trace, node, store and unlabelled, with i
      computeDelta({ follower, mirrorDir: mirror, instance: 'aztec-testnet', slug: 'aztec' })
        .snapshot.provenance.chain === 'aztec' && d.snapshot.provenance.chain === 'aztec-testnet');
   ck('the follower\'s snapshot is not modified by the delta', JSON.stringify(follower) === followerBytes);
+}
+
+test('S5-CONTAINER-BYTES — files that are not the bytes the row names are "not there yet": held, named, counted');
+{
+  // A row that states its bytes is read from the archive under the keys that name them
+  // (`archiveNames`: <tx>.<digest:16>.ct, <tx>.<digest:16>.json), so a replaced trace arrives
+  // beside the old one. A container that has not arrived is MISSING; a file there with other
+  // bytes, or a container there without its stated sources, is REPLACING. Both are held.
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const [RA, RB, RE, RC, RD] = [31, 32, 35, 33, 34].map(h);
+  const row = (t, extra) => traced(12, t, { bodySource: 'store', ...extra });
+  const rA = row(RA, { containerSha256: sha(`CT-${RA}`), sourcesSha256: sha(`{"s":"${RA}"}`) });   // both there
+  const rB = row(RB, { containerSha256: sha(`CT-NEW-${RB}`) });                                    // not arrived
+  const rE = row(RE, { containerSha256: sha(`CT-NEW-${RE}`) });                                    // other bytes under its key
+  const rC = row(RC, { containerSha256: sha(`CT-${RC}`), sourcesSha256: sha('{"new":1}') });       // stated sources not there
+  const rD = row(RD, { containerSha256: sha(`CT-${RD}`) });                                        // decided with no sources file
+  const placed = [];
+  const put = (name, bytes) => { writeFileSync(join(cap, name), bytes); placed.push(name); };
+  put(archiveNames(rA).ct, `CT-${RA}`); put(archiveNames(rA).sources, `{"s":"${RA}"}`);
+  put(`${RB}.ct`, `CT-OLD-${RB}`);                                     // the old name: never read for a digest row
+  put(archiveNames(rE).ct, `CT-OTHER-${RE}`);
+  put(archiveNames(rC).ct, `CT-${RC}`);
+  put(archiveNames(rD).ct, `CT-${RD}`); put(`${RD}.json`, '{"old":1}'); // an old-name sources file: not this row's
+  const f = { ...follower, transactions: [...follower.transactions, rA, rB, rE, rC, rD] };
+  const d = computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet', replacingState: {} });
+  const runs = d.manifest.pending?.replacing ?? {};
+  ck('other bytes under the row\'s key and a container without its stated sources are held and named as replacing, run 1; a container that has not arrived is held as missing, not replacing',
+     d.manifest.pending?.fromBlock === 12 && JSON.stringify(runs) === JSON.stringify({ [RC]: 1, [RE]: 1 })
+     && d.manifest.pending.missing === 3
+     && d.manifest.pending.replacingNote === 'the follower is replacing this trace, the next run should pass');
+  ck('…and the rows whose files are their bytes are not among them', !(RA in runs) && !(RD in runs) && !(RB in runs));
+  const alone = computeDelta({ follower: { ...follower, transactions: [...follower.transactions, rA, rD] },
+    mirrorDir: mirror, instance: 'aztec-testnet' });
+  const pub = (t) => alone.snapshot.transactions.find((x) => x.txHash === t);
+  ck('CONTROL: alone, the rows whose files match publish their traces, read from the digest keys; the row decided without sources copies none (an old-name file is not its)',
+     alone.manifest.pending === null && pub(RA)?.outcome === 'replayed' && pub(RD)?.outcome === 'replayed'
+     && alone.copies.some(([s, rel]) => s === join(cap, archiveNames(rA).ct) && rel === `ct/${RA}.ct`)
+     && alone.copies.some(([s, rel]) => s === join(cap, archiveNames(rA).sources) && rel === `sources/${RA}.json`)
+     && !alone.copies.some(([, rel]) => rel === `sources/${RD}.json`));
+  const bare = computeDelta({ follower: { ...follower, transactions: [...follower.transactions, row(RB, {})] },
+    mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('a row with neither digest is read under the old names, as before (by presence and size only)',
+     bare.manifest.pending === null && bare.snapshot.transactions.some((t) => t.txHash === RB && t.outcome === 'replayed')
+     && bare.copies.some(([s]) => s === join(cap, `${RB}.ct`)));
+  const third = computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet',
+    replacingState: { [RE]: { blockHash: null, runs: 2 }, [RC]: { blockHash: null, runs: 1 } } });
+  ck('runs count across runs (the state), and the same transaction held in 3 runs in a row is an error (replacingTooLong); one held twice is not yet',
+     third.manifest.pending.replacing[RE] === 3 && third.manifest.pending.replacing[RC] === 2
+     && replacingTooLong(third.manifest).join() === RE && replacingTooLong(d.manifest).length === 0);
+  for (const name of placed) rmSync(join(cap, name));
+}
+
+test('the archive holds the container as the uploader makes it (meta.dat 7), and its row is PUBLISHED');
+{
+  // The live pipeline, end to end at its two joins: the follower's replay (lib/replay.mjs, a stub
+  // driver writing a compact container whose stand-in meta.dat is 6), the uploader's step (it
+  // runs meta-dat-v7 on its own copy and uploads that copy under the row's key), and the site's
+  // delta over the mirror of that archive. The row's digest must name the uploaded bytes.
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const PX = h(61);
+  const work = join(tmp, 'pipeline'); mkdirSync(work, { recursive: true });
+  const convert = writeMetaDatV7Stub(work);
+  const ct6 = Buffer.alloc(64, 0x41);
+  Buffer.from([0xc0, 0xde, 0x72, 0xac, 0xe2]).copy(ct6, 0); ct6[5] = 6; ct6[16] = 1; ct6[STUB_META_AT] = 6;
+  writeFileSync(join(work, 'ct6.bytes'), ct6);
+  const payload = JSON.stringify({ l2BlockNumber: 13, txIndexInBlock: 0, preStateReadAt: 12,
+    contractReferenceBlock: 12, rounds: 1, seedSize: 64, instructionsExecuted: 7,
+    published: { revertCode: 0 }, replayed: { revertCode: 0 },
+    verdict: { reproduced: true, matched: 1, mismatched: 0 }, mismatches: [],
+    recording: { bytes: 64, steps: 7, logEvents: 6 }, roots: {}, rootsAnyAgree: true, skipped: [] });
+  const driver = join(work, 'driver.sh');
+  writeFileSync(driver, `#!/bin/sh\nct=""\nwhile [ "$#" -gt 0 ]; do\n  [ "$1" = "--ct" ] && ct="$2"\n  shift\ndone\n`
+    + `cat '${join(work, 'ct6.bytes')}' > "$ct"\ncat <<'JSON'\n${payload}\nJSON\nexit 0\n`, { mode: 0o755 });
+  const follow = join(work, 'follower'); mkdirSync(join(follow, 'ct'), { recursive: true });
+  const decided = await replayTransaction({ nodeBin: driver, runtime: work, url: 'http://unused', txHash: PX,
+    blockNumber: 13, ctPath: join(follow, 'ct', `${PX}.ct`), ctRelative: `ct/${PX}.ct`,
+    sourcesPath: join(follow, 'sources', `${PX}.json`), sourcesRelative: `sources/${PX}.json`,
+    avm: driver, ctWriter: driver, metaDatV7: convert });
+  // THE UPLOADER: a copy, converted, uploaded under the row's key (infra services/blocktracer-ingest)
+  const row = traced(13, PX, { bodySource: 'node', blockHash: h(1013), containerSha256: decided.containerSha256,
+    containerBytes: decided.containerBytes });
+  const upload = join(work, 'upload.ct');
+  copyFileSync(join(follow, 'ct', `${PX}.ct`), upload);
+  const up = spawnSync(convert, [upload], { encoding: 'utf8' });
+  const key = archiveNames(row).ct;
+  copyFileSync(upload, join(cap, key));
+  const d = computeDelta({ follower: { ...follower, blocks: [...follower.blocks, block(14)],
+    transactions: [...follower.transactions, row] }, mirrorDir: mirror, instance: 'aztec-testnet', replacingState: {} });
+  const out = d.snapshot.transactions.find((t) => t.txHash === PX);
+  ck('a replayed row states the CONVERTED container (meta.dat 7), so the uploader\'s converted copy is its bytes and the site publishes it',
+     decided.replayed === true && up.status === 0 && readFileSync(upload)[STUB_META_AT] === 7
+     && decided.containerSha256 === sha(readFileSync(upload)) && d.manifest.pending === null
+     && out?.outcome === 'replayed' && d.copies.some(([src, rel]) => src === join(cap, key) && rel === `ct/${PX}.ct`));
+  rmSync(join(cap, key));
 }
 
 test('L2 — the terms gate is an allow-list: a body source that is not cleared is withheld');
@@ -214,6 +315,110 @@ test('L2 — a block that lists a transaction with no row holds back its block a
   const u = computeDelta({ follower: upper, mirrorDir: mirror, instance: 'aztec-testnet' });
   ck('…and a listing that differs from its row only in letter case is not held',
      u.manifest.head === 13 && u.manifest.rowless === null);
+}
+
+test('the runs in a row are kept by the tick (--replacing-state), published or not');
+{
+  // Real ticks through the CLI, each reading and rewriting the state file. No --base moves between
+  // them unless a tick publishes, as in the site tick, whose last manifest moves only on a publish.
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const RS = h(51), RN = h(52);
+  // other bytes under the key the held row names; the old bytes under their own key, for the row that frees it
+  const RS_HELD = archiveNames({ txHash: RS, containerSha256: sha(`CT-NEW-${RS}`) }).ct, RS_FREE = archiveNames({ txHash: RS, containerSha256: sha(`CT-OLD-${RS}`) }).ct;
+  writeFileSync(join(cap, RS_HELD), `CT-OLD-${RS}`); writeFileSync(join(cap, RS_FREE), `CT-OLD-${RS}`);
+  const row = (hash) => traced(13, RS, { bodySource: 'node', containerSha256: sha(`CT-NEW-${RS}`), blockHash: hash });
+  const snapOf = (name, rows, extraBlocks = []) => {
+    const dir = join(tmp, `rs-${name}`); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'snapshot.json'), JSON.stringify({ ...follower,
+      blocks: [...follower.blocks, ...extraBlocks.map(block)],
+      transactions: [traced(10, NODE, { bodySource: 'node' }), ...rows] }));
+    return dir;
+  };
+  // The last manifests a tick may be given: at head 12 the held snapshots publish nothing.
+  const base13 = join(tmp, 'rs-base-13.json'), base12 = join(tmp, 'rs-base-12.json');
+  writeFileSync(base13, JSON.stringify({ head: 13, generation: 'r000000000000' }));
+  writeFileSync(base12, JSON.stringify({ head: 12, generation: 'r000000000000' }));
+  // A state file read without throwing: an arm must go red, never end the suite (a mutant
+  // that expects the suite to die on one refusal would otherwise see this arm's ENOENT).
+  const stateOf = (p) => { try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; } };
+  let tickNo = 0;
+  const tick = (snap, state, base = base12) => {
+    const out = join(tmp, `rs-out-${++tickNo}`);
+    const r = spawnSync(process.execPath, [join(here, 'site-publish.mjs'), 'delta', '--snapshot', snap,
+      '--mirror', mirror, '--instance', 'aztec-testnet', '--out', out,
+      ...(state ? ['--replacing-state', state] : []), ...(base ? ['--base', base] : [])], { encoding: 'utf8' });
+    let m = null; try { m = JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { /* none */ }
+    return { status: r.status, stderr: r.stderr, m, out };
+  };
+  const held = snapOf('held', [row(h(1013))]);
+  // 1. three unpublished ticks with the same hold
+  const st1 = join(tmp, 'rs-state-1.json');
+  const t1 = tick(held, st1), t2 = tick(held, st1), t3 = tick(held, st1);
+  const mode = existsSync(st1) ? (statSync(st1).mode & 0o777) : -1;
+  ck('three unpublished ticks in a row with the same hold: runs 1, 2, 3, and the third is an error (exit 1, named); the file is private',
+     t1.status === 0 && t2.status === 0 && t3.status === 1
+     && t1.m?.pending?.replacing?.[RS] === 1 && t2.m?.pending?.replacing?.[RS] === 2 && t3.m?.pending?.replacing?.[RS] === 3
+     && t1.m?.changed === false && t2.m?.changed === false && t3.m?.changed === false
+     && /ERROR: 1 transaction\(s\) held as "the follower is replacing this trace, the next run should pass"/.test(t3.stderr)
+     && t3.m?.replacingState === 'kept' && mode === 0o600);
+  // 2. released on the second, held again later: 1 again; another replacement of it: 1 again
+  const st2 = join(tmp, 'rs-state-2.json');
+  const free = snapOf('free', [traced(13, RS, { bodySource: 'node', containerSha256: sha(`CT-OLD-${RS}`), blockHash: h(1013) })]);
+  const r1 = tick(held, st2), r2 = tick(free, st2), r3 = tick(held, st2);
+  const other = snapOf('other', [row(h(3013))]);
+  const r4 = tick(other, st2);
+  ck('released on the second tick its entry goes, so held again it starts at 1; a different replacement of the same transaction (its row names another block) starts at 1 too',
+     r1.m?.pending?.replacing?.[RS] === 1 && r2.m?.pending === null
+     && stateOf(st2)?.entries && r3.m?.pending?.replacing?.[RS] === 1
+     && r4.m?.pending?.replacing?.[RS] === 1 && r4.status === 0);
+  // 3. a malformed file: named, exit 1, written fresh
+  const st3 = join(tmp, 'rs-state-3.json');
+  writeFileSync(st3, '{"format":"blocktracer/site-replacing@1","entries":');
+  const b1 = tick(held, st3);
+  const fresh = stateOf(st3) ?? {};
+  ck('a malformed state file is a named error (exit 1), not a silent new start; it is written fresh from this run, and the holds stand',
+     b1.status === 1 && /ERROR: the replacing state .* cannot be read as JSON/.test(b1.stderr)
+     && /^written fresh: /.test(b1.m?.replacingState ?? '') && fresh.entries?.[RS]?.runs === 1
+     && b1.m?.pending?.fromBlock === 13 && tick(held, st3).status === 0);
+  // 4. no flag: not kept, never 1
+  const n1 = tick(held, null);
+  ck('without --replacing-state the count is reported as "not kept", never as 1, and is never the error',
+     n1.status === 0 && n1.m?.pending?.replacing?.[RS] === 'not kept' && n1.m?.replacingState === 'not kept');
+  // 5. the third tick publishes something else (a new block below the hold): the count goes on
+  const st5 = join(tmp, 'rs-state-5.json');
+  const lowHold = snapOf('low', [traced(14, RN, { bodySource: 'node', containerSha256: sha('CT-NEW-RN'), blockHash: h(1014) })], [14]);
+  const RN_HELD = archiveNames({ txHash: RN, containerSha256: sha('CT-NEW-RN') }).ct;
+  writeFileSync(join(cap, RN_HELD), 'CT-OLD-RN');
+  const p1 = tick(lowHold, st5, base13), p2 = tick(lowHold, st5, base13), p3 = tick(lowHold, st5, base12);
+  ck('two unpublished ticks, then one that publishes block 13 below the hold: the count goes on to 3, an error',
+     p1.m?.changed === false && p2.m?.changed === false && p3.m?.changed === true && p3.m?.head === 13
+     && p3.m?.pending?.replacing?.[RN] === 3 && p3.status === 1);
+  for (const k of [RS_HELD, RS_FREE, RN_HELD]) rmSync(join(cap, k));
+}
+
+test('both holds in one tick: a trace being replaced and a block listing a transaction with no row');
+{
+  // Block 13 has a traced row whose archived container is still the replaced block's (the row names
+  // other bytes); block 12 lists a transaction whose row has not come. Each hold stays in force and
+  // keeps its own members and counts; the head stops below the lower of the two.
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const RX = h(41), NOROW = `0x${'c'.repeat(64)}`;
+  const RX_KEY = archiveNames({ txHash: RX, containerSha256: sha(`CT-NEW-${RX}`) }).ct;
+  writeFileSync(join(cap, RX_KEY), `CT-OLD-${RX}`);
+  const both = { ...follower,
+    blocks: follower.blocks.map((b) => (b.number === 12 ? { ...b, transactions: [NOROW] } : b)),
+    transactions: [...follower.transactions,
+      traced(13, RX, { bodySource: 'store', containerSha256: sha(`CT-NEW-${RX}`) })] };
+  const d = computeDelta({ follower: both, mirrorDir: mirror, instance: 'aztec-testnet',
+    base: { head: 11, generation: 'r000000000000' }, replacingState: { [RX]: { blockHash: null, runs: 1 } } });
+  const m = d.manifest;
+  ck('both are named with their members and counts (replacing run 2 from the state; rowless at 12), the head is 11, nothing at or above 12 is published, and the tick is unchanged-but-not-held-below',
+     m.head === 11 && m.pending?.fromBlock === 13 && JSON.stringify(m.pending.replacing) === JSON.stringify({ [RX]: 2 })
+     && m.pending.replacingNote === 'the follower is replacing this trace, the next run should pass'
+     && m.pending.missing === 1 && m.rowless?.fromBlock === 12 && m.rowless.transactions.join() === NOROW
+     && m.rowless.missing === 1 && m.heldBelowPublished === null && m.changed === false
+     && d.snapshot.blocks.every((b) => b.number <= 11) && d.snapshot.transactions.every((t) => t.blockNumber <= 11));
+  rmSync(join(cap, RX_KEY));
 }
 
 test('L2 — a record whose head is below the published one is held by name, and publishes nothing');
@@ -1149,6 +1354,11 @@ const MUTANTS = [
    'site-publish.mjs', 'const key = String(tx).toLowerCase();', 'const key = String(tx);'],
   ['a head below the published one is published as changed (held no more)',
    'site-publish.mjs', 'changed: head !== baseHead && heldBelowPublished === null,', 'changed: head !== baseHead,'],
+  ['the runs in a row come from the state file the tick keeps, not from the last published manifest',
+   'site-publish.mjs', '        replacing: counts.runs,',
+   '        replacing: Object.fromEntries(replacing.map((r) => [r.tx, (Number(base?.pending?.replacing?.[r.tx]) || 0) + 1])),'],
+  ['S5-CONTAINER-BYTES at the site: a file that is not the bytes the row names is published as its trace',
+   'site-publish.mjs', '      if (ctBytes === null || stale) {', '      if (ctBytes === null) {'],
   ['ONE ROW PER TRANSACTION removed: overlapping histories publish a transaction twice',
    'site-publish.mjs', '  rows.length = 0; rows.push(...unique.rows);', '  void unique;'],
   ['SEC-930 tick: a recorded row is trusted whatever its retained bytes now are',
@@ -1306,7 +1516,11 @@ rmSync(tmp, { recursive: true, force: true });
 // +10 for a block that lists a transaction with no row: 6 behaviour arms (held, nothing invented,
 // its control, not held in a published block, a row cut by a hold above, letter case), 4 mutants.
 // +3 for a head below the published one: 2 behaviour arms (held by name, its control), 1 mutant.
-const BASE_ARMS = 208;
+// +6 for files that are not the row's bytes, held as replacing: 5 behaviour arms, 1 mutant.
+// +1 for both holds in one tick: a replacing trace and a block listing a transaction with no row.
+// +6 for the runs kept by the tick (--replacing-state): 5 behaviour arms, 1 mutant (today's --base count).
+// +1 for the uploader's converted container, whose row is published.
+const BASE_ARMS = 222;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

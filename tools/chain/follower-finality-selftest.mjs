@@ -5,6 +5,9 @@
 // over a canonical chain the test owns, and the tick arms run in fake time.
 
 import { reconcileFinalized } from './lib/finality.mjs';
+import { useMetaDatV7Stub } from './lib/meta-dat-v7-stub.mjs';
+// The replaying tools this runs as children refuse to start without a meta.dat 7 converter.
+useMetaDatV7Stub();
 
 let asserted = 0, failed = 0;
 const ck = (label, cond) => {
@@ -172,9 +175,14 @@ const rowsOf = (snap, t) => snap.transactions.filter((x) => x.txHash === t);
 test('re-included LOWER: T orphaned at 6, canonical at 5, both re-checked in one walk');
 {
   const { T, canon, snap, seen } = reinclusion({ at: 5, finalized: 8 });
+  const was6 = snap.blocks.find((b) => b.number === 6)?.hash;
   const r = await reconcileFinalized(snap, { finalized: 8, getBlock: node(canon).getBlock, seen });
   const rows = rowsOf(snap, T);
   ck('T keeps exactly one row, at its canonical height 5', rows.length === 1 && rows[0].blockNumber === 5);
+  const now6 = snap.blocks.find((b) => b.number === 6);
+  ck('the canonical block swapped in at 6 names the one it replaced (`replaces`, S5-BLOCK-REPLACES); a block the pass kept names none',
+     typeof was6 === 'string' && now6?.hash !== was6 && now6?.replaces === was6
+     && snap.blocks.filter((b) => b.number !== 6 && b.number !== 5).every((b) => !('replaces' in b)));
   ck('…recorded as re-included, and seen again', r.reincluded.some((x) => x.txHash === T && x.block === 5)
      && seen.has(T));
 }
@@ -1438,6 +1446,9 @@ await guarded(7, async () => {
        && e.now === r.c.now.get(106).hash && e.droppedRows === 2 && e.addedRows === 2));
   ck('every state the tick could have saved passes the check: nothing is saved while the new 106 is half done',
      r.savedStates.length > 0 && r.savedStates.every((s) => s === 'holds'));
+  ck('the new 106 names the block it replaced (`replaces`, S5-BLOCK-REPLACES), so the archive takes it at a height it holds',
+     r.c.snap.blocks.find((b) => b.number === 106)?.replaces === r.c.old.get(106).hash
+     && !('replaces' in (r.c.snap.blocks.find((b) => b.number === 105) ?? {})));
 });
 
 test('a replaced block is swapped in place: a tick cut short before 106 is complete leaves the record as it was, and drops the held rows');
@@ -2126,7 +2137,8 @@ await guarded(4, async () => {
 // 234 → 237: a long fork: shown like a hold, ended by finality with late rows, and wired (3).
 // 237 → 245: own read: unfit unrecorded answers and moved blocks hold the record (3, a mutant);
 // one row per transaction (1); the paused group driven, and heldHashes (4, a mutant).
-const EXPECTED = 245;
+// 245 → 247: a swapped block names the one it replaced (`replaces`), window and finality (2).
+const EXPECTED = 247;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
   console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`);

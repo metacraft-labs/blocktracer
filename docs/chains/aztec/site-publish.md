@@ -118,7 +118,14 @@ aws s3 sync "s3://$INGEST_BUCKET/captures/$CHAIN/" "$MIRROR/captures/$CHAIN/" \
 node site-publish.mjs delta --snapshot "$SNAP" --mirror "$MIRROR" --instance "$CHAIN" \
     --slug "$SLUG" --from-block "$FROM_BLOCK" --history <each history snapshot> \
     --redecided <each re-decided set> --base "$STATE/last-manifest.json" --out "$WORK/delta" \
-    --runtime <the pinned runtime> --store-base "$STORE_BASE"
+    --runtime <the pinned runtime> --store-base "$STORE_BASE" \
+    --replacing-state "$STATE/replacing.json"
+#    A traced row whose archived files are not the bytes it names is held the same way, as
+#    replacing (`pending.replacing`, the follower is replacing that trace). `replacing.json`
+#    counts each such hold's runs in a row. It is read and rewritten on every run that decides the
+#    holds, published or not, because the last manifest moves only on a publish. The same
+#    transaction held for the same block in three runs in a row is an error (exit 1, named). An
+#    unreadable state file is an error too, and is written fresh.
 # 3. ingest the delta only: new content + the OPEN epoch's map shards + a root that
 #    carries every sealed shard forward by path (I1/M1-M4, §8.4); GEN derives from the
 #    delta's snapshot, and the tree's pointer must name it

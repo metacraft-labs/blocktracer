@@ -65,7 +65,7 @@ import { join, resolve, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
-import { replayTransaction } from './lib/replay.mjs';
+import { replayTransaction, metaDatV7Problem } from './lib/replay.mjs';
 import { readRuntimeCommit } from './lib/runtime-commit.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -158,6 +158,9 @@ const CAPTURE_FACTS = new Set([
   'capturedAt', 'capturedWindow', 'bodyRetained', 'effectVisible', 'firstInBlock',
   'cost', 'transactionFee', 'executions', 'blockNumber', 'txIndexInBlock',
   'revertCode', 'txHash', 'container',
+  // A re-record installs the container only, never the sources file, so the digest of the file
+  // in place is not this run's to restate (`containerSha256` is: it names the bytes installed).
+  'sourcesSha256',
 ]);
 export function refreshableKeys(row, decided) {
   return Object.keys(decided ?? {})
@@ -231,6 +234,9 @@ async function main() {
   const url = arg('url', snapshot?.provenance?.endpoint);
   if (!url) die('--url <rpc> is required (the snapshot declares no provenance.endpoint).');
 
+  // The meta.dat 7 converter: a re-recorded container is stated after it (see follow-chain.mjs).
+  const metaDatV7 = arg('meta-dat-v7', process.env.CT_META_DAT_V7 ?? '');
+  { const why = metaDatV7Problem(metaDatV7); if (why) die(why); }
   const compactThreshold = String(arg('compact-threshold', '0'));
   if (!/^[0-9]+$/.test(compactThreshold)) {
     die(`--compact-threshold must be a non-negative integer of raw bytes, got [${compactThreshold}]`);
@@ -314,7 +320,7 @@ async function main() {
       ctPath: out, ctRelative: ctRel,
       sourcesPath: join(stage, `${row.txHash}.sources.json`),
       sourcesRelative: `sources/${row.txHash}.json`,
-      avm, ctWriter, compactThreshold, bodyStore,
+      avm, ctWriter, compactThreshold, bodyStore, metaDatV7,
     });
 
     const wrote = existsSync(out);

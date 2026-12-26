@@ -55,6 +55,8 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readd
 import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
+import { statedBytesProblem, readIfThere, archiveNames, REPLACING_NOTE, REPLACING_RUNS_ERROR, REPLACING_NOT_KEPT,
+         readReplacingState, replacingCounts, writeReplacingState } from './lib/stated-bytes.mjs';
 
 import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
   isClearedBodySource, withholdNoTerms }
@@ -97,6 +99,13 @@ export class TreeAuditFailed extends Error {
 
 const readJson = (p) => JSON.parse(readFileSync(p, 'utf8'));
 const sha256 = (s) => createHash('sha256').update(s).digest('hex');
+
+/** The held-as-replacing transactions that have been so for REPLACING_RUNS_ERROR runs or more. A
+ *  count that is not kept (no --replacing-state) is never one of them, and never reads as 1. */
+export function replacingTooLong(manifest) {
+  return Object.entries(manifest?.pending?.replacing ?? {})
+    .filter(([, n]) => typeof n === 'number' && n >= REPLACING_RUNS_ERROR).map(([tx]) => tx);
+}
 
 /** A history row sealed `withheld-no-terms` before the store was cleared (2026-12-16) is
  *  published as what it now is: held in the store, not replayed yet (§4.8, §6.2 ⑤). The
@@ -231,7 +240,7 @@ export function oneRowPerTransaction(rows, sideOf) {
 }
 
 export function computeDelta({ follower, history = null, redecided = [], mirrorDir, instance,
-                               fromBlock = 0, base = null, slug = '' }) {
+                               fromBlock = 0, base = null, slug = '', replacingState = null }) {
   const histories = (Array.isArray(history) ? history : history ? [history] : []);
   for (const hs of histories) assertSameRollup(hs, follower, 'history and follower disagree');
 
@@ -325,6 +334,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   const copies = [];
   let firstPending = Infinity;
   const noContainer = new Map(); // txHash -> its lowest block: a follower can repeat a row
+  const replacing = [];          // { tx, blockHash }: held because its files are not yet the row's (stale)
   // THE TERMS GATE (§4.8, §8.2): a row whose body came from a source that is not cleared is
   // withheld, whatever its outcome, before anything derived from the body is published.
   const withheld = [];
@@ -377,16 +387,26 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     const w = termsGate(t0);
     if (w) { rows.push(w); continue; }
     if (TRACED_OUTCOMES.includes(t0.outcome)) {
-      const ct = join(capDir, `${t0.txHash}.ct`);
-      if (!existsSync(ct)) {
+      // THE ROW'S OWN FILES: under the keys that name its bytes when it states them
+      // (`archiveNames`), else the old names.
+      const names = archiveNames(t0);
+      const ct = join(capDir, names.ct);
+      const src = names.sources === null ? null : join(capDir, names.sources);
+      // NOT THERE YET, TOO: a container or sources file that is not the bytes the row names
+      // (S5-CONTAINER-BYTES, lib/stated-bytes.mjs); held like a missing one. It is named as
+      // REPLACING only when a file is there with other bytes, or a container is there without its
+      // stated sources; a container that has not arrived is only missing.
+      const ctBytes = readIfThere(ct), srcBytes = src === null ? null : readIfThere(src);
+      const stale = statedBytesProblem(t0, ctBytes, srcBytes);
+      if (stale && ctBytes !== null) replacing.push({ tx: t0.txHash, blockHash: t0.blockHash ?? null });
+      if (ctBytes === null || stale) {
         firstPending = Math.min(firstPending, t0.blockNumber);
         noContainer.set(t0.txHash, Math.min(t0.blockNumber, noContainer.get(t0.txHash) ?? Infinity));
       }
-      const t = { ...t0, container: `ct/${t0.txHash}.ct`, containerBytes: existsSync(ct)
-        ? statSync(ct).size : t0.containerBytes };
+      const t = { ...t0, container: `ct/${t0.txHash}.ct`, containerBytes: ctBytes !== null
+        ? ctBytes.length : t0.containerBytes };
       copies.push([ct, t.container]);
-      const src = join(capDir, `${t0.txHash}.json`);
-      if (existsSync(src)) copies.push([src, `sources/${t0.txHash}.json`]);
+      if (src !== null && srcBytes !== null) copies.push([src, `sources/${t0.txHash}.json`]);
       rows.push(t);
       continue;
     }
@@ -501,6 +521,9 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     ? { head, publishedHead: baseHead, reason: 'record-below-published-head',
       note: 'the record stops below the published head; nothing is published until it passes it again' }
     : null;
+  // The runs in a row of each replacing hold, from the tick's state file (`replacingState`, the
+  // entries read; null when the run was given none, and then the count is "not kept").
+  const counts = replacingCounts(replacing, replacingState);
   const manifest = {
     format: 'blocktracer/site-delta@1',
     instance,
@@ -529,7 +552,11 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
         // that block and every one above it together.
         transactions: [...noContainer].filter(([, b]) => b === firstPending).map(([h]) => h).sort(),
         missing: noContainer.size,
-        note: 'a trace has not reached the archive' },
+        note: 'a trace has not reached the archive',
+        // Held because the archive's files are not the bytes the row names, with how many runs in a
+        // row each has been (--replacing-state); REPLACING_RUNS_ERROR runs is an error (`replacingTooLong`).
+        replacing: counts.runs,
+        replacingNote: REPLACING_NOTE },
     // The block a transaction's missing row holds back, and the transactions it lists without
     // one. Held like `pending`, under its own name: the remedy is the follower's next tick.
     rowless: firstRowless === Infinity ? null
@@ -544,7 +571,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     heldBelowPublished,
     changed: head !== baseHead && heldBelowPublished === null,
   };
-  return { snapshot, copies: keptCopies, manifest };
+  return { snapshot, copies: keptCopies, manifest, replacingNext: counts.entries };
 }
 
 /**
@@ -949,7 +976,7 @@ export function reverifyLoader(rest) {
  * the computed delta, and the body gate (retained bodies, the store, the pinned verifier). Returns
  * `{ d, gate, error }`, `error` an exit code for a refused flag.
  */
-async function loadDeltaInputs(a, rest, base, { historyBodies = true } = {}) {
+async function loadDeltaInputs(a, rest, base, { historyBodies = true, replacingState = null } = {}) {
   const follower = loadFollower(a.snapshot);
   // REPEATABLE: the history below the follower, then any sealed fill of its holes.
   const historyDirs = repeated(rest, '--history');
@@ -959,7 +986,7 @@ async function loadDeltaInputs(a, rest, base, { historyBodies = true } = {}) {
   const d = computeDelta({ follower, history, redecided, mirrorDir: a.mirror,
                            instance: a.instance,
                            fromBlock: Number(a['from-block'] ?? 0), base,
-                           slug: typeof a.slug === 'string' ? a.slug : '' });
+                           slug: typeof a.slug === 'string' ? a.slug : '', replacingState });
   // Store bodies: the producers' retained copies first (the follower's and each set's
   // `bodies/`, plus any --bodies), then the store itself when --store-base is given.
   // A history's bodies/ is NOT part of its seal, so the full re-verify never reads it
@@ -986,7 +1013,7 @@ export async function main(argv) {
     if (!a.snapshot || !a.mirror || !a.instance || !a.out) {
       console.error('usage: delta --snapshot DIR --mirror DIR --instance I --out DIR '
         + '[--history DIR]... [--redecided DIR]... [--runtime DIR] [--bodies DIR]... [--store-base URL] '
-        + '[--from-block N] [--base MANIFEST]');
+        + '[--from-block N] [--base MANIFEST] [--replacing-state FILE]');
       return 2;
     }
     if (rest.includes('--recheck')) {
@@ -997,15 +1024,39 @@ export async function main(argv) {
       return 2;
     }
     const base = a.base && existsSync(a.base) ? readJson(a.base) : null;
-    const { d, gate, error } = await loadDeltaInputs(a, rest, base);
+    // THE RUNS IN A ROW (lib/stated-bytes.mjs): read before the holds are decided, rewritten once
+    // they are, whether or not this run publishes; a run that fails before them leaves it as it is.
+    const statePath = typeof a['replacing-state'] === 'string' ? a['replacing-state'] : null;
+    const state = statePath ? readReplacingState(statePath) : null;
+    const { d, gate, error } = await loadDeltaInputs(a, rest, base, { replacingState: state ? state.entries : null });
     if (error) return error;
+    if (statePath) writeReplacingState(statePath, d.replacingNext);
+    const replacingStateSaid = !statePath ? REPLACING_NOT_KEPT
+      : state.problem ? `written fresh: ${state.problem}` : 'kept';
     await publishDelta(a.out, d, { ...gate, previousBodyVerifier: base?.bodyVerifier });
     const bv = d.manifest.bodyVerifier;
     console.log(JSON.stringify({ ...d.manifest,
                                  bodyVerifier: bv && { rev: bv.rev, generation: bv.generation, checked: bv.checked, skipped: bv.skipped },
                                  newTransactions: d.manifest.newTransactions.length,
                                  newBlocks: d.manifest.newBlocks.length,
-                                 redecided: d.manifest.redecided.length }));
+                                 redecided: d.manifest.redecided.length,
+                                 replacingState: replacingStateSaid }));
+    // AN UNREADABLE STATE FILE IS NAMED, never a silent new start; it has been written fresh, so the
+    // next run counts again from this one.
+    if (state?.problem) {
+      console.error(`site-publish: ERROR: the replacing state ${state.problem}; it was written fresh from `
+        + 'this run, so its counts started again at 1');
+      return 1;
+    }
+    // A replacement is brief: the same transaction held as replacing in REPLACING_RUNS_ERROR runs
+    // in a row is not one, and is an error (the delta is still written: the hold is safe).
+    const stuck = replacingTooLong(d.manifest);
+    if (stuck.length) {
+      console.error(`site-publish: ERROR: ${stuck.length} transaction(s) held as "${REPLACING_NOTE}" in `
+        + `${REPLACING_RUNS_ERROR} or more runs in a row; the archive's files are not the bytes their rows `
+        + `name: ${stuck.slice(0, 8).join(' ')}`);
+      return 1;
+    }
     return 0;
   }
   if (cmd === 'audit') {

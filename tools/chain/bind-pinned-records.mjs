@@ -29,7 +29,8 @@
 //
 // Exactly two files change: the transaction's artifact entry in `snapshot.json` (`binding`,
 // `pin`, `debugDigest`) and its bundle in the transaction's `sourceBundles` file (`binding`,
-// `pin`, `debugSymbols`, `fileMap`, `debugDigest`). Each file is written in the formatting it
+// `pin`, `debugSymbols`, `fileMap`, `debugDigest`), and the row's `sourcesSha256` restated when it
+// states one. Each file is written in the formatting it
 // was committed in; a file whose bytes that formatting does not reproduce is refused, so the
 // tool never reformats what it did not change. Running it again changes nothing. `--check`
 // writes nothing and exits 1 when a file would change.
@@ -41,6 +42,7 @@
 // would change; 2 bad usage. tools/chain/bind-pinned-records-selftest.mjs is its test.
 
 import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bundleDebugDigestOf, rederiveFromRelease } from './lib/release-rederive.mjs';
@@ -172,8 +174,18 @@ export async function main(argv, log = (m) => console.error(m)) {
     const { releases } = JSON.parse(readFileSync(SOURCE_DISPLAY, 'utf8'));
     const out = await bindRecords({ snapshot, sources: JSON.parse(srcText), txHash, address, releases,
       expectDigest, fetchRelease: async () => readFileSync(tarball) });
-    const newSnap = render(out.snapshot, snapFmt);
     const newSrc = render(out.sources, srcFmt);
+    // THE ROW STATES ITS SOURCES' BYTES (S5-CONTAINER-BYTES, sourcesSha256): the file is rewritten,
+    // so the digest is restated from the bytes written; a reader would refuse the row otherwise.
+    // A row whose digest is not its file's now is refused: what it names is not this file.
+    if (typeof row.sourcesSha256 === 'string') {
+      const sha = (t) => createHash('sha256').update(t).digest('hex');
+      if (sha(srcText) !== row.sourcesSha256) {
+        throw new Refused(`${txHash} states sourcesSha256 ${row.sourcesSha256} and ${row.sourceBundles} has sha256 ${sha(srcText)}`);
+      }
+      out.snapshot.transactions.find((t) => t.txHash === txHash).sourcesSha256 = sha(newSrc);
+    }
+    const newSnap = render(out.snapshot, snapFmt);
     const changed = [[snapPath, snapText, newSnap], [srcPath, srcText, newSrc]].filter(([, a, b]) => a !== b);
     if (check) {
       for (const [p] of changed) log(`bind-pinned-records: ${p} would change`);

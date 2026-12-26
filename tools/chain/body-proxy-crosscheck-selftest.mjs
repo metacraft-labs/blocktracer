@@ -34,6 +34,9 @@ import { fileURLToPath } from 'node:url';
 import { startBodyProxy, CROSS_CHECKED, CROSS_CHECK_UNCOMPARED, canonicalJson } from './lib/body-proxy.mjs';
 import { crossCheckUrlFromArgv, CrossCheckUrlRefused } from './lib/cross-check-url.mjs';
 import { classifyRefusal } from './lib/refusal.mjs';
+import { useMetaDatV7Stub } from './lib/meta-dat-v7-stub.mjs';
+// The replaying tools this runs as children refuse to start without a meta.dat 7 converter.
+useMetaDatV7Stub();
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 // THE DECLARED COUNT. Every arm below is offline and host-independent, so this is the total,

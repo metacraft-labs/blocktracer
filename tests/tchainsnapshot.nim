@@ -687,6 +687,10 @@ proc violate(id, dir: string): string =
     swapped.add doc["blocks"][0]
     for i in 2 ..< doc["blocks"].len: swapped.add doc["blocks"][i]
     doc["blocks"] = swapped
+  of "S5-BLOCK-REPLACES":
+    # THE NEWEST BLOCK NAMES ITSELF as the block it replaced: the one value the member may
+    # never hold, and the only edit.
+    doc["blocks"][0]["replaces"] = doc["blocks"][0]["hash"]
   of "S5-CONTAINER-BYTES":
     # A FIGURE THAT IS WRONG RATHER THAN ABSENT. `containerBytes` is required of
     # a traced row and taken by an unguarded subscript, so deleting it reaches
@@ -1026,7 +1030,7 @@ proc encodingFor(id: string): ContainerEncoding =
 const RuleCases = [
   "S5-SNAPSHOT-PRESENT", "S5-FORMAT-UNKNOWN", "S5-CHAIN-NAMED", "S5-CHAIN-UNIQUE",
   "S5-MEMBERS-REQUIRED", "S5-ROW-MEMBERS-REQUIRED", "S5-COUNTS-PRESENT", "S5-COUNTS-ROWS", "S5-COUNTS-RECONCILE",
-  "S5-BLOCKS-ORDER",
+  "S5-BLOCKS-ORDER", "S5-BLOCK-REPLACES",
   "S5-RECORDER-LABEL-UNIQUE", "S5-CONTAINER-NONEMPTY", "S5-CONTAINER-NOT-PREENCODED",
   "S5-CONTAINER-BYTES", "S5-REASON-REQUIRED",
   "S5-REFUSALREASON-REQUIRED", "S5-REFUSALREASON-CLOSED", "S5-REFUSALREASON-FORBIDDEN",
@@ -1194,7 +1198,8 @@ suite "a refusal names the §5 rule it enforces, and the repaired snapshot inges
   # S5-REBUILD-ARTIFACTS-AGREE, SEC-962), 3 × 4 = 12.
   # 211 → 215: ONE rule added (S5-SIDECAR-DECIDED-CLASS, SEC-962), 1 × 4 = 4.
   # 215 → 219: ONE rule added (S5-CLASS-DECISIONS-DISAGREE, SEC-962), 1 × 4 = 4.
-  expectCount(219)
+  # 219 → 223: ONE rule added (S5-BLOCK-REPLACES, a reorg's swapped block), 1 × 4 = 4.
+  expectCount(223)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 #  THE VERSION REFUSAL IS THE SAME STATEMENT IN BOTH HALVES OF THE CONTRACT
@@ -6577,3 +6582,82 @@ suite "a transaction whose executed classes are not pinned binds no class":
   test "assertion count":
     # Measured: every ck of the nine cases above, the template's included.
     expectCount(113)
+
+# ── S5-CONTAINER-BYTES, THE STRONGER CHECK: A ROW THAT NAMES ITS FILES' BYTES ──────────
+#
+# A follower replacing a block's trace saves the row first and moves the files after
+# (tools/chain/lib/held-containers.mjs). A reader in between, or one holding the row from
+# before the save, could put one block's container beside another's sources under the same
+# names. A row stating `containerSha256` (and `sourcesSha256`, or by its absence no sources
+# file) names those bytes, and the reader checks the bytes it USES against the row it holds:
+# a mismatch is refused under S5-CONTAINER-BYTES, saying the next run should pass. The
+# subject is `PositionedTx`, the row with a source bundle AND positions, so both places the
+# reader reads its sources are reached. Wrong digests are STATED rather than bytes changed,
+# so no other check on the container can refuse first.
+proc ingestOr(dir, tag: string): string =
+  let o = tempOut(tag)
+  try:
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: o, snapshotDir: dir,
+                                        generation: "1", scope: isFull,
+                                        containerEncoding: ceIdentity))
+  except CatchableError as e:
+    result = e.msg
+  removeDir o
+
+proc stateDigests(dir: string, ct, src: string, dropSources = false) =
+  ## Put digests on `PositionedTx`'s row: "" means the true one, anything else is stated as is.
+  let snapPath = dir / "snapshot.json"
+  var snap = parseJson(readFile(snapPath))
+  for t in snap["transactions"]:
+    if t{"txHash"}.getStr != PositionedTx: continue
+    let srcRel = (if t{"sourceBundles"}.getStr.len > 0: t{"sourceBundles"}.getStr
+                  else: "sources" / (PositionedTx & ".json"))
+    t["containerSha256"] = %(if ct.len > 0: ct else: sha256Hex(readFile(dir / t["container"].getStr)))
+    if not dropSources:
+      t["sourcesSha256"] = %(if src.len > 0: src else: sha256Hex(readFile(dir / srcRel)))
+  writeFile(snapPath, pretty(snap, 1))
+
+suite "S5-CONTAINER-BYTES: a row that names its files' bytes is read only with those bytes":
+  asserted = 0
+  const Other = "0000000000000000000000000000000000000000000000000000000000000000"
+  const Replacing = "The follower is replacing this trace, the next run should pass"
+
+  test "CONTROL: the true digests of both files ingest":
+    let d = tempOut("digest-ok")
+    copyCapture(d)
+    stateDigests(d, "", "")
+    let said = ingestOr(d, "digest-ok-out")
+    if said.len > 0: checkpoint("refused: " & said)
+    ck said.len == 0
+    removeDir d
+
+  test "another container under the row's name is refused, citing the rule, the path and the replacement":
+    let d = tempOut("digest-ct")
+    copyCapture(d)
+    stateDigests(d, Other, "")
+    let said = ingestOr(d, "digest-ct-out")
+    ck cite("S5-CONTAINER-BYTES") in said
+    ck ("states containerSha256 " & Other) in said
+    ck Replacing in said
+    removeDir d
+
+  test "ORDER A: the right container beside another block's sources is refused (the sources are checked too)":
+    let d = tempOut("digest-src")
+    copyCapture(d)
+    stateDigests(d, "", Other)
+    let said = ingestOr(d, "digest-src-out")
+    ck cite("S5-CONTAINER-BYTES") in said
+    ck ("states sourcesSha256 " & Other) in said
+    removeDir d
+
+  test "a row decided with no sources file (containerSha256, no sourcesSha256) refuses a sources file it finds":
+    let d = tempOut("digest-nosrc")
+    copyCapture(d)
+    stateDigests(d, "", "", dropSources = true)
+    let said = ingestOr(d, "digest-nosrc-out")
+    ck cite("S5-CONTAINER-BYTES") in said
+    ck "and no sources digest" in said
+    removeDir d
+
+  test "assertion count":
+    expectCount(8)

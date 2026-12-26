@@ -590,6 +590,45 @@ proc shortHash(s: string): string =
   ## A short, stable label for a hash-like string — used in prose, never as an id.
   if s.len <= 12: s else: s[0 .. 9] & "…"
 
+proc readStated(snapPath, txHash, path, member: string, stated: JsonNode,
+                statesContainer: bool, present: var bool, mayBeAbsent = true): string =
+  ## S5-CONTAINER-BYTES, THE STRONGER CHECK: read the file at `path` ONCE and return the bytes this
+  ## reader then uses, refused unless they are the ones the row names. A row stating `member`
+  ## (`containerSha256`, `sourcesSha256`) names its file's exact bytes; a row stating
+  ## `containerSha256` and no `sourcesSha256` was decided with no sources file, so finding one is
+  ## the same refusal (`stated` is the row's `member`, `statesContainer` whether it states
+  ## `containerSha256`; both read at the call, where the contract census sees them). Every byte used is checked against the row THIS reader holds, so a producer
+  ## replacing a trace (lib/held-containers.mjs moves a replaced block's replay in after saving the
+  ## row that names it) is never read as a mix of two blocks, in any order. A row with neither
+  ## member is read as before: by size only (`containerBytes`, below).
+  ## `present` says whether the file was there. A file that is absent and may not be
+  ## (`mayBeAbsent = false`, a container) raises as reading it always did, unless the row
+  ## states its digest, which is then the refusal.
+  present = fileExists(path)
+  let bytes = if present: readFile(path) else: ""
+  var problem = ""
+  if stated != nil and stated.kind == JString:
+    if not present:
+      problem = "states " & member & " " & stated.getStr & " and there is no file at " & path
+    else:
+      let got = sha256Hex(bytes)
+      if got != stated.getStr:
+        problem = "states " & member & " " & stated.getStr & " and the file at " & path &
+                  " has sha256 " & got
+  elif member == "sourcesSha256" and statesContainer and present:
+    problem = "states its container's digest and no sources digest (it was decided with no " &
+              "sources file), and there is a sources file at " & path
+  if problem.len == 0 and not present and not mayBeAbsent:
+    discard readFile(path)   # the error reading it always gave
+  if problem.len > 0:
+    raise newException(ValueError,
+      RuleContainerBytes &
+      "transaction " & shortHash(txHash) & " of " & snapPath & " " & problem &
+      ". The follower is replacing this trace, the next run should pass; the same " &
+      "transaction refused in three runs in a row is not that, and is an error. " &
+      ruleStatement("S5-CONTAINER-BYTES"))
+  bytes
+
 proc sourceBundleObject(chain, codeHash, provider, language: string,
                         files: seq[tuple[path, content: string]],
                         attestation: JsonNode): JsonNode =
@@ -1347,6 +1386,22 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           " after block " & $prev & ", so `blocks` is not newest first. " &
           ruleStatement("S5-BLOCKS-ORDER"))
       prev = n
+  # ── `replaces`: THE BLOCK A PRODUCER SWAPPED OUT AT THIS HEIGHT ──────────────
+  #
+  # A producer that adopted a reorg names the block it recorded here before; the archive
+  # takes another block at a height it holds only under that name, and a rebuild from the
+  # archive picks, per height, the block no other replaces. Not published. A block naming
+  # itself, or naming something that is not an identifier, would make that choice wrong.
+  block blockReplaces:
+    for b in snap["blocks"]:
+      let rep = b{"replaces"}
+      if rep == nil: continue
+      if rep.kind != JString or rep.getStr.len == 0 or rep.getStr == b["hash"].getStr:
+        raise newException(ValueError,
+          RuleBlockReplaces &
+          "block " & b["hash"].getStr & " (number " & $b["number"].getInt & ") in " & snapPath &
+          " states `replaces` as " & $rep & ", which is not the identifier of another block. " &
+          ruleStatement("S5-BLOCK-REPLACES"))
   for t in snap["transactions"]:
     # ── THE OUTCOME IS A CLOSED SET, AND THE FOURTH BUCKET IS WHY ────────────
     #
@@ -2725,8 +2780,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
             (if aPinIsObject: aPin{"name"} else: nil),
             (if aPinIsObject: aPin{"version"} else: nil),
             (if aPinIsObject: aPin{"integrity"} else: nil))
-      if fileExists(srcPath):
-        let capturedDoc = parseJson(readFile(srcPath))
+      # A row stating `sourcesSha256` with no file is refused by `readStated`, so it is read then too.
+      if fileExists(srcPath) or t{"sourcesSha256"}.getStr.len > 0:
+        var srcPresent = false
+        let capturedDoc = parseJson(readStated(snapPath, txHash, srcPath, "sourcesSha256", t{"sourcesSha256"}, t{"containerSha256"}.getStr.len > 0, srcPresent))
         let capturedBundles = capturedDoc{"bundles"}
         if capturedBundles != nil and capturedBundles.kind == JArray:
           for b in capturedBundles:
@@ -3604,7 +3661,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # ---- the artifact: manifest + the real container --------------------
       # Its address is derived below, after the source bundles: the display
       # decision is one of its inputs (Trace-Artifacts.md §2.1a).
-      let ctBytes = readFile(cfg.snapshotDir / t["container"].getStr)
+      var ctPresent = false
+      let ctBytes = readStated(snapPath, txHash, cfg.snapshotDir / t["container"].getStr,
+                               "containerSha256", t{"containerSha256"}, true, ctPresent,
+                               mayBeAbsent = false)
       if ctBytes.len == 0:
         raise newException(ValueError,
           RuleContainerNonEmpty &
@@ -3862,7 +3922,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
             why & " and this snapshot carries no source bundle for it (looked for " &
             srcPath & "); refusing to publish positions with no text to put behind " &
             "them, which would put the debugger's source pane on a file it cannot fetch")
-        let srcDoc = parseJson(readFile(srcPath))
+        var srcPresent = false
+        let srcDoc = parseJson(readStated(snapPath, txHash, srcPath, "sourcesSha256", t{"sourcesSha256"}, t{"containerSha256"}.getStr.len > 0, srcPresent))
         let bundleList = srcDoc{"bundles"}
         if bundleList == nil or bundleList.kind != JArray or bundleList.len == 0:
           raise newException(ValueError,
