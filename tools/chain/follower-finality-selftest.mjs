@@ -1292,6 +1292,39 @@ test('follow-chain.mjs passes its log and the finalized tip to the backfill');
      /recordBlocks\(snap, \{\s*from, to: recordTo,[\s\S]{0,200}?\n\s*seen, knownBlocks, deferred, heartbeat, log, finalized,\s*\}\)/.test(code));
 }
 
+test('a replay a reorg moved, that the new block does not list, no longer holds the record below its height');
+{
+  const fin = await import('./lib/finality.mjs');
+  const d = new fin.DeferredCandidates();
+  const M = h('MOVED'), K = h('KEPT');
+  d.defer([{ txHash: M, blockNumber: 106 }, { txHash: K, blockNumber: 106 }]);
+  const before = d.ceiling(110, 100);
+  const unfit = d.notListed(106, null);
+  const released = d.notListed(106, new Set([K]));
+  ck('the block at its height listing it no longer: released (and only it), and the ceiling is no longer held by it; an unfit answer releases nothing',
+     before === 105 && unfit.length === 0 && released.join() === M && d.has(K) && !d.has(M) && d.ceiling(110, 100) === 105
+     && d.notListed(106, new Set()).join() === K && d.ceiling(110, 100) === 110);
+  const hd = (n, mana = '0x1') => ({ hash: h(`B${n}`), header: { globalVariables: { blockNumber: n }, totalManaUsed: mana } });
+  ck('listedInAnswer: an empty block lists nothing, a missing header is unfit (null)',
+     fin.listedInAnswer(7, hd(7, '0x0'), null)?.size === 0 && fin.listedInAnswer(7, null, null) === null);
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  ck('follow-chain asks, for every window height with an answer, which deferred candidates it no longer lists',
+     /for \(const tx of deferred\.notListed\(n, listedInAnswer\(n, head, full\)\)\)/.test(code)
+     && code.indexOf('deferred.notListed(n,') < code.indexOf('candidates.push(...windowBlockCandidates('));
+}
+
+test('the rows a tick replayed are saved before a dropped group\'s held folder is removed, and a failed removal ends nothing');
+{
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  const save = code.indexOf('if (unsaved && !dryRun) {');
+  const discard = code.indexOf('try { await discardHeldBlocks(snapDir, droppedHashes); }');
+  ck('the save of `unsaved` comes first, and the removal is inside try, said as held-discard-failed',
+     save > 0 && discard > save && /catch \(e\) \{\s*log\(\{ event: 'held-discard-failed'/.test(code.slice(discard))
+     && !/\n\s*if \(!dryRun\) await discardHeldBlocks\(/.test(code));
+}
+
 // 23 → 24 (L6): the backfilled canonical rows carry no retired `not-first-in-block`.
 // 24 → 46: the bounded tick (lib/follower-tick.mjs) — the flags, a burst in fake time (re-poll,
 // block boundary, the new tip seen first, order kept), progress held below a block a tick
@@ -2138,7 +2171,9 @@ await guarded(4, async () => {
 // 237 → 245: own read: unfit unrecorded answers and moved blocks hold the record (3, a mutant);
 // one row per transaction (1); the paused group driven, and heldHashes (4, a mutant).
 // 245 → 247: a swapped block names the one it replaced (`replaces`), window and finality (2).
-const EXPECTED = 247;
+// 247 → 251: a moved replay the new block does not list is released (3); the save before a
+// removal of held folders (1).
+const EXPECTED = 251;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
   console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`);

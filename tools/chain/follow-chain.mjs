@@ -160,7 +160,7 @@ import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { reconcileFinalized, windowBlockCandidates, DeferredCandidates, recordBlocks,
          recordedReplacement, PendingReplacements, trackHeldReplacement, trackOpenReplacement, replayBlockMoved,
-         unfitUnrecordedAnswer, heldPauseStep }
+         unfitUnrecordedAnswer, heldPauseStep, listedInAnswer }
   from './lib/finality.mjs';
 import { heldBase, promoteHeld, discardHeld, discardHeldBlocks, recoverHeld } from './lib/held-containers.mjs';
 import { parseTickBound, runBoundedTick } from './lib/follower-tick.mjs';
@@ -826,6 +826,11 @@ async function main() {
         log({ event: 'window-reorg-found', block: n, was: rep.was, now: rep.now, txs: rep.row.transactions.length });
       }
       if (unfitUnrecordedAnswer({ knownBlocks, n, head, full })) unfitLow = Math.min(unfitLow, n);
+      // A REPLAY THE REORG MOVED, AND THE NEW BLOCK DOES NOT LIST: no longer deferred here.
+      for (const tx of deferred.notListed(n, listedInAnswer(n, head, full))) {
+        log({ event: 'deferred-not-listed', tx, block: n,
+              consequence: 'the block at this height no longer lists it; it no longer holds the record below it' });
+      }
       if (empty) continue;
       // EVERY TRANSACTION OF THE BLOCK, IN INDEX ORDER (L6, intra-block replay). This
       // skipped index > 0 as `not-first-in-block`, because the runtime could replay only the
@@ -1260,12 +1265,22 @@ async function main() {
     // Every pending block's whole `.held/<hash>/` goes with it, whatever wrote there.
     const droppedHashes = pending.heldHashes();
     pending.discardIncomplete({ seen, log });
-    if (!dryRun) await discardHeldBlocks(snapDir, droppedHashes);
     // What the tick changed while a replacement was held (rows of other blocks, an install with no
-    // replay), saved now that nothing is held; then the installed swaps' held files go in place.
+    // replay), saved now that nothing is held, BEFORE anything is removed: a removal that fails
+    // must not cost the rows this tick replayed. Then the installed swaps' held files go in place.
     if (unsaved && !dryRun) {
       recount(snap);
       await saveSnapshot(snap);
+    }
+    // The dropped groups' held folders: no row names them. A removal that fails is said and left;
+    // the next replay into that folder clears it first (`heldBase`), and a restart's recovery
+    // (`recoverHeld`) settles what is left.
+    if (!dryRun) {
+      try { await discardHeldBlocks(snapDir, droppedHashes); }
+      catch (e) {
+        log({ event: 'held-discard-failed', blocks: droppedHashes, why: String(e?.message ?? e).split('\n')[0],
+              consequence: 'the rows are saved; the held files stay until the next replay there or a restart clears them' });
+      }
     }
     // After the tick's saves: every move still waiting (one that failed earlier included).
     if (!dryRun && installedHeld.length) installedHeld.push(...await promoteHeld(snapDir, installedHeld.splice(0), log, { snap }));

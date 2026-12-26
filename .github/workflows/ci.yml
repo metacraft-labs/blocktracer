@@ -1464,7 +1464,7 @@ jobs:
         run: node tools/chain/reverify-selftest.mjs
 
       - name: Does the follower replace a block a reorg replaced?
-        # 247 assertions, host-independent: the node is a function over a canonical chain
+        # 251 assertions, host-independent: the node is a function over a canonical chain
         # (one arm serves it on loopback to a --dry-run follower).
         #
         # The follower records blocks up to the proposed tip; lib/finality.mjs re-checks each

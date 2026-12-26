@@ -109,6 +109,15 @@ export function replayBlockMoved(c, before, after, decided = {}) {
  * tick either: the backfill would read the block again on its own and write every transaction a
  * late row while it is still in the window. The follower holds the record below it.
  */
+/** The transactions a poll's answer for block `n` lists, or null when the answer is not fit to be
+ *  believed (no header, a header or a transaction list that does not answer `n`). */
+export function listedInAnswer(n, head, full) {
+  if (!head || headerAnswerProblem(n, head)) return null;
+  if (isEmptyBlock(head)) return new Set();
+  if (transactionsAnswerProblem(n, head, full)) return null;
+  return new Set((full?.body?.txEffects ?? []).map((e) => e.txHash));
+}
+
 export function unfitUnrecordedAnswer({ knownBlocks, n, head, full }) {
   if (knownBlocks.has(n)) return false;
   if (!head || headerAnswerProblem(n, head)) return true;
@@ -437,6 +446,19 @@ export class DeferredCandidates {
     if (!this.byTx.has(txHash)) return undefined;
     this.byTx.delete(txHash);
     return DEFERRED_OBSERVED_AS;
+  }
+  /**
+   * A candidate the node no longer lists at its height is no longer deferred there: a replay that
+   * ran on a block a reorg replaced (`replay-block-moved`) is deferred at the height it had, and
+   * when the new block there does not list it, nothing would reach it again before finality and
+   * the record would stay below that height. `listed`: the transactions a FIT answer for block
+   * `n` lists (null for an unfit answer, which releases nothing). Returns the released.
+   */
+  notListed(n, listed) {
+    if (listed === null) return [];
+    const out = [];
+    for (const [t, at] of [...this.byTx]) if (at === n && !listed.has(t)) { this.byTx.delete(t); out.push(t); }
+    return out;
   }
   /** Forget what can no longer matter: a candidate with a row, or one at or below `recordedTo`. */
   prune(seen, recordedTo) {
