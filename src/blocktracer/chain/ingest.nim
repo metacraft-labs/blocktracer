@@ -3508,6 +3508,11 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       stateNode["sourceWithheld"] =
         if txWithheld.len > 0: %txWithheld else: newJNull()
     if facts.order.kind == tokBlockIndex:
+      # WHERE THIS GENERATION HOLDS IT. The facts are never rewritten once served, so a
+      # transaction that a reorganisation moved to another block would go on naming the
+      # first one. The state is where that can change, and a reader takes it from here.
+      stateNode["inclusion"] = %*{"block": facts.order.obBlock,
+        "height": facts.order.obHeight, "index": facts.order.obIndex}
       let e = epochOf(height)
       if e notin txStateByEpoch: txStateByEpoch[e] = newJObject()
       txStateByEpoch[e][txStateKey(identifierEncoding, txHash)] = stateNode

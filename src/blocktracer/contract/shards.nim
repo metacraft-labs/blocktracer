@@ -56,7 +56,7 @@
 ## our own namespace, which is how a registry edit comes to move every published
 ## container.
 
-import std/strutils
+import std/[algorithm, strutils]
 import ./identifier_encoding
 export identifier_encoding
 
@@ -250,7 +250,8 @@ func blockIndexShardPath*(chain, generation: string, epoch: int): string =
   "d/" & chain & "/g/" & generation & "/blocks/" & $epoch & ".json"
 
 func txStateShardPath*(chain, generation: string, epoch: int): string =
-  ## `{"chain", "epoch", "states": {<tx key form>: {"canonical", "finality"}}}` for the
+  ## `{"chain", "epoch", "states": {<tx key form>: {"canonical", "finality",
+  ## "inclusion": {"block", "height", "index"}, …}}}` for the
   ## transactions of blocks in `epoch`. Replaces one `txStatePath` object per transaction
   ## for chains ordered by block height.
   "d/" & chain & "/g/" & generation & "/txstate/e" & $epoch & ".json"
@@ -270,6 +271,15 @@ func txStateShardEpoch*(path: string): int =
   for c in digits:
     if c notin {'0'..'9'}: return -1
   parseInt(digits)
+
+func nearestEpochs*(listed: seq[int], epoch: int): seq[int] =
+  ## `listed`, nearest to `epoch` first: the order in which a transaction's state is
+  ## looked for. Its facts are never rewritten, so they can state the height a
+  ## reorganisation took it from; the state is then with the height it has now.
+  result = listed
+  result.sort(proc (a, b: int): int =
+    result = cmp(abs(a - epoch), abs(b - epoch))
+    if result == 0: result = cmp(b, a))
 
 func genScopedSuffix*(path: string): string =
   ## `d/<chain>/g/<gen>/<suffix>` → `<suffix>`; "" when the path is not generation-scoped.

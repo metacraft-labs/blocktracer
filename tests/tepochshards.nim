@@ -21,6 +21,7 @@ import ../src/blocktracer/chain/ingest
 import ../src/blocktracer/validator
 import ../src/blocktracer/contract/shards
 import ../src/blocktracer/contract/identifier_encoding
+import ../src/blocktracer/chain/[source_display, display_decision]
 import ../src/blocktracer_client
 
 let liveMainnet = currentSourcePath().parentDir / "fixtures" / "chain-snapshots" /
@@ -124,6 +125,41 @@ suite "M1/M2/I1 — epoch shards, carried forward by path":
     ck heights("d/" & chain & "/g/gB/root.json", merged) ==
        heights("d/" & chain & "/g/gB/root.json", full)
 
+  test "the ingest states where each transaction is, and the validator compares it":
+    let enc = hexIdentifierEncoding()
+    var shards: Table[int, JsonNode]
+    for p in rootFull["txstate"]:
+      shards[txStateShardEpoch(p.getStr)] = parseJson(readFile(full / p.getStr))
+    var seen, wrong = 0
+    for f in files(full / "d" / chain / "block"):
+      let b = parseJson(readFile(full / "d" / chain / "block" / f))
+      for i, tx in b["transactions"].getElems:
+        inc seen
+        let now = shards[epochOf(b["height"].getInt)]["states"][txStateKey(enc, tx.getStr)]{"inclusion"}
+        if now{"block"} != b["hash"] or now{"height"} != b["height"] or now{"index"}.getInt(-1) != i:
+          inc wrong
+    ck seen == 9 and wrong == 0
+    let path = full / txStateShardPath(chain, "gB", 79)
+    let kept = readFile(path)
+    for (member, bad) in [("block", %("0x" & "5a".repeat(32))), ("height", %"79990"), ("index", newJNull())]:
+      var s = parseJson(kept)
+      for key, st in s["states"]:
+        st["inclusion"][member] = bad
+        break
+      writeFile(path, $s)
+      ck validateTree(full).anyIt("inclusion does not name the block" in it)
+    writeFile(path, kept)
+    # A second state for one transaction, in another epoch's shard.
+    let path80 = full / txStateShardPath(chain, "gB", 80)
+    let kept80 = readFile(path80)
+    var s80 = parseJson(kept80)
+    for key, st in parseJson(kept)["states"]:
+      s80["states"][key] = st
+      break
+    writeFile(path80, $s80)
+    ck validateTree(full).anyIt("the shard of epoch 80 has a state for" in it)
+    writeFile(path80, kept80)
+
   test "MUTATION BITE: a carried shard that is gone is a dangling reference":
     let broken = work / "broken"
     copyDir(work / "merged", broken)
@@ -155,6 +191,72 @@ suite "the Client SDK reads through the listing":
       let r2 = store.transaction(opened.session, open0)
       ck r2.outcome == roFound and r2.view.hasState
 
+  test "a transaction moved to another block is where the state says, not where its facts say":
+    # The facts object is the stored one, never rewritten; the generation's state moved.
+    let snap = parseJson(readFile(work / "snapB" / "snapshot.json"))
+    var tx = ""
+    for t in snap["transactions"]:
+      if epochOf(t["blockNumber"].getInt) == 79: tx = t["txHash"].getStr
+    let shard79 = merged / txStateShardPath(chain, "gA", 79)
+    let shard80 = merged / txStateShardPath(chain, "gB", 80)
+    let was79 = readFile(shard79)
+    let was80 = readFile(shard80)
+    let before = store.transaction(opened.session, tx)
+    ck before.outcome == roFound and epochOf(before.view.facts.order.obHeight) == 79
+    const Other = "0x" & "5a".repeat(32)
+    # In the same epoch.
+    var s79 = parseJson(was79)
+    let key = txStateKey(opened.session.identifierEncoding, tx)
+    s79["states"][key]["inclusion"] = %*{"block": Other, "height": 79_990, "index": 3}
+    writeFile(shard79, $s79)
+    let near = store.transaction(opened.session, tx)
+    ck near.view.facts.order.obBlock == Other and near.view.facts.order.obHeight == 79_990 and
+       near.view.facts.order.obIndex == 3
+    # Over the epoch's border: its state is in the next shard.
+    var s80 = parseJson(was80)
+    s80["states"][key] = %*{"canonical": true, "finality": "pending",
+      "inclusion": {"block": Other, "height": 80_001, "index": 0}}
+    s79["states"].delete(key)
+    writeFile(shard79, $s79)
+    writeFile(shard80, $s80)
+    let far = store.transaction(opened.session, tx)
+    ck far.view.hasState and far.view.facts.order.obHeight == 80_001
+    # A state without the member is an older generation's: the facts stand.
+    s80["states"][key].delete("inclusion")
+    writeFile(shard80, $s80)
+    ck store.transaction(opened.session, tx).view.facts.order.obBlock == before.view.facts.order.obBlock
+    # Half an inclusion is damage, not an older generation.
+    s80["states"][key]["inclusion"] = %*{"height": 80_001}
+    writeFile(shard80, $s80)
+    ck store.transaction(opened.session, tx).outcome == roMalformed
+    writeFile(shard79, was79)
+    writeFile(shard80, was80)
+
+  test "a moved transaction is found when the epoch of its facts has no shard any more":
+    let snap = parseJson(readFile(work / "snapB" / "snapshot.json"))
+    var tx = ""
+    for t in snap["transactions"]:
+      if epochOf(t["blockNumber"].getInt) == 80: tx = t["txHash"].getStr
+    let enc = opened.session.identifierEncoding
+    let shard79 = merged / txStateShardPath(chain, "gA", 79)
+    let rootFile = merged / "d" / chain / "g" / "gB" / "root.json"
+    let was79 = readFile(shard79)
+    let wasRoot = readFile(rootFile)
+    var s79 = parseJson(was79)
+    s79["states"][txStateKey(enc, tx)] = %*{"canonical": true, "finality": "pending",
+      "sourceWithheld": nil, "inclusion": {"block": "0x" & "5a".repeat(32), "height": 79_999, "index": 0}}
+    var root = parseJson(wasRoot)
+    root["maps"]["txstate"] = %[txStateShardPath(chain, "gA", 79)]
+    writeFile(shard79, $s79)
+    writeFile(rootFile, $root)
+    let r = store.transaction(openChain(store, chain).session, tx)
+    ck r.view.hasState and r.view.canonical and r.view.facts.order.obHeight == 79_999
+    # The publisher's own scan looks it up the same way.
+    ck servedSourceWithheld(fileReader([merged]), chain, tx, 80_000, enc) == ""
+    writeFile(shard79, was79)
+    writeFile(rootFile, wasRoot)
+    ck nearestEpochs(@[3, 80, 78, 79, 81], 80) == @[80, 81, 79, 78, 3]
+
   test "readTxState without a height finds it through the facts":
     let snap = parseJson(readFile(work / "snapB" / "snapshot.json"))
     let tx = snap["transactions"][0]["txHash"].getStr
@@ -176,5 +278,5 @@ suite "the Client SDK reads through the listing":
     ck txStateShardEpoch(txStateShardPath(chain, "g", 80)) == 80
 
   test "assertion count":
-    ck asserted == 25
+    ck asserted == 38
     removeDir work

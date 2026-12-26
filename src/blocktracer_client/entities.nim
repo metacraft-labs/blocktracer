@@ -15,7 +15,7 @@
 ## pointer object cached across a navigation is the classic explorer bug §5.1
 ## names.
 
-import std/[algorithm, json, sets, strutils, tables]
+import std/[algorithm, json, sequtils, sets, strutils, tables]
 import ./store
 import ./paths
 import ./decode
@@ -51,7 +51,8 @@ proc readTxState*(store: ObjectStore, session: ChainSession, txHash: string,
   ## The `{canonical, finality, …}` state of one transaction in this generation.
   ##
   ## When the root lists per-epoch shards, the transaction's shard is the one
-  ## for `epochOf(height)`; a caller that does not know the height lets this
+  ## for `epochOf(height)`, or the nearest one that has it (`nearestEpochs`);
+  ## a caller that does not know the height lets this
   ## read the transaction's facts for it (one read). Otherwise the
   ## per-transaction object, as every older generation publishes it.
   var shards = initTable[int, string]()
@@ -65,13 +66,14 @@ proc readTxState*(store: ObjectStore, session: ChainSession, txHash: string,
       if f.found and f.error.len == 0 and f.node.kind == JObject:
         let o = f.node{"order"}
         if o != nil and o.kind == JObject: h = o{"height"}.getInt(-1)
-    if h >= 0 and epochOf(h) in shards:
-      let s = store.getJson(shards[epochOf(h)])
-      if not s.found or s.error.len > 0: return s
+    if h >= 0:
       let key = txStateKey(session.identifierEncoding, txHash)
-      let st = s.node{"states"}{key}
-      if st == nil or st.kind != JObject: return JsonResponse(found: false)
-      return JsonResponse(found: true, node: st)
+      for e in nearestEpochs(toSeq(shards.keys), epochOf(h)):
+        let s = store.getJson(shards[e])
+        if not s.found or s.error.len > 0: return s
+        let st = s.node{"states"}{key}
+        if st != nil and st.kind == JObject: return JsonResponse(found: true, node: st)
+      return JsonResponse(found: false)
   store.getJson(txStatePath(session.chain, session.generation, txHash,
                             session.identifierEncoding))
 
@@ -356,6 +358,18 @@ proc transaction*(store: ObjectStore, session: ChainSession,
     v.hasState = true
     v.canonical = st.node{"canonical"}.getBool
     v.finality = st.node{"finality"}.getStr
+    # THE BLOCK THAT HOLDS IT NOW is the state's to say (a generation published before
+    # the member existed states none, and the facts' own stands).
+    let now = st.node{"inclusion"}
+    if v.facts.order.kind == tokBlockIndex and now != nil and now.kind == JObject:
+      let blockHash = now{"block"}.getStr
+      let height = now{"height"}.getInt(-1)
+      let index = now{"index"}.getInt(-1)
+      if blockHash.len == 0 or height < 0 or index < 0:
+        return TransactionResult(outcome: roMalformed,
+          reason: "the state of " & txHash & " names no whole inclusion")
+      v.facts.order = TxOrder(kind: tokBlockIndex, obBlock: blockHash,
+                              obHeight: height, obIndex: index)
   # WHETHER ANY CLASS OF THIS TRANSACTION MAY BE SHOWN AT SOURCE LEVEL: only where the
   # txstate says null. A reason, an absent member or an absent state withholds them all.
   if sourceDisplayJudges(session):

@@ -998,7 +998,8 @@ proc readSourceWithheld(v: var Validator, chain, ctx: string, st: JsonNode) =
   v.currentTxWithheld = sourceWithheldMember(st)
 
 proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
-                      txShards: Table[int, JsonNode]) =
+                      txShards: Table[int, JsonNode],
+                      inBlock: string, inHeight: int) =
   v.walkedTx.add txHash
   v.currentTxWithheld = ""
   # Folded shard, RAW name — see the exemption above. Not a bug, and not to be
@@ -1078,17 +1079,31 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
   # per-transaction object every older generation publishes.
   let fh = (if f != nil: f{"order"}{"height"} else: nil)
   if txShards.len > 0 and fh != nil and fh.kind == JInt:
-    let e = epochOf(fh.getInt)
+    # The block that lists it says where it is; its facts can state the height a
+    # reorganisation took it from. One state, in that epoch's shard and in no other:
+    # a reader starts at the facts' height and takes the first it finds.
+    let key = txStateKey(v.encodingFor(chain), txHash)
+    let e = epochOf(if inHeight >= 0: inHeight else: fh.getInt)
     let ctx = "txstate epoch " & $e & " ← " & frel
+    for other, shard in txShards:
+      if other != e and shard != nil and shard{"states"}{key} != nil:
+        v.err(ctx, "the shard of epoch " & $other & " has a state for " & txHash & " too")
     if e notin txShards:
       v.err(ctx, "the root lists txstate shards and none for this transaction's epoch")
     elif txShards[e] != nil:
-      let st = txShards[e]{"states"}{txStateKey(v.encodingFor(chain), txHash)}
+      let st = txShards[e]{"states"}{key}
       if st == nil:
         v.err(ctx, "the epoch's txstate shard has no state for " & txHash)
       else:
         discard v.need(st, ctx, "canonical")
         discard v.need(st, ctx, "finality")
+        # Optional: a generation published before it states none.
+        let now = st{"inclusion"}
+        if now != nil:
+          if now{"block"}.getStr != inBlock or now{"height"}.getInt(-1) != inHeight or
+             now{"index"}.getInt(-1) < 0:
+            v.err(ctx, "inclusion does not name the block that lists the transaction, " &
+                  inBlock & " at " & $inHeight)
         v.readSourceWithheld(chain, ctx, st)
   else:
     let strel = "d" / chain / "g" / gen / "txstate" / sh / txHash & ".json"
@@ -1371,7 +1386,8 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
                              (if bd != nil: bd{"hash"}.getStr else: ""))
       if bd == nil: continue
       for tx in bd{"transactions"}.getElems:
-        v.checkTransaction(chain, tx.getStr, gen, tsv, txShards)
+        v.checkTransaction(chain, tx.getStr, gen, tsv, txShards,
+                           bd{"hash"}.getStr, bd{"height"}.getInt(-1))
   # address lists -> segments
   for p in maps{"addr"}.getElems:
     let al = v.loadJson(p.getStr)

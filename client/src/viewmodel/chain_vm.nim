@@ -156,15 +156,12 @@ proc readReIncludedIn*(vm: ChainVM; txHash: string): string =
   ## overflow. `TransactionVM.load` calls this and stores the answer in a
   ## signal, which is what `reorgStateOf` then reads.
   ##
-  ## Static-Site-Architecture.md §2.3b puts "orphan/**re-inclusion state**" in
-  ## the `GenerationTransactionState` layer, and the Client SDK's
-  ## `TransactionView` decodes only `canonical` and `finality` from it. **No
-  ## producer in this repository writes a re-inclusion field**, and the spec
-  ## states no key name for it, so this reads the two plausible spellings and
-  ## reports nothing when neither is present. That keeps §14's "with the new
-  ## location if the transaction was re-included" reachable without pretending
-  ## the field exists: a tree that does not carry it yields
-  ## `ccReorganisedAway`, which is the correct weaker answer.
+  ## Static-Site-Architecture.md §2.3b puts "orphan/**re-inclusion state**" in the
+  ## `GenerationTransactionState` layer. This repository's producer writes it as
+  ## `inclusion`, which `TransactionView` already reads: a transaction that moved is
+  ## canonical, and its page names the block it is in now. This one is for a state that
+  ## says "not canonical" and names a new location itself. No producer here writes that,
+  ## and a tree without it yields `ccReorganisedAway`.
   if not vm.registry.hasSession.val: return ""
   let session = vm.registry.session.val
   let r = vm.store.readTxState(session, txHash)

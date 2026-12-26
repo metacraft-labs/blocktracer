@@ -20,7 +20,7 @@
 ## every surface it publishes (the bundle and its `/src` pointer, the positions, the
 ## call frames, the manifest's `sourceLevel`) reads that one answer.
 
-import std/[json, strutils, tables]
+import std/[json, sequtils, strutils, tables]
 import ../contract/sha256
 import std/sha1
 import ../contract/[shards, identifier_encoding]
@@ -1007,7 +1007,7 @@ proc servedSourceWithheld*(read: PublishedRead, chain, txHash: string, height: i
                            enc: ChainIdentifierEncoding): string =
   ## `sourceWithheldMember` of the transaction's txstate in the generation the chain's
   ## `d/<chain>/current.json` serves: from its epoch shard where the generation root
-  ## lists txstate shards (found by `height`), otherwise from the per-transaction
+  ## lists txstate shards (found by `height`, `nearestEpochs`), otherwise from the per-transaction
   ## object. Anything that cannot be read is `SourceWithheldUnstated`.
   proc node(rel: string): JsonNode =
     let r = read(rel)
@@ -1023,10 +1023,15 @@ proc servedSourceWithheld*(read: PublishedRead, chain, txHash: string, height: i
       let e = txStateShardEpoch(p.getStr)
       if e >= 0: shardOfEpoch[e] = p.getStr
   if shardOfEpoch.len > 0:
-    if height < 0 or epochOf(height) notin shardOfEpoch: return SourceWithheldUnstated
-    let shard = node(shardOfEpoch[epochOf(height)])
-    if shard == nil or shard.kind != JObject: return SourceWithheldUnstated
-    return sourceWithheldMember(shard{"states"}{txStateKey(enc, txHash)})
+    if height < 0: return SourceWithheldUnstated
+    for e in nearestEpochs(toSeq(shardOfEpoch.keys), epochOf(height)):
+      let shard = node(shardOfEpoch[e])
+      if shard == nil or shard.kind != JObject: return SourceWithheldUnstated
+      let states = shard{"states"}
+      if states == nil or states.kind != JObject: return SourceWithheldUnstated
+      let st = states{txStateKey(enc, txHash)}
+      if st != nil: return sourceWithheldMember(st)
+    return SourceWithheldUnstated
   sourceWithheldMember(node(txStatePath(chain, gen, txHash, enc)))
 
 proc admissionOf*(chain, codeHash: string, judged, syntheticGeneration: bool,

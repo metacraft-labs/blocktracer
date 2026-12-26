@@ -330,6 +330,16 @@ formats live in one place each — `src/blocktracer/contract/searchidx.nim` (the
 `.bin` codecs) and `src/blocktracer/contract/entrypage.nim` (the inlined-data island)
 — so producer and validator cannot drift (§2.9).
 
+### Where a transaction is now: `inclusion` in its generation state
+
+For a chain ordered by block, each entry of a `txstate` shard carries
+`inclusion: {block, height, index}`: the block that holds the transaction in this
+generation. The facts under `/d/{chain}/tx/**` are never rewritten once served, so after a
+reorganisation their `order` can name the block that held it before. A reader takes the
+position from the state, and from the facts only when the state has no `inclusion`. The
+state is in the shard of the epoch of its own `inclusion`; a reader that finds none in the
+epoch of the facts looks in the other listed shards, the nearest first.
+
 ### D4 — The global hash index `/idx/hash/{version}/{prefix}.bin`
 
 **Decision.** A binary shard per occupied prefix. The shard key is the leading

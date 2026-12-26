@@ -57,7 +57,8 @@ proc txIsland*(r: DataRoot, info: ChainInfo, txHash: string): JsonNode =
     let key = txStateKey(enc, txHash)
     for p in info.session.root.txstatePaths:
       let epoch = txStateShardEpoch(p)
-      let covers = (if epoch >= 0: height >= 0 and epoch == epochOf(height)
+      # Any shard can hold it (`nearestEpochs`), so each one must be readable.
+      let covers = (if epoch >= 0: height >= 0
                     else: p.endsWith("/" & key & ".json"))
       if covers: discard required(info.store, p, "tx state")
   let txstate = optional(st, "txstate of " & txHash, "tx state")
