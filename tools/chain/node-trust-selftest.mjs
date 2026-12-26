@@ -368,7 +368,8 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
       // The swap in place: not while a replaced block is held (lib/finality.mjs PendingReplacements); still the gated save.
       'the per-replay save': /recount\(snap\);\n(?:\s*\/\/[^\n]*\n)*\s*if \(pending\.size === 0\) \{ await saveSnapshot\(snap\); unsaved = false; installedHeld\.push\(\.\.\.await promoteHeld\(snapDir, installedHeld\.splice\(0\), log, \{ snap \}\)\); \}\n\s*heartbeat\('replayed'/,
       // The swap in place: what a tick changed while a replacement was held, saved once nothing is held.
-      'the save at the end of a tick that held a replacement': /pending\.discardIncomplete\(\{ seen, log \}\);\n\s*if \(!dryRun\) await discardHeldBlocks\(snapDir, droppedHashes\);\n(?:\s*\/\/[^\n]*\n)*\s*if \(unsaved && !dryRun\) \{\n\s*recount\(snap\);\n\s*await saveSnapshot\(snap\);/,
+      // ... and before a dropped group's held folders are removed (that removal comes after it, guarded).
+      'the save at the end of a tick that held a replacement': /pending\.discardIncomplete\(\{ seen, log \}\);\n(?:\s*\/\/[^\n]*\n)*\s*if \(unsaved && !dryRun\) \{\n\s*recount\(snap\);\n\s*await saveSnapshot\(snap\);/,
       'the save after a recorded-start operation': /keptStart = keptRecordStart\(snap\);\n\s*if \(changed && !dryRun\) await saveSnapshot\(snap\);/,
       'the backfill save': /recount\(snap\);\n\s*await saveSnapshot\(snap\);\n\s*\/\/ `highest` is the RECORD's head/,
       'the gap-only save': /\} else if \(gapChanged\) \{\n[^\n]*\n\s*await saveSnapshot\(snap\);/,

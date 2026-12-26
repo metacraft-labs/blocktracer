@@ -1881,7 +1881,8 @@ await guarded(5, async () => {
   ck('the follower hands the tick bound its rule for replaced blocks, installs what needs no replay before the tick, and saves at the tick\'s end what a held replacement kept unsaved',
      /together: \(a, b\) => a\.blockNumber === b\.blockNumber \|\| \(pending\.has\(a\.blockNumber\) && pending\.has\(b\.blockNumber\)\)/.test(code)
      && /const early = pending\.installComplete\(snap, \{ seen, knownBlocks, log, quietRefusal: Boolean\(heldReplacement\) \}\);\s*let unsaved = Boolean\(early\);/.test(code)
-     && /const droppedHashes = pending\.heldHashes\(\);\s*pending\.discardIncomplete\(\{ seen, log \}\);\s*if \(!dryRun\) await discardHeldBlocks\(snapDir, droppedHashes\);\s*if \(unsaved && !dryRun\) \{\s*recount\(snap\);\s*await saveSnapshot\(snap\);\s*\}/.test(code)
+     // the tick's rows are saved BEFORE a dropped group's held folder is removed, and that removal is guarded
+     && /const droppedHashes = pending\.heldHashes\(\);\s*pending\.discardIncomplete\(\{ seen, log \}\);\s*if \(unsaved && !dryRun\) \{\s*recount\(snap\);\s*await saveSnapshot\(snap\);\s*\}\s*if \(!dryRun\) \{\s*try \{ await discardHeldBlocks\(snapDir, droppedHashes\); \}/.test(code)
      // the files of an installed swap move only AFTER a save, and a failed move is retried after the tick's saves
      && /await saveSnapshot\(snap\); unsaved = false; installedHeld\.push\(\.\.\.await promoteHeld\(snapDir, installedHeld\.splice\(0\), log, \{ snap \}\)\);/.test(code)
      && /if \(!dryRun && installedHeld\.length\) installedHeld\.push\(\.\.\.await promoteHeld\(snapDir, installedHeld\.splice\(0\), log, \{ snap \}\)\);/.test(code));
