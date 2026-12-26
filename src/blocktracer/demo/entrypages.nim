@@ -25,7 +25,7 @@
 import std/[json, strutils]
 import ../contract/entrypage
 
-export siteBase, dataScriptId
+export siteBase, dataScriptId, entryPagesRender
 
 proc escapeAttr(s: string): string =
   ## Minimal HTML-attribute / text escaping for the metadata fields.
@@ -48,19 +48,20 @@ proc renderPage*(title, description, canonicalPath: string, robots: Robots,
   ## Assemble one entry page. `canonicalPath` is site-absolute (e.g. `/aztec/tx/0x…`).
   ## `data` is inlined verbatim (compact, escaped) as the `#bt-data` island — the
   ## materialised copy client-side navigation would otherwise fetch (§4.2).
-  let inlined = escapeIsland($data)   # compact JSON, deterministic key order preserved
   result = "<!doctype html>\n<html lang=\"en\">\n<head>\n"
   result.add "<meta charset=\"utf-8\">\n"
   result.add "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
   result.add "<title>" & escapeAttr(title) & "</title>\n"
   result.add "<meta name=\"description\" content=\"" & escapeAttr(description) & "\">\n"
-  result.add "<link rel=\"canonical\" href=\"" & siteBase & canonicalPath & "\">\n"
-  result.add "<meta name=\"robots\" content=\"" & $robots & "\">\n"
+  result.add canonicalLink(siteBase & canonicalPath) & "\n"
+  result.add robotsMeta($robots) & "\n"
   result.add "</head>\n<body>\n"
   result.add "<main>\n" & summaryHtml & "\n</main>\n"
-  result.add "<script type=\"application/json\" id=\"" & dataScriptId & "\">"
-  result.add inlined
-  result.add "</script>\n</body>\n</html>\n"
+  # Chain text cannot be mistaken for page data: the page is rewritten as every
+  # export page is (`neutralizeIslandToken`) before its island is placed.
+  result = neutralizeIslandToken(result)
+  result.add dataIsland(data)
+  result.add "\n</body>\n</html>\n"
 
 # ---------------------------------------------------------------------------
 # Per-class renderers. Each builds the semantic summary + the inlined join.
@@ -136,8 +137,10 @@ proc renderAddressPage*(chain, address: string, addrList: JsonNode,
   s.add "<dt>Address</dt><dd><code>" & escapeAttr(address) & "</code></dd>\n"
   s.add "<dt>Segments</dt><dd>" & $segments.len & "</dd>\n"
   s.add "<dt>Transactions</dt><dd>" & $nTx & "</dd>\n</dl>\n"
+  # The island carries the address's published index; its segments are their own
+  # `/d` objects, fetched by the page that shows them.
   let data = %*{"kind": "address", "chain": chain, "address": address,
-                "addressList": addrList, "segments": segments}
+                "addressList": addrList}
   renderPage(title, desc, "/" & chain & "/address/" & address, robotsNoindex, s, data)
 
 proc renderHomePage*(chains: seq[string]): string =

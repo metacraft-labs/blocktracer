@@ -731,12 +731,15 @@ test('exactly the expected files know about each half of the seam');
   // TWELVE AND NOT ELEVEN under tools/ (2026-12-22): `hostile-corpus-precheck.mjs` lists
   // the member among the snapshot paths an ingest rule reads, and refuses a hostile corpus
   // in which it differs from the capture. It compares the member; it derives nothing.
-  ck('seven under client/, and TWELVE under tools/ — this suite, the census check, '
+  // EIGHT AND NOT SEVEN under client/ (2026-12-22): `client/src/islands.nim` writes each
+  // entry page's #bt-data island from the entity's published /d objects, read at the paths
+  // the chain's declaration keys them under, as the reader reads them.
+  ck('eight under client/, and TWELVE under tools/ — this suite, the census check, '
      + 'the hostile corpus that exempts the member and its pre-check that compares it, '
      + 'the Sui, Starknet, Solana and Aptos '
      + 'producers that declare it, the Sui window union that compares it, the Sui and '
      + 'Starknet selftests, and the served-trees check\'s selftest',
-     sizeOf('declaration').client.length === 7
+     sizeOf('declaration').client.length === 8
      && sizeOf('declaration').tools.length === 12);
   ck('six files under src/ read the case rule', sizeOf('caseRule').src.length === 6);
   ck('three under client/ — the query canonicaliser, the route enumerator and the '

@@ -2472,7 +2472,9 @@ suite "the boundary: who knows about each half of the seam":
     # sharded paths themselves — they ask the Client SDK (`addressIndexPathFor`,
     # `readTxState`), which resolves through the generation root's listing because
     # those objects are now carried forward under earlier generations.
-    ck expectedLen("declaration", "client") == 7
+    # 8 AND NOT 7 (2026-12-22): `islands.nim` writes each entry page's #bt-data island
+    # from the entity's published /d objects, read at the declaration-keyed paths.
+    ck expectedLen("declaration", "client") == 8
     # 3 AND NOT 2: `tools/chain/snapshot-contract-selftest.mjs` joined when §5.6's
     # declaration became reachable. The member is in §5.2b's census now, so the
     # census check names it — and its §15 asserts the SHAPE of the reader's one
@@ -2787,4 +2789,7 @@ suite "the boundary: who knows about each half of the seam":
 # 926 -> 927 (2026-12-22): `hostile-corpus-precheck.mjs` joined the `declaration`/`tools`
 # census, one more `ck fileExists(...)` by the same arithmetic; the census size moved to
 # twelve with it.
-expectCount(927)
+# 927 -> 928 (2026-12-22): `islands.nim` joined the `declaration`/`client` census (it
+# writes each entry page's #bt-data island from /d objects read at declaration-keyed
+# paths), one more `ck fileExists(...)` by the same arithmetic.
+expectCount(928)

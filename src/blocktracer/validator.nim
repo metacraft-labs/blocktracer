@@ -1153,7 +1153,7 @@ proc checkEntryPage(v: var Validator, htmlRel, canonicalPath, robots,
     v.err(htmlRel, "missing/incorrect robots policy (expected '" & robots & "')")
   let (payload, found) = extractInlineData(html)
   if not found:
-    v.err(htmlRel, "no inlined #bt-data island (§4.2)")
+    v.err(htmlRel, "no inlined #bt-data island (§4.2): " & islandProblem(html))
     return nil
   # The payload must be intact JSON after unescaping — the escaping of <, >, & must
   # round-trip (a `</script>` breakout would corrupt it here).

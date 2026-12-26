@@ -501,14 +501,14 @@ const PLANTS = [
     // GAP 3. A bare value in an attribute matches neither `^[a-z-]+:` nor an
     // HTML tag, and VD.2 had no context for it at all.
     rule: "A1", name: "GAP 3 — a bare colour in an attribute value, `content = \"#4f46e5\"`", file: LAYOUT,
-    from: 'meta(name = "robots", content = robots)',
-    to: 'meta(name = "robots", content = robots)\n          meta(name = "theme-color", content = "#4f46e5")',
+    from: 'raw robotsMeta(robots)',
+    to: 'raw robotsMeta(robots)\n          meta(name = "theme-color", content = "#4f46e5")',
     names: "#4f46e5",
   },
   {
     rule: "A1", name: "GAP 3b — a bare SYSTEM colour in an attribute value", file: LAYOUT,
-    from: 'meta(name = "robots", content = robots)',
-    to: 'meta(name = "robots", content = robots)\n          meta(name = "theme-color", content = "ButtonFace")',
+    from: 'raw robotsMeta(robots)',
+    to: 'raw robotsMeta(robots)\n          meta(name = "theme-color", content = "ButtonFace")',
     names: "ButtonFace",
   },
   {
@@ -688,14 +688,14 @@ const PLANTS = [
     // down and needing no CSS knowledge at all.
     rule: "A1", name: "evasion — `\"\\x42uttonFace\"`, a NIM hex escape a compiler reads as ButtonFace",
     file: LAYOUT,
-    from: 'meta(name = "robots", content = robots)',
-    to: 'meta(name = "robots", content = robots)\n          meta(name = "theme-color", content = "\\x42uttonFace")',
+    from: 'raw robotsMeta(robots)',
+    to: 'raw robotsMeta(robots)\n          meta(name = "theme-color", content = "\\x42uttonFace")',
     names: "ButtonFace",
   },
   {
     rule: "A1", name: "evasion — `\"\\66uttonFace\"`, Nim's decimal escape", file: LAYOUT,
-    from: 'meta(name = "robots", content = robots)',
-    to: 'meta(name = "robots", content = robots)\n          meta(name = "theme-color", content = "\\66uttonFace")',
+    from: 'raw robotsMeta(robots)',
+    to: 'raw robotsMeta(robots)\n          meta(name = "theme-color", content = "\\66uttonFace")',
     names: "ButtonFace",
   },
   {

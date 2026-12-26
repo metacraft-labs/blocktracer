@@ -254,6 +254,23 @@ type
       ## a host whose binding resource is disk write bandwidth. The caller merges
       ## `outDir` into `baseDir` after a successful publish.
     snapshotDir*: string  ## a directory holding snapshot.json and ct/
+    renderLayer*: JsonNode
+      ## ── THE ENTRY-PAGE LAYER THIS GENERATION'S ROOT DECLARES ──────────────────
+      ##
+      ## Copied into the root's `render` (`GenerationRoot.render`), the declaration a
+      ## site build makes when it renders this chain's entry pages
+      ## (Rendering-And-Delivery.md §4.2; Static-Site-Architecture.md §2), so a
+      ## validator judges those pages against `/d`. nil (the zero value) declares
+      ## none, which is a data-only generation.
+      ##
+      ## A JSON `null` node asks for none explicitly.
+      ##
+      ## A FULL ingest declares this value. A DELTA ingest (`baseDir`) carries the
+      ## base generation's declaration forward unchanged, the way `sourceDecision`
+      ## is inherited: nil asks for nothing and inherits, and any other value must
+      ## equal the base's (`null` = the base declares none) or the delta is refused.
+      ## The layer a chain's pages are judged by changes with a full generation,
+      ## never with a tick.
     syntheticSidecars*: bool
       ## ── A TEST-ONLY SWITCH (SEC-962) ─────────────────────────────────────────
       ##
@@ -470,6 +487,38 @@ proc baseListing*(cfg: IngestConfig, chain: string): Table[string, string] =
     for p in maps{k}.getElems:
       let suf = genScopedSuffix(p.getStr)
       if suf.len > 0: result[suf] = p.getStr
+
+proc baseRenderLayer*(cfg: IngestConfig, chain: string): JsonNode =
+  ## Delta mode: the `render` the base tree's current generation of `chain` declares
+  ## in its root, or nil when it declares none. nil, too, when there is no base or the
+  ## base holds no generation of the chain; a base that names a generation and holds
+  ## no root for it has already been refused by `baseListing`.
+  if cfg.baseDir.len == 0: return nil
+  let cur = cfg.baseDir / "d" / chain / "current.json"
+  if not fileExists(cur): return nil
+  let gen = parseJson(readFile(cur)){"generation"}.getStr
+  if gen.len == 0: return nil
+  let rootP = cfg.baseDir / "d" / chain / "g" / gen / "root.json"
+  if not fileExists(rootP): return nil
+  let render = parseJson(readFile(rootP)){"render"}
+  if render == nil or render.kind == JNull: nil else: render
+
+proc effectiveRenderLayer*(cfg: IngestConfig, chain: string): JsonNode =
+  ## The `render` this generation's root declares (`IngestConfig.renderLayer`): the
+  ## configured value for a full ingest, the base's for a delta.
+  let asked = cfg.renderLayer
+  if cfg.baseDir.len == 0:
+    return (if asked == nil or asked.kind == JNull: nil else: asked)
+  let base = baseRenderLayer(cfg, chain)
+  if asked == nil: return base
+  let want = (if asked.kind == JNull: nil else: asked)
+  if want != base:
+    raise newException(ValueError, "delta ingest: chain '" & chain &
+      "' is asked to declare render " & (if want == nil: "none" else: $want) &
+      " but its base declares " &
+      (if base == nil: "none" else: $base) & ". A delta carries the base's render " &
+      "layer forward; a full generation changes it.")
+  base
 
 proc baseStatesSourceDecision*(cfg: IngestConfig, chain: string): bool =
   ## Delta mode: whether the base tree's current generation of `chain` states, in its
@@ -2281,6 +2330,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # Delta mode's view of what the base generation lists, and the per-epoch
   # transaction states the loop below collects (M1/M2; see `IngestConfig.baseDir`).
   let baseShards = cfg.baseListing(chain)
+  # The render layer the root will declare, settled while the base is first read so a
+  # delta asked to change it is refused before it writes (`IngestConfig.renderLayer`).
+  let renderLayer = effectiveRenderLayer(cfg, chain)
   var txStateByEpoch = initTable[int, JsonNode]()
   var txStateLegacy: seq[string]
 
@@ -5166,7 +5218,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   let root = GenerationRoot(contractVersion: ContractVersion, chain: chain,
     generation: gen, traceSelectionVersion: tsv, summaryPath: summaryRel,
     heightPaths: heightRels, blockIndexPaths: blocksRels,
-    addrPaths: addrRels, txstatePaths: txstateRels, idx: nil, render: nil)
+    addrPaths: addrRels, txstatePaths: txstateRels, idx: nil,
+    render: renderLayer)
   cfg.writeJson("d" / chain / "g" / gen / "root.json", root.toJson)
 
   # The one mutable object. `finalized` is the node's own finalized tip at

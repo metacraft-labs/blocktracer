@@ -18,6 +18,7 @@
 
 import std/[unittest, os, osproc, json, tables, strutils, sets, algorithm, sequtils]
 import ../../src/blocktracer/contract/hashshard
+import ../../src/blocktracer/contract/entrypage
 import ../src/ssr
 import ../src/reader
 import ../src/viewutil
@@ -243,6 +244,63 @@ suite "the pack CLI: S2 delta shards make a tick's hashes findable before a rele
     if c2 != 0: checkpoint o2
     c2
   let packDir = work / "pack"
+  proc packOut(dest: string): tuple[output: string, exitCode: int] =
+    execCmdEx(exe & " --routes-affected-by " & work / "m.json" &
+      " --data " & work / "B" & " --out " & dest & " --hash-meta " & work / "meta.json",
+      workingDir = repo / "client")
+
+  test "a pack into a non-empty --out is refused by name, and that directory is left as it was":
+    let busy = work / "pack-busy"
+    createDir(busy)
+    writeFile(busy / "keep.txt", "kept")
+    let (o, c) = packOut(busy)
+    check c == 2
+    check ("static-export: REFUSED --out " & busy) in o
+    check readFile(busy / "keep.txt") == "kept"
+    check not dirExists(busy / "_pack")
+
+  test "a STOPPED pack (a refusal mid-pack) leaves <out> untouched, and its partial as designed":
+    # A refusal mid-pack, without a test hook: a copy of the data whose trace selection
+    # overlays do not parse. The page renderer never reads them, so every page renders;
+    # the island does, so the first transaction page is refused and the pack exits 3.
+    let broken = work / "B-broken"
+    copyDir(work / "B", broken)
+    var corrupted = 0
+    for f in walkDirRec(broken / "d"):
+      if "/ts/" in f.replace('\\', '/') and f.endsWith(".json"):
+        writeFile(f, "{")
+        inc corrupted
+    check corrupted >= 1                                   # anti-vacuity
+    proc packFrom(data, dest: string): tuple[output: string, exitCode: int] =
+      execCmdEx(exe & " --routes-affected-by " & work / "m.json" & " --data " & data &
+        " --out " & dest & " --hash-meta " & work / "meta.json", workingDir = repo / "client")
+    # <out> absent before: absent after.
+    let absent = work / "pack-stopped"
+    let (o1, c1) = packFrom(broken, absent)
+    check c1 == 3
+    check o1.contains("static-export: REFUSED page /")
+    check not dirExists(absent)
+    check dirExists(absent & ".partial")                   # left beside it, never in it
+    # <out> an empty directory before: still empty after.
+    let empty = work / "pack-stopped-empty"
+    createDir(empty)
+    check packFrom(broken, empty).exitCode == 3
+    var entries = 0
+    for _ in walkDir(empty): inc entries
+    check entries == 0
+    # The next pack into the same <out> removes the partial and completes.
+    check packFrom(work / "B", absent).exitCode == 0
+    check not dirExists(absent & ".partial")
+    check fileExists(absent / "_pack" / "pages.txt")
+
+  test "a completed pack leaves no partial directory, and a stale one is removed first":
+    let dest = work / "pack-fresh"
+    createDir(dest & ".partial")
+    writeFile(dest & ".partial" / "stale.html", "stale")
+    check packOut(dest).exitCode == 0
+    check not dirExists(dest & ".partial")
+    check not fileExists(dest / "stale.html")
+    check fileExists(dest / "_pack" / "pages.txt")
 
   test "the pack runs and declares what it wrote":
     check code == 0
@@ -253,6 +311,19 @@ suite "the pack CLI: S2 delta shards make a tick's hashes findable before a rele
     # part that no pack wrote.
     check fileExists(packDir / "sitemap" / "site.xml")
     check "sitemap/site.xml" in declared.splitLines
+
+  test "every entry page of the pack carries its island, transaction and block pages among them":
+    var kinds = initHashSet[string]()
+    var without: seq[string]
+    for f in walkDirRec(packDir):
+      let p = relativePath(f, packDir).replace('\\', '/').split('/')
+      if p[^1] != "index.html" or p.len notin 4 .. 5 or p[1] notin ["tx", "block", "address"]: continue
+      if p.len == 5 and not (p[1] == "tx" and p[3] == "debug"): continue
+      kinds.incl p[1]
+      if not extractInlineData(readFile(f)).found: without.add p.join("/")
+    check "tx" in kinds and "block" in kinds
+    check without.len == 0
+    if without.len > 0: checkpoint(without[0 ..< min(5, without.len)].join(", "))
 
   test "the descriptor gains ONE delta, and every new transaction is in its shards":
     let meta = parseJson(readFile(packDir / "idx" / "hash" / "meta.json"))

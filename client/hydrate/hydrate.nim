@@ -57,6 +57,7 @@ when not defined(js):
   {.error: "hydrate is the browser bundle; it is built with `nim js`.".}
 
 import std/[dom, hashes, json, options, strutils]
+import std/jsconsole   # `reservedAttr` reports a malformed data attribute
 
 import isonim/core/async_compat
 from isonim/core/batch import untrack
@@ -369,6 +370,29 @@ proc activationKey(ev: Event): bool {.importjs: """
   ## honest URL to be an anchor to, so the keyboard half is supplied here
   ## instead, and the role and this handler are a pair: neither is correct
   ## without the other. `"Spacebar"` is the legacy spelling older engines emit.
+
+proc reservedWordSpans(e: Element): seq[Element] =
+  for s in e.querySelectorAll((".reserved-word").cstring): result.add s
+
+proc copyTextOf(e: Element): string =
+  ## The text a copy of `e` yields: its text content, with each marked word
+  ## (`reserved-word`, where the page shows U+2010 for a hyphen) read as the chain
+  ## wrote it (`restoreReservedWord`).
+  let spans = reservedWordSpans(e)
+  if spans.len == 0: return $e.textContent
+  let c = Element(e.cloneNode(true))
+  for s in reservedWordSpans(c):
+    s.textContent = restoreReservedWord($s.textContent).cstring
+  $c.textContent
+
+proc reservedAttr(e: Element; name: cstring): string =
+  ## A data attribute the server wrote with `encodeReservedAttr` (data-path,
+  ## data-module, data-name, data-anchor), decoded. A value that is not such an
+  ## encoding is reported and read as "", never used as it stands.
+  try: decodeReservedAttr(attr(e, name))
+  except ValueError as err:
+    console.error(("data attribute " & $name & ": " & err.msg).cstring)
+    ""
 
 proc intAttr(e: Element; name: cstring): int =
   try: parseInt(attr(e, name).strip()) except CatchableError: 0
@@ -1332,8 +1356,8 @@ proc rowsOf(root: Element; selector: cstring):
   ## `data-anchor`, which is the whole point — the other two facts a landing
   ## needs were never scraped out of the rendering.
   for row in root.querySelectorAll(selector):
-    result.add (intAttr(row, "data-step"), attr(row, "data-anchor"),
-                attr(row, "data-module"))
+    result.add (intAttr(row, "data-step"), reservedAttr(row, "data-anchor"),
+                reservedAttr(row, "data-module"))
 
 proc servedCallTrace(root: Element): CallTracePane =
   ## The served call trace as pane data. Only what an anchor lookup reads:
@@ -1486,7 +1510,7 @@ proc upgradeCopyAffordances(root: Element) =
     let full = attr(e, "data-copy")
     if full.len > 0: bindCopy(e, full)
   for e in root.querySelectorAll(".copyable"):
-    let text = $e.textContent
+    let text = copyTextOf(e)
     if text.len > 0: bindCopy(e, text)
 
 # ---------------------------------------------------------------------------
@@ -3099,7 +3123,7 @@ proc bindGestures(h: Hydration) =
     if target == nil: return
     let panel = closestOf(target, ".srcdoc")
     if panel == nil or panel.querySelector(".srclazy") == nil: return
-    h.openedDoc = attr(panel, "data-path")
+    h.openedDoc = reservedAttr(panel, "data-path")
     if h.everPainted: h.render()
   window.addEventListener("hashchange", proc(ev: Event) = openTargetedDocument())
   openTargetedDocument()
@@ -3138,7 +3162,7 @@ proc bindGestures(h: Hydration) =
       # frame did the reader choose" after clicking one is "none" — which is a
       # real answer and has to be written, or the mark from the last call-trace
       # click would sit there describing a frame the reader has left.
-      let anchor = attr(row, "data-anchor")
+      let anchor = reservedAttr(row, "data-anchor")
       let chose = h.session.selectCalltraceFrame(anchor)
       # The row IS a link in a hydrated page, and its href is a real, valid
       # §6.0a URL — which is what makes middle-click, "open in new tab" and
@@ -3188,7 +3212,7 @@ proc bindGestures(h: Hydration) =
   h.ui.state.addEventListener("click", proc(ev: Event) =
     let btn = closestFrom(ev, ".storigin")
     if btn == nil: return
-    let name = attr(btn, "data-name")
+    let name = reservedAttr(btn, "data-name")
     if name.len == 0: return
     if not isPlainActivation(ev): return
     ev.preventDefault()
@@ -3215,7 +3239,7 @@ proc bindGestures(h: Hydration) =
     let row = closestOf(cell, ".srcline")
     let doc = closestOf(cell, ".srcdoc")
     if row == nil or doc == nil: return ("", 0)
-    (attr(doc, "data-path"), intAttr(row, "data-line"))
+    (reservedAttr(doc, "data-path"), intAttr(row, "data-line"))
 
   h.ui.editor.addEventListener("click", proc(ev: Event) =
     let (path, line) = gutterTarget(ev)

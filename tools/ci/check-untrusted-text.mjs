@@ -44,6 +44,12 @@
 // manifest that is missing, unreadable or of another format fails the run
 // (exit 3) rather than falling back to anything weaker:
 //
+//   ENTRY-PAGE ISLAND FLOOR. When the manifest's `entryPageIslandReachingPoisoned`
+//   is true, at least one entry page's `#bt-data` island must carry the payload. Only a
+//   transaction, block or address page counts (`<chain>/{tx,block,address}/<id>/index.html`):
+//   a debug page carries its transaction page's island, and the home page lists chains.
+//   REACHED reports how many of those islands carry it.
+//
 //   ISLAND FLOOR. Chosen by the manifest's `islandReachingPoisoned`, which the
 //   generator derives from what it actually poisoned. When true, at least one
 //   island must carry the payload. When false — no field that reaches an island
@@ -94,12 +100,13 @@ let MANIFEST = null;
 if (MANIFEST_PATH !== null) {
   let m = null;
   try { m = JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf8")); } catch { m = null; }
-  if (!m || m.format !== "blocktracer/hostile-corpus-manifest@1" ||
+  if (!m || m.format !== "blocktracer/hostile-corpus-manifest@2" ||
       typeof m.islandReachingPoisoned !== "boolean" ||
+      typeof m.entryPageIslandReachingPoisoned !== "boolean" ||
       typeof m.payloads?.payload !== "string" || m.payloads.payload.length === 0) {
     console.error(`check-untrusted-text: NOTHING MEASURED — the corpus manifest ` +
                   `${MANIFEST_PATH} is missing, unreadable or not a ` +
-                  `blocktracer/hostile-corpus-manifest@1, so no floor can be chosen.`);
+                  `blocktracer/hostile-corpus-manifest@2, so no floor can be chosen.`);
     process.exit(3);
   }
   MANIFEST = m;
@@ -190,16 +197,54 @@ function tokenise(s) {
 }
 
 const findings = [];
-let files = 0, carriers = 0, islands = 0, islandCarriers = 0;
+let files = 0, carriers = 0, islands = 0, islandCarriers = 0, entryIslands = 0, entryIslandCarriers = 0;
+// The entry pages the floor counts: a transaction, block or address page, never its debug
+// page or the home page.
+const ENTRY_PAGE = /^[^/]+\/(tx|block|address)\/[^/]+\/index\.html$/;
+let firstTxCarrier = null;
 let escapedHtml = 0, rawHtml = 0, escapedJson = 0, rawJson = 0, jsonFiles = 0;
 let reachedHtml = 0, reachedJson = 0;
 const ESCAPED_HTML_FORMS = ["&lt;" + NEEDLE + "&gt;", "&quot; " + NEEDLE + "=1"];
 const countOf = (s, sub) => s.split(sub).length - 1;
 
+// EVERY PAGE IS READABLE: chain text cannot be mistaken for page data. The reader's
+// rule (contract/entrypage.extractInlineData): a page with the island holds it once,
+// in the writer's form, closed by </script> right after its JSON, and no "bt-data"
+// token outside it; a page without one holds no such token at all. The token is
+// searched case-folded, with numeric character references decoded. Its neutralised
+// form (the hyphen written as &hyphen;) is counted, for the token floor below.
+const ISLAND_OPEN = '<script type="application/json" id="bt-data">';
+const ISLAND_CLOSE = "</script>";
+const tokenText = (x) => x.replace(/&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));?/g, (_, h, d) => {
+  const cp = h !== undefined ? parseInt(h, 16) : parseInt(d, 10);
+  return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : "\ufffd";
+}).toLowerCase();
+const hasToken = (x) => tokenText(x).includes("bt-data");
+function pageUnreadable(s) {
+  const opens = countOf(s, ISLAND_OPEN);
+  if (opens === 0) return hasToken(s) ? "the page carries the \"bt-data\" token" : null;
+  if (opens > 1) return `${opens} islands`;
+  const a = s.indexOf(ISLAND_OPEN), c = a + ISLAND_OPEN.length, e = s.indexOf("<", c);
+  if (e < 0 || !s.startsWith(ISLAND_CLOSE, e)) return "the island is not closed by </script> after its JSON";
+  if (hasToken(s.slice(0, a)) || hasToken(s.slice(e + ISLAND_CLOSE.length)))
+    return "a second \"bt-data\" token outside the one island";
+  return null;
+}
+let tokenNeutralised = 0, tokenTxPage = null, tokenDebugPage = null;
+
 for (const f of walk(root)) {
   if (!f.endsWith(".html")) continue;
   files++;
   const s = fs.readFileSync(f, "utf8");
+  const unreadable = pageUnreadable(s);
+  if (unreadable) findings.push([path.relative(root, f), "PAGE UNREADABLE: " + unreadable, s.slice(0, 140)]);
+  const neutral = countOf(s.toLowerCase(), "bt&hyphen;data");
+  tokenNeutralised += neutral;
+  if (neutral > 0) {
+    const r = path.relative(root, f).split(path.sep).join("/");
+    if (tokenTxPage === null && /^[^/]+\/tx\/[^/]+\/index\.html$/.test(r)) tokenTxPage = r;
+    if (tokenDebugPage === null && /^[^/]+\/tx\/[^/]+\/debug\/index\.html$/.test(r)) tokenDebugPage = r;
+  }
   const carries = s.includes(NEEDLE);
   if (!carries && !/application\/(ld\+)?json/i.test(s)) continue;
   if (carries) carriers++;
@@ -214,6 +259,16 @@ for (const f of walk(root)) {
       if (/^application\/(ld\+)?json$/i.test(type.trim())) {
         islands++;
         if (t.text.includes(NEEDLE)) islandCarriers++;
+        // An entry page's `#bt-data` island, counted apart: it carries the entity's
+        // published /d objects, so a poisoned field that reaches them reaches it.
+        const entry = ENTRY_PAGE.exec(rel.split(path.sep).join("/"));
+        if (entry && ((t.attrs.find(([k]) => k === "id") ?? [])[1] ?? "") === "bt-data") {
+          entryIslands++;
+          if (t.text.includes(NEEDLE)) {
+            entryIslandCarriers++;
+            if (entry[1] === "tx" && firstTxCarrier === null) firstTxCarrier = rel.split(path.sep).join("/");
+          }
+        }
         if (/<!--/.test(t.text))
           findings.push([rel, "INLINE JSON ISLAND CONTAINS <!--",
                          t.text.slice(Math.max(0, t.text.indexOf("<!--") - 60), t.text.indexOf("<!--") + 80)]);
@@ -312,7 +367,10 @@ if (MANIFEST) {
   console.log(`REACHED: ${reached} poisoned value(s) reached the export and were checked ` +
               `(pages: ${reachedHtml} occurrence(s), ${escapedHtml} escaped, ${rawHtml} raw; ` +
               `published JSON: ${reachedJson} occurrence(s), ${escapedJson} escaped, ` +
-              `${rawJson} raw)`);
+              `${rawJson} raw; entry-page islands (#bt-data): ${entryIslandCarriers} of ` +
+              `${entryIslands} carry the payload, first tx page ${firstTxCarrier ?? "none"}; ` +
+              `island-id token: ${tokenNeutralised} neutralised on pages, first tx page ` +
+              `${tokenTxPage ?? "none"}, first debug page ${tokenDebugPage ?? "none"})`);
   if (reached === 0) {
     console.error(`check-untrusted-text: NOTHING REACHED — REACHED: 0 poisoned value(s) ` +
                   `appear in ${root}; the export did not run over the hostile corpus, or ` +
@@ -351,6 +409,28 @@ if (MANIFEST && !islandFloorMet) {
         `JSON island(s) carry the payload; at least one must.`
       : `${islands} JSON island(s) were found; at least one must exist for the island ` +
         `checks to have measured anything.`));
+  process.exit(3);
+}
+
+// THE ENTRY-PAGE ISLAND FLOOR. When the corpus poisoned a field that reaches the
+// entry pages' `#bt-data` islands (the manifest's `entryPageIslandReachingPoisoned`),
+// at least one such island must carry the payload; another island carrying it does
+// not count.
+if (MANIFEST && MANIFEST.entryPageIslandReachingPoisoned && entryIslandCarriers < 1) {
+  console.error(
+    `check-untrusted-text: NOTHING MEASURED (entry-page island floor) — the corpus ` +
+    `poisoned a field that reaches the entry pages' #bt-data islands and ` +
+    `${entryIslandCarriers} of ${entryIslands} #bt-data island(s) carry the payload; ` +
+    `at least one must.`);
+  process.exit(3);
+}
+
+// THE TOKEN FLOOR. When the corpus put the island's id into the fields it poisoned
+// (the manifest's `payloads.token`), its neutralised form must appear on a page: the
+// rewrite ran over chain text, and every page above was readable with it.
+if (MANIFEST && typeof MANIFEST.payloads?.token === "string" && tokenNeutralised < 1) {
+  console.error(`check-untrusted-text: NOTHING MEASURED (token floor) — the corpus carries ` +
+                `the island's id and no page shows its neutralised form.`);
   process.exit(3);
 }
 

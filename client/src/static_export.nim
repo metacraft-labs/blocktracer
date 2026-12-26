@@ -27,6 +27,7 @@ import blocktracer/contract/identifier_encoding  # each chain's declared encodin
 import blocktracer/contract/chain_profile  # `dsDeclared`: whether a registry row states its ordering
 import blocktracer/contract/versionidx  # the per-chain ledger-version index (globalVersion chains)
 import blocktracer/demo/generator
+import blocktracer/contract/entrypage  # `entryPagesRender`: the root's render declaration
 import blocktracer/chain/ingest
 import blocktracer/chain/rederive  # `nodeDebugDigester`: the digest tool a production ingest runs
 import blocktracer/contract/container_encoding
@@ -40,6 +41,7 @@ const PublishedEncoding* = ceBrotli
 import ssr
 import reader
 import hash_index
+import islands      # each entry page's #bt-data island (Rendering-And-Delivery §4.2)
 import debugger/replay_engine
 import components/layout   # `SearchBundle`/`SettingsBundle` — the URLs those <script>s name
 import sitemap_xml   # the sitemap's XML: escaped <loc>s, routes checked against the alphabet
@@ -97,6 +99,19 @@ proc writeCleanUrl(path, html: string) =
                    else: OutputDir / path.strip(chars = {'/'}) / "index.html"
   ensureDir(parentDir(outputPath))
   writeFile(outputPath, html)
+
+proc writePage(w: var IslandWriter, route, body: string) =
+  ## One rendered route written as a page (`islands.withIslandFor`). A page that
+  ## cannot be written stops the export with a named finding, the route and the
+  ## reason, and exit 3: never a page written without its island, or with chain text
+  ## that reads as page data.
+  var page: string
+  try:
+    page = w.withIslandFor(route, body)
+  except IslandError as e:
+    stderr.writeLine e.msg                      # islands.refusalLine
+    quit 3
+  writeCleanUrl(route, page)
 
 const StagedAssetSubdirs = ["fonts", "ct-icons"]
   ## Every subdirectory of `client/src/assets/` that MUST reach the publish
@@ -590,6 +605,9 @@ proc exportSite() =
                                           snapshotDir: snapshotDir,
                                           scope: isCuratedIfWhole,
                                           containerEncoding: PublishedEncoding,
+                                          # This export renders the chain's home and
+                                          # entry pages, so its root declares them.
+                                          renderLayer: entryPagesRender(),
                                           debugDigest: nodeDebugDigester(
                                             repoRoot() / "tools" / "chain" / "debug-digest.mjs")))
     # A chain with NO traces is reported as such rather than omitted. It is the
@@ -787,11 +805,12 @@ proc exportSite() =
   # total at the end. Every 5,000 — a fifth of the enumeration's cadence,
   # because a render is slower than a walk step and a line per 2,000 would be
   # noisier without being more informative.
+  var islandWriter = newIslandWriter(root)
   let renderStart = epochTime()
   for route in routes:
     let (status, body, _) = renderRoute(root, route)
     if status == 200:
-      writeCleanUrl(route, body)
+      islandWriter.writePage(route, body)
       inc rendered
     else:
       echo "  ! " & route & " (status " & $status & ")"
@@ -820,7 +839,12 @@ proc exportSite() =
   # body is two answers to one question, and only one of them would be tested.
   let (notFoundStatus, notFoundBody, _) = renderRoute(root, "/__not_found__")
   doAssert notFoundStatus == 404, "renderRoute stopped 404ing an unknown path"
-  writeFile(OutputDir / "404.html", notFoundBody)
+  # Through the same rewrite as every other page, and the same refusal.
+  let notFoundPage = neutralizeIslandToken(notFoundBody)
+  if pageTokenProblem(notFoundPage).len > 0:
+    stderr.writeLine "static-export: REFUSED page 404.html: " & pageTokenProblem(notFoundPage)
+    quit 3
+  writeFile(OutputDir / "404.html", notFoundPage)
   echo "  + 404.html (Page-Descriptions §14 'not on this chain')"
 
   # Step 3: assets + crawl files.
@@ -849,7 +873,20 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   let m = parseJson(readFile(manifestPath))
   let delta = RenderDelta(chain: m["chain"].getStr,
     prevHead: m{"prevHead"}.getInt(-1), prevFinalized: m{"prevFinalized"}.getInt(-1))
-  OutputDir = outDir
+  # Rendered into a SIBLING directory and moved into place only when the pack is
+  # complete, so a pack that stops (a refused page exits 3) leaves `outDir` exactly as
+  # it was: never a partial or a stale page beside the new ones. A partial directory
+  # from an earlier stopped run is removed first.
+  # `outDir` must be new or empty: the pack is the whole of it, so nothing stale from
+  # another run can sit beside it, and no data tree given as `--out` is ever removed.
+  if dirExists(outDir):
+    for _ in walkDir(outDir):
+      stderr.writeLine "static-export: REFUSED --out " & outDir &
+        ": it is not empty; a render pack is written to a new directory"
+      quit 2
+  let partial = outDir.normalizedPath & ".partial"
+  if dirExists(partial): removeDir(partial)
+  OutputDir = partial
   ensureDir(OutputDir)
   let root = newDataRoot(dataDir)
   # The same three caches the whole-site export turns on, for the same reason
@@ -869,12 +906,13 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   var pages: seq[string]       # every page this pack rendered: the publisher
                                # overwrites the ones the store already holds
   let routes = routesAffectedBy(root, delta)
+  var islandWriter = newIslandWriter(root)
   for route in routes:
     let (status, body, _) = renderRoute(root, route)
     if status != 200:
       echo "  ! " & route & " (status " & $status & ")"
       continue
-    writeCleanUrl(route, body)
+    islandWriter.writePage(route, body)
     pages.add (if route == "/": "index.html" else: route.strip(chars = {'/'}) & "/index.html")
     inc rendered
     let seg = route.strip(chars = {'/'}).split('/')[0]
@@ -944,6 +982,10 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   ensureDir(OutputDir / "_pack")
   writeFile(OutputDir / "_pack" / "declared-globals.txt", declared.join("\n") & "\n")
   writeFile(OutputDir / "_pack" / "pages.txt", pages.join("\n") & "\n")
+  # Complete: the pack becomes `outDir` (new or empty, checked above).
+  if dirExists(outDir): removeDir(outDir)
+  moveDir(partial, outDir)
+  OutputDir = outDir
   echo $(%*{"chain": delta.chain, "routes": routes.len, "rendered": rendered,
             "sitemapFiles": touched.len, "declaredGlobals": declared.len})
 

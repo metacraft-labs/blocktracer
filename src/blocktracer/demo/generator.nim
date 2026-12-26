@@ -1340,7 +1340,7 @@ proc generate*(cfg: DemoConfig): int =
     "hash": {"version": hashIdxVersion, "prefixLen": hashPrefixLen,
              "shards": hashShardPrefixes},
     "names": [namesMetaRel]}
-  let renderJson = %*{"home": "index.html", "entryPages": true}
+  let renderJson = entryPagesRender()
 
   # The sealed, immutable generation root — every derived map is reachable here.
   let root = GenerationRoot(contractVersion: ContractVersion, chain: chain,

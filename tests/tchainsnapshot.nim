@@ -83,6 +83,7 @@ import ../src/blocktracer_client/conformance
 import ../src/blocktracer_client/sources
 import ../src/blocktracer_client/[entities, session, trace]
 import ../src/blocktracer/contract/model
+import ../src/blocktracer/contract/entrypage
 import ../src/blocktracer/chain/display_decision
 
 let
@@ -4960,6 +4961,96 @@ suite "summary.json states the source-decision rule, and a delta inherits it":
 
   test "assertion count":
     expectCount(1 + 2 + 1)
+
+# ───────────────────────────────────────────────────────────────────────────
+# THE ROOT DECLARES THE ENTRY-PAGE LAYER IT IS RENDERED WITH (Rendering-And-Delivery.md
+# §4.2; `IngestConfig.renderLayer`): a full ingest declares the configured layer, a
+# delta carries its base's forward unchanged (as `sourceDecision` is inherited), and
+# a delta asked to change it is refused before it writes anything. The real ingest
+# over the committed capture.
+
+proc rootOf(outDir, chain: string): JsonNode =
+  let cur = parseJson(readFile(outDir / "d" / chain / "current.json"))
+  parseJson(readFile(outDir / "d" / chain / "g" / cur["generation"].getStr /
+                     "root.json"))
+
+proc ingestWithRender(capture, outDir, baseDir, generation: string,
+                      render: JsonNode) =
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir,
+                                      baseDir: baseDir, snapshotDir: capture,
+                                      generation: generation, scope: isFull,
+                                      containerEncoding: ceBrotli,
+                                      renderLayer: render))
+
+suite "the generation root declares its render layer, and a delta inherits it":
+  asserted = 0
+  let layer = %*{"home": "index.html", "entryPages": true}
+
+  test "a full ingest declares the configured layer, and none when it is nil or null":
+    for (asked, want) in [(layer, layer), (JsonNode(nil), JsonNode(nil)),
+                          (newJNull(), JsonNode(nil))]:
+      let outDir = tempOut("render-full")
+      defer: removeDir outDir
+      ingestWithRender(framesCapture, outDir, "", "1", asked)
+      let r = rootOf(outDir, ShownChain)
+      ck r.hasKey("render") == (want != nil)
+      if want != nil: ck r["render"] == want
+
+  test "a delta with no request carries the base's layer forward, or its absence":
+    for baseDeclares in [true, false]:
+      let b0 = baseDeclares
+      let baseDir = tempOut("render-base-" & $b0)
+      let outDir = tempOut("render-delta-" & $b0)
+      defer:
+        removeDir baseDir
+        removeDir outDir
+      ingestWithRender(framesCapture, baseDir, "", "1",
+                       (if b0: layer else: JsonNode(nil)))
+      ingestWithRender(framesCapture, outDir, baseDir, "2", nil)
+      let r = rootOf(outDir, ShownChain)
+      ck r["generation"].getStr == "2"          # it IS the delta's root that is read
+      ck r.hasKey("render") == b0
+      if b0: ck r["render"] == layer
+
+  test "a delta asked for the base's own layer is accepted":
+    let baseDir = tempOut("render-same-base")
+    let outDir = tempOut("render-same-delta")
+    defer:
+      removeDir baseDir
+      removeDir outDir
+    ingestWithRender(framesCapture, baseDir, "", "1", layer)
+    ingestWithRender(framesCapture, outDir, baseDir, "2", layer)
+    ck rootOf(outDir, ShownChain)["render"] == layer
+
+  test "a delta asked to change the layer is refused, and writes nothing":
+    for (baseLayer, asked) in [(JsonNode(nil), layer), (layer, newJNull()),
+                               (layer, %*{"home": "index.html", "entryPages": false})]:
+      let baseDir = tempOut("render-change-base")
+      let outDir = tempOut("render-change-delta")
+      defer:
+        removeDir baseDir
+        removeDir outDir
+      ingestWithRender(framesCapture, baseDir, "", "1", baseLayer)
+      var refused = ""
+      try: ingestWithRender(framesCapture, outDir, baseDir, "2", asked)
+      except ValueError as e: refused = e.msg
+      ck "carries the base's render layer forward" in refused
+      var written = 0
+      for _ in walkDirRec(outDir): inc written
+      ck written == 0
+
+  test "the ingest command declares no layer unless asked: an unset flag on a full ingest is none":
+    # `blocktracer-chain-ingest --render-layer`. A data-only publish runs the command
+    # with no site build, so its root must not declare entry pages it never renders.
+    # The site exporter asks for the layer itself.
+    let unsetFull = renderLayerFlag("", isDelta = false)
+    ck unsetFull != nil and unsetFull.kind == JNull
+    ck renderLayerFlag("", isDelta = true) == nil
+    ck renderLayerFlag("entry-pages", isDelta = false) == entryPagesRender()
+    ck renderLayerFlag("none", isDelta = false).kind == JNull
+
+  test "assertion count":
+    expectCount(2 + 1 + 1 + 3 + 2 + 1 + 3 * 2 + 4)
 
 # ───────────────────────────────────────────────────────────────────────────
 # THE DISPLAY DECISION IS AN INPUT OF THE TRACE'S ADDRESS (Trace-Artifacts.md §2.1a).

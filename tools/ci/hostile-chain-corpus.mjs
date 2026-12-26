@@ -76,6 +76,13 @@ export const ISLAND_PAYLOAD =
   ) +
   "@btprobe";
 
+// A third payload: the island's id, `bt-data`, as chain text could spell it, in case
+// variants and with numeric character references. Chain text cannot be mistaken for
+// page data: every page that shows one of these must be written, and readable
+// (tools/ci/check-untrusted-text.mjs, PAGE UNREADABLE and the token floor). The
+// references are chain TEXT here, so a correct page shows them escaped, as text.
+export const TOKEN_PAYLOAD = " bt-data BT-Data bt&#45;data bt&#x2d;data &#98;t-data";
+
 // Keys whose value the ingest keys off. See the header.
 const STRUCTURAL_KEYS = new Set([
   "format", "chain", "container", "sourceBundles", "txHash", "hash",
@@ -154,7 +161,7 @@ function poison(v, key, p) {
   if (typeof v === "string") {
     if (STRUCTURAL_KEYS.has(key) || looksStructural(v)) return v;
     poisonedPaths.add("snapshot.json " + p);
-    return v + PAYLOAD + ISLAND_PAYLOAD;
+    return v + PAYLOAD + ISLAND_PAYLOAD + TOKEN_PAYLOAD;
   }
   if (Array.isArray(v)) return v.map((x) => poison(x, key, p + "[]"));
   if (v && typeof v === "object") {
@@ -178,7 +185,7 @@ const out = poison(snap, "", "");
 // this repository's own capture configuration, not by a chain — a different
 // question from this gate's, and one whose answer is a path, not an escape.
 out.provenance.chain = slug;
-out.provenance.label = "Hostile corpus " + PAYLOAD;
+out.provenance.label = "Hostile corpus " + PAYLOAD + TOKEN_PAYLOAD;
 fs.writeFileSync(path.join(dest, "snapshot.json"), JSON.stringify(out, null, 1));
 
 // The artifact-resolution sidecar names the chain it resolves and the ingest
@@ -223,11 +230,11 @@ if (!judged && fs.existsSync(sdir)) {
     const p = path.join(sdir, f);
     const j = JSON.parse(fs.readFileSync(p, "utf8"));
     for (const b of j.bundles ?? []) {
-      if (b.origin) b.origin = b.origin + PAYLOAD;
+      if (b.origin) b.origin = b.origin + PAYLOAD + TOKEN_PAYLOAD;
       if (b.files) {
         const nf = {};
         for (const [k, v] of Object.entries(b.files)) {
-          nf[k] = "// " + PAYLOAD + ISLAND_PAYLOAD + '\nlet probe = "' + PAYLOAD + '";\n' + v;
+          nf[k] = "// " + PAYLOAD + ISLAND_PAYLOAD + TOKEN_PAYLOAD + '\nlet probe = "' + PAYLOAD + '";\n' + v;
           nf[path.dirname(k) + "/" + PAYLOAD + ".nr"] = "// " + PAYLOAD;
         }
         b.files = nf;
@@ -243,28 +250,55 @@ if (!judged && fs.existsSync(sdir)) {
 // ── the manifest: what this run poisoned, and whether any of it reaches an island ──
 //
 // Written by this transform beside the corpus (`<dest>.manifest.json`), and read
-// by tools/ci/check-untrusted-text.mjs to choose its island floor, so the floor
+// by tools/ci/check-untrusted-text.mjs to choose its island floors, so each floor
 // follows what was actually poisoned rather than a flag a caller sets.
 //
-// ISLAND_REACHING is the set of corpus fields whose text reaches an inline JSON
-// island. The client's one island is the debug route's source island
-// (`debugger/source_island.encodeSourceIsland`), and the only chain-controlled
-// text in it is a source bundle's file paths and contents (its documents). Its
-// other members are built from counts, addresses and fixed sentences
-// (`demo_session`, `viewutil.unpositionedCauseNote`,
-// `instruction_listing.listingCaption`), and none of the snapshot's free-text
-// members reaches it. So a corpus whose bundles were left as captured — every
-// capture the source-display rule judges — poisons no island-reaching field.
+// The client writes two kinds of inline JSON island: the debug route's source island
+// (`debugger/source_island.encodeSourceIsland`), and each entry page's `#bt-data`
+// island (below).
+//
+// ISLAND_REACHING is the set of corpus fields whose text reaches the SOURCE island.
+// The only chain-controlled text in it is a source bundle's file paths and contents
+// (its documents). Its other members are built from counts, addresses and fixed
+// sentences (`demo_session`, `viewutil.unpositionedCauseNote`,
+// `instruction_listing.listingCaption`), and none of the snapshot's free-text members
+// reaches it. So a corpus whose bundles were left as captured — every capture the
+// source-display rule judges — poisons no field that reaches the source island.
 const ISLAND_REACHING = ["sources/*.json bundles[].files"];
+
+// ENTRY_PAGE_ISLAND_REACHING is the set of snapshot fields whose text reaches an
+// entry page's `#bt-data` island (`contract/entrypage.dataIsland`, written by
+// client/src/islands.nim). That island carries the entity's published /d objects,
+// a transaction's facts, state and trace selection among them, so a field reaches it
+// when the ingest republishes it verbatim into one of those:
+//   - a transaction's `reason` and each execution's `reason`: the trace selection's
+//     per-execution `reason` (`chain/ingest.nim`, the ExecTrace rows);
+//   - the replay's effect mismatch records and the recording's per-contract rungs and
+//     variable names: the facts' `native.replay`, republished whole as the capture
+//     wrote them.
+// A transaction's `detail`, and its artifacts' `reason` and source paths, are not
+// republished into /d, so they reach no island.
+// A poisoned path is in the set when it is one of these or lies under one.
+const ENTRY_PAGE_ISLAND_REACHING = [
+  "snapshot.json transactions[].reason",
+  "snapshot.json transactions[].executions[].reason",
+  "snapshot.json transactions[].effects.mismatches",
+  "snapshot.json transactions[].recording.contractRungs",
+  "snapshot.json transactions[].recording.varnames",
+];
+const reachesEntryPageIsland = (p) => ENTRY_PAGE_ISLAND_REACHING.some(
+  (r) => p === r || p.startsWith(r + ".") || p.startsWith(r + "[]"));
 const poisoned = [...poisonedPaths].sort();
 const manifest = {
-  format: "blocktracer/hostile-corpus-manifest@1",
+  format: "blocktracer/hostile-corpus-manifest@2",
   chain: slug,
   judged,
-  payloads: { payload: PAYLOAD, island: ISLAND_PAYLOAD },
+  payloads: { payload: PAYLOAD, island: ISLAND_PAYLOAD, token: TOKEN_PAYLOAD },
   poisonedPaths: poisoned,
   islandReaching: ISLAND_REACHING,
   islandReachingPoisoned: poisoned.some((x) => ISLAND_REACHING.includes(x)),
+  entryPageIslandReaching: ENTRY_PAGE_ISLAND_REACHING,
+  entryPageIslandReachingPoisoned: poisoned.some(reachesEntryPageIsland),
 };
 fs.writeFileSync(dest + ".manifest.json", JSON.stringify(manifest, null, 1) + "\n");
 

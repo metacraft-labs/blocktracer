@@ -171,8 +171,9 @@ echo "== the manifest floors: island, non-vacuity and REACHED =="
 expect_m() {
 	local name="$1" want="$2" must="$3" man="$4" page="$5" json="${6:-}"
 	local dir="${work}/mcase-${pass}-${fail}-$RANDOM"
-	mkdir -p "${dir}/site/d"
-	[ -n "${page}" ] && printf '%s' "${page}" >"${dir}/site/index.html"
+	local rel="${PAGE_REL:-index.html}"
+	mkdir -p "${dir}/site/d" "$(dirname "${dir}/site/${rel}")"
+	[ -n "${page}" ] && printf '%s' "${page}" >"${dir}/site/${rel}"
 	[ -n "${json}" ] && printf '%s' "${json}" >"${dir}/site/d/x.json"
 	[ "${man}" != "missing" ] && printf '%s' "${man}" >"${dir}/m.json"
 	local out
@@ -185,9 +186,13 @@ expect_m() {
 	fi
 }
 
-# mf <islandReachingPoisoned>: a manifest whose payload is `<btprobe>`.
+# mf <islandReachingPoisoned> [entryPageIslandReachingPoisoned]: a manifest whose
+# payload is `<btprobe>`. The entry-page flag defaults to false.
+# A third argument adds payloads.token (the corpus carries the island's id).
 mf() {
-	printf '{"format":"blocktracer/hostile-corpus-manifest@1","chain":"hostile-gate","judged":true,"payloads":{"payload":"<btprobe>","island":"x"},"poisonedPaths":[],"islandReaching":[],"islandReachingPoisoned":%s}' "$1"
+	local tok=""
+	[ -n "${3:-}" ] && tok=',"token":" bt-data"'
+	printf '{"format":"blocktracer/hostile-corpus-manifest@2","chain":"hostile-gate","judged":true,"payloads":{"payload":"<btprobe>","island":"x"%s},"poisonedPaths":[],"islandReaching":[],"islandReachingPoisoned":%s,"entryPageIslandReaching":[],"entryPageIslandReachingPoisoned":%s}' "$tok" "$1" "${2:-false}"
 }
 
 ISLAND_CLEAN="<script type=\"application/json\" id=\"i\">{\"p\":1}</script>"
@@ -197,10 +202,10 @@ LS="$(printf '\342\200\250')"
 PS="$(printf '\342\200\251')"
 
 expect_m "a missing manifest is refused, never a weaker floor" 3 \
-	"is missing, unreadable or not a blocktracer/hostile-corpus-manifest@1" missing \
+	"is missing, unreadable or not a blocktracer/hostile-corpus-manifest@2" missing \
 	"${SHELL_HEAD}${ESCAPED_TEXT}${ISLAND_CLEAN}${SHELL_TAIL}"
 expect_m "an unreadable manifest is refused" 3 \
-	"is missing, unreadable or not a blocktracer/hostile-corpus-manifest@1" "not json" \
+	"is missing, unreadable or not a blocktracer/hostile-corpus-manifest@2" "not json" \
 	"${SHELL_HEAD}${ESCAPED_TEXT}${ISLAND_CLEAN}${SHELL_TAIL}"
 expect_m "REACHED: nothing poisoned in the output is refused by name" 3 "NOTHING REACHED" \
 	"$(mf false)" ""
@@ -212,6 +217,71 @@ expect_m "no island-reaching field poisoned, and no island at all" 3 "island flo
 	"$(mf false)" "${SHELL_HEAD}${ESCAPED_TEXT}${SHELL_TAIL}"
 expect_m "…and one clean island meets the floor" 0 "" \
 	"$(mf false)" "${SHELL_HEAD}${ESCAPED_TEXT}${ISLAND_CLEAN}${SHELL_TAIL}"
+# THE ENTRY-PAGE ISLANDS. A tx, block or address page carries its published /d objects
+# in a `#bt-data` island, so a poisoned field that reaches those objects reaches the
+# island. When the manifest says one was poisoned, at least one such page's `#bt-data`
+# island must carry the payload; another island, or a debug or home page's, does not
+# count. PAGE_REL places the page (default index.html).
+BT_DATA_CLEAN="<script type=\"application/json\" id=\"bt-data\">{\"kind\":\"tx\"}</script>"
+BT_DATA_CARRIES="<script type=\"application/json\" id=\"bt-data\">{\"kind\":\"tx\",\"facts\":{\"outcome\":{\"reason\":\"\\u003cbtprobe\\u003e\"}}}</script>"
+TX_PAGE=c/tx/0xab/index.html
+PAGE_REL=$TX_PAGE expect_m "entry-page island floor: a poisoned entry-page field and no #bt-data island carrying it is refused" 3 \
+	"entry-page island floor" "$(mf true true)" "${SHELL_HEAD}${ESCAPED_TEXT}${ISLAND_CARRIES}${BT_DATA_CLEAN}${SHELL_TAIL}"
+PAGE_REL=$TX_PAGE expect_m "entry-page island floor: ...and a #bt-data island that carries it meets it" 0 "" \
+	"$(mf true true)" "${SHELL_HEAD}${ESCAPED_TEXT}${BT_DATA_CARRIES}${SHELL_TAIL}"
+PAGE_REL=$TX_PAGE expect_m "entry-page island floor: no entry-page field poisoned needs no #bt-data carrier" 0 "" \
+	"$(mf true false)" "${SHELL_HEAD}${ESCAPED_TEXT}${ISLAND_CARRIES}${BT_DATA_CLEAN}${SHELL_TAIL}"
+PAGE_REL=c/tx/0xab/debug/index.html expect_m "entry-page island floor: a carrier on a debug page does not meet it" 3 \
+	"entry-page island floor" "$(mf true true)" "${SHELL_HEAD}${ESCAPED_TEXT}${BT_DATA_CARRIES}${SHELL_TAIL}"
+PAGE_REL=index.html expect_m "entry-page island floor: a carrier on the home page does not meet it" 3 \
+	"entry-page island floor" "$(mf true true)" "${SHELL_HEAD}${ESCAPED_TEXT}${BT_DATA_CARRIES}${SHELL_TAIL}"
+PAGE_REL=$TX_PAGE expect_m "REACHED names the entry-page islands it counted and the first tx page carrying it" 0 \
+	"entry-page islands (#bt-data): 1 of 1 carry the payload, first tx page c/tx/0xab/index.html" \
+	"$(mf true true)" "${SHELL_HEAD}${ESCAPED_TEXT}${BT_DATA_CARRIES}${SHELL_TAIL}"
+
+# CHAIN TEXT CANNOT BE MISTAKEN FOR PAGE DATA. Every page must be readable by the
+# reader's rule, and when the corpus carries the island's id (payloads.token) its
+# neutralised form must appear on a page.
+expect_m "a page with the island's id outside its island is a finding (PAGE UNREADABLE)" 1 \
+	"PAGE UNREADABLE: a second \"bt-data\" token outside the one island" \
+	"$(mf false)" "${SHELL_HEAD}${ESCAPED_TEXT}<p>bt-data</p>${BT_DATA_CLEAN}${SHELL_TAIL}"
+expect_m "a page without an island holding the island's id is a finding (PAGE UNREADABLE)" 1 \
+	"PAGE UNREADABLE: the page carries the \"bt-data\" token" \
+	"$(mf false)" "${SHELL_HEAD}${ESCAPED_TEXT}<a title=\"bt&#45;data\">x</a>${ISLAND_CLEAN}${SHELL_TAIL}"
+expect_m "token floor: a corpus carrying the island's id and no page showing it neutralised is refused" 3 \
+	"token floor" "$(mf false false token)" "${SHELL_HEAD}${ESCAPED_TEXT}${ISLAND_CLEAN}${SHELL_TAIL}"
+expect_m "token floor: ...and a page showing it neutralised meets it, and is readable" 0 \
+	"island-id token: 1 neutralised on pages" \
+	"$(mf false false token)" "${SHELL_HEAD}${ESCAPED_TEXT}<p>bt&hyphen;data</p>${BT_DATA_CLEAN}${SHELL_TAIL}"
+
+# MUTANT: the entry-page island floor removed. A copy of the checker whose floor
+# condition is `false` must let the first case above through (exit 0), so that case
+# fails by name if the floor goes; the target must occur once.
+mutant_checker="${work}/check-untrusted-text-no-entry-floor.mjs"
+if node -e '
+const fs = require("fs");
+const [src, dst] = process.argv.slice(1);
+const s = fs.readFileSync(src, "utf8");
+const t = "if (MANIFEST && MANIFEST.entryPageIslandReachingPoisoned && entryIslandCarriers < 1) {";
+if (s.split(t).length !== 2) process.exit(4);
+fs.writeFileSync(dst, s.replace(t, "if (false) {"));
+' "${checker}" "${mutant_checker}"; then
+	mdir="${work}/mutant-entry-floor"
+	mkdir -p "${mdir}/site/d"
+	mkdir -p "${mdir}/site/c/tx/0xab"
+	printf '%s' "${SHELL_HEAD}${ESCAPED_TEXT}${ISLAND_CARRIES}${BT_DATA_CLEAN}${SHELL_TAIL}" >"${mdir}/site/c/tx/0xab/index.html"
+	mf true true >"${mdir}/m.json"
+	node "${mutant_checker}" "${mdir}/site" --quiet --manifest "${mdir}/m.json" >/dev/null 2>&1
+	mrc=$?
+	if [ "${mrc}" -eq 0 ]; then
+		report_pass "mutant 'entry-page island floor removed': the uncarried #bt-data case passes it (rc=0), so that case goes red without the floor"
+	else
+		report_fail "mutant 'entry-page island floor removed' did not let the case through (rc=${mrc})"
+	fi
+else
+	report_fail "mutant 'entry-page island floor removed': its target does not occur exactly once in the checker"
+fi
+
 expect_m "an island holding a raw U+2028 is rejected" 1 \
 	"INLINE JSON ISLAND CONTAINS A RAW U+2028" \
 	"$(mf false)" "${SHELL_HEAD}${ESCAPED_TEXT}<script type=\"application/json\" id=\"i\">{\"p\":\"a${LS}b\"}</script>${SHELL_TAIL}"

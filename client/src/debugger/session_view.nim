@@ -560,12 +560,63 @@ const ListingPath* = "avm"
   ## available. That is the same refusal `source_document.nim`'s header states,
   ## reached without a special case.
 
+const ReservedWord = "bt-data"
+  ## The id of the entry pages' data island. A slug or a data attribute built from
+  ## chain text never holds it as bytes, so chain text cannot be mistaken for page data.
+
 func pathSlug*(path: string): string =
-  ## Path characters that are not safe in an HTML id, folded to `-`.
+  ## Path characters that are not safe in an HTML id, folded to `-`. A slug that would
+  ## read as the island's id (`bt-data` in any ASCII case) has that hyphen written `_`,
+  ## which the fold produces nowhere else, so no other slug changes and no two differ
+  ## only there.
   result = newStringOfCap(path.len)
   for c in path:
     if c in {'a'..'z', 'A'..'Z', '0'..'9'}: result.add c
     else: result.add '-'
+  let lower = result.toLowerAscii
+  var i = 0
+  while true:
+    let k = lower.find(ReservedWord, i)
+    if k < 0: break
+    result[k + 2] = '_'
+    i = k + ReservedWord.len
+
+func encodeReservedAttr*(s: string): string =
+  ## Chain text as a DATA attribute's value (`data-path`, `data-module`, `data-name`,
+  ## `data-anchor`): `%` written `%25`, and the hyphen of each case-folded `bt-data`
+  ## written `%2D`, and nothing else changed. `decodeReservedAttr` reverses it exactly.
+  let lower = s.toLowerAscii
+  result = newStringOfCap(s.len)
+  var i = 0
+  while i < s.len:
+    if s[i] == '%':
+      result.add "%25"
+    elif s[i] == '-' and i >= 2 and i + 4 < s.len and lower[i - 2 .. i + 4] == ReservedWord:
+      result.add "%2D"
+    else:
+      result.add s[i]
+    inc i
+
+func restoreReservedWord*(shown: string): string =
+  ## The text of a `reserved-word` span (`entrypage.neutralizeIslandToken`) as the
+  ## chain wrote it: the U+2010 the page shows in place of its hyphen made `-` again.
+  ## A copy of a value reads its spans through this, so it copies the value.
+  shown.replace("\xE2\x80\x90", "-")
+
+func decodeReservedAttr*(s: string): string =
+  ## The chain text `encodeReservedAttr` wrote. STRICT: `%25` and `%2D` are the only
+  ## sequences it decodes; any other `%` is a `ValueError`, never passed through.
+  result = newStringOfCap(s.len)
+  var i = 0
+  while i < s.len:
+    if s[i] == '%':
+      if i + 3 <= s.len and s[i + 1 .. i + 2] == "25": result.add '%'
+      elif i + 3 <= s.len and s[i + 1 .. i + 2] == "2D": result.add '-'
+      else: raise newException(ValueError, "not a reserved-attribute encoding at byte " & $i)
+      i += 3
+    else:
+      result.add s[i]
+      inc i
 
 func lineAnchor*(path: string; line: int): string =
   ## The stable per-line id. Path characters that are not safe in an HTML id

@@ -29,11 +29,14 @@
 ##      `--ct-*` ramp has not leaked back in; and the emitter refuses an
 ##      untracked literal (Design-System.md §4.1, the build-time half).
 
-import std/[unittest, os, json, strutils, osproc, re, sets]
+import std/[unittest, os, json, strutils, osproc, re, sets, algorithm, tables]
 
 import ../src/ssr
 import ../src/reader
 import ../src/design_system/tokens
+import blocktracer/contract/entrypage
+import ../src/islands
+import blocktracer/validator
 
 const
   Chain = "demo"
@@ -512,5 +515,406 @@ suite "The home page claims only what the product can do":
           inc withHero
     check scanned > 20
     check withHero >= 1
+
+# ── The #bt-data island and the render declaration ──────────────────────────
+#
+# Rendering-And-Delivery.md §4.2, Static-Site-Architecture.md §2: home, and every
+# transaction, block and address entry page, carry their `/d` data inlined; a debug
+# page carries its transaction's island (Debugger-Integration.md §6.1, SSA §3). Every
+# real chain's root declares the render layer, so the conformance validator judges
+# those pages. Ground truth is the `/d` files read with std/json, found by walking the
+# tree, never through the client's reader.
+
+proc realChains(): seq[string] =
+  for kind, p in walkDir(dist / "d"):
+    if kind == pcDir and p.extractFilename != Chain: result.add p.extractFilename
+  result.sort
+
+proc rootOf(chain: string): JsonNode =
+  let c = parseJson(readFile(dist / "d" / chain / "current.json"))
+  parseJson(readFile(dist / "d" / chain / "g" / c["generation"].getStr / "root.json"))
+
+proc undeclared(): seq[string] =
+  ## The real chains whose current root does not declare the entry-page layer.
+  for c in realChains():
+    if rootOf(c){"render"} != entryPagesRender(): result.add c
+
+proc islandOf(page: string): JsonNode =
+  ## The page's one island, parsed; nil when it has none, or more than one. It
+  ## asserts nothing itself: unittest's `check` fails a test only in the test's
+  ## own body, so the caller checks the result, as a bool (`check hasIsland`).
+  let html = readFile(page)
+  if html.count(dataScriptOpen) != 1: return nil
+  let (payload, found) = extractInlineData(html)
+  if not found: return nil
+  parseJson(payload)
+
+proc membersOf(n: JsonNode): seq[string] =
+  if n == nil or n.kind != JObject: return
+  for k, _ in n: result.add k
+  result.sort
+
+proc dFile(chain, sub, name: string): string =
+  ## The one `/d/<chain>/<sub>/**/<name>` file, found by walking.
+  for p in walkDirRec(dist / "d" / chain / sub):
+    if p.extractFilename == name: return p
+  ""
+
+proc pagesUnder(chain, kind: string): seq[string] =
+  let dir = dist / chain / kind
+  if not dirExists(dir): return
+  for k, p in walkDir(dir):
+    if k == pcDir and fileExists(p / "index.html"): result.add p.extractFilename
+  result.sort
+
+proc statesListed(chain: string): Table[string, JsonNode] =
+  ## Every transaction state `chain`'s current root lists, by the transaction's file
+  ## name: a shard's `states`, or one object per transaction in the older layout.
+  for rel in rootOf(chain){"maps"}{"txstate"}.getElems:
+    let n = parseJson(readFile(dist / rel.getStr))
+    if n{"states"} != nil:
+      for h, st in n["states"]: result[h] = st
+    else: result[rel.getStr.splitFile.name] = n
+
+proc addressListsListed(chain: string): Table[string, JsonNode] =
+  ## Every address index `chain`'s current root lists, by the address's file name.
+  for rel in rootOf(chain){"maps"}{"addr"}.getElems:
+    result[rel.getStr.splitFile.name] = parseJson(readFile(dist / rel.getStr))
+
+proc listedMismatches(chain: string): tuple[states, lists: int, wrong: seq[string]] =
+  ## The entry pages of `chain` whose island's `txstate` or `addressList` is not the
+  ## object the root lists for the entity (null for a transaction it lists no state
+  ## for), and how many listed objects of each kind were compared.
+  let states = statesListed(chain)
+  for h in pagesUnder(chain, "tx"):
+    let d = islandOf(dist / chain / "tx" / h / "index.html")
+    let want = (if h in states: states[h] else: newJNull())
+    if h in states: inc result.states
+    if d == nil or d{"txstate"} != want: result.wrong.add "tx " & h
+  let lists = addressListsListed(chain)
+  for a in pagesUnder(chain, "address"):
+    if a in lists: inc result.lists
+    let d = islandOf(dist / chain / "address" / a / "index.html")
+    if a notin lists or d == nil or d{"addressList"} != lists[a]:
+      result.wrong.add "address " & a
+
+proc shardedChain(): string =
+  ## A real chain whose root lists its transaction states as epoch shards, or "".
+  for c in realChains():
+    let listed = rootOf(c){"maps"}{"txstate"}.getElems
+    if listed.len > 0 and parseJson(readFile(dist / listed[0].getStr)){"states"} != nil: return c
+
+proc plantIn(path: string): tuple[node: JsonNode, names: seq[string]] =
+  ## The listed object at `path` with a member no producer writes added to each entity's
+  ## object in it, and those entities' names (a shard holds many, any other object one).
+  result.node = parseJson(readFile(path))
+  if result.node{"states"} != nil:
+    for h, st in result.node["states"]:
+      st["planted"] = %true
+      result.names.add h
+  else:
+    result.node["planted"] = %true
+    result.names.add path.splitFile.name
+
+proc addressPagesMissing(chain: string): bool =
+  ## Whether `chain`'s root lists address indexes and the tree has no address entry
+  ## page (`/{chain}/address/{a}`) for it. A root that lists none (the Aztec captures)
+  ## needs none; an address's code and segment pages are not entry pages.
+  let listed = rootOf(chain){"maps"}{"addr"}
+  listed != nil and listed.len > 0 and pagesUnder(chain, "address").len == 0
+
+suite "Every real chain's root declares its entry pages":
+  test "CONTROL: the export rendered at least one real chain":
+    check realChains().len >= 1
+  test "each real chain's current root declares {home, entryPages: true}":
+    check undeclared().len == 0
+    if undeclared().len > 0: checkpoint("undeclared: " & undeclared().join(", "))
+  test "a root with the declaration removed is caught":
+    let c = realChains()[0]
+    let cur = parseJson(readFile(dist / "d" / c / "current.json"))
+    let rp = dist / "d" / c / "g" / cur["generation"].getStr / "root.json"
+    let original = readFile(rp)
+    var r = parseJson(original)
+    if r.hasKey("render"): r.delete("render")
+    writeFile(rp, r.pretty & "\n")
+    defer: writeFile(rp, original)
+    check c in undeclared()
+
+suite "The #bt-data island on every entry page":
+  test "home carries {kind, chains}, listing every chain the tree publishes":
+    let d = islandOf(dist / "index.html")
+    let hasIsland = d != nil       # a bool: on failure unittest prints operands, and $nil crashes
+    check hasIsland                                # exactly one island
+    check membersOf(d) == @["chains", "kind"]
+    var listed: seq[string]
+    if d != nil:
+      check d["kind"].getStr == "home"
+      for c in d{"chains"}.getElems: listed.add c.getStr
+    for c in realChains() & @[Chain]: check c in listed
+
+  for chain in realChains():
+    let c = chain
+    test "the tx, block and address pages of '" & c & "' carry their /d objects":
+      let txs = pagesUnder(c, "tx")
+      let blocks = pagesUnder(c, "block")
+      let addrs = pagesUnder(c, "address")
+      check txs.len > 0 and blocks.len > 0                     # not vacuous
+      check not addressPagesMissing(c)
+      for h in txs:
+        let d = islandOf(dist / c / "tx" / h / "index.html")
+        let hasIsland = d != nil   # a bool: on failure unittest prints operands, and $nil crashes
+        check hasIsland                    # exactly one island
+        if d == nil: continue
+        check membersOf(d) == @["chain", "facts", "kind", "trace", "txHash", "txstate"]
+        check d["kind"].getStr == "tx" and d["chain"].getStr == c and d["txHash"].getStr == h
+        check d["facts"] == parseJson(readFile(dFile(c, "tx", h & ".json")))
+        let tsv = rootOf(c){"traceSelectionVersion"}.getStr("1")
+        let ts = dFile(c, "ts" / tsv, h & ".json")
+        check d["trace"] == (if ts.len == 0: newJNull() else: parseJson(readFile(ts)))
+      for h in blocks:
+        let d = islandOf(dist / c / "block" / h / "index.html")
+        let hasIsland = d != nil   # a bool: on failure unittest prints operands, and $nil crashes
+        check hasIsland                    # exactly one island
+        if d == nil: continue
+        check membersOf(d) == @["block", "blockHash", "chain", "kind"]
+        check d["blockHash"].getStr == h
+        check d["block"] == parseJson(readFile(dist / "d" / c / "block" / h & ".json"))
+      for a in addrs:
+        let d = islandOf(dist / c / "address" / a / "index.html")
+        let hasIsland = d != nil   # a bool: on failure unittest prints operands, and $nil crashes
+        check hasIsland                    # exactly one island
+        if d == nil: continue
+        check membersOf(d) == @["address", "addressList", "chain", "kind"]
+        check d["address"].getStr == a and d["addressList"].kind == JObject
+
+    test "a debug page of '" & c & "' carries its tx page's island, byte for byte":
+      var compared = 0
+      for h in pagesUnder(c, "tx"):
+        let dbg = dist / c / "tx" / h / "debug" / "index.html"
+        if not fileExists(dbg): continue
+        let dbgIsland = extractInlineData(readFile(dbg))
+        let txIsland = extractInlineData(readFile(dist / c / "tx" / h / "index.html"))
+        check dbgIsland.found and txIsland.found     # two absent islands are not equal ones
+        check dbgIsland == txIsland
+        inc compared
+      check compared > 0
+
+  test "txstate and addressList are the objects each chain's root lists":
+    # The demo chain is included: a real capture may list no address index at all.
+    var states, lists = 0
+    for c in realChains() & @[Chain]:
+      let m = listedMismatches(c)
+      states += m.states
+      lists += m.lists
+      checkpoint(c & ": " & $m.states & " states, " & $m.lists & " address lists; wrong: " &
+                 m.wrong[0 ..< min(5, m.wrong.len)].join(", "))
+      check m.wrong.len == 0
+      if c != Chain: check m.states > 0          # not vacuous on any real chain
+    check states > 0 and lists > 0
+    for h in pagesUnder(Chain, "tx"):            # the real chains' overlays are compared above
+      let d = islandOf(dist / Chain / "tx" / h / "index.html")
+      let ts = dFile(Chain, "ts" / tsv, h & ".json")
+      let sameTrace = d != nil and
+        d{"trace"} == (if ts.len == 0: newJNull() else: parseJson(readFile(ts)))
+      check sameTrace
+
+  test "NEGATIVE CONTROL: a listed state or address index that differs from the page is caught":
+    # One listed object is changed under the finished pages, then put back: an epoch's
+    # shard (a real chain), one transaction's object and one address index (the demo).
+    let sharded = shardedChain()
+    check sharded.len > 0
+    for (c, map, kind) in [(sharded, "txstate", "tx "), (Chain, "txstate", "tx "),
+                           (Chain, "addr", "address ")]:
+      if c.len == 0: continue
+      check listedMismatches(c).wrong.len == 0
+      let path = dist / rootOf(c)["maps"][map][0].getStr
+      let original = readFile(path)
+      let (planted, names) = plantIn(path)
+      var want: seq[string]
+      for n in pagesUnder(c, kind.strip): (if n in names: want.add kind & n)
+      block:
+        writeFile(path, $planted)
+        defer: writeFile(path, original)
+        check want.len > 0
+        check listedMismatches(c).wrong == want
+
+  test "an object the root lists under an earlier generation is the one the island carries":
+    # A continuous publish lists an unchanged object under the generation that wrote it
+    # (Static-Site-Architecture.md §2.1). Here that copy differs from the one at the
+    # current generation's path, so a reader that computes the path is caught.
+    let sharded = shardedChain()
+    check sharded.len > 0
+    for (c, map, kind, member) in [(sharded, "txstate", "tx", "txstate"),
+                                   (Chain, "addr", "address", "addressList")]:
+      if c.len == 0: continue
+      let g = dist / "d" / c / "g"
+      let current = parseJson(readFile(dist / "d" / c / "current.json"))["generation"].getStr
+      let rp = g / current / "root.json"
+      let original = readFile(rp)
+      var root = parseJson(original)
+      let listed = root["maps"][map][0].getStr
+      let carried = listed.replace("/g/" & current & "/", "/g/carried-over/")
+      check carried != listed and not dirExists(g / "carried-over")
+      if carried == listed: continue
+      let (planted, names) = plantIn(dist / listed)
+      block:
+        root["maps"][map].elems[0] = %carried
+        createDir((dist / carried).parentDir)
+        writeFile(dist / carried, $planted)
+        writeFile(rp, $root)
+        defer:
+          writeFile(rp, original)
+          removeDir(g / "carried-over")
+        var w = newIslandWriter(newDataRoot(dist))
+        var compared = 0
+        for n in pagesUnder(c, kind):
+          if n notin names: continue
+          let d = w.islandFor("/" & c & "/" & kind & "/" & n)
+          let fromListed = d != nil and d{member}{"planted"}.getBool(false)
+          check fromListed
+          inc compared
+        check compared > 0
+
+  test "a listed state object the tree does not hold stops the page: it is never written as null":
+    let c = shardedChain()
+    check c.len > 0
+    if c.len > 0:
+      let path = dist / rootOf(c)["maps"]["txstate"][0].getStr
+      let names = plantIn(path).names
+      let away = workDir / "txstate-away.json"
+      moveFile(path, away)
+      defer: moveFile(away, path)
+      var w = newIslandWriter(newDataRoot(dist))
+      var asked = 0
+      var written: seq[string]
+      for n in pagesUnder(c, "tx"):
+        if n notin names: continue
+        inc asked
+        var msg = ""
+        try: discard w.islandFor("/" & c & "/tx/" & n)
+        except IslandError as e: msg = e.msg
+        if not msg.endsWith("is not published"): written.add n
+      check asked > 0
+      check written.len == 0
+
+  test "an entity page of a chain the registry does not list is refused, not written without an island":
+    var w = newIslandWriter(newDataRoot(dist))
+    for kind in ["tx", "block", "address"]:
+      var msg = ""
+      try: discard w.islandFor("/no-such-chain/" & kind & "/0x01")
+      except IslandError as e: msg = e.msg
+      check msg == "chain no-such-chain is not in the tree's registry"
+    check w.islandFor("/no-such-chain/blocks/1").isNil      # no entity page: no island, as before
+
+  test "chain text holding the island's id renders with the mark on a real tx page AND its debug page, not refused":
+    let c = realChains()[0]
+    let h = pagesUnder(c, "tx")[0]
+    var w = newIslandWriter(newDataRoot(dist))
+    let want = islandOf(dist / c / "tx" / h / "index.html")
+    for route in ["/" & c & "/tx/" & h, "/" & c & "/tx/" & h & "/debug"]:
+      var page, refused = ""
+      try:
+        page = w.withIslandFor(route,
+          "<html><head><title>bt-data</title></head><body><main><p>Reverted: BT-Data bt-data</p>" &
+          "<a title=\"bt-data\">x</a></main></body></html>")
+      except IslandError as e: refused = e.msg
+      check refused == ""
+      if refused.len > 0: checkpoint(route & " refused: " & refused)
+      let (payload, found) = extractInlineData(page)
+      check found
+      check found and parseJson(payload) == want
+      check islandProblem(page) == ""
+      check page.count("<span class=\"" & reservedWordClass & "\"") == 2   # the two words in <p>
+      check page.count(reservedWordPageNote) == 1                        # the attribute and <title>
+      check "<title>bt&hyphen;data</title>" in page
+      check "title=\"bt&hyphen;data\"" in page
+
+  test "the single sink: every page the export writes goes through writePage; the 404 page and the demo's through the same rewrite":
+    let src = readFile(currentSourcePath().parentDir.parentDir / "src" / "static_export.nim")
+    # writeCleanUrl's only caller is writePage, and writePage goes through withIslandFor.
+    let wp = src.find("proc writePage(")
+    check wp > 0
+    check "w.withIslandFor(route, body)" in src[wp ..< src.find("\nconst ", wp)]
+    var calls: seq[int]
+    var k = src.find("writeCleanUrl(")
+    while k >= 0:
+      if not src[max(0, k - 5) ..< k].endsWith("proc "): calls.add k
+      k = src.find("writeCleanUrl(", k + 1)
+    check calls.len == 1 and calls[0] > wp and calls[0] < src.find("\nconst ", wp)
+    # The one .html written directly is the 404 page, through the same rewrite and refusal.
+    var htmlWrites: seq[string]
+    for line in src.splitLines:
+      if "writeFile(" in line and ".html" in line: htmlWrites.add line.strip
+    check htmlWrites == @["writeFile(OutputDir / \"404.html\", notFoundPage)"]
+    check "let notFoundPage = neutralizeIslandToken(notFoundBody)" in src
+    # The demo generator's pages: renderPage rewrites before it places the island.
+    let demo = readFile(currentSourcePath().parentDir.parentDir.parentDir / "src" / "blocktracer" /
+                        "demo" / "entrypages.nim")
+    let r = demo.find("result = neutralizeIslandToken(result)")
+    check r > 0 and r < demo.find("result.add dataIsland(data)")
+
+  test "a page still holding the island's id is refused by name: the tx, the page and the byte":
+    let c = realChains()[0]
+    let h = pagesUnder(c, "tx")[0]
+    var w = newIslandWriter(newDataRoot(dist))
+    let route = "/" & c & "/tx/" & h
+    let planted = "<html><body><main><div id=\"bt&#45;data\"></div></main></body></html>"
+    var msg = ""
+    try: discard w.withIslandFor(route, planted)
+    except IslandError as e: msg = e.msg
+    # The exact form: the page once, the entity, then the reason with the byte.
+    check msg.startsWith("static-export: REFUSED page " & route & " (tx " & h & "): " &
+                         "the page already carries the \"bt-data\" token at byte " &
+                         $planted.find("bt&#45;data") & " (")
+    check msg.count(route) == 1
+    let refusalHead = "static-export: REFUSED page " & route & " (tx " & h & "): "
+    check msg.len >= refusalHead.len
+    if msg.len >= refusalHead.len: check msg == refusalLine(route, msg[refusalHead.len .. ^1])
+
+  test "NEGATIVE CONTROL: a chain that lists address indexes and has no address page is caught":
+    # The demo chain lists them; with its address pages moved away the check fails.
+    let listed = rootOf(Chain){"maps"}{"addr"}
+    check listed != nil and listed.len > 0
+    check not addressPagesMissing(Chain)
+    let dir = dist / Chain / "address"
+    let aside = dist / Chain / "address.aside"
+    moveDir(dir, aside)
+    defer: moveDir(aside, dir)
+    check addressPagesMissing(Chain)
+
+  test "pages that are not entry pages carry no island":
+    var pages = @[dist / "chains" / "index.html", dist / "about" / "index.html"]
+    for c in realChains():
+      pages.add dist / c / "index.html"
+      pages.add dist / c / "blocks" / "index.html"
+      pages.add dist / c / "txs" / "index.html"
+    var seen = 0
+    for p in pages:
+      if fileExists(p):
+        inc seen
+        check dataScriptOpen notin readFile(p)
+    check seen >= 3
+
+suite "The rendered tree conforms":
+  test "blocktracer-validate passes on the exported tree":
+    let errs = validateTree(dist)
+    check errs.len == 0
+    for e in errs[0 ..< min(10, errs.len)]: checkpoint(e)
+
+  test "a real chain's tx page with its island removed is refused":
+    let c = realChains()[0]
+    let h = pagesUnder(c, "tx")[0]
+    let page = dist / c / "tx" / h / "index.html"
+    let original = readFile(page)
+    let a = original.find(dataScriptOpen)
+    check a >= 0                                  # the page had an island to remove
+    if a >= 0:
+      let b = original.find(dataScriptClose, a) + dataScriptClose.len
+      writeFile(page, original[0 ..< a] & original[b .. ^1])
+      defer: writeFile(page, original)
+      var refused = false
+      for e in validateTree(dist):
+        if "no inlined #bt-data island" in e and (c & "/tx/" & h) in e: refused = true
+      check refused
 
 removeDir(workDir)

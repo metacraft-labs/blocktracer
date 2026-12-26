@@ -26,6 +26,7 @@
 import isonim/ssr/renderer
 import isonim/ssr/escape
 import isonim/dsl/ui
+import blocktracer/contract/entrypage   # `canonicalLink`/`robotsMeta`: the head tags the validator reads
 import ./styles
 import ../emailshield
 import ./debugger_css
@@ -137,7 +138,9 @@ proc pageLayout*(title, description, content: string,
           meta(charset = "utf-8")
           meta(name = "viewport", content = "width=device-width, initial-scale=1")
           meta(name = "description", content = description)
-          meta(name = "robots", content = robots)
+          # The shared contract's form, not a void element: the renderer self-closes
+          # those (`… />`), and the validator reads the §4.2 form byte for byte.
+          raw robotsMeta(robots)
           # `bt-head` — ONLY on pages rewritten in place by every publish (the
           # listing pages). The publisher reads the STORED page's mark and skips
           # the write when it is ahead of this one, so an older render can never
@@ -145,7 +148,7 @@ proc pageLayout*(title, description, content: string,
           if headMark.len > 0:
             meta(name = "bt-head", content = headMark)
           if canonical.len > 0:
-            link(rel = "canonical", href = canonical)
+            raw canonicalLink(canonical)
           title:
             text title
           if externalCssHref.len > 0:
@@ -315,9 +318,11 @@ proc debugLayout*(title, description, content: string,
           meta(charset = "utf-8")
           meta(name = "viewport", content = "width=device-width, initial-scale=1")
           meta(name = "description", content = description)
-          meta(name = "robots", content = robots)
+          # The shared contract's form, not a void element: the renderer self-closes
+          # those (`… />`), and the validator reads the §4.2 form byte for byte.
+          raw robotsMeta(robots)
           if canonical.len > 0:
-            link(rel = "canonical", href = canonical)
+            raw canonicalLink(canonical)
           title:
             text title
           if externalCssHref.len > 0:

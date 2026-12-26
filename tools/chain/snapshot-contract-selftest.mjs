@@ -291,18 +291,21 @@ test('§5 the reader touches no producer-internal state');
   // see by construction: it only classifies `cfg.snapshotDir / …`. A read of the
   // producer's bookkeeping by absolute path, or through a variable the walk resolves to
   // no snapshot path, would be invisible above and is enumerated here instead. The
-  // reader has exactly four, and every one is a read of a PUBLISHED tree, never of the
+  // reader has exactly six, and every one is a read of a PUBLISHED tree, never of the
   // producer's bookkeeping: `assertSlugAvailable` asking what the output tree already
   // publishes under a slug (`cur`), and — since 2026-12-03 — `baseListing` reading the
   // delta base's pointer and the root it names (`cur`, `rootP`), which is what I1 carries
   // unchanged shards forward from (Publishing-And-Caching §2.5). A fourth since SEC-962:
   // `baseStatesSourceDecision` reads the delta base's pointer (`cur`) to learn whether
   // the base generation states the source-decision rule (Static-Site-Architecture
-  // §2.1a), which decides whether the delta may state it too.
+  // §2.1a), which decides whether the delta may state it too. A fifth and a sixth:
+  // `baseRenderLayer` reads the delta base's pointer and the root it names (`cur`,
+  // `rootP`) to carry the base generation's entry-page render layer into the delta's
+  // root, as `baseListing` reads the same two files for its shards.
   const vias = live.outsideReads.map((r) => r.via).sort();
-  ck(`the reader parses exactly four files that are not snapshot-relative, all published `
+  ck(`the reader parses exactly six files that are not snapshot-relative, all published `
      + `trees — ${live.outsideReads.map((r) => `${r.line}:${r.via}`).join(', ') || 'none'}`,
-     JSON.stringify(vias) === JSON.stringify(['cur', 'cur', 'cur', 'rootP']));
+     JSON.stringify(vias) === JSON.stringify(['cur', 'cur', 'cur', 'cur', 'rootP', 'rootP']));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════════════

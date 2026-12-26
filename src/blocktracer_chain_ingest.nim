@@ -60,6 +60,7 @@
 import std/[json, os, parseopt]
 import blocktracer/chain/ingest
 import blocktracer/contract/container_encoding
+import blocktracer/contract/entrypage
 import blocktracer/publish/chain_host
 
 proc usage() =
@@ -70,6 +71,7 @@ proc usage() =
                            [--rederive-tool tools/chain/rederive-class.mjs
                             [--rederive-releases DIR]]
                            [--debug-digest-tool tools/chain/debug-digest.mjs]
+                           [--render-layer entry-pages|none]
 
   --rederive-tool lets a delta name a served bundle in its own pointer for a shown
   class whose capture offers no bundle, after re-deriving that bundle from the
@@ -84,7 +86,13 @@ proc usage() =
   --debug-digest-tool recomputes, by the shared digest rule, the debug digest of every
   source bundle the capture or its sidecar offers for a class the source-display rule
   judges, from the debug information the bundle carries; a bundle whose digest is not
-  every recorded one is withheld. Without it every such bundle is withheld."""
+  every recorded one is withheld. Without it every such bundle is withheld.
+
+  --render-layer states the entry-page layer the generation root declares (`render`,
+  Rendering-And-Delivery.md §4.2): `entry-pages` (the site renders this chain's home
+  and per-entity pages, and they are judged against /d) or `none` (data only). A full
+  generation defaults to `none`. A delta carries its base's declaration forward and is
+  refused when the flag names a different one."""
 
 proc main() =
   # CHAIN DATA IS INGESTED BY LINUX BUILDS ONLY (SEC-962): the re-derivation's pinned
@@ -104,6 +112,7 @@ proc main() =
     rederiveTool = ""
     rederiveReleases = ""
     debugDigestTool = ""
+    renderLayer = ""
 
   proc assign(k, v: string) =
     case k
@@ -130,11 +139,12 @@ proc main() =
     of "rederive-tool": rederiveTool = v
     of "rederive-releases": rederiveReleases = v
     of "debug-digest-tool": debugDigestTool = v
+    of "render-layer": renderLayer = v
     else: discard
 
   const valueFlags = ["snapshot", "s", "out", "o", "generation", "g", "scope",
                       "container-encoding", "base", "rederive-tool",
-                      "rederive-releases", "debug-digest-tool"]
+                      "rederive-releases", "debug-digest-tool", "render-layer"]
   var p = initOptParser()
   for kind, key, val in p.getopt():
     case kind
@@ -166,6 +176,11 @@ proc main() =
     stderr.writeLine "error: --rederive-releases needs --rederive-tool and an existing " &
       "directory, got '" & rederiveReleases & "'"
     quit 2
+  if renderLayer notin ["", "entry-pages", "none"]:
+    stderr.writeLine "error: --render-layer must be 'entry-pages' or 'none', got '" &
+      renderLayer & "'"
+    quit 2
+  let renderNode = renderLayerFlag(renderLayer, isDelta = baseDir.len > 0)
   createDir outDir
   var ing: IngestResult
   try:
@@ -173,6 +188,7 @@ proc main() =
                                       generation: generation, scope: scope,
                                       containerEncoding: encoding,
                                       baseDir: baseDir,
+                                      renderLayer: renderNode,
                                       rederive: ingestRederiver(rederiveTool, rederiveReleases),
                                       debugDigest: (if debugDigestTool.len == 0: nil
                                                     else: nodeDebugDigester(debugDigestTool))))

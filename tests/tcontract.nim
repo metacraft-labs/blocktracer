@@ -8,7 +8,7 @@
 ##   - M5b test_contract_conformance_fixture_validates (negative cases)
 ##   - M5b test_both_producers_satisfy_one_contract (demo + a hand-built EVM tree)
 
-import std/[unittest, os, json, strutils, algorithm, sha1, sequtils, tables, sets]
+import std/[unittest, os, json, strutils, algorithm, sha1, sequtils, tables, sets, unicode, times]
 import ../src/blocktracer/contract/[model, version, ids, searchidx, entrypage]
 import ../client/src/viewmodel/search_shapes
 import ../src/blocktracer/validator
@@ -690,6 +690,438 @@ suite "M5c — /idx search indices and HTML entry pages":
           if p.provenance == provCurated: sawCurated = true
           if p.provenance == provSelfDeclared: sawSelf = true
     check sawCurated and sawSelf    # curated names AND a self-declared one (adversarial corpus)
+
+# ───────────────────────────────────────────────────────────────────────────
+# THE ISLAND HAS ONE WRITER AND ONE READER (Rendering-And-Delivery.md §4.2;
+# Threat-Model.md §8.8a item 2). `dataIsland` writes every island on the site, the
+# demo generator's and the client export's; `extractInlineData` is the only reader.
+# Code points are built with `Rune`, never typed as escapes.
+
+const bs = chr(92)   # a backslash, spelled so no escape is typed
+
+proc islandBody(island: string): string =
+  ## The island's JSON text, between its tags.
+  check island.startsWith(dataScriptOpen) and island.endsWith(dataScriptClose)
+  island[dataScriptOpen.len ..< island.len - dataScriptClose.len]
+
+proc jsonEscape(cp: int): string =
+  ## The six-character escape of `cp`, or its UTF-16 surrogate pair above U+FFFF.
+  if cp <= 0xFFFF: return bs & "u" & toHex(cp, 4).toLowerAscii
+  let v = cp - 0x10000
+  bs & "u" & toHex(0xD800 + (v shr 10), 4).toLowerAscii &
+    bs & "u" & toHex(0xDC00 + (v and 0x3FF), 4).toLowerAscii
+
+proc shortEscape(cp: int): string =
+  ## JSON's two-character escape for the five C0 characters that have one. `$` on a
+  ## `JsonNode` writes these before the island's serialiser sees the text, so the raw
+  ## character never reaches the island either way.
+  case cp
+  of 0x08: bs & "b"
+  of 0x09: bs & "t"
+  of 0x0A: bs & "n"
+  of 0x0C: bs & "f"
+  of 0x0D: bs & "r"
+  else: ""
+
+proc escapeSet(): seq[int] =
+  ## The union the one serialiser escapes: `<`, `>`, `&` (§4.2), `@` (so no CDN
+  ## address filter rewrites island text), and §8.8a's set: the bidirectional
+  ## controls, C0 and DEL, C1, the separators, the invisible format characters
+  ## and the tag characters.
+  result = @[0x3C, 0x3E, 0x26, 0x40]
+  for c in 0x00 .. 0x1F: result.add c
+  result.add 0x7F
+  for c in 0x80 .. 0x9F: result.add c
+  for c in [0x061C, 0x200E, 0x200F, 0x2028, 0x2029, 0x200B, 0xFEFF, 0x180E, 0x00AD]:
+    result.add c
+  for c in 0x202A .. 0x202E: result.add c
+  for c in 0x2066 .. 0x2069: result.add c
+  for c in 0x2060 .. 0x2064: result.add c
+  for c in 0xE0000 .. 0xE007F: result.add c
+
+suite "the entry-page island: one writer, one reader":
+  test "a /d string holding a backslash then 'u003c' comes back exactly":
+    # The text a byte-level unescape would turn into an invalid JSON escape.
+    let tricky = "a" & bs & "u003c b" & bs & bs & "u0026 c" & bs & "u003e"
+    let data = %*{"kind": "tx", "s": tricky, "list": [tricky]}
+    let (payload, found) = extractInlineData(
+      "<html><body>" & dataIsland(data) & "</body></html>")
+    check found
+    check payload == islandBody(dataIsland(data))   # the reader rewrites nothing
+    check parseJson(payload) == data
+    check parseJson(payload)["s"].getStr == tricky
+
+  test "the island escapes the whole set and decodes to the same value":
+    var missed: seq[string]
+    for cp in escapeSet():
+      let raw = $Rune(cp)
+      let value = "x" & raw & "y"
+      let body = islandBody(dataIsland(%*{"s": value}))
+      let escaped = jsonEscape(cp) in body.toLowerAscii or
+                    (shortEscape(cp).len > 0 and shortEscape(cp) in body)
+      if raw in body or not escaped:
+        missed.add "U+" & toHex(cp, 4)
+      if parseJson(body)["s"].getStr != value:
+        missed.add "U+" & toHex(cp, 4) & " (decodes differently)"
+    if missed.len > 0:
+      checkpoint($missed.len & " not escaped, first: " & missed[0 ..< min(8, missed.len)].join(", "))
+    check missed.len == 0
+
+  test "an '@' is written as its JSON escape, and decodes to the same value":
+    let value = "dev@example.org and @handle"
+    let body = islandBody(dataIsland(%*{"s": value}))
+    check '@' notin body
+    check body.count(bs & "u0040") == 2
+    check parseJson(body)["s"].getStr == value
+
+  test "each of the five C0 characters with a short JSON escape is written as exactly that escape":
+    # The escape-set test accepts JSON's two-character escape for these five. Here each
+    # is pinned: the island's whole body is the expected bytes, so no raw byte, no
+    # six-character form beside it and no other encoding can pass.
+    var checked = 0
+    for cp in [0x08, 0x09, 0x0A, 0x0C, 0x0D]:
+      let value = "x" & $Rune(cp) & "y"
+      let body = islandBody(dataIsland(%*{"s": value}))
+      let want = "{\"s\":\"x" & shortEscape(cp) & "y\"}"
+      check shortEscape(cp).len == 2
+      check body == want
+      if body != want: checkpoint("U+" & toHex(cp, 4) & ": got " & body & ", want " & want)
+      check parseJson(body)["s"].getStr == value
+      inc checked
+    check checked == 5
+
+  test "characters outside the set are written as they are":
+    # U+200C/U+200D and the variation selectors are NOT in the set (§8.8a): an
+    # emoji sequence or a Persian word must reach the page unchanged.
+    for cp in [0x200C, 0x200D, 0xFE0F, 0x00E9, 0x4E2D]:
+      let raw = $Rune(cp)
+      check raw in islandBody(dataIsland(%*{"s": raw}))
+
+  test "withIsland places exactly one island, before </body>":
+    let page = withIsland("<html><body><main>x</main></body></html>", %*{"kind": "home"})
+    check page.count(dataScriptOpen) == 1
+    check page.find(dataScriptOpen) < page.rfind("</body>")
+    expect ValueError: discard withIsland(page, %*{"kind": "home"})        # a second
+    expect ValueError: discard withIsland("<html><main>x</main></html>", %*{"kind": "home"})
+
+  test "no module but contract/entrypage writes or parses an island":
+    let repo = currentSourcePath().parentDir.parentDir
+    var writers, readers: seq[string]
+    for dir in ["src", "client/src", "tools"]:
+      for f in walkDirRec(repo / dir):
+        if not f.endsWith(".nim"): continue
+        let rel = relativePath(f, repo)
+        let text = readFile(f)
+        if rel != "src/blocktracer/contract/entrypage.nim" and
+           ("dataScriptOpen" in text or "id=\"bt-data\"" in text or
+            "id=" & bs & "\"bt-data" in text):
+          writers.add rel
+        if "extractInlineData(" in text: readers.add rel
+    check writers.len == 0
+    if writers.len > 0: checkpoint("island text outside the contract: " & writers.join(", "))
+    check "src/blocktracer/validator.nim" in readers
+
+suite "a page with any second bt-data token outside the one island is refused":
+  let data = %*{"kind": "home", "chains": []}
+  let island = dataIsland(data)
+  proc page(before, after: string): string =
+    "<!doctype html><html><head></head><body><main>x</main>" & before & island & after &
+      "</body></html>"
+
+  const planted = [
+    """<script id="bt-data" type="application/json">{"kind":"x"}</script>""",
+    """<script type=application/json id=bt-data>{"kind":"x"}</script>""",
+    """<script type='application/json' id='bt-data'>{"kind":"x"}</script>""",
+    """<SCRIPT TYPE="application/json" ID="BT-DATA">{"kind":"x"}</SCRIPT>""",
+    "<script\n  type=\"application/json\"\tid = \"bt-data\" >{}</script>",
+    """<div id="bt-data"></div>""",
+    """<div id="bt&#45;data"></div>""",
+    """<div id="bt&#x2d;data"></div>""",
+    """<div id="&#98;&#x74;-data"></div>""",
+    """<div id="bt&#45data"></div>""",
+    """<div id="bt-data" id="other"></div>""",
+    """<!--><div id="bt-data"></div>""",
+    """<!-- x --!><div id="bt-data"></div>""",
+    """<a title="<div id=bt-data>">a</a>""",
+    """<!-- <div id="bt-data"></div> -->""",
+    """<p>&lt;div id="bt-data"&gt;</p>""",
+    """<script>var s = '<!--<script>';</script><div id="bt-data"></div>""",
+    """<script><!--<script></script><div id="bt-data"></div>--></script>""",
+    """<svg><desc></svg><div id="bt-data"></div>""",
+    """<math><mi></math><style><div id="bt-data"></div></style>""",
+    """<select><style></select><div id="bt-data"></div></style></select>""",
+    """<textarea><div id="bt-data"></div></textarea>""",
+    """<div data-x="bt-data2"></div>""",
+  ]
+
+  test "withIsland never writes a page the reader refuses: each case is rewritten or refused":
+    var wrong: seq[string]
+    for k, el in planted:
+      try:
+        let html = withIsland("<html><body>" & el & "</body></html>", data)
+        let (payload, found) = extractInlineData(html)
+        if not found or parseJson(payload) != data:
+          wrong.add "case " & $(k + 1) & " written unreadable: " & islandProblem(html)
+      except ValueError as e:
+        if "token at byte " notin e.msg: wrong.add "case " & $(k + 1) & ": " & e.msg
+    check wrong.len == 0
+    if wrong.len > 0: checkpoint(wrong.join("; "))
+
+  test "a second bt-data token AFTER the island: no island is read, and the reason is named":
+    var missed: seq[string]
+    for k, el in planted:
+      let html = page("", el)
+      if extractInlineData(html).found or "second \"bt-data\" token" notin islandProblem(html):
+        missed.add "case " & $(k + 1)
+    check missed.len == 0
+    if missed.len > 0: checkpoint("read anyway: " & missed.join("; "))
+
+  test "a second bt-data token BEFORE the island: no island is read, and the reason is named":
+    var missed: seq[string]
+    for k, el in planted:
+      let html = page(el, "")
+      if extractInlineData(html).found or "second \"bt-data\" token" notin islandProblem(html):
+        missed.add "case " & $(k + 1)
+    check missed.len == 0
+    if missed.len > 0: checkpoint("read anyway: " & missed.join("; "))
+
+  test "an island not in the writer's form, or not closed after its JSON, is not read":
+    for html in ["<html><body>" & planted[0] & "</body></html>",
+                 "<html><body>" & island[0 ..< island.len - dataScriptClose.len] & "</body></html>",
+                 "<html><body>" & island & island & "</body></html>"]:
+      check not extractInlineData(html).found
+      check islandProblem(html).len > 0
+
+  test "NEGATIVE CONTROL: no second token, and the island's own text may hold one":
+    let near = ["<p>bt_data btdata bt-dat a data-bt</p>",
+                "<div id=\"bt&hyphen;data\"></div>",
+                "<p>bt" & $Rune(0x2010) & "data</p>",
+                "<div id=\"bt&#x2010;data\"></div>"]
+    var wrong: seq[string]
+    for k, el in near:
+      let html = page(el, el)
+      let (payload, found) = extractInlineData(html)
+      if not found or parseJson(payload) != data: wrong.add "case " & $(k + 1) & ": " & islandProblem(html)
+      try: discard withIsland("<html><body>" & el & "</body></html>", data)
+      except ValueError as e: wrong.add "case " & $(k + 1) & " (withIsland): " & e.msg
+    let inner = %*{"kind": "tx", "reason": "bt-data <bt-data> &#45; BT-DATA"}
+    let (payload, found) = extractInlineData(page("", "").replace(island, dataIsland(inner)))
+    if not found or parseJson(payload) != inner: wrong.add "the island's own text"
+    check wrong.len == 0
+    if wrong.len > 0: checkpoint("refused: " & wrong.join("; "))
+
+suite "chain text cannot be mistaken for page data":
+  let data = %*{"kind": "tx", "reason": "bt-data"}
+  proc wi(page: string): string =
+    ## withIsland's page, or "REFUSED <reason>": a refusal fails the test by assertion,
+    ## never by an exception escaping it.
+    try: withIsland(page, data)
+    except ValueError as e: "REFUSED " & e.msg
+  proc textOf(html: string): string =
+    ## The text a browser shows for `html`'s markup-free text: the references this
+    ## page uses decoded.
+    html.multiReplace(("&hyphen;", $Rune(0x2010)), ("&lt;", "<"), ("&gt;", ">"),
+                      ("&quot;", "\""), ("&amp;", "&"))
+
+  test "a chain string holding the island's id is shown with its hyphen as U+2010, and the page is read":
+    let hyph = $Rune(0x2010)
+    proc shownText(html: string): string =
+      ## The text a reader sees outside attributes: tags dropped, references decoded.
+      var inTag = false
+      var t = ""
+      for c in html:
+        if c == '<': inTag = true
+        elif c == '>': inTag = false
+        elif not inTag: t.add c
+      textOf(t)
+    for (shown, want) in [("Reverted: bt-data", "Reverted: bt" & hyph & "data"),
+                          ("BT-Data and bt-data", "BT" & hyph & "Data and bt" & hyph & "data"),
+                          ("bt&amp;#45;data", "bt&#45;data")]:
+      for place in ["<p>" & shown & "</p>", "<a title=\"" & shown & "\">x</a>",
+                    "<title>" & shown & "</title>"]:
+        let html = wi("<html><head></head><body>" & place & "</body></html>")
+        let (payload, found) = extractInlineData(html)
+        check found
+        check found and parseJson(payload) == data
+        check islandProblem(html) == ""
+        if place.startsWith("<p>"): check want in shownText(html)
+        else: check want in textOf(html)
+
+  test "a substituted text node carries the mark, and the page no note":
+    let html = wi("<html><body><p>Reverted: bt-data</p></body></html>")
+    check ("<span class=\"" & reservedWordClass & "\" title=\"" & reservedWordNote &
+           "\" aria-label=\"bt&hyphen;data (" & reservedWordNote & ")\">bt&hyphen;data</span>") in html
+    check reservedWordPageNote notin html
+    check islandProblem(html) == ""
+
+  test "a substituted displayed attribute or title triggers the page note, once":
+    for page in ["<html><body><a title=\"bt-data\">x</a><img alt=\"BT-DATA\"></body></html>",
+                 "<html><head><title>bt-data</title></head><body><footer>f</footer></body></html>"]:
+      let html = wi(page)
+      check html.count(reservedWordPageNote) == 1
+      check "class=\"" & reservedWordClass & "\"" notin html
+      check islandProblem(html) == ""
+    let footed = wi("<html><body><a title=\"bt-data\">x</a><footer>f</footer></body></html>")
+    check footed.find(reservedWordPageNote) < footed.find("</footer>")
+
+  test "a page with no substitution has neither the mark nor the note":
+    let html = wi("<html><head><title>t</title></head><body><p>bt_data</p>" &
+                          "<a title=\"bt-dat\">x</a></body></html>")
+    check "class=\"" & reservedWordClass & "\"" notin html
+    check reservedWordPageNote notin html
+
+  proc refusedAt(page: string, needle: string): bool =
+    ## withIsland refuses `page`, naming the byte where `needle` starts.
+    try:
+      discard withIsland(page, data)
+      false
+    except ValueError as e:
+      ("token at byte " & $page.find(needle)) in e.msg
+
+  test "context text: a word in a text node is substituted and marked":
+    let html = wi("<html><body><p>a bt-data b</p></body></html>")
+    check ("class=\"" & reservedWordClass & "\"") in html
+    check islandProblem(html) == ""
+
+  test "context title: a word in <title> is substituted, with the page note":
+    let html = wi("<html><head><title>bt-data</title></head><body></body></html>")
+    check "<title>bt&hyphen;data</title>" in html
+    check html.count(reservedWordPageNote) == 1
+
+  test "context display attribute: a word in title, alt or aria-label is substituted, with the page note":
+    for attr in ["title", "alt", "aria-label"]:
+      let html = wi("<html><body><a " & attr & "=\"bt-data\">x</a></body></html>")
+      check (attr & "=\"bt&hyphen;data\"") in html
+      check html.count(reservedWordPageNote) == 1
+
+  test "context option and SVG text: a word there is marked like any text (kept, not refused), and the page is read":
+    # No renderer puts chain text in these today. Marking is kept over refusing: a span
+    # an <option> cannot hold is dropped by the parser and its text still shows U+2010,
+    # so the page holds no token and stays readable either way.
+    for page in ["<html><body><select><option>bt-data</option></select></body></html>",
+                 "<html><body><svg><text>bt-data</text></svg></body></html>"]:
+      let html = wi(page)
+      check ("class=\"" & reservedWordClass & "\"") in html
+      check islandProblem(html) == ""
+      let k = html.find(dataScriptOpen)
+      check k >= 0
+      if k >= 0: check islandTokenAt(html[0 ..< k]) < 0
+
+  test "context data attribute: a word in a data-* value is left as it is, and refused by name":
+    check refusedAt("<html><body><div data-path=\"bt-data\"></div></body></html>", "bt-data\"></div>")
+
+  test "context id: a word in an id is left as it is, and refused by name":
+    check refusedAt("<html><body><div id=\"x-bt-data\"></div></body></html>", "bt-data\"></div>")
+
+  test "context href: a word in an address is written with %2D, the same address, and nothing is marked":
+    for (given, want) in [("/q?a=src:src%2Fbt-data.nr:3#L-1", "/q?a=src:src%2Fbt%2Ddata.nr:3#L-1"),
+                          ("/debt-database", "/debt%2Ddatabase"),
+                          ("?a=BT-Data&amp;b=bt-data", "?a=BT%2DData&amp;b=bt%2Ddata")]:
+      let html = wi("<html><body><a href=\"" & given & "\">x</a></body></html>")
+      check ("href=\"" & want & "\"") in html
+      check reservedWordPageNote notin html
+      check islandProblem(html) == ""
+    # A spelling no address on the site has is still refused, never rewritten.
+    check refusedAt("<html><body><a href=\"/q?bt&#45;data\">x</a></body></html>", "bt&#45;data")
+
+  test "context script: a word in a script body is left as it is, and refused by name":
+    check refusedAt("<html><body><script>var s = 'bt-data';</script></body></html>", "bt-data';")
+
+  test "context style: a word in a style body is left as it is, and refused by name":
+    check refusedAt("<html><body><style>.bt-data{}</style></body></html>", "bt-data{}")
+
+  test "context comment: a word in a comment is left as it is, and refused by name":
+    check refusedAt("<html><body><!-- bt-data --></body></html>", "bt-data -->")
+
+  test "an island's JSON never holds the island's id, and decodes to the same string":
+    for v in ["bt-data", "BT-DATA", "a bt-data b Bt-Data", "bt--data", "xbt-datax"]:
+      let body = escapeIsland($(%*{"s": v}))
+      check islandTokenAt(body) < 0
+      check parseJson(body)["s"].getStr == v
+
+  test "an escape that ends in a letter cannot complete the island's id: each character, by code point":
+    for cp in [0x8B, 0x9B, 0x200B, 0x202B, 0xE000B, 0x08]:
+      for (b, rest) in [("b", "t-data"), ("B", "T-DATA"), ("b", "T-Data")]:
+        let v = b & $Rune(cp) & rest
+        let body = escapeIsland($(%*{"s": v}))
+        check islandTokenAt(body) < 0
+        check parseJson(body)["s"].getStr == v
+        if islandTokenAt(body) >= 0: checkpoint("U+" & toHex(cp, 4) & " left the id in " & body)
+
+  test "property: escapeIsland's output never holds the island's id, case-folded, and decodes to the same value":
+    # Half the values are built AROUND the id: each case variant, with nothing, one of
+    # the code points in `breaks`, or JSON's \b (U+0008) between its `b` and `t`, inside random
+    # context. The rest are random over the same alphabet. The guard below proves the
+    # generated set carries the id, so the property cannot pass vacuously.
+    let breaks = @["", $Rune(0x8B), $Rune(0x9B), $Rune(0x200B), $Rune(0x202B), $Rune(0xE000B), $char(8)]
+    let bs = @["b", "B"]
+    let ts = @["t-data", "T-DATA", "t-Data", "T-dAtA"]
+    let alphabet = @["b", "B", "t", "T", "-", "d", "D", "a", "A", "x", " ", "\\", $char(8),
+                     $Rune(0x8B), $Rune(0x9B), $Rune(0x200B), $Rune(0x202B), $Rune(0xE000B),
+                     "<", "&", "@"]
+    var seed = 12345'u32
+    proc next(m: int): int =
+      seed = seed * 1103515245'u32 + 12345'u32
+      int((seed shr 16) mod uint32(m))
+    var held, wrong, bearing = 0
+    var perBreak = newSeq[int](breaks.len)
+    for n in 0 ..< 20000:
+      var v = ""
+      for k in 0 ..< next(6): v.add alphabet[next(alphabet.len)]
+      if n mod 2 == 0:
+        let b = next(breaks.len)
+        v.add bs[next(bs.len)] & breaks[b] & ts[next(ts.len)]
+        inc perBreak[b]
+        for k in 0 ..< next(6): v.add alphabet[next(alphabet.len)]
+      if "t-data" in v.toLowerAscii: inc bearing
+      let body = escapeIsland($(%*{"s": v}))
+      if islandTokenAt(body) >= 0: inc held
+      if parseJson(body)["s"].getStr != v: inc wrong
+    check bearing >= 10000                       # anti-vacuity: the id is generated
+    for b in 0 ..< breaks.len: check perBreak[b] >= 1000
+    check held == 0
+    check wrong == 0
+
+  test "escapeIsland is linear: a value full of the id at 1x and 4x, and 10 MB within a bound":
+    let unit = "b" & $Rune(0x200B) & "t-data bt-data BT-DATA "
+    proc timed(copies: int): float =
+      let v = unit.repeat(copies)
+      let t0 = epochTime()
+      let body = escapeIsland($(%*{"s": v}))
+      result = epochTime() - t0
+      check islandTokenAt(body) < 0
+    let one = timed(40_000)
+    let four = timed(160_000)
+    check four < 8.0 * max(one, 0.001)
+    if four >= 8.0 * max(one, 0.001): checkpoint("1x " & $one & "s, 4x " & $four & "s")
+    let big = timed(10_000_000 div unit.len)     # about 10 MB
+    check big < 30.0
+    checkpoint("10 MB in " & $big & "s; 1x " & $one & "s, 4x " & $four & "s")
+
+  test "a page still holding the token is refused, naming the byte and the bytes there":
+    let html = "<html><body><main><div id=\"bt&#45;data\"></div></main></body></html>"
+    var msg = ""
+    try: discard withIsland(html, data)
+    except ValueError as e: msg = e.msg
+    check ("token at byte " & $html.find("bt&#45;data")) in msg
+    check "bt&#45;data" in msg
+
+suite "the head tags escape the attribute value they carry":
+  # canonicalLink and robotsMeta write their value into a double-quoted attribute, so
+  # each of `&`, `<`, `>` and `"` is written as its entity and the value cannot end
+  # the attribute or the tag.
+  test "canonicalLink escapes & < > and the double quote":
+    check canonicalLink("https://blocktracer.org/x\"><script>&y") ==
+      "<link rel=\"canonical\" href=\"https://blocktracer.org/x&quot;&gt;&lt;script&gt;&amp;y\">"
+
+  test "robotsMeta escapes & < > and the double quote":
+    check robotsMeta("noindex\" onload=\"<x>&") ==
+      "<meta name=\"robots\" content=\"noindex&quot; onload=&quot;&lt;x&gt;&amp;\">"
+
+  test "NEGATIVE CONTROL: a value with none of them is written as it is":
+    check canonicalLink("https://blocktracer.org/eth/tx/0xab") ==
+      "<link rel=\"canonical\" href=\"https://blocktracer.org/eth/tx/0xab\">"
+    check robotsMeta("noindex,follow") == "<meta name=\"robots\" content=\"noindex,follow\">"
 
 suite "M5c — the new /idx + entry-page assertions bite":
   proc freshIdx(name: string): string =

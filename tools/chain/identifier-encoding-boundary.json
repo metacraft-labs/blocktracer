@@ -214,6 +214,10 @@
             "why": "the global index's entries and its one writer, moved out of `static_export.nim` verbatim (#139) so the whole-site release and the opening's one-chain rebuild write through one function: it reads each chain's declaration back out of the tree being exported, so the index is keyed by what the producer published rather than by what this file assumes"
           },
           {
+            "path": "client/src/islands.nim",
+            "why": "each entry page's #bt-data island carries the entity's published /d objects (its facts, its block, its trace selection) read at the paths the chain's declaration keys them under, the way the reader reads them, so an island never holds anything /d does not"
+          },
+          {
             "path": "client/src/viewmodel/search_shapes.nim",
             "why": "reads the ENCODING SET rather than a chain's row, and that is the point: §5's index path has no chain segment, so the browser derives an index key from the query's SHAPE — `identifierEncodingsMatching` over the shared file's `shapes` rule — with no registry in hand at all"
           },

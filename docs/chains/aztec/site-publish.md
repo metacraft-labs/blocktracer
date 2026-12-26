@@ -77,36 +77,63 @@ hand, and the terraform resource follows the provider upgrade.
 
 ## 2. The exact command (one tick)
 
-Steps 3–7 live in a blocktracer tool, `tools/chain/site-publish.mjs` in
-`chain-tools`, so they are testable without network. This is the steady-state tick,
-after the prerequisites in §8 have landed.
+The tick is the site unit's script in infra, `services/blocktracer-ingest/default.nix`
+(the site script: its steps 1–8, the render pack and the publish). This section
+restates it; where the two differ, the script is what runs. The delta, the terms audit and the body verification are
+`tools/chain/site-publish.mjs` subcommands in `chain-tools`, so they are testable
+without network. This is the steady-state tick, after the prerequisites in §8 have
+landed.
 
 ```sh
-SLUG=${site.slug}; INST=${cfg.chain}
+CHAIN=${cfg.chain}; SLUG=${site.slug}; STATE=<the site state dir>; BASE=<the base mirror>
+WORK="$(mktemp -d "$STATE/tick.XXXXXX")"        # fresh per tick, removed on exit
 WRITER="blocktracer-ingest-$SLUG@$(cat /etc/machine-id):$(cat /proc/sys/kernel/random/boot_id):$$:$(cat /proc/sys/kernel/random/uuid)"
 
-# 1. recover OUR OWN stale site lease, never anyone else's (§2.1)
-# 2. mirror the gated, v7-regenerated containers (ingest credential, used read-only)
-aws s3 sync "s3://blocktracer-ingest-prod/captures/$INST/" "$STATE/site-mirror/captures/$INST/" \
-    --endpoint-url "$R2" --exclude '*' --include '*.ct' --include '*.json' --only-show-errors
-# 3. the DELTA since the last published generation: the follower's snapshot, above
-#    site.fromBlock, joined with the sealed history snapshot (§9), filtered by the
-#    terms gate (§3); containers come ONLY from the mirror
-node site-publish.mjs delta --snapshot "$SNAP" --history "${site.historySnapshot}" \
-    --mirror "$STATE/site-mirror" --base "$STATE/site/last-root.json" --out "$WORK/delta"
-# 4. ingest the delta only: new content + the OPEN epoch's map shards + a root that
-#    carries every sealed shard forward by path (I1/M1-M4, §8.4)
-blocktracer-chain-ingest --snapshot "$WORK/delta/snap" --base "$STATE/site/last-root.json" \
-    --scope delta --out "$WORK/tree" --generation "$GEN"
-# 5. render the dependency set of this delta, and only that (§8.3)
-static-export --routes-affected-by "$WORK/delta/manifest.json" --data "$WORK/tree" \
-    --other-chains "$STATE/site/peers" --out "$WORK/tree"
-# 6. independent terms audit over the TREE, before any write; exit 65 on any hit (§3)
-node site-publish.mjs audit --tree "$WORK/tree" --snapshot "$SNAP"
-# 7. publish: content, then a compare-and-set pointer flip, then guarded mutable pages (§8.5)
-blocktracer-publish --tree "$WORK/tree" --backend s3 --bucket blocktracer \
-    --endpoint "$R2" --chain "$SLUG" --writer "$WRITER" --pointer-cas --mutable-pages-guarded
-# 8. textfile: last success, generation, head, pack size, withheld count, refusal text
+# 1. mirror the gated, regenerated containers (ingest credential, read-only)
+aws s3 sync "s3://$INGEST_BUCKET/captures/$CHAIN/" "$MIRROR/captures/$CHAIN/" \
+    --endpoint-url "$INGEST_ENDPOINT" --exclude '*' --include '*.ct' --include '*.json' --only-show-errors
+# 2. the DELTA since the last published generation: the follower's snapshot above
+#    site.fromBlock, joined with the sealed history snapshots (§9) and every sealed
+#    re-decided set, filtered by the terms gate (§3); containers come ONLY from the
+#    mirror. An unchanged delta ends the tick here (success, nothing published).
+node site-publish.mjs delta --snapshot "$SNAP" --mirror "$MIRROR" --instance "$CHAIN" \
+    --slug "$SLUG" --from-block "$FROM_BLOCK" --history <each history snapshot> \
+    --redecided <each re-decided set> --base "$STATE/last-manifest.json" --out "$WORK/delta" \
+    --runtime <the pinned runtime> --store-base "$STORE_BASE"
+# 3. ingest the delta only: new content + the OPEN epoch's map shards + a root that
+#    carries every sealed shard forward by path (I1/M1-M4, §8.4); GEN derives from the
+#    delta's snapshot, and the tree's pointer must name it
+GEN="r$(sha256sum "$WORK/delta/snap/snapshot.json" | cut -c1-12)"
+blocktracer-chain-ingest --snapshot "$WORK/delta/snap" --out "$WORK/tree" \
+    --generation "$GEN" --scope delta --base "$BASE"
+# 4. render the dependency set of this delta, and only that (§8.3), over a VIEW: the
+#    base mirror, then the new tree, the store's chain registry and the other chains'
+#    pointers. The pack goes to its own new directory, $WORK/pack (static-export
+#    refuses an --out that is not empty).
+jq -n --arg c "$SLUG" --argjson h "$PREV_HEAD" --argjson f "$PREV_FIN" \
+    '{chain: $c, prevHead: $h, prevFinalized: $f}' > "$WORK/pack-manifest.json"
+static-export --routes-affected-by "$WORK/pack-manifest.json" --data "$WORK/view" \
+    --out "$WORK/pack" [--hash-meta "$WORK/idx-meta.json"]
+# 5. independent terms audit over the TREE, before any write; exit 65 refuses (§3),
+#    then the tick's checks: served trees, verify-bodies, production-on-base,
+#    hash-index-base. Any of them refuses the tick.
+node site-publish.mjs audit --tree "$WORK/tree" --snapshot "$SNAP" --chain "$SLUG" \
+    --history <each history snapshot>
+node site-publish.mjs verify-bodies --snapshot "$WORK/delta/snap" \
+    --runtime <the pinned runtime> --store-base "$STORE_BASE"
+# 6. publish: the pack joins the tree, then content, the pointer by compare-and-set
+#    against the base generation, and the declared whole-site keys and pages (§8.5)
+mv "$WORK/pack/_pack" "$WORK/pack-meta"
+cp -r --remove-destination "$WORK/pack/." "$WORK/tree/"
+blocktracer-publish --tree "$WORK/tree" --backend s3 --bucket "$SITE_BUCKET" \
+    --endpoint "$SITE_ENDPOINT" --chain "$SLUG" --writer "$WRITER" --recover-own-lease \
+    --merge-registry --pointer-cas --base-generation "$BASEGEN" \
+    --declared-globals "$WORK/pack-meta/declared-globals.txt" \
+    --overwrite-pages "$WORK/pack-meta/pages.txt"
+#    then post-publish: the origin serves $GEN, and 20 sampled new pages answer 200
+# 7. advance the base mirror and the last manifest to what the store now holds
+# 8. trace repair (additive, each copy verified), then the textfile: last success,
+#    generation, head, pack size, withheld count, refusal text
 ```
 
 **D1 (accepted): the containers come back from the ingest bucket.** Two reasons:
@@ -122,7 +149,9 @@ The archive is this unit's input. It is not a hand-off to another publisher.
 is never auto-broken (`publisher.nim:264`). A oneshot that is SIGKILLed, OOM-killed
 or timed out would wedge the chain for everyone, including CI.
 
-Step 1 deletes the lock **only** when both of these hold:
+`blocktracer-publish --recover-own-lease` (step 6), once its container scan has
+passed and before it takes any lease, deletes the lock **only** when both of these
+hold:
 
 - its body starts with `blocktracer-ingest-$SLUG@<this machine-id>:`;
 - its boot id is stale, or its pid is not alive.
@@ -222,6 +251,9 @@ chain:
 2. **Build the opening generation:** history ∪ follower snapshot above
    `site.fromBlock`, filtered (§3), then a full ingest and a **full render** on
    the ingest host.
+   - The ingest is given `--render-layer entry-pages`: the root then declares its entry
+     pages, a validator run judges them, and every later delta inherits the declaration.
+     Without the flag a full ingest declares none.
    - This is a one-off, run at low priority and throttled.
    - No staging is needed: the data is local.
 3. **Rehearse** against `blocktracer-staging`, seeded with production's registry and

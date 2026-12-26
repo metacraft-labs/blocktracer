@@ -771,7 +771,7 @@ const ARMS = [
       " that lookup. The two failure modes are not the same and this arm may" +
       " not pretend they are.",
     file: join(CLIENT, "hydrate", "hydrate.nim"),
-    find: `    (attr(doc, "data-path"), intAttr(row, "data-line"))`,
+    find: `    (reservedAttr(doc, "data-path"), intAttr(row, "data-line"))`,
     replace: `    ("not-a-file-in-this-trace.nr", intAttr(row, "data-line"))`,
     journey: "continuing-stops-at-a-breakpoint",
     assertion: "continuing forward stops at least three times",
@@ -972,33 +972,33 @@ const ARMS = [
     // three times and `find` demands exactly one occurrence. Spanning the
     // branch is also what makes the mutation honest: see the note above.
     find: `      ui:
-        summary(class = cls, \`data-step\` = $f.step, \`data-anchor\` = f.anchor,
-                title = tip, \`data-module\` = f.module):
+        summary(class = cls, \`data-step\` = $f.step, \`data-anchor\` = encodeReservedAttr(f.anchor),
+                title = tip, \`data-module\` = encodeReservedAttr(f.module)):
           raw frameCells(f)
     elif f.href.len > 0:
       ui:
         a(class = cls, href = f.href, \`data-step\` = $f.step,
-          \`data-anchor\` = f.anchor, title = tip,
-          \`data-module\` = f.module):
+          \`data-anchor\` = encodeReservedAttr(f.anchor), title = tip,
+          \`data-module\` = encodeReservedAttr(f.module)):
           raw frameCells(f)
     else:
       ui:
-        tdiv(class = cls, \`data-step\` = $f.step, \`data-anchor\` = f.anchor,
-             title = tip, \`data-module\` = f.module):
+        tdiv(class = cls, \`data-step\` = $f.step, \`data-anchor\` = encodeReservedAttr(f.anchor),
+             title = tip, \`data-module\` = encodeReservedAttr(f.module)):
           raw frameCells(f)`,
     replace: `      ui:
-        summary(class = cls, \`data-step\` = $f.step, \`data-anchor\` = f.anchor,
+        summary(class = cls, \`data-step\` = $f.step, \`data-anchor\` = encodeReservedAttr(f.anchor),
                 title = tip, \`data-module\` = ""):
           raw frameCells(f)
     elif f.href.len > 0:
       ui:
         a(class = cls, href = f.href, \`data-step\` = $f.step,
-          \`data-anchor\` = f.anchor, title = tip,
+          \`data-anchor\` = encodeReservedAttr(f.anchor), title = tip,
           \`data-module\` = ""):
           raw frameCells(f)
     else:
       ui:
-        tdiv(class = cls, \`data-step\` = $f.step, \`data-anchor\` = f.anchor,
+        tdiv(class = cls, \`data-step\` = $f.step, \`data-anchor\` = encodeReservedAttr(f.anchor),
              title = tip, \`data-module\` = ""):
           raw frameCells(f)`,
     journey: "call-trace-names-its-frames-in-full",
@@ -1610,8 +1610,8 @@ const ARMS = [
       " present, correct and unread once already; if it is reintroduced and then" +
       " discarded again, this is what notices.",
     file: join(CLIENT, "src", "components", "debugger.nim"),
-    find: "        tdiv(class = cls, `data-step` = $f.step, `data-anchor` = f.anchor,\n             title = tip, `data-module` = f.module):",
-    replace: "        tdiv(class = cls, `data-step` = $f.step, `data-anchor` = \"\",\n             title = tip, `data-module` = f.module):",
+    find: "        tdiv(class = cls, `data-step` = $f.step, `data-anchor` = encodeReservedAttr(f.anchor),\n             title = tip, `data-module` = encodeReservedAttr(f.module)):",
+    replace: "        tdiv(class = cls, `data-step` = $f.step, `data-anchor` = \"\",\n             title = tip, `data-module` = encodeReservedAttr(f.module)):",
     journey: "a-link-to-a-frame-arrives-at-that-frame",
     assertion: "every one of them moved the mark off the row an unlinked visit marks",
   },
