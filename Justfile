@@ -565,7 +565,7 @@ check-chain-compat *ARGS:
 check-chain-compat-selftest:
     node tools/chain/check-chain-compat-selftest.mjs
 
-# ── SEC-962's selftests, outside `chain-selftest` ──────────────────────────
+# ── The publish-safety selftests, outside `chain-selftest` ─────────────────
 #
 # Re-deriving a class from its pinned release (the shared digest rule against the
 # runtime's vector, the integrity check, the tar reader; its arm over the real
@@ -598,7 +598,7 @@ publish-safety-selftest: prepare-recordings
 # Re-resolve the committed Aztec captures' contract classes against the node's own
 # committed answers (fixtures/chain-inputs/aztec/<rollup>/), served on loopback inside a
 # network namespace with no route out, by the pinned capture runtime (`.#chain-runtime`)
-# with the pinned release set it is packaged with (SEC-962). `just resolve-from-transcripts
+# with the pinned release set it is packaged with. `just resolve-from-transcripts
 # --json` reports; add `--write` to write the captures' `artifact-resolution.json` sidecars.
 resolve-from-transcripts *ARGS:
     #!/usr/bin/env bash
@@ -608,7 +608,7 @@ resolve-from-transcripts *ARGS:
     export AZTEC_PINNED_RELEASE_FETCHES
     tools/chain/resolve-from-transcripts.sh "$runtime" {{ARGS}}
 
-# The publisher's container scan over a whole built site (SEC-962): every container, trace
+# The publisher's container scan over a whole built site: every container, trace
 # directory and facts object of TREE, with an empty store, as a whole-site deploy serves it.
 # `packages.default` runs the same scan over its own output. `just scan-site result`.
 scan-site tree="result":
@@ -2268,8 +2268,8 @@ test-publish-sigterm:
     nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
     tests/publish-sigterm-selftest.sh --mutants "$w/blocktracer-publish" "$w/tree"
 
-# Behind the container scan of the tree over the store (`tools/chain/scanned-publish.mjs`,
-# SEC-962): the publisher switches no chain without that scan's passing verdict.
+# Behind the container scan of the tree over the store (`tools/chain/scanned-publish.mjs`):
+# the publisher switches no chain without that scan's passing verdict.
 publish tree="demo-site" dest="published":
     nim c --hints:off -o:blocktracer-publish src/blocktracer_publish.nim
     node tools/chain/scanned-publish.mjs --publish-bin ./blocktracer-publish -- \

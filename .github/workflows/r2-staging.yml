@@ -168,7 +168,7 @@ jobs:
           # `_leases/` belongs to a run that was killed mid-publish (run 40129234648 was, by a
           # runner shutdown, and the retry was refused: "chain 'aztec-testnet' is locked by
           # another publisher"). The publisher breaks them itself, after its container scan has
-          # passed, so a run the scan refuses deletes nothing (SEC-962).
+          # passed, so a run the scan refuses deletes nothing.
           nix develop .#ci --command ./blocktracer-publish \
             --tree site --backend s3 --bucket "$STAGING_BUCKET" --endpoint "$ENDPOINT" --refresh \
             --break-stale-leases

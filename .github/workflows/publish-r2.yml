@@ -1294,9 +1294,8 @@ jobs:
             echo "publishing ONE chain: $CHAIN_INPUT"
           fi
 
-          # STALE LEASES ARE BROKEN BY THE PUBLISHER, AFTER ITS CONTAINER SCAN HAS PASSED
-          # (SEC-962): a run the scan refuses deletes nothing, where a separate `aws s3 rm`
-          # step before the publish deleted the leases whatever the scan then said.
+          # STALE LEASES ARE BROKEN BY THE PUBLISHER, AFTER ITS CONTAINER SCAN HAS PASSED:
+          # a run the scan refuses deletes nothing.
           BREAK=()
           if [ "$BREAK_STALE_LEASES" = "true" ]; then
             BREAK=(--break-stale-leases)

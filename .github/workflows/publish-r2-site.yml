@@ -289,7 +289,7 @@ jobs:
           # --break-stale-leases: A LEASE PRESENT NOW IS STALE. Only this workflow writes this
           # bucket, and the job's concurrency group runs one publish at a time (r2-staging.yml,
           # run 40129234648). The publisher breaks them itself, after its container scan has
-          # passed, so a run the scan refuses deletes nothing (SEC-962).
+          # passed, so a run the scan refuses deletes nothing.
           nix develop .#ci --command ./blocktracer-publish \
             --tree site --backend s3 --bucket "$BUCKET" --endpoint "$ENDPOINT" --refresh \
             --break-stale-leases
