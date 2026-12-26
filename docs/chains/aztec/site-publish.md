@@ -95,10 +95,26 @@ aws s3 sync "s3://$INGEST_BUCKET/captures/$CHAIN/" "$MIRROR/captures/$CHAIN/" \
 # 2. the DELTA since the last published generation: the follower's snapshot above
 #    site.fromBlock, joined with the sealed history snapshots (§9) and every sealed
 #    re-decided set, filtered by the terms gate (§3); containers come ONLY from the
-#    mirror. An unchanged delta ends the tick here (success, nothing published).
+#    mirror. An unchanged delta ends the tick here (success, nothing published), except a
+#    `heldBelowPublished` one (below), which ends it with nothing published but is no success.
 #    A traced row whose container is not in the mirror holds back its block and all above
 #    it. The manifest's `pending` names the block and the containers, and the tick puts
 #    them in its report (`held`), its log and its gauges on every outcome.
+#    A block above the published head that lists a transaction whose row is not among the
+#    rows kept is held back the same way, with no row invented: `rowless` names the block
+#    and the transactions (a reorganisation moved them into a block the follower could not
+#    fetch again; their rows come with a later follower tick, or a canonical re-fetch of
+#    that block). A listing without a row in a block already published is not held, since
+#    the pack refuses a head below the published one: `rowlessPublished` names it. It renders
+#    from the facts an earlier publish stored; for a transaction never published, the pack
+#    stops, and the tick reports that name.
+#    A delta whose head is BELOW the published one (the record stops below a block while a
+#    transaction a reorganisation moved into it is replayed there) is unchanged, and
+#    `heldBelowPublished` names it (`record-below-published-head`, both heights). The tick
+#    ends here with nothing published and puts the hold in its report and gauges, but it is
+#    NOT a publish: it leaves the last-publish time as it was, so the stale alert still
+#    fires if the wait does not end. The pack's own refusal of a lower head (exit 3) stays
+#    behind it as the second line of defence.
 node site-publish.mjs delta --snapshot "$SNAP" --mirror "$MIRROR" --instance "$CHAIN" \
     --slug "$SLUG" --from-block "$FROM_BLOCK" --history <each history snapshot> \
     --redecided <each re-decided set> --base "$STATE/last-manifest.json" --out "$WORK/delta" \
@@ -449,6 +465,11 @@ Three defects stack:
   warning: no successful site tick for 3 × `site.intervalSeconds` while that count is
   above 0. It covers both pack and pointer failures.
 - Write the textfile to a temp file in the same directory, then `mv -f`.
+- A tick that ends unchanged because the delta is `heldBelowPublished` does not count as a
+  successful site tick for that alert: it leaves the last-publish time as it was. It sets
+  `blocktracer_site_held_below_published` to 1, and every tick that is not held sets it
+  back to 0. The two heights are never labels (a label per block would be a new series per
+  block): they are the values of gauges of their own, or appear only in the report.
 
 ## 8. Rendering: from hours to minutes (ruling A; replaces D2)
 

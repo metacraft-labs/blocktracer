@@ -913,7 +913,16 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
       quit 3
   var islandWriter = newIslandWriter(root)
   for route in routes:
-    let (status, body, _) = renderRoute(root, route)
+    # A page whose data the tree does not hold (a block that lists a transaction with no
+    # facts, for one) is a refused pack, by name and route, exit 3 like the refusal
+    # above: never an unhandled exception. `outDir` stays as it was: the partial
+    # directory is the only thing written, and the next run with that `--out` removes it.
+    let (status, body, _) =
+      try: renderRoute(root, route)
+      except DataPlaneError:
+        stderr.writeLine "static-export: REFUSED pack: " & route & ": " &
+          getCurrentExceptionMsg().replace('\n', ' ')
+        quit 3
     if status != 200:
       echo "  ! " & route & " (status " & $status & ")"
       continue

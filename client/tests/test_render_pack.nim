@@ -767,4 +767,105 @@ suite "the opening rebuilds one chain's hash index over the stored one (site-pub
     let kept = readStoredIndex(store).entries & bEntries
     check kept.anyIt(it.identifier == stale.identifier)
 
+
+suite "a new block lists a transaction that has no row, and never had one":
+  # THE CASE. The follower writes a block's list entry and the
+  # transaction's row together, except for a transaction a reorganisation moved into a block
+  # whose details could not be fetched again (`reinclusionPending`, tools/chain/lib/
+  # finality.mjs): that block lists it, and its row comes with a later follower tick. Unlike
+  # the late row above, this transaction was never published, so the store holds no facts
+  # for it. Built as the tick builds it: the previous tree is the base mirror, the delta is
+  # ingested over it, and the pack renders the view of both.
+  const Chain = "aztec-mainnet"
+  const Published = 79_885         # the previous publish holds the blocks below this
+  const Rowless = 79_887           # a block above it, with one transaction (asserted)
+  let dir = work / "rowless"
+  createDir dir
+  var lost: string
+  var dropped = 0
+  writeCut(dir / "s1", Published, 30)
+  writeCut(dir / "s2", 79_889, 30)
+  block:
+    let f = dir / "s2" / "snapshot.json"
+    var d = parseJson(readFile(f))
+    var kept = newJArray()
+    for t in d["transactions"]:
+      if t["blockNumber"].getInt == Rowless:
+        lost = t["txHash"].getStr
+        inc dropped
+      else: kept.add t
+    d["transactions"] = kept
+    d["counts"]["transactions"] = %kept.len
+    writeFile(f, pretty(d, 1))
+  discard ingestSnapshot(IngestConfig(outDir: dir / "view", snapshotDir: dir / "s1", generation: "g1"))
+  let p1 = pointer(dir / "view", Chain)
+  copyDir(dir / "view", dir / "held-base")
+  writeCut(dir / "s3", Rowless, 30)
+  let rowlessNeverPublished = block:
+    let r = newDataRoot(dir / "view")
+    not hasTx(r, chainInfo(r, Chain), lost)
+  var ingested = "accepted"
+  try:
+    discard ingestSnapshot(IngestConfig(outDir: dir / "new", snapshotDir: dir / "s2",
+      generation: "g2", baseDir: dir / "view"))
+  except CatchableError as e: ingested = "refused: " & e.msg.splitLines[0]
+  if ingested == "accepted":
+    for f in walkDirRec(dir / "new", relative = true):
+      createDir((dir / "view" / f).parentDir)
+      copyFile(dir / "new" / f, dir / "view" / f)
+  let exe = work / "static_export"
+  if not fileExists(exe):
+    let (o, c) = execCmdEx("nim c --mm:orc -d:isServer -d:release --hints:off " &
+      "--warnings:off -o:" & exe & " " & (repo / "client" / "src" / "static_export.nim"))
+    if c != 0: checkpoint o
+  writeFile(dir / "m.json", $(%*{"chain": Chain, "prevHead": p1["head"]["height"],
+    "prevFinalized": p1["finalized"]["height"], "prevGeneration": "g1"}))
+
+  test "the fixture: one transaction, in a block above the published head, never published":
+    check lost.len > 0 and dropped == 1
+    check p1["head"]["height"].getInt == Published - 1
+    check rowlessNeverPublished
+
+  proc packOf(view, dest: string): tuple[output: string, exitCode: int] =
+    execCmdEx(exe & " --routes-affected-by " & dir / "m.json" & " --data " & view &
+      " --out " & dest, workingDir = repo / "client")
+
+  test "the ingest accepts it, and every page that lists the transaction raises":
+    check ingested == "accepted"
+    let r = newDataRoot(dir / "view")
+    var raised: seq[string]
+    for route in routesAffectedBy(r, RenderDelta(chain: Chain, prevHead: Published - 1,
+        prevFinalized: p1["finalized"]["height"].getInt, prevGeneration: "g1")):
+      try: discard renderRoute(r, route)
+      except DataPlaneError: raised.add route
+    checkpoint "raised: " & raised.join(", ")
+    let blockPage = "/" & Chain & "/block/" & blockRefsOf(dir / "view", Chain)[Rowless].toLowerAscii
+    check blockPage in raised and "/" in raised and ("/" & Chain & "/txs") in raised
+
+  test "so the pack over that tree refuses, by name and route (why the delta holds it back)":
+    let dest = dir / "pack"
+    let (o, c) = packOf(dir / "view", dest)
+    checkpoint o
+    check c == 3
+    check "static-export: REFUSED pack: /" in o and "is not in this tree" in o
+    check "[DataPlaneError]" notin o          # not an unhandled exception
+    check not dirExists(dest)
+
+  test "a capture that stops below that block packs over the same base":
+    # This is the shape `site-publish.mjs delta` gives the tick (`rowless`, proved in
+    # tools/chain/site-publish-selftest.mjs): the head stops below the listing block. The
+    # capture here is cut by hand at that height, not made by the delta.
+    let held = dir / "held-view"
+    copyDir(dir / "held-base", held)
+    discard ingestSnapshot(IngestConfig(outDir: dir / "held-new", snapshotDir: dir / "s3",
+      generation: "g3", baseDir: held))
+    for f in walkDirRec(dir / "held-new", relative = true):
+      createDir((held / f).parentDir)
+      copyFile(dir / "held-new" / f, held / f)
+    let (o, c) = packOf(held, dir / "held-pack")
+    if c != 0: checkpoint o
+    check c == 0
+    check dirExists(dir / "held-pack" / "_pack")
+
+
 removeDir work

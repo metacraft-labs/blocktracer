@@ -169,6 +169,70 @@ test('L2 — a trace that has not reached the archive holds back its block and a
      d.snapshot.transactions.every((t) => t.blockNumber <= 11));
 }
 
+test('L2 — a block that lists a transaction with no row holds back its block and above');
+{
+  // A reorganisation moved ROWLESS into block 12, which lists it; its row comes with a later
+  // follower tick (`reinclusionPending`). The control lists it WITH its row.
+  const ROWLESS = `0x${'b'.repeat(64)}`;
+  const listing = (withRow) => ({ ...follower,
+    blocks: follower.blocks.map((b) => (b.number === 12 ? { ...b, transactions: [ROWLESS] } : b)),
+    transactions: withRow ? [...follower.transactions, { txHash: ROWLESS, blockNumber: 12,
+      txIndexInBlock: 1, revertCode: 0, outcome: 'not-attempted', refusalReason: 'not-attempted', reason: 'moved' }]
+      : follower.transactions });
+  const d = computeDelta({ follower: listing(false), mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('the head stops below the listing block, and the manifest names it and the transaction',
+     d.manifest.head === 11 && d.manifest.rowless?.fromBlock === 12
+     && d.manifest.rowless?.transactions?.join() === ROWLESS && d.manifest.rowless?.missing === 1
+     && d.manifest.pending === null);
+  ck('…no row is invented for it, and no block or row at or above 12 is published',
+     !d.snapshot.transactions.some((t) => t.txHash === ROWLESS)
+     && d.snapshot.blocks.every((b) => b.number <= 11)
+     && d.snapshot.transactions.every((t) => t.blockNumber <= 11));
+  const c = computeDelta({ follower: listing(true), mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('CONTROL: with its row the same block publishes, and nothing is held',
+     c.manifest.head === 13 && c.manifest.rowless === null
+     && c.snapshot.transactions.some((t) => t.txHash === ROWLESS));
+  // Already published (base head 13): holding there would only move the stop to the pack's
+  // "head below the published one", so the listing publishes, as a late row does, and is named.
+  const p = computeDelta({ follower: listing(false), mirrorDir: mirror, instance: 'aztec-testnet',
+    base: { head: 13, generation: 'r000000000000' } });
+  ck('…but in a block already published it is not held, and the manifest names it there',
+     p.manifest.head === 13 && p.manifest.rowless === null
+     && JSON.stringify(p.manifest.rowlessPublished) === JSON.stringify([{ txHash: ROWLESS, block: 12 }]));
+  // Its row is still at 13, where it was before the move, and a trace pending at 13 cuts that
+  // row: block 12 would be published listing a transaction the snapshot does not carry.
+  // (Its index in block 13 does not matter here.)
+  const cut = { ...listing(false), transactions: [...follower.transactions,
+    { txHash: ROWLESS, blockNumber: 13, txIndexInBlock: 1, revertCode: 0, outcome: 'not-attempted',
+      refusalReason: 'not-attempted', reason: 'orphaned' }, traced(13, LATE, { bodySource: 'store' })] };
+  const k = computeDelta({ follower: cut, mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('…a row cut by a hold above its listing block holds that block too (pending and rowless both named)',
+     k.manifest.head === 11 && k.manifest.pending?.fromBlock === 13 && k.manifest.rowless?.fromBlock === 12
+     && k.manifest.rowless?.transactions?.join() === ROWLESS);
+  const upper = { ...listing(true), blocks: listing(true).blocks.map((b) => (b.number === 12
+    ? { ...b, transactions: [`0x${'B'.repeat(64)}`] } : b)) };
+  const u = computeDelta({ follower: upper, mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('…and a listing that differs from its row only in letter case is not held',
+     u.manifest.head === 13 && u.manifest.rowless === null);
+}
+
+test('L2 — a record whose head is below the published one is held by name, and publishes nothing');
+{
+  // The record stops below block 13 (a transaction a reorg moved into it is replayed there).
+  const lower = { ...follower, blocks: follower.blocks.filter((b) => b.number <= 12),
+    transactions: follower.transactions.filter((t) => t.blockNumber <= 12) };
+  const at = (fol, head) => computeDelta({ follower: fol, mirrorDir: mirror, instance: 'aztec-testnet',
+    base: { head, generation: 'r000000000000' } }).manifest;
+  const d = at(lower, 13);
+  ck('below the published head: unchanged, and named record-below-published-head with both heights',
+     d.changed === false && d.heldBelowPublished?.reason === 'record-below-published-head'
+     && d.heldBelowPublished?.head === 12 && d.heldBelowPublished?.publishedHead === 13);
+  const same = at(lower, 12), above = at(follower, 12);
+  ck('CONTROL: at the published head nothing is held, and above it the delta is changed',
+     same.changed === false && same.heldBelowPublished === null
+     && above.changed === true && above.heldBelowPublished === null);
+}
+
 test('ONE ROW PER TRANSACTION: duplicates from overlapping histories are resolved by rule');
 {
   const D74 = h(30), D5 = h(31), DEC = h(32), SEAM = h(33);
@@ -1074,6 +1138,17 @@ test('⑤ an interrupted backfill resumes without re-fetching what it saved');
 // red. The needle is checked to be present exactly once BEFORE the rewrite, so an arm that a
 // later edit moved fails loudly instead of being silently unkillable.
 const MUTANTS = [
+  ['a block that lists a transaction with no row is published (held back no more)',
+   'site-publish.mjs', '        if (b.number > baseHead) first = Math.min(first, b.number);\n', ''],
+  ['a listing without a row is held even in a block already published',
+   'site-publish.mjs', '        if (b.number > baseHead) first = Math.min(first, b.number);',
+   '        first = Math.min(first, b.number);'],
+  ['a row cut by a hold above its listing block counts as present',
+   'site-publish.mjs', 'if (at !== undefined && at <= readyTo) continue;', 'if (at !== undefined) continue;'],
+  ['a listing is matched to its row by exact letter case',
+   'site-publish.mjs', 'const key = String(tx).toLowerCase();', 'const key = String(tx);'],
+  ['a head below the published one is published as changed (held no more)',
+   'site-publish.mjs', 'changed: head !== baseHead && heldBelowPublished === null,', 'changed: head !== baseHead,'],
   ['ONE ROW PER TRANSACTION removed: overlapping histories publish a transaction twice',
    'site-publish.mjs', '  rows.length = 0; rows.push(...unique.rows);', '  void unique;'],
   ['SEC-930 tick: a recorded row is trusted whatever its retained bytes now are',
@@ -1228,7 +1303,10 @@ rmSync(tmp, { recursive: true, force: true });
 // block backfill each refuse an empty transaction list for a block that used gas), 2 source mutants.
 // +1 for the block backfill run BELOW the record: a stop leaves the blocks held above it, and the
 // run says so instead of claiming nothing above it was recorded.
-const BASE_ARMS = 195;
+// +10 for a block that lists a transaction with no row: 6 behaviour arms (held, nothing invented,
+// its control, not held in a published block, a row cut by a hold above, letter case), 4 mutants.
+// +3 for a head below the published one: 2 behaviour arms (held by name, its control), 1 mutant.
+const BASE_ARMS = 208;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

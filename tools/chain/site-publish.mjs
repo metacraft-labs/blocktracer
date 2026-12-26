@@ -410,8 +410,46 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       + `refused`);
   }
 
-  const readyTo = firstPending === Infinity
-    ? Math.max(-1, ...blocks.keys()) : firstPending - 1;
+  // A BLOCK THAT LISTS A TRANSACTION WITH NO ROW holds back its block and above, as a pending
+  // trace does. The follower writes a block's list entry and the transaction's row together,
+  // except for a transaction a reorganisation moved into a block it could not fetch again
+  // (`reinclusionPending`, lib/finality.mjs): that row comes with a later follower tick. Every
+  // page that lists the transaction reads its row, so a published block without it stops the
+  // render pack (`txView` raises) or would need a row this tick does not have. Inventing one,
+  // or publishing the block without it, is what this refuses.
+  //
+  // Only ABOVE THE PUBLISHED HEAD. A block at or below it is already served, and the pack
+  // refuses a head below the published one, so holding there would only move the stop. Such a
+  // listing is published as before and the manifest names it (`rowlessPublished`). It renders
+  // when an earlier publish stored the transaction's facts (a row that returns late); for one
+  // never published the pack still stops, and that name is what the tick can report.
+  //
+  // Against the rows that are KEPT: a row cut by a hold above its listing block (a pending
+  // trace, or an orphaned row left in a higher block) is as missing as one never written, so
+  // the check repeats until the cut no longer moves.
+  const baseHead = base?.head ?? -1;
+  const rowAt = new Map(rows.map((t) => [t.txHash.toLowerCase(), t.blockNumber]));
+  let readyTo = firstPending === Infinity ? Math.max(-1, ...blocks.keys()) : firstPending - 1;
+  let firstRowless = Infinity;
+  const rowless = new Map(); // txHash -> the lowest held block that lists it
+  const rowlessPublished = new Map(); // txHash -> the lowest published block that lists it
+  for (;;) {
+    let first = Infinity;
+    for (const b of blocks.values()) {
+      if (b.number > readyTo) continue;
+      for (const tx of b.transactions ?? []) {
+        const key = String(tx).toLowerCase();
+        const at = rowAt.get(key);
+        if (at !== undefined && at <= readyTo) continue;
+        const into = b.number <= baseHead ? rowlessPublished : rowless;
+        into.set(key, Math.min(b.number, into.get(key) ?? Infinity));
+        if (b.number > baseHead) first = Math.min(first, b.number);
+      }
+    }
+    if (first === Infinity) break;
+    firstRowless = first;
+    readyTo = first - 1;
+  }
   const keptBlocks = [...blocks.values()].filter((b) => b.number <= readyTo)
     .sort((a, b) => b.number - a.number);
   assertContiguous(new Map(keptBlocks.map((b) => [b.number, b])));
@@ -453,7 +491,16 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   assertWritableSnapshot(snapshot, 'site-publish.mjs delta');
 
   const head = keptBlocks.length ? keptBlocks[0].number : -1;
-  const baseHead = base?.head ?? -1;
+  // A HEAD BELOW THE PUBLISHED ONE IS HELD, by name, and publishes nothing. The record stops
+  // below a block while a transaction a reorg moved into it is replayed there, and a hold above
+  // can cut it lower still; the site cannot serve a lower head (the pack refuses it, exit 3, the
+  // second line of defence). So the delta is unchanged: the tick ends at step 2 with nothing
+  // published, and names the wait in its report and gauges. It is NOT a publish: the tick keeps
+  // the last-publish time as it was, so the stale alert fires if the wait does not end.
+  const heldBelowPublished = base && head < baseHead
+    ? { head, publishedHead: baseHead, reason: 'record-below-published-head',
+      note: 'the record stops below the published head; nothing is published until it passes it again' }
+    : null;
   const manifest = {
     format: 'blocktracer/site-delta@1',
     instance,
@@ -483,7 +530,19 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
         transactions: [...noContainer].filter(([, b]) => b === firstPending).map(([h]) => h).sort(),
         missing: noContainer.size,
         note: 'a trace has not reached the archive' },
-    changed: head !== baseHead,
+    // The block a transaction's missing row holds back, and the transactions it lists without
+    // one. Held like `pending`, under its own name: the remedy is the follower's next tick.
+    rowless: firstRowless === Infinity ? null
+      : { fromBlock: firstRowless,
+        transactions: [...rowless].filter(([, b]) => b === firstRowless).map(([h]) => h).sort(),
+        missing: rowless.size,
+        note: 'a block lists a transaction whose row has not reached the snapshot; if a later '
+          + 'follower tick does not bring it, re-fetch that block canonically' },
+    // Listings without a row in blocks already published: not held (see above), named here.
+    rowlessPublished: [...rowlessPublished].map(([txHash, block]) => ({ txHash, block }))
+      .sort((a, b) => a.block - b.block || (a.txHash < b.txHash ? -1 : 1)),
+    heldBelowPublished,
+    changed: head !== baseHead && heldBelowPublished === null,
   };
   return { snapshot, copies: keptCopies, manifest };
 }
