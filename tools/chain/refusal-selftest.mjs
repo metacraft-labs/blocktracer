@@ -2183,15 +2183,32 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   const callers = PRODUCERS.filter((f) => /refuseNotFirstInBlock\(/.test(producerSrc[f]));
   ck(`L6: no producer calls the legacy \`refuseNotFirstInBlock\` (${callers.join(', ') || 'none'})`,
      callers.length === 0);
+  // PendingReplacements.orderFirst, driven: with one pending block, every candidate comes back once.
+  const orderFirstKeepsAll = await (async () => {
+    const { PendingReplacements } = await import('./lib/finality.mjs');
+    const pr = new PendingReplacements();
+    pr.byBlock.set(106, { n: 106, listed: new Map(), rows: [] });
+    const cs = [107, 106, 106, 105].map((blockNumber, i) => ({ txHash: `t${i}`, blockNumber, txIndexInBlock: i % 2 }));
+    const out = pr.orderFirst(cs);
+    return out.length === cs.length && new Set(out).size === cs.length && cs.every((c) => out.includes(c))
+      && out[0].blockNumber === 106 && out[1].blockNumber === 106;
+  })();
   ck('L6: …and the follower no longer skips index > 0, nor the capture, the range replay or '
      + 'the history backfill',
      !/if \(i !== 0\) \{/.test(producerSrc['follow-chain.mjs'])
        && !/skip: 'not-first-in-block'/.test(producerSrc['follow-chain.mjs'])
        // The follower is a long-running script with no importable selection, so its
        // replayable set is pinned by its one line: every candidate, unfiltered.
-       && /\n    const replayable = candidates;\n/.test(producerSrc['follow-chain.mjs'])
-       && /\n      candidates\.push\(\.\.\.windowCandidates\(n, full, seen\)\);\n/
+       // A replaced block's candidates go first (the swap in place); the order changes, the set does not
+       // (driven below: every candidate, once).
+       && /\n    const replayable = pending\.orderFirst\(candidates\);\n/.test(producerSrc['follow-chain.mjs'])
+       && orderFirstKeepsAll
+       // Only answers fit to be believed give candidates (lib/finality.mjs windowBlockCandidates),
+       // and from a fit one it is every candidate: that function ends by returning them all.
+       && /\n      candidates\.push\(\.\.\.windowBlockCandidates\(\{ knownBlocks, n, head, full, seen, opened: pending\.has\(n\) \}\)\);\n/
             .test(producerSrc['follow-chain.mjs'])
+       && /\n  if \(rec && rec\.hash !== head\.hash && !opened\) return \[\];\n  return windowCandidates\(n, full, seen\);\n\}/
+            .test(producerSrc['lib/finality.mjs'])
        && !/r\.bodyRetained && r\.firstInBlock/.test(producerSrc['capture-chain.mjs'])
        && !/if \(!t\.firstInBlock\) continue;/.test(producerSrc['ingest-range.mjs'])
        && !/if \(i !== 0\) \{/.test(producerSrc['backfill-history.mjs']));

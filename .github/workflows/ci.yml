@@ -1464,7 +1464,7 @@ jobs:
         run: node tools/chain/reverify-selftest.mjs
 
       - name: Does the follower replace a block a reorg replaced?
-        # 160 assertions, host-independent: the node is a function over a canonical chain
+        # 245 assertions, host-independent: the node is a function over a canonical chain
         # (one arm serves it on loopback to a --dry-run follower).
         #
         # The follower records blocks up to the proposed tip; lib/finality.mjs re-checks each
@@ -1490,7 +1490,7 @@ jobs:
         run: node tools/chain/eth-producer-facts-selftest.mjs
 
       - name: Does a replay refuse a node that is not declared operator-run or trusted?
-        # 194 assertions, offline: local loopback nodes and a stub runtime. Every producer
+        # 195 assertions, offline: local loopback nodes and a stub runtime. Every producer
         # that replays refuses an undeclared node before it sends that node a single
         # request, each refusal beside the control that is admitted.
         run: node tools/chain/node-trust-selftest.mjs

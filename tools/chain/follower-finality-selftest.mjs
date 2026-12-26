@@ -13,6 +13,15 @@ const ck = (label, cond) => {
   else { failed++; console.log(`  FAIL  ${label}`); }
 };
 const test = (name) => console.log(`\n── ${name} ──`);
+// A block that THROWS (on code without the export it drives, as in a red run) prints why and counts its
+// remaining arms as FAIL, so a red run shows every arm and the count still matches.
+const guarded = async (arms, fn) => {
+  const before = asserted;
+  try { await fn(); } catch (e) {
+    console.log(`  (this block threw: ${String(e?.message ?? e).split('\n')[0]})`);
+    while (asserted - before < arms) ck('(not reached: the block threw)', false);
+  }
+};
 
 const h = (s) => `0x${String(s).padStart(64, '0')}`;
 /** A chain: block n's archive is `a<fork><n>`, its parent link the archive below it. */
@@ -209,7 +218,7 @@ test('mutation: lib/finality.mjs without pass two loses the re-included transact
   const { readFileSync, writeFileSync, rmSync } = await import('node:fs');
   const { fileURLToPath } = await import('node:url');
   const lib = fileURLToPath(new URL('./lib/finality.mjs', import.meta.url));
-  const needle = 'await rowReincluded(snap, report, { getBlock, seen, log });';
+  const needle = 'await rowReincluded(snap, report, { getBlock, seen, log, fetchedThisPass });';
   const src = readFileSync(lib, 'utf8');
   const mutant = lib.replace(/finality\.mjs$/, `.finality-mutant2-${process.pid}.mjs`);
   let lost = false;
@@ -443,7 +452,7 @@ async function mutantOf(file, needle, replacement, use) {
 test('mutation: lib/follower-tick.mjs without its in-loop bound replays the burst unbroken');
 {
   const red = await mutantOf('follower-tick.mjs',
-    "if (maxCandidates > 0 && done >= maxCandidates) return result('candidates', i + 1);\n"
+    "if (maxCandidates > 0 && counted >= maxCandidates) return result('candidates', i + 1);\n"
       + "      if (maxMs > 0 && now() - t0 >= maxMs) return result('time', i + 1);", '',
     async (m) => {
       const { chainOf } = productionBurst();
@@ -481,10 +490,10 @@ test('follow-chain.mjs drives its candidates through the bounded tick');
   ck('it has no unbounded `for (const c of replayable)` and calls `runBoundedTick` with the '
      + 'run deadline and both bounds',
      !/for \(const c of replayable\)/.test(code)
-     && /runBoundedTick\(replayable, offer, \{[\s\S]{0,120}deadline,[\s\S]{0,120}maxCandidates: tickBound\.maxCandidates, maxMs: tickBound\.maxMs/.test(code));
+     && /runBoundedTick\(replayable, offerOne, \{[\s\S]{0,120}deadline,[\s\S]{0,120}maxCandidates: tickBound\.maxCandidates, maxMs: tickBound\.maxMs/.test(code));
   ck('it defers what the tick left, records no further than the ceiling, and logs the cut',
      /deferred\.defer\(tick\.left\)/.test(code)
-     && /const recordTo = deferred\.ceiling\(tip, finalized\);/.test(code)
+     && /const recordTo = Math\.min\(deferred\.ceiling\(tip, finalized\), unfitLow - 1\);/.test(code)
      && /recordBlocks\(snap, \{\s*from, to: recordTo,/.test(code)
      && /event: 'tick-bounded'[\s\S]{0,80}candidatesDone: tick\.done, candidatesLeft: tick\.left\.length/.test(code));
 }
@@ -1297,6 +1306,783 @@ test('follow-chain.mjs passes its log and the finalized tip to the backfill');
 // and the histories' missing-block check), and every RecordStartRefused asserted for its reason.
 // 104 → 112: marking the history complete needs REVIEWED seals that agree, reaching genesis and
 // linking to its stated root: five more refusals asserted for their reasons, three more mutants.
+test('totalFees on a REAL block with several transactions (mainnet 103964, public chain data)');
+await guarded(2, async () => {
+  // fixtures/chain-answers/aztec-mainnet: the node's two answers for block 103964, unchanged. A
+  // mismatch here would stop the follower for good on every busy block, so the rule is checked on
+  // real answers, not only on the stub chain's.
+  const { readFileSync } = await import('node:fs');
+  const fx = (f) => JSON.parse(readFileSync(new URL(`../../fixtures/chain-answers/aztec-mainnet/${f}`, import.meta.url), 'utf8'));
+  const head = fx('103964-header.json'), full = fx('103964-with-tx.json');
+  const n = 103964;
+  ck('the real header and its five-transaction list are accepted as block 103964 (their fees sum to totalFees)',
+     full.body.txEffects.length === 5 && ba.headerAnswerProblem(n, head) === null && ba.transactionsAnswerProblem(n, head, full) === null);
+  const short = { ...full, body: { ...full.body, txEffects: full.body.txEffects.slice(1) } };
+  ck('the same list with one transaction removed is refused, for the fee sum',
+     /fees sum to .* not the header's totalFees/.test(ba.transactionsAnswerProblem(n, head, short) ?? ''));
+});
+
+// ── A REORG OF A HEIGHT ALREADY RECORDED, STILL ABOVE FINALITY (the window) ───────────────────
+// The record reaches the proposed tip, so a reorg can replace a block the record already holds,
+// above the finalized tip. The finality re-check only reaches it once it has finalized (a lag of
+// up to 33 blocks seen on 2026-12-16), and meanwhile the window replays the NEW block's
+// transactions: their rows name a height whose recorded block does not list them, and every
+// re-verify refuses the record (row-not-in-block) until then.
+//
+// THE SHAPE (lib/finality.mjs `PendingReplacements`): the record's head never moves back (the site
+// refuses a lower head with prevGeneration, f0119af0), so the block is SWAPPED IN PLACE, and only
+// once every transaction it lists has its row: until then the new block's rows are held aside, the
+// old block and its rows stay as recorded, and the tick does not save in between. Its candidates go
+// first in the tick, so they complete together. Then the swap: the new block at the same height,
+// the old block's rows it does not list (at that index, from that block) dropped, the held rows
+// added, all of it logged. The site's own rule for replaced blocks sees it (the height map names
+// the new hash). A tick cut short drops the held rows; the next poll finds the same replacement.
+//
+// A ROW IS FROM ITS BLOCK, A ROW REPLAYED ON ANOTHER BLOCK AT THE SAME HEIGHT AND INDEX: a row now names the HASH of the
+// block its replay ran on (`blockHash`, from the candidate). A row is kept only when that hash is
+// the recorded block's; otherwise it is replayed again (in the window) or written as a late row
+// that says why (below it). A row from before this field has no hash: never a silent match. At
+// finality it is adopted (`blockHashAdopted: 'at-finality'`, logged) when it was observed at or
+// after the recorded block's timestamp; observed BEFORE it, it ran on another block and is replaced.
+const rwLib = await import('./lib/finality.mjs');
+/** 100 finalized; 100..107 recorded on fork 'c'; rows for 106 (A at 0, B at 1) and 107 (C) carry
+ *  the hashes of the recorded blocks. The node now has fork 'x' from 106: 106 lists B then D. */
+function windowReorgCase({ recordTo = 107, nodeTo = 107, new106 = [h('B'), h('D')] } = {}) {
+  const old = chain(100, recordTo, 'c');
+  withTxs(old, 106, [h('A'), h('B')]);
+  if (recordTo >= 107) withTxs(old, 107, [h('C')]);
+  const now = chain(100, nodeTo, 'x', 106);
+  if (new106.length) withTxs(now, 106, new106);
+  if (nodeTo >= 107) withTxs(now, 107, [h('C')]);
+  const recorded = (n) => ({ ...libs.blockRow(n, old.get(n)), transactions: [...old.get(n).txs] });
+  const withHash = (t, n) => ({ ...t, blockHash: old.get(n).hash });
+  const heights = []; for (let n = 100; n <= recordTo; n++) heights.push(n);
+  const snap = { blocks: heights.map(recorded), finalityCheckedTo: 100,
+                 transactions: [withHash(traced(h('A'), 106, 0), 106), withHash(traced(h('B'), 106, 1), 106),
+                                ...(recordTo >= 107 ? [withHash(traced(h('C'), 107, 0), 107)] : [])] };
+  const knownBlocks = new Map(snap.blocks.map((b) => [b.number, b]));
+  const seen = new Set(snap.transactions.map((t) => t.txHash));
+  return { old, now, nd: node(now), snap, knownBlocks, seen };
+}
+const contHolds = (snap) => { try { assertBlockContinuity(snap, 100); return 'holds'; } catch (e) { return e?.reason ?? String(e); } };
+
+test('a replaced block is swapped in place: a recorded block above finality that the node replaced is found by the window');
+await guarded(3, async () => {
+  const c = windowReorgCase();
+  const head = await c.nd.getBlock(106, false), full = await c.nd.getBlock(106, true);
+  const r = rwLib.recordedReplacement(c.knownBlocks, 106, head, full);
+  ck('the window names the replacement of the recorded 106: the old hash, the new, the new list',
+     r?.n === 106 && r.was === c.old.get(106).hash && r.now === c.now.get(106).hash
+     && JSON.stringify(r.row.transactions) === JSON.stringify([h('B'), h('D')]));
+  ck('CONTROL: a recorded block the node still has (105) and a height not recorded (108) are no replacement',
+     rwLib.recordedReplacement(c.knownBlocks, 105, await c.nd.getBlock(105, false), await c.nd.getBlock(105, true)) === null
+     && rwLib.recordedReplacement(c.knownBlocks, 108, { hash: h('x108'), header: { globalVariables: { blockNumber: 108 } } }, null) === null);
+  ck('an answer that is not for block 106 is no replacement (lib/block-answer.mjs)',
+     rwLib.recordedReplacement(c.knownBlocks, 106, { ...head, header: { ...head.header, globalVariables: { blockNumber: 105 } } }, full) === null);
+});
+
+/** One poll and tick as follow-chain.mjs makes them, at lib level: replacements opened, the
+ *  candidates ordered, each replayed candidate's row routed (held, or to the record), install. */
+async function windowReorgTick(lib, { replay = (cand) => traced(cand.txHash, cand.blockNumber, cand.txIndexInBlock), cutAfter = Infinity, caseOpts = {}, c: given = null, tip = null } = {}) {
+  // `c` and `tip`: a LATER poll on the same record, the node's tip where it is then.
+  const c = given ?? windowReorgCase(caseOpts);
+  const logged = [];
+  const pending = new lib.PendingReplacements();
+  const candidates = [];
+  for (let n = tip ?? caseOpts.nodeTo ?? 107; n > 100; n--) {
+    const head = await c.nd.getBlock(n, false), full = await c.nd.getBlock(n, true);
+    const rep = lib.recordedReplacement(c.knownBlocks, n, head, full);
+    if (rep) pending.open(rep, { snap: c.snap, seen: c.seen });
+    candidates.push(...lib.windowCandidates(n, full, c.seen));
+  }
+  // as the follower: what needs no replay is installed before the tick
+  const installedBeforeTick = pending.installComplete(c.snap, { seen: c.seen, knownBlocks: c.knownBlocks, log: (e) => logged.push(e) });
+  const ordered = pending.orderFirst(candidates);
+  const savedStates = [];
+  let done = 0;
+  for (const cand of ordered) {
+    if (done >= cutAfter) break;
+    const row = { ...replay(cand), blockHash: cand.blockHash };
+    if (pending.takesRow(row)) pending.addRow(row); else c.snap.transactions.push(row);
+    c.seen.add(cand.txHash); done++;
+    // after each replay the follower installs what is complete (all pending blocks or none)
+    pending.installComplete(c.snap, { seen: c.seen, knownBlocks: c.knownBlocks, log: (e) => logged.push(e) });
+    // a save the follower would make mid-tick: only while nothing is held
+    if (pending.size === 0) savedStates.push(contHolds(c.snap));
+  }
+  pending.discardIncomplete({ seen: c.seen, log: (e) => logged.push(e) });
+  return { c, ordered, logged, savedStates, after: contHolds(c.snap), pending, installedBeforeTick };
+}
+
+test('a replaced block is swapped in place: the replaced 106 is swapped IN PLACE once its transactions have rows, and the record passes re-verify');
+await guarded(7, async () => {
+  const r = await windowReorgTick(rwLib);
+  const b106 = r.c.snap.blocks.find((b) => b.number === 106);
+  const heads = r.c.snap.blocks.map((b) => b.number);
+  // The fork starts at 106, so 107 was replaced too (its parent is the new 106): both are pending,
+  // and both are installed together or not at all, or the link between them would break.
+  ck('the replaced blocks\' candidates come first, lowest block first, in index order: B, D (106), then C (107)',
+     r.ordered.slice(0, 3).map((x) => x.txHash).join() === [h('B'), h('D'), h('C')].join());
+  ck('the record holds the NEW 106 and 107 at the same heights, the head is still 107, and no height was removed',
+     b106?.hash === r.c.now.get(106).hash && r.c.snap.blocks.find((b) => b.number === 107)?.hash === r.c.now.get(107).hash
+     && Math.max(...heads) === 107 && heads.length === 8);
+  ck('A (only in the old 106) has no row, and B and D each have exactly one row, in the new 106, with its hash',
+     rowsOf(r.c.snap, h('A')).length === 0
+     && [h('B'), h('D')].every((t) => rowsOf(r.c.snap, t).length === 1 && rowsOf(r.c.snap, t)[0].blockNumber === 106
+       && rowsOf(r.c.snap, t)[0].blockHash === r.c.now.get(106).hash));
+  ck('B\'s row from the OLD 106 (same height, other block, index 1 there and 0 now) was dropped and B replayed again',
+     rowsOf(r.c.snap, h('B'))[0].txIndexInBlock === 0);
+  ck(`the record 100..107 passes the continuity check re-verify applies (it says: ${r.after})`, r.after === 'holds');
+  ck('the swap is logged with the old and the new hash and what it dropped and added: no record changes silently',
+     r.logged.some((e) => e.event === 'window-reorg-replaced' && e.block === 106 && e.was === r.c.old.get(106).hash
+       && e.now === r.c.now.get(106).hash && e.droppedRows === 2 && e.addedRows === 2));
+  ck('every state the tick could have saved passes the check: nothing is saved while the new 106 is half done',
+     r.savedStates.length > 0 && r.savedStates.every((s) => s === 'holds'));
+});
+
+test('a replaced block is swapped in place: a tick cut short before 106 is complete leaves the record as it was, and drops the held rows');
+await guarded(2, async () => {
+  const r = await windowReorgTick(rwLib, { cutAfter: 1 });
+  ck('the old 106 and its rows are still recorded, and the record passes the check',
+     r.c.snap.blocks.find((b) => b.number === 106)?.hash === r.c.old.get(106).hash
+     && rowsOf(r.c.snap, h('A')).length === 1 && r.after === 'holds');
+  // B was the one candidate reached: its new row was held, then dropped. Its row from the old 106
+  // stays (the old 106 is still recorded), but B is unseen, so the next poll offers it again.
+  // B keeps its old row, so it is seen as the rows say; the NEXT poll's replacement offers it again.
+  const next = await windowReorgTick(rwLib, { c: r.c, cutAfter: 0 });
+  ck('the held row is dropped, B keeps only its old row (seen, as its row says), the next poll offers B again, and the drop is logged',
+     r.c.seen.has(h('B')) && rowsOf(r.c.snap, h('B')).length === 1
+     && rowsOf(r.c.snap, h('B'))[0].blockHash === r.c.old.get(106).hash
+     && next.ordered.some((x) => x.txHash === h('B') && x.blockNumber === 106)
+     && r.logged.some((e) => e.event === 'window-reorg-held-rows-dropped' && e.block === 106));
+});
+
+test('swap in place, mutations: without the completeness check, or without the swap, re-verify refuses the record');
+await guarded(2, async () => {
+  const noComplete = await mutantOf('finality.mjs', '    if (!complete) return null;', '    void complete;',
+    (m) => windowReorgTick(m));
+  ck('installing before every new transaction has its row, a mid-tick save shows transaction-row-missing (so the arms above bite)',
+     noComplete?.savedStates.includes('transaction-row-missing') === true);
+  const noSwap = await mutantOf('finality.mjs', '      snap.blocks[at] = p.row;', '      void p.row;', (m) => windowReorgTick(m));
+  ck('without the swap the record is refused after the tick (so the arms above bite)', noSwap?.after !== 'holds');
+});
+
+test('a replaced block is swapped in place: the tick bound never ends a tick between two replaced blocks');
+await guarded(1, async () => {
+  const { runBoundedTick } = await import('./lib/follower-tick.mjs');
+  const cands = [{ txHash: 'a', blockNumber: 106 }, { txHash: 'b', blockNumber: 107 }, { txHash: 'c', blockNumber: 105 }];
+  const pendingSet = new Set([106, 107]);
+  const t = await runBoundedTick(cands, async () => {}, { maxCandidates: 1, maxMs: 0, now: () => 0,
+    together: (a, b) => a.blockNumber === b.blockNumber || (pendingSet.has(a.blockNumber) && pendingSet.has(b.blockNumber)) });
+  ck('with a bound of one candidate, 106 and 107 (both replaced) are done together and the tick ends before 105',
+     t.done === 2 && t.left.length === 1 && t.left[0].blockNumber === 105 && t.reason === 'candidates');
+});
+
+test('a replaced block is swapped in place: a swap that would not link (the record\'s head 108 above the node\'s new tip 107) is NOT installed');
+await guarded(3, async () => {
+  const r = await windowReorgTick(rwLib, { caseOpts: { recordTo: 108, nodeTo: 107 } });
+  const b = (n) => r.c.snap.blocks.find((x) => x.number === n);
+  ck('106 and 107 stay the old blocks with their rows, the record still links, and the refusal is logged at 108',
+     b(106).hash === r.c.old.get(106).hash && b(107).hash === r.c.old.get(107).hash && r.after === 'holds'
+     && rowsOf(r.c.snap, h('A')).length === 1 && rowsOf(r.c.snap, h('D')).length === 0
+     && r.logged.some((e) => e.event === 'window-reorg-not-installed' && e.brokenAt === 108)
+     && !r.logged.some((e) => e.event === 'window-reorg-replaced'));
+  ck('...and the held rows are dropped at the tick\'s end (logged), so nothing half done is kept',
+     r.pending.size === 0 && r.logged.some((e) => e.event === 'window-reorg-held-rows-dropped'));
+  const m = await mutantOf('finality.mjs', '    const breakAt = chainAfter.find(', '    const breakAt = false && chainAfter.find(',
+    async (lib) => (await windowReorgTick(lib, { caseOpts: { recordTo: 108, nodeTo: 107 } })).after);
+  ck('mutation: without the link check the swap is installed and the record breaks at 108 (so the arm above bites)',
+     m !== null && m !== 'holds');
+});
+
+test('a replaced block is swapped in place: a swap held because it would not link ends by itself, and a long hold is on the report');
+await guarded(3, async () => {
+  // The node's fork reaches 108 but its tip is first seen at 107: poll one cannot link (108 is the
+  // old one), poll two (tip 108) reads the whole fork and installs it.
+  const one = await windowReorgTick(rwLib, { caseOpts: { recordTo: 108, nodeTo: 108 }, tip: 107 });
+  const two = await windowReorgTick(rwLib, { c: one.c, tip: 108 });
+  const b = (n) => two.c.snap.blocks.find((x) => x.number === n);
+  ck('poll one holds (not installed, logged); poll two, the tip past the record\'s head, installs 106-108 and the record links',
+     one.logged.some((e) => e.event === 'window-reorg-not-installed') && one.c.old.get(106).hash !== one.c.now.get(106).hash
+     && [106, 107, 108].every((n) => b(n).hash === two.c.now.get(n).hash) && two.after === 'holds'
+     && two.logged.filter((e) => e.event === 'window-reorg-replaced').length === 3);
+  const ev = []; let st = null;
+  for (let tip = 107; tip <= 150; tip++) st = rwLib.trackHeldReplacement(st, { blocks: [106, 107], brokenAt: 108 }, tip, (e) => ev.push(e));
+  ck(`held from tip 107 to 150: on the state every poll (forBlocks 43), logged as long ONCE at ${rwLib.HELD_LONG_BLOCKS} blocks`,
+     st?.forBlocks === 43 && ev.filter((e) => e.event === 'window-reorg-held-long').length === 1
+     && ev.find((e) => e.event === 'window-reorg-held-long')?.forBlocks === rwLib.HELD_LONG_BLOCKS);
+  const end = rwLib.trackHeldReplacement(st, null, 151, (e) => ev.push(e));
+  ck('...and when nothing is held any more the state ends, logged with how long it lasted',
+     end === null && ev.at(-1)?.event === 'window-reorg-held-ended' && ev.at(-1).forBlocks === 44);
+});
+
+test('a replaced block is swapped in place: a tick that drops a held replacement leaves `seen` as the rows say');
+await guarded(2, async () => {
+  const r = await windowReorgTick(rwLib, { cutAfter: 0 });
+  const withRow = [...new Set(r.c.snap.transactions.map((t) => t.txHash))].sort();
+  ck('every transaction with a row is seen again (B, whose row is the old 106\'s, too), and D (no row) is not',
+     JSON.stringify([...r.c.seen].sort()) === JSON.stringify(withRow) && r.c.seen.has(h('B')) && !r.c.seen.has(h('D')));
+  const m = await mutantOf('finality.mjs', '        if (hasRow.has(tx)) seen.add(tx); else seen.delete(tx);', '        seen.delete(tx);',
+    async (lib) => (await windowReorgTick(lib, { cutAfter: 0 })).c.seen.has(h('B')));
+  ck('mutation: a discard that only forgets leaves B unseen with its row (so the arm above bites)', m === false);
+});
+
+test('a replaced block is swapped in place: a replaced block that needs no replay (the new 106 is empty) is installed before the tick');
+await guarded(2, async () => {
+  const r = await windowReorgTick(rwLib, { caseOpts: { recordTo: 106, nodeTo: 106, new106: [] } });
+  const b106 = r.c.snap.blocks.find((x) => x.number === 106);
+  ck('the new, empty 106 is in place before any replay, and the old 106\'s rows (A, B) are gone, logged',
+     r.installedBeforeTick?.[0]?.number === 106 && r.installedBeforeTick[0].droppedRows === 2 && r.ordered.length === 0
+     && b106.hash === r.c.now.get(106).hash && b106.transactions.length === 0
+     && rowsOf(r.c.snap, h('A')).length === 0 && rowsOf(r.c.snap, h('B')).length === 0
+     && r.logged.some((e) => e.event === 'window-reorg-replaced' && e.block === 106));
+  ck('...and the record passes re-verify\'s check', r.after === 'holds');
+});
+
+test('a row is from its block: a row from before the hash field at a REPLACED final height is dropped, logged, and its block keeps no transaction without a row');
+await guarded(2, async () => {
+  // The record's 105 (fork 'c') listed E, with a row from before the hash field, observed after
+  // the canonical 105's timestamp; the node's 105 (fork 'x') lists E at the same index.
+  const old = chain(100, 106, 'c'); withTxs(old, 105, [h('E')]);
+  const now = chain(100, 106, 'x', 105); withTxs(now, 105, [h('E')]);
+  const recorded = (n) => ({ ...libs.blockRow(n, old.get(n)), transactions: [...old.get(n).txs] });
+  const ts = now.get(105).header.globalVariables.timestamp * 1000;
+  const snap = { provenance: { chain: 'aztec-testnet' }, blocks: [100, 101, 102, 103, 104, 105, 106].map(recorded), finalityCheckedTo: 104,
+                 transactions: [{ ...traced(h('E'), 105, 0), observedAt: new Date(ts + 5000).toISOString() }] };
+  const logged = [];
+  await rwLib.reconcileFinalized(snap, { finalized: 106, getBlock: node(now).getBlock, seen: new Set([h('E')]), log: (e) => logged.push(e) });
+  const e = rowsOf(snap, h('E'));
+  const { REDECIDE_SELECTIONS } = await import('./lib/redecided-set.mjs');
+  ck('not adopted by the timestamp: dropped, logged naming chain, height, index and transaction, and E gets a late row naming the new 105 that the re-decision `store-unasked` picks (no trace until then)',
+     e.length === 1 && e[0].outcome !== 'replayed' && e[0].blockHash === now.get(105).hash && e[0].blockHashAdopted === undefined
+     && REDECIDE_SELECTIONS['store-unasked'].pick(e[0]) === true
+     && logged.some((x) => x.event === 'row-replayed-on-another-block' && x.chain === 'aztec-testnet' && x.tx === h('E')
+       && x.block === 105 && x.index === 0 && x.redecide === 'store-unasked'));
+  // the site's rowlessPublished case: a final recorded block listing a transaction with no row at it
+  const rowless = snap.blocks.filter((b) => b.number <= 106)
+    .flatMap((b) => b.transactions.map((t, i) => [b.number, t, i]))
+    .filter(([n, t, i]) => snap.transactions.filter((r) => r.txHash === t && r.blockNumber === n && r.txIndexInBlock === i).length !== 1);
+  ck('every transaction a final recorded block lists has exactly one row at its index there (no rowlessPublished)', rowless.length === 0);
+});
+
+test('a row is from its block: a row from before the hash field at ANOTHER INDEX of the final block is not adopted');
+await guarded(1, async () => {
+  const c = chain(100, 106, 'c'); withTxs(c, 105, [h('G'), h('F')]);
+  const recorded = (n) => ({ ...libs.blockRow(n, c.get(n)), transactions: [...c.get(n).txs] });
+  const ts105 = c.get(105).header.globalVariables.timestamp * 1000;
+  const snap = { blocks: [100, 101, 102, 103, 104, 105].map(recorded), finalityCheckedTo: 104,
+                 transactions: [{ ...traced(h('F'), 105, 0), observedAt: new Date(ts105 + 5000).toISOString() },
+                                { ...traced(h('G'), 105, 1), observedAt: new Date(ts105 + 5000).toISOString() }] };
+  const logged = [];
+  await rwLib.reconcileFinalized(snap, { finalized: 105, getBlock: node(c).getBlock, seen: new Set([h('F'), h('G')]), log: (e) => logged.push(e) });
+  const f = rowsOf(snap, h('F'));
+  ck('F (listed at 1, its row says 0) gets a late row at 1 with the block\'s hash, not an adoption; logged',
+     f.length === 1 && f[0].txIndexInBlock === 1 && f[0].outcome !== 'replayed' && f[0].blockHashAdopted === undefined
+     && f[0].blockHash === c.get(105).hash && logged.some((e) => e.event === 'row-replayed-on-another-block' && e.tx === h('F')));
+});
+
+test('a replaced block is swapped in place: a replay for a held block never touches the container of the row the record keeps');
+await guarded(3, async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const hc = await import('./lib/held-containers.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'held-'));
+  try {
+    mkdirSync(join(dir, 'ct')); mkdirSync(join(dir, 'sources'));
+    const B = h('B'), newHash = h('a106');   // hex: a block hash names a folder
+    writeFileSync(join(dir, 'ct', `${B}.ct`), 'OLD');                      // the kept row's container
+    const stage = async () => { const base = await hc.heldBase(dir, newHash, B); writeFileSync(join(base, 'ct', `${B}.ct`), 'NEW');
+                                writeFileSync(join(base, 'sources', `${B}.json`), '{}'); };
+    await stage();
+    const whileHeld = readFileSync(join(dir, 'ct', `${B}.ct`), 'utf8');
+    await hc.discardHeld(dir, [{ txHash: B, blockNumber: 106, blockHash: newHash }]);
+    ck('while held the kept container is untouched, and a dropped hold removes the replay, leaving the old container and no .held',
+       whileHeld === 'OLD' && readFileSync(join(dir, 'ct', `${B}.ct`), 'utf8') === 'OLD' && !existsSync(join(dir, '.held')));
+    await stage();
+    await hc.promoteHeld(dir, [{ txHash: B, blockNumber: 106, blockHash: newHash }]);
+    ck('an installed swap (after its save) moves the replay to its place: ct/ and sources/, and .held is gone',
+       readFileSync(join(dir, 'ct', `${B}.ct`), 'utf8') === 'NEW' && existsSync(join(dir, 'sources', `${B}.json`)) && !existsSync(join(dir, '.held')));
+    writeFileSync(join(dir, 'ct', `${B}.ct`), 'OLD');
+    await stage();
+    const C = h('C'); const cb = await hc.heldBase(dir, h('a107'), C); writeFileSync(join(cb, 'ct', `${C}.ct`), 'NEWC');
+    writeFileSync(join(dir, 'ct', `${C}.ct`), 'OLDC');
+    // a stop after the save that installed 106 (B's row names x106) but not 107 (C's row is the old one)
+    const r = await hc.recoverHeld(dir, { transactions: [{ txHash: B, blockHash: newHash }, { txHash: C, blockHash: h('c107') }] });
+    ck('at start, what a stop left is finished against the saved record: B (installed) moved in, C (not installed) removed',
+       r.promoted === 1 && r.removed === 1 && readFileSync(join(dir, 'ct', `${B}.ct`), 'utf8') === 'NEW'
+       && readFileSync(join(dir, 'ct', `${C}.ct`), 'utf8') === 'OLDC' && !existsSync(join(dir, '.held')));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a replaced block is swapped in place: a move that fails half-way leaves the new sources beside the OLD container, and is retried');
+await guarded(2, async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } = await import('node:fs');
+  const { rename } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const hc = await import('./lib/held-containers.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'held-'));
+  try {
+    mkdirSync(join(dir, 'ct')); mkdirSync(join(dir, 'sources'));
+    const B = h('B'), hash = h('a106'), row = { txHash: B, blockNumber: 106, blockHash: hash };
+    writeFileSync(join(dir, 'ct', `${B}.ct`), 'OLD'); writeFileSync(join(dir, 'sources', `${B}.json`), 'OLDSRC');
+    const base = await hc.heldBase(dir, hash, B);
+    writeFileSync(join(base, 'ct', `${B}.ct`), 'NEW'); writeFileSync(join(base, 'sources', `${B}.json`), 'NEWSRC');
+    const order = []; const logged = [];
+    // the second rename (whichever it is) fails
+    const flaky = async (a, b) => { order.push(a.includes('/ct/') ? 'ct' : 'sources'); if (order.length === 2) throw Object.assign(new Error('x'), { code: 'EIO' }); return rename(a, b); };
+    const failed = await hc.promoteHeld(dir, [row], (e) => logged.push(e), { renameFile: flaky });
+    ck('the sources move first and the container last: half-way, the new sources sit beside the OLD container (which a reader checking the container against its row refuses), and the failure is logged and returned',
+       order.join() === 'sources,ct' && readFileSync(join(dir, 'sources', `${B}.json`), 'utf8') === 'NEWSRC'
+       && readFileSync(join(dir, 'ct', `${B}.ct`), 'utf8') === 'OLD' && failed.length === 1
+       && logged.some((e) => e.event === 'held-container-move-failed'));
+    const again = await hc.promoteHeld(dir, failed);
+    ck('...and retried, it completes: the new container in place, nothing left in .held',
+       again.length === 0 && readFileSync(join(dir, 'ct', `${B}.ct`), 'utf8') === 'NEW' && !existsSync(join(dir, '.held')));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a replaced block is swapped in place: a held replay that wrote no sources removes the replaced block\'s; every stop state finishes, never deleting a moved file');
+await guarded(3, async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } = await import('node:fs');
+  const { rename } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const hc = await import('./lib/held-containers.mjs');
+  const B = h('b'), hash = h('a106'), row = { txHash: B, blockNumber: 106, blockHash: hash };
+  const fresh = async (withSources) => {
+    const dir = mkdtempSync(join(tmpdir(), 'held-'));
+    mkdirSync(join(dir, 'ct')); mkdirSync(join(dir, 'sources'));
+    writeFileSync(join(dir, 'ct', `${B}.ct`), 'OLD'); writeFileSync(join(dir, 'sources', `${B}.json`), 'OLDSRC');
+    const base = await hc.heldBase(dir, hash, B);
+    writeFileSync(join(base, 'ct', `${B}.ct`), 'NEW');
+    if (withSources) writeFileSync(join(base, 'sources', `${B}.json`), 'NEWSRC');
+    return dir;
+  };
+  const read = (dir, rel) => (existsSync(join(dir, rel)) ? readFileSync(join(dir, rel), 'utf8') : null);
+  const dirs = [];
+  try {
+    const d1 = await fresh(false); dirs.push(d1);
+    await hc.promoteHeld(d1, [row]);
+    ck('a replay that wrote no sources file, installed: the OLD block\'s sources are removed (a reader takes sources/<tx>.json by default), the new container is in place',
+       read(d1, `sources/${B}.json`) === null && read(d1, `ct/${B}.ct`) === 'NEW' && !existsSync(join(d1, '.held')));
+    // a stop at EVERY step of the install, then the start's recovery: each step is one fs call
+    let allGood = true; const bad = [];
+    for (const withSources of [true, false]) {
+      for (let stopAt = 0; stopAt < 6; stopAt++) {
+        const d = await fresh(withSources); dirs.push(d);
+        let n = 0;
+        const stopping = async (a, b) => { if (n++ === stopAt) throw new Error('stop'); return rename(a, b); };
+        // the stop is simulated at a rename; removals before it have happened
+        await hc.promoteHeld(d, [row], () => {}, { renameFile: stopping });
+        await hc.recoverHeld(d, { transactions: [{ txHash: B, blockHash: hash }] });
+        const ok = read(d, `ct/${B}.ct`) === 'NEW' && read(d, `sources/${B}.json`) === (withSources ? 'NEWSRC' : null)
+          && !existsSync(join(d, '.held'));
+        if (!ok) { allGood = false; bad.push(`${withSources}/${stopAt}`); }
+      }
+    }
+    if (!allGood) console.error(`    stop states not finished: ${bad.join(', ')}`);
+    ck('a stop at any rename of the install, finished at start, ends with exactly the new files in place, sources or none', allGood);
+    // the marker order: a moved file is never removed by a second run
+    const d3 = await fresh(true); dirs.push(d3);
+    await hc.promoteHeld(d3, [row]);
+    await hc.recoverHeld(d3, { transactions: [{ txHash: B, blockHash: hash }] });
+    await hc.promoteHeld(d3, [row]);
+    ck('installing twice (a retry after a success) changes nothing: the new sources and container stay',
+       read(d3, `sources/${B}.json`) === 'NEWSRC' && read(d3, `ct/${B}.ct`) === 'NEW');
+  } finally { for (const d of dirs) rmSync(d, { recursive: true, force: true }); }
+});
+
+test('a replaced block is swapped in place: a swap that would not link is not replayed toward, and a held replay\'s capture joins only with its row');
+await guarded(2, async () => {
+  const r = await windowReorgTick(rwLib, { caseOpts: { recordTo: 108, nodeTo: 107 } });
+  ck('with the swap refused, no candidate of 106 or 107 is replayed; the rest of the window is (none here)',
+     r.ordered.every((x) => x.blockNumber !== 106 && x.blockNumber !== 107)
+     && r.logged.filter((e) => e.event === 'window-reorg-not-installed').length === 1);
+  const c = windowReorgCase();
+  const pr = new rwLib.PendingReplacements();
+  pr.open(rwLib.recordedReplacement(c.knownBlocks, 106, await c.nd.getBlock(106, false), await c.nd.getBlock(106, true)), { snap: c.snap, seen: c.seen });
+  pr.addRow({ ...traced(h('B'), 106, 0), blockHash: c.now.get(106).hash }, { yielded: [{ txHash: h('B') }] });
+  pr.discardIncomplete({ seen: c.seen });
+  const dropped = !(c.snap.captures ?? []).some((x) => x.yielded?.[0]?.txHash === h('B'));
+  const pr2 = new rwLib.PendingReplacements();
+  pr2.open(rwLib.recordedReplacement(c.knownBlocks, 106, await c.nd.getBlock(106, false), await c.nd.getBlock(106, true)), { snap: c.snap, seen: c.seen });
+  pr2.addRow({ ...traced(h('B'), 106, 0), blockHash: c.now.get(106).hash }, { yielded: [{ txHash: h('B') }] });
+  pr2.addRow({ ...traced(h('D'), 106, 1), blockHash: c.now.get(106).hash }, { yielded: [{ txHash: h('D') }] });
+  // 107 is replaced too (its parent changed), with C: open it and give C its row, so the swap links
+  pr2.open(rwLib.recordedReplacement(c.knownBlocks, 107, await c.nd.getBlock(107, false), await c.nd.getBlock(107, true)), { snap: c.snap, seen: c.seen });
+  pr2.addRow({ ...traced(h('C'), 107, 0), blockHash: c.now.get(107).hash }, { yielded: [{ txHash: h('C') }] });
+  const inst = pr2.installComplete(c.snap, { seen: c.seen, knownBlocks: c.knownBlocks });
+  const caps = (c.snap.captures ?? []).map((x) => x.yielded?.[0]?.txHash);
+  ck('a dropped held replay leaves no captures entry; an installed one adds its entries with its rows',
+     dropped && inst?.length === 2 && caps.includes(h('B')) && caps.includes(h('D')) && caps.includes(h('C')));
+});
+
+test('a row is from its block: a row replayed on the REPLACED block at the same height and index is not kept');
+await guarded(4, async () => {
+  // 105 recorded as old (lists E at 0); the row for E carries the old hash. The node's 105 is new
+  // and lists E at 0 too. recordBlocks (recording 105 again after a gap) and reconcileFinalized
+  // (at finality) must both refuse the row from the other block.
+  const old = chain(100, 106, 'c'); withTxs(old, 105, [h('E')]);
+  const now = chain(100, 106, 'x', 105); withTxs(now, 105, [h('E')]);
+  const recorded = (c, n) => ({ ...libs.blockRow(n, c.get(n)), transactions: [...c.get(n).txs] });
+  // (a) the backfill: 105 not yet recorded; E's row was written on the old 105
+  const snapA = { blocks: [100, 101, 102, 103, 104].map((n) => recorded(old, n)),
+                  transactions: [{ ...traced(h('E'), 105, 0), blockHash: old.get(105).hash }] };
+  const seenA = new Set([h('E')]);
+  const tA = await rwLib.recordBlocks(snapA, { from: 105, to: 105, getBlock: node(now).getBlock, seen: seenA,
+    knownBlocks: new Map(snapA.blocks.map((b) => [b.number, b])), deferred: new rwLib.DeferredCandidates(), finalized: 100 });
+  ck('recording the NEW 105 drops E\'s row from the old 105 (other-block) though the index is the same, and defers E for a replay',
+     tA.droppedRows.some((d) => d.txHash === h('E') && d.why === 'other-block') && rowsOf(snapA, h('E')).length === 0
+     && tA.deferredByReorg.some((d) => d.txHash === h('E')));
+  // (b) the finality re-check: 105 recorded as old, E's row on the old 105; the node has the new 105
+  const snapB = { blocks: [100, 101, 102, 103, 104, 105].map((n) => recorded(old, n)), finalityCheckedTo: 104,
+                  transactions: [{ ...traced(h('E'), 105, 0), blockHash: old.get(105).hash }] };
+  const seenB = new Set([h('E')]);
+  const rB = await rwLib.reconcileFinalized(snapB, { finalized: 105, getBlock: node(now).getBlock, seen: seenB });
+  ck('the finality re-check replaces 105 and does NOT keep E\'s row from the old block at the same index: E gets a late row with the new hash',
+     rB.replaced.length === 1 && rowsOf(snapB, h('E')).length === 1 && rowsOf(snapB, h('E'))[0].outcome !== 'replayed'
+     && rowsOf(snapB, h('E'))[0].blockHash === now.get(105).hash);
+  ck('CONTROL: a row whose hash is the recorded block\'s is kept as replayed',
+     await (async () => { const s = { blocks: [100, 101, 102, 103, 104].map((n) => recorded(now, n)),
+       transactions: [{ ...traced(h('E'), 105, 0), blockHash: now.get(105).hash }] };
+       await rwLib.recordBlocks(s, { from: 105, to: 105, getBlock: node(now).getBlock, seen: new Set([h('E')]),
+         knownBlocks: new Map(s.blocks.map((b) => [b.number, b])), deferred: new rwLib.DeferredCandidates(), finalized: 100 });
+       return rowsOf(s, h('E')).length === 1 && rowsOf(s, h('E'))[0].outcome === 'replayed'; })());
+  ck('a window candidate carries the hash of the block it was listed in, so its row can name it',
+     rwLib.windowCandidates(105, await node(now).getBlock(105, true), new Set())[0]?.blockHash === now.get(105).hash);
+});
+
+test('a row is from its block: a row from BEFORE the hash field is never a silent match');
+await guarded(4, async () => {
+  const c = chain(100, 106, 'c'); withTxs(c, 105, [h('F')]);
+  const recorded = (n) => ({ ...libs.blockRow(n, c.get(n)), transactions: [...c.get(n).txs] });
+  const ts105 = c.get(105).header.globalVariables.timestamp * 1000;
+  const run = async (observedAt) => {
+    const snap = { blocks: [100, 101, 102, 103, 104, 105].map(recorded), finalityCheckedTo: 104,
+                   transactions: [{ ...traced(h('F'), 105, 0), observedAt: new Date(observedAt).toISOString() }] };
+    const logged = [];
+    await rwLib.reconcileFinalized(snap, { finalized: 105, getBlock: node(c).getBlock, seen: new Set([h('F')]), log: (e) => logged.push(e) });
+    return { row: rowsOf(snap, h('F')), logged };
+  };
+  const after = await run(ts105 + 5000), before = await run(ts105 - 5000);
+  ck('observed at or after the final block\'s timestamp: kept, its hash adopted by name (blockHashAdopted at-finality), and logged',
+     after.row.length === 1 && after.row[0].outcome === 'replayed' && after.row[0].blockHash === c.get(105).hash
+     && after.row[0].blockHashAdopted === 'at-finality' && after.logged.some((e) => e.event === 'row-block-hash-adopted' && e.block === 105));
+  ck('observed BEFORE that block existed: it ran on another block, so it is replaced by a late row that says so, and logged',
+     before.row.length === 1 && before.row[0].outcome !== 'replayed' && before.row[0].blockHash === c.get(105).hash
+     && before.logged.some((e) => e.event === 'row-replayed-on-another-block' && e.block === 105));
+  ck('a pre-field row ABOVE finality is not adopted: recording its block does not give it a hash',
+     await (async () => { const s = { blocks: [100, 101, 102, 103, 104].map(recorded), transactions: [{ ...traced(h('F'), 105, 0) }] };
+       await rwLib.recordBlocks(s, { from: 105, to: 105, getBlock: node(c).getBlock, seen: new Set([h('F')]),
+         knownBlocks: new Map(s.blocks.map((b) => [b.number, b])), deferred: new rwLib.DeferredCandidates(), finalized: 100 });
+       return rowsOf(s, h('F')).every((t) => t.blockHash === undefined); })());
+  const noAdoptCheck = await mutantOf('finality.mjs', '  if (observedMs < block.timestamp * 1000) {', '  if (false) {',
+    async (m) => { const snap = { blocks: [100, 101, 102, 103, 104, 105].map(recorded), finalityCheckedTo: 104,
+      transactions: [{ ...traced(h('F'), 105, 0), observedAt: new Date(ts105 - 5000).toISOString() }] };
+      await m.reconcileFinalized(snap, { finalized: 105, getBlock: node(c).getBlock, seen: new Set([h('F')]) });
+      return rowsOf(snap, h('F'))[0]; });
+  ck('mutation: without the timestamp test a row replayed before its block existed is adopted (so the arm above bites)',
+     noAdoptCheck?.outcome === 'replayed' && noAdoptCheck?.blockHashAdopted === 'at-finality');
+});
+
+test('one finality pass replaces m and n, T moved from n down to m: T gets its row in m with NO second fetch of m');
+await guarded(3, async () => {
+  // m = 105 and n = 107 recorded on fork 'c'; the node's fork 'x' from 105 (so 105 to 108 are all replaced). Old 107 listed T (its
+  // row at 107); the canonical 105 lists T. Ascending: at 105, T is still "seen" (its row at 107)
+  // and gets no row; at 107 its row is dropped; the re-inclusion pass must place it in 105 from
+  // the body the walk has just fetched, because a second fetch of 105 fails here.
+  const run = async (lib) => {
+    const old = chain(100, 108, 'c'); withTxs(old, 107, [h('T')]);
+    const now = chain(100, 108, 'x', 105); withTxs(now, 105, [h('T')]);
+    const recorded = (n) => ({ ...libs.blockRow(n, old.get(n)), transactions: [...old.get(n).txs] });
+    const snap = { blocks: [100, 101, 102, 103, 104, 105, 106, 107, 108].map(recorded), finalityCheckedTo: 104,
+                   transactions: [{ ...traced(h('T'), 107, 0), blockHash: old.get(107).hash }] };
+    const nd = node(now);
+    const asked = new Map();
+    const getBlock = async (n, full) => {
+      const k = `${n}/${full}`; asked.set(k, (asked.get(k) ?? 0) + 1);
+      if (n === 105 && asked.get(k) > 1) return { __err: 'the second fetch of 105 fails' };
+      return nd.getBlock(n, full);
+    };
+    const r = await lib.reconcileFinalized(snap, { finalized: 108, getBlock, seen: new Set([h('T')]) });
+    return { r, snap, asked };
+  };
+  const x = await run(rwLib);
+  const t = rowsOf(x.snap, h('T'));
+  ck('105 to 108 are replaced (the fork starts at 105), T has exactly one row, in 105, and nothing is left pending',
+     x.r.replaced.map((b) => b.number).join() === '105,106,107,108' && t.length === 1 && t[0].blockNumber === 105
+     && (x.snap.reinclusionPending ?? []).length === 0);
+  ck('105\'s body was fetched once in the pass (the re-inclusion used the walk\'s own answer)', x.asked.get('105/true') === 1);
+  const refetch = await mutantOf('finality.mjs', '  const bodies = new Map(fetchedThisPass);', '  const bodies = new Map();', (m) => run(m));
+  ck('mutation: without the walk\'s bodies, the failed second fetch leaves T pending and 105 listing a T with no row (so the arms above bite)',
+     (refetch?.snap.reinclusionPending ?? []).includes(h('T')) && rowsOf(refetch.snap, h('T')).length === 0);
+});
+
+test('follow-chain.mjs wires the window replacement and the row hash');
+await guarded(5, async () => {
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  ck('the window loop asks recordedReplacement for every block it reads and opens what it finds',
+     /recordedReplacement\(knownBlocks, n, head, full\)/.test(code) && /pending\.open\(/.test(code));
+  ck('the tick takes the pending blocks\' candidates first, routes their rows through pending, and saves mid-tick only when nothing is held',
+     /pending\.orderFirst\(/.test(code) && /pending\.takesRow\(/.test(code) && /if \(pending\.size === 0\)[^\n]*saveSnapshot\(snap\)/.test(code));
+  ck('the row the follower writes for a replayed candidate names the candidate\'s block hash',
+     /blockHash: c(and)?\.blockHash/.test(code));
+  ck('a replay for a held block writes into .held (lib/held-containers.mjs), and a start finishes what a stop left there',
+     /const writeBase = pending\.has\(c\.blockNumber\) \? await heldBase\(snapDir, c\.blockHash, c\.txHash\) : snapDir;/.test(code)
+     && /ctPath: join\(writeBase, ctRel\)/.test(code) && /sourcesPath: join\(writeBase, srcRel\)/.test(code)
+     && /if \(!dryRun\) await recoverHeld\(snapDir, snap, log\);/.test(code));
+  ck('the follower hands the tick bound its rule for replaced blocks, installs what needs no replay before the tick, and saves at the tick\'s end what a held replacement kept unsaved',
+     /together: \(a, b\) => a\.blockNumber === b\.blockNumber \|\| \(pending\.has\(a\.blockNumber\) && pending\.has\(b\.blockNumber\)\)/.test(code)
+     && /const early = pending\.installComplete\(snap, \{ seen, knownBlocks, log, quietRefusal: Boolean\(heldReplacement\) \}\);\s*let unsaved = Boolean\(early\);/.test(code)
+     && /const droppedHashes = pending\.heldHashes\(\);\s*pending\.discardIncomplete\(\{ seen, log \}\);\s*if \(!dryRun\) await discardHeldBlocks\(snapDir, droppedHashes\);\s*if \(unsaved && !dryRun\) \{\s*recount\(snap\);\s*await saveSnapshot\(snap\);\s*\}/.test(code)
+     // the files of an installed swap move only AFTER a save, and a failed move is retried after the tick's saves
+     && /await saveSnapshot\(snap\); unsaved = false; installedHeld\.push\(\.\.\.await promoteHeld\(snapDir, installedHeld\.splice\(0\), log, \{ snap \}\)\);/.test(code)
+     && /if \(!dryRun && installedHeld\.length\) installedHeld\.push\(\.\.\.await promoteHeld\(snapDir, installedHeld\.splice\(0\), log, \{ snap \}\)\);/.test(code));
+});
+
+// ── THE SECOND READ OF THE SWAP IN PLACE ──────────────────────────────────────────────────────
+// A row names the block its replay RAN on, read around the replay; candidates come only from an
+// answer fit to be believed; a held group that cannot complete pauses and lets the window go on; a
+// retried move checks the record first; a dropped swap leaves nothing in .held; no old file is
+// taken for a new replay's; the record is on disk before a file moves; the move never throws.
+test('a row is from its block: a node whose block changes between the poll and the replay gets no row');
+await guarded(4, async () => {
+  const c = windowReorgCase();
+  const [cand] = rwLib.windowCandidates(106, await node(c.old).getBlock(106, true), new Set([h('B')]));
+  const oldHead = await node(c.old).getBlock(106, false), newHead = await c.nd.getBlock(106, false);
+  const before = rwLib.replayBlockMoved(cand, newHead, newHead, {});
+  const during = rwLib.replayBlockMoved(cand, oldHead, newHead, {});
+  ck('the candidate was listed in the old 106; read before the replay the node has the new one, or it changes during the replay: no row, by name',
+     cand?.blockHash === c.old.get(106).hash && before?.why === 'block-changed-before-replay' && before.now === c.now.get(106).hash
+     && during?.why === 'block-changed-during-replay');
+  ck('a driver that reports another height or another index than the candidate\'s gets no row; CONTROL: both reads the candidate\'s and the driver agreeing, kept',
+     rwLib.replayBlockMoved(cand, oldHead, oldHead, { l2BlockNumber: 105 })?.why === 'driver-reports-another-height'
+     && rwLib.replayBlockMoved(cand, oldHead, oldHead, { txIndexInBlock: 1 })?.why === 'driver-reports-another-index'
+     && rwLib.replayBlockMoved(cand, oldHead, oldHead, { l2BlockNumber: 106, txIndexInBlock: 0 }) === null
+     && rwLib.replayBlockMoved(cand, null, oldHead, {})?.why === 'block-changed-before-replay');
+  const mut = await mutantOf('finality.mjs', 'if (a !== c.blockHash) return', 'if (false) return',
+    (m) => m.replayBlockMoved(cand, oldHead, newHead, {}));
+  ck('mutation: without the read after the replay, a block that changes during it keeps its row', mut === null);
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  const at = (re) => code.search(re);
+  const iBefore = at(/const blockBefore = await rpc\('node_getBlock', \[c\.blockNumber\]\);/);
+  const iReplay = at(/: await replayTransaction\(\{/);
+  const iMoved = at(/const moved = replayBlockMoved\(c, blockBefore, await rpc\('node_getBlock', \[c\.blockNumber\]\), decided\);\s*if \(moved\) \{[\s\S]{0,600}?await rm\(join\(snapDir, ctRel\)[\s\S]{0,200}?await discardHeld\(snapDir, \[\{ txHash: c\.txHash, blockHash: c\.blockHash \}\][\s\S]{0,120}?return;\s*\}/);
+  const iRow = at(/const row = \{\s*txHash: c\.txHash,/);
+  ck('the follower reads the header before the replay and again after it, and on a moved block writes no row and drops the files, before the row is built',
+     iBefore > 0 && iBefore < iReplay && iReplay < iMoved && iMoved < iRow);
+});
+
+test('a candidate comes only from an answer fit to be believed, and at a recorded height only from the recorded block or the opened replacement');
+await guarded(3, async () => {
+  const c = windowReorgCase();
+  const head = await c.nd.getBlock(106, false), full = await c.nd.getBlock(106, true);
+  const wbc = (lib, o) => lib.windowBlockCandidates({ knownBlocks: c.knownBlocks, n: 106, seen: new Set(), opened: false, head, full, ...o });
+  const torn = { ...full, hash: h('y106') };
+  const feeless = { ...head, header: { ...head.header, totalFees: '0x9' } };
+  ck('a transaction list for another block than its header, or one that fails the header\'s totalFees, gives no candidate, even for an opened replacement',
+     wbc(rwLib, { full: torn, opened: true }).length === 0
+     && wbc(rwLib, { head: feeless, full: { ...full, header: feeless.header }, opened: true }).length === 0);
+  ck('at the recorded 106 replaced by the node: none until the replacement is opened, then its transactions; CONTROL: the recorded block itself gives its unseen ones',
+     wbc(rwLib, {}).length === 0 && wbc(rwLib, { opened: true }).map((x) => x.txHash).join() === [h('B'), h('D')].join()
+     && rwLib.windowBlockCandidates({ knownBlocks: new Map([[106, { number: 106, hash: head.hash }]]), n: 106, head, full, seen: new Set([h('B')]) }).map((x) => x.txHash).join() === h('D')
+     && rwLib.windowBlockCandidates({ knownBlocks: new Map(), n: 106, head, full, seen: new Set([h('B')]) }).map((x) => x.txHash).join() === h('D'));
+  const mut = await mutantOf('finality.mjs', '  if (transactionsAnswerProblem(n, head, full)) return [];\n  const rec', '  const rec',
+    (m) => wbc(m, { full: torn, opened: true }).length);
+  ck('mutation: without the transaction-list check, a torn answer\'s transactions are replayed', mut === 2);
+});
+
+test('a held group that a candidate cannot complete pauses: no more of it this tick, that candidate first later, the window goes on');
+await guarded(4, async () => {
+  const c = windowReorgCase();
+  const pr = new rwLib.PendingReplacements();
+  pr.open(rwLib.recordedReplacement(c.knownBlocks, 106, await c.nd.getBlock(106, false), await c.nd.getBlock(106, true)), { snap: c.snap, seen: c.seen });
+  const cands = [{ txHash: h('E'), blockNumber: 107, txIndexInBlock: 0 }, { txHash: h('B'), blockNumber: 106, txIndexInBlock: 0 },
+                 { txHash: h('D'), blockNumber: 106, txIndexInBlock: 1 }];
+  pr.preferFirst(h('D'));
+  ck('the candidate that held the group back last time goes first in its group, the group before the rest',
+     pr.orderFirst(cands).map((x) => x.txHash).join() === [h('D'), h('B'), h('E')].join());
+  pr.pause({ tx: h('D'), block: 106 });
+  ck('paused, the group gets no turn and the rest of the window keeps its order',
+     pr.orderFirst(cands).map((x) => x.txHash).join() === h('E') && pr.paused?.tx === h('D'));
+  const offered = [];
+  const g = (i) => ({ txHash: h(`g${i}`), blockNumber: 106, txIndexInBlock: i });
+  const r = (i) => ({ txHash: h(`r${i}`), blockNumber: 110 + i, txIndexInBlock: 0 });
+  const t = await libs.runBoundedTick([g(0), g(1), g(2), g(3), r(1), r(2), r(3)], async (x) => { offered.push(x.txHash); return x.blockNumber === 106 && x.txIndexInBlock > 0 ? 'skip' : undefined; },
+    { maxCandidates: 2, maxMs: 0, together: (a, b) => a.blockNumber === b.blockNumber });
+  ck('a skipped held candidate takes no turn from the window: with a bound of two, the first other candidate still gets one',
+     t.reason === 'candidates' && t.done === 5 && offered.at(-1) === h('r1'));
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  ck('the follower stops replaying a held group at its first candidate without a row, shows the pause on the poll, and asks that candidate first later',
+     /if \(held && groupStalled\) return 'skip';/.test(code)
+     && /if \(held && !seen\.has\(c\.txHash\) && !groupStalled\) \{\s*groupStalled = true;\s*heldBlocker = \{ tx: c\.txHash, block: c\.blockNumber, hash: c\.blockHash, sincePoll: polls \};/.test(code)
+     && /heldBlocker = await heldPauseStep\(\{ blocker: heldBlocker, pending, obtainable: bodyObtainable, polls, log \}\);/.test(code)
+     && /replacementPaused: pending\.paused \?\? null,/.test(code)
+     && /const tick = await runBoundedTick\(replayable, offerOne, \{/.test(code));
+});
+
+test('held files: a retried move checks the record first, a dropped swap leaves nothing, an earlier replay\'s files are never this one\'s, and the move never throws');
+await guarded(4, async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, existsSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const hc = await import('./lib/held-containers.mjs');
+  const B = h('b'), X = h('a106'), row = { txHash: B, blockNumber: 106, blockHash: X };
+  const fresh = () => { const d = mkdtempSync(join(tmpdir(), 'held-')); mkdirSync(join(d, 'ct')); mkdirSync(join(d, 'sources')); return d; };
+  const dirs = [];
+  try {
+    // a move for X failed; then a reorg dropped that row and a replay in place wrote B's container anew
+    let d = fresh(); dirs.push(d);
+    let base = await hc.heldBase(d, X, B); writeFileSync(join(base, 'ct', `${B}.ct`), 'X');
+    writeFileSync(join(d, 'ct', `${B}.ct`), 'NEWER');
+    const logged = [];
+    await hc.promoteHeld(d, [row], (e) => logged.push(e), { snap: { transactions: [{ txHash: B, blockHash: h('a206') }] } });
+    ck('a retried move whose transaction the record no longer names under its block removes the held files and leaves the file in place',
+       readFileSync(join(d, 'ct', `${B}.ct`), 'utf8') === 'NEWER' && !existsSync(join(d, '.held'))
+       && logged.some((e) => e.event === 'held-container-stale'));
+    d = fresh(); dirs.push(d);
+    base = await hc.heldBase(d, X, B); writeFileSync(join(base, 'ct', `${B}.ct`), 'X');
+    await hc.promoteHeld(d, [row], () => {}, { snap: { transactions: [{ txHash: B, blockHash: X }] } });
+    ck('CONTROL: the record naming that block, the move is made', readFileSync(join(d, 'ct', `${B}.ct`), 'utf8') === 'X');
+    d = fresh(); dirs.push(d);
+    base = await hc.heldBase(d, X, B); writeFileSync(join(base, 'ct', `${B}.ct`), 'REFUSED-REPLAY');
+    base = await hc.heldBase(d, X, B);                    // a second replay of B for X, writing nothing
+    const clearedOnStart = !existsSync(join(base, 'ct', `${B}.ct`));
+    writeFileSync(join(base, 'ct', `${h('c')}.ct`), 'NO-ROW');
+    await hc.discardHeldBlocks(d, [X]);
+    ck('a new replay starts with no file an earlier one left, and a dropped swap removes its block\'s whole held folder, files no row names included',
+       clearedOnStart && !existsSync(join(d, '.held')));
+    d = fresh(); dirs.push(d);
+    writeFileSync(join(d, '.held'), 'not a folder');
+    const logged2 = [];
+    let threw = false, out = null;
+    try { out = await hc.promoteHeld(d, [], (e) => logged2.push(e)); } catch { threw = true; }
+    ck('a clean-up of .held that fails is logged, never thrown', !threw && Array.isArray(out) && logged2.some((e) => e.event === 'held-folder-cleanup-failed'));
+  } finally { for (const d of dirs) rmSync(d, { recursive: true, force: true }); }
+});
+
+test('no old file under a replay\'s names, and the record on disk before a held file moves');
+await guarded(3, async () => {
+  const { readFileSync } = await import('node:fs');
+  const strip = (f) => readFileSync(new URL(`./${f}`, import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  const fc = strip('follow-chain.mjs'), ir = strip('ingest-range.mjs');
+  const rmInPlace = fc.search(/if \(writeBase === snapDir\) \{\s*await rm\(join\(snapDir, ctRel\), \{ force: true \}\);\s*await rm\(join\(snapDir, srcRel\), \{ force: true \}\);\s*\}/);
+  ck('the follower removes the container and sources under a replay-in-place\'s names before the replay',
+     rmInPlace > 0 && rmInPlace < fc.search(/: await replayTransaction\(\{/));
+  ck('the range re-decide removes both before its replay',
+     /rmSync\(join\(ctx\.dir, ctRel\), \{ force: true \}\);\s*rmSync\(join\(ctx\.dir, srcRel\), \{ force: true \}\);\s*const decided = await replayTransaction\(\{/.test(ir));
+  ck('the record\'s file is synced before its rename and its folder after it',
+     /await writeFile\(tmp, [^\n]*\);\s*await syncPath\(tmp, 'r\+'\);\s*await rename\(tmp, p\);\s*await syncPath\(snapDir, 'r'\);\s*\}/.test(fc)
+     && /async function syncPath\(path, flags\) \{\s*const fh = await open\(path, flags\);\s*try \{ await fh\.sync\(\); \} finally \{ await fh\.close\(\); \}\s*\}/.test(fc));
+});
+
+test('a long fork (its replays outlast a run): shown as a hold is, and finality ends it with late rows the re-decision finds');
+await guarded(3, async () => {
+  const pend = (blocks) => ({ blocks: () => blocks });
+  const logged = [];
+  let s = rwLib.trackOpenReplacement(null, pend([106, 107]), 120, (e) => logged.push(e));
+  const quietAt14 = s?.forBlocks === 14 && logged.length === 0;
+  s = rwLib.trackOpenReplacement(s, pend([106, 107]), 146, (e) => logged.push(e));
+  s = rwLib.trackOpenReplacement(s, pend([106, 107]), 150, (e) => logged.push(e));
+  const longs = logged.filter((e) => e.event === 'window-reorg-held-long' && e.kind === 'not-completed');
+  s = rwLib.trackOpenReplacement(s, null, 151, (e) => logged.push(e));
+  ck('an open replacement not yet complete is tracked from its lowest height, logged as held long once per 40 blocks, and its end logged',
+     quietAt14 && longs.length === 1 && longs[0].forBlocks === 40 && JSON.stringify(longs[0].blocks) === '[106,107]'
+     && s === null && logged.at(-1).event === 'window-reorg-open-ended'
+     && rwLib.trackOpenReplacement(null, null, 151, () => { throw new Error('logged'); }) === null);
+  // the held swap of 106 never completes (only one of its two replays ran), then 106 and 107 finalize
+  const r = await windowReorgTick(rwLib, { cutAfter: 1 });
+  const c = r.c;
+  await rwLib.reconcileFinalized(c.snap, { finalized: 107, getBlock: c.nd.getBlock, seen: c.seen, log: () => {} });
+  const { REDECIDE_SELECTIONS } = await import('./lib/redecided-set.mjs');
+  const b106 = c.snap.blocks.find((b) => b.number === 106);
+  const rowsAt = (t, i) => c.snap.transactions.filter((x) => x.txHash === t && x.blockNumber === 106 && x.txIndexInBlock === i);
+  const listed = b106.transactions.map((t, i) => rowsAt(t, i));
+  ck('finality puts the node\'s 106 in place and every transaction it lists has exactly one row there, a late one naming it that `store-unasked` picks',
+     b106.hash === c.now.get(106).hash && listed.length === 2
+     && listed.every((rs) => rs.length === 1 && rs[0].outcome !== 'replayed' && rs[0].blockHash === c.now.get(106).hash
+       && REDECIDE_SELECTIONS['store-unasked'].pick(rs[0]) === true));
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  ck('the follower tracks an open replacement on every poll and shows it on the poll event',
+     /heldReplacement = trackHeldReplacement\(heldReplacement, pending\.refused, tip, log\);\s*openReplacement = trackOpenReplacement\(openReplacement, pending\.refused \? null : pending, tip, log\);/.test(code)
+     && /replacementOpen: openReplacement \? \{ blocks: openReplacement\.blocks, forBlocks: openReplacement\.forBlocks \} : null,/.test(code));
+});
+
+test('an unfit answer at an unrecorded height holds the record below it, and so does a block that moved around its replay');
+await guarded(3, async () => {
+  const c = windowReorgCase({ nodeTo: 109 });           // recorded to 107; 108 (F) and 109 (empty) are not
+  withTxs(c.now, 108, [h('F')]);
+  const head = await c.nd.getBlock(108, false), full = await c.nd.getBlock(108, true);
+  const torn = { ...full, hash: h('y108') };
+  const u = (lib, o) => lib.unfitUnrecordedAnswer({ knownBlocks: c.knownBlocks, n: 108, head, full, ...o });
+  ck('unrecorded and torn, or with no header, or a header for another block: unfit; CONTROL: fit, empty, or a recorded height: not',
+     u(rwLib, { full: torn }) && u(rwLib, { head: null }) && u(rwLib, { head: { ...head, header: { ...head.header, globalVariables: { blockNumber: 105 } } } })
+     && !u(rwLib, {}) && !rwLib.unfitUnrecordedAnswer({ knownBlocks: c.knownBlocks, n: 109, head: await c.nd.getBlock(109, false), full: null })
+     && !rwLib.unfitUnrecordedAnswer({ knownBlocks: c.knownBlocks, n: 105, head: null, full: null }));
+  const mut = await mutantOf('finality.mjs', '  return Boolean(transactionsAnswerProblem(n, head, full));\n}', '  return false;\n}',
+    (m) => u(m, { full: torn }));
+  ck('mutation: without the list check, a torn answer lets the record reach the height', mut === false);
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  const d = new libs.DeferredCandidates(); const moved = { txHash: h('M'), blockNumber: 110 };
+  d.reached([moved]); d.defer([moved]);
+  ck('the record stops below an unfit unrecorded height and below a candidate whose block moved; the follower wires both',
+     d.ceiling(120, 100) === 109
+     && /if \(!head \|\| head\.__err\) \{ if \(!knownBlocks\.has\(n\)\) unfitLow = Math\.min\(unfitLow, n\); continue; \}/.test(code)
+     && /if \(unfitUnrecordedAnswer\(\{ knownBlocks, n, head, full \}\)\) unfitLow = Math\.min\(unfitLow, n\);/.test(code)
+     && /const recordTo = Math\.min\(deferred\.ceiling\(tip, finalized\), unfitLow - 1\);/.test(code)
+     && /movedThisTick\.push\(c\);\s*return;/.test(code)
+     && /deferred\.reached\(replayable\.slice\(0, tick\.done\)\);\s*deferred\.defer\(movedThisTick\);/.test(code));
+});
+
+test('one row per transaction: a candidate seen or named by a row is not replayed in place; a replay stopped in flight leaves no file; the row keeps the candidate\'s height and index');
+await guarded(1, async () => {
+  const { readFileSync } = await import('node:fs');
+  const code = readFileSync(new URL('./follow-chain.mjs', import.meta.url), 'utf8').replace(/^[ \t]*\/\/.*$/gm, '');
+  const iOffer = code.search(/const offer = async \(c\) => \{/);
+  const iSkip = code.search(/if \(seen\.has\(c\.txHash\)\) return 'skip';\s*if \(!pending\.has\(c\.blockNumber\) && snap\.transactions\.some\(\(t\) => t\.txHash === c\.txHash\)\) \{[\s\S]{0,260}?return 'skip';\s*\}/);
+  const iCross = code.search(/consequence: 'the replay in flight is discarded; no row written for it' \}\);\s*if \(writeBase === snapDir\) \{\s*await rm\(join\(snapDir, ctRel\), \{ force: true \}\);\s*await rm\(join\(snapDir, srcRel\), \{ force: true \}\);\s*\}\s*return;/);
+  ck('at the top of each turn; on a cross-check stop in flight the in-place files go; and the row\'s height and index are set after the driver\'s facts',
+     iOffer > 0 && iSkip > iOffer && iSkip - iOffer < 200 && iCross > iSkip
+     && /\.\.\.decided,\s*blockNumber: c\.blockNumber,\s*txIndexInBlock: c\.txIndexInBlock,\s*\};/.test(code));
+});
+
+test('a paused held group, driven poll by poll: body back, still gone, block no longer pending, finalized; and a drop removes every pending block\'s held folder');
+await guarded(4, async () => {
+  const c = windowReorgCase();
+  const head106 = await c.nd.getBlock(106, false), full106 = await c.nd.getBlock(106, true);
+  const open = () => { const p = new rwLib.PendingReplacements();
+    p.open(rwLib.recordedReplacement(c.knownBlocks, 106, head106, full106), { snap: c.snap, seen: new Set(c.seen) }); return p; };
+  const blocker = { tx: h('D'), block: 106, hash: c.now.get(106).hash, sincePoll: 1 };
+  const logs = [];
+  let p = open();
+  const still = await rwLib.heldPauseStep({ blocker, pending: p, obtainable: async () => ({ obtainable: false, outcome: 'store-absent' }), polls: 3, log: (e) => logs.push(e) });
+  const stillOk = still === blocker && p.paused?.outcome === 'store-absent' && p.paused.forPolls === 2;
+  p = open();
+  const back = await rwLib.heldPauseStep({ blocker, pending: p, obtainable: async () => ({ obtainable: true, outcome: 'node' }), polls: 4, log: (e) => logs.push(e) });
+  ck('still gone: kept, the set paused with the store\'s outcome; back: ended, and that candidate first in its group',
+     stillOk && back === null && !p.paused && p.orderFirst([{ txHash: h('B'), blockNumber: 106, txIndexInBlock: 0 }, { txHash: h('D'), blockNumber: 106, txIndexInBlock: 1 }])[0].txHash === h('D')
+     && logs.some((e) => e.event === 'held-replay-resumed'));
+  const asked = [];
+  const ob = async (t) => { asked.push(t); return { obtainable: false, outcome: 'store-absent' }; };
+  const gone = await rwLib.heldPauseStep({ blocker, pending: new rwLib.PendingReplacements(), obtainable: ob, polls: 5, log: (e) => logs.push(e) });
+  const again = await rwLib.heldPauseStep({ blocker: { ...blocker, hash: h('z106') }, pending: open(), obtainable: ob, polls: 5, log: (e) => logs.push(e) });
+  ck('its block no longer pending (finalized, or installed), or pending at another hash (replaced again): ended, logged, and its body not even asked',
+     gone === null && again === null && asked.length === 0 && logs.filter((e) => e.event === 'held-replay-pause-ended').length === 2);
+  p = open();
+  ck('a drop removes the held folder of every pending block: heldHashes names each', JSON.stringify(p.heldHashes()) === JSON.stringify([c.now.get(106).hash]));
+  const mut = await mutantOf('finality.mjs', '  heldHashes() { return [...this.byBlock.values()].map((p) => p.now); }', '  heldHashes() { return []; }',
+    (m) => { const q = new m.PendingReplacements(); q.open(m.recordedReplacement(c.knownBlocks, 106, head106, full106),
+      { snap: c.snap, seen: new Set(c.seen) }); return q.heldHashes().length; });
+  ck('mutation: a heldHashes that names nothing is caught (it would leave files no row names)', mut === 0);
+});
+
 // 116 → 129: a node's own error text is stored with no host, address or URL in it (the two
 // reasons, an address across the length cut and across the redaction's input cap, a host with a
 // non-ASCII letter, the stored gap end to end, a reason that is never empty) and six source mutants.
@@ -1315,7 +2101,32 @@ test('follow-chain.mjs passes its log and the finalized tip to the backfill');
 // 156 → 160: a transaction a reorg moved into a block still in the window is deferred and the
 // record stops below it, then it is replayed there (two arms, a mutant); a row kept for n must
 // be at its index in n (one arm). The late row of a moved transaction now says a reorg moved it.
-const EXPECTED = 160;
+// 160 → 185: a reorg of a recorded height above finality is found by the window (three arms), the
+// block swapped in place once its rows are complete with nothing half done ever saved (seven), a
+// tick cut short leaves the record as it was (two), two mutants; a row is from its block, a row names the hash of its
+// block and one from another block at the same height and index is not kept (four), a row from
+// before the field is adopted at finality only when observed after its block, never silently
+// (three and a mutant); follow-chain's wiring by source (three).
+// 185 → 187: totalFees on a real mainnet block with five transactions (accepted; one removed, refused).
+// 187 → 188: the tick bound keeps the replaced blocks together.
+// 188 → 191: one finality pass replacing m and n with T moved from n to m places T in m from the
+// walk's own body, with no second fetch (two arms and a mutant where that fetch fails).
+// 191 → 200: review: a swap that would not link is not installed (2 + mutant); `seen` after a
+// dropped replacement (1 + mutant); an empty replacement installed before the tick (2); a pre-field
+// row at another index not adopted (1); the follower's tick-bound rule, early install and end save (1).
+// 200 → 205: a held swap ends by itself and a long hold is reported (3); a pre-field row at a
+// replaced final height is dropped and leaves no listed transaction without a row (2).
+// 205 → 211: second review: held replays never touch a kept container (3); a refused swap is
+// not replayed toward, and held captures join only with their rows (2); the .held wiring (1).
+// 211 → 213: the move order (sources, then container) and the retry of a failed move (2).
+// 213 → 216: a held replay without sources, every stop state, and a second install (3).
+// 216 → 234: second read: the block read around the replay (4, a mutant); candidates only from fit
+// answers (3, a mutant); a held group's pause (4); held files checked, cleared and never thrown on
+// (4); no old file under a replay's names and the record on disk before a move (3).
+// 234 → 237: a long fork: shown like a hold, ended by finality with late rows, and wired (3).
+// 237 → 245: own read: unfit unrecorded answers and moved blocks hold the record (3, a mutant);
+// one row per transaction (1); the paused group driven, and heldHashes (4, a mutant).
+const EXPECTED = 245;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
   console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`);

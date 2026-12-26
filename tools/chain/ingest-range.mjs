@@ -144,7 +144,7 @@
 //   --no-publish  fetch and ingest, stop before the object store
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, statSync,
-         linkSync, copyFileSync } from 'node:fs';
+         linkSync, copyFileSync, rmSync } from 'node:fs';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { scannedPublishArgv } from './scanned-publish.mjs';
 import { binDigestFields, defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
@@ -1102,6 +1102,10 @@ async function decideRow(t, ctx) {
   const started = Date.now();
   const ctRel = `ct/${t.txHash}.ct`;
   const srcRel = `sources/${t.txHash}.json`;
+  // NOTHING OLD UNDER THESE NAMES: the row being re-decided names no file (cleared above), and a
+  // replay that writes no sources must not have an earlier replay's file named on its row.
+  rmSync(join(ctx.dir, ctRel), { force: true });
+  rmSync(join(ctx.dir, srcRel), { force: true });
   const decided = await replayTransaction({
     nodeBin, runtime, url: proxy.url, txHash: t.txHash, blockNumber: t.blockNumber,
     ctPath: join(ctx.dir, ctRel), ctRelative: ctRel,

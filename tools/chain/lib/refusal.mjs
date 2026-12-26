@@ -731,7 +731,7 @@ export function refuseSettledNotFoundStoreNotAsked({ where }) {
  *  ones a `withheld-no-terms` row keeps. Everything else on a row — the replay's verdict,
  *  effects, container, recorder, detail — was derived from the body. */
 export const BLOCK_SUPPLIED_FIELDS = Object.freeze(
-  ['txHash', 'blockNumber', 'txIndexInBlock', 'revertCode', 'transactionFee',
+  ['txHash', 'blockNumber', 'txIndexInBlock', 'blockHash', 'revertCode', 'transactionFee',
    // Derived from the fee and from the chain's execution partition, not from the body
    // (lib/producer-facts.mjs `costVectorForRow`, `executionsForRow`).
    'cost', 'executions', 'effectVisible', 'firstInBlock']);
