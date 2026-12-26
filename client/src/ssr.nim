@@ -990,23 +990,25 @@ type RenderDelta* = object
     ## which blocks were replaced since (`replacedBlocks`); without it, a block replaced
     ## below the previous head is not seen.
 
-proc replacedBlocks(info: ChainInfo, prevGeneration: string):
-    seq[tuple[height: int, before, now: string]] =
-  ## The heights that name another block than they did in `prevGeneration`. An epoch's
-  ## shard that both roots list is the same object, so only the others are read.
-  ## Heights above the new head are not compared, so a caller refuses a lower head.
-  ## A height replaced twice: the page of the first block goes on naming the second.
-  if prevGeneration.len == 0 or prevGeneration == info.generation: return
+proc previousRoot(info: ChainInfo, prevGeneration: string): GenerationRoot =
+  ## The root of the generation the last publish wrote.
   let rootPath = generationRootPath(info.slug, prevGeneration)
   let res = info.store.getJson(rootPath)
   if not res.found or res.error.len > 0:
     raise newException(DataPlaneError, "the previous generation's root cannot be read: " &
-      rootPath & ". Without it nobody knows which blocks were replaced")
-  let before =
-    try: decodeGenerationRoot(res.node).heightPaths
-    except ValueError as e:       # a decoder's refusal is one too
-      raise newException(DataPlaneError, "the previous generation's root does not read: " &
-        rootPath & ": " & e.msg)
+      rootPath & ". Without it nobody knows what was replaced")
+  try: result = decodeGenerationRoot(res.node)
+  except ValueError as e:         # a decoder's refusal is one too
+    raise newException(DataPlaneError, "the previous generation's root does not read: " &
+      rootPath & ": " & e.msg)
+
+proc replacedBlocks(info: ChainInfo, prev: GenerationRoot):
+    seq[tuple[height: int, before, now: string]] =
+  ## The heights that name another block than they did in the previous generation. An
+  ## epoch's shard that both roots list is the same object, so only the others are read.
+  ## Heights above the new head are not compared, so a caller refuses a lower head.
+  ## A height replaced twice: the page of the first block goes on naming the second.
+  let before = prev.heightPaths
   proc heights(paths, other: seq[string]): Table[string, string] =
     for p in paths:
       if p in other: continue
@@ -1021,6 +1023,33 @@ proc replacedBlocks(info: ChainInfo, prevGeneration: string):
   let now = heights(info.session.root.heightPaths, before)
   for h, hash in heights(before, info.session.root.heightPaths):
     if h in now and now[h] != hash: result.add (parseInt(h), hash, now[h])
+
+type TxChange = object
+  tx: string            ## its key form
+  before, now: JsonNode ## its state in each generation; nil where it has none
+
+proc changedTransactions(info: ChainInfo, prev: GenerationRoot): seq[TxChange] =
+  ## The transactions that are on the chain now and were not, or the other way round, or
+  ## are in another place. Their block can be the same one: a row can reach the follower's
+  ## snapshot after its block did. Only what says WHERE a transaction is is compared; a
+  ## state written before the member existed says nothing about it.
+  proc states(paths, other: seq[string]): Table[string, JsonNode] =
+    for p in paths:
+      if p in other or txStateShardEpoch(p) < 0: continue
+      let shard = info.store.getJson(p)
+      if not shard.found or shard.error.len > 0 or shard.node{"states"}.isNil or
+         shard.node{"states"}.kind != JObject:
+        raise newException(DataPlaneError, "a transaction-state shard cannot be read: " & p)
+      for tx, st in shard.node["states"]: result[tx] = st
+  let before = states(prev.txstatePaths, info.session.root.txstatePaths)
+  let now = states(info.session.root.txstatePaths, prev.txstatePaths)
+  for tx, st in now:
+    let was = before.getOrDefault(tx)
+    if was == nil or was{"canonical"} != st{"canonical"} or
+       (was{"inclusion"} != nil and was{"inclusion"} != st{"inclusion"}):
+      result.add TxChange(tx: tx, before: was, now: st)
+  for tx, st in before:
+    if tx notin now: result.add TxChange(tx: tx, before: st)
 
 func segmentEnd(id: string): int =
   ## The last block of a segment id, `from-to`; -1 when it does not read as one.
@@ -1072,11 +1101,11 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
   # A block that took another's place, at any height: its pages, the block below it (its
   # child is another one now), and the page of the block it replaced with that block's
   # transactions, which say that it is no longer on the chain (§14).
-  let replaced = replacedBlocks(info, d.prevGeneration)
-  if replaced.len > 0:
+  if d.prevGeneration.len > 0 and d.prevGeneration != info.generation:
+    let prev = previousRoot(info, d.prevGeneration)
     var byHeight: Table[int, string]
     for b in refs: byHeight[b.height] = b.hash
-    for x in replaced:
+    for x in replacedBlocks(info, prev):
       touchBlock(x.height, x.now)
       if x.height - 1 in byHeight: touchBlock(x.height - 1, byHeight[x.height - 1])
       let oldPage = "/" & chain & "/block/" & identifierKeyForm(enc, KindBlock, x.before)
@@ -1094,6 +1123,20 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
             ": its block was replaced, and its facts are missing")
         add "/" & chain & "/tx/" & t
         add "/" & chain & "/tx/" & t & "/debug"
+    # A transaction whose block stayed and whose own place changed: its pages, and the
+    # block and the list page it is in now, or was.
+    for c in changedTransactions(info, prev):
+      let where = (if c.now != nil: c.now{"inclusion"} else: c.before{"inclusion"})
+      let height = where{"height"}.getInt(-1)
+      if height > d.prevHead: continue    # a new block's: already there
+      if not hasTx(r, info, c.tx):
+        raise newException(DataPlaneError, "/" & chain & "/tx/" & c.tx &
+          ": its place in the chain changed, and its facts are missing")
+      add "/" & chain & "/tx/" & c.tx
+      add "/" & chain & "/tx/" & c.tx & "/debug"
+      if height in byHeight and byHeight[height] == where{"block"}.getStr:
+        touchBlock(height, byHeight[height])
+        if gridTop(height, BlockPageSize) != headCell: txCells.incl gridTop(height, BlockPageSize)
   # The previous head's cell becomes a sealed page once the head leaves it, even
   # if no block in it changed.
   let prevCell = gridTop(d.prevHead, BlockPageSize)

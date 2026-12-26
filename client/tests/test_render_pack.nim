@@ -236,6 +236,63 @@ suite "the dependency set is proven over a chain that replaced its last ten bloc
       discard routesAffectedBy(newDataRoot(work / "R"),
         RenderDelta(chain: Chain, prevHead: 79_879, prevFinalized: 79_849, prevGeneration: "gone"))
 
+for listed in [true, false]:
+  # `listed`: the block names the transaction from the start and only its row is late, which
+  # is what the follower does. The other form, a block that names it later, holds as well.
+  suite "a transaction whose row is missing for one publish, its block the same (listed: " & $listed & ")":
+    # The block lies below the finalized one, so nothing else brings its pages into the pack.
+    const Chain = "aztec-mainnet"
+    const Late = 79_863
+    let dir = work / ("late-" & $listed)
+    createDir dir
+    var late: string
+    writeCut(dir / "sW", 79_882, 10)
+    writeCut(dir / "sL", 79_884, 10)
+    block:
+      let f = dir / "sW" / "snapshot.json"
+      var d = parseJson(readFile(f))
+      var kept = newJArray()
+      for t in d["transactions"]:
+        if t["blockNumber"].getInt == Late: late = t["txHash"].getStr
+        else: kept.add t
+      if not listed:
+        for b in d["blocks"]:
+          if b["number"].getInt == Late: b["transactions"] = newJArray()
+      d["transactions"] = kept
+      d["counts"]["transactions"] = %kept.len
+      writeFile(f, pretty(d, 1))
+    proc over(base, snap, gen, dest: string) =
+      copyDir(base, dest)
+      let fresh = dest & "-new"
+      discard ingestSnapshot(IngestConfig(outDir: fresh, snapshotDir: snap, generation: gen))
+      for f in walkDirRec(fresh, relative = true):
+        createDir((dest / f).parentDir)
+        copyFile(fresh / f, dest / f)
+    over(work / "A", dir / "sW", "gW", dir / "W")
+    over(dir / "W", dir / "sL", "gL", dir / "L")
+    let page = "/" & Chain & "/tx/" & late.toLowerAscii
+
+    test "the fixture: the block is the same one, and it was final before the row came back":
+      check late.len > 0
+      check blockRefsOf(dir / "W", Chain)[Late] == blockRefsOf(dir / "L", Chain)[Late]
+      check pointer(dir / "W", Chain)["finalized"]["height"].getInt >= Late
+
+    test "when it goes, its page is written again":
+      let g = gate(work / "A", dir / "W", Chain, "gA")
+      if g.missing.len > 0: checkpoint "missing: " & g.missing.join(", ")
+      check g.missing.len == 0
+      check g.phantom == (if listed: newSeq[string]() else: @[page, page & "/debug"].sorted)
+      check (page in g.changed) == listed
+
+    test "when it comes back, its page, its block and its list page are written again":
+      let g = gate(dir / "W", dir / "L", Chain, "gW")
+      if g.missing.len > 0: checkpoint "missing: " & g.missing.join(", ")
+      check g.missing.len == 0 and g.phantom.len == 0
+      check page in (if listed: g.changed else: g.added)
+
+    test "CONTROL: without the comparison its page is missed":
+      check page in gate(dir / "W", dir / "L", Chain).missing
+
 # ── fixture 2: the demo chain, generation 1 → 2 ─────────────────────────────
 
 let trace = repo / "fixtures" / "trace" / "noir_space_ship"

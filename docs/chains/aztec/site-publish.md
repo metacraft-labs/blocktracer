@@ -96,6 +96,9 @@ aws s3 sync "s3://$INGEST_BUCKET/captures/$CHAIN/" "$MIRROR/captures/$CHAIN/" \
 #    site.fromBlock, joined with the sealed history snapshots (§9) and every sealed
 #    re-decided set, filtered by the terms gate (§3); containers come ONLY from the
 #    mirror. An unchanged delta ends the tick here (success, nothing published).
+#    A traced row whose container is not in the mirror holds back its block and all above
+#    it. The manifest's `pending` names the block and the containers, and the tick puts
+#    them in its report (`held`), its log and its gauges on every outcome.
 node site-publish.mjs delta --snapshot "$SNAP" --mirror "$MIRROR" --instance "$CHAIN" \
     --slug "$SLUG" --from-block "$FROM_BLOCK" --history <each history snapshot> \
     --redecided <each re-decided set> --base "$STATE/last-manifest.json" --out "$WORK/delta" \
