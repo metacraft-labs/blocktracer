@@ -578,7 +578,10 @@ check-chain-compat-selftest:
 # They are kept out of `chain-selftest` because that recipe's membership and
 # counts are mirrored in the CI workflow. CI runs this recipe as its own step in
 # the `contract` job instead.
-publish-safety-selftest:
+# `prepare-recordings` first, as its sibling recipes that read the generated recordings do:
+# synthetic-sidecar-production-selftest ingests client/fixtures/chain/aztec, whose
+# containers are generated, so a clean checkout needs them made before this runs.
+publish-safety-selftest: prepare-recordings
     node tools/chain/release-rederive-selftest.mjs
     node tools/chain/frozen-bundles-selftest.mjs
     node tools/chain/follow-to-tip-raced-selftest.mjs

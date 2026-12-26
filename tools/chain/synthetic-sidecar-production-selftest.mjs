@@ -20,19 +20,53 @@
 //  * a mutant whose production build honours the mark (`synthetic: true` read without
 //    the test switch) puts the class ids in the output for the `true` arm: red.
 //
-// Needs the dev shell (`nim`). Run: `just publish-safety-selftest`. Offline.
+// Needs the dev shell (`nim`) and the capture's generated containers. Run:
+// `just publish-safety-selftest`, which prepares them first; a direct `node` run on a clean
+// checkout needs `just prepare-recordings` before it, and refuses by name without. Offline.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..', '..');
-const WORK = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'synthetic-sidecar-'));
 const CAPTURE = join(REPO, 'client', 'fixtures', 'chain', 'aztec');
+
+// ── The capture's containers are generated, not tracked ─────────────────────────
+// Its `ct/*.ct` files are outputs of `tools/fixtures/prepare-recordings.mjs` (listed in
+// tools/fixtures/recordings.json), so a clean checkout has none. Every arm copies the
+// capture and the ingest opens them, so without them each arm would die on an `open`
+// that says nothing of the cause. Refuse first, naming every missing file and the
+// command that makes them. This is a failure, never a skip: a suite that skipped here
+// would let a gate pass with the production build never run. It runs before WORK is
+// made, so a refusal leaves nothing behind.
+{
+  const refuse = (lines) => {
+    for (const l of lines) console.error(l);
+    process.exit(1);
+  };
+  const containers = JSON.parse(readFileSync(join(CAPTURE, 'snapshot.json'), 'utf8'))
+    .transactions.map((t) => t.container).filter(Boolean);
+  if (containers.length === 0) refuse([`${relative(REPO, CAPTURE)}/snapshot.json names no container: nothing to ingest`]);
+  // A container is a path inside the capture; one that leads out of it is a broken snapshot.
+  const outside = containers.filter((c) => {
+    const r = relative(CAPTURE, join(CAPTURE, c));
+    return r === '' || r.startsWith('..') || isAbsolute(r);
+  });
+  if (outside.length) refuse(outside.map((c) => `${relative(REPO, CAPTURE)}/snapshot.json: container ${c} is not inside the capture`));
+  // A regular file (statSync follows a link, so a dangling one counts as missing).
+  const isFile = (p) => { try { return statSync(p).isFile(); } catch { return false; } };
+  const missing = containers.filter((c) => !isFile(join(CAPTURE, c)));
+  if (missing.length) {
+    refuse([...missing.map((c) => `generated recordings missing: ${relative(REPO, join(CAPTURE, c))}`),
+      'run `just prepare-recordings` first (`just publish-safety-selftest` does); this suite never skips']);
+  }
+}
+
+const WORK = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'synthetic-sidecar-'));
 const ENTRY = 'src/blocktracer_chain_ingest.nim';
 const DEFINE = 'btSyntheticSidecars';
 let n = 0;
