@@ -155,11 +155,16 @@ test('L2 — the terms gate is an allow-list: a body source that is not cleared 
 
 test('L2 — a trace that has not reached the archive holds back its block and above');
 {
+  // Two of block 12, not in hash order and one of them listed twice, and one of block 13.
+  const [LATE_2, LATE_3] = ['0', 'f'].map((c) => `0x${c.repeat(64)}`);
+  const late = (n, h) => traced(n, h, { bodySource: 'store' });
   const f = { ...follower, transactions: [...follower.transactions,
-    traced(12, LATE, { bodySource: 'store' })] };
+    late(12, LATE), late(12, LATE_2), late(12, LATE), late(13, LATE_3)] };
   const d = computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet' });
-  ck('the head stops below the pending block', d.manifest.head === 11
-     && d.manifest.pending?.fromBlock === 12);
+  ck('the head stops below the pending block, and the manifest names the containers it waits for',
+     d.manifest.head === 11 && d.manifest.pending?.fromBlock === 12
+     && d.manifest.pending?.transactions?.join() === [LATE_2, LATE].join()
+     && d.manifest.pending?.missing === 3);
   ck('…and no row at or above it is in the snapshot',
      d.snapshot.transactions.every((t) => t.blockNumber <= 11));
 }

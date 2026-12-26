@@ -318,6 +318,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   const rows = [];
   const copies = [];
   let firstPending = Infinity;
+  const noContainer = new Map(); // txHash -> its lowest block: a follower can repeat a row
   // THE TERMS GATE (§4.8, §8.2): a row whose body came from a source that is not cleared is
   // withheld, whatever its outcome, before anything derived from the body is published.
   const withheld = [];
@@ -371,7 +372,10 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     if (w) { rows.push(w); continue; }
     if (TRACED_OUTCOMES.includes(t0.outcome)) {
       const ct = join(capDir, `${t0.txHash}.ct`);
-      if (!existsSync(ct)) { firstPending = Math.min(firstPending, t0.blockNumber); }
+      if (!existsSync(ct)) {
+        firstPending = Math.min(firstPending, t0.blockNumber);
+        noContainer.set(t0.txHash, Math.min(t0.blockNumber, noContainer.get(t0.txHash) ?? Infinity));
+      }
       const t = { ...t0, container: `ct/${t0.txHash}.ct`, containerBytes: existsSync(ct)
         ? statSync(ct).size : t0.containerBytes };
       copies.push([ct, t.container]);
@@ -467,7 +471,12 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     // Rows published as waiting for re-decision: answered by a later `--redecided` set.
     awaitingRedecision: awaiting.filter((h) => keptHashes.has(h)).length,
     pending: firstPending === Infinity ? null
-      : { fromBlock: firstPending, note: 'a trace has not reached the archive' },
+      : { fromBlock: firstPending,
+        // The transactions of that block without a container, and how many lack one in all,
+        // that block and every one above it together.
+        transactions: [...noContainer].filter(([, b]) => b === firstPending).map(([h]) => h).sort(),
+        missing: noContainer.size,
+        note: 'a trace has not reached the archive' },
     changed: head !== baseHead,
   };
   return { snapshot, copies: keptCopies, manifest };
