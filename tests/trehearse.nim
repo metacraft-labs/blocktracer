@@ -66,8 +66,15 @@ proc buildTree(dir, chain: string, gens: seq[string],
   # entry pages
   w(dir, chain & "/tx/0xaa/index.html", "<!doctype html>tx page")
   w(dir, chain & "/block/0xbb/index.html", "<!doctype html>block page")
-  # input-addressed trace container + its manifest
-  let container = "CTFS\x00container-bytes-for-" & chain
+  # input-addressed trace container + its manifest. The key is derived from the
+  # trace's inputs, so every producer tree that carries this key carries THESE
+  # bytes, whichever chain the tree is for. Two trees that disagree on it are a
+  # determinism incident, and the publisher refuses to publish either over the
+  # other (Trace-Artifacts §2.8a). An earlier fixture put the chain's name in the
+  # bytes, and the drill's whole-site publish (B2), which takes the shared
+  # objects from the second tree, was refused over the first tree's container.
+  # That was the fixture being wrong and the refusal being right.
+  let container = "CTFS\x00container-bytes-for-ccddeeff"
   w(dir, "t/aa/bb/ccddeeff/trace.ct", container)
   w(dir, "t/aa/bb/ccddeeff/manifest.json",
     $(%*{"traceArtifactId": "ccddeeff",
@@ -279,8 +286,28 @@ suite "a healthy corpus meets every cell and produces no finding":
 
   test "full mode: 100% of the contract, zero findings":
     let r = runOver(@[dir / "a", dir / "b"], "healthy-full", rmFull)
-    check r.findings.len == 0
+    # Compared as a list, so a failure names the findings and not only their count.
+    check r.findingIdsOf() == newSeq[string]()
     check r.ledger.unmet().len == 0
+    # The two trees' registries name both chains, so publishing the second tree
+    # over the first is ACCEPTED (B1), and so is the whole-site tree (B2). A B1
+    # refused for any other reason would meet the `refuses` cell without
+    # exercising the registry guard at all.
+    check "publish accepted" in r.ledger.cells[cellId(dimInvariant,
+      "global-pointer-no-chain-loss/refuses")].witness
+    check "accepted" in r.ledger.cells[cellId(dimInvariant,
+      "global-pointer-no-chain-loss/accepts")].witness
+
+  test "A4: a tampered input-addressed object is REFUSED, and the drill reports it":
+    # The drill republishes a tree whose trace container differs from the stored
+    # copy. The publisher refuses that run (Trace-Artifacts §2.8a: never a write);
+    # the scenario must run, see the refusal, and leave no finding.
+    let r = runOver(@[dir / "a", dir / "b"], "a4-refused", rmFull)
+    check "A4 determinism incident" in r.scenariosRun
+    check "scenario/A4" notin r.findingIdsOf()
+    let cell = r.ledger.cells[cellId(dimBranch, "content-hash/differs")]
+    check cell.hits > 0
+    check "refused" in cell.witness
 
   test "partial mode meets THE SAME cells, on a fraction of the objects":
     # This is the tool's whole claim. It is checked as a set equality between
@@ -295,7 +322,7 @@ suite "a healthy corpus meets every cell and produces no finding":
       if c.hits > 0: partMet.add id
     fullMet.sort(); partMet.sort()
     check partMet == fullMet
-    check part.findings.len == 0
+    check part.findingIdsOf() == newSeq[string]()
     check part.objectsSelected < part.objectsConsidered
 
   test "no derivation was needed — the corpus supplied the shapes itself":
@@ -303,7 +330,7 @@ suite "a healthy corpus meets every cell and produces no finding":
                     derive = false)
     check r.derivations.len == 0
     check r.ledger.unmet().len == 0
-    check r.findings.len == 0
+    check r.findingIdsOf() == newSeq[string]()
 
 # ═══ the broken corpora: each must be REFUSED, by name ═════════════════════
 

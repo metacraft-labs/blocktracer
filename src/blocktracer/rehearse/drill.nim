@@ -386,18 +386,37 @@ proc runDrill*(treeDirs: seq[string], opts: DrillOptions): DrillReport =
     result.scenariosRun.add "A4 determinism incident"
     let original = t0.readKey(ctKey)
     let (storedBefore, _) = storeA.get(ctKey)
-    t0.writeKey(ctKey, original & "\x00rehearsal-tamper")
-    let a4 = publishTree(storeA, t0.dir, optsA)
-    var incidents: seq[string] = @[]
-    for r in a4: incidents.add r.determinismIncidents
+    # The publisher REFUSES a run whose tree holds a `/t/**` object the origin already
+    # holds with different bytes: it raises `PublishError` before anything is
+    # published or switched, naming the key as a determinism incident. That refusal is
+    # the report §2.8a asks for, so the scenario passes only on it. A publish that
+    # goes through, or a refusal for any other reason, fails the scenario. The
+    # tampered key is restored whatever happens, so the later scenarios see the tree
+    # as it was.
+    var refusal = ""
+    var published = false
+    try:
+      t0.writeKey(ctKey, original & "\x00rehearsal-tamper")
+      try:
+        discard publishTree(storeA, t0.dir, optsA)
+        published = true
+      except PublishError as e:
+        refusal = e.msg
+    finally:
+      t0.writeKey(ctKey, original)
     result.ledger.record(dimBranch, "content-hash/differs",
-      "A4: " & ctKey & " → " & $incidents.len & " incident(s)")
-    if ctKey notin incidents:
-      result.fail("scenario/A4", "a differing input-addressed object was not reported",
-        ctKey & " was republished with different bytes at the same key and no " &
-        "determinism incident was raised. Trace-Artifacts §2.8a: an " &
+      "A4: " & ctKey & " → " & (if published: "PUBLISHED" else: "refused"))
+    if published:
+      result.fail("scenario/A4", "a differing input-addressed object was published, not refused",
+        ctKey & " was republished with different bytes at the same key and the " &
+        "publisher did not refuse the run. Trace-Artifacts §2.8a: an " &
         "input-addressed object whose bytes moved under a fixed input is a " &
-        "non-deterministic producer.")
+        "non-deterministic producer, and it is never written.")
+    elif ctKey notin refusal or "determinism incident" notin refusal:
+      result.fail("scenario/A4", "the tampered publish was refused for another reason",
+        "The publish of a tree whose " & ctKey & " differs from the stored copy " &
+        "was refused, but the refusal does not name that key as a determinism " &
+        "incident: " & refusal)
     let (storedAfter, okAfter) = storeA.get(ctKey)
     if not okAfter or storedAfter != storedBefore:
       result.fail("scenario/A4", "a differing input-addressed object was OVERWRITTEN",
@@ -405,7 +424,6 @@ proc runDrill*(treeDirs: seq[string], opts: DrillOptions): DrillReport =
         "publish. Silently superseding a `/t/**` container is the one thing " &
         "§2.8a exists to prevent — the stored container is the one a manifest's " &
         "`container.hash` was computed over.")
-    t0.writeKey(ctKey, original)
 
   # A5 — `--refresh`, both sides.
   let blockKey = firstKeyOfClass(t0, ocContent, c0)
