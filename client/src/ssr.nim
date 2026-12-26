@@ -985,6 +985,42 @@ type RenderDelta* = object
   chain*: string
   prevHead*: int
   prevFinalized*: int
+  prevGeneration*: string
+    ## The generation of that publication, "" when it is not known. Its height map says
+    ## which blocks were replaced since (`replacedBlocks`); without it, a block replaced
+    ## below the previous head is not seen.
+
+proc replacedBlocks(info: ChainInfo, prevGeneration: string):
+    seq[tuple[height: int, before, now: string]] =
+  ## The heights that name another block than they did in `prevGeneration`. An epoch's
+  ## shard that both roots list is the same object, so only the others are read.
+  ## Heights above the new head are not compared, so a caller refuses a lower head.
+  ## A height replaced twice: the page of the first block goes on naming the second.
+  if prevGeneration.len == 0 or prevGeneration == info.generation: return
+  let rootPath = generationRootPath(info.slug, prevGeneration)
+  let res = info.store.getJson(rootPath)
+  if not res.found or res.error.len > 0:
+    raise newException(DataPlaneError, "the previous generation's root cannot be read: " &
+      rootPath & ". Without it nobody knows which blocks were replaced")
+  let before =
+    try: decodeGenerationRoot(res.node).heightPaths
+    except ValueError as e:       # a decoder's refusal is one too
+      raise newException(DataPlaneError, "the previous generation's root does not read: " &
+        rootPath & ": " & e.msg)
+  proc heights(paths, other: seq[string]): Table[string, string] =
+    for p in paths:
+      if p in other: continue
+      let shard = info.store.getJson(p)
+      if not shard.found or shard.error.len > 0 or shard.node{"heights"}.isNil or
+         shard.node{"heights"}.kind != JObject:
+        raise newException(DataPlaneError, "a height map cannot be read: " & p)
+      for h, hash in shard.node["heights"]:
+        if h.len notin 1 .. 18 or not h.allCharsInSet(Digits):
+          raise newException(DataPlaneError, "a height map names no height: " & p)
+        result[h] = hash.getStr
+  let now = heights(info.session.root.heightPaths, before)
+  for h, hash in heights(before, info.session.root.heightPaths):
+    if h in now and now[h] != hash: result.add (parseInt(h), hash, now[h])
 
 func segmentEnd(id: string): int =
   ## The last block of a segment id, `from-to`; -1 when it does not read as one.
@@ -1028,6 +1064,36 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
        (b.height > d.prevFinalized and b.height <= info.finalizedHeight):
       # New, the previous head (it gains a child), or newly finalized.
       touchBlock(b.height, b.hash)
+  if d.prevGeneration.len > 0 and info.headHeight < d.prevHead:
+    # The blocks above it would keep pages that call them canonical, and no later
+    # publish would compare them again. What is published stays until the tip is back.
+    raise newException(DataPlaneError, "the new head " & $info.headHeight &
+      " is below the published one, " & $d.prevHead)
+  # A block that took another's place, at any height: its pages, the block below it (its
+  # child is another one now), and the page of the block it replaced with that block's
+  # transactions, which say that it is no longer on the chain (§14).
+  let replaced = replacedBlocks(info, d.prevGeneration)
+  if replaced.len > 0:
+    var byHeight: Table[int, string]
+    for b in refs: byHeight[b.height] = b.hash
+    for x in replaced:
+      touchBlock(x.height, x.now)
+      if x.height - 1 in byHeight: touchBlock(x.height - 1, byHeight[x.height - 1])
+      let oldPage = "/" & chain & "/block/" & identifierKeyForm(enc, KindBlock, x.before)
+      if not hasBlock(r, info, x.before):
+        raise newException(DataPlaneError, oldPage & ": the block was replaced, and its object is missing")
+      add oldPage
+      let gone = readBlockDetail(r, info, x.before).transactions
+      # A list page that held them changes also when the new block holds none.
+      if gone.len > 0 and gridTop(x.height, BlockPageSize) != headCell:
+        txCells.incl gridTop(x.height, BlockPageSize)
+      for tx in gone:
+        let t = identifierKeyForm(enc, KindTransaction, tx)
+        if not hasTx(r, info, tx):
+          raise newException(DataPlaneError, "/" & chain & "/tx/" & t &
+            ": its block was replaced, and its facts are missing")
+        add "/" & chain & "/tx/" & t
+        add "/" & chain & "/tx/" & t & "/debug"
   # The previous head's cell becomes a sealed page once the head leaves it, even
   # if no block in it changed.
   let prevCell = gridTop(d.prevHead, BlockPageSize)

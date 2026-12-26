@@ -110,8 +110,8 @@ blocktracer-chain-ingest --snapshot "$WORK/delta/snap" --out "$WORK/tree" \
 #    base mirror, then the new tree, the store's chain registry and the other chains'
 #    pointers. The pack goes to its own new directory, $WORK/pack (static-export
 #    refuses an --out that is not empty).
-jq -n --arg c "$SLUG" --argjson h "$PREV_HEAD" --argjson f "$PREV_FIN" \
-    '{chain: $c, prevHead: $h, prevFinalized: $f}' > "$WORK/pack-manifest.json"
+jq -n --arg c "$SLUG" --argjson h "$PREV_HEAD" --argjson f "$PREV_FIN" --arg g "$BASEGEN" \
+    '{chain: $c, prevHead: $h, prevFinalized: $f, prevGeneration: $g}' > "$WORK/pack-manifest.json"
 static-export --routes-affected-by "$WORK/pack-manifest.json" --data "$WORK/view" \
     --out "$WORK/pack" [--hash-meta "$WORK/idx-meta.json"]
 # 5. independent terms audit over the TREE, before any write; exit 65 refuses (§3),
@@ -488,6 +488,7 @@ and ΔF (blocks newly finalized) can change:
 |---|---|---|---|
 | `/<slug>/block/<h>`, `/<slug>/tx/<t>`, `/<slug>/tx/<t>/debug` for h ∈ ΔB, t ∈ ΔT | new | — | rendered once |
 | **every** `/<slug>/block/<h>` | **every publish**: the page prints `"Height X of <head>"` and the generation token (`blockview.nim:40-80`) | O(chain) | **P1:** drop head and generation from the page. The page then changes only on finality (ΔF) and on gaining its child link (the previous head only) |
+| the pages of a block that replaced another at its height, of the block below it, and of the replaced block; their transactions; the list pages they fall in | the block at that height, found by comparing the height maps of the previous and the new generation | — | O(replaced blocks); none in most publishes. A new head below the published one is refused |
 | `/<slug>/tx/<t>` for t in a ΔF block | its finality badge | — | ΔF's transactions |
 | `/<slug>/blocks/from/H`, `/<slug>/txs/from/H` | **the whole cursor chain re-anchors** unless the head moves by a multiple of 25: page 1 is head…head-24, so its `nextFrom` moves with the head (`reader.nim:785-806`) | O(chain/25) | **P2: aligned cursors.** Page 1 is head…the next multiple of 25, and every `from/H` page has H ≡ 24 (mod 25), so its content is fixed. Per publish: page 1 plus at most ⌈ΔB/25⌉ newly sealed pages |
 | `/<slug>`, `/<slug>/blocks`, `/<slug>/txs`, `/`, `/chains`, `/about` | head, counts, reach and summary figures | 6 pages | 6 pages, **and** `/`, `/chains` need the *other* chains' summaries (§8.3) |

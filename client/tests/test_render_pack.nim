@@ -40,16 +40,22 @@ proc renderAll(tree: string): Table[string, string] =
 proc pointer(tree, chain: string): JsonNode =
   parseJson(readFile(tree / "d" / chain / "current.json"))
 
+proc blockRefsOf(tree, chain: string): Table[int, string] =
+  let r = newDataRoot(tree)
+  let info = chainInfo(r, chain)
+  for h in blockHashes(r, info): result[readBlockDetail(r, info, h).height] = h
+
 type GateResult = object
   changed, added, removed, missing, phantom: seq[string]
   affected: int
 
-proc gate(a, b, chain: string): GateResult =
+proc gate(a, b, chain: string, prevGeneration = ""): GateResult =
   let ra = renderAll(a)
   let rb = renderAll(b)
   let p = pointer(a, chain)
   let aff = routesAffectedBy(newDataRoot(b), RenderDelta(chain: chain,
-    prevHead: p["head"]["height"].getInt, prevFinalized: p["finalized"]["height"].getInt))
+    prevHead: p["head"]["height"].getInt, prevFinalized: p["finalized"]["height"].getInt,
+    prevGeneration: prevGeneration))
   let affSet = toHashSet(aff)
   result.affected = aff.len
   for k, v in rb:
@@ -129,6 +135,106 @@ suite "the dependency set is proven over a real capture (new blocks, txs, finali
     let routesB = staticRoutes(newDataRoot(work / "B")).len
     checkpoint "affected " & $g.affected & " of " & $routesB
     check g.affected * 3 < routesB
+
+suite "the dependency set is proven over a chain that replaced its last ten blocks":
+  # The same capture, with every block from `Fork` up replaced by one with the same
+  # transactions, and two more on top. `Fork` lies above the finalized block and below the
+  # previous head. The tree is what a publisher holds: the previous one with the new over it.
+  const Chain = "aztec-mainnet"
+  const Fork = 79_870     # these two hold one transaction each
+  const Moved = 79_872
+  const MovedTo = 79_875  # in the next list page: nothing new falls in theirs
+  var dropped, moved: string
+  proc other(id: string): string = id[0 ..< ^4] & (if id.endsWith("beef"): "f00d" else: "beef")
+  writeCut(work / "sR", 79_882, 30)
+  block:
+    let f = work / "sR" / "snapshot.json"
+    var d = parseJson(readFile(f))
+    var renamed: Table[string, string]
+    for b in d["blocks"]:
+      if b["number"].getInt < Fork: continue
+      for k in ["hash", "archiveRoot"]: renamed[b[k].getStr] = other(b[k].getStr)
+    var s = pretty(d, 1)
+    for was, now in renamed: s = s.replace(was, now)
+    d = parseJson(s)
+    # And two transactions fare otherwise: one is on the chain no longer, and one is
+    # in a later block.
+    proc blockAt(n: int): JsonNode =
+      for b in d["blocks"]:
+        if b["number"].getInt == n: return b
+    var kept = newJArray()
+    for t in d["transactions"]:
+      if t["blockNumber"].getInt == Fork: dropped = t["txHash"].getStr
+      else:
+        if t["blockNumber"].getInt == Moved:
+          t["blockNumber"] = %(MovedTo)
+          moved = t["txHash"].getStr
+        kept.add t
+    doAssert blockAt(MovedTo)["transactions"].len == 0
+    blockAt(MovedTo)["transactions"] = blockAt(Moved)["transactions"]
+    for n in [Fork, Moved]: blockAt(n)["transactions"] = newJArray()
+    d["transactions"] = kept
+    d["counts"]["transactions"] = %kept.len
+    writeFile(f, pretty(d, 1))
+  copyDir(work / "A", work / "R")
+  discard ingestSnapshot(IngestConfig(outDir: work / "Rnew", snapshotDir: work / "sR", generation: "gR"))
+  for f in walkDirRec(work / "Rnew", relative = true):
+    createDir((work / "R" / f).parentDir)
+    copyFile(work / "Rnew" / f, work / "R" / f)
+  let blocksOfA = blockRefsOf(work / "A", Chain)
+  let blocksOfR = blockRefsOf(work / "R", Chain)
+  let g = gate(work / "A", work / "R", Chain, "gA")
+
+  test "the fixture replaced exactly the blocks from the fork up":
+    for h, hash in blocksOfA: check (blocksOfR[h] != hash) == (h >= Fork)
+    check pointer(work / "A", Chain)["finalized"]["height"].getInt < Fork
+
+  test "every changed or new route is in routesAffectedBy":
+    if g.missing.len > 0: checkpoint "missing: " & g.missing[0 ..< min(10, g.missing.len)].join(", ")
+    check g.missing.len == 0
+
+  test "beside them it holds only the pages of the replaced blocks, which say so":
+    var before = initHashSet[string]()
+    for h, hash in blocksOfA:
+      if h >= Fork: before.incl "/" & Chain & "/block/" & hash.toLowerAscii
+    let gone = "/" & Chain & "/tx/" & dropped.toLowerAscii
+    check g.phantom.toHashSet == before + [gone, gone & "/debug"].toHashSet
+    let r = newDataRoot(work / "R")
+    for route in before:
+      let (st, body, _) = renderRoute(r, route)
+      check st == 200
+      check "cdReorganisedAway" in body
+
+  test "the page of a transaction that is gone changed, and one that moved names its new block":
+    let a = newDataRoot(work / "A")
+    let r = newDataRoot(work / "R")
+    let gone = "/" & Chain & "/tx/" & dropped.toLowerAscii
+    let (st, body, _) = renderRoute(r, gone)
+    proc canonicalRow(html: string): string =
+      let i = html.find("<dt>Canonical</dt>")
+      if i >= 0: result = html[i ..< html.find("</dd>", i)]
+    check st == 200
+    check "Yes" in canonicalRow(renderRoute(a, gone).body)
+    check "No" in canonicalRow(body) and "Yes" notin canonicalRow(body)
+    let at = renderRoute(r, "/" & Chain & "/tx/" & moved.toLowerAscii).body
+    check ("/block/" & blocksOfR[MovedTo]) in at
+    check ("/block/" & blocksOfA[Moved]) notin at
+    # The list page that held both changed too, though its new blocks hold neither.
+    check ("/" & Chain & "/txs/from/79874") in g.changed
+
+  test "a head below the published one is refused":
+    expect DataPlaneError:
+      discard routesAffectedBy(newDataRoot(work / "A"),
+        RenderDelta(chain: Chain, prevHead: 79_881, prevFinalized: 79_851, prevGeneration: "gA"))
+
+  test "CONTROL: without the previous generation the replaced blocks below the head are missed":
+    let blind = gate(work / "A", work / "R", Chain)
+    check blind.missing.len > 0
+
+  test "a previous generation the tree does not hold is refused, not taken for nothing replaced":
+    expect DataPlaneError:
+      discard routesAffectedBy(newDataRoot(work / "R"),
+        RenderDelta(chain: Chain, prevHead: 79_879, prevFinalized: 79_849, prevGeneration: "gone"))
 
 # ── fixture 2: the demo chain, generation 1 → 2 ─────────────────────────────
 
@@ -295,6 +401,19 @@ suite "the pack CLI: S2 delta shards make a tick's hashes findable before a rele
     check ("static-export: REFUSED --out " & busy) in o
     check readFile(busy / "keep.txt") == "kept"
     check not dirExists(busy / "_pack")
+
+  test "a pack whose head is below the published one exits 3, says so, and writes nothing":
+    let kept = readFile(work / "m.json")
+    var lower = parseJson(kept)
+    lower["prevHead"] = %99_999_999
+    lower["prevGeneration"] = %"gA"
+    writeFile(work / "m.json", $lower)
+    let dest = work / "pack-lower"
+    let (o, c) = packOut(dest)
+    writeFile(work / "m.json", kept)
+    check c == 3
+    check "static-export: REFUSED pack: the new head" in o
+    check not dirExists(dest)
 
   test "a STOPPED pack (a refusal mid-pack) leaves <out> untouched, and its partial as designed":
     # A refusal mid-pack, without a test hook: a copy of the data whose trace selection

@@ -872,7 +872,8 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   ## (Publishing-And-Caching §2.5).
   let m = parseJson(readFile(manifestPath))
   let delta = RenderDelta(chain: m["chain"].getStr,
-    prevHead: m{"prevHead"}.getInt(-1), prevFinalized: m{"prevFinalized"}.getInt(-1))
+    prevHead: m{"prevHead"}.getInt(-1), prevFinalized: m{"prevFinalized"}.getInt(-1),
+    prevGeneration: m{"prevGeneration"}.getStr)          # "" for a chain's first pack
   # Rendered into a SIBLING directory and moved into place only when the pack is
   # complete, so a pack that stops (a refused page exits 3) leaves `outDir` exactly as
   # it was: never a partial or a stale page beside the new ones. A partial directory
@@ -905,7 +906,11 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   var rendered = 0
   var pages: seq[string]       # every page this pack rendered: the publisher
                                # overwrites the ones the store already holds
-  let routes = routesAffectedBy(root, delta)
+  let routes =
+    try: routesAffectedBy(root, delta)
+    except DataPlaneError:
+      stderr.writeLine "static-export: REFUSED pack: " & getCurrentExceptionMsg().replace('\n', ' ')
+      quit 3
   var islandWriter = newIslandWriter(root)
   for route in routes:
     let (status, body, _) = renderRoute(root, route)
