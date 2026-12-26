@@ -320,6 +320,10 @@ whole generation from one object. This is the most defensible reading of a genui
 silent point; if the real pipeline (M7) needs different names, that is an additive
 contract change under the Publishing-And-Caching §6.1 rule, not a re-interpretation.
 
+**The version's form.** A chain starts at `1`. Each later version is `<n>-<12 hex>`: one more
+than the last, and a digest of the records it was made with. A reader treats it as an opaque
+path segment. Records of new transactions join the current version; none in it is rewritten.
+
 ## `/idx/**` and entry-page decisions (M5c completion, 2026-08-27)
 
 M5c was accepted `in-progress` precisely because the `/idx/**` search indices and the

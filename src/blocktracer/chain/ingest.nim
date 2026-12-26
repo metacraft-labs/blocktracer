@@ -92,7 +92,7 @@
 ## actually had. Both are answers about source that nobody measured, so neither
 ## is published.
 
-import std/[json, os, algorithm, strutils, tables, times]
+import std/[json, os, algorithm, sha1, strutils, tables, times]
 import ../contract/[model, ids, version, identifier_encoding, chain_profile]
 import ../publish/encoding
 import ./refusal_reasons
@@ -394,12 +394,14 @@ const
   #
   # THESE TWO ARE NOT CHAIN FACTS, which is why they stay. `profileName` is the
   # recording PROFILE this build asks for — a property of how we record, not of
-  # what we record — and `tsv` is the version of our own TraceSelection overlay
+  # what we record — and the last is the version of our own TraceSelection overlay
   # layer (§2.3b), which is this tree's publication format and not a chain's.
   # Neither names a chain, a VM, a fee token or a language, and neither would be
   # different for a second chain ingested by this same build.
   profileName = "default"
-  tsv = "1"
+  # `firstTraceSelection` is where a chain starts; a delta moves it on when a record that
+  # was published changes (`nextTraceSelection`).
+  firstTraceSelection = "1"
 
 type
   TxClassRecords = object
@@ -487,6 +489,29 @@ proc baseListing*(cfg: IngestConfig, chain: string): Table[string, string] =
     for p in maps{k}.getElems:
       let suf = genScopedSuffix(p.getStr)
       if suf.len > 0: result[suf] = p.getStr
+
+proc baseTraceSelection*(cfg: IngestConfig, chain: string): string =
+  ## Delta mode: the version of the trace records the base's generation of `chain` was
+  ## sealed against. The first version when there is no base, or none of this chain.
+  result = firstTraceSelection
+  if cfg.baseDir.len == 0: return
+  let cur = cfg.baseDir / "d" / chain / "current.json"
+  if fileExists(cur): result = parseJson(readFile(cur)){"traceSelectionVersion"}.getStr(result)
+
+proc nextTraceSelection*(version: string, records: openArray[tuple[tx, bytes: string]]): string =
+  ## The version after `version`: `<n+1>-<12 hex of the records>`. A version is immutable,
+  ## and an upload that stopped before its pointer moved leaves objects behind. Naming the
+  ## content keeps those from being taken for the next attempt's, whose records can differ.
+  var n = 0
+  try: n = parseInt(version.split('-')[0])
+  except ValueError:
+    raise newException(ValueError, "delta ingest: the base's trace-selection version '" &
+      version & "' has no number to move on from")
+  var st = newSha1State()
+  for r in records:
+    st.update(r.tx & "\0" & $r.bytes.len & "\0")
+    st.update(r.bytes)
+  $(n + 1) & "-" & ($SecureHash(st.finalize())).toLowerAscii[0 ..< 12]
 
 proc baseRenderLayer*(cfg: IngestConfig, chain: string): JsonNode =
   ## Delta mode: the `render` the base tree's current generation of `chain` declares
@@ -2330,6 +2355,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # Delta mode's view of what the base generation lists, and the per-epoch
   # transaction states the loop below collects (M1/M2; see `IngestConfig.baseDir`).
   let baseShards = cfg.baseListing(chain)
+  var traceRecords: seq[tuple[tx, bytes: string]]   # written at the end, under one version
+  var traceRecordAt: Table[string, int]
   # The render layer the root will declare, settled while the base is first read so a
   # delta asked to change it is refused before it writes (`IngestConfig.renderLayer`).
   let renderLayer = effectiveRenderLayer(cfg, chain)
@@ -4674,8 +4701,11 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       else:
         TraceSelection(chain: chain, tx: txHash, executions: etRows,
                        hasSingle: false)
-    cfg.writeJson(traceSelectionPath(chain, tsv, txHash, identifierEncoding),
-                  overlay.toJson)
+    let record = (tx: txHash, bytes: overlay.toJson.pretty & "\n")
+    if txHash in traceRecordAt: traceRecords[traceRecordAt[txHash]] = record  # the last row wins
+    else:
+      traceRecordAt[txHash] = traceRecords.len
+      traceRecords.add record
 
     for r in roles: participate(r.address, height, txHash)
     # THE TARGET PARTICIPATES TOO. The transactions table links `To / target` to
@@ -5219,6 +5249,21 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   if cfg.baseDir.len == 0 or baseStatesSourceDecision(cfg, chain):
     summaryNode["sourceDecision"] = %SourceDecisionRule
   cfg.writeJson(summaryRel, summaryNode)
+
+  # THE TRACE RECORDS. One is never rewritten: when any that was published changes, the
+  # whole layer moves on to a new version, once for all the changes of this run, and the
+  # root names it (Static-Site-Architecture §2.3b). A record that is only NEW joins the
+  # version there is. So the pages and the records change in the same publish. A version
+  # holds the records of the transactions that have a row: one without gets none.
+  var tsv = cfg.baseTraceSelection(chain)
+  if cfg.baseDir.len > 0:
+    for r in traceRecords:
+      let rel = traceSelectionPath(chain, tsv, r.tx, identifierEncoding)
+      if fileExists(cfg.baseDir / rel) and not cfg.sameInBase(rel, r.bytes):
+        tsv = nextTraceSelection(tsv, traceRecords)
+        break
+  for r in traceRecords:
+    cfg.writeBytes(traceSelectionPath(chain, tsv, r.tx, identifierEncoding), r.bytes)
 
   let root = GenerationRoot(contractVersion: ContractVersion, chain: chain,
     generation: gen, traceSelectionVersion: tsv, summaryPath: summaryRel,

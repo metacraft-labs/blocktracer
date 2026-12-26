@@ -293,6 +293,133 @@ for listed in [true, false]:
     test "CONTROL: without the comparison its page is missed":
       check page in gate(dir / "W", dir / "L", Chain).missing
 
+suite "a row decided again in the same block":
+  # Below the finalized block and off the head's list page: nothing else brings its pages.
+  const Chain = "aztec-mainnet"
+  const At = 79_863
+  const Also = 79_870          # a second one, in the same publish
+  let dir = work / "retrace"
+  createDir dir
+  var tx: string
+  writeCut(dir / "sR", 79_880, 30)
+  block:
+    let f = dir / "sR" / "snapshot.json"
+    var d = parseJson(readFile(f))
+    for t in d["transactions"]:
+      if t["blockNumber"].getInt in [At, Also]:
+        if t["blockNumber"].getInt == At: tx = t["txHash"].getStr.toLowerAscii
+        t["reason"] = %"Decided again: this sentence is new."
+        t["refusalReason"] = %"not-attempted"     # what a block's and a list's row show
+    writeFile(f, pretty(d, 1))
+  copyDir(work / "A", dir / "R")
+  discard ingestSnapshot(IngestConfig(outDir: dir / "R-new", snapshotDir: dir / "sR",
+    generation: "gR", baseDir: work / "A"))
+  for f in walkDirRec(dir / "R-new", relative = true):
+    createDir((dir / "R" / f).parentDir)
+    copyFile(dir / "R-new" / f, dir / "R" / f)
+  proc records(tree, version: string): Table[string, string] =
+    for f in walkDirRec(tree / "d" / Chain / "ts" / version, relative = true):
+      result[f] = readFile(tree / "d" / Chain / "ts" / version / f)
+  let first = records(work / "A", "1")
+  let version = pointer(dir / "R", Chain)["traceSelectionVersion"].getStr
+  let page = "/" & Chain & "/tx/" & tx
+  let blockPage = "/" & Chain & "/block/" & blockRefsOf(work / "A", Chain)[At].toLowerAscii
+  let listPage = txsFromUrl(Chain, gridTop(At, BlockPageSize))
+
+  test "two changed records move the layer on once, and the version before stays as it was":
+    check tx.len > 0
+    check version.startsWith("2-") and version.len == 14
+    check parseJson(readFile(dir / "R" / "d" / Chain / "g" / "gR" / "root.json"))[
+      "traceSelectionVersion"].getStr == version
+    check toSeq(walkDir(dir / "R" / "d" / Chain / "ts")).len == 2
+    check records(dir / "R", "1") == first
+    let now = records(dir / "R", version)
+    check now.len == first.len
+    var changed = 0
+    for f, bytes in first:
+      if now.getOrDefault(f) != bytes: inc changed
+    check changed == 2
+
+  test "nothing moves on when no published record changes, also with new transactions":
+    discard ingestSnapshot(IngestConfig(outDir: dir / "N", snapshotDir: work / "sB",
+      generation: "gN", baseDir: work / "A"))
+    check pointer(dir / "N", Chain)["traceSelectionVersion"].getStr == "1"
+    discard ingestSnapshot(IngestConfig(outDir: dir / "S", snapshotDir: dir / "sR",
+      generation: "gS", baseDir: dir / "R"))
+    check pointer(dir / "S", Chain)["traceSelectionVersion"].getStr == version
+    check not dirExists(dir / "S" / "d" / Chain / "ts")
+
+  test "the next version is numbered on, and other records give another name":
+    let a = nextTraceSelection("1", [(tx: "0x1", bytes: "a")])
+    check a != nextTraceSelection("1", [(tx: "0x1", bytes: "b")])
+    check a == nextTraceSelection("1", [(tx: "0x1", bytes: "a")])
+    check nextTraceSelection(a, [(tx: "0x1", bytes: "a")]).startsWith("3-")
+    expect ValueError: discard nextTraceSelection("x", [(tx: "0x1", bytes: "a")])
+
+  test "its pages are written again, and every page that changed is in the pack":
+    let g = gate(work / "A", dir / "R", Chain, "gA")
+    if g.missing.len > 0: checkpoint "missing: " & g.missing.join(", ")
+    check g.missing.len == 0 and g.phantom.len == 0
+    for p in [page, blockPage, listPage]:
+      checkpoint p
+      check p in g.changed
+
+  test "CONTROL: without the previous generation its page, its block's and the list page are missed":
+    let missing = gate(work / "A", dir / "R", Chain).missing
+    for p in [page, blockPage, listPage]:
+      checkpoint p
+      check p in missing
+
+  test "a listed transaction that lost its row before the layer moved on: its pages are written again":
+    # W has no row for it, and keeps its record; the next publish changes another one.
+    const Gone = 79_863
+    let base = dir / "W"
+    copyDir(work / "A", base)
+    proc ingestOver(snap, gen: string; edit: proc (d: JsonNode)) =
+      var d = parseJson(readFile(work / "sA" / "snapshot.json"))
+      edit(d)
+      d["counts"]["transactions"] = %d["transactions"].len
+      createDir dir / snap
+      writeFile(dir / snap / "snapshot.json", pretty(d, 1))
+      let fresh = dir / (snap & "-new")
+      discard ingestSnapshot(IngestConfig(outDir: fresh, snapshotDir: dir / snap,
+        generation: gen, baseDir: base))
+      for f in walkDirRec(fresh, relative = true):
+        createDir((base / f).parentDir)
+        copyFile(fresh / f, base / f)
+    var lost: string
+    proc drop(d: JsonNode) =
+      var kept = newJArray()
+      for t in d["transactions"]:
+        if t["blockNumber"].getInt == Gone: lost = t["txHash"].getStr.toLowerAscii
+        else: kept.add t
+      d["transactions"] = kept
+    ingestOver("sW", "gW", drop)
+    let before = dir / "W-before"
+    copyDir(base, before)
+    check pointer(before, Chain)["traceSelectionVersion"].getStr == "1"
+    ingestOver("sX", "gX", proc (d: JsonNode) =
+      drop(d)
+      for t in d["transactions"]:
+        if t["blockNumber"].getInt == Also: t["reason"] = %"Decided again: this sentence is new.")
+    check pointer(base, Chain)["traceSelectionVersion"].getStr.startsWith("2-")
+    let g = gate(before, base, Chain, "gW")
+    if g.missing.len > 0: checkpoint "missing: " & g.missing.join(", ")
+    check g.missing.len == 0
+    let aff = routesAffectedBy(newDataRoot(base), RenderDelta(chain: Chain,
+      prevHead: 79_879, prevFinalized: 79_849, prevGeneration: "gW"))
+    check lost.len > 0
+    check ("/" & Chain & "/tx/" & lost) in aff
+
+  test "a new version that lacks a record is refused":
+    let cut = dir / "cut"
+    copyDir(dir / "R", cut)
+    for f in walkDirRec(cut / "d" / Chain / "ts" / version):
+      if f.splitFile.name == tx: removeFile f
+    expect DataPlaneError:
+      discard routesAffectedBy(newDataRoot(cut), RenderDelta(chain: Chain,
+        prevHead: 79_879, prevFinalized: 79_849, prevGeneration: "gA"))
+
 # ── fixture 2: the demo chain, generation 1 → 2 ─────────────────────────────
 
 let trace = repo / "fixtures" / "trace" / "noir_space_ship"

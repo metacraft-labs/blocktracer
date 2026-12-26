@@ -1051,6 +1051,27 @@ proc changedTransactions(info: ChainInfo, prev: GenerationRoot): seq[TxChange] =
   for tx, st in before:
     if tx notin now: result.add TxChange(tx: tx, before: st)
 
+proc retracedBlocks(r: DataRoot, info: ChainInfo, prev: GenerationRoot,
+                    refs: seq[BlockRef]): seq[BlockRef] =
+  ## The blocks that hold a transaction whose trace record is another one than in the
+  ## previous generation: a row decided again in the same place, or a listed transaction
+  ## that has no row, and so no record, now. The layer's version moves on when any record
+  ## changes, so under one version there is nothing to compare.
+  if prev.traceSelectionVersion == info.traceSelectionVersion: return
+  let enc = info.session.identifierEncoding
+  for b in refs:
+    var changed = false
+    for tx in readBlockDetail(r, info, b.hash).transactions:
+      let before = info.store.get(traceSelectionPath(info.slug, prev.traceSelectionVersion, tx, enc))
+      if not before.found: continue          # new since then: found by its place
+      let now = info.store.get(traceSelectionPath(info.slug, info.traceSelectionVersion, tx, enc))
+      if not now.found and readTxState(info.store, info.session, tx, b.height).found:
+        raise newException(DataPlaneError, "/" & info.slug & "/tx/" &
+          identifierKeyForm(enc, KindTransaction, tx) &
+          ": it is on the chain, and the new version of the trace records has none for it")
+      if now.found != before.found or now.body != before.body: changed = true
+    if changed: result.add b
+
 func segmentEnd(id: string): int =
   ## The last block of a segment id, `from-to`; -1 when it does not read as one.
   let to = id.rsplit('-', maxsplit = 1)[^1]
@@ -1137,6 +1158,9 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
       if height in byHeight and byHeight[height] == where{"block"}.getStr:
         touchBlock(height, byHeight[height])
         if gridTop(height, BlockPageSize) != headCell: txCells.incl gridTop(height, BlockPageSize)
+    # A trace record that changed in place: the pages of its transaction, and the block and
+    # the list page that show whether it has a trace.
+    for b in retracedBlocks(r, info, prev, refs): touchBlock(b.height, b.hash)
   # The previous head's cell becomes a sealed page once the head leaves it, even
   # if no block in it changed.
   let prevCell = gridTop(d.prevHead, BlockPageSize)

@@ -560,6 +560,14 @@ drop to 300 s.
 A generation therefore still changes exactly when content changes, and a publish now
 costs O(Δ + one epoch).
 
+**The exception is a trace record that changes.** `/d/<slug>/ts/<v>/**` is immutable, so a
+row decided again (its trace was made, or withdrawn) moves the layer on: the ingest writes
+every record under a new `<v>`, once per publish however many rows changed, and the root
+names it. That publish costs O(transactions) objects. A new transaction does not cause it.
+The render pack compares the two versions and writes the changed transactions' pages again.
+A full ingest has no base and starts at version 1 again, so it must not be published over a
+chain whose store holds that version with other records.
+
 ### 8.5 How a render never rolls the pointer back
 
 1. **One writer per slug.**
