@@ -1676,6 +1676,7 @@ jobs:
         run: node tools/deploy/check-workflow-shell.mjs
 
   contract:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
@@ -1854,6 +1855,7 @@ jobs:
   # cheap half (bash + awk, no toolchain) and must not wait on a Nim build to
   # tell someone their import crossed the layer.
   client-sdk:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
@@ -2202,6 +2204,7 @@ jobs:
   # `screenshots/canary/status.json` records the system, so a comparison across
   # two systems is visible as one rather than reported as a regression.
   visual-design-canary:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
@@ -2577,6 +2580,7 @@ jobs:
   # with the real Embed SDK so the wire spellings the panes parse cannot drift
   # from the ones this layer emits.
   viewmodels:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
@@ -3011,6 +3015,7 @@ jobs:
   # claim. Sharing the runner would couple a screenshot baseline to a step
   # sequence.
   journeys:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
@@ -3424,6 +3429,7 @@ jobs:
   # source pane with the mark on instruction lines and a step that does not
   # rewrite them, and a deep call tree that fits the pane.
   journeys-starknet:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
@@ -3485,6 +3491,7 @@ jobs:
   # fork's `aptos` CLI, about an hour cold (58 and 64 minutes on a self-hosted runner); the
   # job's default 360-minute bound covers it, and every run after the first substitutes it.
   journeys-aptos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
@@ -3541,6 +3548,7 @@ jobs:
           if-no-files-found: warn
 
   journeys-bite:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: journeys
     runs-on: [self-hosted, linux, x64]
     strategy:
@@ -3860,6 +3868,7 @@ jobs:
   # follower probe below is written to be the strongest claim that is available
   # WITHOUT one, and it is a real claim, not a smoke test: see its comment.
   chain-follower-linux:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, x86-64-v3, gpu, rr-hw-counters]
     # Self-hosted, and run on pull_request: the token gets read access and nothing more. Every
     # step needs only that: checkout, setup-nix's fetch token, the artifact upload (which uses

@@ -160,8 +160,8 @@ jobs:
     # retired 2026-10-25), and dev and PR previews are served from R2 by `deploy-r2` below
     # (2026-12-03). The blocktracer-staging and blocktracer-dev projects are left in place.
     if: >-
-      needs.ci-verdict.outputs.publish == 'true'
-      && github.event_name == 'push' && github.ref_name == 'live'
+      (needs.ci-verdict.outputs.publish == 'true'
+      && github.event_name == 'push' && github.ref_name == 'live') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     uses: ./.github/workflows/deploy-cloudflare-pages.yml
     permissions:
       contents: read
