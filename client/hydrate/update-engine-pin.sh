@@ -139,19 +139,20 @@ today="$(date -u +%Y-%m-%d)"
 	for l in "${new_lines[@]}"; do printf '%s\n' "${l}"; done
 } >"${tmp}/pin.new"
 
-if cmp -s "${pin}" "${tmp}/pin.new"; then
+copy="$(dirname "${pin}")/engine/worker.js"
+if cmp -s "${pin}" "${tmp}/pin.new" && cmp -s "${copy}" "${tmp}/worker.js"; then
 	echo ""
 	echo "--- the pin already names what ${base} is serving. Nothing to commit."
 	exit 0
 fi
 
 cp "${tmp}/pin.new" "${pin}" || exit 1
-mkdir -p "$(dirname "${pin}")/engine" && cp "${tmp}/worker.js" "$(dirname "${pin}")/engine/worker.js" || exit 1
+mkdir -p "$(dirname "${copy}")" && cp "${tmp}/worker.js" "${copy}" || exit 1
 
 echo ""
-echo "--- rewrote ${pin}. REVIEW AND COMMIT THIS DIFF:"
+echo "--- rewrote ${pin} and ${copy}. REVIEW AND COMMIT THIS DIFF:"
 echo ""
-git -C "${here}" --no-pager diff -- "${pin}" 2>/dev/null || diff -u "${tmp}/pin.old" "${pin}"
+git -C "${here}" --no-pager diff -- "${pin}" "${copy}" 2>/dev/null || diff -u "${tmp}/pin.old" "${pin}"
 echo ""
 echo "  Then reconcile the constant the page shows a visitor:"
 echo "    client/src/debugger/replay_engine.nim's ReplayEngineWasmBytes must equal"

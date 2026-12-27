@@ -1607,6 +1607,19 @@ const ARMS = [
     assertion: "the engine's own log is off",
   },
   {
+    id: "LR3/the-script-starts-its-own-idea-of-the-engine",
+    why:
+      "Ignore the engine address the page carries and use the one the script was" +
+      " built with. On every page that names the same address nothing changes; a" +
+      " page rendered with an engine under its own hash starts another engine, or" +
+      " none.",
+    file: join(CLIENT, "hydrate", "hydrate.nim"),
+    find: '  result.engineBase = attr(ui.root, "data-replay-engine")',
+    replace: '  result.engineBase = ""',
+    journey: "a-step-in-a-long-recording-stays-fast",
+    assertion: "the script starts the engine its page names, and no other",
+  },
+  {
     id: "FJ1/the-landing-forgets-which-frame-it-resolved",
     why:
       "Discard the frame `resolveLanding` identified, keeping the coordinate —" +

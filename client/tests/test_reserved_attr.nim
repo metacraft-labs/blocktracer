@@ -30,7 +30,9 @@ const debuggerSource = staticRead("../src/components/debugger.nim")
 const chainDerived = ["data-path", "data-module", "data-name", "data-anchor"]
 const notChainDerived = ["data-action", "data-content-hash", "data-copy", "data-kb",
   "data-positioned", "data-step", "data-trace", "data-line", "data-total-steps",
-  "data-reveal-seq", "data-written"]
+  "data-reveal-seq", "data-written",
+  # The exporter's own constant: which engine this page starts.
+  "data-replay-engine"]
 
 suite "chain text cannot be mistaken for page data in a data attribute or an id":
   let v = parseJson(vectors)

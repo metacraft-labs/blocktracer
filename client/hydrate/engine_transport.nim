@@ -116,7 +116,8 @@ proc startWorkerImpl(url: cstring; onMessage: proc(raw: cstring)): bool {.import
     // 8,534 steps that was 2.6 of the 3.2 seconds to a ready session. The
     // engine has no switch for it and its files are served as published, so the
     // worker begins with this script and imports the engine from its own URL.
-    // `console.error` stays. Nothing is posted to the worker before it says
+    // `console.error` stays; warnings go too, because the engine writes one
+    // per step. Nothing is posted to the worker before it says
     // `wasm-loaded`, so no message can arrive before the engine listens.
     var start = "for (const k of ['log', 'info', 'debug', 'warn']) " +
       "console[k] = () => {};\n" +
