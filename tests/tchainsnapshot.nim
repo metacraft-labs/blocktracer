@@ -4903,9 +4903,14 @@ proc moveCapture(dir: string, mapOf = "present", kShape = "disassembly",
       "tx": MoveTx, "steps": 4, "positioned": 4, "measuredPostHoc": false,
       "paths": [MoveM, MoveN, kPath], "pathId": [0, 1, 2, 0], "line": [2, 2, 2, 1],
       "column": [3, 3, 3, 1]}))
-    writeFile(dir / t["callTrace"].getStr, pretty(%*{"frames": 2, "frame": [
-      {"name": "<transaction>", "depth": 0, "step": 0},
-      {"name": "0x1::m::a", "depth": 1, "step": 0, "endStep": 4, "path": MoveM, "line": 2,
+    # As the producer writes it: the transaction's own frame, which `callsOpened` (2 in
+    # the template) does not count, then one frame for each call.
+    writeFile(dir / t["callTrace"].getStr, pretty(%*{"frames": 3, "frame": [
+      {"name": "<transaction>", "depth": 0, "step": 0, "endStep": nil, "path": nil,
+       "line": nil, "args": [], "contractAddress": nil},
+      {"name": "<toplevel>", "depth": 1, "step": 0, "endStep": 3, "path": MoveM, "line": 2,
+       "args": [], "contractAddress": MoveAt},
+      {"name": "0x1::n::b", "depth": 2, "step": 1, "endStep": 1, "path": MoveN, "line": 2,
        "args": [], "contractAddress": MoveAt}]}))
   writeFile(dir / "snapshot.json", pretty(snap, 1))
 
