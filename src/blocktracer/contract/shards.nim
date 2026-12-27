@@ -223,6 +223,10 @@ func traceSelectionPath*(chain, traceSelectionVersion, txHash: string,
     shardKeyFor(enc, KindTransaction, txHash) & "/" &
     identifierKeyForm(enc, KindTransaction, txHash) & ".json"
 
+func traceRecordsDir*(chain: string): string =
+  ## The folder of all versions of the chain's trace records (`traceSelectionPath`).
+  "d/" & chain & "/ts"
+
 func addressIndexPath*(chain, generation, address: string,
                        enc: ChainIdentifierEncoding): string =
   "d/" & chain & "/g/" & generation & "/addr/" &

@@ -79,9 +79,10 @@ proc readTxState*(store: ObjectStore, session: ChainSession, txHash: string,
 
 proc withdrawPromise(s: var TraceSelection) =
   ## A transaction that no block of this generation holds: what its record says of a trace on
-  ## its way is no longer so. The record is immutable, so its reader says it.
+  ## its way, or of one nobody made yet, is no longer so. The record is immutable, so its
+  ## reader says it.
   proc fix(e: var ExecTrace) =
-    if e.refusalReason != "trace-pending": return
+    if e.refusalReason notin ["trace-pending", "not-attempted"]: return
     e.refusalReason = "block-replaced"      # a reader's word, in no record (`viewutil.absenceKind`)
     e.reason = "The block that held this transaction was replaced, so no trace is shown for it here."
   if s.hasSingle: s.singleTrace.fix

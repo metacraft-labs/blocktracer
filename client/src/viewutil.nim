@@ -142,7 +142,7 @@ type
     akStranded      ## it could have been had, and the network that would serve
                     ## the repair has since been retired
     akOnItsWay      ## replayed and recorded; the trace file has not arrived yet
-    akReplaced      ## its trace was on its way, and its block is no longer on the chain
+    akReplaced      ## it has no trace, and its block is no longer on the chain
     akUnstated      ## a member this build does not recognise — claim nothing
 
 func absenceKind*(refusalReason: string; networkRetired: bool): AbsenceKind =

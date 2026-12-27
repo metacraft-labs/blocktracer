@@ -92,7 +92,7 @@
 ## actually had. Both are answers about source that nobody measured, so neither
 ## is published.
 
-import std/[json, os, algorithm, sha1, strutils, tables, times]
+import std/[json, os, algorithm, sequtils, sha1, strutils, tables, times]
 import ../contract/[model, ids, version, identifier_encoding, chain_profile, trace_record]
 import ../publish/encoding
 import ./refusal_reasons
@@ -485,17 +485,18 @@ proc sameInBase(cfg: IngestConfig, rel, bytes: string): bool =
   if not fileExists(b) or getFileSize(b) != bytes.len: return false
   readFile(b) == bytes
 
-proc changesPublished(cfg: IngestConfig, dir: string): bool =
-  ## Delta mode: did this run write an object below `dir` that the base holds with other
-  ## bytes? (`writeBytes` and `writeJson` skip one that is the same.)
-  if cfg.baseDir.len == 0 or not dirExists(cfg.outDir / dir): return false
+proc changesPublished(cfg: IngestConfig, dir: string): seq[string] =
+  ## Delta mode: the objects below `dir` that this run wrote and the base holds with other
+  ## bytes. (`writeBytes` and `writeJson` skip one that is the same.)
+  if cfg.baseDir.len == 0 or not dirExists(cfg.outDir / dir): return
   for f in walkDirRec(cfg.outDir / dir, relative = true):
-    if fileExists(cfg.baseDir / dir / f): return true
+    if fileExists(cfg.baseDir / dir / f): result.add f
+  result.sort()
 
 proc baseTraceRecords(cfg: IngestConfig, chain: string): Table[string, seq[string]] =
   ## Delta mode: every version of its own a record has in the base, by the record's file name
   ## (`txStateKey`), those that no generation lists any more included.
-  let dir = cfg.baseDir / "d" / chain / "ts"
+  let dir = cfg.baseDir / traceRecordsDir(chain)
   if cfg.baseDir.len == 0 or not dirExists(dir): return
   for kind, p in walkDir(dir, relative = true):
     if kind != pcDir or not p.startsWith(OwnVersionPrefix): continue
@@ -5236,24 +5237,42 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   var tracesKept: seq[KeptTrace]
   var ownInBase: Table[string, seq[string]]
   var ownInBaseRead = false
+  proc sourceDecisionOf(edges: seq[CodeEdge]): string =
+    ## As a record states it: "" when no source is admitted.
+    var key = ""
+    for e in edges: key.add e.codeHash & "\n"
+    if key.len == 0: return ""
+    if key notin decisions:
+      decisions[key] = cfg.publishedDecisionId(chain, edges, publishedJudged)
+    if decisions[key] != noClass: result = decisions[key]
   proc publishedRecord(tx: string, trace: TraceAt, decision: string): tuple[version: string, node: JsonNode] =
     ## The base's record of the trace it holds at `trace`; `node` is nil when none fits. The
     ## one its generation reads comes first, then every other: a transaction that left the
     ## chain and came back is in no list, and a source decision can go back to an older one.
     let key = txStateKey(identifierEncoding, tx)
+    let withheld = tx in stateOfTx and stateOfTx[tx]{"sourceWithheld"}.getStr.len > 0
+    proc at(version: string): JsonNode =
+      ## The record at `version` when it fits, and when a reader, who takes the contracts from
+      ## that record, comes to the same source decision and so to the same address.
+      let node = cfg.baseJson(traceSelectionPath(chain, version, tx, identifierEncoding))
+      if not fitsTrace(node, trace.recorder, trace.build, decision): return nil
+      var edges: seq[CodeEdge]
+      if not withheld:
+        let facts = cfg.baseJson(txFactsPath(chain, tx, identifierEncoding)).withReplay(node)
+        for e in facts{"codeEdges"}.getElems: edges.add CodeEdge(codeHash: e{"codeHash"}.getStr)
+      if sourceDecisionOf(edges) == decision: result = node
+    for version in deduplicate(@[ownVersions.getOrDefault(key, tsv), tsv]):
+      result = (version, at(version))
+      if result.node != nil: return
     if not ownInBaseRead:
       ownInBase = cfg.baseTraceRecords(chain)
       ownInBaseRead = true
-    for version in @[ownVersions.getOrDefault(key, tsv), tsv] & ownInBase.getOrDefault(key):
-      let node = cfg.baseJson(traceSelectionPath(chain, version, tx, identifierEncoding))
-      if fitsTrace(node, trace.recorder, trace.build, decision): return (version, node)
+    for version in ownInBase.getOrDefault(key):
+      result = (version, at(version))
+      if result.node != nil: return
   for r in traceRecords:
-    if r.edges.len > 0:
-      var key = ""
-      for e in r.edges: key.add e.codeHash & "\n"
-      if key notin decisions:
-        decisions[key] = cfg.publishedDecisionId(chain, r.edges, publishedJudged)
-      if decisions[key] != noClass: r.node["sourceDecision"] = %decisions[key]
+    let decision = sourceDecisionOf(r.edges)
+    if decision.len > 0: r.node["sourceDecision"] = %decision
     # A TRANSACTION CAN BE RECORDED AGAIN WITH OTHER BYTES, in another block after a
     # reorganisation above all. The address of a trace names the transaction, its recorder and
     # the source decision, not the block, and a published object is never rewritten: the
@@ -5263,17 +5282,20 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # record that fits, nothing is kept: the publisher refuses, as it does without a base.
     var recordedIn = r.nowIn
     if r.trace.dir.len > 0 and cfg.baseDir.len > 0 and dirExists(cfg.baseDir / r.trace.dir):
-      let published = publishedRecord(r.tx, r.trace, r.node{"sourceDecision"}.getStr)
+      let published = publishedRecord(r.tx, r.trace, decision)
       if published.node != nil:
         let was = recordedBlock(published.node, r.factsBlock)
-        if cfg.changesPublished(r.trace.dir):
+        let changed = cfg.changesPublished(r.trace.dir)
+        if changed.len > 0:
           if r.tx notin stateOfTx:
             raise newException(ValueError, "transaction " & r.tx & " has a published trace and no state " &
               "entry that could name its record")
           removeDir(cfg.outDir / r.trace.dir)
           if published.version != tsv: stateOfTx[r.tx]["traceVersion"] = %published.version
           tracesKept.add KeptTrace(tx: r.tx, reason: (
-            if was.len > 0 and was != r.nowIn: "recorded again in another block, with other bytes"
+            if "trace.ct" notin changed: "the same recording, with other files beside it: " & changed.join(", ")
+            elif was.len == 0: "recorded again with other bytes, in a block the facts do not name"
+            elif was != r.nowIn: "recorded again in another block, with other bytes"
             else: "recorded again in the same block, with other bytes"))
           continue
         recordedIn = was           # the same bytes: the published recording

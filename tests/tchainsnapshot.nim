@@ -3144,6 +3144,8 @@ type ShownRun = object
   notices: seq[string]   ## `IngestResult.sidecarNotices`
   digestWithheld: seq[tuple[txHash, codeHash, why: string]]
     ## `IngestResult.withheldForDigest`
+  kept: seq[string]      ## the transactions of `IngestResult.tracesKept`
+  inBase: bool           ## `deltaOverPointer`: the base holds the trace where its pointer says
 
 proc ingestWith(tag: string, edit: proc (dir: string), synthetic = false): ShownRun =
   ## `synthetic` is `IngestConfig.syntheticSidecars`: false is what production does.
@@ -5793,11 +5795,14 @@ proc deltaOverPointer(tag: string, edit: proc (cur: JsonNode)): ShownRun =
   discard ingestInto(bound, base, "", "1")
   let p = base / "src" / ShownChain / ShownClass / "current.json"
   var cur = parseJson(readFile(p))
+  result.inBase = manifestAt(base, traceIdUnder(base, deriveDisplayDecisionId(
+    [(codeHash: ShownClass, sourceBundleId: cur["sourceBundleId"].getStr)]))) != nil
   edit(cur)
   writeFile(p, cur.pretty & "\n")
   try:
-    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result.outDir, baseDir: base,
-      snapshotDir: capture, generation: "2", scope: isFull, rederive: realRederiver()))
+    result.kept = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result.outDir, baseDir: base,
+      snapshotDir: capture, generation: "2", scope: isFull,
+      rederive: realRederiver())).tracesKept.mapIt(it.tx)
     result.ok = true
   except CatchableError as e:
     result.said = e.msg
@@ -5808,15 +5813,15 @@ suite "a pointer admits only when it names one bundle by both its id and its pat
   asserted = 0
 
   test "CONTROL: the base's pointer, as written, is taken and enters the address":
-    var admitted = ""
-    let r = deltaOverPointer("pa-ctl", proc (cur: JsonNode) =
-      admitted = cur["sourceBundleId"].getStr)
+    # The capture's recording has no positions, so it differs from the published one. Under the
+    # pointer's bundle both have one address, and the published trace is kept; under any other
+    # decision the new one would have an address of its own.
+    let r = deltaOverPointer("pa-ctl", proc (cur: JsonNode) = discard)
     defer: removeDir r.outDir
     if not r.ok: checkpoint(r.said)
     ck r.ok
-    let (m, _) = shownManifest(r.outDir)
-    ck m != nil and m["traceArtifactId"].getStr == traceIdUnder(r.outDir,
-      deriveDisplayDecisionId([(codeHash: ShownClass, sourceBundleId: admitted)]))
+    ck r.inBase and r.kept == @[PositionedTx]
+    ck shownManifest(r.outDir).m == nil
 
   test "the ingest refuses a pointer that names no sourceBundleId":
     let r = deltaOverPointer("pa-noid", proc (cur: JsonNode) = cur.delete("sourceBundleId"))
@@ -5891,6 +5896,10 @@ suite "a pointer admits only when it names one bundle by both its id and its pat
     defer: removeDir r.outDir
     if not r.ok: checkpoint("refused: " & r.said)
     ck r.ok
+    # The withdrawn class is out of the address: nothing is kept, the trace has another one.
+    let (m, _) = shownManifest(r.outDir)
+    ck r.kept.len == 0 and m != nil and m["traceArtifactId"].getStr == traceIdUnder(r.outDir,
+      deriveDisplayDecisionId(newSeq[DisplayDecisionPair]()))
 
   test "the validator refuses a withdrawal whose `withheld` is not exactly true":
     for (tag, w) in notTrue:
@@ -5927,7 +5936,7 @@ suite "a pointer admits only when it names one bundle by both its id and its pat
          pkRefused
 
   test "assertion count":
-    expectCount(2 + 2 + 2 + 2 + 2 + 5 + 1 + 5 + 4 + 1 + 10 + 5)
+    expectCount(3 + 2 + 2 + 2 + 2 + 5 + 2 + 5 + 4 + 1 + 10 + 5)
 
 # ───────────────────────────────────────────────────────────────────────────
 # THE CLASSES A GENERATION JUDGES ARE EXACTLY THE SPEC'S LIST (Static-Site-Architecture.md

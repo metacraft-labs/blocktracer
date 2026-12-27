@@ -692,8 +692,48 @@ suite "a trace that arrives after its transaction was published":
     check was{"recordedIn"}.getStr.len > 0
     for (base, name) in [("site-second", "back"), ("site-back", "back2")]:
       checkpoint name
-      check tick(dir / base, dir / "back", name).tracesKept.mapIt(it.tx) == @[again]
+      check tick(dir / base, dir / "back", name).tracesKept ==
+        @[KeptTrace(tx: again, reason: "recorded again in another block, with other bytes")]
       check recordOf(dir / "site-" & name, again) == was
+
+  test "the same recording in another block: the record names the block it was made in":
+    copyDir(capture, dir / "same-bytes")
+    replaceFrom(dir / "same-bytes", Again)
+    # The published facts name the first block, and the trace came in the second one.
+    let res = tick(dir / "site-second", capture, "home")
+    check res.tracesKept.len == 0
+    check recordOf(dir / "site-home", again){"recordedIn"} == recordOf(dir / "site-second", again){"recordedIn"}
+    # And one that was made in the first block says nothing after the move.
+    check tick(dir / "two", dir / "same-bytes", "moved").tracesKept.len == 0
+    check recordOf(dir / "site-moved", again){"recordedIn"} == nil
+
+  test "the same recording with another file beside it is named as that":
+    copyDir(dir / "two", dir / "beside")
+    var n = 0
+    for f in walkDirRec(dir / "beside" / "t"):
+      if f.extractFilename != "manifest.json" or parseJson(readFile(f)){"tx"}.getStr != again: continue
+      writeFile(f, readFile(f) & "\n")
+      inc n
+    check n == 1
+    let res = ingestSnapshot(IngestConfig(outDir: dir / "tick-beside", snapshotDir: capture, generation: "g-b",
+      baseDir: dir / "beside"))
+    check res.tracesKept == @[KeptTrace(tx: again,
+      reason: "the same recording, with other files beside it: manifest.json")]
+
+  test "only a record of this recorder, under this source decision, fits a trace":
+    let r = %*{"sourceDecision": "d", "trace": {"availability": "ready", "recorder": {"id": "a", "build": "1"}}}
+    check fitsTrace(r, "a", "1", "d")
+    check not fitsTrace(r, "b", "1", "d")
+    check not fitsTrace(r, "a", "2", "d")
+    check not fitsTrace(r, "a", "1", "")
+    r["trace"]["availability"] = %"absent"
+    check not fitsTrace(r, "a", "1", "d")
+
+  test "one that nobody had replayed, that left the chain: no refusal is shown for it":
+    discard tick(dir / "one", without(dir / "s1", again), "unplayed")
+    check not view(dir / "site-unplayed", again).hasState
+    let page = renderRoute(newDataRoot(dir / "site-unplayed"), "/" & slug & "/tx/" & again).body
+    check "so no trace is shown for it here" in page and "class=\"refusal-label\"" notin page
 
   test "one whose trace arrived, that left the chain and came back with other bytes, has its trace":
     let was = recordOf(dir / "two", late)
