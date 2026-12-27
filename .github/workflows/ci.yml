@@ -600,7 +600,7 @@ jobs:
       # They are all offline and toolchain-free, which is why they belong in
       # THIS job rather than behind the Nix runner.
       - name: Does the replay verdict rule bite? (which outcome a driver run is)
-        # 239 assertions over twenty-one cases of recorded driver output. The three
+        # 240 assertions over twenty-one cases of recorded driver output. The three
         # that have already
         # cost something are pinned as fixtures: a non-zero exit that is a
         # divergence and not a refusal, a refusal whose name was `unknown`
@@ -4410,6 +4410,8 @@ jobs:
           test "$a_rc" = 2 || { echo "REFUSED: expected exit 2, got ${a_rc}"; exit 1; }
           printf '%s' "$a_out" | grep -qF -- '--avm <avm.wasm>' \
             || { echo "REFUSED: probe A did not reach the --avm requirement"; exit 1; }
+          printf '%s' "$a_out" | grep -qF -- '--meta-dat-v7 PATH' \
+            || { echo "REFUSED: probe A names --avm and not the converter, which is missing too"; exit 1; }
 
           echo "── probe B: an --avm the caller supplies ────────────────────"
           set +e

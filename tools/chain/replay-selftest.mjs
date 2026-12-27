@@ -2081,9 +2081,15 @@ async function main() {
       '--url', 'http://127.0.0.1:9', '--out', join(dir, 'fc21')], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir } });
     ck('follow-chain refuses to start with no converter (exit 2, naming --meta-dat-v7)',
        fc.status === 2 && /no meta\.dat 7 converter: give --meta-dat-v7/.test(fc.stderr));
+    // STARTED BARE, IT NAMES THE WHOLE LIST: a person learns every missing argument from one attempt.
+    const bare = spawnSync(process.execPath, [join(here, 'follow-chain.mjs')],
+      { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir } });
+    ck('follow-chain started with no arguments names every missing one at once (exit 2)',
+       bare.status === 2 && ['--runtime <', '--avm <avm.wasm>', '--ct-writer <', '--meta-dat-v7 PATH']
+         .every((x) => bare.stderr.includes(x)));
   }
   await rm(convDir, { recursive: true, force: true });
-  expectCount(239);
+  expectCount(240);
   if (failed) {
     console.error(`\nFAIL — ${failed} problem(s)`);
     return 1;

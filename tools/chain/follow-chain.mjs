@@ -298,9 +298,8 @@ const replayBudgetS = (() => {
 // ── `--meta-dat-v7`, THE CONVERTER EVERY TRACED ROW'S BYTES COME FROM ─────────
 // The container is converted before its digest is stated (lib/replay.mjs convertToMetaDat7), so
 // the archive's copy, which the uploader converts again and leaves as it is, is the row's. Asked
-// after the flags above, so a bad value of one is named on a host without the converter too.
+// with the other required paths, after every flag's own value: see `missing` below.
 const metaDatV7 = arg('meta-dat-v7', process.env.CT_META_DAT_V7 ?? '');
-{ const why = metaDatV7Problem(metaDatV7); if (why) die(why); }
 
 // ── `--block-budget-s`, THE TIME ONE BLOCK'S REPLAYS MAY TAKE TOGETHER ─────────
 //
@@ -344,14 +343,23 @@ const dryRun = flag('dry-run');
 // access 'die' before initialization" instead of the sentence it was meant to print.
 function die(m) { console.error(`follow-chain: ${m}`); process.exit(2); }
 
+// EVERY REQUIRED PATH THAT IS MISSING IS NAMED AT ONCE, one line each, so a person who starts
+// the follower bare reads the whole list and not one item per attempt.
+const missing = [];
+if (!dryRun) {
+  for (const [what, p, need] of [
+    ['runtime', runtime, '--runtime <path-to-aztec-avm-runtime> is required. This repository carries no AVM.'],
+    ['avm', avm, '--avm <avm.wasm> (or $AVM_WASM_PATH) is required. It must be the --import-memory build.'],
+    ['ct-writer', ctWriter, '--ct-writer <aztec_ct_writer.wasm> (or $CT_WRITER_WASM_PATH) is required.']]) {
+    if (!p) missing.push(need);
+    else if (!existsSync(p)) missing.push(`${what} path does not exist: ${p}`);
+  }
+}
+{ const why = metaDatV7Problem(metaDatV7); if (why) missing.push(why); }
+if (missing.length > 0) die(missing.join('\nfollow-chain: '));
+
 let REPLAY_NODE = null; // the declared node (§4.9); null for a dry run, which replays nothing
 if (!dryRun) {
-  if (!runtime) die('--runtime <path-to-aztec-avm-runtime> is required. This repository carries no AVM.');
-  if (!avm) die('--avm <avm.wasm> (or $AVM_WASM_PATH) is required. It must be the --import-memory build.');
-  if (!ctWriter) die('--ct-writer <aztec_ct_writer.wasm> (or $CT_WRITER_WASM_PATH) is required.');
-  for (const [what, p] of [['runtime', runtime], ['avm', avm], ['ct-writer', ctWriter]]) {
-    if (!existsSync(p)) die(`${what} path does not exist: ${p}`);
-  }
   // Every replay reads state from `url` and checks it against nothing else (§4.9): refuse,
   // before any request, unless that node is the declared one.
   try { REPLAY_NODE = declaredReplayNode({ url, chain, crossCheckUrl, ...nodeDeclarationFromArgv(argv) }); }
