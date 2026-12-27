@@ -122,7 +122,10 @@ node site-publish.mjs delta --snapshot "$SNAP" --mirror "$MIRROR" --instance "$C
     --slug "$SLUG" --from-block "$FROM_BLOCK" --history <each history snapshot> \
     --redecided <each re-decided set> --base "$STATE/last-manifest.json" --out "$WORK/delta" \
     --runtime <the pinned runtime> --store-base "$STORE_BASE" \
-    --replacing-state "$STATE/replacing.json"
+    --replacing-state "$STATE/replacing.json" --late-limit "$LATE_LIMIT"
+#    `--late-limit`: at most so many traces of transactions already published, oldest first, so
+#    that new blocks never wait for a backlog. The others stay as published until a later run;
+#    `lateTraces` says how many were added and how many are left.
 #    A traced row whose archived files are not the bytes it names is held the same way, as
 #    replacing (`pending.replacing`, the follower is replacing that trace). `replacing.json`
 #    counts each such hold's runs in a row. It is read and rewritten on every run that decides the

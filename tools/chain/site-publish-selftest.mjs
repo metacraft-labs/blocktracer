@@ -309,6 +309,49 @@ test('L2 — a trace that has not reached the archive holds nothing back: its tr
      && refuses({ redecided: [{ set: { transactions: [bad] }, dir: 'a-set' }] }));
 }
 
+test('L2 — late traces: at most --late-limit per run, oldest first, and new blocks never wait for them');
+{
+  const [L1, L2, L3, NEW] = [71, 72, 73, 74].map(h);
+  const [SRC] = [75].map(h);
+  const f = { ...follower, blocks: [...follower.blocks, block(14)], transactions: [...follower.transactions,
+    traced(12, L3, { txIndexInBlock: 2 }), traced(12, L2, { txIndexInBlock: 1 }), traced(11, L1, { txIndexInBlock: 5 })] };
+  const run = (x) => computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet', ...x });
+  const outcomes = (d) => [L1, L2, L3].map((x) => d.snapshot.transactions.find((t) => t.txHash === x).outcome).join();
+  const first = run({ lateLimit: 2 });
+  ck('the fixture: a first publish has the three without their traces, and the limit does not touch it',
+     outcomes(first) === 'trace-pending,trace-pending,trace-pending' && first.manifest.lateTraces.added === 0);
+  for (const x of [L1, L2, L3, NEW]) writeFileSync(join(cap, `${x}.ct`), `CT-${x}`);
+  const second = run({ base: first.manifest, lateLimit: 2 });
+  ck('two arrive, the two oldest by block and place; the third stays exactly as it was published',
+     outcomes(second) === 'replayed,replayed,trace-pending'
+     && JSON.stringify(second.manifest.lateTraces) === JSON.stringify({ added: 2, left: 1, limit: 2 })
+     && JSON.stringify(second.snapshot.transactions.find((t) => t.txHash === L3))
+        === JSON.stringify(first.snapshot.transactions.find((t) => t.txHash === L3)));
+  ck('…and the run publishes, though it has no new block', second.manifest.head === first.manifest.head && second.manifest.changed === true);
+  const third = run({ base: second.manifest, lateLimit: 2 });
+  ck('the next run adds the third, and the one after it has nothing to publish',
+     outcomes(third) === 'replayed,replayed,replayed' && third.manifest.lateTraces.added === 1 && third.manifest.changed === true
+     && run({ base: third.manifest, lateLimit: 2 }).manifest.changed === false);
+  const withNew = computeDelta({ follower: { ...f, transactions: [...f.transactions, traced(14, NEW)] }, mirrorDir: mirror,
+    instance: 'aztec-testnet', base: { ...first.manifest, head: 13 }, lateLimit: 1 });
+  ck('a new block and its trace are published beside them, outside the limit',
+     withNew.manifest.head === 14 && withNew.snapshot.transactions.find((t) => t.txHash === NEW).outcome === 'replayed'
+     && withNew.manifest.lateTraces.added === 1 && withNew.manifest.lateTraces.left === 2);
+  ck('without a limit all three are added at once', outcomes(run({ base: first.manifest })) === 'replayed,replayed,replayed');
+
+  // A trace whose stated source file is not there yet: the oldest of all, already published.
+  const half = traced(10, SRC, { txIndexInBlock: 1, containerSha256: createHash('sha256').update('CT').digest('hex'),
+    sourcesSha256: 'ab'.repeat(32) });
+  writeFileSync(join(cap, archiveNames(half).ct), 'CT');
+  const waits = computeDelta({ follower: { ...f, transactions: [...f.transactions, half] }, mirrorDir: mirror,
+    instance: 'aztec-testnet', base: first.manifest, lateLimit: 2 });
+  ck('one whose files are not whole neither stops the site nor uses up the limit',
+     waits.manifest.head === first.manifest.head && waits.manifest.pending === null && outcomes(waits) === 'replayed,replayed,trace-pending'
+     && waits.snapshot.transactions.find((t) => t.txHash === SRC).outcome === 'trace-pending');
+  rmSync(join(cap, archiveNames(half).ct));
+  for (const x of [L1, L2, L3, NEW]) rmSync(join(cap, `${x}.ct`));
+}
+
 test('L2 — a block that lists a transaction with no row holds back its block and above');
 {
   // A reorganisation moved ROWLESS into block 12, which lists it; its row comes with a later
@@ -666,6 +709,18 @@ const redecidedRow = (n, tx, extra = {}) => traced(n, tx, { bodySource: 'store',
      === follower.transactions.length
      && d.snapshot.transactions.find((t) => t.txHash === NODE).recordedBy === 'abc');
   ck('…and the follower\'s live snapshot is untouched', JSON.stringify(follower) === followerBytes);
+
+  // The limit covers a set's traces of published transactions too.
+  const [OLD1, OLD2] = [76, 77].map(h);
+  const notYet = (n, tx) => ({ ...follower.transactions.find((t) => t.txHash === RR), txHash: tx, blockNumber: n, txIndexInBlock: 7 });
+  const g = { ...follower, transactions: [...follower.transactions, notYet(11, OLD1), notYet(12, OLD2)] };
+  const lateSet = readSealedRedecidedSet(makeSet([redecidedRow(12, OLD2, { txIndexInBlock: 7 }), redecidedRow(11, OLD1, { txIndexInBlock: 7 })]));
+  const was = computeDelta({ follower: g, mirrorDir: mirror, instance: 'aztec-testnet' });
+  const one = computeDelta({ follower: g, redecided: [lateSet], mirrorDir: mirror, instance: 'aztec-testnet', base: was.manifest, lateLimit: 1 });
+  const at = (x, tx) => x.snapshot.transactions.find((t) => t.txHash === tx);
+  ck('a set\'s late traces beyond the limit leave their rows as published, and the manifest does not count them as replaced',
+     at(one, OLD1).outcome === 'replayed' && JSON.stringify(at(one, OLD2)) === JSON.stringify(at(was, OLD2))
+     && one.manifest.redecided.join() === OLD1 && one.manifest.lateTraces.left === 1 && !one.copies.some(([, rel]) => rel.includes(OLD2)));
 
   const refuses = (rows, extra = {}) => throwsAs(() => computeDelta({ follower,
     redecided: [readSealedRedecidedSet(makeSet(rows))], mirrorDir: mirror,
@@ -1392,9 +1447,21 @@ const MUTANTS = [
   ['a row cut by a hold above its listing block counts as present',
    'site-publish.mjs', 'if (at !== undefined && at <= readyTo) continue;', 'if (at !== undefined) continue;'],
   ['a trace that has not arrived holds its block back again',
-   'site-publish.mjs', '      if (ctBytes === null && !traceIsServed(t0)) { rows.push(traceOnItsWay(t0)); continue; }\n', ''],
+   'site-publish.mjs', '(ctBytes === null || deferred.has(t0.txHash)', '(deferred.has(t0.txHash)'],
   ['a trace that is already served goes back to pending',
-   'site-publish.mjs', 'if (ctBytes === null && !traceIsServed(t0))', 'if (ctBytes === null)'],
+   'site-publish.mjs', 'if (!traceIsServed(t0) && (ctBytes === null', 'if ((ctBytes === null'],
+  ['the limit of late traces is not kept',
+   'site-publish.mjs', 'if (left > 0) left -= 1; else deferred.add(t.txHash);', 'left -= 1;'],
+  ['late traces are taken in the order of the snapshot',
+   'site-publish.mjs', '.sort((x, y) => x.blockNumber - y.blockNumber || x.txIndexInBlock - y.txIndexInBlock)', ''],
+  ['a run that only adds traces publishes nothing',
+   'site-publish.mjs', '(head !== baseHead || lateAdded > 0)', '(head !== baseHead)'],
+  ['a published transaction whose trace files are not whole stops the site',
+   'site-publish.mjs', ' || (stale && t0.blockNumber <= baseHead)', ''],
+  ['a trace whose files are not whole uses up the limit',
+   'site-publish.mjs', 'if (left > 0 && statedBytesProblem(row,', 'if (false && statedBytesProblem(row,'],
+  ['a set\'s traces are not limited',
+   'site-publish.mjs', '    if (deferred.has(t.txHash)) return null;   // checked', '    if (false) return null;   // checked'],
   ['a pending row loses the figures of the finished replay',
    'site-publish.mjs', "'sourcesSha256', 'sourceBundles'])", "'sourcesSha256', 'sourceBundles', 'effects', 'recording'])"],
   ['a pending row still names its container',
@@ -1404,7 +1471,7 @@ const MUTANTS = [
   ['a listing is matched to its row by exact letter case',
    'site-publish.mjs', 'const key = String(tx).toLowerCase();', 'const key = String(tx);'],
   ['a head below the published one is published as changed (held no more)',
-   'site-publish.mjs', 'changed: head !== baseHead && heldBelowPublished === null,', 'changed: head !== baseHead,'],
+   'site-publish.mjs', '(head !== baseHead || lateAdded > 0) && heldBelowPublished === null,', '(head !== baseHead || lateAdded > 0),'],
   ['the runs in a row come from the state file the tick keeps, not from the last published manifest',
    'site-publish.mjs', '        replacing: counts.runs,',
    '        replacing: Object.fromEntries(replacing.map((r) => [r.tx, (Number(base?.pending?.replacing?.[r.tx]) || 0) + 1])),'],
@@ -1572,7 +1639,8 @@ rmSync(tmp, { recursive: true, force: true });
 // +6 for the runs kept by the tick (--replacing-state): 5 behaviour arms, 1 mutant (today's --base count).
 // +1 for the uploader's converted container, whose row is published.
 // +12 for a trace that has not arrived (`trace-pending`): 7 behaviour arms, 5 mutants.
-const BASE_ARMS = 234;
+// +14 for the limit of late traces: 8 behaviour arms, 6 mutants.
+const BASE_ARMS = 248;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

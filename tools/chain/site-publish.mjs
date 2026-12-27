@@ -29,7 +29,7 @@
 //
 //   node tools/chain/site-publish.mjs delta --snapshot SNAPDIR --mirror DIR --instance I
 //        --out DIR [--history HISTDIR]... [--redecided SETDIR]... [--from-block N]
-//        [--base MANIFEST] [--slug S]
+//        [--base MANIFEST] [--slug S] [--late-limit N]
 //   node tools/chain/site-publish.mjs audit --tree DIR --snapshot SNAPDIR --chain SLUG
 //        [--history HISTDIR]...
 //   node tools/chain/site-publish.mjs reverify --chain CHAIN --record DIR --snapshot SNAPDIR
@@ -41,7 +41,8 @@
 // ingest` reads — and OUT/manifest.json, which says what is new relative to --base (the
 // manifest of the last published tick), which rows a re-decided set replaced, and what is
 // held back (`pending`). A trace that has not reached the archive holds nothing back: its
-// transaction is published as `trace-pending` and counted in `tracesOnTheirWay`.
+// transaction is published as `trace-pending` and counted in `tracesOnTheirWay`. --late-limit is how
+// many traces of transactions already published one run adds, oldest first (`lateTraces`).
 //
 // `reverify` is the daily FULL store-body re-verify (Chain-Data-Ingestion §6.2 ③b): the same
 // inputs as `delta`, NO --base (refused), every store-body row's bytes verified again, and a
@@ -268,7 +269,7 @@ export function oneRowPerTransaction(rows, sideOf) {
 }
 
 export function computeDelta({ follower, history = null, redecided = [], mirrorDir, instance,
-                               fromBlock = 0, base = null, slug = '', replacingState = null }) {
+                               fromBlock = 0, base = null, slug = '', replacingState = null, lateLimit = null }) {
   const histories = (Array.isArray(history) ? history : history ? [history] : []);
   for (const hs of histories) assertSameRollup(hs, follower, 'history and follower disagree');
   assertNoPendingInput(follower, 'the follower\'s snapshot');
@@ -336,6 +337,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   }
   const replaced = [];
   const awaiting = [];
+  const baseHead = base?.head ?? -1;
+  const deferred = new Set(); // late traces beyond this run's limit, chosen below
   /** The re-decided row for `t`, if a set holds one; refuses a row the set may not replace. */
   const redecide = (t, side) => {
     const r = replacement.get(t.txHash);
@@ -351,6 +354,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
         + `${r.row.txIndexInBlock} in the set and ${t.blockNumber}/${t.txIndexInBlock} in the `
         + `${side}'s snapshot. The whole set is refused`);
     }
+    if (deferred.has(t.txHash)) return null;   // checked like the others; its answer waits for a later run
     replaced.push(t.txHash);
     return r;
   };
@@ -360,12 +364,37 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   // it, as `trace-pending` (§6.2 ③, `traceOnItsWay`), and a later tick adds the trace.
   //
   // HELD, WITH ITS BLOCK AND EVERYTHING ABOVE IT, in two cases only: the container is there and
-  // the files are not the ones the row names, and a transaction whose trace the site already
-  // serves. A published trace never goes back to pending. The base manifest says which traces
+  // the files are not the ones the row names, in a block that is not published yet; and a
+  // transaction whose trace the site already serves. A published trace never goes back to
+  // pending, and a transaction published without its trace never stops the site. The base manifest says which traces
   // are served (`traced`); one written before it said so holds every such row it covers.
   const servedTraces = Array.isArray(base?.traced) ? new Set(base.traced) : null;
   const traceIsServed = (t) => (servedTraces ? servedTraces.has(t.txHash) : t.blockNumber <= (base?.head ?? -1));
   const capDir = join(mirrorDir, 'captures', instance);
+  // LATE TRACES: of transactions published without one. A backlog of them must not make new
+  // blocks wait, so a run adds at most `lateLimit`, oldest first, and leaves the others exactly
+  // as they are published. No limit without a base that says which traces it serves: that is a
+  // first publish, or one that re-reads everything.
+  if (lateLimit !== null && servedTraces) {
+    const isLate = (t) => t.blockNumber <= baseHead && !servedTraces.has(t.txHash);
+    const candidates = new Map();
+    for (const hs of histories) for (const t of hs.transactions ?? []) if (fromHistory.has(t.blockNumber) && isLate(t)) candidates.set(t.txHash, t);
+    for (const t of follower.transactions ?? []) if (t.blockNumber >= fromBlock && !fromHistory.has(t.blockNumber) && isLate(t)) candidates.set(t.txHash, t);
+    let left = lateLimit;
+    for (const t of [...candidates.values()].sort((x, y) => x.blockNumber - y.blockNumber || x.txIndexInBlock - y.txIndexInBlock)) {
+      const row = replacement.get(t.txHash)?.row ?? t;
+      if (!TRACED_OUTCOMES.includes(row.outcome) || !isClearedBodySource(row.bodySource)) continue;
+      if (!replacement.has(t.txHash)) {
+        const names = archiveNames(row);
+        const ct = join(capDir, names.ct);
+        if (!existsSync(ct)) continue;
+        // One whose files are not whole yet does not use up the limit; past the limit nobody asks.
+        if (left > 0 && statedBytesProblem(row, readIfThere(ct),
+          names.sources === null ? null : readIfThere(join(capDir, names.sources)))) continue;
+      }
+      if (left > 0) left -= 1; else deferred.add(t.txHash);
+    }
+  }
   const rows = [];
   const copies = [];
   let firstPending = Infinity;
@@ -434,7 +463,10 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       // stated sources; a container that is not there is only missing.
       const ctBytes = readIfThere(ct), srcBytes = src === null ? null : readIfThere(src);
       const stale = statedBytesProblem(t0, ctBytes, srcBytes);
-      if (ctBytes === null && !traceIsServed(t0)) { rows.push(traceOnItsWay(t0)); continue; }
+      if (!traceIsServed(t0) && (ctBytes === null || deferred.has(t0.txHash) || (stale && t0.blockNumber <= baseHead))) {
+        rows.push(traceOnItsWay(t0));
+        continue;
+      }
       if (stale && ctBytes !== null) replacing.push({ tx: t0.txHash, blockHash: t0.blockHash ?? null });
       if (ctBytes === null || stale) {
         firstPending = Math.min(firstPending, t0.blockNumber);
@@ -484,7 +516,6 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   // Against the rows that are KEPT: a row cut by a hold above its listing block (a pending
   // trace, or an orphaned row left in a higher block) is as missing as one never written, so
   // the check repeats until the cut no longer moves.
-  const baseHead = base?.head ?? -1;
   const rowAt = new Map(rows.map((t) => [t.txHash.toLowerCase(), t.blockNumber]));
   let readyTo = firstPending === Infinity ? Math.max(-1, ...blocks.keys()) : firstPending - 1;
   let firstRowless = Infinity;
@@ -562,6 +593,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   // entries read; null when the run was given none, and then the count is "not kept").
   const counts = replacingCounts(replacing, replacingState);
   const onTheirWay = keptRows.filter((t) => t.outcome === TRACE_PENDING);
+  const lateAdded = !servedTraces ? 0 : keptRows.filter((t) => t.blockNumber <= baseHead
+    && TRACED_OUTCOMES.includes(t.outcome) && !servedTraces.has(t.txHash)).length;
   const manifest = {
     format: 'blocktracer/site-delta@1',
     instance,
@@ -590,6 +623,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     // is a trace that never arrives.
     tracesOnTheirWay: { count: onTheirWay.length,
       oldestBlock: onTheirWay.length ? Math.min(...onTheirWay.map((t) => t.blockNumber)) : null },
+    // Traces this run adds to transactions published before, and those it leaves for later runs.
+    lateTraces: { added: lateAdded, left: deferred.size, limit: lateLimit },
     pending: firstPending === Infinity ? null
       : { fromBlock: firstPending,
         // The transactions of that block without a container, and how many lack one in all,
@@ -613,7 +648,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     rowlessPublished: [...rowlessPublished].map(([txHash, block]) => ({ txHash, block }))
       .sort((a, b) => a.block - b.block || (a.txHash < b.txHash ? -1 : 1)),
     heldBelowPublished,
-    changed: head !== baseHead && heldBelowPublished === null,
+    // A run without a new block still publishes when it adds a trace.
+    changed: (head !== baseHead || lateAdded > 0) && heldBelowPublished === null,
   };
   return { snapshot, copies: keptCopies, manifest, replacingNext: counts.entries };
 }
@@ -1020,7 +1056,7 @@ export function reverifyLoader(rest) {
  * the computed delta, and the body gate (retained bodies, the store, the pinned verifier). Returns
  * `{ d, gate, error }`, `error` an exit code for a refused flag.
  */
-async function loadDeltaInputs(a, rest, base, { historyBodies = true, replacingState = null } = {}) {
+async function loadDeltaInputs(a, rest, base, { historyBodies = true, replacingState = null, lateLimit = null } = {}) {
   const follower = loadFollower(a.snapshot);
   // REPEATABLE: the history below the follower, then any sealed fill of its holes.
   const historyDirs = repeated(rest, '--history');
@@ -1030,7 +1066,7 @@ async function loadDeltaInputs(a, rest, base, { historyBodies = true, replacingS
   const d = computeDelta({ follower, history, redecided, mirrorDir: a.mirror,
                            instance: a.instance,
                            fromBlock: Number(a['from-block'] ?? 0), base,
-                           slug: typeof a.slug === 'string' ? a.slug : '', replacingState });
+                           slug: typeof a.slug === 'string' ? a.slug : '', replacingState, lateLimit });
   // Store bodies: the producers' retained copies first (the follower's and each set's
   // `bodies/`, plus any --bodies), then the store itself when --store-base is given.
   // A history's bodies/ is NOT part of its seal, so the full re-verify never reads it
@@ -1057,7 +1093,12 @@ export async function main(argv) {
     if (!a.snapshot || !a.mirror || !a.instance || !a.out) {
       console.error('usage: delta --snapshot DIR --mirror DIR --instance I --out DIR '
         + '[--history DIR]... [--redecided DIR]... [--runtime DIR] [--bodies DIR]... [--store-base URL] '
-        + '[--from-block N] [--base MANIFEST] [--replacing-state FILE]');
+        + '[--from-block N] [--base MANIFEST] [--replacing-state FILE] [--late-limit N]');
+      return 2;
+    }
+    const lateLimit = a['late-limit'] === undefined ? null : Number(a['late-limit']);
+    if (lateLimit !== null && (a['late-limit'] === true || !Number.isSafeInteger(lateLimit) || lateLimit < 1)) {
+      console.error('site-publish: --late-limit takes a whole number of 1 or more');
       return 2;
     }
     if (rest.includes('--recheck')) {
@@ -1072,7 +1113,7 @@ export async function main(argv) {
     // they are, whether or not this run publishes; a run that fails before them leaves it as it is.
     const statePath = typeof a['replacing-state'] === 'string' ? a['replacing-state'] : null;
     const state = statePath ? readReplacingState(statePath) : null;
-    const { d, gate, error } = await loadDeltaInputs(a, rest, base, { replacingState: state ? state.entries : null });
+    const { d, gate, error } = await loadDeltaInputs(a, rest, base, { replacingState: state ? state.entries : null, lateLimit });
     if (error) return error;
     if (statePath) writeReplacingState(statePath, d.replacingNext);
     const replacingStateSaid = !statePath ? REPLACING_NOT_KEPT
