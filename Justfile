@@ -745,6 +745,11 @@ chain-selftest:
     # run, a missing or unparseable record, a run that covered other sets or nothing, a
     # group/other-writable or symlinked record path). Every source mutant must redden it.
     node tools/chain/reverify-selftest.mjs
+    # Offline, stand-in converter and member check: the one-time remake of a chain's sealed
+    # re-decided sets (§6.2 ⑥) — which of two answers is kept (the later seal, unless only an
+    # earlier one is a matching trace), each container converted and checked or its row left
+    # out to be recorded again, stop and continue, and where the new sets may be written.
+    node tools/chain/remake-redecided-sets-selftest.mjs
     # Offline: the follower re-checks its block record at finality and replaces a block a
     # reorg replaced, with its rows re-decided (lib/finality.mjs), and bounds each tick so a
     # burst cannot hold off the next poll (lib/follower-tick.mjs).
