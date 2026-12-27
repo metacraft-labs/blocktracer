@@ -77,6 +77,7 @@ import { fileURLToPath } from "node:url";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolvePath(HERE, "..", "..");
 const FETCH = join(REPO_ROOT, "client", "hydrate", "fetch-engine.sh");
+const REPIN = join(REPO_ROOT, "client", "hydrate", "update-engine-pin.sh");
 const REAL_PIN = join(REPO_ROOT, "client", "hydrate", "engine-pin.txt");
 const NIM_SOURCE = join(REPO_ROOT, "client", "src", "debugger", "replay_engine.nim");
 const DEPLOY_WORKFLOW = join(REPO_ROOT, ".github", "workflows", "deploy-cloudflare-pages.yml");
@@ -372,7 +373,8 @@ createServer((req, res) => {
   }
   // The behaviour under test: 200 and the entry document, never a 404.
   res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-  res.end(ENTRY);
+  const own = join(origin, "index.html");
+  res.end(existsSync(own) ? readFileSync(own) : ENTRY);
 }).listen(0, "127.0.0.1", function () { writeFileSync(portFile, String(this.address().port)); });
 `;
 
@@ -417,6 +419,84 @@ const sleepSync = (ms) => {
         "deployed a NEW engine",
         "engine-pin-update",
       ]);
+    }
+  } finally {
+    child.kill();
+  }
+}
+
+// ── U. the re-pin writes a new engine, and only an engine ──────────────────
+//
+// `update-engine-pin.sh` takes what the origin serves now, so no hash can tell it that an
+// answer is wrong. The same origin as in 5c: a file that is gone is a 200 with an HTML page.
+{
+  const w = world(mkdtempSync(join(ROOT, "wU-")));
+  const copy = join(dirname(w.pin), "engine", "worker.js");
+  const portFile = join(ROOT, "wU.port");
+  const srvPath = join(ROOT, "pages-origin-u.mjs");
+  writeFileSync(srvPath, PAGES_ORIGIN_SERVER);
+  const entry = (wasmName) =>
+    writeFileSync(join(w.origin, "index.html"), `<!doctype html><a href="/${w.glueName}"></a><a href="/${wasmName}"></a>\n`);
+  entry(w.wasmName);
+  const child = spawn(process.execPath, [srvPath, w.origin, portFile], { stdio: "ignore" });
+  let port = "";
+  for (let i = 0; i < 200 && !port; i++) {
+    if (existsSync(portFile)) port = readFileSync(portFile, "utf8").trim();
+    if (!port) sleepSync(25);
+  }
+  const repin = (env = {}) => {
+    try {
+      const out = execFileSync("bash", [REPIN, `http://127.0.0.1:${port}`, w.pin],
+        { env: { ...process.env, ...env }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      return { code: 0, said: out };
+    } catch (e) {
+      return { code: e.status ?? -1, said: `${e.stdout ?? ""}\n${e.stderr ?? ""}` };
+    }
+  };
+  const files = () => [w.pin, copy].map((f) => (existsSync(f) ? sha256(readFileSync(f)) : "none")).join(" ");
+  const arm = (name, { env, code, phrases, writes }) => {
+    const before = files();
+    const r = repin(env);
+    const missing = phrases.filter((x) => !r.said.includes(x));
+    const wrote = files() !== before;
+    if (r.code !== code || missing.length || wrote !== writes)
+      bad(name, `exit ${r.code} (wanted ${code}), wrote ${wrote} (wanted ${writes}), never said ` +
+        `${JSON.stringify(missing)}\n${indent(r.said)}`);
+    else ok(name, `exit ${r.code}`);
+  };
+  const worker = join(w.origin, "worker.js");
+  try {
+    if (!port) bad("U the re-pin", "the loopback origin never reported a port, so no arm ran");
+    else {
+      arm("U0 a pin that is behind is rewritten, and the copy with it",
+        { code: 0, phrases: ["+// synthetic worker.js", "+# measured"], writes: true });
+      arm("U2 CONTROL: with both current it writes nothing",
+        { code: 0, phrases: ["Nothing to commit"], writes: false });
+      const current = readFileSync(w.pin, "utf8");
+      rmSync(copy);
+      arm("U1 a missing copy of worker.js is renewed while the pin is current",
+        { code: 0, phrases: ["+// synthetic worker.js"], writes: true });
+      if (readFileSync(w.pin, "utf8") !== current) bad("U1 leaves the pin as it was", "the pin changed");
+      rmSync(worker);
+      arm("U3 a worker.js that is gone is not replaced by the page served in its place",
+        { code: 1, phrases: ["is not worker.js", "Content-Type: text/html", "Nothing was written"], writes: false });
+      writeFileSync(worker, "<!DOCTYPE html><title>x</title>".padEnd(WORKER.length));
+      arm("U4 nor by a page under a script's type",
+        { code: 1, phrases: ["is not worker.js", "begins as an HTML page"], writes: false });
+      writeFileSync(worker, Buffer.concat([WORKER, Buffer.from("// another release\n")]));
+      arm("U5 CONTROL: another worker.js of like size is pinned, copied and shown",
+        { code: 0, phrases: ["+// another release", "REVIEW THIS DIFF"], writes: true });
+      writeFileSync(worker, WORKER.toString().repeat(9));
+      arm("U6 a file of quite another size is refused",
+        { code: 1, phrases: ["is not worker.js", "ENGINE_PIN_ANY_SIZE=1"], writes: false });
+      arm("U7 unless the caller says that the size is right",
+        { env: { ENGINE_PIN_ANY_SIZE: "1" }, code: 0, phrases: ["REVIEW THIS DIFF"], writes: true });
+      const noWasm = Buffer.alloc(WASM.length, 0x78);
+      const name = `assets/db_backend_bg.${sha256(noWasm).slice(0, 16)}.wasm`;
+      writeFileSync(join(w.origin, name), noWasm);
+      entry(name);
+      arm("U8 an engine that is no wasm module is refused, though its name fits its bytes",
+        { code: 1, phrases: ["is not pkg/db_backend_bg.wasm", "does not begin as a wasm module"], writes: false });
     }
   } finally {
     child.kill();

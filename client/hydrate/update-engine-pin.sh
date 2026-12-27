@@ -92,16 +92,48 @@ records=(
 	"pkg/db_backend_bg.wasm|${wasm_src}|immutable"
 )
 
+# A file that is gone is answered with status 200 and an HTML page (engine-pin.txt says when that
+# was measured), so a download that succeeds says nothing. The declared type and the first bytes
+# must not be those of another kind of file, and its size must be of the order of the pinned one: at least half
+# and at most twice. A real engine outside that range needs ENGINE_PIN_ANY_SIZE=1.
+refuse_other_file() {
+	# $1 = dest path, $2 = url, $3 = file, $4 = declared type, $5 = bytes
+	local why="" old
+	case "$(printf '%s' "$4" | tr '[:upper:]' '[:lower:]')" in
+	'' | application/octet-stream* | binary/octet-stream* | text/plain*) ;; # says nothing about the kind
+	*javascript*) [ "${1##*.}" = js ] || why="the origin declared Content-Type: $4" ;;
+	application/wasm*) [ "${1##*.}" = wasm ] || why="the origin declared Content-Type: $4" ;;
+	*) why="the origin declared Content-Type: $4" ;;
+	esac
+	if [ -z "${why}" ] && head -c 512 "$3" | LC_ALL=C tr -d '\000' | LC_ALL=C grep -ciE '<!doctype|<html' >/dev/null; then
+		why="the body begins as an HTML page"
+	fi
+	if [ -z "${why}" ] && [ "${1##*.}" = wasm ] && [ "$(head -c 4 "$3" | od -An -tx1 | tr -d ' \n')" != 0061736d ]; then
+		why="the body does not begin as a wasm module"
+	fi
+	if [ -z "${why}" ] && [ "${ENGINE_PIN_ANY_SIZE:-}" != 1 ]; then
+		old="$(awk -v d="$1" '$1 == d { print $4 }' "${pin}")"
+		if [ -n "${old}" ] && { [ "$(($5 * 2))" -lt "${old}" ] || [ "$5" -gt "$((old * 2))" ]; }; then
+			why="it has $5 bytes and the pinned one ${old}; ENGINE_PIN_ANY_SIZE=1 accepts the new size"
+		fi
+	fi
+	[ -z "${why}" ] && return 0
+	echo "update-engine-pin.sh: $2 is not ${1}: ${why}." >&2
+	echo "  Nothing was written." >&2
+	exit 1
+}
+
 new_lines=()
 for rec in "${records[@]}"; do
 	IFS='|' read -r d s m <<<"${rec}"
 	out="${tmp}/$(printf '%s' "${d}" | tr '/' '_')"
-	if ! curl -fsSL "${base}/${s}" -o "${out}"; then
+	if ! ct="$(curl -fsSL -w '%{content_type}' "${base}/${s}" -o "${out}")"; then
 		echo "update-engine-pin.sh: could not fetch ${base}/${s}" >&2
 		exit 1
 	fi
 	sha="$(sha256_of "${out}")"
 	bytes="$(wc -c <"${out}" | tr -d ' ')"
+	refuse_other_file "${d}" "${base}/${s}" "${out}" "${ct}" "${bytes}"
 
 	if [ "${m}" = "immutable" ]; then
 		want="$(printf '%s' "${s}" | grep -oE '[0-9a-f]{16}' | tail -1)"
@@ -146,13 +178,17 @@ if cmp -s "${pin}" "${tmp}/pin.new" && cmp -s "${copy}" "${tmp}/worker.js"; then
 	exit 0
 fi
 
+cp "${pin}" "${tmp}/pin.old" || exit 1
+[ ! -f "${copy}" ] || cp "${copy}" "${tmp}/copy.old" || exit 1
 cp "${tmp}/pin.new" "${pin}" || exit 1
 mkdir -p "$(dirname "${copy}")" && cp "${tmp}/worker.js" "${copy}" || exit 1
 
 echo ""
-echo "--- rewrote ${pin} and ${copy}. REVIEW AND COMMIT THIS DIFF:"
+echo "--- rewrote ${pin} and ${copy}. REVIEW THIS DIFF, against the files as they were, AND COMMIT IT:"
 echo ""
-git -C "${here}" --no-pager diff -- "${pin}" "${copy}" 2>/dev/null || diff -u "${tmp}/pin.old" "${pin}"
+[ -f "${tmp}/copy.old" ] || : >"${tmp}/copy.old"
+diff -u "${tmp}/pin.old" "${pin}"
+diff -u "${tmp}/copy.old" "${copy}"
 echo ""
 echo "  Then reconcile the constant the page shows a visitor:"
 echo "    client/src/debugger/replay_engine.nim's ReplayEngineWasmBytes must equal"
