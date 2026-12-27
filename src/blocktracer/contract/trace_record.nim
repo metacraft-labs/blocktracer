@@ -36,6 +36,11 @@ proc addReplay*(record, servedFacts, facts: JsonNode) =
   if servedFacts{"codeEdges"} != facts{"codeEdges"}:
     record["codeEdges"] = (if facts{"codeEdges"} == nil: newJArray() else: facts["codeEdges"])
 
+proc firstServedElsewhere*(servedFacts: JsonNode, blockHash: string): bool =
+  ## Whether the facts already served of a transaction name another block than `blockHash`,
+  ## the one that holds it now. False when none are served.
+  servedFacts != nil and servedFacts{"order"}{"block"}.getStr != blockHash
+
 proc addsReplay*(record: JsonNode): bool =
   ## Whether `record` says of the replay what the facts do not.
   record != nil and record.kind == JObject and (record.hasKey("replay") or record.hasKey("codeEdges"))

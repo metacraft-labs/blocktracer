@@ -5030,8 +5030,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # every later run. So the published trace stays, with its record (Static-Site-Architecture
     # §2.3b), and the result names it. A trace that differs for any other reason is still the
     # publisher's to refuse.
-    if traceDir.len > 0 and servedFacts != nil and
-       servedFacts{"order"}{"block"}.getStr != blockHash and cfg.changesPublished(traceDir):
+    if traceDir.len > 0 and firstServedElsewhere(servedFacts, blockHash) and
+       cfg.changesPublished(traceDir):
       removeDir(cfg.outDir / traceDir)
       keptTraces.incl txHash
     let recordNode = overlay.toJson
