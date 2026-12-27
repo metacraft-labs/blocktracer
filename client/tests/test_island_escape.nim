@@ -34,6 +34,7 @@ proc hostilePane(r: var Rand, p: seq[string]): EditorPane =
   result.listingCaption = randomString(r, p)
   result.attributionNote = randomString(r, p)
   result.coverageNote = randomString(r, p)
+  result.valuesNote = randomString(r, p)
   for _ in 0 .. r.rand(0 .. 2):
     var text = ""
     for _ in 0 .. r.rand(0 .. 4): text.add randomString(r, p) & "\n"
@@ -68,6 +69,7 @@ suite "the source island never carries a raw <":
         let j = parseJson(island)
         if j["reason"].getStr != pane.reason: bad.add "reason differs"
         if j["coverageNote"].getStr != pane.coverageNote: bad.add "coverageNote differs"
+        if j["valuesNote"].getStr != pane.valuesNote: bad.add "valuesNote differs"
         for k, d in pane.documents:
           if j["documents"][k]["path"].getStr != d.path: bad.add "path differs"
           if j["documents"][k]["text"].getStr != documentText(d): bad.add "text differs"

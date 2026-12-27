@@ -1838,3 +1838,27 @@ suite "10 — source beside the listing only where the rule shows the class":
   test "assertion count":
     expectCount(1 + positionedSubjects.len + 3 * positionedSubjects.len)
   removeDir(committedDir)
+
+suite "11 — a recording too long for values beside its lines says so":
+  test "the engine is asked only where a line can show a value, and only up to the limit":
+    check inlineValuesLoaded(true, InlineValuesMaxSteps)
+    check not inlineValuesLoaded(true, InlineValuesMaxSteps + 1)
+    check not inlineValuesLoaded(false, 1)
+
+  test "the sentence stands on the page exactly when the values are missing for that reason":
+    let doc = newSourceDocument("src/main.nr", "noir", "fn main() {\n}\n")
+    for (published, steps, said) in [(true, InlineValuesMaxSteps, false),
+                                     (true, InlineValuesMaxSteps + 1, true),
+                                     (false, InlineValuesMaxSteps + 1, false)]:
+      let pane = EditorPane(
+        availability: if published: srcSourceLevel else: srcUnverified,
+        documents: @[doc],
+        valuesNote: inlineValuesNote(published, steps))
+      check (pane.valuesNote.len > 0) == said
+      let island = decodeSourceIsland(encodeSourceIsland(pane), "src/main.nr", 1)
+      check island.valuesNote == pane.valuesNote
+      if said:
+        check pane.valuesNote in dbgc.renderSource(pane)
+        check pane.valuesNote in dbgc.renderSource(island)
+      else:
+        check "too long to show values" notin dbgc.renderSource(pane)

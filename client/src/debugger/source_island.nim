@@ -166,6 +166,7 @@ proc encodeSourceIsland*(p: EditorPane): string =
     # step, which is precisely the defect this module has recorded twice and which
     # `attributionNote` was added one line up to avoid a third time.
     "coverageNote": p.coverageNote,
+    "valuesNote": p.valuesNote,
     "activeIndex": p.activeIndex,
     "documents": docs,
   }
@@ -288,6 +289,7 @@ proc decodeSourceIsland*(raw: string; currentPath: string; currentLine: int):
   # right direction for a value the page did not carry: no explanation is worse
   # than an explanation and better than an invented one.
   result.coverageNote = payload{"coverageNote"}.getStr("")
+  result.valuesNote = payload{"valuesNote"}.getStr("")
   result.activeIndex = 0
   result.currentLine = currentLine
   let docs = payload{"documents"}

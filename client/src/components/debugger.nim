@@ -1422,6 +1422,12 @@ proc renderSource*(p: EditorPane; pos = DebugControlsPane()): string =
       ui:
         tdiv(class = "srccause", `aria-live` = "polite"):
           p(class = "btnote"): text p.coverageNote)
+  let withoutValues =
+    if p.valuesNote.len == 0: ""
+    else: (block:
+      ui:
+        tdiv(class = "srccause"):
+          p(class = "btnote"): text p.valuesNote)
 
   if not listing:
     # NO LOOP RAIL ABOVE THE TAB STRIP. `renderFlowRail` used to be the first
@@ -1439,7 +1445,7 @@ proc renderSource*(p: EditorPane; pos = DebugControlsPane()): string =
     # that one, which is what `.fv.now` and `.ntnow` have always shown before
     # any segment was targeted. Nothing a reader could see without operating the
     # removed control is different.
-    return rung & cause & attribution & wrap
+    return rung & cause & withoutValues & attribution & wrap
 
   # ── the instruction listing's own chrome ──────────────────────────────────
   #
@@ -1476,7 +1482,7 @@ proc renderSource*(p: EditorPane; pos = DebugControlsPane()): string =
              title = "BlockTracer cannot accept supplied sources yet. " &
                      "The instructions below are what this recording carries."):
         text "Supply sources"
-  renderPositionHead(pos) & rung & cause & attribution & why & wrap
+  renderPositionHead(pos) & rung & cause & withoutValues & attribution & why & wrap
 
 const ValueCutHint* = 24
   ## Above how many characters a Values row is given a `title` carrying its

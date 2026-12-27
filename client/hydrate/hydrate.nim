@@ -1050,7 +1050,8 @@ proc editorShape(p: EditorPane; pos: DebugControlsPane): Hash =
   ## position head — which is what `moveSourceMark` writes.
   var h: Hash = 0
   h = h !& hash($p.availability) !& hash(p.reason) !& hash(p.listingCaption) !&
-      hash(p.attributionNote) !& hash(p.coverageNote) !& hash(p.activeIndex) !&
+      hash(p.attributionNote) !& hash(p.coverageNote) !& hash(p.valuesNote) !&
+      hash(p.activeIndex) !&
       hash($p.flow) !& hash(p.breakpointsEnabled) !& hash(p.positionedSteps) !&
       hash(p.positionedOf) !& hash(pos.positioned) !& hash(pos.totalSteps) !&
       hash(p.documents.len)
@@ -3886,7 +3887,8 @@ proc hydrate() =
   # by file and line against rows that are step ordinals.
   h.session = openLiveSession(
     h.service,
-    sourceIsPublished = islandAvailability(ui.island) == srcSourceLevel)
+    sourceIsPublished = islandAvailability(ui.island) == srcSourceLevel,
+    totalSteps = h.base.controls.totalSteps)
   # The mounted views report their viewport on EVERY scroll and resize event
   # (`measureMounted`), and the store's default scheduler applies each report
   # at once — so a wheel gesture asks for one call-trace section per scroll

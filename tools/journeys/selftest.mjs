@@ -1583,6 +1583,30 @@ const ARMS = [
     assertion: "opening the file list moves neither the source nor the row it opened from",
   },
   {
+    id: "LR1/a-page-without-source-asks-for-the-values-beside-the-lines",
+    why:
+      "Ask the engine for `ct/load-flow` on every page again, which is what this" +
+      " route did until a 21,014-step recording took 20 s per step. The answer is" +
+      " dropped on a page without source, so nothing on screen changes: only a" +
+      " journey that watches the requests can tell.",
+    file: join(CLIENT, "src", "debugger", "session_view.nim"),
+    find: "  sourceIsPublished and totalSteps <= InlineValuesMaxSteps",
+    replace: "  true",
+    journey: "a-step-in-a-long-recording-stays-fast",
+    assertion: "a page that shows no source never asks for the values beside the lines",
+  },
+  {
+    id: "LR2/the-engine-logs-again",
+    why:
+      "Start the worker with its console untouched. The session works and shows" +
+      " the same; the engine writes 63,229 lines while it opens this recording.",
+    file: join(CLIENT, "hydrate", "engine_transport.nim"),
+    find: '"console[k] = () => {};\\n" +',
+    replace: '"void 0;\\n" +',
+    journey: "a-step-in-a-long-recording-stays-fast",
+    assertion: "the engine's own log is off",
+  },
+  {
     id: "FJ1/the-landing-forgets-which-frame-it-resolved",
     why:
       "Discard the frame `resolveLanding` identified, keeping the coordinate —" +

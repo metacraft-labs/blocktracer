@@ -284,6 +284,9 @@ proc debugSessionFor*(r: DataRoot, info: ChainInfo, hash: string): DebugSessionV
   # boundary is between source and DISASSEMBLY, and it is stated the same way.
   if result.editor.coverageNote.len == 0:
     result.editor.coverageNote = disassemblyCoverageNote(result, t.positions)
+  # After the ladder too: it settles whether the pane is at source level.
+  result.editor.valuesNote = inlineValuesNote(
+    result.editor.availability == srcSourceLevel, result.controls.totalSteps)
   # THE CALL TRACE, AND IT IS NOT PART OF THAT CONTEST. The three calls above
   # compete for the CODE pane — a bundle beats positions beats a listing — and
   # this fills a different pane from a different object, so it runs outside the

@@ -107,7 +107,26 @@ func capabilityReason*(c: EngineCapability): string =
 proc startWorkerImpl(url: cstring; onMessage: proc(raw: cstring)): bool {.importjs: """
 (function(u, cb){
   try {
-    var w = new Worker(u, { type: 'module' });
+    var at = new URL(u, location.href);
+    if (at.origin !== location.origin)
+      throw new Error('it is on another origin than this page');
+    // THE ENGINE IS STARTED WITH ITS LOG OFF. It logs several lines per step of
+    // the recording while it opens one (63,075 on 21,014 steps), and each is
+    // formatted and handed to the browser whether or not anybody looks: on
+    // 8,534 steps that was 2.6 of the 3.2 seconds to a ready session. The
+    // engine has no switch for it and its files are served as published, so the
+    // worker begins with this script and imports the engine from its own URL.
+    // `console.error` stays. Nothing is posted to the worker before it says
+    // `wasm-loaded`, so no message can arrive before the engine listens.
+    var start = "for (const k of ['log', 'info', 'debug', 'warn']) " +
+      "console[k] = () => {};\n" +
+      "import(" + JSON.stringify(at.href) + ").catch((e) => postMessage(" +
+      "{ type: 'worker-error', error: " +
+      "e instanceof TypeError && /module/i.test(e.message) ? " +
+      JSON.stringify('the worker script at ' + u + ' could not be loaded') +
+      " : String((e && e.message) || e) }));";
+    var w = new Worker(URL.createObjectURL(
+      new Blob([start], { type: 'text/javascript' })), { type: 'module' });
     globalThis.__btReplayWorker = w;
     w.onmessage = function(e){
       var d = e.data;

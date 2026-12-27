@@ -487,6 +487,9 @@ type
       ## which the page does not carry, so a hydrated pane cannot recompute it
       ## and the cause would appear on the served page and vanish on the
       ## visitor's first step.
+    valuesNote*: string
+      ## That the values are not drawn beside the lines, when the recording is
+      ## too long for it (`inlineValuesNote`). Empty otherwise.
     documents*: seq[SourceDocument]
     activeIndex*: int         ## which document the pane shows
     currentLine*: int         ## 0 when the session is not positioned
@@ -629,6 +632,26 @@ func docAnchor*(path: string): string =
   ## Same folding as `lineAnchor` and a different prefix, so a document id can
   ## never collide with one of its own line ids.
   "D-" & pathSlug(path)
+
+const InlineValuesMaxSteps* = 2_000
+  ## The longest recording whose lines carry their values.
+  ##
+  ## They come from the engine's `ct/load-flow`, asked at every step and
+  ## answered with every step of the call the debugger is in; the request
+  ## cannot be bounded. Measured in a browser: 1.2 MB and 0.9 s of a blocked
+  ## page per step of the session at 2,034 steps, 85 MB at 21,014. A call is
+  ## never longer than its recording, so the recording's length bounds it.
+
+func inlineValuesLoaded*(sourceIsPublished: bool; totalSteps: int): bool =
+  ## Whether a live session asks for the values beside the lines: only a pane
+  ## at source level draws them, and only a recording short enough can.
+  sourceIsPublished and totalSteps <= InlineValuesMaxSteps
+
+func inlineValuesNote*(sourceIsPublished: bool; totalSteps: int): string =
+  ## What the code pane says when its lines carry no values for that length.
+  if not sourceIsPublished or inlineValuesLoaded(true, totalSteps): return ""
+  "This recording is too long to show values beside the lines. The Values " &
+    "pane has them for the current step."
 
 func activeIndexOf*(p: EditorPane): int =
   ## The index of the document `activeDocument` returns, or -1 when there is
