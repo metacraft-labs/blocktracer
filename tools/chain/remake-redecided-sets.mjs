@@ -69,6 +69,7 @@ import { createHash } from 'node:crypto';
 import { TRACED_OUTCOMES } from './lib/refusal.mjs';
 import { readSealedRedecidedSet, sealRedecidedSet, RedecidedSetRefused } from './lib/redecided-set.mjs';
 import { fileDigests } from './lib/replay.mjs';
+import { assertPublishableProvenance, publishableProblems } from './lib/publishable.mjs';
 
 export const LEFT_OUT_SETS = Object.freeze(['hist-sample', 'hist-sample-set']);
 export const REMADE_SUFFIX = '-remade';
@@ -344,6 +345,10 @@ export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDi
     for (const t of s.set.transactions) {
       if (!TX_RE.test(String(t.txHash))) throw new RedecidedSetRefused(`${s.dir}: a row's txHash is not a transaction hash`);
     }
+    // Asked before any work, of a copy (the gate drops legacy members): the new set is written
+    // through the same gate, and a refusal there would come only after every conversion.
+    const problems = publishableProblems(structuredClone(s.set));
+    if (problems.length) throw new RedecidedSetRefused(`${s.dir}: its provenance is not publishable, so no new set can be made from it: ${problems.join('; ')}`);
   }
   const chains = new Set(sets.map((s) => s.set.chain));
   if (chains.size !== 1) throw new RedecidedSetRefused(`the sets are of ${chains.size} chains: ${[...chains].join(', ')}`);
@@ -459,11 +464,14 @@ export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDi
       rmSync(out, { recursive: true });
       line.note = 'every kept row was left out: no new set'; say(line); continue;
     }
-    writeFileSync(join(out, 'snapshot.json'), JSON.stringify({
+    // A new set is a snapshot the site publishes from: its provenance passes the same gate as
+    // every other snapshot writer's (Chain-Data-Ingestion §4.9), here and not only upstream.
+    const doc = assertPublishableProvenance({
       ...s.set, transactions: keptRows,
       remadeFrom: { set: names[i], sha256: s.seal.sha256, sealSha256: sealShas[i], sealedAt: sealedAt(s), inputsSha256, rowsSha256 },
       remadeCounts: counts, remadeLeftOut: leftOut,
-    }, null, 1) + '\n');
+    }, 'remake-redecided-sets.mjs');
+    writeFileSync(join(out, 'snapshot.json'), JSON.stringify(doc, null, 1) + '\n');
     if (statSync(join(out, 'snapshot.json')).size > MAX_SNAPSHOT_BYTES) {
       throw new RedecidedSetRefused(`${out}/snapshot.json is above ${MAX_SNAPSHOT_BYTES} bytes; the site unit would not take it as a set`);
     }

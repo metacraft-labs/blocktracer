@@ -318,6 +318,22 @@ test('a tool that does not answer stops the run; only its own refusal leaves a r
   }
 }
 
+test('a set whose provenance is not publishable is refused before any work');
+{
+  const c = join(tmp, 'unpublishable'); mkdirSync(c);
+  makeSet(c, 's', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
+  // the seal covers snapshot.json, so the bad provenance is sealed in, as an upstream fault would be
+  const d = join(c, 'redecide', 's');
+  const snap = JSON.parse(readFileSync(join(d, 'snapshot.json'), 'utf8'));
+  snap.provenance = { kind: 'redecided-set', note: 'read from https://node.example.org:8080/rpc' };
+  rmSync(join(d, 'SEALED.json')); writeFileSync(join(d, 'snapshot.json'), JSON.stringify(snap));
+  sealRedecidedSet(d);
+  let msg = ''; try { await remakeSets({ chainDir: c, outDir: join(c, 'remade'), metaDatV7: conv, ctMemberDiff: diff }); } catch (e) { msg = e.message; }
+  ck('a URL in an input\'s provenance: refused by name before any conversion, nothing written',
+    /provenance is not publishable/.test(msg) && /holds a URL, host or IP address/.test(msg)
+    && !existsSync(join(c, 'remade', '.work')) && !existsSync(join(c, 'remade', 's' + REMADE_SUFFIX)));
+}
+
 test('after a stop, no worker takes another row');
 {
   const c = join(tmp, 'stop-workers'); mkdirSync(c);
@@ -467,7 +483,7 @@ test('what the review found: a resealed input, changed winners, OUT in redecide/
 }
 
 rmSync(tmp, { recursive: true, force: true });
-const EXPECTED = 104;
+const EXPECTED = 105;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) { console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`); process.exit(1); }
 if (failed) { console.error(`\nFAIL — ${failed} problem(s)`); process.exit(1); }
