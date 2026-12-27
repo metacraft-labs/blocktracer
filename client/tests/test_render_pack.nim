@@ -1153,10 +1153,13 @@ suite "the pack CLI: S2 delta shards make a tick's hashes findable before a rele
 
   test "the descriptor gains ONE delta, and every new transaction is in its shards":
     let meta = parseJson(readFile(packDir / "idx" / "hash" / "meta.json"))
-    check meta["deltas"].len == 1 and meta["deltas"][0]["dir"].getStr == "d-gB"
+    check meta["deltas"].len == 1
+    let dir = meta["deltas"][0]["dir"].getStr
+    check dir.len == 34 and dir.startsWith("d-")
+    check meta["deltas"][0]["chain"].getStr == "aztec-mainnet"
     var inDelta = initHashSet[string]()
     for sh in meta["deltas"][0]["shards"]:
-      let d = decodeHashShard(readFile(packDir / "idx" / "hash" / "1" / "d-gB" /
+      let d = decodeHashShard(readFile(packDir / "idx" / "hash" / "1" / dir /
                                        sh.getStr & ".bin"))
       check d.err.len == 0
       for e in d.entries: inDelta.incl e.identifier.toLowerAscii
@@ -1173,6 +1176,22 @@ suite "the pack CLI: S2 delta shards make a tick's hashes findable before a rele
     check pack(work / "pack-again") == 0
     let meta = parseJson(readFile(work / "pack-again" / "idx" / "hash" / "meta.json"))
     check meta["deltas"].len == 1
+
+  test "a pack takes in the layer that an earlier pack of its chain left in the data tree":
+    let before = parseJson(readFile(packDir / "idx" / "hash" / "meta.json"))
+    let hash = "0x" & "5a".repeat(31) & "00"
+    let own = work / "layer-of-an-earlier-pack"
+    var stored = before
+    discard addIndexLayer(own, own, "aztec-mainnet", stored,
+      @[HashEntry(encoding: "hex", identifier: hash, chain: "aztec-mainnet", kind: hkTx)])
+    copyDir(own / "idx" / "hash" / "1", work / "B" / "idx" / "hash" / "1")
+    writeFile(work / "meta.json", pretty(%*{"indexVersion": "1", "prefixLen": before["prefixLen"],
+      "shardCount": 1, "entryCount": 0, "shards": ["0000"], "deltas": [stored["deltas"][^1]]}))
+    check pack(work / "pack-folds") == 0
+    removeDir(work / "B" / "idx")
+    let meta = parseJson(readFile(work / "pack-folds" / "idx" / "hash" / "meta.json"))
+    check meta["deltas"].len == 1
+    check meta["deltas"][0]["entryCount"].getInt == before["deltas"][0]["entryCount"].getInt + 1
 
 
 suite "a pack carries the hydration bundle its pages name":

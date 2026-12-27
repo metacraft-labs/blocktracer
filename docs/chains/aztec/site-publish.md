@@ -535,7 +535,7 @@ and ΔF (blocks newly finalized) can change:
 | `/<slug>`, `/<slug>/blocks`, `/<slug>/txs`, `/`, `/chains`, `/about` | head, counts, reach and summary figures | 6 pages | 6 pages, **and** `/`, `/chains` need the *other* chains' summaries (§8.3) |
 | `/<slug>/address/<a>` (+ `/code`, and each segment page the publish adds or whose content changes) for a touched by ΔT | address history | per address | per address touched |
 | `sitemap.xml` | **one global object: 288,187 URLs, 37 MB**, which is also nearly 6× the protocol's 50,000-URL limit per file | 1 × 37 MB | **S1:** a sitemap index plus per-chain, per-epoch sitemaps. Sealed epochs are immutable; per publish the open epoch's file and the index change |
-| `idx/hash/**` (global hash search) | new hashes; shards are version-addressed and immutable (Search-And-Routing §5) | full rebuild | **S2:** a delta layer. `idx/hash/meta.json` lists the base version plus ordered delta shards, and `searchboot` reads both. A periodic release folds the deltas |
+| `idx/hash/**` (global hash search) | new hashes; shards are version-addressed and immutable (Search-And-Routing §5) | full rebuild | **S2:** a delta layer. `idx/hash/meta.json` lists the base version plus the layers, and `searchboot` reads both. Each publish takes its chain's smaller layers into its own, so a few layers stay (`addIndexLayer`). A layer's directory is named by its content, so no stored part is rewritten |
 
 **The predicted set is proven, not trusted.** A new test renders **all** routes for a
 fixture generation G and for G+1 (G plus some blocks, txs and a finality move) and
@@ -598,11 +598,11 @@ drop to 300 s.
 A generation therefore still changes exactly when content changes, and a publish now
 costs O(Δ + one epoch).
 
-**The exception is a trace record that changes.** `/d/<slug>/ts/<v>/**` is immutable, so a
-row decided again (its trace was made, or withdrawn) moves the layer on: the ingest writes
-every record under a new `<v>`, once per publish however many rows changed, and the root
-names it. That publish costs O(transactions) objects. A new transaction does not cause it.
-The render pack compares the two versions and writes the changed transactions' pages again.
+**A trace record that changes** costs O(1) objects too. `/d/<slug>/ts/<v>/**` is immutable, so a
+row decided again (its trace was made, or withdrawn) gets a record under a version of its own,
+which the transaction's state entry names (`traceVersion`, Static-Site-Architecture §2.3b). The
+layer's version, which the root names, does not move. The render pack compares the records and
+writes the changed transactions' pages again.
 A full ingest has no base and starts at version 1 again, so it must not be published over a
 chain whose store holds that version with other records.
 

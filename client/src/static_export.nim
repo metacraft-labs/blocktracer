@@ -1039,58 +1039,18 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
     if seg != delta.chain:
       declared.add (if route == "/": "index.html" else: route.strip(chars = {'/'}) & "/index.html")
   # S2: the hashes this pack added, as a DELTA layer over the stored index
-  # (`--hash-meta`, the descriptor the store serves now). A release folds them.
+  # (`--hash-meta`, the descriptor the store serves now), which takes in this chain's smaller
+  # layers from the data tree (`addIndexLayer`).
   let params = commandLineParams()
   let mi = params.find("--hash-meta")
   if mi >= 0 and mi + 1 < params.len:
     var meta = parseJson(readFile(params[mi + 1]))
-    let prefixLen = meta["prefixLen"].getInt
-    let dir = "d-" & chainInfo(root, delta.chain).generation
     var entityRoutes: seq[string]
     for route in routes:
       if route.strip(chars = {'/'}).split('/').len == 3: entityRoutes.add route
     let entries = hashEntries(root, entityRoutes)
-    proc writeDelta(ver: string, es: seq[HashEntry]): JsonNode =
-      var byPrefix = initTable[string, seq[HashEntry]]()
-      for e in es:
-        byPrefix.mgetOrPut(hashPrefix(e.encoding, e.identifier, prefixLen), @[]).add e
-      var ps: seq[string]
-      for k in byPrefix.keys: ps.add k
-      ps.sort()
-      var shards = newJArray()
-      for p in ps:
-        let rel = "idx" / "hash" / ver / dir / p & ".bin"
-        ensureDir(parentDir(OutputDir / rel))
-        writeFile(OutputDir / rel, encodeHashShard(byPrefix[p], prefixLen))
-        declared.add rel
-        shards.add %p
-      %*{"dir": dir, "entryCount": es.len, "shards": shards}
-    proc appendDelta(node: JsonNode, d: JsonNode) =
-      var kept = newJArray()
-      if node{"deltas"} != nil:
-        for x in node["deltas"]:
-          if x{"dir"}.getStr != dir: kept.add x     # a re-run replaces its own delta
-      kept.add d
-      node["deltas"] = kept
-    var hexEntries: seq[HashEntry]
-    for e in entries:
-      if e.encoding == HashIndexLegacyEncoding: hexEntries.add e
-    let v1 = meta{"indexVersion"}.getStr(HashIndexVersion)
-    var v1Delta: JsonNode = nil
-    if hexEntries.len > 0:
-      v1Delta = writeDelta(v1, hexEntries)
-      appendDelta(meta, v1Delta)
-    if meta{"versions"} != nil:
-      for v in meta["versions"]:
-        let ver = v{"version"}.getStr
-        if ver == v1:
-          if v1Delta != nil: appendDelta(v, v1Delta)
-        elif entries.len > 0:
-          appendDelta(v, writeDelta(ver, entries))
-    ensureDir(OutputDir / "idx" / "hash")
-    writeFile(OutputDir / "idx" / "hash" / "meta.json", pretty(meta))
-    declared.add "idx/hash/meta.json"
-    echo "  + hash index delta " & dir & ": " & $entries.len & " entries"
+    declared.add addIndexLayer(OutputDir, dataDir, delta.chain, meta, entries)
+    echo "  + hash index: " & $entries.len & " entries, " & $meta{"deltas"}.getElems.len & " layer(s)"
   let files = sitemapFiles(root)
   var touched = sitemapFilesOf(root, routes)
   # Every pack writes the site part as well: it is tiny, every chain's pack can build it,

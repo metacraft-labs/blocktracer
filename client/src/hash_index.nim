@@ -7,6 +7,7 @@
 import std/[os, strutils, algorithm, sets, tables, json]
 import blocktracer/contract/hashshard
 import blocktracer/contract/identifier_encoding
+import blocktracer/contract/sha256
 import ssr
 import reader
 
@@ -264,6 +265,112 @@ proc writeGlobalHashIndex*(outDir: string, entries: seq[HashEntry]) =
       $v2prefixes.len & " shards (v" & HashIndexVersionAll & ", all encodings, " &
       "largest " & $v2largest & " B) — published alongside v" & HashIndexVersion &
       " per Publishing-And-Caching §6.1"
+
+# ── THE LAYERS CONTINUOUS PUBLISHES ADD (S2) ────────────────────────────────
+
+const LayerFoldRatio* = 4
+  ## A new layer takes in every earlier layer of its chain that is less than this many times
+  ## its own size. Each layer that stays is then at least four times the next newer one, so
+  ## their number grows with the logarithm of the entries and not with the number of publishes:
+  ## a search asks one request per layer that holds its prefix.
+
+type StoredLayer = tuple[ok: bool, entries: seq[HashEntry]]
+
+proc readLayer(verDir: string, layer: JsonNode): StoredLayer =
+  ## The entries of a layer from `verDir`, or `ok = false` when it is not there whole.
+  if layer{"dir"}.getStr.len == 0: return
+  for s in layer{"shards"}.getElems:
+    let p = verDir / layer{"dir"}.getStr / s.getStr & ".bin"
+    if not fileExists(p): return
+    let dec = decodeHashShard(readFile(p))
+    if dec.err.len > 0: return
+    result.entries.add dec.entries
+  result.ok = result.entries.len == layer{"entryCount"}.getInt(-1)
+
+proc addIndexLayer*(outDir, dataDir, chain: string, meta: JsonNode,
+                    entries: seq[HashEntry]): seq[string] =
+  ## Add `entries`, all of `chain`, to the stored index that `meta` describes: write the layer
+  ## under `outDir/idx/hash/`, change `meta` to name it, and return the keys written.
+  ##
+  ## NO STORED OBJECT IS EVER REWRITTEN. A layer's directory is named by its content, `d-` and
+  ## the first 32 hex digits of a SHA-256, so other bytes always have another name. That is what
+  ## lets every cache keep these objects for a year; only `meta.json` changes in place.
+  ##
+  ## FOLDING. `dataDir` holds the layers this chain published before. The new layer takes in the
+  ## smaller ones (`LayerFoldRatio`), and `meta` names it in their place. Their objects stay in the
+  ## store for readers that still hold the previous `meta.json`. A layer of another chain, one
+  ## that names no chain, and one that `dataDir` does not hold whole stay as they are: a layer is a
+  ## set of entries, so leaving one out of a fold loses nothing.
+  let prefixLen = meta["prefixLen"].getInt
+  var keys: seq[string]
+  for e in entries:
+    if e.chain != chain:
+      raise newException(ValueError, "a new index entry names chain '" & e.chain & "', not '" & chain & "'")
+
+  proc layerFor(node: JsonNode, ver: string, fresh: seq[HashEntry]): JsonNode =
+    let verDir = dataDir / "idx" / "hash" / ver
+    var all: seq[HashEntry]
+    var seen = initHashSet[string]()
+    proc take(es: seq[HashEntry]) =
+      for e in es:
+        let k = e.encoding & "|" & e.identifier & "|" & e.chain & "|" & $e.kind
+        if not seen.containsOrIncl(k): all.add e
+    take fresh
+    var kept = node{"deltas"}.getElems
+    # Newest first, and again from the newest whenever the layer grew: what it did not take in
+    # before may be small beside it now.
+    var i = kept.high
+    while i >= 0:
+      let old = kept[i]
+      if old{"chain"}.getStr == chain and old{"entryCount"}.getInt < LayerFoldRatio * all.len:
+        let stored = readLayer(verDir, old)
+        if stored.ok:
+          take stored.entries
+          kept.delete i
+          i = kept.high
+          continue
+      dec i
+    var byPrefix = initTable[string, seq[HashEntry]]()
+    for e in all:
+      byPrefix.mgetOrPut(hashPrefix(e.encoding, e.identifier, prefixLen), @[]).add e
+    var prefixes: seq[string]
+    for p in byPrefix.keys: prefixes.add p
+    prefixes.sort()
+    var shards: seq[tuple[prefix, bytes: string]]
+    var content = ""
+    for p in prefixes:
+      let bytes = encodeHashShard(byPrefix[p], prefixLen)
+      shards.add (p, bytes)
+      content.add p & " " & sha256Hex(bytes) & "\n"
+    let dir = "d-" & sha256Hex(content)[0 ..< 32]
+    var names = newJArray()
+    for (p, bytes) in shards:
+      let rel = "idx/hash/" & ver & "/" & dir & "/" & p & ".bin"
+      createDir(parentDir(outDir / rel))
+      writeFile(outDir / rel, bytes)
+      keys.add rel
+      names.add %p
+    result = newJArray()
+    for k in kept:
+      if k{"dir"}.getStr != dir: result.add k      # a re-run replaces its own layer
+    result.add %*{"dir": dir, "chain": chain, "entryCount": all.len, "shards": names}
+
+  var hexEntries: seq[HashEntry]
+  for e in entries:
+    if e.encoding == HashIndexLegacyEncoding: hexEntries.add e
+  let v1 = meta{"indexVersion"}.getStr(HashIndexVersion)
+  if hexEntries.len > 0:
+    meta["deltas"] = layerFor(meta, v1, hexEntries)
+  for v in meta{"versions"}.getElems:
+    let ver = v{"version"}.getStr
+    if ver == v1:
+      if hexEntries.len > 0: v["deltas"] = meta["deltas"]
+    elif entries.len > 0:
+      v["deltas"] = layerFor(v, ver, entries)
+  createDir(outDir / "idx" / "hash")
+  writeFile(outDir / "idx" / "hash" / "meta.json", pretty(meta))
+  keys.add "idx/hash/meta.json"
+  keys
 
 proc buildGlobalHashIndex*(outDir: string, root: DataRoot, routes: seq[string]) =
   ## The release's index: every chain's entries, from the routes the site publishes.

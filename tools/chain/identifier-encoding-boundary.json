@@ -376,12 +376,8 @@
             "why": "the browser half — computes the shard path in a tab from the query alone, which is the whole of §5's `the client computes the shard path directly`"
           },
           {
-            "path": "client/src/static_export.nim",
-            "why": "the GLOBAL index's release: the only place that has seen every chain, and the only caller that may write `/idx/hash/**`; its continuous-publish delta layer keys each entry through `hashPrefix` itself"
-          },
-          {
             "path": "client/src/hash_index.nim",
-            "why": "the global index's entries and writer (`hashEntries`, `writeGlobalHashIndex`), moved out of `static_export.nim` (#139): it keys every entry through `identifierIndexKey` and shards it by `hashPrefix`, and the opening's one-chain rebuild over the stored index goes through it"
+            "why": "the global index's entries and writer (`hashEntries`, `writeGlobalHashIndex`), moved out of `static_export.nim` (#139): it keys every entry through `identifierIndexKey` and shards it by `hashPrefix`, and the opening's one-chain rebuild over the stored index and the layer a continuous publish adds (`addIndexLayer`) go through it"
           },
           {
             "path": "client/tests/test_render_pack.nim",
