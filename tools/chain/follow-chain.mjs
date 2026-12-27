@@ -145,7 +145,7 @@ import { join, resolve, basename } from 'node:path';
 
 import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers,
          parseReplayBudgetS, parseBlockBudgetS, BlockBudgets, blockBudgetSpent,
-         metaDatV7Problem, ContainerConversionFailed }
+         metaDatV7Problem, ContainerConversionFailed, CONVERTIBLE_COMPACT_THRESHOLD }
   from './lib/replay.mjs';
 import { assertRefusalsAreClosed, chainPublishedNoPublicExecution } from './lib/refusal.mjs';
 import { startBodyProxy, nodeBodyPublicCalls } from './lib/body-proxy.mjs';
@@ -260,15 +260,16 @@ const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH);
 //
 // `ctfs-container.md` §1e's threshold is a CEILING IN RAW BYTES. A container at
 // or below it is written at container version 6 with profile byte 1; one above
-// it is written full, at version 5. ZERO therefore means "never compact", and
-// is the default, so a run that does not pass this writes exactly the
-// containers it wrote before the option existed.
+// it is written full, at version 5. ZERO means "never compact". It is NOT the
+// default: every traced row's container is converted to meta.dat 7, and
+// meta-dat-v7 refuses a version-5 container. The default is the deployed
+// follower's 1 GiB (lib/replay.mjs CONVERTIBLE_COMPACT_THRESHOLD).
 //
 // It is read here and forwarded unconditionally rather than only when set —
 // see `lib/replay.mjs` for why an option exercised only on request is an option
 // whose absence is found by the one run that needs it.
 const compactThreshold = (() => {
-  const raw = arg('compact-threshold', process.env.CT_COMPACT_THRESHOLD ?? '0');
+  const raw = arg('compact-threshold', process.env.CT_COMPACT_THRESHOLD ?? String(CONVERTIBLE_COMPACT_THRESHOLD));
   if (!/^[0-9]+$/.test(String(raw))) {
     die(`--compact-threshold must be a non-negative integer of raw bytes, got [${raw}]. ` +
         'It is a CEILING: 0 means never compact, and a value below a container\'s own ' +

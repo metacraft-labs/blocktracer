@@ -1253,6 +1253,13 @@ export function metaDatV7Problem(path) {
  *  there on a live testnet replay of 31,950 steps: compact at 6,590,206 B, converted, opened. */
 export const CONVERTIBLE_COMPACT_THRESHOLD = 1073741824;
 
+/** THE FIELDS OF A ROW THAT ARE A JUDGEMENT (ours), which a re-run clears before it decides the
+ *  row again; every other field is an observation from the chain and is never touched. */
+export const JUDGEMENT_FIELDS = Object.freeze(['refusal', 'refusalReason', 'reason', 'detail',
+  'storeOutcome', 'storeReason', 'container', 'containerBytes', 'containerSha256', 'sourcesSha256',
+  'sourceBundles', 'effects', 'recording', 'artifacts',
+  'skipped', 'roots', 'rootsAnyAgree', 'publicCalls']);
+
 /** Keep `t` as it is now; the returned function puts it back exactly, every key as it was and
  *  no other. A replay whose container could not be converted DECIDED NOTHING, so the row it
  *  started from (its outcome and its reason) is what stays: not a row with its judgement

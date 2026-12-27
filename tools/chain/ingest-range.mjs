@@ -162,7 +162,7 @@ import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
          chainPublishedNoPublicExecution, positionInBlock } from './lib/refusal.mjs';
 import { BlockBudgets, blockBudgetSpent, parseBlockBudgetS, parseReplayBudgetS, preflightToolchain,
          replayTransaction, metaDatV7Problem, ContainerConversionFailed,
-         CONVERTIBLE_COMPACT_THRESHOLD, keepRowAsFound } from './lib/replay.mjs';
+         CONVERTIBLE_COMPACT_THRESHOLD, keepRowAsFound, JUDGEMENT_FIELDS } from './lib/replay.mjs';
 import { startBodyProxy } from './lib/body-proxy.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { headerAnswerProblem, transactionsAnswerProblem } from './lib/block-answer.mjs';
@@ -995,10 +995,7 @@ async function decideRow(t, ctx) {
   // not. Every field that is a JUDGEMENT is dropped; every field that is an
   // OBSERVATION about the transaction — hash, block, index, revertCode, fee —
   // is untouched, because those came from the chain and not from us.
-  for (const k of ['refusal', 'refusalReason', 'reason', 'detail',
-                   'storeOutcome', 'storeReason', 'container', 'containerBytes', 'containerSha256', 'sourcesSha256',
-                   'sourceBundles', 'effects', 'recording', 'artifacts',
-                   'skipped', 'roots', 'rootsAnyAgree', 'publicCalls']) {
+  for (const k of JUDGEMENT_FIELDS) { // lib/replay.mjs
     delete t[k];
   }
 
@@ -1137,6 +1134,9 @@ async function decideRow(t, ctx) {
     rmSync(join(ctx.dir, ctRel), { force: true });
     rmSync(join(ctx.dir, srcRel), { force: true });
     putBack();
+    // COUNTED, so a row that can never be converted (a container over the threshold is written
+    // at version 5) is seen in the summary and not only as an exit 75 that repeats.
+    ctx.notConverted.push({ txHash: t.txHash, blockNumber: t.blockNumber, why: decided.conversionFailed });
     return { left: 'container-conversion-failed' };
   }
   const ms = Date.now() - started;
@@ -1189,7 +1189,7 @@ async function replayRange(dir) {
   const { pre, base, basePath, proxy, runtimeCommit } = session;
   const ctx = { proxy, dir, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
                 blocks: new BlockBudgets(blockBudgetS),
-                mismatchedBodies: [] };
+                mismatchedBodies: [], notConverted: [] };
   let stoppedBy = null;
   mkdirSync(join(dir, 'ct'), { recursive: true });
   mkdirSync(join(dir, 'sources'), { recursive: true });
@@ -1213,6 +1213,7 @@ async function replayRange(dir) {
   // WHICH of the run's own limits stopped it. The reason id is the same because
   // the statement is the same; the sentence differs because the operator's next
   // action differs — wait out a ban, or raise a budget.
+  const unconverted = new Set(ctx.notConverted.map((x) => x.txHash));
   if (stoppedBy) {
     for (const t of snap.transactions) {
       if (t.outcome !== 'not-attempted') continue;
@@ -1222,6 +1223,9 @@ async function replayRange(dir) {
       // otherwise overwrite a measured store outage with a sentence claiming the body is
       // served and nobody asked. The reason id is what distinguishes them.
       if (t.refusalReason !== 'not-attempted') continue;
+      // NOR IS A ROW IT REPLAYED WHOSE CONTAINER COULD NOT BE CONVERTED: it was reached, and it
+      // keeps the sentence it was found with (decideRow put it back).
+      if (unconverted.has(t.txHash)) continue;
       Object.assign(t, classifyRefusal({
         condition: stoppedBy === 'body-store-unreachable-this-run'
           ? 'body-source-could-not-be-asked' : stoppedBy,
@@ -1300,6 +1304,7 @@ async function replayRange(dir) {
     // driver, matching `backfill-bodies.mjs`, which exits 1 on `counts.mismatched`.
     bodySourceUnreachable: storeUnreachable,
     mismatchedBodies,
+    notConverted: ctx.notConverted,
     stoppedBy,
     wallMs: Date.now() - t0,
     perTxMs: perTxMs.length
@@ -1569,7 +1574,7 @@ async function runRedecide(nodeInfoAtStart) {
   set.runtimeCommit = runtimeCommit;
   const ctx = { proxy, dir: out, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
                 blocks: new BlockBudgets(blockBudgetS),
-                mismatchedBodies: [] };
+                mismatchedBodies: [], notConverted: [] };
 
   // A POOL BEHIND ONE PROXY. Each worker decides a CLONE and swaps it in when finished, so
   // a checkpoint taken while a replay is in flight saves that row as the placeholder it
@@ -1635,6 +1640,7 @@ async function runRedecide(nodeInfoAtStart) {
     runtimeCommit, mismatchedBodies: ctx.mismatchedBodies,
     outcomes: outcomeCounts(set.transactions),
     refusals: refusalCounts(set.transactions).byReason,
+    notConverted: ctx.notConverted,
     perTxMs: (() => { const ms = [...ctx.perTxMs].sort((a, b) => a - b);
       return ms.length ? { min: ms[0], median: ms[Math.floor(ms.length / 2)],
         max: ms[ms.length - 1] } : null; })(),

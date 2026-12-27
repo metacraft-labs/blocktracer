@@ -18,11 +18,11 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { keepRowAsFound, CONVERTIBLE_COMPACT_THRESHOLD } from './lib/replay.mjs';
+import { keepRowAsFound, CONVERTIBLE_COMPACT_THRESHOLD, JUDGEMENT_FIELDS } from './lib/replay.mjs';
 import { pendingRedecision } from './lib/redecided-set.mjs';
 import { assertRefusalsAreClosed } from './lib/refusal.mjs';
 
-const EXPECTED = 12;
+const EXPECTED = 14;
 const HERE = dirname(fileURLToPath(import.meta.url));
 let asserted = 0, failed = 0;
 const ok = (cond, what) => {
@@ -45,9 +45,10 @@ const original = structuredClone(row);
 ok(row.outcome === 'not-attempted' && row.refusalReason === 'not-attempted'
    && (() => { try { assertRefusalsAreClosed([row]); return true; } catch { return false; } })(),
    'CONTROL: the pending row is closed (not attempted, with its reason)');
-// What decideRow does before a replay: its judgement fields go, and the replay may add others.
+// What decideRow does before a replay (the same list it uses): its judgement fields go, and a
+// later step may add others.
 const putBack = keepRowAsFound(row);
-for (const k of ['refusal', 'refusalReason', 'reason', 'detail', 'storeOutcome']) delete row[k];
+for (const k of JUDGEMENT_FIELDS) delete row[k];
 row.bodyRetained = true;
 ok(throwsName(() => assertRefusalsAreClosed([row]), 'UnexplainedAbsence'),
    'CONTROL: the cleared row, kept as it is, is refused as an unexplained absence (the bug)');
@@ -68,22 +69,36 @@ ok((() => { try { assertRefusalsAreClosed([row]); return true; } catch { return 
 const SRC = readFileSync(join(HERE, 'ingest-range.mjs'), 'utf8');
 const checks = {
   kept: (s) => /async function decideRow\(t, ctx\) \{\n  const \{ proxy \} = ctx;\n  const putBack = keepRowAsFound\(t\);/.test(s),
-  putBack: (s) => /if \(decided\.conversionFailed\) \{[\s\S]{0,600}?putBack\(\);\n\s*return \{ left: 'container-conversion-failed' \};/.test(s),
+  putBack: (s) => /if \(decided\.conversionFailed\) \{[\s\S]{0,600}?\n\s*putBack\(\);\n[\s\S]{0,400}?return \{ left: 'container-conversion-failed' \};/.test(s),
   skip: (s) => /if \(r\.stop\) \{ stoppedBy = r\.stop; break; \}\n(?:\s*\/\/[^\n]*\n)*\s*if \(r\.left\) continue;\n(?:\s*\/\/[^\n]*\n)*\s*work\.bodySource = 'store';/.test(s),
+  cleared: (s) => s.includes('  for (const k of JUDGEMENT_FIELDS) { // lib/replay.mjs'),
+  counted: (s) => /putBack\(\);\n(?:\s*\/\/[^\n]*\n)*\s*ctx\.notConverted\.push\(/.test(s)
+    && (s.match(/notConverted: ctx\.notConverted,/g) ?? []).length === 2,
+  rewriteSkips: (s) => /if \(t\.refusalReason !== 'not-attempted'\) continue;\n(?:\s*\/\/[^\n]*\n)*\s*if \(unconverted\.has\(t\.txHash\)\) continue;/.test(s),
   noPublisher: (s) => s.includes('publishBinRefusal(publishBin, { publishes: !noPublish && !redecideMode })'),
   defaultThreshold: (s) => s.includes("arg('compact-threshold', process.env.CT_COMPACT_THRESHOLD ?? String(CONVERTIBLE_COMPACT_THRESHOLD))"),
 };
 const mutants = {
   kept: SRC.replace('  const putBack = keepRowAsFound(t);\n', '  const putBack = () => {};\n'),
-  putBack: SRC.replace("    putBack();\n    return { left: 'container-conversion-failed' };", '    return {};'),
+  putBack: SRC.replace('    putBack();\n', ''),
   skip: SRC.replace('      if (r.left) continue;\n', ''),
+  cleared: SRC.replace('  for (const k of JUDGEMENT_FIELDS) { // lib/replay.mjs', "  for (const k of ['refusalReason']) {"),
+  counted: SRC.replace('    notConverted: ctx.notConverted,\n', ''),
+  rewriteSkips: SRC.replace('      if (unconverted.has(t.txHash)) continue;\n', ''),
   noPublisher: SRC.replace('{ publishes: !noPublish && !redecideMode }', '{ publishes: !noPublish }'),
   defaultThreshold: SRC.replace('?? String(CONVERTIBLE_COMPACT_THRESHOLD))', "?? '0')"),
 };
-ok(checks.kept(SRC) && checks.putBack(SRC) && checks.skip(SRC),
-   'ingest-range: decideRow keeps the row first; a refused conversion puts it back and returns { left }; the worker skips it before stamping');
-ok(Object.entries(mutants).every(([k, m]) => m !== SRC && !checks[k](m)),
-   'MUTANTS: each of the five lines removed or reverted fails its own check (kept, putBack, skip, noPublisher, defaultThreshold)');
+ok(checks.kept(SRC) && checks.cleared(SRC) && checks.putBack(SRC) && checks.skip(SRC),
+   'ingest-range: decideRow keeps the row first and clears JUDGEMENT_FIELDS; a refused conversion puts it back and returns { left }; the worker skips it before stamping');
+ok(checks.counted(SRC) && checks.rewriteSkips(SRC),
+   'ingest-range: a row left unconverted is counted (notConverted, in the range and the re-decide summaries), and a stopped range run does not rewrite its sentence as "not reached"');
+const FOLLOW = readFileSync(join(HERE, 'follow-chain.mjs'), 'utf8');
+const followDefault = (s) => s.includes("arg('compact-threshold', process.env.CT_COMPACT_THRESHOLD ?? String(CONVERTIBLE_COMPACT_THRESHOLD))");
+ok(followDefault(FOLLOW) && !followDefault(FOLLOW.replace('?? String(CONVERTIBLE_COMPACT_THRESHOLD))', "?? '0')")),
+   'follow-chain, which converts every traced row too, has the same default (and its mutant fails)');
+const bad = Object.entries(mutants).filter(([k, m]) => m === SRC || checks[k](m)).map(([k]) => k);
+ok(bad.length === 0,
+   `MUTANTS: each of the ${Object.keys(mutants).length} changed lines removed or reverted fails its own check${bad.length ? ` — not: ${bad.join(', ')}` : ''}`);
 
 // ── B. no publisher for a re-decide ─────────────────────────────────────────────────────────
 console.log('B. a re-decide needs no publisher');
@@ -100,7 +115,8 @@ const range = cli(['--from', '1', '--to', '2', '--replay', '--state', join(tmp, 
 ok(range.status === 2 && /no publisher at/.test(range.stderr),
    `CONTROL: a range run that publishes is still refused without a publisher (rc ${range.status})`);
 const rangeNoPub = cli(['--from', '1', '--to', '2', '--replay', '--no-publish', '--state', join(tmp, 'state2')]);
-ok(!/no publisher/.test(rangeNoPub.stderr), 'CONTROL: …and with --no-publish it is not');
+ok(!/no publisher/.test(rangeNoPub.stderr) && /getNodeInfo/.test(rangeNoPub.stderr),
+   'CONTROL: …and with --no-publish it is not: it too stops at the node');
 rmSync(tmp, { recursive: true, force: true });
 
 // ── C. the default compact threshold ────────────────────────────────────────────────────────

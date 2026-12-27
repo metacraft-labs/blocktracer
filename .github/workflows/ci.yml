@@ -1471,7 +1471,7 @@ jobs:
         run: node tools/chain/remake-redecided-sets-selftest.mjs
 
       - name: Does a re-decide leave a row whose container could not be converted as it was?
-        # 12 assertions, offline: no node is reached and no runtime runs. Chain-Data-Ingestion
+        # 14 assertions, offline: no node is reached and no runtime runs. Chain-Data-Ingestion
         # §6.2 ⑥: a refused meta.dat 7 conversion leaves the row exactly as it was found (not
         # attempted, its own reason), a re-decide needs no publisher, and the default compact
         # threshold is one the converter accepts.
