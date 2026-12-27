@@ -3,7 +3,11 @@
 // delta can take them all together (Chain-Data-Ingestion §6.2 ⑥).
 //
 //   node tools/chain/remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT \
-//        --meta-dat-v7 BIN --ct-member-diff BIN [--plan] [SET...]
+//        --meta-dat-v7 BIN --ct-member-diff BIN [--jobs N] [--plan] [SET...]
+//   node tools/chain/remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT --check
+//
+// --check reads a finished OUT against its report and the inputs, and writes nothing (see
+// checkRemade below).
 //
 // With no SET, the sets are every CHAIN/redecide/*/ with a SEALED.json, except hist-sample and
 // hist-sample-set. One command per chain; it uses no network.
@@ -21,8 +25,11 @@
 //     Each container is converted with the uploader's tool (`meta-dat-v7`, which leaves a 7 as
 //     it is), and `ct-member-diff` then shows, from the files on disk, that the converted file
 //     has the same members with the same bytes except meta.dat's version, and decodes it in full.
-//     A container that cannot be converted, or whose check fails, is NAMED and its row is left
-//     out of the new set, to be recorded again; it is never published as it is.
+//     A container either tool REFUSES (exit 1 with its own "<file>: <reason>" line) is NAMED and
+//     its row is left out of the new set, to be recorded again; it is never published as it is.
+//     Any other end of a tool (a signal, the timeout, a tool that cannot start, an unhandled
+//     exception such as a full disk, an answer without the expected line) STOPS the run before
+//     that set is sealed: it says nothing about the container, and a rerun converts it.
 //
 // The input sets are only read; each must match its seal, and none may itself be a set made
 // anew. For each input set that keeps a row, a new set OUT/<name>-remade is written: the kept
@@ -195,10 +202,28 @@ export function outDirProblem(chainDir, outDir, inputDirs) {
 function runTool(bin, args) {
   return new Promise((res) => {
     execFile(bin, args, { timeout: 300_000, maxBuffer: 1 << 20 }, (err, stdout, stderr) => {
-      res({ code: err ? (err.code ?? 1) : 0, out: String(stdout), err: String(stderr) });
+      res({ code: err ? err.code : 0, signal: err?.signal ?? null, killed: err?.killed ?? false,
+        out: String(stdout ?? ''), err: String(stderr ?? '') });
     });
   });
 }
+
+/** A tool's own refusal of `file`: exit 1, no signal, and its stderr is the one line it writes
+ *  when it refuses, "<file>: <reason>". Anything else (a signal, the timeout, a tool that could
+ *  not start, an unhandled exception such as a full disk) is not a judgement on the container. */
+export function isRefusal(res, file) {
+  if (res.code !== 1 || res.signal || res.killed) return false;
+  const lines = res.err.trim().split('\n');
+  return lines.length === 1 && lines[0].startsWith(`${file}: `) && !/unhandled exception/i.test(lines[0]);
+}
+
+/** The run stops, before any seal: the tool did not answer about the container. */
+export class ConversionToolFailed extends Error {
+  constructor(msg) { super(msg); this.name = 'ConversionToolFailed'; }
+}
+
+const how = (r) => (r.signal ? `was ended by ${r.signal}${r.killed ? ' (timeout or kill)' : ''}`
+  : typeof r.code === 'number' ? `exited ${r.code}` : `could not run (${r.code})`);
 
 const lastLine = (s) => String(s).trim().split('\n').slice(-1)[0]?.slice(0, 300) ?? '';
 
@@ -209,14 +234,24 @@ async function convertOne({ src, work, row, metaDatV7, ctMemberDiff }) {
   const part = join(work, `${row.txHash}.ct.part`), done = join(work, `${row.txHash}.ct`);
   copyFileSync(join(src, ct), part, constants.COPYFILE_FICLONE);
   const fail = (why) => { unlinkSync(part); return { failed: why }; };
+  const stop = (tool, r, why) => {
+    unlinkSync(part);
+    throw new ConversionToolFailed(`${tool} on ${row.txHash}: ${why ?? how(r)}: ${lastLine(r.err || r.out)}; the run stops and seals nothing more`);
+  };
   const conv = await runTool(metaDatV7, [part]);
-  if (conv.code !== 0) return fail(`meta-dat-v7 exited ${conv.code}: ${lastLine(conv.err || conv.out)}`);
+  if (conv.code !== 0) {
+    if (isRefusal(conv, part)) return fail(`meta-dat-v7 refused it: ${lastLine(conv.err).slice(part.length + 2)}`);
+    stop('meta-dat-v7', conv);
+  }
   const from = /already meta\.dat 7/.test(conv.out) ? 7 : /meta\.dat 6 -> 7/.test(conv.out) ? 6 : null;
-  if (from === null) return fail(`meta-dat-v7 said neither "6 -> 7" nor "already 7": ${lastLine(conv.out)}`);
+  if (from === null) stop('meta-dat-v7', conv, 'exited 0 but said neither "6 -> 7" nor "already 7"');
   const diff = await runTool(ctMemberDiff, [join(src, ct), part]);
-  if (diff.code !== 0) return fail(`ct-member-diff exited ${diff.code}: ${lastLine(diff.err || diff.out)}`);
+  if (diff.code !== 0) {
+    if (isRefusal(diff, part)) return fail(`ct-member-diff refused it: ${lastLine(diff.err).slice(part.length + 2)}`);
+    stop('ct-member-diff', diff);
+  }
   const m = /identical except meta\.dat (\d+) -> (\d+); decoded: (\d+) paths, (\d+) steps, (\d+) values/.exec(diff.out);
-  if (!m || Number(m[1]) !== from || Number(m[2]) !== 7) return fail(`ct-member-diff did not confirm ${from} -> 7: ${lastLine(diff.out)}`);
+  if (!m || Number(m[1]) !== from || Number(m[2]) !== 7) stop('ct-member-diff', diff, `exited 0 but did not confirm ${from} -> 7`);
   const bytes = readFileSync(part);
   const rec = {
     txHash: row.txHash, from, steps: Number(m[4]), values: Number(m[5]),
@@ -373,11 +408,14 @@ export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDi
     mkdirSync(work, { recursive: true });
     const leftOut = [];
     const queue = rows.filter(traced);
+    let stopped = null;
     const worker = async () => {
-      for (let row = queue.shift(); row; row = queue.shift()) {
+      for (let row = stopped ? null : queue.shift(); row; row = stopped ? null : queue.shift()) {
         const sealedCt = s.seal.files[`ct/${row.txHash}.ct`];
         let r = cached(work, row, sealedCt);
-        if (!r) r = await convertOne({ src: s.dir, work, row, metaDatV7, ctMemberDiff });
+        if (!r) {
+          try { r = await convertOne({ src: s.dir, work, row, metaDatV7, ctMemberDiff }); } catch (e) { stopped ??= e; return; }
+        }
         if (!r.failed && r.original.containerSha256 !== sealedCt) r = { failed: 'the container is not the one the input set seals' };
         if (r.failed) {
           line.failed++;
@@ -396,6 +434,7 @@ export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDi
       }
     };
     await Promise.all(Array.from({ length: jobs }, worker));
+    if (stopped) throw stopped;
     const keptRows = rows.filter((r) => !leftOut.some((l) => l.txHash === r.txHash));
     report.toRecordAgain.push(...leftOut);
     // The bodies of the kept rows, byte for byte: the tick and the re-verify read them before
@@ -455,6 +494,64 @@ export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDi
   return report;
 }
 
+/**
+ * --check: hold OUT's report to the sets it names and to the inputs, writing nothing.
+ *  - the report says complete, is of this chain, and names the inputs it was made from;
+ *  - every input it names is still there with the same seal, and no other set lies in
+ *    CHAIN/redecide (a sample apart);
+ *  - every folder in OUT (.work apart) is a sealed new set the report names, made from that
+ *    input list, read back against its seal and checked as when it was made;
+ *  - each input transaction is in exactly one new set, or on the report's left-out list, and
+ *    the new sets hold no other transaction; the counts are the report's.
+ * Returns the lines it found; throws RedecidedSetRefused naming the first difference.
+ */
+export function checkRemade({ chainDir, outDir }) {
+  chainDir = resolve(chainDir); outDir = resolve(outDir);
+  const fail = (why) => { throw new RedecidedSetRefused(`check: ${why}`); };
+  const report = JSON.parse(readFileSync(join(outDir, REPORT_NAME), 'utf8'));
+  if (report.format !== 'blocktracer/remake-report@1' || report.complete !== true || report.plan !== false) fail('the report does not say a complete run');
+  const inputs = report.inputs ?? [];
+  const onDisk = discoverSets(chainDir).map((d) => basename(d)).sort();
+  const named = inputs.map((x) => x.set).sort();
+  if (JSON.stringify(onDisk) !== JSON.stringify(named)) fail(`the sets in ${chainDir}/redecide are not the report's inputs`);
+  const sets = inputs.map((x) => {
+    const dir = join(chainDir, 'redecide', x.set);
+    const s = readSealedRedecidedSet(dir);
+    if (sealFileSha(dir) !== x.sealSha256) fail(`${x.set} has another seal than the report's`);
+    if (s.set.chain !== report.chain) fail(`${x.set} is not of ${report.chain}`);
+    return s;
+  });
+  const inputsSha256 = sha256(JSON.stringify(inputs.map((x) => [x.set, x.sealSha256]).sort()));
+  if (inputsSha256 !== report.inputsSha256) fail('the report\'s input list does not hash to its inputsSha256');
+  const leftOut = new Set((report.toRecordAgain ?? []).map((l) => l.txHash));
+  const want = new Set(sets.flatMap((s) => s.set.transactions.map((t) => t.txHash)).filter((t) => !leftOut.has(t)));
+  const madeSets = report.sets.filter((l) => l.sealed || /^already sealed/.test(l.resumed ?? '')).map((l) => l.newSet).sort();
+  const folders = readdirSync(outDir).filter((n) => n !== '.work' && n !== REPORT_NAME).sort();
+  if (JSON.stringify(folders) !== JSON.stringify(madeSets)) fail(`the folders in ${outDir} are not the sets the report names`);
+  const seen = new Map();
+  const lines = [];
+  for (const n of folders) {
+    const out = join(outDir, n);
+    const done = readSealedRedecidedSet(out);
+    const f = done.set.remadeFrom ?? {};
+    if (f.inputsSha256 !== inputsSha256) fail(`${n} was made from another list of inputs`);
+    const from = inputs.find((x) => x.set === f.set);
+    if (!from || from.sealSha256 !== f.sealSha256 || n !== f.set + REMADE_SUFFIX) fail(`${n} does not come from an input the report names`);
+    verifySet(out, done.set.transactions, { sealed: true });
+    for (const t of done.set.transactions) {
+      if (seen.has(t.txHash)) fail(`${t.txHash} is in ${seen.get(t.txHash)} and ${n}`);
+      if (!want.has(t.txHash)) fail(`${n} holds ${t.txHash}, which no input holds or which is on the left-out list`);
+      seen.set(t.txHash, n);
+    }
+    const line = report.sets.find((l) => l.newSet === n);
+    if (line.rows !== done.set.transactions.length || line.tracedRows !== done.set.transactions.filter(traced).length) fail(`${n}: the report's counts are not the set's`);
+    lines.push({ set: n, rows: line.rows, tracedRows: line.tracedRows, ok: true });
+  }
+  const missing = [...want].filter((t) => !seen.has(t));
+  if (missing.length) fail(`${missing.length} input transaction(s) are in no new set and not on the left-out list, first ${missing[0]}`);
+  return { chain: report.chain, sets: lines.length, transactions: seen.size, leftOut: leftOut.size, lines };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const rest = process.argv.slice(2);
   const take = (name) => { const i = rest.indexOf(name); return i < 0 ? undefined : rest.splice(i, 2)[1]; };
@@ -464,9 +561,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const ctMemberDiff = take('--ct-member-diff') ?? process.env.CT_MEMBER_DIFF;
   const jobs = Number(take('--jobs') ?? 4);
   const plan = flag('--plan');
-  if (!chainDir || !outDir || rest.some((a) => a.startsWith('--')) || !(jobs >= 1)) {
-    console.error('usage: remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT --meta-dat-v7 BIN --ct-member-diff BIN [--jobs N] [--plan] [SET...]');
+  const check = flag('--check');
+  if (!chainDir || !outDir || rest.some((a) => a.startsWith('--')) || !(jobs >= 1) || (check && (plan || rest.length))) {
+    console.error('usage: remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT --meta-dat-v7 BIN --ct-member-diff BIN [--jobs N] [--plan] [SET...]\n       remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT --check');
     process.exit(2);
+  }
+  if (check) {
+    try {
+      const r = checkRemade({ chainDir, outDir });
+      for (const l of r.lines) console.log(JSON.stringify(l));
+      console.log(JSON.stringify({ checked: true, chain: r.chain, sets: r.sets, transactions: r.transactions, leftOut: r.leftOut }));
+    } catch (e) {
+      console.error(`remake-redecided-sets: ${e.name}: ${e.message}`);
+      process.exit(1);
+    }
+    process.exit(0);
   }
   try {
     const t0 = Date.now();

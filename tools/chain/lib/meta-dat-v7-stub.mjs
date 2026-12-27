@@ -12,11 +12,11 @@ import { tmpdir } from 'node:os';
 /** The offset of the stand-in's "meta.dat version" byte. */
 export const STUB_META_AT = 20;
 
-/** Write the stand-in into `dir` and return its path (.cjs, so it is CommonJS wherever it lies). `fail`: it exits 1, naming itself. */
+/** Write the stand-in into `dir` and return its path (.cjs, so it is CommonJS wherever it lies). `fail`: it refuses as the real tool does, "<file>: <reason>" and exit 1. */
 export function writeMetaDatV7Stub(dir, { fail = false, name = fail ? 'meta-dat-v7-fails.cjs' : 'meta-dat-v7.cjs' } = {}) {
   const path = join(dir, name);
   const body = fail
-    ? "process.stderr.write('meta-dat-v7 (stand-in): refused: not a compact container\\n'); process.exit(1);\n"
+    ? "process.stderr.write(process.argv[2] + ': not a compact container (stand-in refusal)\\n'); process.exit(1);\n"
     : `const { readFileSync, writeFileSync } = require('node:fs');
 const f = process.argv[2];
 const b = readFileSync(f);

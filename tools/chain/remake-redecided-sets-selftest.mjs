@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 
-import { chooseRows, remakeSets, outDirProblem, REMADE_SUFFIX } from './remake-redecided-sets.mjs';
+import { chooseRows, remakeSets, outDirProblem, checkRemade, REMADE_SUFFIX } from './remake-redecided-sets.mjs';
 import { readSealedRedecidedSet, sealRedecidedSet, REDECIDED_FORMAT } from './lib/redecided-set.mjs';
 import { writeMetaDatV7Stub, STUB_META_AT } from './lib/meta-dat-v7-stub.mjs';
 
@@ -44,9 +44,10 @@ writeFileSync(diff, `#!${process.execPath}
 const { readFileSync } = require('node:fs');
 const [a, b] = [readFileSync(process.argv[2]), readFileSync(process.argv[3])];
 const at = ${STUB_META_AT};
-if (a.length !== b.length) { console.error('member count differs'); process.exit(1); }
-for (let i = 0; i < a.length; i++) if (i !== at && a[i] !== b[i]) { console.error('member x differs'); process.exit(1); }
-if (b[at] !== 7) { console.error('meta.dat: schema version ' + b[at] + ' is not supported'); process.exit(1); }
+const refuse = (why) => { console.error(process.argv[3] + ': ' + why); process.exit(1); };   // the real tool's refusal form
+if (a.length !== b.length) refuse('member count differs');
+for (let i = 0; i < a.length; i++) if (i !== at && a[i] !== b[i]) refuse('member x differs');
+if (b[at] !== 7) refuse('meta.dat: schema version ' + b[at] + ' is not supported');
 console.log('members 9 identical except meta.dat ' + a[at] + ' -> ' + b[at] + '; decoded: 1 paths, 100 steps, 500 values, 3 calls, 0 events');
 `);
 chmodSync(diff, 0o755);
@@ -283,12 +284,85 @@ test('refused inputs');
   writeFileSync(join(o9, 'remake-report.json'), '{"complete":true}\n');
   msg = ''; try { await remakeSets({ chainDir: chain9, outDir: o9, metaDatV7: failingConv, ctMemberDiff: join(tools, 'absent') }); } catch (e) { msg = e.message; }
   ck('a run refused before it starts leaves the old report alone', /no such tool/.test(msg) && existsSync(join(o9, 'remake-report.json')));
-  const liarDiff = join(tools, 'diff-throws.cjs');
-  writeFileSync(liarDiff, `#!${process.execPath}\nprocess.exit(3);\n`); chmodSync(liarDiff, 0o755);
-  // A run that starts (its member check refuses the one container) writes its own report over the old one.
-  const r9 = await remakeSets({ chainDir: chain9, outDir: o9, metaDatV7: conv, ctMemberDiff: liarDiff });
+  const r9 = await remakeSets({ chainDir: chain9, outDir: o9, metaDatV7: conv, ctMemberDiff: diff });
   const rep9 = JSON.parse(readFileSync(join(o9, 'remake-report.json'), 'utf8'));
-  ck('a new run replaces the old report with its own', rep9.format === 'blocktracer/remake-report@1' && rep9.toRecordAgain.length === 1 && r9.complete === true);
+  ck('a new run replaces the old report with its own', rep9.format === 'blocktracer/remake-report@1' && rep9.toRecordAgain.length === 0 && r9.complete === true);
+}
+
+test('a tool that does not answer stops the run; only its own refusal leaves a row out');
+{
+  const mk = (name, body) => { const f = join(tools, name); writeFileSync(f, body); chmodSync(f, 0o755); return f; };
+  const cases = [
+    ['exits 3', { ctMemberDiff: mk('diff-exit3.cjs', `#!${process.execPath}\nprocess.exit(3);\n`) }, /exited 3/],
+    ['killed by a signal', { metaDatV7: mk('conv-killed.cjs', `#!${process.execPath}\nprocess.kill(process.pid, 'SIGKILL');\n`) }, /ended by SIGKILL/],
+    ['cannot start', { metaDatV7: mk('conv-noexec.cjs', '#!/nonexistent/interpreter\n') }, /could not run \(ENOENT\)/],
+    ['an unhandled exception (a full disk)', { metaDatV7: mk('conv-nospace.cjs', `#!${process.execPath}\nprocess.stderr.write('/x/y.ct: writing\\nError: unhandled exception: No space left on device [IOError]\\n'); process.exit(1);\n`) }, /exited 1/],
+    ['killed after writing a refusal line', { metaDatV7: mk('conv-killed-line.cjs', `#!${process.execPath}\nprocess.stderr.write(process.argv[2] + ': not a compact container\\n'); process.kill(process.pid, 'SIGKILL');\n`) }, /ended by SIGKILL/],
+    ['one line naming the file, but an unhandled exception', { metaDatV7: mk('conv-unhandled.cjs', `#!${process.execPath}\nprocess.stderr.write(process.argv[2] + ': Error: unhandled exception: No space left on device [IOError]\\n'); process.exit(1);\n`) }, /exited 1/],
+    ['a refusal line followed by more', { metaDatV7: mk('conv-twolines.cjs', `#!${process.execPath}\nprocess.stderr.write(process.argv[2] + ': writing\\nsomething else went wrong\\n'); process.exit(1);\n`) }, /exited 1/],
+    ['a refusal line for another file', { metaDatV7: mk('conv-otherfile.cjs', `#!${process.execPath}\nprocess.stderr.write('/elsewhere.ct: not a compact container\\n'); process.exit(1);\n`) }, /exited 1/],
+    ['exits 0 without confirming 6 -> 7', { ctMemberDiff: mk('diff-vague.cjs', `#!${process.execPath}\nconsole.log('members 9 identical except meta.dat 7 -> 7; decoded: 1 paths, 1 steps, 1 values, 0 calls, 0 events');\n`) }, /did not confirm 6 -> 7/],
+  ];
+  for (const [label, tools2, why] of cases) {
+    const c = join(tmp, `stops-${label.replace(/[^a-z0-9]+/g, '-')}`); mkdirSync(c);
+    makeSet(c, 's', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
+    const o = join(c, 'remade');
+    let err = null;
+    try { await remakeSets({ chainDir: c, outDir: o, metaDatV7: conv, ctMemberDiff: diff, ...tools2 }); } catch (e) { err = e; }
+    ck(`${label}: the run stops, seals nothing and says not complete`, err?.name === 'ConversionToolFailed' && why.test(err.message)
+      && !existsSync(join(o, 's' + REMADE_SUFFIX, 'SEALED.json')) && !existsSync(join(o, 'remake-report.json'))
+      && !readdirSync(join(o, '.work'), { recursive: true }).some((f) => String(f).endsWith('.part')));
+    const again = await remakeSets({ chainDir: c, outDir: o, metaDatV7: conv, ctMemberDiff: diff });
+    ck(`${label}: a rerun with good tools converts the row`, again.complete === true && again.toRecordAgain.length === 0
+      && readSealedRedecidedSet(join(o, 's' + REMADE_SUFFIX)).set.transactions.length === 1);
+  }
+}
+
+test('after a stop, no worker takes another row');
+{
+  const c = join(tmp, 'stop-workers'); mkdirSync(c);
+  makeSet(c, 's', OLD, [1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({ tx: tx(n), block: n, outcome: 'replayed' })));
+  const count = join(calls, 'stop-workers');
+  const f = join(tools, 'conv-fails-first.cjs');
+  writeFileSync(f, `#!${process.execPath}
+require('node:fs').appendFileSync(${JSON.stringify(count)}, 'x');
+if (process.argv[2].includes(${JSON.stringify(tx(1))})) process.exit(3);
+setTimeout(() => require(${JSON.stringify(conv)}), 300);
+`);
+  chmodSync(f, 0o755);
+  let err = null;
+  try { await remakeSets({ chainDir: c, outDir: join(c, 'remade'), metaDatV7: f, ctMemberDiff: diff, jobs: 2 }); } catch (e) { err = e; }
+  const n = readFileSync(count, 'utf8').length;
+  ck(`after the first tool failure the run takes no new rows (${n} of 8 started)`, err?.name === 'ConversionToolFailed' && n <= 3);
+}
+
+test('--check holds a finished OUT to its report and inputs');
+{
+  const { cpSync } = await import('node:fs');
+  const base = join(tmp, 'check-base'); mkdirSync(base);
+  makeSet(base, 'a', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }, { tx: tx(2), block: 2, outcome: 'replayed' }]);
+  makeSet(base, 'b', NEW, [{ tx: tx(2), block: 2, outcome: 'replayed', seed: 22 }, { tx: tx(3), block: 3, outcome: 'runtime-refused', reason: 'r' }]);
+  await remakeSets({ chainDir: base, outDir: join(base, 'remade'), metaDatV7: conv, ctMemberDiff: diff });
+  const ok = checkRemade({ chainDir: base, outDir: join(base, 'remade') });
+  ck('a finished OUT passes the check', ok.sets === 2 && ok.transactions === 3 && ok.leftOut === 0);
+  let n = 0;
+  const tamper = (label, fn, why) => {
+    const c = join(tmp, `check-${++n}`); cpSync(base, c, { recursive: true });
+    fn(c, join(c, 'remade'));
+    let msg = ''; try { checkRemade({ chainDir: c, outDir: join(c, 'remade') }); } catch (e) { msg = e.message; }
+    ck(`--check refuses ${label}`, why.test(msg));
+  };
+  const editReport = (o, f) => { const r = JSON.parse(readFileSync(join(o, 'remake-report.json'), 'utf8')); f(r); writeFileSync(join(o, 'remake-report.json'), JSON.stringify(r)); };
+  tamper('a report that does not say complete', (c, o) => editReport(o, (r) => { r.complete = false; }), /does not say a complete run/);
+  tamper('an input resealed since', (c) => { rmSync(join(c, 'redecide', 'a'), { recursive: true });
+    makeSet(c, 'a', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed', seed: 5 }, { tx: tx(2), block: 2, outcome: 'replayed' }]); }, /another seal than the report's/);
+  tamper('a new set missing, with its line', (c, o) => { rmSync(join(o, 'a' + REMADE_SUFFIX), { recursive: true });
+    editReport(o, (r) => { r.sets = r.sets.filter((l) => l.set !== 'a'); }); }, /in no new set and not on the left-out list/);
+  tamper('a transaction both in a new set and on the left-out list', (c, o) => editReport(o, (r) => { r.toRecordAgain = [{ txHash: tx(3) }]; }), /on the left-out list/);
+  tamper('a stray body in a new set', (c, o) => { mkdirSync(join(o, 'a' + REMADE_SUFFIX, 'bodies'), { recursive: true });
+    writeFileSync(join(o, 'a' + REMADE_SUFFIX, 'bodies', `${tx(7)}.bin`), 'x'); }, /is not a listed body of a kept row/);
+  tamper('a folder in OUT the report does not name', (c, o) => mkdirSync(join(o, 'stray')), /not the sets the report names/);
+  tamper('a set in redecide/ the report does not name', (c) => makeSet(c, 'late', NEW, [{ tx: tx(9), block: 9, outcome: 'replayed' }]), /not the report's inputs/);
 }
 
 test('a container that cannot be converted is left out, to be recorded again');
@@ -304,7 +378,7 @@ test('a container that cannot be converted is left out, to be recorded again');
   ck('its row is not in the new set', !s.set.transactions.some((t) => t.txHash === tx(1)) && s.set.transactions.length === 1);
   ck('its file is not in the new set', !existsSync(join(o5, 'f' + REMADE_SUFFIX, `ct/${tx(1)}.ct`)));
   ck('it is named with the reason, to be recorded again', r.toRecordAgain.length === 1 && r.toRecordAgain[0].txHash === tx(1)
-    && /meta-dat-v7 exited 1: .*refused/.test(r.toRecordAgain[0].reason));
+    && /meta-dat-v7 refused it: not a compact container/.test(r.toRecordAgain[0].reason));
   ck('the new set says so too', s.set.remadeLeftOut.length === 1 && s.set.remadeLeftOut[0].txHash === tx(1));
   // The converter "succeeds" but the member check refuses: the same.
   const chain6 = join(tmp, 'check-fails'); mkdirSync(chain6);
@@ -317,16 +391,8 @@ console.log(f + ': meta.dat 6 -> 7');
 `);
   chmodSync(liar, 0o755);
   const r6 = await remakeSets({ chainDir: chain6, outDir: join(chain6, 'remade'), metaDatV7: liar, ctMemberDiff: diff });
-  // The member check exits 0 but does not confirm 6 -> 7: left out too.
-  const vague = join(tools, 'ct-member-diff-vague.cjs');
-  writeFileSync(vague, `#!${process.execPath}\nconsole.log('members 9 identical except meta.dat 7 -> 7; decoded: 1 paths, 1 steps, 1 values, 0 calls, 0 events');\n`);
-  chmodSync(vague, 0o755);
-  const chain10 = join(tmp, 'vague'); mkdirSync(chain10);
-  makeSet(chain10, 'v', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
-  const r10 = await remakeSets({ chainDir: chain10, outDir: join(chain10, 'remade'), metaDatV7: conv, ctMemberDiff: vague });
-  ck('a member check that does not confirm 6 -> 7 leaves the row out', r10.toRecordAgain.length === 1 && /did not confirm 6 -> 7/.test(r10.toRecordAgain[0].reason));
   ck('a conversion that changed another byte is caught by the member check and left out',
-    r6.toRecordAgain.length === 1 && r6.toRecordAgain[0].txHash === tx(1) && /ct-member-diff exited 1/.test(r6.toRecordAgain[0].reason));
+    r6.toRecordAgain.length === 1 && r6.toRecordAgain[0].txHash === tx(1) && /ct-member-diff refused it: member x differs/.test(r6.toRecordAgain[0].reason));
 }
 
 test('the rule over three sets, and a later divergent');
@@ -401,7 +467,7 @@ test('what the review found: a resealed input, changed winners, OUT in redecide/
 }
 
 rmSync(tmp, { recursive: true, force: true });
-const EXPECTED = 78;
+const EXPECTED = 104;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) { console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`); process.exit(1); }
 if (failed) { console.error(`\nFAIL — ${failed} problem(s)`); process.exit(1); }
