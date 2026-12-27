@@ -815,29 +815,54 @@ suite "§2.5 R1/R4 — a one-chain publish MERGES its row into the stored regist
     let res = publishTree(store, tree, mergedOpts(tree))[0]
     check res.registryMerged and not res.registryWritten
 
-  test "R4: a held registry lease refuses the publish and the registry is untouched":
-    let snap = store.get(regRel).data
+  test "R4: a lease that another writer holds, or left behind dead, does not matter, and no row is lost":
+    var reg = parseJson(store.get(regRel).data)
+    reg["chains"]["demo"]["stale"] = %true          # so that this publish has a row to write
+    store.put(regRel, pretty(reg))
     check store.putIfAbsent(leaseKey(registryLeaseName), "someone-else\n")
-    expect PublishError:
-      discard publishTree(store, tree, mergedOpts(tree))
-    check store.get(regRel).data == snap
+    let res = publishTree(store, tree, mergedOpts(tree))[0]
+    check res.pointerFlipped and res.registryWritten
+    let after = parseJson(store.get(regRel).data)
+    check after["chains"]["aztec"] == before["chains"]["aztec"]
+    check after["chains"]["demo"] != nil and after["chains"]["demo"]{"stale"} == nil
+    check store.fetch(leaseKey(registryLeaseName)).data == "someone-else\n"   # never taken over
     store.del(leaseKey(registryLeaseName))
 
-# The descriptor of the hash index is one object for every chain. THE STAND-IN: `MeanwhileStore`
-# is the real directory store; between this run's read of the descriptor and its conditional
-# write it lets another publish run to its end, as often as the test says.
+# The registry and the descriptor of the hash index are one object each for every chain. THE
+# STAND-IN: `MeanwhileStore` is the real directory store; between this run's read of `on` and its
+# conditional write it lets another publish run to its end, as often as the test says.
 const idxKey = "idx/hash/meta.json"
 
 type MeanwhileStore = ref object of LocalObjectStore
+  on: string
   meanwhile: proc ()
   times, casCalls: int
 
 method putIfMatch(s: MeanwhileStore, key, data, etag: string): bool =
-  if key == idxKey:
+  if key == s.on:
     inc s.casCalls
     if s.times > 0:
       dec s.times
       s.meanwhile()
+  procCall putIfMatch(LocalObjectStore(s), key, data, etag)
+
+method putIfAbsent(s: MeanwhileStore, key, data: string): bool =
+  if key == s.on and s.times > 0:
+    dec s.times
+    s.meanwhile()
+  procCall putIfAbsent(LocalObjectStore(s), key, data)
+
+type FailingStore = ref object of LocalObjectStore
+  ## The real store, whose conditional write of the index descriptor fails `failures` times
+  ## with an error of the store itself; `lands` writes the bytes all the same.
+  failures: int
+  lands: bool
+
+method putIfMatch(s: FailingStore, key, data, etag: string): bool =
+  if key == idxKey and s.failures > 0:
+    dec s.failures
+    if s.lands: discard procCall putIfMatch(LocalObjectStore(s), key, data, etag)
+    raise newException(CatchableError, "InternalError")
   procCall putIfMatch(LocalObjectStore(s), key, data, etag)
 
 type DeafStore = ref object of LocalObjectStore
@@ -863,6 +888,75 @@ proc treeWith(name: string, d: JsonNode): string =
   createDir result / "idx/hash"
   writeFile(result / idxKey, pretty(d))
 
+proc registry(aztec, demo: int): JsonNode =
+  result = %*{"chains": {"aztec": otherRow(), "demo": otherRow()}}
+  result["chains"]["aztec"]["height"] = %aztec
+  result["chains"]["demo"]["height"] = %demo
+
+proc regTree(name: string, r: JsonNode): string =
+  ## A directory that holds only the registry: what the merge reads of a tree without data.
+  result = tmp(name)
+  createDir result / "registry"
+  writeFile(result / regRel, pretty(r))
+
+proc heights(store: ObjectStore): (int, int) =
+  let c = parseJson(store.get(regRel).data)["chains"]
+  (c["aztec"]["height"].getInt, c["demo"]["height"].getInt)
+
+suite "§2.5 R4 — two chains publish at once: the registry keeps the rows of both":
+  # Both trees were built on the registry with the heights 1 and 1.
+  let a = regTree("reg-a", registry(2, 1))
+  let d = regTree("reg-d", registry(1, 2))
+  var opts = defaultOptions()
+  opts.mergeRegistry = true
+
+  for (first, firstChain, second, secondChain) in [(a, "aztec", d, "demo"), (d, "demo", a, "aztec")]:
+    test "interleaved, " & firstChain & " writes between the other's read and write: the loser's second try":
+      let dir = tmp("reg-int-" & firstChain)
+      let store = MeanwhileStore(root: dir, on: regRel, times: 1)
+      store.put(regRel, pretty(registry(1, 1)))
+      # A dead writer's lease lies there the whole time.
+      check store.putIfAbsent(leaseKey(registryLeaseName), "killed\n")
+      var r1, r2: PublishResult
+      store.meanwhile = proc () =
+        mergeRegistryUnderCas(newLocalObjectStore(dir), first, regRel, @[firstChain], opts, r1)
+      mergeRegistryUnderCas(store, second, regRel, @[secondChain], opts, r2)
+      check store.casCalls == 2 and r1.registryWritten and r2.registryWritten
+      check heights(store) == (2, 2)
+
+  test "always beaten: refused as one that may be tried again, and the others' rows stand":
+    let dir = tmp("reg-beaten")
+    let store = MeanwhileStore(root: dir, on: regRel, times: 99)
+    store.put(regRel, pretty(registry(1, 1)))
+    var n = 1
+    store.meanwhile = proc () =
+      inc n
+      newLocalObjectStore(dir).put(regRel, pretty(registry(n, 1)))
+    var r: PublishResult
+    expect PublishRetryError: mergeRegistryUnderCas(store, d, regRel, @["demo"], opts, r, tries = 3)
+    check store.casCalls == 3 and not r.registryMerged and not r.registryWritten
+    check heights(store) == (4, 1) and ExitPublishRetry == 5
+
+  test "beaten in a whole publish: nothing is switched, and the same tree then publishes":
+    let tree = tmp("reg-whole")
+    genGen1(tree, seed)
+    let dir = tmp("reg-whole-store")
+    let store = MeanwhileStore(root: dir, on: regRel, times: 5)
+    seedRegistry(store, tree, withDemo = true)
+    var n = 0
+    store.meanwhile = proc () =
+      inc n
+      var reg = parseJson(store.get(regRel).data)
+      reg["chains"]["aztec"]["height"] = %n
+      reg["chains"]["demo"]["stale"] = %true
+      newLocalObjectStore(dir).put(regRel, pretty(reg))
+    store.meanwhile()
+    expect PublishRetryError: discard publishTree(store, tree, mergedOpts(tree))
+    check not store.exists("d/" & DemoChain & "/current.json")
+    let res = publishTree(store, tree, mergedOpts(tree))[0]
+    check res.pointerFlipped
+    check parseJson(store.get(regRel).data)["chains"]["aztec"]["height"].getInt == n
+
 suite "two chains publish at once: the hash index keeps the layers of both":
   # Both packs were built on the same stored descriptor: `old` is a layer of each chain, and
   # each pack folded its own into a new one.
@@ -882,7 +976,7 @@ suite "two chains publish at once: the hash index keeps the layers of both":
 
     test "interleaved, " & firstChain & " writes between the other's read and write: the loser's second try":
       let dir = tmp("idx-int-" & firstChain)
-      let store = MeanwhileStore(root: dir, times: 1)
+      let store = MeanwhileStore(root: dir, on: idxKey, times: 1)
       store.put(idxKey, pretty(before))
       var r1, r2: PublishResult
       store.meanwhile = proc () = mergeHashIndexUnderCas(newLocalObjectStore(dir), first, firstChain, r1)
@@ -892,15 +986,26 @@ suite "two chains publish at once: the hash index keeps the layers of both":
       check dirsIn(store).sorted == @["d-a2", "d-d2"]
 
   test "both find no descriptor: the second one adds its layer to the first one's":
-    let store = newLocalObjectStore(tmp("idx-none"))
+    let dir = tmp("idx-none")
+    let store = MeanwhileStore(root: dir, on: idxKey, times: 1)
+    let other = treeWith("idx-n1", descriptor(layer("aztec", "d-a2")))
     var r1, r2: PublishResult
-    mergeHashIndexUnderCas(store, treeWith("idx-n1", descriptor(layer("aztec", "d-a2"))), "aztec", r1)
+    store.meanwhile = proc () = mergeHashIndexUnderCas(newLocalObjectStore(dir), other, "aztec", r1)
     mergeHashIndexUnderCas(store, treeWith("idx-n2", descriptor(layer("demo", "d-d2"))), "demo", r2)
-    check dirsIn(store) == @["d-a2", "d-d2"]
+    check r1.hashIndexWritten and r2.hashIndexWritten and dirsIn(store) == @["d-a2", "d-d2"]
+
+  test "an error of the store uses up one try, and a write that landed all the same is seen":
+    for lands in [false, true]:
+      let store = FailingStore(root: tmp("idx-fail-" & $lands), failures: 1, lands: lands)
+      store.put(idxKey, pretty(before))
+      var r: PublishResult
+      mergeHashIndexUnderCas(store, d, "demo", r)
+      check r.hashIndexMerged and r.hashIndexWritten == not lands
+      check r.hashIndexNotWritten == "" and dirsIn(store) == @["d-a1", "d-d2"]
 
   test "always beaten: it stops after its tries, says so, and leaves the stored one alone":
     let dir = tmp("idx-beaten")
-    let store = MeanwhileStore(root: dir, times: 99)
+    let store = MeanwhileStore(root: dir, on: idxKey, times: 99)
     store.put(idxKey, pretty(before))
     var n = 0
     store.meanwhile = proc () =
@@ -909,7 +1014,7 @@ suite "two chains publish at once: the hash index keeps the layers of both":
     var r: PublishResult
     mergeHashIndexUnderCas(store, d, "demo", r, tries = 3)
     check store.casCalls == 3 and not r.hashIndexWritten and not r.hashIndexMerged
-    check "3 tries" in r.hashIndexNotWritten
+    check "3 tries" in r.hashIndexNotWritten and r.hashIndexRetry
     check dirsIn(store) == @["d-x3", "d-d1"]
 
   test "a stored one that is damaged, of another format, or not readable is not overwritten":
@@ -922,12 +1027,12 @@ suite "two chains publish at once: the hash index keeps the layers of both":
       store.put(idxKey, text)
       var r: PublishResult
       mergeHashIndexUnderCas(store, d, "demo", r)
-      check r.hashIndexNotWritten.len > 0 and store.get(idxKey).data == text
+      check r.hashIndexNotWritten.len > 0 and not r.hashIndexRetry and store.get(idxKey).data == text
     let deaf = DeafStore(root: tmp("idx-deaf"))
     deaf.put(idxKey, pretty(before))
     var r: PublishResult
     mergeHashIndexUnderCas(deaf, d, "demo", r, tries = 2)
-    check "did not answer" in r.hashIndexNotWritten and dirsIn(deaf) == @["d-a1", "d-d1"]
+    check "did not answer" in r.hashIndexNotWritten and r.hashIndexRetry and dirsIn(deaf) == @["d-a1", "d-d1"]
 
   test "layers that name no chain and the stored base stay, and every format is merged":
     var stored = descriptor(%*{"dir": "d-old", "entryCount": 1, "shards": ["03"]}, layer("demo", "d-d1"))
@@ -941,12 +1046,19 @@ suite "two chains publish at once: the hash index keeps the layers of both":
     check merged["versions"][0]["deltas"].getElems.mapIt(it["dir"].getStr) == @["d-e2"]
     check mergeHashIndexDescriptor(merged, tree, "demo") == merged
 
-  test "a whole publish merges it, and one whose index cannot be written still switches the chain":
-    let tree = tmp("idx-tree")
-    genGen1(tree, seed)
+  proc packTree(name: string): string =
+    ## The demo tree as a pack has it: the generator's own index, base parts and all, taken out,
+    ## and one layer of this chain in its place.
+    result = tmp(name)
+    genGen1(result, seed)
+    removeDir result / "idx/hash"
+    let tree = result
     createDir tree / "idx/hash/1/d-d2"
     writeFile(tree / "idx/hash/1/d-d2/03.bin", "part")
     writeFile(tree / idxKey, readFile(d / idxKey))
+
+  test "a whole publish merges it, and one whose index is damaged still switches the chain":
+    let tree = packTree("idx-tree")
     for damaged in [false, true]:
       let store = newLocalObjectStore(tmp("idx-publish-" & $damaged))
       seedRegistry(store, tree, withDemo = true)
@@ -956,6 +1068,37 @@ suite "two chains publish at once: the hash index keeps the layers of both":
       check store.exists("idx/hash/1/d-d2/03.bin")
       if damaged: check res.hashIndexNotWritten.len > 0 and store.get(idxKey).data == "{"
       else: check dirsIn(store) == @["d-a2", "d-d2"]
+
+  test "an index that the store does not take: the pages are published, and the run asks to be run again":
+    let tree = packTree("idx-later")
+    let store = FailingStore(root: tmp("idx-later-store"), failures: 10)
+    seedRegistry(store, tree, withDemo = true)
+    store.put(idxKey, pretty(before))
+    expect PublishRaceError: discard publishTree(store, tree, mergedOpts(tree))
+    check store.failures == 0 and store.exists("d/" & DemoChain & "/current.json")
+    check dirsIn(store) == @["d-a1", "d-d1"]
+    # The same tree again, on its own generation, writes it.
+    let res = publishTree(store, tree, mergedOpts(tree))[0]
+    check res.hashIndexWritten and dirsIn(store) == @["d-a1", "d-d2"]
+    # A store that takes it at the end of the run needs no second one.
+    let late = FailingStore(root: tmp("idx-late-store"), failures: 5)
+    seedRegistry(late, tree, withDemo = true)
+    late.put(idxKey, pretty(before))
+    check publishTree(late, tree, mergedOpts(tree))[0].hashIndexWritten
+    check dirsIn(late) == @["d-a1", "d-d2"]
+
+  test "a tick's tree with a base part is refused before any write: its pack declares only layers (R5)":
+    let tree = packTree("idx-stray")
+    var opts = mergedOpts(tree)                    # declares what the pack made, before the stray part
+    writeFile(tree / "idx/hash/1/03.bin", "base part")
+    let store = newLocalObjectStore(tmp("idx-stray-store"))
+    seedRegistry(store, tree, withDemo = true)
+    store.put(idxKey, pretty(before))
+    var said = ""
+    try: discard publishTree(store, tree, opts)
+    except PublishError as e: said = e.msg
+    check "R5" in said and "idx/hash/1/03.bin" in said
+    check store.get(idxKey).data == pretty(before) and not store.exists("d/" & DemoChain & "/current.json")
 
   test "a tree with base parts replaces the descriptor, as a release and a rebuild do":
     let tree = tmp("idx-base")

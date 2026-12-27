@@ -276,7 +276,12 @@ type
   PublishRaceError* = object of PublishError
     ## The publish switched the chain, and then found that a concurrent publish had
     ## changed a source pointer it wrote. The served tree mixes two publishes'
-    ## pointers until a re-run rewrites them; the CLI exits `ExitPublishRaced`.
+    ## pointers until a re-run rewrites them; the CLI exits `ExitPublishRaced`. Also raised
+    ## when everything is published but the hash index's descriptor (`mergeHashIndexUnderCas`).
+
+  PublishRetryError* = object of PublishError
+    ## Refused before the switch only because other publishes were quicker, not because of
+    ## anything in the tree: the same tree may be offered again. The CLI exits `ExitPublishRetry`.
 
   PublishResult* = object
     chain*: string
@@ -303,6 +308,7 @@ type
     hashIndexWritten*: bool        ## …and the merge changed it, so it was written
     hashIndexNotWritten*: string   ## non-empty: why the descriptor could NOT be written. The publish
                                    ## goes on, and search does not find what this one added
+    hashIndexRetry*: bool          ## …and whether another run of the same tree can still write it
     sitemapIndexParts*: int        ## parts the merged sitemap index names (0 = not merged)
     sitemapIndexWritten*: bool     ## …and the merge changed it, so it was written
     sitemapLegacyReplaced*: bool   ## the stored sitemap.xml was a single urlset, now an index
@@ -408,6 +414,10 @@ const ExitPublishRaced* = 4
   ## must be run again. Not 75 (the follower's caught-up status, which the unit
   ## treats as success), so a raced tick colours the unit red as well.
 
+const ExitPublishRetry* = 5
+  ## The `blocktracer-publish` exit status for a `PublishRetryError`: nothing was switched,
+  ## and the caller may keep the tree for its next run.
+
 proc defaultOptions*(): PublishOptions =
   PublishOptions(chain: "", writer: "publisher-" & $getCurrentProcessId(),
                  takeLease: true, haltBeforePointer: false, maxContentUploads: 0,
@@ -432,9 +442,11 @@ const leasePrefix = "_leases"
 proc leaseKey*(chain: string): string = leasePrefix / chain & ".lock"
 
 const registryLeaseName* = "registry"
-  ## R4: `_leases/registry.lock` serialises every registry read-merge-write. It is
-  ## a name no chain may take, because chain slugs are lowercase-hyphenated and a
-  ## chain called `registry` would collide with this lease and with nothing else.
+  ## `_leases/registry.lock` serialises every read-merge-write of `sitemap.xml` (S2). It
+  ## has the registry's name because it once held that merge too, which is a
+  ## compare-and-set now (R4). It is a name no chain may take, because chain slugs are
+  ## lowercase-hyphenated and a chain called `registry` would collide with this lease and
+  ## with nothing else.
 
 var leaseHeld*: proc (key: string) {.nimcall.} = nil
 var leaseDropped*: proc (key: string) {.nimcall.} = nil
@@ -663,7 +675,9 @@ proc servedKeysOfRun*(treeDir: string, chains: seq[string]): seq[string] =
 #       because adding a slug is promotion (Deployment-And-Operations §6c.3)
 #   R3  the stored default recorder pin is KEPT and `recorders` is unioned; a
 #       tree whose traced rows rely on a different default is refused
-#   R4  read-merge-write happens under `_leases/registry.lock`
+#   R4  the merge is written only while the stored registry is the one it was made from
+#       (a compare-and-set, tried again on a loss). No lease: a dead holder of one may not
+#       stop the other chains
 #   R5  the publish carries no whole-site object the render pack did not declare
 #
 # A merge that changes nothing is not written.
@@ -825,19 +839,19 @@ proc assertMergedPublishIsScoped*(treeDir: string, chains, declared: seq[string]
       extra[0 ..< min(5, extra.len)].join(", ") & ". A one-chain tree's whole-site " &
       "objects were built without the other chains and would overwrite theirs.")
 
-proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
-                             chains: seq[string], opts: PublishOptions,
-                             res: var PublishResult) =
-  ## R4. The lease is taken, the store re-read, the merge redone against what is
-  ## there NOW, and the result written only if it differs.
-  if not store.putIfAbsent(leaseKey(registryLeaseName), opts.writer & "\n"):
-    raise newException(PublishError,
-      "registry lease " & leaseKey(registryLeaseName) & " is held by another " &
-      "writer; refusing to write the registry outside it (R4). Retry next tick.")
-  if leaseHeld != nil: leaseHeld(leaseKey(registryLeaseName))
-  try:
-    let tree = parseJson(readFile(treeDir / rel))
-    let (data, outcome) = store.fetch(rel)
+proc mergeRegistryUnderCas*(store: ObjectStore, treeDir, rel: string,
+                            chains: seq[string], opts: PublishOptions,
+                            res: var PublishResult, tries = 5) =
+  ## R4. The store is read, the merge redone against what is there NOW, and the result
+  ## written only while nobody changed the registry since that read, and only if it differs.
+  ## NO LEASE: a holder that was killed would keep every other chain from publishing until
+  ## its own unit ran again. Beaten in every try, the publish is refused before the switch,
+  ## and the same tree may be offered again (`PublishRetryError`).
+  var r = initRand(getCurrentProcessId() + int(epochTime() * 1000))
+  let tree = parseJson(readFile(treeDir / rel))
+  for attempt in 1 .. tries:
+    let (data, outcome, etag) = store.fetchTagged(rel)
+    var settled = false
     case outcome
     of foUnreadable:
       raise newException(PublishError, "cannot read " & rel & "; refusing to merge")
@@ -846,8 +860,8 @@ proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
         raise newException(PublishError,
           "R2: the store holds no " & rel & ", so every chain in this publish would " &
           "be new; pass --allow-new-chain on the run that is that decision.")
-      store.put(rel, readFile(treeDir / rel))
-      res.registryWritten = true
+      settled = store.putIfAbsent(rel, readFile(treeDir / rel))
+      res.registryWritten = settled
     of foFound:
       let stored = parseJson(data)
       let merged = mergeRegistryRows(stored, tree, chains, opts.allowNewChain,
@@ -858,13 +872,17 @@ proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
         for name, _ in storedChains.pairs:
           if merged{"chains"}{name} == nil:
             raise newException(PublishError, "merge dropped chain " & name)
-      if merged != stored:
-        store.put(rel, pretty(merged) & "\n")
-        res.registryWritten = true
-    res.registryMerged = true
-    res.pointersWritten.add rel
-  finally:
-    releaseLease(store, registryLeaseName, opts.writer)
+      if merged == stored: settled = true
+      else:
+        settled = store.putIfMatch(rel, pretty(merged) & "\n", etag)
+        res.registryWritten = settled
+    if settled:
+      res.registryMerged = true
+      res.pointersWritten.add rel
+      return
+    if attempt < tries: sleep(200 + r.rand(800))
+  raise newException(PublishRetryError, "R4: another publish changed " & rel & " during each of " &
+    $tries & " tries; nothing was switched")
 
 # ---------------------------------------------------------------------------
 # The hash index's descriptor: one object that every chain's publish changes.
@@ -877,8 +895,14 @@ proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
 # publish reads the stored descriptor again, replaces only its own chain's layers in it, and
 # writes it only while nobody changed it since that read (`putIfMatch`).
 #
+# An index that is not written is not made good by a later pack, which starts from the stored
+# descriptor. So a run that could not write it, for a reason that can pass, publishes its
+# pages, tries once more at its end, and then asks to be run again (`PublishRaceError`).
+#
 # A tree that carries BASE parts (a whole-site release, `--rebuild-hash-index`) replaces the
-# whole index on purpose, and its descriptor is written as it is.
+# whole index on purpose, and its descriptor is written as it is. The caller has to say so: a
+# merged publish carries only the whole-site keys it was given with `--declared-globals` (R5),
+# and a pack never declares a base part, so a tick whose tree held one is refused.
 
 const hashIndexDescriptor* = "idx/hash/meta.json"
 
@@ -917,38 +941,54 @@ proc mergeHashIndexDescriptor*(stored, tree: JsonNode, chain: string): JsonNode 
 
 proc mergeHashIndexUnderCas*(store: ObjectStore, treeDir, chain: string,
                              res: var PublishResult, tries = 5) =
-  ## Bounded, and never raises: an index that cannot be written must not stop the chain's
-  ## pages. What went wrong is said on stderr and in `hashIndexNotWritten`.
+  ## Bounded, and never raises: an index that cannot be written must not keep the chain's
+  ## pages back. What went wrong is said on stderr and in `hashIndexNotWritten`.
+  ## `hashIndexRetry` tells the two kinds apart: a store that failed or other publishes that
+  ## were quicker can go better next time; a descriptor that is damaged or of another format
+  ## cannot, and is left alone.
   var r = initRand(getCurrentProcessId() + int(epochTime() * 1000))
   var why = ""
+  res.hashIndexRetry = false
   try:
     let text = readFile(treeDir / hashIndexDescriptor)
     let tree = parseJson(text)
     for attempt in 1 .. tries:
-      let (data, outcome, etag) = store.fetchTagged(hashIndexDescriptor)
       var written = false
-      case outcome
-      of foUnreadable: why = "the store did not answer for it"
-      of foAbsent: written = store.putIfAbsent(hashIndexDescriptor, text)
-      of foFound:
-        let stored = parseJson(data)
-        let merged = mergeHashIndexDescriptor(stored, tree, chain)
-        if merged == stored:
+      var stored: JsonNode
+      var tag = ""
+      var absent = false
+      try:
+        let (data, outcome, etag) = store.fetchTagged(hashIndexDescriptor)
+        tag = etag
+        case outcome
+        of foUnreadable: why = "the store did not answer for it"
+        of foAbsent: absent = true
+        of foFound: stored = parseJson(data)
+      except JsonParsingError: raise
+      except CatchableError as e: why = e.msg
+      if absent or stored != nil:
+        let merged = (if absent: tree else: mergeHashIndexDescriptor(stored, tree, chain))
+        if stored != nil and merged == stored:   # also a write that did land, though it failed here
           res.hashIndexMerged = true
+          res.hashIndexNotWritten = ""
           return
-        written = store.putIfMatch(hashIndexDescriptor, pretty(merged), etag)
+        try:
+          written = (if absent: store.putIfAbsent(hashIndexDescriptor, text)
+                     else: store.putIfMatch(hashIndexDescriptor, pretty(merged), tag))
+          why = "another publish changed it during each of " & $attempt & " tries"
+        except CatchableError as e: why = e.msg
       if written:
         res.hashIndexMerged = true
         res.hashIndexWritten = true
+        res.hashIndexNotWritten = ""
         res.pointersWritten.add hashIndexDescriptor
         return
-      if outcome != foUnreadable:
-        why = "another publish changed it during each of " & $attempt & " tries"
       if attempt < tries: sleep(100 + r.rand(400))
+    res.hashIndexRetry = true
   except CatchableError as e: why = e.msg
   res.hashIndexNotWritten = why
-  stderr.writeLine "hash index: ", hashIndexDescriptor, " NOT WRITTEN (", why, "). The publish ",
-    "goes on; search does not find what it added to '", chain, "' until those pages are rendered again."
+  stderr.writeLine "hash index: ", hashIndexDescriptor, " NOT WRITTEN (", why, "). The pages of '",
+    chain, "' are published all the same; search does not find what this publish added."
 
 # ---------------------------------------------------------------------------
 # The sitemap index (Publishing-And-Caching §2.5, S1): a merged pointer, like the registry.
@@ -958,11 +998,13 @@ proc mergeHashIndexUnderCas*(store: ObjectStore, treeDir, chain: string,
 # `sitemap/{chain}/lists.xml`, `…/e{epoch}.xml`, `…/a{c}.xml`). A tree holds one chain's
 # parts, so an index built from a tree names one chain, and uploading it would drop the
 # others' parts from search. So the tree's own `sitemap.xml` is NEVER uploaded; the index
-# is built here, from the STORE's parts plus this tree's, under the registry lease:
+# is built here, from the STORE's parts plus this tree's, under a lease of its own:
 #
 #   S1  every part this tree carries is at most 50,000 URLs and 50 MB (the protocol's cap);
 #       refused before anything is uploaded
-#   S2  read-merge-write under `_leases/registry.lock`, the registry's lease (R4)
+#   S2  read-merge-write under `_leases/registry.lock`: the merge lists the parts in the store
+#       and reads the index, and no single object's tag covers both. A dead holder only defers
+#       the sitemap (S7), never a chain
 #   S3  the index names every part the stored index named; one it named that the store no
 #       longer holds is refused, never silently dropped
 #   S4  every part the index names is in the store (listed after this publish's uploads)
@@ -2150,9 +2192,9 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
     if not fileExists(srcPath): continue
     if key == regRel:
       # R4: the registry is not written from the tree; it is merged into the
-      # store's under its own lease, at its rank.
+      # store's by compare-and-set, at its rank.
       flush()
-      mergeRegistryUnderLease(store, treeDir, regRel, @[chain], opts, result)
+      mergeRegistryUnderCas(store, treeDir, regRel, @[chain], opts, result)
       continue
     if key == hashIndexDescriptor and opts.mergeRegistry and not keys.anyIt(isHashIndexBasePart(it)):
       # After the parts it names (a lower rank, flushed here), before the pointer.
@@ -2428,6 +2470,13 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
   if sitemapParts.len > 0:
     mergeSitemapIndexAfterFlip(store, treeDir, sitemapParts, opts.writer, result)
 
+  if result.hashIndexRetry:
+    mergeHashIndexUnderCas(store, treeDir, chain, result)
+    if result.hashIndexRetry:
+      raise newException(PublishRaceError, "chain '" & chain & "' is switched and its pages are " &
+        "written, but " & hashIndexDescriptor & " is not (" & result.hashIndexNotWritten &
+        "); re-run the publish of this tree, which writes it")
+
   result.publishedGeneration = readSyncState(store, chain).generation
   for k in result.contentUploaded & result.contentSkipped & result.contentRefreshed &
            result.pointersWritten & result.determinismIncidents:
@@ -2666,7 +2715,7 @@ proc publishTree*(store: ObjectStore, treeDir: string,
   assertNoUnknownGlobalPointer(treeDir)
   if opts.mergeRegistry:
     # The same merge the write will do, against the registry as it is now, so an
-    # R2/R3 refusal costs nothing. The write re-reads under the registry lease.
+    # R2/R3 refusal costs nothing. The write reads it again (R4).
     assertMergedPublishIsScoped(treeDir, chains, opts.declaredGlobals)
     let rel = treeRegistryRel(treeDir)
     if rel.len > 0:

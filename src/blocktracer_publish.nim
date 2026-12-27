@@ -31,7 +31,7 @@
 ##
 ## The continuous site publisher's flags (Publishing-And-Caching §2.5):
 ##   --merge-registry        merge this tree's rows into the stored registry
-##                           under `_leases/registry.lock` (R1–R4) instead of
+##                           by compare-and-set (R1–R4) instead of
 ##                           refusing a tree that lacks the store's other chains
 ##   --allow-new-chain       R2: the run that adds a slug says so
 ##   --declared-globals F    R5: the whole-site keys (one per line) this publish
@@ -135,6 +135,8 @@ proc usage() =
   --parallelism N            aws processes run at once for listings and read-backs (16)
   --transfer-concurrency N   requests one bulk upload keeps in flight (64)
   --quiet                    no per-phase progress on stderr
+  --merge-registry           merge this chain's registry row and its hash-index layers into
+                             the stored ones, each by compare-and-set
   --drops FILE               the reviewed drops allow-list the deploy-time drop check
                              reads (default: the committed tools/chain/source-display-drops.json)
   --container-scan-verdict FILE
@@ -366,12 +368,17 @@ proc main() =
         quit 1
   except PublishRaceError as e:
     # EXIT 4 MEANS "RE-RUN": the chain was switched, and a concurrent publish then
-    # changed a source pointer this one wrote (Static-Site-Architecture.md §2.1a).
+    # changed a source pointer this one wrote (Static-Site-Architecture.md §2.1a), or the
+    # hash index's descriptor could not be written.
     # `tools/chain/ingest-range.mjs` marks the range `publishRaced` on this status,
     # and the next `follow-to-tip.mjs` tick runs that range again before any new
     # one, which re-publishes this generation's pointers.
     stderr.writeLine "publish raced, re-run required: " & e.msg
     quit ExitPublishRaced
+  except PublishRetryError as e:
+    # EXIT 5: nothing was switched and nothing is wrong with the tree; offer it again.
+    stderr.writeLine "publish refused, the same tree may be offered again: " & e.msg
+    quit ExitPublishRetry
   except PublishError as e:
     stderr.writeLine "publish failed: " & e.msg
     quit 1
