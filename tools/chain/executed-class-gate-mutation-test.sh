@@ -88,13 +88,13 @@ mutate entry-source-ignored src/blocktracer/chain/source_display.nim \
 mutate entry-agreement-ignored src/blocktracer/chain/source_display.nim \
   '      if not agrees: return ExecutedClassUnpinned' '      discard agrees' || rc=1
 # The ingest guards a doubted transaction's source twice: its classes are not shown
-# (`shownClass`), and its bundles and positions are not read. Either alone holds, so the
-# two are removed together.
+# (`classShownIn`), and its bundles and positions are not read (the bundle pre-pass). Either
+# alone holds, so the two are removed together.
 mutate ingest-gate-removed src/blocktracer/chain/ingest.nim \
-  '      txWithheld.len == 0 and
-        classDecision(' '        classDecision(' \
-  '      if txWithheld.len == 0 and (measuredSourceLevel or hasPostHocPositions or' \
-  '      if (measuredSourceLevel or hasPostHocPositions or' || rc=1
+  '    rec.classDoubt.len == 0 and
+      classDecision(' '      classDecision(' \
+  '    if txWithheld.len == 0 and (measuredSourceLevel or hasPostHocPositions or' \
+  '    if (measuredSourceLevel or hasPostHocPositions or' || rc=1
 mutate ingest-decision-over-classes src/blocktracer/chain/ingest.nim \
   '        if txWithheld.len > 0: newSeq[CodeEdge]() else: codeEdges' '        codeEdges' || rc=1
 mutate client-ignores-txstate src/blocktracer_client/entities.nim \

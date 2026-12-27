@@ -32,6 +32,14 @@
 ## one command instead of by reading a build log. It prints the scope it CHOSE
 ## plus `scopeFellBack`, so the answer is in the output rather than inferred
 ## from the counts.
+##
+## `--bundle-conflicts` DEFAULTS TO `report`, because this is the command a
+## follower tick runs, and a live chain must not stop because one resolution
+## answered differently for a class (a distributor that did not answer once makes a
+## corroborated bundle single-distributor). The run still publishes ONE bundle per
+## class, chosen by `bundle_choice.chooseSourceBundle`, and prints every conflict in
+## its `bundleConflicts` member. `refuse` is what a fixed capture build uses, and is
+## the library's zero value (`IngestConfig.bundleConflicts`).
 
 ## `--container-encoding` DEFAULTS TO `br`, AND THAT IS NOT THIS CLI'S OWN
 ## OPINION — it is the shape the site build already publishes.
@@ -59,6 +67,7 @@
 
 import std/[json, os, parseopt]
 import blocktracer/chain/ingest
+import blocktracer/chain/bundle_choice
 import blocktracer/contract/container_encoding
 import blocktracer/contract/entrypage
 import blocktracer/publish/chain_host
@@ -72,6 +81,7 @@ proc usage() =
                             [--rederive-releases DIR]]
                            [--debug-digest-tool tools/chain/debug-digest.mjs]
                            [--render-layer entry-pages|none]
+                           [--bundle-conflicts report|refuse]
 
   --rederive-tool lets a delta name a served bundle in its own pointer for a shown
   class whose capture offers no bundle, after re-deriving that bundle from the
@@ -92,7 +102,12 @@ proc usage() =
   Rendering-And-Delivery.md §4.2): `entry-pages` (the site renders this chain's home
   and per-entity pages, and they are judged against /d) or `none` (data only). A full
   generation defaults to `none`. A delta carries its base's declaration forward and is
-  refused when the flag names a different one."""
+  refused when the flag names a different one.
+
+  --bundle-conflicts says what happens when the transactions offer different source
+  bundles for one class: `report` (the default; the chosen bundle is published and
+  the conflict is counted in `bundleConflicts`) or `refuse` (a fixed capture build:
+  nothing is published). Either way one bundle per class is published."""
 
 proc main() =
   # CHAIN DATA IS INGESTED BY LINUX BUILDS ONLY (SEC-962): the re-derivation's pinned
@@ -113,6 +128,7 @@ proc main() =
     rederiveReleases = ""
     debugDigestTool = ""
     renderLayer = ""
+    conflicts = bcpReport
 
   proc assign(k, v: string) =
     case k
@@ -140,11 +156,20 @@ proc main() =
     of "rederive-releases": rederiveReleases = v
     of "debug-digest-tool": debugDigestTool = v
     of "render-layer": renderLayer = v
+    of "bundle-conflicts":
+      case v
+      of "report": conflicts = bcpReport
+      of "refuse": conflicts = bcpRefuse
+      else:
+        stderr.writeLine "error: --bundle-conflicts must be 'report' or 'refuse', got '" &
+          v & "'"
+        quit 2
     else: discard
 
   const valueFlags = ["snapshot", "s", "out", "o", "generation", "g", "scope",
                       "container-encoding", "base", "rederive-tool",
-                      "rederive-releases", "debug-digest-tool", "render-layer"]
+                      "rederive-releases", "debug-digest-tool", "render-layer",
+                      "bundle-conflicts"]
   var p = initOptParser()
   for kind, key, val in p.getopt():
     case kind
@@ -189,6 +214,7 @@ proc main() =
                                       containerEncoding: encoding,
                                       baseDir: baseDir,
                                       renderLayer: renderNode,
+                                      bundleConflicts: conflicts,
                                       rederive: ingestRederiver(rederiveTool, rederiveReleases),
                                       debugDigest: (if debugDigestTool.len == 0: nil
                                                     else: nodeDebugDigester(debugDigestTool))))
@@ -196,8 +222,16 @@ proc main() =
     # THE REFUSAL IS THE PRODUCT, not an error to swallow: `ingest.nim` raises
     # rather than publishing a half-ingested chain, and a range operation has to
     # be able to record WHICH range was refused and why.
+    # `bundleConflicts` is in the refusal's line too: the conflicts themselves when
+    # they are what was refused (`--bundle-conflicts refuse`), and `null` when the
+    # run was refused for another reason before they were counted, so that a
+    # refusal never reads as "no conflicts".
+    let conflicts =
+      if e of BundleConflictError: conflictReport((ref BundleConflictError)(e).conflicts)
+      else: newJNull()
     echo (%*{"ok": false, "snapshot": snapshotDir, "out": outDir,
-             "error": e.msg, "errorType": $e.name}).pretty
+             "error": e.msg, "errorType": $e.name,
+             "bundleConflicts": conflicts}).pretty
     quit 1
 
   echo (%*{
@@ -223,6 +257,10 @@ proc main() =
     "windowTo": ing.windowTo,
     # What the capture's artifact-resolution sidecar did not supply, and why.
     "sidecarNotices": ing.sidecarNotices,
+    # THE CLASSES WHOSE TRANSACTIONS OFFERED DIFFERENT BUNDLES, always present, also
+    # when there are none: `classes`, `transactions` and the first few `named`, each
+    # with the members that differ. A follower tick reports and alarms on it.
+    "bundleConflicts": conflictReport(ing.bundleConflicts),
   }).pretty
 
 main()

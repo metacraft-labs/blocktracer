@@ -85,6 +85,7 @@ import ../src/blocktracer_client/[entities, session, trace]
 import ../src/blocktracer/contract/model
 import ../src/blocktracer/contract/entrypage
 import ../src/blocktracer/chain/display_decision
+import ../src/blocktracer/chain/bundle_choice
 
 let
   fixtureRoot = currentSourcePath().parentDir / "fixtures" / "chain-snapshots"
@@ -6670,3 +6671,461 @@ suite "S5-CONTAINER-BYTES: a row that names its files' bytes is read only with t
 
   test "assertion count":
     expectCount(8)
+
+# ── ONE BUNDLE PER CLASS PER RUN (Trace-Artifacts.md §2.1a, "One bundle per class") ──
+#
+# NO MOCKS: the real `ingestSnapshot` and the real validator, over the committed
+# aztec-testnet capture, on a real temporary directory. That capture has two
+# transactions that ran FeeJuice and carry byte-identical bundles for it, but a
+# position stream for only one of them, so only one ever reached the bundle block.
+# The other recorded the same 108 steps with 86 positioned, so it is given that
+# stream: both transactions then offer FeeJuice's bundle, which is the case a real
+# run meets whenever two transactions share a class. The chain is taken out of the
+# source-display rule's scope, as Aptos and Starknet are, so that the cases are about
+# the choice and not about bindings; the suite after this one drives the same choice
+# through the judged path (bindings, recomputed digests, the positions filter).
+const
+  TwoTxA = "0x12525d6d2a629f908a9d68aade391624eda2bfe38866d00c06233be7810e795f"
+  TwoTxB = "0x20ed5b91fae2fc7e564a062434b305d1c250ecad93da70e8e46e7f124d26185f"
+  TwoTxClass = "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4"
+  TwoTxChain = "plain-test-chain"
+let testnetCapture = currentSourcePath().parentDir.parentDir / "client" / "fixtures" /
+                     "chain" / "aztec-testnet"
+
+proc copyTwoTxCapture(dest: string) =
+  removeDir dest
+  copyDir(testnetCapture, dest)
+  var pos = parseJson(readFile(dest / "positions" / (TwoTxB & ".json")))
+  pos["tx"] = %TwoTxA
+  writeFile(dest / "positions" / (TwoTxA & ".json"), $pos)
+  var snap = parseJson(readFile(dest / "snapshot.json"))
+  snap["provenance"]["recorder"]["id"] = %"another-recorder"
+  snap["provenance"]["chain"] = %TwoTxChain
+  writeFile(dest / "snapshot.json", pretty(snap, 1))
+  for f in walkDir(dest / "instructions"):
+    var ins = parseJson(readFile(f.path))
+    if ins.hasKey("isa"): ins.delete("isa")
+    writeFile(f.path, $ins)
+
+proc editTxBundle(dir, tx: string, edit: proc (b: JsonNode)) =
+  let sp = dir / "sources" / (tx & ".json")
+  var doc = parseJson(readFile(sp))
+  for b in doc["bundles"]:
+    if b{"codeHash"}.getStr == TwoTxClass: edit(b)
+  writeFile(sp, $doc)
+
+type TwoTxRun = object
+  ok: bool
+  said: string
+  outDir: string
+  conflicts: seq[BundleConflict]
+
+proc ingestTwoTx(tag: string, edit: proc (dir: string), policy: BundleConflictPolicy,
+                 outDir = "", generation = "1"): TwoTxRun =
+  let inDir = tempOut("twotx-in-" & tag)
+  result.outDir = (if outDir.len > 0: outDir else: tempOut("twotx-out-" & tag))
+  copyTwoTxCapture(inDir)
+  edit(inDir)
+  try:
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester,
+                                          outDir: result.outDir, snapshotDir: inDir,
+                                          generation: generation, scope: isFull,
+                                          bundleConflicts: policy))
+    result.conflicts = ing.bundleConflicts
+    result.ok = true
+  except CatchableError as e:
+    result.said = e.msg
+  removeDir inDir
+
+proc twoTxPointer(outDir: string): string =
+  ## The bundle id the class's pointer names, or "".
+  let p = outDir / sourcePointerPath(TwoTxChain, TwoTxClass)
+  if not fileExists(p): return ""
+  parseJson(readFile(p)){"sourceBundleId"}.getStr
+
+proc twoTxManifestBundle(outDir, tx: string): string =
+  ## The bundle id the transaction's trace manifest names for the class, or "".
+  if not dirExists(outDir / "t"): return ""
+  for path in walkDirRec(outDir / "t"):
+    if path.extractFilename != "manifest.json": continue
+    let m = parseJson(readFile(path))
+    if m{"tx"}.getStr == tx: return m{"sourceBundles"}{TwoTxClass}.getStr
+  ""
+
+proc twoTxBundleObjects(outDir: string): int =
+  ## How many bundle objects the class's `/src` directory holds.
+  let d = outDir / "src" / TwoTxChain / TwoTxClass
+  if not dirExists(d): return 0
+  for f in walkDirRec(d):
+    if f.extractFilename != "current.json": inc result
+
+proc twoTxFindings(outDir: string): seq[string] =
+  for f in validateTreeFindings(outDir):
+    if TwoTxChain in f.context or TwoTxClass in f.message: result.add f.errorLine
+
+template expectBothUnder(r: TwoTxRun, id: string) =
+  ## Both transactions' traces were addressed under, and name, the one published bundle.
+  check id.len > 0
+  check twoTxPointer(r.outDir) == id
+  check twoTxManifestBundle(r.outDir, TwoTxA) == id
+  check twoTxManifestBundle(r.outDir, TwoTxB) == id
+  check fileExists(r.outDir / sourceBundleObjectPath(TwoTxChain, TwoTxClass, id))
+  let findings = twoTxFindings(r.outDir)
+  if findings.len > 0: checkpoint(findings.join("\n"))
+  check findings.len == 0
+
+proc corroborate(b: JsonNode) =
+  b["corroboration"] = %"corroborated"
+
+suite "one bundle per class per run, chosen by a rule the order of the transactions does not change":
+
+  test "CONTROL: the two transactions really both offer the class's bundle":
+    let r = ingestTwoTx("control", proc (d: string) = discard, bcpRefuse)
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    check r.ok
+    check r.conflicts.len == 0
+    check twoTxBundleObjects(r.outDir) == 1
+    expectBothUnder(r, twoTxPointer(r.outDir))
+
+  test "bundles that differ only in their per-transaction provenance text are one bundle, and no conflict":
+    # The Aptos case: the capture's `origin` names the read version per transaction.
+    # Before one bundle per class, each transaction rewrote the pointer and the check
+    # after the loop refused the first trace's address. A fixed build accepts it.
+    let r = ingestTwoTx("origin", proc (d: string) =
+      editTxBundle(d, TwoTxA, proc (b: JsonNode) =
+        b["origin"] = %(b["origin"].getStr & " on 7881330394"))
+      editTxBundle(d, TwoTxB, proc (b: JsonNode) =
+        b["origin"] = %(b["origin"].getStr & " on 7881330401")), bcpRefuse)
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    check r.ok
+    check r.conflicts.len == 0
+    check twoTxBundleObjects(r.outDir) == 1
+    expectBothUnder(r, twoTxPointer(r.outDir))
+
+  test "corroborated in one transaction and single-distributor in the other: the corroborated one, in both orders":
+    var chosen: seq[string]
+    for corroboratedTx in [TwoTxA, TwoTxB]:
+      let c = corroboratedTx
+      let other = (if c == TwoTxA: TwoTxB else: TwoTxA)
+      let r = ingestTwoTx("corr-" & c[2..7], proc (d: string) =
+        editTxBundle(d, c, corroborate), bcpReport)
+      defer: removeDir r.outDir
+      if not r.ok: checkpoint(r.said)
+      check r.ok
+      # Named, with exactly the member that differs and both transactions.
+      check r.conflicts.len == 1
+      if r.conflicts.len == 1:
+        let k = r.conflicts[0]
+        check k.codeHash == TwoTxClass
+        check k.differs == @["debug.corroboration"]
+        check k.chosenTx == c and k.otherTx == other
+        check k.otherTxHashes == @[other]
+        expectBothUnder(r, k.chosenBundleId)
+        let obj = parseJson(readFile(r.outDir /
+          sourceBundleObjectPath(TwoTxChain, TwoTxClass, k.chosenBundleId)))
+        check obj["debug"]["corroboration"].getStr == "corroborated"
+        chosen.add k.chosenBundleId
+    check chosen.len == 2 and chosen[0] == chosen[1]
+
+  test "a fixed capture build refuses the same conflict, naming it, and publishes nothing":
+    let r = ingestTwoTx("corr-refuse", proc (d: string) =
+      editTxBundle(d, TwoTxA, corroborate), bcpRefuse)
+    defer: removeDir r.outDir
+    check not r.ok
+    check TwoTxClass in r.said
+    check TwoTxA in r.said and TwoTxB in r.said
+    check "debug.corroboration" in r.said
+    check not dirExists(r.outDir / "src")
+    check not dirExists(r.outDir / "t")
+    check not dirExists(r.outDir / "d")
+
+  test "a real conflict in a follower-style run: the tick ends well, the conflict is named, both traces open under the chosen bundle":
+    # Another text for one file in one transaction, the same paths. Equal attestation,
+    # nothing published: the smaller id wins, whichever transaction offered it.
+    var chosen: seq[string]
+    for alteredTx in [TwoTxA, TwoTxB]:
+      let a = alteredTx
+      let r = ingestTwoTx("files-" & a[2..7], proc (d: string) =
+        editTxBundle(d, a, proc (b: JsonNode) =
+          var first = ""
+          for p, _ in b["files"]:
+            first = p
+            break
+          b["files"][first] = %(b["files"][first].getStr & "\n// another text\n")),
+        bcpReport)
+      defer: removeDir r.outDir
+      if not r.ok: checkpoint(r.said)
+      check r.ok
+      check r.conflicts.len == 1
+      if r.conflicts.len == 1:
+        let k = r.conflicts[0]
+        check k.differs == @["sources"]
+        check k.chosenBundleId < k.otherBundleId
+        check sorted(@[k.chosenTx, k.otherTx]) == sorted(@[TwoTxA, TwoTxB])
+        check twoTxBundleObjects(r.outDir) == 1
+        expectBothUnder(r, k.chosenBundleId)
+        chosen.add k.chosenBundleId
+    # Altering A or B gives the same two bundles, so the same one is chosen in both
+    # orders, although a different transaction offers it each time.
+    check chosen.len == 2 and chosen[0] == chosen[1]
+
+  test "between equals the bundle already published wins, and a fresh tree takes the smaller id":
+    proc altered(b: JsonNode) =
+      b["origin"] = %(b["origin"].getStr & " (altered)")
+      var first = ""
+      for p, _ in b["files"]:
+        first = p
+        break
+      b["files"][first] = %(b["files"][first].getStr & "\n// another text\n")
+    let probe = ingestTwoTx("pub-probe", proc (d: string) =
+      editTxBundle(d, TwoTxB, altered), bcpReport)
+    defer: removeDir probe.outDir
+    check probe.ok and probe.conflicts.len == 1
+    if probe.conflicts.len == 1:
+      let smaller = probe.conflicts[0].chosenBundleId
+      let larger = probe.conflicts[0].otherBundleId
+      check smaller < larger
+      # The tick before: both transactions offer the LARGER bundle, which is published.
+      let largerIsAltered = probe.conflicts[0].otherTx == TwoTxB
+      let tree = tempOut("twotx-pub-tree")
+      defer: removeDir tree
+      let before = ingestTwoTx("pub-before", proc (d: string) =
+        if largerIsAltered:
+          editTxBundle(d, TwoTxA, altered)
+          editTxBundle(d, TwoTxB, altered), bcpRefuse, outDir = tree)
+      check before.ok and before.conflicts.len == 0
+      check twoTxPointer(tree) == larger
+      # This tick: the two bundles again. The published one is offered, so it stays.
+      let after = ingestTwoTx("pub-after", proc (d: string) =
+        editTxBundle(d, TwoTxB, altered), bcpReport, outDir = tree, generation = "2")
+      if not after.ok: checkpoint(after.said)
+      check after.ok
+      check after.conflicts.len == 1
+      if after.conflicts.len == 1:
+        check after.conflicts[0].chosenBundleId == larger
+      expectBothUnder(after, larger)
+
+  test "the choice itself: strength, then published, then the smaller id, in every order":
+    proc offer(tx, id, corroboration: string): BundleOffer =
+      BundleOffer(txHash: tx, bundleId: id, bundle: %*{"provider": tx,
+        "sources": {"a": {"content": id}}, "debug": {"corroboration": corroboration}})
+    let offers = @[offer("0x03", "sha1:cc", "single-distributor"),
+                   offer("0x01", "sha1:aa", "single-distributor"),
+                   offer("0x02", "sha1:bb", "corroborated"),
+                   offer("0x04", "sha1:bb", "corroborated")]
+    var idx = @[0, 1, 2, 3]
+    var seen = 0
+    while true:
+      var perm: seq[BundleOffer]
+      for i in idx: perm.add offers[i]
+      let c = chooseSourceBundle("cls", perm)
+      check perm[c.chosen].bundleId == "sha1:bb"
+      check c.conflicts.len == 2
+      check c.conflicts.mapIt(it.otherBundleId) == @["sha1:aa", "sha1:cc"]
+      check c.conflicts.allIt(it.chosenTx == "0x02")
+      check c.conflicts[0].differs == @["debug.corroboration", "sources"]
+      # Published, among equals: aa against cc, both single-distributor.
+      let eq = @[offers[0], offers[1]]
+      check eq[chooseSourceBundle("cls", eq, "sha1:cc").chosen].bundleId == "sha1:cc"
+      check eq[chooseSourceBundle("cls", eq, "").chosen].bundleId == "sha1:aa"
+      # A published bundle that is not offered gets no preference, and the stronger
+      # attestation beats the published one.
+      check perm[chooseSourceBundle("cls", perm, "sha1:zz").chosen].bundleId == "sha1:bb"
+      check perm[chooseSourceBundle("cls", perm, "sha1:cc").chosen].bundleId == "sha1:bb"
+      inc seen
+      if not idx.nextPermutation(): break
+    check seen == 24
+    # Provenance text alone is no conflict.
+    let same = @[offer("0x01", "sha1:aa", "corroborated"),
+                 BundleOffer(txHash: "0x02", bundleId: "sha1:ab", bundle: %*{"provider": "other",
+                   "sources": {"a": {"content": "sha1:aa"}}, "debug": {"corroboration": "corroborated"}})]
+    check chooseSourceBundle("cls", same).conflicts.len == 0
+    check conflictReport([]) == %*{"classes": 0, "transactions": 0, "named": []}
+
+proc positionsOutside(outDir, tx, bundleId: string): tuple[positioned, outside: int] =
+  ## How many steps of the transaction's published position stream are positioned,
+  ## and how many of those name a path the published bundle does not carry.
+  let obj = parseJson(readFile(outDir / sourceBundleObjectPath(TwoTxChain, TwoTxClass,
+                                                               bundleId)))
+  for path in walkDirRec(outDir / "t"):
+    if path.extractFilename != "manifest.json": continue
+    if parseJson(readFile(path)){"tx"}.getStr != tx: continue
+    let pp = path.parentDir / "positions.json"
+    if not fileExists(pp): return
+    let pos = parseJson(readFile(pp))
+    for i in 0 ..< pos["pathId"].len:
+      let id = pos["pathId"][i]
+      if id.kind != JInt: continue
+      inc result.positioned
+      if not obj["sources"].hasKey(pos["paths"][id.getInt].getStr): inc result.outside
+
+suite "a conflict that renames a file: no published position names a file the tree does not carry":
+
+  test "the losing transaction's steps in the renamed file are published unpositioned":
+    # A renames the file most of the positioned steps are in, in its bundle AND in its
+    # own position stream, and its bundle is the corroborated one, so it is chosen. B's
+    # stream still names the old path, which the published bundle no longer carries.
+    var renamed = ""
+    let r = ingestTwoTx("rename", proc (d: string) =
+      let pp = d / "positions" / (TwoTxA & ".json")
+      var pos = parseJson(readFile(pp))
+      var first = -1
+      for i in 0 ..< pos["pathId"].len:
+        if pos["pathId"][i].kind == JInt:
+          first = pos["pathId"][i].getInt
+          break
+      let old = pos["paths"][first].getStr
+      renamed = old
+      pos["paths"].elems[first] = %(old & ".renamed")
+      writeFile(pp, $pos)
+      editTxBundle(d, TwoTxA, proc (b: JsonNode) =
+        let text = b["files"][old]
+        b["files"].delete(old)
+        b["files"][old & ".renamed"] = text
+        corroborate(b)), bcpReport)
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    check r.ok
+    check renamed.len > 0
+    check r.conflicts.len == 1
+    if r.conflicts.len == 1:
+      let k = r.conflicts[0]
+      check k.chosenTx == TwoTxA
+      check "sources" in k.differs
+      let a = positionsOutside(r.outDir, TwoTxA, k.chosenBundleId)
+      let b = positionsOutside(r.outDir, TwoTxB, k.chosenBundleId)
+      # ANTI-VACUITY: both streams were published, and A's keeps its positions.
+      check a.positioned > 0
+      check a.outside == 0
+      check b.outside == 0
+      # …and B really lost the renamed file's steps: fewer positioned than A.
+      check b.positioned < a.positioned
+
+# ── THE SAME CHOICE ON THE JUDGED PATH ───────────────────────────────────────────
+#
+# The two transactions as above, left in the rule's scope (chain `aztec-testnet`),
+# with FeeJuice's records bound to the pinned release on both, its debug information
+# re-derived from the release (as `copyCapture` does for the frames capture), and the
+# second transaction given the first's artifact entries, which it ran the same class
+# under. No mock: the real digest tool recomputes every bundle's digest.
+proc copyTwoTxCaptureJudged(dest: string) =
+  removeDir dest
+  copyDir(testnetCapture, dest)
+  var pos = parseJson(readFile(dest / "positions" / (TwoTxB & ".json")))
+  pos["tx"] = %TwoTxA
+  writeFile(dest / "positions" / (TwoTxA & ".json"), $pos)
+  var snap = parseJson(readFile(dest / "snapshot.json"))
+  var entries: JsonNode = nil
+  for t in snap["transactions"]:
+    if t{"txHash"}.getStr == TwoTxB: entries = t["artifacts"].copy
+  doAssert entries != nil and entries.len > 0
+  for t in snap["transactions"]:
+    let h = t{"txHash"}.getStr
+    if h == TwoTxA: t["artifacts"] = entries.copy
+    if h == TwoTxA or h == TwoTxB:
+      for a in t["artifacts"]:
+        if a{"contractClassId"}.getStr == TwoTxClass:
+          setRecord(a, "pinned-package", Pin53, Origin53)
+          a["bindingRefusal"] = newJNull()
+          a["debugDigest"] = %feeJuice53.debugDigest
+  writeFile(dest / "snapshot.json", pretty(snap, 1))
+  for tx in [TwoTxA, TwoTxB]:
+    editTxBundle(dest, tx, proc (b: JsonNode) =
+      setRecord(b, "pinned-package", Pin53, Origin53)
+      b["debugSymbols"] = feeJuice53.debugSymbols.copy
+      b["fileMap"] = feeJuice53.fileMap.copy
+      b["debugDigest"] = %feeJuice53.debugDigest)
+
+const JudgedChain = "aztec-testnet"
+
+proc ingestTwoTxJudged(tag: string, edit: proc (dir: string),
+                       policy: BundleConflictPolicy): TwoTxRun =
+  let inDir = tempOut("twotxj-in-" & tag)
+  result.outDir = tempOut("twotxj-out-" & tag)
+  copyTwoTxCaptureJudged(inDir)
+  edit(inDir)
+  try:
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester,
+                                          outDir: result.outDir, snapshotDir: inDir,
+                                          generation: "1", scope: isFull,
+                                          bundleConflicts: policy))
+    result.conflicts = ing.bundleConflicts
+    result.ok = true
+  except CatchableError as e:
+    result.said = e.msg
+  removeDir inDir
+
+proc judgedPointer(outDir: string): string =
+  let p = outDir / sourcePointerPath(JudgedChain, TwoTxClass)
+  if not fileExists(p): return ""
+  parseJson(readFile(p)){"sourceBundleId"}.getStr
+
+proc judgedFindings(outDir: string): seq[string] =
+  for f in validateTreeFindings(outDir):
+    if ("src/" & JudgedChain & "/") in f.context or TwoTxClass in f.message or
+       "positions.json" in f.context: result.add f.errorLine
+
+suite "one bundle per class on the judged path: bound records, recomputed digests":
+
+  test "CONTROL: both transactions bound and admitted, one bundle, both traces under it":
+    let r = ingestTwoTxJudged("control", proc (d: string) = discard, bcpRefuse)
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    check r.ok
+    check r.conflicts.len == 0
+    let id = judgedPointer(r.outDir)
+    check id.len > 0
+    check twoTxManifestBundle(r.outDir, TwoTxA) == id
+    check twoTxManifestBundle(r.outDir, TwoTxB) == id
+    let obj = parseJson(readFile(r.outDir / sourceBundleObjectPath(JudgedChain, TwoTxClass, id)))
+    check obj["debug"]["binding"].getStr == "pinned-package"
+    let findings = judgedFindings(r.outDir)
+    if findings.len > 0: checkpoint(findings.join("\n"))
+    check findings.len == 0
+
+  test "corroborated in one transaction, single-distributor in the other, both orders":
+    for c in [TwoTxA, TwoTxB]:
+      let c0 = c
+      let r = ingestTwoTxJudged("corr-" & c0[2..7], proc (d: string) =
+        editTxBundle(d, c0, corroborate), bcpReport)
+      defer: removeDir r.outDir
+      if not r.ok: checkpoint(r.said)
+      check r.ok
+      check r.conflicts.len == 1
+      if r.conflicts.len == 1:
+        check r.conflicts[0].differs == @["debug.corroboration"]
+        check r.conflicts[0].chosenTx == c0
+        check judgedPointer(r.outDir) == r.conflicts[0].chosenBundleId
+        check twoTxManifestBundle(r.outDir, TwoTxA) == r.conflicts[0].chosenBundleId
+        check twoTxManifestBundle(r.outDir, TwoTxB) == r.conflicts[0].chosenBundleId
+      let findings = judgedFindings(r.outDir)
+      if findings.len > 0: checkpoint(findings.join("\n"))
+      check findings.len == 0
+
+  test "admitted in one transaction and withheld for its digest in the other is a named conflict":
+    # B's bundle records another debug digest, so B withholds it; A admits it. Every
+    # trace of the class is addressed under the one pointer, so B's trace is addressed
+    # under A's bundle while B shows none of its text: named, never silent.
+    let wrong = "sha256:" & "0".repeat(64)
+    let follower = ingestTwoTxJudged("withheld", proc (d: string) =
+      editTxBundle(d, TwoTxB, proc (b: JsonNode) = b["debugDigest"] = %wrong), bcpReport)
+    defer: removeDir follower.outDir
+    if not follower.ok: checkpoint(follower.said)
+    check follower.ok
+    check follower.conflicts.len == 1
+    if follower.conflicts.len == 1:
+      let k = follower.conflicts[0]
+      check k.differs == @["withheld"]
+      check k.chosenTx == TwoTxA and k.otherTx == TwoTxB
+      check k.otherBundleId.len == 0 and k.withheldWhy.len > 0
+      check judgedPointer(follower.outDir) == k.chosenBundleId
+      check twoTxManifestBundle(follower.outDir, TwoTxA) == k.chosenBundleId
+      check twoTxManifestBundle(follower.outDir, TwoTxB) == ""
+    let fixed = ingestTwoTxJudged("withheld-refuse", proc (d: string) =
+      editTxBundle(d, TwoTxB, proc (b: JsonNode) = b["debugDigest"] = %wrong), bcpRefuse)
+    defer: removeDir fixed.outDir
+    check not fixed.ok
+    check "withholds its bundle" in fixed.said and TwoTxB in fixed.said
+    check not dirExists(fixed.outDir / "src")

@@ -101,6 +101,7 @@ import ./contract_rules
 import ./source_display
 import ./rebuild_records
 import ./display_decision
+import ./bundle_choice
 # Re-deriving a class from its pinned release, kept in its own module so the reader
 # here spells no anonymous procedure (snapshot-contract-selftest.mjs §8).
 import ./rederive
@@ -159,6 +160,17 @@ proc readableSpan*(firstUnix, lastUnix: int64): string =
     loDay & " " & $lo.year & " to " & hiDay & " " & $hi.year
 
 type
+  BundleConflictPolicy* = enum
+    ## WHAT A CONFLICT BETWEEN THE BUNDLES A RUN OFFERS FOR ONE CLASS DOES
+    ## (`bundle_choice`; Trace-Artifacts.md §2.1a). Either way the run settles one
+    ## bundle per class by the same rule and names every conflict in
+    ## `IngestResult.bundleConflicts`; the policy only says whether the run then
+    ## refuses.
+    bcpRefuse   ## a fixed capture build (CI, demo captures): the capture is
+                ## inconsistent and must be captured again, so nothing is written
+    bcpReport   ## a follower tick: a live chain does not stop on it, the chosen
+                ## bundle is published and the conflict is reported to be counted
+
   IngestScope* = enum
     ## HOW MUCH OF A SNAPSHOT BECOMES PAGES. Not a filter and not a cap: the two
     ## values answer two different questions, and a build has to say which one it
@@ -229,6 +241,12 @@ type
       ## How a judged class whose capture offers no bundle is re-derived from its
       ## pinned release (`ownPointerFromServed`). nil means re-derivation is not
       ## available, and every such class is withdrawn: the generation fails closed.
+    bundleConflicts*: BundleConflictPolicy
+      ## Whether a conflict between the bundles this run's transactions offer for
+      ## one class refuses the run (`bcpRefuse`, the zero value: a fixed capture
+      ## build) or is reported and the run goes on (`bcpReport`: a follower tick).
+      ## The `blocktracer-chain-ingest` CLI, which the follower runs, reports by
+      ## default.
     debugDigest*: DebugDigester
       ## How a source bundle's debug digest is recomputed from the debug information it
       ## carries (`bundleDigestWhyNot`). nil means it cannot be, and every bundle offered
@@ -352,6 +370,12 @@ type
       ## artifact entries or the sidecar state, and so is one whose debug symbols
       ## carry other than exactly one `debug_infos` entry, its why naming
       ## `debug-infos-count`.
+    bundleConflicts*: seq[BundleConflict]
+      ## Every class whose transactions offered bundles that differ in more than
+      ## their provenance text, with the one this run published, the other, a
+      ## transaction offering each, and the members that differ
+      ## (`bundle_choice.chooseSourceBundle`). Empty when there is none. Under
+      ## `bcpRefuse` a non-empty list is a refusal instead.
     sidecarNotices*: seq[string]
       ## What the ingest did NOT take from the capture's `artifact-resolution.json`
       ## sidecar, one line each: a sidecar from a runtime revision
@@ -768,6 +792,47 @@ proc writeSourceWithdrawal(cfg: IngestConfig, chain, codeHash: string) =
   ## every class the run withholds, not only for one an older pointer is known to
   ## admit, because a full generation cannot see what the store already holds.
   cfg.writeJson(sourcePointerPath(chain, codeHash), withdrawalPointer(chain, codeHash))
+
+type
+  BundleWorkKind = enum
+    bwAdmitted        ## the bundle may be published for its class
+    bwWithheld        ## the class may not be shown, or no record admits a file
+    bwWithheldDigest  ## its debug digest does not recompute to every recorded one
+  BundleWorkItem = object
+    ## One bundle a transaction's capture carries, as the bundle pre-pass read it.
+    kind: BundleWorkKind
+    codeHash: string
+    why: string                                   ## why it was withheld
+    bundleId: string                              ## bwAdmitted: the id of this offer
+    provider, language: string                    ## bwAdmitted only, and below
+    files: seq[tuple[path, content: string]]
+    attestation: JsonNode
+
+proc servedBundleId(cfg: IngestConfig, chain, codeHash: string): string =
+  ## The bundle the class's pointer names before this run writes it: the tree's own
+  ## pointer (a follower's tree keeps the previous tick's), else a delta's base. ""
+  ## for no pointer, a withdrawal, or one that cannot be read; `chooseSourceBundle`
+  ## then gives no bundle the preference of being published.
+  for root in [cfg.outDir, cfg.baseDir]:
+    if root.len == 0: continue
+    let p = root / sourcePointerPath(chain, codeHash)
+    if fileExists(p):
+      try:
+        return parseJson(readFile(p)){"sourceBundleId"}.getStr
+      except CatchableError:
+        return ""
+  ""
+
+type
+  BundleConflictError* = object of ValueError
+    ## A fixed capture build refused the conflicts between the bundles its
+    ## transactions offer for one class (`IngestConfig.bundleConflicts`).
+    conflicts*: seq[BundleConflict]
+
+proc newBundleConflictError(conflicts: seq[BundleConflict], msg: string):
+    ref BundleConflictError =
+  result = newException(BundleConflictError, msg)
+  result.conflicts = conflicts
 
 type
   ServedReuse = object
@@ -3053,6 +3118,289 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         rec.bundleBindings[cls] = bb
     txRecords[txHash] = rec
 
+  # THE CLASS DECISION FOR ONE TRANSACTION, as one function over its records.
+  # Outside the rule's scope every class is shown, as it was before the rule existed.
+  proc classShownIn(rec: TxClassRecords, cls: string): bool =
+    rec.classDoubt.len == 0 and
+      classDecision(rec.inScope, rec.artifactBindings.getOrDefault(cls),
+                    rec.bundleBindings.getOrDefault(cls), cls in rec.bundleBindings)
+
+
+  # ── ONE BUNDLE PER CLASS, CHOSEN BEFORE ANY TRACE IS ADDRESSED ──────────────
+  # (Trace-Artifacts.md §2.1a, "One bundle per class")
+  #
+  # A class has one pointer, and every trace that ran the class is addressed under
+  # the bundle it names. The render loop used to write each transaction's own bundle
+  # and pointer in turn, so two transactions offering the same class's bundle with
+  # different bytes (an Aptos capture states the read version per transaction in the
+  # bundle's provenance) moved the pointer under the trace addressed first, and the
+  # check after the loop refused the run. So every transaction is read here first,
+  # each class's bundle is chosen out of everything offered for it by a rule that
+  # does not depend on the order of the transactions (`chooseSourceBundle`: the
+  # stronger attestation, then the bundle already published, then the smaller id),
+  # and only the chosen bundle is written, once.
+  #
+  # A CONFLICT (bundles that differ in more than their provenance text) is named in
+  # `IngestResult.bundleConflicts`. A fixed capture build refuses it before anything
+  # is published (`bcpRefuse`); a follower tick publishes the chosen bundle and goes
+  # on (`bcpReport`), because a live chain must not stop on one resolution's answer.
+  var offersOf = initTable[string, seq[BundleOffer]]()
+  var offerOf = initTable[string, BundleWorkItem]()   # by bundle id
+  var bundleOf = initTable[string, JsonNode]()        # by bundle id
+  # THE TRANSACTIONS THAT WITHHELD THEIR BUNDLE FOR A CLASS, and why, by class.
+  var withheldOf = initTable[string, seq[tuple[txHash, why: string]]]()
+  # WHAT EACH TRANSACTION OFFERS, as the render loop publishes it: per bundle its class
+  # and whether it was admitted or withheld (and why). The files of an admitted bundle
+  # are kept once per distinct bundle (`offerOf`), not per transaction.
+  var offersOfTx = initTable[string, seq[BundleWorkItem]]()
+  for t in snap["transactions"]:
+    let txHash = t["txHash"].getStr
+    let height = t["blockNumber"].getInt
+    if height < window.lo or height > window.hi: continue
+    let outcome = t["outcome"].getStr
+    let replayed = outcome == "replayed" or outcome == "divergent"
+    if not replayed: continue
+    # The same reading as the render loop's, which publishes what is chosen here.
+    let measuredSourceLevel = replayed and t{"recording"}{"sourceLevel"}.getBool
+    let artifactsNode = t{"artifacts"}
+    let capturedArtifacts =
+      if artifactsNode != nil and artifactsNode.kind == JArray: artifactsNode
+      else: nil
+    let rec = txRecords[txHash]
+    let txInScope = rec.inScope
+    let sidecarUsable = rec.sidecarUsable
+    let postHocAnswer =
+      if capturedArtifacts == nil and txHash in postHoc: postHoc[txHash]
+      else: nil
+    var postHocArtifacts: JsonNode = nil
+    if sidecarUsable: postHocArtifacts = postHocAnswer
+    let artifactsOf =
+      if capturedArtifacts != nil: capturedArtifacts else: postHocArtifacts
+    var srcRel = t{"sourceBundles"}.getStr
+    if srcRel.len == 0: srcRel = DefaultSourcesDir / (txHash & ".json")
+    let srcPath = cfg.snapshotDir / srcRel
+    let txWithheld = rec.classDoubt
+    let postHocBinding = rec.postHocBinding
+    let inheritedBinding = rec.inheritedBinding
+    let shownClass = proc (cls: string): bool = classShownIn(rec, cls)
+    var work: seq[BundleWorkItem]
+    # WHETHER THE TRANSACTION HAS POSITIONS TO PUT TEXT BEHIND, decided exactly as the
+    # render loop decides it (see the comments there, at the same three names): the
+    # sidecar's positions for an undoubted transaction, or the capture's own stream file
+    # beside a recording that positioned steps. Only whether a stream exists matters
+    # here; the render loop reads and checks it.
+    let hasPostHocPositions = sidecarUsable and txWithheld.len == 0 and
+                              txHash in postHocPositions
+    var posRel = t{"positions"}.getStr
+    if posRel.len == 0: posRel = DefaultPositionsDir / (txHash & ".json")
+    let capturedPosPath = cfg.snapshotDir / posRel
+    let capturedPositions = t{"recording"}{"stepsPositioned"}.getInt(0) > 0 and
+                            (fileExists(capturedPosPath) or hasPostHocPositions)
+    # A DOUBTED TRANSACTION READS NO BUNDLE: it shows none of its classes, so there is
+    # no text to publish and no missing text to refuse.
+    if txWithheld.len == 0 and (measuredSourceLevel or hasPostHocPositions or
+       (capturedPositions and fileExists(srcPath))):
+      # THE REASON IS NAMED, because there are now two ways to get here and they are
+      # different facts. A capture that MEASURED source level and shipped no bundle is a
+      # broken capture; a post-hoc positioning with no text is a tool that computed
+      # coordinates into files it did not carry. Both are refusals and neither is the
+      # other's diagnosis.
+      let why =
+        if measuredSourceLevel:
+          "the capture measured " & txHash & " as source level"
+        elif capturedPositions:
+          "the capture positioned " &
+          $t{"recording"}{"stepsPositioned"}.getInt(0) & " step(s) of " & txHash
+        else:
+          "source positions were computed for " & txHash
+      if not fileExists(srcPath):
+        raise newException(ValueError,
+          RuleBundleRequired &
+          why & " and this snapshot carries no source bundle for it (looked for " &
+          srcPath & "); refusing to publish positions with no text to put behind " &
+          "them, which would put the debugger's source pane on a file it cannot fetch")
+      var srcPresent = false
+      let srcDoc = parseJson(readStated(snapPath, txHash, srcPath, "sourcesSha256", t{"sourcesSha256"}, t{"containerSha256"}.getStr.len > 0, srcPresent))
+      let bundleList = srcDoc{"bundles"}
+      if bundleList == nil or bundleList.kind != JArray or bundleList.len == 0:
+        raise newException(ValueError,
+          RuleBundleRequired &
+          why & " and its source bundle file " & srcPath & " carries no bundle; " &
+          "refusing to publish positions with no text to put behind them, which " &
+          "would put the debugger's source pane on a file it cannot fetch")
+      for b in bundleList:
+        let codeHash = b{"codeHash"}.getStr
+        if codeHash.len == 0:
+          raise newException(ValueError,
+            RuleBundleKeyed &
+            "a source bundle for " & txHash & " in " & srcPath & " names no " &
+            "codeHash; a bundle is keyed by contract class id and one " &
+            "without a key cannot be reached from a manifest")
+        # THE KEYS ARE THE DRIVER'S, BYTE FOR BYTE. They are the absolute
+        # upstream CI build paths the .ct container interned, and the whole
+        # value of the bundle is that they match what the container asks for.
+        # Prettifying them would be a cosmetic change that breaks the only
+        # thing the file is for.
+        var files: seq[tuple[path, content: string]]
+        let fs = b{"files"}
+        if fs != nil and fs.kind == JObject:
+          for p, c in fs: files.add (path: p, content: c.getStr)
+        if files.len == 0:
+          raise newException(ValueError,
+            RuleBundleNonEmpty &
+            "the source bundle for code hash " & codeHash & " of " & txHash &
+            " in " & srcPath & " carries no files; refusing to publish an " &
+            "empty bundle a manifest would then recommend")
+        # WHAT THE CHAIN PROVED AND WHAT IT DID NOT, published beside the
+        # text. `artifactHash` is the chain's commitment to the artifact and
+        # does NOT cover `debug_symbols` or `file_map`, so `corroboration`
+        # names how many independent distributors served the same symbols and
+        # map — `corroborated` for two, `single-distributor` for one. A reader
+        # who wants to know how much of the source below is attested by the
+        # chain and how much by a package registry has it here.
+        # ONE SUBSCRIPT, for `capturedLabel`'s reason: `b{"…"} != nil and b["…"].kind`
+        # is a safe bracket that reads as a required member to every reader that does
+        # not re-derive the guard three tokens to its left, and this member is
+        # genuinely optional.
+        let distributors = b{"agreeingDistributors"}
+        var agreeing = newJArray()
+        if distributors != nil and distributors.kind == JArray:
+          agreeing = distributors
+        let attestation = %*{
+          "artifactHash": orNull(b{"artifactHash"}),
+          "debugDigest": orNull(b{"debugDigest"}),
+          "shape": orNull(b{"shape"}),
+          "corroboration": orNull(b{"corroboration"}),
+          "agreeingDistributors": agreeing}
+        # THE CLASS DECISION (`shownClass`, made once above from the class's
+        # records). A class that may not be shown publishes no bundle: it keeps its
+        # bytecode-level view, and its `/src` pointer is a withdrawal that names no
+        # bundle (written before the display decision below). Checked after the
+        # refusals above, so a malformed bundle is still refused by name, and
+        # before its language is collected, so the manifest names only the
+        # languages of the bundles it points at.
+        if not shownClass(codeHash):
+          work.add BundleWorkItem(kind: bwWithheld, codeHash: codeHash,
+            why: "the class's records do not let this transaction show it")
+          continue
+        # THE DEBUG DIGEST IS RECOMPUTED, WHERE THE RULE JUDGES THE CLASS. The
+        # bundle is shown only when the shared rule over the debug information it
+        # carries gives the digest it records, the capture's artifact entries record and,
+        # where the sidecar supplied the class's binding, the sidecar's entries record.
+        # Otherwise it is withheld like a bundle whose files no record admits, and its
+        # class is withdrawn below.
+        #
+        # THE BUNDLE'S OWN DIGEST IS ALWAYS ONE OF THE RECORDS. An absent or `null`
+        # `debugDigest` on the bundle compares as "" and so never matches: the class is
+        # withheld, and the reason says the bundle records none. A digest that only the
+        # capture's artifact entries or only the sidecar state does not stand in for it,
+        # so neither can show a class on its own, even where it matches the recomputation.
+        if txInScope:
+          var recorded = @[(where: "the bundle", digest: b{"debugDigest"}.getStr)]
+          if artifactsOf != nil:
+            for a in artifactsOf:
+              if a.kind == JObject and a{"contractClassId"}.getStr == codeHash and
+                 a{"debugDigest"} != nil and a{"debugDigest"}.kind != JNull:
+                recorded.add (where: (if capturedArtifacts != nil: "the capture's artifact entry"
+                                      else: "the sidecar's artifact entry"),
+                              digest: a{"debugDigest"}.getStr)
+          if codeHash in postHocBinding and txHash in postHoc:
+            for se in postHoc[txHash]:
+              if se != nil and se.kind == JObject and
+                 se{"contractClassId"}.getStr == codeHash:
+                recorded.add (where: "the sidecar's artifact entry",
+                              digest: se{"debugDigest"}.getStr)
+          let why = bundleDigestWhyNot(cfg, b, recorded)
+          if why.len > 0:
+            work.add BundleWorkItem(kind: bwWithheldDigest,
+                                             codeHash: codeHash, why: why)
+            continue
+        # PER FILE, WHERE THE CAPTURE CARRIES REBUILD RECORDS: a text file is published
+        # only when a record states its digest; a bundle left with none is withheld.
+        if recordsApply:
+          var admitted: seq[tuple[path, content: string]]
+          for f in files:
+            if recordAdmitsText(rebuildChecks, f.path, f.content): admitted.add f
+          files = admitted
+          if files.len == 0:
+            work.add BundleWorkItem(kind: bwWithheld, codeHash: codeHash,
+              why: "no rebuild record admits any of its files")
+            continue
+        # THE BINDING AND PIN THIS BUNDLE WAS ADMITTED ON, published with it so the
+        # validator judges the published object on its own terms (§4.4 "The
+        # validator enforces the generic rule"). `null` where the capture states
+        # none, which is every bundle outside the rule's scope.
+        if txInScope and codeHash in postHocBinding:
+          # SUPPLIED BY THE SIDECAR, and the bundle says so.
+          let filled = postHocBinding[codeHash]
+          attestation["binding"] = %filled.binding
+          attestation["pin"] = %*{"name": filled.pin.name,
+                                  "version": filled.pin.version,
+                                  "integrity": filled.pin.integrity}
+          attestation["measuredPostHoc"] = %true
+        elif txInScope and codeHash in inheritedBinding:
+          # INHERITED FROM THE CAPTURE'S OWN DECISION for the class (pass 2), and
+          # stated as the deciding bundle states it.
+          let inh = inheritedBinding[codeHash]
+          attestation["binding"] = %inh.binding
+          attestation["pin"] = %*{"name": inh.pin.name, "version": inh.pin.version,
+                                  "integrity": inh.pin.integrity}
+        elif txInScope:
+          attestation["binding"] = orNull(b{"binding"})
+          attestation["pin"] = orNull(b{"pin"})
+        # ADMITTED: offered for the choice (`chooseSourceBundle`), not written.
+        work.add BundleWorkItem(kind: bwAdmitted, codeHash: codeHash,
+          provider: b{"origin"}.getStr, language: b{"language"}.getStr,
+          files: files, attestation: attestation)
+    var kept: seq[BundleWorkItem]
+    for o in work:
+      var k = BundleWorkItem(kind: o.kind, codeHash: o.codeHash, why: o.why)
+      if o.kind != bwAdmitted:
+        withheldOf.mgetOrPut(o.codeHash, @[]).add (txHash: txHash, why: o.why)
+      else:
+        let bundle = sourceBundleObject(chain, o.codeHash, o.provider, o.language,
+                                        o.files, o.attestation)
+        let id = contentHashSha1(bundle.pretty & "\n")
+        k.bundleId = id
+        # ONE OBJECT AND ONE COPY OF THE FILES PER DISTINCT BUNDLE, however many
+        # transactions offer it: a framework class can be offered by thousands.
+        if id notin offerOf:
+          offerOf[id] = o
+          bundleOf[id] = bundle
+        offersOf.mgetOrPut(o.codeHash, @[]).add BundleOffer(txHash: txHash,
+                                                            bundleId: id, bundle: bundleOf[id])
+      kept.add k
+    offersOfTx[txHash] = kept
+  var chosenBundle = initTable[string, tuple[bundleId, language: string,
+                                             files: seq[tuple[path, content: string]]]]()
+  var bundleConflicts: seq[BundleConflict]
+  var offeredClasses: seq[string]
+  for cls in offersOf.keys: offeredClasses.add cls
+  offeredClasses.sort()
+  for cls in offeredClasses:
+    let choice = chooseSourceBundle(cls, offersOf[cls], cfg.servedBundleId(chain, cls))
+    bundleConflicts.add choice.conflicts
+    if cls in withheldOf:
+      bundleConflicts.add withheldConflict(choice, cls, offersOf[cls], withheldOf[cls])
+    let o = offersOf[cls][choice.chosen]
+    let w = offerOf[o.bundleId]
+    chosenBundle[cls] = (bundleId: o.bundleId, language: w.language, files: w.files)
+  if bundleConflicts.len > 0 and cfg.bundleConflicts == bcpRefuse:
+    var named: seq[string]
+    for c in bundleConflicts:
+      if c.otherBundleId.len == 0:
+        named.add "class " & c.codeHash & ": " & c.chosenTx & " offers " &
+          c.chosenBundleId & " and " & c.otherTx & " withholds its bundle (" &
+          c.withheldWhy & ")"
+      else:
+        named.add "class " & c.codeHash & ": " & c.chosenTx & " offers " &
+          c.chosenBundleId & " and " & c.otherTx & " offers " & c.otherBundleId &
+          ", which differ in " & c.differs.join(", ")
+    raise newBundleConflictError(bundleConflicts,
+      "this capture offers different source bundles for one class in different " &
+      "transactions, and a fixed capture build publishes one bundle per class " &
+      "(Trace-Artifacts.md §2.1a): " & named.join("; ") & ". Capture it again; a " &
+      "follower tick would publish the chosen bundle and report the conflict")
   # THE BLOCKS ARE WRITTEN ONLY NOW, after both passes above, so a capture they
   # refuse (its records disagree, or its transactions decide a class differently)
   # publishes nothing at all.
@@ -3091,6 +3439,19 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     else:
       unbundledWithdrawn.add (cls, r.why)
       withdrawClass(cls)
+
+  # THE CHOSEN BUNDLES ARE WRITTEN NOW, once each, before any trace is addressed
+  # (the choice above, made before the blocks were written).
+  for cls in offeredClasses:
+    let c = chosenBundle[cls]
+    let w = offerOf[c.bundleId]
+    let written = cfg.writeSourceBundle(chain, cls, w.provider, w.language, w.files,
+                                        w.attestation)
+    if written != c.bundleId:
+      raise newException(ValueError, "the chosen source bundle of " & cls & " (" &
+        c.bundleId & ") was published as " & written & "; refusing to address traces " &
+        "under a bundle id the tree does not carry")
+    admittedThisRun[cls] = true
 
   for t in snap["transactions"]:
     let txHash = t["txHash"].getStr
@@ -3280,10 +3641,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # path or line, and no admitted pair in its display decision. The class keeps its
     # own decision, and its `/src` pointer, for every other transaction.
     let txWithheld = rec.classDoubt
-    let shownClass = proc (cls: string): bool =
-      txWithheld.len == 0 and
-        classDecision(txInScope, artifactBindings.getOrDefault(cls),
-                      bundleBindings.getOrDefault(cls), cls in bundleBindings)
+    let shownClass = proc (cls: string): bool = classShownIn(rec, cls)
     # THE CLASS EACH EXECUTED ADDRESS RAN, for the call frames, which name an
     # address and not a class.
     var classOfAddress = initTable[string, string]()
@@ -3907,168 +4265,32 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # the mirror of the refusal ten lines down, and just as wrong.
       let capturedPositions = t{"recording"}{"stepsPositioned"}.getInt(0) > 0 and
                               posSource != nil
-      # A DOUBTED TRANSACTION READS NO BUNDLE: it shows none of its classes, so there is
-      # no text to publish and no missing text to refuse.
-      if txWithheld.len == 0 and (measuredSourceLevel or hasPostHocPositions or
-         (capturedPositions and fileExists(srcPath))):
-        # THE REASON IS NAMED, because there are now two ways to get here and they are
-        # different facts. A capture that MEASURED source level and shipped no bundle is a
-        # broken capture; a post-hoc positioning with no text is a tool that computed
-        # coordinates into files it did not carry. Both are refusals and neither is the
-        # other's diagnosis.
-        let why =
-          if measuredSourceLevel:
-            "the capture measured " & txHash & " as source level"
-          elif capturedPositions:
-            "the capture positioned " &
-            $t{"recording"}{"stepsPositioned"}.getInt(0) & " step(s) of " & txHash
-          else:
-            "source positions were computed for " & txHash
-        if not fileExists(srcPath):
-          raise newException(ValueError,
-            RuleBundleRequired &
-            why & " and this snapshot carries no source bundle for it (looked for " &
-            srcPath & "); refusing to publish positions with no text to put behind " &
-            "them, which would put the debugger's source pane on a file it cannot fetch")
-        var srcPresent = false
-        let srcDoc = parseJson(readStated(snapPath, txHash, srcPath, "sourcesSha256", t{"sourcesSha256"}, t{"containerSha256"}.getStr.len > 0, srcPresent))
-        let bundleList = srcDoc{"bundles"}
-        if bundleList == nil or bundleList.kind != JArray or bundleList.len == 0:
-          raise newException(ValueError,
-            RuleBundleRequired &
-            why & " and its source bundle file " & srcPath & " carries no bundle; " &
-            "refusing to publish positions with no text to put behind them, which " &
-            "would put the debugger's source pane on a file it cannot fetch")
-        for b in bundleList:
-          let codeHash = b{"codeHash"}.getStr
-          if codeHash.len == 0:
-            raise newException(ValueError,
-              RuleBundleKeyed &
-              "a source bundle for " & txHash & " in " & srcPath & " names no " &
-              "codeHash; a bundle is keyed by contract class id and one " &
-              "without a key cannot be reached from a manifest")
-          # THE KEYS ARE THE DRIVER'S, BYTE FOR BYTE. They are the absolute
-          # upstream CI build paths the .ct container interned, and the whole
-          # value of the bundle is that they match what the container asks for.
-          # Prettifying them would be a cosmetic change that breaks the only
-          # thing the file is for.
-          var files: seq[tuple[path, content: string]]
-          let fs = b{"files"}
-          if fs != nil and fs.kind == JObject:
-            for p, c in fs: files.add (path: p, content: c.getStr)
-          if files.len == 0:
-            raise newException(ValueError,
-              RuleBundleNonEmpty &
-              "the source bundle for code hash " & codeHash & " of " & txHash &
-              " in " & srcPath & " carries no files; refusing to publish an " &
-              "empty bundle a manifest would then recommend")
-          # WHAT THE CHAIN PROVED AND WHAT IT DID NOT, published beside the
-          # text. `artifactHash` is the chain's commitment to the artifact and
-          # does NOT cover `debug_symbols` or `file_map`, so `corroboration`
-          # names how many independent distributors served the same symbols and
-          # map — `corroborated` for two, `single-distributor` for one. A reader
-          # who wants to know how much of the source below is attested by the
-          # chain and how much by a package registry has it here.
-          # ONE SUBSCRIPT, for `capturedLabel`'s reason: `b{"…"} != nil and b["…"].kind`
-          # is a safe bracket that reads as a required member to every reader that does
-          # not re-derive the guard three tokens to its left, and this member is
-          # genuinely optional.
-          let distributors = b{"agreeingDistributors"}
-          var agreeing = newJArray()
-          if distributors != nil and distributors.kind == JArray:
-            agreeing = distributors
-          let attestation = %*{
-            "artifactHash": orNull(b{"artifactHash"}),
-            "debugDigest": orNull(b{"debugDigest"}),
-            "shape": orNull(b{"shape"}),
-            "corroboration": orNull(b{"corroboration"}),
-            "agreeingDistributors": agreeing}
-          # THE CLASS DECISION (`shownClass`, made once above from the class's
-          # records). A class that may not be shown publishes no bundle: it keeps its
-          # bytecode-level view, and its `/src` pointer is a withdrawal that names no
-          # bundle (written before the display decision below). Checked after the
-          # refusals above, so a malformed bundle is still refused by name, and
-          # before its language is collected, so the manifest names only the
-          # languages of the bundles it points at.
-          if not shownClass(codeHash):
-            inc withheldBundles
-            withheldBundleClasses.add codeHash
-            continue
-          # THE DEBUG DIGEST IS RECOMPUTED, WHERE THE RULE JUDGES THE CLASS (SEC-962). The
-          # bundle is shown only when the shared rule over the debug information it
-          # carries gives the digest it records, the capture's artifact entries record and,
-          # where the sidecar supplied the class's binding, the sidecar's entries record.
-          # Otherwise it is withheld like a bundle whose files no record admits, and its
-          # class is withdrawn below.
-          #
-          # THE BUNDLE'S OWN DIGEST IS ALWAYS ONE OF THE RECORDS. An absent or `null`
-          # `debugDigest` on the bundle compares as "" and so never matches: the class is
-          # withheld, and the reason says the bundle records none. A digest that only the
-          # capture's artifact entries or only the sidecar state does not stand in for it,
-          # so neither can show a class on its own, even where it matches the recomputation.
-          if txInScope:
-            var recorded = @[(where: "the bundle", digest: b{"debugDigest"}.getStr)]
-            if artifactsOf != nil:
-              for a in artifactsOf:
-                if a.kind == JObject and a{"contractClassId"}.getStr == codeHash and
-                   a{"debugDigest"} != nil and a{"debugDigest"}.kind != JNull:
-                  recorded.add (where: (if capturedArtifacts != nil: "the capture's artifact entry"
-                                        else: "the sidecar's artifact entry"),
-                                digest: a{"debugDigest"}.getStr)
-            if codeHash in postHocBinding and txHash in postHoc:
-              for se in postHoc[txHash]:
-                if se != nil and se.kind == JObject and
-                   se{"contractClassId"}.getStr == codeHash:
-                  recorded.add (where: "the sidecar's artifact entry",
-                                digest: se{"debugDigest"}.getStr)
-            let why = bundleDigestWhyNot(cfg, b, recorded)
-            if why.len > 0:
-              inc withheldBundles
-              withheldBundleClasses.add codeHash
-              withheldForDigest.add (txHash: txHash, codeHash: codeHash, why: why)
-              continue
-          # PER FILE, WHERE THE CAPTURE CARRIES REBUILD RECORDS: a text file is published
-          # only when a record states its digest; a bundle left with none is withheld.
-          if recordsApply:
-            var admitted: seq[tuple[path, content: string]]
-            for f in files:
-              if recordAdmitsText(rebuildChecks, f.path, f.content): admitted.add f
-            files = admitted
-            if files.len == 0:
-              inc withheldBundles
-              withheldBundleClasses.add codeHash
-              continue
-          # THE BINDING AND PIN THIS BUNDLE WAS ADMITTED ON, published with it so the
-          # validator judges the published object on its own terms (§4.4 "The
-          # validator enforces the generic rule"). `null` where the capture states
-          # none, which is every bundle outside the rule's scope.
-          if txInScope and codeHash in postHocBinding:
-            # SUPPLIED BY THE SIDECAR, and the bundle says so.
-            let filled = postHocBinding[codeHash]
-            attestation["binding"] = %filled.binding
-            attestation["pin"] = %*{"name": filled.pin.name,
-                                    "version": filled.pin.version,
-                                    "integrity": filled.pin.integrity}
-            attestation["measuredPostHoc"] = %true
-          elif txInScope and codeHash in inheritedBinding:
-            # INHERITED FROM THE CAPTURE'S OWN DECISION for the class (pass 2), and
-            # stated as the deciding bundle states it.
-            let inh = inheritedBinding[codeHash]
-            attestation["binding"] = %inh.binding
-            attestation["pin"] = %*{"name": inh.pin.name, "version": inh.pin.version,
-                                    "integrity": inh.pin.integrity}
-          elif txInScope:
-            attestation["binding"] = orNull(b{"binding"})
-            attestation["pin"] = orNull(b{"pin"})
-          for f in files:
+      # THE TRANSACTION'S BUNDLES, AS THE PRE-PASS READ THEM (`offersOfTx`), the one
+      # reading each class's bundle was chosen from. Nothing is written here: every admitted class's bundle and pointer were written once,
+      # before the first trace was addressed, and this transaction publishes the
+      # class's CHOSEN bundle, whichever transaction offered it (Trace-Artifacts.md
+      # §2.1a, "One bundle per class"). Its positions point into the chosen files,
+      # which are the files the tree carries.
+      # WHETHER THIS TRANSACTION PUBLISHES, FOR SOME CLASS, A BUNDLE OTHER THAN ITS
+      # OWN (a conflict the run reported): its positions were written against its own
+      # files, so they are then judged against the published ones, in or out of scope.
+      var bundleSubstituted = false
+      for o in offersOfTx.getOrDefault(txHash):
+        case o.kind
+        of bwWithheld, bwWithheldDigest:
+          inc withheldBundles
+          withheldBundleClasses.add o.codeHash
+          if o.kind == bwWithheldDigest:
+            withheldForDigest.add (txHash: txHash, codeHash: o.codeHash, why: o.why)
+        of bwAdmitted:
+          let c = chosenBundle[o.codeHash]
+          if c.bundleId != o.bundleId: bundleSubstituted = true
+          for f in c.files:
             publishedFiles[f.path] = f.content
-            filesOfClass.mgetOrPut(codeHash, initTable[string, string]())[f.path] = f.content
-          let bundleLang = b{"language"}.getStr
-          if bundleLang.len > 0 and bundleLang notin bundleLanguages:
-            bundleLanguages.add bundleLang
-          bundles[codeHash] = %cfg.writeSourceBundle(
-            chain, codeHash, b{"origin"}.getStr, bundleLang, files, attestation)
-          admittedThisRun[codeHash] = true
+            filesOfClass.mgetOrPut(o.codeHash, initTable[string, string]())[f.path] = f.content
+          if c.language.len > 0 and c.language notin bundleLanguages:
+            bundleLanguages.add c.language
+          bundles[o.codeHash] = %c.bundleId
 
       # ---- THE DISPLAY DECISION, AND FROM IT THE ARTIFACT'S ADDRESS ----------
       #
@@ -4193,7 +4415,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # scope that means a published bundle: a capture whose bundles were all
       # withheld, or that carried none, is shown at the bytecode level and publishes
       # no position at all.
-      let positionsJudged = txInScope or recordsApply
+      let positionsJudged = txInScope or recordsApply or bundleSubstituted
       # A CLASS IS SHOWN ONLY WHEN ITS BUNDLE WENT OUT ABOVE, because the bundle and
       # its pointer ARE the published decision: one the decision admits whose bundle
       # was not published is as withheld, to a reader, as one it refused.
@@ -5377,4 +5599,5 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
                rebuildRecords: rebuildChecks,
                sidecarNotices: sidecarNotices,
                unbundledWithdrawn: unbundledWithdrawn,
-               withheldForDigest: withheldForDigest)
+               withheldForDigest: withheldForDigest,
+               bundleConflicts: bundleConflicts)
