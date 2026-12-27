@@ -40,7 +40,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // and `ci.yml`'s step for this suite states the same figure (`refusal-selftest.mjs` compares
 // the two). A run that executes a different number of arms fails, so an arm that stopped
 // running cannot pass by being absent.
-const BASE_ARMS = 243;
+const BASE_ARMS = 246;
 let n = 0, failed = 0;
 const ok = (cond, what) => { n++; if (!cond) { failed++; console.log(`FAIL ${what}`); } else console.log(`ok   ${what}`); };
 const N = 'https://node.example.org';
@@ -551,15 +551,16 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
   const probs = (over) => replayNodeProblems({ ...base, ...over });
   // The committed config: exactly the decision's two entries, one endpoint for each chain.
   const committed = loadTrustedPublic();
-  ok(committed.map((e) => `${e.chain} ${e.endpoint} ${e.decision} ${e.decidedOn} ${e.expires} ${e.crossCheck?.required}`).join('; ')
-      === 'aztec-mainnet https://aztec.drpc.org q-20261220T083345-fa1ce4 2026-12-27 2027-01-26 true; '
-        + 'aztec-testnet https://aztec-testnet.drpc.org q-20261220T083345-fa1ce4 2026-12-27 2027-01-26 false'
+  ok(committed.map((e) => `${e.chain} ${e.endpoint} ${e.decision} ${e.decidedOn} ${'expires' in e} ${e.crossCheck?.required}`).join('; ')
+      === 'aztec-mainnet https://aztec.drpc.org q-20261220T083345-fa1ce4 2026-12-27 false true; '
+        + 'aztec-testnet https://aztec-testnet.drpc.org q-20261220T083345-fa1ce4 2026-12-27 false false'
     && committed.every((e) => trustedPublicEntryProblems(e).length === 0),
-    'I0 the committed config holds exactly the decision\'s two entries, each valid');
+    'I0 the committed config holds exactly the decision\'s two entries, each valid and without a last day');
   ok(probs({ entries: committed }).length === 0
      && probs({ entries: committed, crossCheckUrl: '' }).some((x) => x.includes('requires the cross-check'))
-     && probs({ entries: committed, now: new Date('2027-01-27T00:00:01Z') }).some((x) => x.includes('EXPIRED')),
-     'I0 …so the mainnet node is admitted ONLY with the cross-check, and the refusal returns after the expiry');
+     && probs({ entries: committed, now: new Date('2036-12-27T00:00:00Z') }).length === 0
+     && probs({ entries: committed.slice(1) }).some((x) => x.includes('no reviewed trusted-public entry')),
+     'I0 …so the mainnet node is admitted ONLY with the cross-check, for as long as its entry is there');
   ok(probs({}).length === 0, 'I1 control: a complete, current entry with the cross-check on is admitted');
   ok(probs({ nodeTrust: 'trusted' }).some((x) => x.includes('dRPC host')), 'I1 a public node under any other kind is still refused');
   ok(probs({ url: 'https://aztec-node.example.org', trustedNode: 'https://aztec-node.example.org' }).some((x) => x.includes('only for a public node')),
@@ -580,10 +581,15 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
     'I3 an answer dated before its question is refused');
   ok(probs({ entries: [{ ...good, decidedOn: '2026-12-20', expires: '2027-01-19' }] }).length === 0, 'I3 control: an answer on the day of the question is admitted');
   ok(probs({ entries: [{ ...good, decidedOn: '2027-03-01', expires: '2027-03-31' }] }).some((x) => x.includes('in the future')),
-    'I3 a decision dated in the future is refused, so it cannot carry the expiry with it');
+    'I3 a decision dated in the future is refused, with or without a last day');
   ok(probs({ now: new Date('2026-12-26T23:59:59Z') }).some((x) => x.includes('in the future')), 'I3 …also when it is only the next day');
-  // (3) expiry
-  ok(probs({ entries: [{ ...good, expires: '2027-02-28' }] }).some((x) => x.includes('within 30 days')), 'I4 an expiry beyond 30 days is refused');
+  // (3) the last day, where an entry has one
+  ok(probs({ entries: [{ ...good, expires: '2026-12-26' }] }).some((x) => x.includes('is before decidedOn')), 'I4 a last day before the answer is refused');
+  ok([null, '', undefined, 'never', '2027-13-01'].every((expires) => probs({ entries: [{ ...good, expires }] }).some((x) => x.includes('expires is not YYYY-MM-DD'))),
+    'I4 a last day that is there and is not a date is refused, never read as "no last day"');
+  ok(['Expires', 'expiry', 'expires '].every((k) => { const { expires, ...rest } = good;
+    return probs({ entries: [{ ...rest, [k]: expires }] }).some((x) => x.includes('unknown member')); }),
+    'I4 a misspelled last day is refused, never read as "no last day"');
   ok(probs({ now: new Date('2027-01-27T00:00:01Z') }).some((x) => x.includes('EXPIRED')), 'I4 after the expiry the refusal returns');
   ok(probs({ now: new Date('2027-01-26T23:00:00Z') }).length === 0, 'I4 control: on the expiry day it still holds');
   // (5) cross-check
@@ -655,12 +661,20 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
   const other = await follow('aztec-testnet', D, ['--deadline-min', '0']);
   ok(other.code === 65 && other.err.includes('no reviewed trusted-public entry') && other.err.includes('for chain aztec-testnet'),
     `I7 follow-chain refuses the mainnet endpoint for testnet, exit 65 (got ${other.code})`);
-  // THE REAL FOLLOWER, RUNNING WHEN THE ENTRY ENDS. The preload is its clock and its node: the entry
-  // is current until the first poll, and every later moment is after the end. No network.
+  // THE REAL FOLLOWER, RUNNING WHEN THE ENTRY ENDS. The preload is its clock, its node and, for the
+  // second run, its list: the entry is current until the first poll, and every later moment is 28
+  // January. No network. The committed entry has no last day, so with it the polls go on.
   await mkdir(join(dir, 'replay/src'), { recursive: true });
   await writeFile(join(dir, 'replay/src/artifact_resolution.ts'), '');
   const testnet = committed.find((e) => e.chain === 'aztec-testnet');
   await writeFile(join(dir, 'clock.mjs'), `
+    import fs from 'node:fs'; import { syncBuiltinESMExports } from 'node:module';
+    const read = fs.readFileSync, last = process.env.TEST_LAST_DAY;
+    if (last) fs.readFileSync = (p, ...a) => {
+      if (!String(p).endsWith('/trusted-public-nodes.json')) return read(p, ...a);
+      const c = JSON.parse(read(p, 'utf8')); for (const e of c.entries) e.expires = last; return JSON.stringify(c);
+    };
+    syncBuiltinESMExports();
     let polls = 0; const Real = Date; let shift = Real.parse('2027-01-26T12:00:00Z') - Real.now();
     globalThis.Date = class extends Real { constructor(...a) { if (a.length) super(...a); else super(Real.now() + shift); } static now() { return Real.now() + shift; } };
     globalThis.fetch = async (u, o) => {
@@ -668,13 +682,20 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
       console.error('ASKED ' + m);
       if (m === 'node_getNodeInfo') return new Response(JSON.stringify({ result: { nodeVersion: 'stub' } }));
       if (m === 'node_getBlockNumber' && ++polls === 2) shift = Real.parse('2027-01-28T12:00:00Z') - Real.now();
+      if (polls === 8) shift += 400 * 86_400_000;   // past the run's own deadline
       throw new Error('offline');
     };`);
+  process.env.TEST_LAST_DAY = '2027-01-26';
   const ends = await follow('aztec-testnet', testnet.endpoint, ['--deadline-min', '100000', '--interval', '1', '--no-body-store',
     '--initialise-record-start', '1'], ['--import', pathToFileURL(join(dir, 'clock.mjs')).href]);
   ok(ends.code === 65 && ends.err.includes('EXPIRED') && ends.err.includes('"reason":"replay-node-refused"')
      && (ends.err.match(/ASKED node_getBlockNumber/g) ?? []).length === 2,
     `I8 a running follower polls while the entry holds, and ends with exit 65 at the first poll after it (got ${ends.code})`);
+  delete process.env.TEST_LAST_DAY;
+  const goesOn = await follow('aztec-testnet', testnet.endpoint, ['--deadline-min', '100000', '--interval', '1', '--no-body-store',
+    '--initialise-record-start', '1'], ['--import', pathToFileURL(join(dir, 'clock.mjs')).href]);
+  ok(!goesOn.err.includes('replay-node-refused') && (goesOn.err.match(/ASKED node_getBlockNumber/g) ?? []).length >= 8,
+    `I8 without a last day the same run, over the same days, goes on polling (exit ${goesOn.code})`);
   await rm(dir, { recursive: true, force: true });
 }
 

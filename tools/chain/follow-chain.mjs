@@ -785,7 +785,7 @@ async function main() {
   // a deferred block is not in the record, so a restart simply lists it again.
   const deferred = new DeferredCandidates();
 
-  // THE DECLARATION CAN END WHILE THIS RUN GOES ON (§4.9: a trusted-public entry expires). Asked
+  // THE DECLARATION CAN END WHILE THIS RUN GOES ON (§4.9: an entry is removed, or its last day passes). Asked
   // before each poll and before each replay; what was replayed until then is saved.
   let nodeRefused = null;
   while (Date.now() < deadline) {

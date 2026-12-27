@@ -62,13 +62,13 @@ export function normaliseNodeUrl(u) {
 
 // ── THE NARROW OVERRIDE (Chain-Data-Ingestion §4.9; trusted-public-nodes.json) ─────────────────
 // A public node is a replay node only by an entry in the REVIEWED config: one exact endpoint per
-// chain, a format-checked operator decision and the day it was given, an expiry (default and
-// maximum 30 days later), and the cross-check ON wherever an independent second node exists.
+// chain, a format-checked operator decision and the day it was given, a last day if the decision
+// has one, and the cross-check ON wherever an independent second node exists.
 export const TRUSTED_PUBLIC_CONFIG = join(dirname(fileURLToPath(import.meta.url)), '../trusted-public-nodes.json');
 const isLoopback = (u) => { try { return LOOPBACK.has(new URL(String(u)).hostname.toLowerCase()); } catch { return true; } };
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const MAX_DAYS = 30;
 const day = (d) => Date.parse(`${d}T00:00:00Z`);
+const ENTRY_MEMBERS = ['chain', 'endpoint', 'decision', 'decidedOn', 'expires', 'crossCheck'];
 
 export function loadTrustedPublic(path = TRUSTED_PUBLIC_CONFIG) {
   const c = JSON.parse(readFileSync(path, 'utf8'));
@@ -92,10 +92,12 @@ export function trustedPublicEntryProblems(e) {
   if (!DATE_RE.test(String(e.decidedOn ?? '')) || Number.isNaN(day(e.decidedOn))) p.push('decidedOn is not YYYY-MM-DD');
   // The id carries the day the question was ASKED; the answer comes that day or later.
   else if (asked && e.decidedOn < asked) p.push(`decidedOn ${e.decidedOn} is before the question was asked (${asked})`);
-  if (!DATE_RE.test(String(e.expires ?? '')) || Number.isNaN(day(e.expires))) p.push('expires is not YYYY-MM-DD');
-  else if (DATE_RE.test(String(e.decidedOn ?? ''))) {
-    const span = (day(e.expires) - day(e.decidedOn)) / 86_400_000;
-    if (span < 0 || span > MAX_DAYS) p.push(`expires ${e.expires} is not within ${MAX_DAYS} days of decidedOn`);
+  // A misspelled `expires` must not read as "no last day".
+  for (const k of Object.keys(e)) if (!ENTRY_MEMBERS.includes(k)) p.push(`unknown member ${JSON.stringify(k)}`);
+  // No last day: the entry holds until it is removed. A member that is there must be a date.
+  if ('expires' in e) {
+    if (!DATE_RE.test(String(e.expires)) || Number.isNaN(day(e.expires))) p.push('expires is not YYYY-MM-DD');
+    else if (e.expires < e.decidedOn) p.push(`expires ${e.expires} is before decidedOn ${e.decidedOn}`);
   }
   const cc = e.crossCheck;
   if (!cc || (cc.required !== true && cc.required !== false)) p.push('crossCheck.required is not stated');
@@ -113,11 +115,10 @@ export function trustedPublicProblems({ url, chain, crossCheckUrl, now = new Dat
     return { problems: [`no reviewed trusted-public entry names ${url} for chain ${chain}`] };
   }
   const problems = trustedPublicEntryProblems(e).map((x) => `trusted-public entry for ${chain}: ${x}`);
-  // A decision dated in the future would carry its expiry with it, past the 30 days.
   if (!problems.length && now.getTime() < day(e.decidedOn)) {
     problems.push(`trusted-public entry for ${chain}: decidedOn ${e.decidedOn} is in the future`);
   }
-  if (!problems.length && now.getTime() >= day(e.expires) + 86_400_000) {
+  if (!problems.length && e.expires !== undefined && now.getTime() >= day(e.expires) + 86_400_000) {
     problems.push(`trusted-public entry for ${chain} EXPIRED on ${e.expires} (decision ${e.decision}); the refusal is back`);
   }
   if (!problems.length && e.crossCheck.required && !crossCheckUrl) {
