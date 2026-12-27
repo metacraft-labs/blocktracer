@@ -6702,6 +6702,13 @@ proc copyTwoTxCapture(dest: string) =
   snap["provenance"]["recorder"]["id"] = %"another-recorder"
   snap["provenance"]["chain"] = %TwoTxChain
   writeFile(dest / "snapshot.json", pretty(snap, 1))
+  # The capture's artifact-resolution sidecar names the chain it resolved, and a
+  # sidecar for another chain is refused (S5-SIDECAR-CHAIN), so it is renamed with it.
+  let sidecar = dest / "artifact-resolution.json"
+  if fileExists(sidecar):
+    var sc = parseJson(readFile(sidecar))
+    sc["chain"] = %TwoTxChain
+    writeFile(sidecar, pretty(sc, 1))
   for f in walkDir(dest / "instructions"):
     var ins = parseJson(readFile(f.path))
     if ins.hasKey("isa"): ins.delete("isa")
