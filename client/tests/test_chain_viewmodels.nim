@@ -277,6 +277,7 @@ proc buildTree(dir: string; o: TreeOpts): Tree =
   writeJsonNl(dir / blocksRel, %*{"chain": chain, "epoch": 0, "blocks": [blk]})
   let root = contractModel.GenerationRoot(contractVersion: ContractVersion,
     chain: chain, generation: o.generation, traceSelectionVersion: "1",
+    artifactSchemaVersion: ArtifactSchemaVersion,
     summaryPath: summaryRel, heightPaths: @[heightRel],
     blockIndexPaths: @[blocksRel], addrPaths: @[addrRel],
     txstatePaths: (if o.txStatePublished: @[txstateRel] else: @[]))

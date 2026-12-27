@@ -608,10 +608,12 @@ suite "M5b — the contract names no producer":
     writeJsonNl(d / heightRel, %*{"chain": chain, "epoch": 0, "heights": {"19000000": blk}})
     writeJsonNl(d / blocksRel, %*{"chain": chain, "epoch": 0, "blocks": [blk]})
     let root = GenerationRoot(contractVersion: ContractVersion, chain: chain,
-      generation: "1", traceSelectionVersion: "1", summaryPath: summaryRel,
+      generation: "1", traceSelectionVersion: "1",
+      artifactSchemaVersion: ArtifactSchemaVersion, summaryPath: summaryRel,
       heightPaths: @[heightRel], blockIndexPaths: @[blocksRel], addrPaths: @[],
       txstatePaths: @[txstateRel])
-    writeJsonNl(d / "d" / chain / "g" / "1" / "root.json", root.toJson)
+    let rootPath = d / "d" / chain / "g" / "1" / "root.json"
+    writeJsonNl(rootPath, root.toJson)
     writeJsonNl(d / "d" / chain / "current.json", %*{"chain": chain,
       "generation": "1", "traceSelectionVersion": "1",
       "head": {"height": 19000000, "hash": blk},
@@ -621,6 +623,16 @@ suite "M5b — the contract names no producer":
     if errs.len > 0:
       for e in errs: echo "  ERR ", e
     check errs.len == 0
+
+    # A root that states no address version is refused, for exactly that reason: the
+    # client would look for this trace under the version it derives.
+    var unstated = root
+    unstated.artifactSchemaVersion = 0
+    writeJsonNl(rootPath, unstated.toJson)
+    let refused = validateTree(d)
+    check refused.len == 1
+    check refused.len > 0 and ("the generation root states artifactSchemaVersion 0 (0: none), " &
+      "and the client derives this trace's address under version " & $ArtifactSchemaVersion) in $refused[0]
 
 suite "M5c — /idx search indices and HTML entry pages":
   let outDir = tmp("idx")

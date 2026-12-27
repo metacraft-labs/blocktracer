@@ -439,6 +439,7 @@ suite "the first publish after every trace address moved":
         if x[at].getInt < Cut: kept.add x
       d[list] = kept
       d["counts"][list] = %kept.len
+    d["counts"]["accountedFor"] = d["counts"]["transactions"]
     d["window"]["tip"] = %(Cut - 1)
     d["window"]["replayableTo"] = %(Cut - 1)
     writeFile(f, pretty(d, 1))

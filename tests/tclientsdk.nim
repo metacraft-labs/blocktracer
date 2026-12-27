@@ -699,6 +699,7 @@ proc buildEvmTree(dir: string): tuple[chain, tx, blk, codeHash, bundleId: string
   writeJsonNl(dir / blocksRel, %*{"chain": chain, "epoch": 0, "blocks": [blk]})
   let root = contractModel.GenerationRoot(contractVersion: ContractVersion,
     chain: chain, generation: "1", traceSelectionVersion: "1",
+    artifactSchemaVersion: ArtifactSchemaVersion,
     summaryPath: summaryRel, heightPaths: @[heightRel],
     blockIndexPaths: @[blocksRel], addrPaths: @[], txstatePaths: @[txstateRel])
   writeJsonNl(dir / "d" / chain / "g" / "1" / "root.json", root.toJson)

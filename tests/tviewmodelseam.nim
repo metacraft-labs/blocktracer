@@ -351,7 +351,8 @@ proc buildTree(dir: string; shape: TreeShape): tuple[dir, chain, tx: string] =
   writeJsonNl(dir / blocksRel, %*{"chain": Chain, "epoch": 0, "blocks": [blk]})
   writeJsonNl(dir / "d" / Chain / "g" / "1" / "root.json",
     contractModel.GenerationRoot(contractVersion: ContractVersion, chain: Chain,
-      generation: "1", traceSelectionVersion: "1", summaryPath: summaryRel,
+      generation: "1", traceSelectionVersion: "1",
+      artifactSchemaVersion: ArtifactSchemaVersion, summaryPath: summaryRel,
       heightPaths: @[heightRel], blockIndexPaths: @[blocksRel], addrPaths: @[],
       txstatePaths: @[txstateRel]).toJson)
   writeJsonNl(dir / "d" / Chain / "current.json",
