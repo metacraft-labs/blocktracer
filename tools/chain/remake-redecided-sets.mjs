@@ -569,8 +569,9 @@ export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDi
  *    input list, read back against its seal and checked as when it was made;
  *  - each input transaction is in exactly one new set, or on the report's left-out list, and
  *    the new sets hold no other transaction; the counts are the report's. The rows the report
- *    says a --leave-out file named are in an input at that block and in no new set; with
- *    `leaveOut` (the file's text), the report must be of that file.
+ *    says a --leave-out file named are in an input at that block and in no new set, and
+ *    `leaveOut` must be that file's text; without a list on either side it is null;
+ *  - each row stands where the input it comes from has it (block and index).
  * Returns the lines it found; throws RedecidedSetRefused naming the first difference.
  */
 export function checkRemade({ chainDir, outDir, leaveOut = null }) {
@@ -583,6 +584,7 @@ export function checkRemade({ chainDir, outDir, leaveOut = null }) {
   const named = inputs.map((x) => x.set).sort();
   if (JSON.stringify(onDisk) !== JSON.stringify(named)) fail(`the sets in ${chainDir}/redecide are not the report's inputs`);
   const byList = report.leftOutByList?.rows ?? [];
+  if (leaveOut === null && report.leftOutByList !== undefined) fail('the report was made with a --leave-out file, and none is given');
   if (leaveOut !== null && report.leftOutByList?.sha256 !== sha256(leaveOut)) fail('the report is not of this --leave-out file');
   const sets = withoutListed(inputs.map((x) => {
     const dir = join(chainDir, 'redecide', x.set);
@@ -609,9 +611,12 @@ export function checkRemade({ chainDir, outDir, leaveOut = null }) {
     const from = inputs.find((x) => x.set === f.set);
     if (!from || from.sealSha256 !== f.sealSha256 || n !== f.set + REMADE_SUFFIX) fail(`${n} does not come from an input the report names`);
     verifySet(out, done.set.transactions, { sealed: true });
+    const place = (t) => `${t.txHash}/${t.blockNumber}/${t.txIndexInBlock}`;
+    const places = new Set(sets[inputs.indexOf(from)].set.transactions.map(place));
     for (const t of done.set.transactions) {
       if (seen.has(t.txHash)) fail(`${t.txHash} is in ${seen.get(t.txHash)} and ${n}`);
       if (!want.has(t.txHash)) fail(`${n} holds ${t.txHash}, which no input holds or which is on the left-out list`);
+      if (!places.has(place(t))) fail(`${n} holds ${t.txHash} at ${t.blockNumber}/${t.txIndexInBlock}, where ${f.set} does not have it`);
       seen.set(t.txHash, n);
     }
     const line = report.sets.find((l) => l.newSet === n);

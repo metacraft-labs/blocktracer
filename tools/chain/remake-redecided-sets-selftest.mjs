@@ -13,8 +13,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 
-import { chooseRows, remakeSets, outDirProblem, checkRemade, REMADE_SUFFIX } from './remake-redecided-sets.mjs';
+import { chooseRows, remakeSets, outDirProblem, checkRemade, parseLeaveOut, REMADE_SUFFIX } from './remake-redecided-sets.mjs';
 import { readSealedRedecidedSet, sealRedecidedSet, REDECIDED_FORMAT } from './lib/redecided-set.mjs';
 import { writeMetaDatV7Stub, STUB_META_AT } from './lib/meta-dat-v7-stub.mjs';
 
@@ -525,18 +526,34 @@ test('--leave-out: exactly the named rows go into no new set');
   ck('--check refuses another list', /not of this --leave-out file/.test(checkSays(line(5, 5))));
   const again = await run(list);
   ck('a second run with the same list keeps the sealed sets', again.sets.filter((l) => /^already sealed/.test(l.resumed ?? '')).length === 2);
-  ck('a second run with another list is refused', /other rows than this run keeps|another --leave-out list/.test(await refused(list + line(4, 4))));
+  ck('a second run with another list is refused', /other rows than this run keeps/.test(await refused(list + line(4, 4))));
+  ck('... also when only the reason differs', /another --leave-out list/.test(await refused(list.replace('5\tnot', '5\tstill not'))));
   await run(list);
   const f = join(o, 'remake-report.json'), good = readFileSync(f, 'utf8');
   const doc = JSON.parse(good); doc.leftOutByList.rows.pop(); writeFileSync(f, JSON.stringify(doc));
-  ck('--check refuses a report that hides a row left out', /in no new set and not on the left-out list|not the ones the inputs hold/.test(checkSays(null)));
+  ck('--check refuses a report that hides a row left out', /in no new set and not on the left-out list/.test(checkSays(list)));
   const other = JSON.parse(good); other.leftOutByList.rows[0].outcome = 'divergent'; writeFileSync(f, JSON.stringify(other));
-  ck('--check refuses a report that says something else of a row left out', /not the ones the inputs hold/.test(checkSays(null)));
+  ck('--check refuses a report that says something else of a row left out', /not the ones the inputs hold/.test(checkSays(list)));
   writeFileSync(f, good);
+  ck('--check without the list is refused when the report has one', /none is given/.test(checkSays(null)));
+  ck('a hash in the list may be written in capitals', parseLeaveOut(`0x${'AB'.repeat(32)}\t1\tx`)[0].txHash === `0x${'ab'.repeat(32)}`);
+  // THE COMMAND LINE takes the option in each of its three uses.
+  const file = join(c, 'list.tsv'); writeFileSync(file, list);
+  const cli = (...more) => spawnSync(process.execPath, [join(import.meta.dirname, 'remake-redecided-sets.mjs'), '--chain-dir', c, '--out-dir', o,
+    '--meta-dat-v7', conv, '--ct-member-diff', diff, ...more], { encoding: 'utf8' });
+  const last = (r) => { try { return JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { return {}; } };
+  ck('command line: --check with the list passes, without it fails', last(cli('--check', '--leave-out', file)).leftOutByList === 4 && cli('--check').status === 1);
+  ck('command line: a run with the list', last(cli('--leave-out', file)).leftOutByList === 4);
+  ck('command line: --leave-out without a file is refused', cli('--leave-out').status === 2 && cli('--leave-out', '--plan').status === 2);
+  // A row moved to another place in a new set, sealed again: --check compares places, not only hashes.
+  const bDir = join(o, 'b' + REMADE_SUFFIX), snapFile = join(bDir, 'snapshot.json'), moved = JSON.parse(readFileSync(snapFile, 'utf8'));
+  moved.transactions.find((t) => t.txHash === tx(7)).blockNumber = 7;
+  writeFileSync(snapFile, JSON.stringify(moved, null, 1) + '\n'); rmSync(join(bDir, 'SEALED.json')); sealRedecidedSet(bDir);
+  ck('--check refuses a row at another place than its input has it', /holds .* at 7\/0, where b does not have it/.test(checkSays(list)));
 }
 
 rmSync(tmp, { recursive: true, force: true });
-const EXPECTED = 125;
+const EXPECTED = 132;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) { console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`); process.exit(1); }
 if (failed) { console.error(`\nFAIL — ${failed} problem(s)`); process.exit(1); }

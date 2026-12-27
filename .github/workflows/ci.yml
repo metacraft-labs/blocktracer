@@ -1464,7 +1464,7 @@ jobs:
         run: node tools/chain/reverify-selftest.mjs
 
       - name: Does the one-time remake of a chain's re-decided sets keep each transaction in one set?
-        # 125 assertions, offline: stand-in converters (meta-dat-v7 and ct-member-diff), sets made in
+        # 132 assertions, offline: stand-in converters (meta-dat-v7 and ct-member-diff), sets made in
         # a temporary chain folder. Chain-Data-Ingestion §6.2 ⑥: the later seal wins and an earlier
         # replay beats a later divergent row; only a converter's own refusal, or a list of rows that
         # are not in their block, leaves a row out; a stop resumes from this run's inputs only; every
