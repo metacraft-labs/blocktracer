@@ -232,6 +232,7 @@ export function provenanceValueProblems(snapshot) {
 export const NOT_SNAPSHOT_WRITERS = Object.freeze({
   'capture-eth-range.mjs': 'writes its run log and done marker; reads snapshots only',
   'chain-health.mjs': 'writes its health report (--out); reads snapshots only',
+  'check-aptos-listings.mjs': 'writes one module\'s bytes into its own temporary directory to disassemble them; reads snapshots only',
   'derive-calltrace.mjs': 'writes <snapshot>/calltrace/<tx>.json sidecars, which carry no provenance',
   'derive-instructions.mjs': 'writes <snapshot>/instructions/<tx>.json sidecars, which carry no provenance',
   'derive-positions.mjs': 'writes <snapshot>/positions/<tx>.json sidecars, which carry no provenance',
