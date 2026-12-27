@@ -4656,6 +4656,13 @@ suite "source_display and rebuild_records on their own":
     ck rels.anyIt(it.name == "@aztec-labs/protocol-contracts" and it.version == "6.0.0" and
                   it.integrity == Pin60["integrity"].getStr)
 
+  test "source text is shown only for the packages reviewed for it":
+    # A new RELEASE of these packages moves the test above. Another PACKAGE is a decision of
+    # its own and is reviewed before it is listed (Threat-Model §8.8a).
+    for rel in allowedReleases():
+      checkpoint(rel.name & " is not a package reviewed for source display")
+      ck rel.name in ["@aztec/protocol-contracts", "@aztec-labs/protocol-contracts"]
+
   test "sha256 matches the FIPS 180-4 vectors":
     ck sha256Hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     ck sha256Hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -4708,7 +4715,7 @@ suite "source_display and rebuild_records on their own":
     ck byClass.kept == 1 and byClass.dropped == 2 and byClass.paths == %*["a.nr"]
 
   test "assertion count":
-    expectCount((3 + 9 + 1) + (3 + 10 + 4) + 3 + 4 + 8 + 5)
+    expectCount((3 + 9 + 1) + (3 + 10 + 4) + 3 + 2 + 4 + 8 + 5)
 
 # ───────────────────────────────────────────────────────────────────────────
 # REBUILD RECORDS LICENSE PER ARTIFACT, NEVER PER UNIT (chain/rebuild_records,

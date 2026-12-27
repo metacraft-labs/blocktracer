@@ -278,6 +278,8 @@
     #
     # `238a3a5b` is an ANCESTOR of 9e9ba381fd, and 9e9ba381fd is an ancestor of
     # 6c28eb93, so both moves are linear.
+    # A move of this pin is reviewed together with src/blocktracer/verify/container_scan.nim,
+    # which reads what this recorder writes.
     aztec-avm-runtime = {
       url = "github:metacraft-labs/aztec-avm-runtime/44341aef94c6822ddf298ab9ab5eb399b05c7210";
       flake = false;
