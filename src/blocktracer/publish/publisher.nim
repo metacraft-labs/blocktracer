@@ -127,6 +127,17 @@ func isTraceRecordKey*(k: string): bool =
   p.len == 6 and p[0] == "d" and p[1].len > 0 and p[2] == "ts" and p[3].len > 0 and
     p[4].len > 0 and p[5].len > ".json".len and p[5].endsWith(".json")
 
+func isFactsKey*(k: string): bool =
+  ## A transaction's facts, EXACTLY: five segments, `d`, a chain, `tx`, a shard and a `.json`
+  ## name (`shards.nim`, `txFactsPath`).
+  let p = k.split('/')
+  p.len == 5 and p[0] == "d" and p[1].len > 0 and p[2] == "tx" and p[3].len > 0 and
+    p[4].len > ".json".len and p[4].endsWith(".json")
+
+func isTransactionKey*(k: string): bool =
+  ## The two objects of a transaction that are immutable once a generation lists it.
+  isTraceRecordKey(k) or isFactsKey(k)
+
 func supersedableKey*(k: string): bool =
   ## A BLOCK OBJECT (`d/{chain}/block/{hash}.json`) is keyed by the block, and its content is
   ## the producer's rendering of it, including the block's transaction list. That list can
@@ -145,8 +156,13 @@ func supersedableKey*(k: string): bool =
   ## leaves the records of transactions no served generation lists yet; if the row changes
   ## before the next tick, that tick writes the same key with other bytes, and skipping it
   ## would serve the stopped tick's record from then on in place of the one this run decided.
+  ##
+  ## A TRANSACTION'S FACTS (`isFactsKey`) are superseded under the same guard and for the same
+  ## case. A delta ingest compares them with its base, which never saw a stopped publish: kept,
+  ## the stopped one's facts would stand beside this run's record, which does not say that they
+  ## differ (`contract/trace_record`).
   let p = k.split('/')
-  isTraceRecordKey(k) or
+  isTransactionKey(k) or
     (p.len == 4 and p[0] == "d" and p[1].len > 0 and p[2] == "block" and p[3].endsWith(".json"))
 
 func immutableCacheProblem*(key, cacheControl: string): string =
@@ -160,7 +176,8 @@ func immutableCacheProblem*(key, cacheControl: string): string =
   ## reads a transaction's record whenever its facts exist, listed or not, so a reader who
   ## looked the transaction up by hash between a stopped publish and the next tick may have
   ## the stopped publish's record in an edge cache.
-  if isTraceRecordKey(key) or not supersedableKey(key) or cacheControl.len == 0: return ""
+  ## A transaction's facts are the same case.
+  if isTransactionKey(key) or not supersedableKey(key) or cacheControl.len == 0: return ""
   let c = cacheControl.toLowerAscii
   if "immutable" in c:
     return key & " would be uploaded as immutable (" & cacheControl & ") and it is superseded when its content changes"
@@ -395,11 +412,11 @@ proc defaultOptions*(): PublishOptions =
 
 func supersedes*(key: string, opts: PublishOptions): bool =
   ## Whether a stored key whose bytes differ is rewritten by this run without `--refresh`. A
-  ## block object always is. A trace record only under `--pointer-cas`: that is the run that
+  ## block object always is. A trace record or a transaction's facts only under `--pointer-cas`: that is the run that
   ## states the generation it was built on, which `assertTraceRecordsSupersedable` needs to
   ## tell a stopped publish's leftover from a record a reader read. Without it a differing
   ## record is kept, as it always was, and named in `traceRecordsKept`.
-  supersedableKey(key) and (opts.pointerCas or not isTraceRecordKey(key))
+  supersedableKey(key) and (opts.pointerCas or not isTransactionKey(key))
 
 # ---------------------------------------------------------------------------
 # Lease (§2.3): one writer per chain, enforced by an atomic putIfAbsent.
@@ -1651,7 +1668,7 @@ proc withdrawDroppedClasses*(store: ObjectStore, treeDir, chain: string): seq[st
 proc assertTraceRecordsSupersedable*(store: ObjectStore, chain: string,
                                      differing: seq[string], opts: PublishOptions,
                                      servedPointer: tuple[read, found: bool, data: string]) =
-  ## Raise `PublishError` unless every trace record in `differing` (stored, with bytes
+  ## Raise `PublishError` unless every trace record and facts object in `differing` (stored, with bytes
   ## other than this tree's) is one whose transaction no served generation lists. Called before the cycle's
   ## first write, under the chain's lease, so one refusal leaves every byte of THIS CHAIN as
   ## it was. In a run of several chains, a chain whose cycle finished before has its own
@@ -1668,7 +1685,7 @@ proc assertTraceRecordsSupersedable*(store: ObjectStore, chain: string,
   ##   * the chain serves nothing (no pointer: no reader), or
   ##   * the tree was built on the generation the store serves (`--pointer-cas` with that
   ##     `--base-generation`; the pointer read here is the one the switch compares), and
-  ##   * the record is of the version that generation reads (another version was read by
+  ##   * a record is of the version that generation reads (facts have none; another version was read by
   ##     another generation; a version of its own is named by its content and cannot differ), and
   ##   * that generation lists no state for the transaction, in ANY of its txstate shards
   ##     (a transaction's state is in the epoch it is in now, which its facts may not say).
@@ -1738,7 +1755,8 @@ proc assertTraceRecordsSupersedable*(store: ObjectStore, chain: string,
   for key in differing:
     let p = key.split('/')
     if p[1] != chain: refuse(key & " is not a record of chain '" & chain & "'")
-    let (v, shard, id) = (p[3], p[4], p[5][0 ..< ^".json".len])
+    let (shard, id) = (p[^2], p[^1][0 ..< ^".json".len])
+    let v = (if isFactsKey(key): version else: p[3])
     if v != version:
       refuse(key & " is of version '" & v & "', and the served generation '" & gen &
         "' reads version '" & version & "': a version another generation read is never rewritten")
@@ -2011,7 +2029,7 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
       " stored under ", result.listedPrefixes.len, " prefixes, ", needBytes.len,
       " read back for a byte compare"
 
-  # EVERY TRACE RECORD THIS RUN WOULD SUPERSEDE IS JUDGED HERE, BEFORE THE FIRST WRITE,
+  # EVERY TRACE RECORD AND FACTS OBJECT THIS RUN WOULD SUPERSEDE IS JUDGED HERE, BEFORE THE FIRST WRITE,
   # with the same compare the loop below makes. One that a reader may have read refuses
   # the run, so a refusal writes nothing of this chain, `haltBeforePointer` or not. Only
   # under `--pointer-cas` (`supersedes`); `--refresh` is the operator's own overwrite and
@@ -2019,7 +2037,7 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
   if opts.pointerCas and not opts.refreshContent:
     var differing: seq[string]
     for key in keys:
-      if not isTraceRecordKey(key) or not stored.hasKey(key): continue
+      if not isTransactionKey(key) or not stored.hasKey(key): continue
       if key in overwrite or not fileExists(treeDir / key): continue
       let data = readFile(treeDir / key)
       let m = stored[key]
@@ -2080,7 +2098,7 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
             batch.add item(key, srcPath)
             inc contentPuts
             result.contentRefreshed.add key
-            if isTraceRecordKey(key): result.traceRecordsSuperseded.add key
+            if isTransactionKey(key): result.traceRecordsSuperseded.add key
         else:
           result.contentSkipped.add key
           # A TRACE RECORD KEPT WITHOUT `--pointer-cas` IS NAMED, NOT HIDDEN: its stored bytes

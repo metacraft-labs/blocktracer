@@ -59,9 +59,10 @@ proc publishTree(store: ObjectStore, treeDir: string, opts: PublishOptions): seq
   if o.containerScanVerdict.len == 0: o.containerScanVerdict = unscannedVerdictFor(treeDir)
   publisher.publishTree(store, treeDir, o)
 
-proc writeCut(dir: string, below: int, reason = ""): string =
+proc writeCut(dir: string, below: int, reason = "", fee = ""): string =
   ## The capture below `below`. With `reason`, the row of block `Changed` is decided
-  ## again with that sentence (a row whose trace record changes). Returns its hash.
+  ## again with that sentence (a row whose trace record changes); with `fee`, it states that
+  ## fee (a row whose facts change). Returns its hash.
   var d = parseJson(readFile(fx / "snapshot.json"))
   var blocks, txs = newJArray()
   for b in d["blocks"]:
@@ -73,6 +74,7 @@ proc writeCut(dir: string, below: int, reason = ""): string =
       if reason.len > 0:
         t["reason"] = %reason
         t["refusalReason"] = %"not-attempted"
+      if fee.len > 0: t["cost"][0]["used"] = %fee    # the facts take the fee from here
     txs.add t
   d["blocks"] = blocks
   d["transactions"] = txs
@@ -219,6 +221,49 @@ block:
   writeFile(work / "s3" / "snapshot.json", pretty(d, 1))
 ingestDelta(work / "s3", "g3", base, work / "t3")
 discard ingestSnapshot(IngestConfig(outDir: work / "f3", snapshotDir: work / "s3", generation: "g3f"))
+
+suite "a publish stopped before its pointer, then a row with other facts":
+  # The base never saw the stopped publish's facts, so the next delta cannot say in its record
+  # that they differ: the facts in the store have to be this delta's own.
+  const Fee = "0x0000000000000000000000000000000000000000000000000000000000000fee"
+  discard writeCut(work / "s2f", Top, fee = Fee)
+  ingestDelta(work / "s2f", "g2f", base, work / "t2f")
+  let store = work / "store-facts"
+  firstPublish(store)
+  let enc = encodingOf(store)
+  let facts = txFactsPath(Chain, tx, enc)
+  var halt = cas("g0")
+  halt.haltBeforePointer = true
+  discard publishTree(newLocalObjectStore(store), work / "t1", halt)
+
+  test "the fixture: the stopped publish left other facts than the next tick writes":
+    check readFile(store / facts) == readFile(work / "t1" / facts)
+    check readFile(store / facts) != readFile(work / "t2f" / facts)
+    check not fileExists(base / facts)
+
+  test "the next tick's own facts are served, and named for an edge purge":
+    let r = publishTree(newLocalObjectStore(store), work / "t2f", cas("g0"))[0]
+    check r.pointerFlipped
+    check served(store, tx).facts == readFile(work / "t2f" / facts)
+    check staleKeys(store, work / "t2f").len == 0
+    check facts in r.traceRecordsSuperseded
+
+  test "facts of a transaction the served generation lists are never rewritten: refused by name":
+    let own = work / "store-facts-served"
+    firstPublish(own)
+    var d = parseJson(readFile(work / "s0" / "snapshot.json"))
+    for t in d["transactions"]:
+      if t["txHash"].getStr == older: t["cost"][0]["used"] = %Fee
+    createDir(work / "s0f")
+    writeFile(work / "s0f" / "snapshot.json", pretty(d, 1))
+    discard ingestSnapshot(IngestConfig(outDir: work / "f0f", snapshotDir: work / "s0f", generation: "g0f"))
+    let at = txFactsPath(Chain, older, enc)
+    check readFile(work / "f0f" / at) != readFile(own / at)
+    let before = contents(own)
+    let msg = refusal(own, work / "f0f", cas("g0"))
+    checkpoint msg
+    check "the served generation 'g0' lists the transaction of " & at in msg
+    check contents(own) == before
 
 suite "a full ingest over the store it would change is refused, and writes nothing":
   let store = work / "store-full"
