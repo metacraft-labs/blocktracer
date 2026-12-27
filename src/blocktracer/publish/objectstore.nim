@@ -63,7 +63,9 @@
 ## keeps `putMany` on the same right side of that.
 
 import std/[os, osproc, strutils, posix, times, streams, hashes, tables, json, md5,
-            strtabs]
+            strtabs, sets]
+
+import ./cache_policy
 
 type
   StoredMeta* = object
@@ -97,7 +99,6 @@ type
       ## silently — a directory has no per-file metadata, which is exactly why the
       ## Cloudflare Pages half of the delivery path needs a `_headers` rule and why
       ## that is `Chain-Delivery` DEL-1b's deliverable and not this one's.
-    cacheControl*: string  ## "" = none. Set by the publisher per object class: sitemaps short and mutable; never immutable for a superseded key (a block object).
     createOnly*: bool
       ## Write the object only if the key is still absent: an exclusive create
       ## (`O_CREAT | O_EXCL` locally, `put-object --if-none-match '*'` on S3/R2). The
@@ -244,6 +245,8 @@ method getMany*(s: ObjectStore, keys: seq[string]):
 type
   LocalObjectStore* = ref object of ObjectStore
     root*: string   ## directory the keys are stored under
+    headersRead: bool
+    headersNoted: HashSet[string]   ## the paths `_headers` has a rule for
 
 proc newLocalObjectStore*(root: string): LocalObjectStore =
   createDir root
@@ -281,6 +284,27 @@ method fetch*(s: LocalObjectStore, key: string): tuple[data: string, outcome: Fe
   except CatchableError:
     ("", foUnreadable)
 
+proc noteHeaders(s: LocalObjectStore, key: string, contentEncoding = "") =
+  ## Record what the object is served with in `_headers`, once it is written: its
+  ## `cacheControlFor`, once for each key, and its encoding. Appended, never rewritten, so
+  ## no earlier rule is lost. `putMany` below says why the file exists.
+  let hp = s.root / "_headers"
+  if not s.headersRead:
+    s.headersRead = true
+    if fileExists(hp):
+      for line in lines(hp):
+        if line.startsWith("/"): s.headersNoted.incl line
+  let cc = cacheControlFor(key)
+  let path = "/" & key.strip(chars = {'/'})
+  if cc.len == 0 and contentEncoding.len == 0: return
+  if s.headersNoted.containsOrIncl(path) and contentEncoding.len == 0: return
+  var rule = path & "\n"
+  if contentEncoding.len > 0: rule.add "  Content-Encoding: " & contentEncoding & "\n"
+  if cc.len > 0: rule.add "  Cache-Control: " & cc & "\n"
+  let f = open(hp, fmAppend)
+  defer: f.close()
+  f.write rule
+
 method put*(s: LocalObjectStore, key, data: string) =
   ## Atomic replace: write a sibling temp then rename over the target, so a reader
   ## never sees a half-written object (matters most for the `current.json` flip).
@@ -289,6 +313,7 @@ method put*(s: LocalObjectStore, key, data: string) =
   let tmp = p & ".tmp." & $getpid() & "." & $epochTime().int64
   writeFile(tmp, data)
   moveFile(tmp, p)
+  s.noteHeaders(key)
 
 method fetchTagged*(s: LocalObjectStore, key: string):
     tuple[data: string, outcome: FetchOutcome, etag: string] =
@@ -326,6 +351,7 @@ method putIfAbsent*(s: LocalObjectStore, key, data: string): bool =
   if data.len > 0:
     discard posix.write(fd, data.cstring, data.len)
   discard posix.close(fd)
+  s.noteHeaders(key)
   true
 
 method putMany*(s: LocalObjectStore, items: seq[BulkItem]) =
@@ -362,7 +388,6 @@ method putMany*(s: LocalObjectStore, items: seq[BulkItem]) =
   ## column zero followed by indented `Header: value` lines. Netlify reads the
   ## same shape. Writing our own would make the file useless to the one consumer
   ## that would read it.
-  var headers: seq[string]
   var appeared: seq[string]
   for it in items:
     if it.createOnly:
@@ -373,19 +398,7 @@ method putMany*(s: LocalObjectStore, items: seq[BulkItem]) =
         continue
     else:
       s.put(it.key, readFile(it.srcPath))
-    if it.contentEncoding.len > 0 or it.cacheControl.len > 0:
-      headers.add "/" & it.key.strip(chars = {'/'})
-      if it.contentEncoding.len > 0:
-        headers.add "  Content-Encoding: " & it.contentEncoding
-      if it.cacheControl.len > 0:
-        headers.add "  Cache-Control: " & it.cacheControl
-  if headers.len > 0:
-    # APPENDED, never rewritten. `putMany` is called once per Content-Encoding
-    # group and once per chain, so a rewrite would leave only the last group's
-    # rules — which is the silent half of the very defect this guards.
-    let hp = s.root / "_headers"
-    let prior = if fileExists(hp): readFile(hp) else: ""
-    writeFile(hp, prior & headers.join("\n") & "\n")
+    if it.contentEncoding.len > 0: s.noteHeaders(it.key, it.contentEncoding)
   if appeared.len > 0: raiseAppeared(appeared)
 
 method del*(s: LocalObjectStore, key: string) =
@@ -582,9 +595,14 @@ method fetch*(s: S3ObjectStore, key: string): tuple[data: string, outcome: Fetch
   if isNotFound(head): return ("", foAbsent)
   ("", foUnreadable)
 
+proc cacheControlArgs(key: string): seq[string] =
+  ## The `--cache-control` of every request that writes `key`, or nothing.
+  let cc = cacheControlFor(key)
+  if cc.len > 0: @["--cache-control", cc] else: @[]
+
 method put*(s: S3ObjectStore, key, data: string) =
   let (outp, code) = s.run(@["s3", "cp", "-",
-    "s3://" & s.bucket & "/" & s.fullKey(key)] & s.endpointArgs(), input = data)
+    "s3://" & s.bucket & "/" & s.fullKey(key)] & cacheControlArgs(key) & s.endpointArgs(), input = data)
   if code != 0:
     raise newException(CatchableError, "aws s3 cp failed for " & key & ": " & outp)
 
@@ -628,7 +646,7 @@ method putIfAbsent*(s: S3ObjectStore, key, data: string): bool =
   defer: removeFile(tmp)
   let (outp, code) = s.run(@["s3api", "put-object", "--bucket", s.bucket,
     "--key", s.fullKey(key), "--if-none-match", "*",
-    "--body", tmp] & s.endpointArgs())
+    "--body", tmp] & cacheControlArgs(key) & s.endpointArgs())
   if code == 0: return true
   # ── AND THE DISCRIMINATOR MUST NOT BE A BARE SUBSTRING ─────────────────────
   #
@@ -697,7 +715,7 @@ method putIfMatch*(s: S3ObjectStore, key, data, etag: string): bool =
   defer: removeFile(tmp)
   let (outp, code) = s.run(@["s3api", "put-object", "--bucket", s.bucket,
     "--key", s.fullKey(key), "--if-match", "\"" & etag & "\"",
-    "--body", tmp] & s.endpointArgs())
+    "--body", tmp] & cacheControlArgs(key) & s.endpointArgs())
   if code == 0: return true
   if isPreconditionFailure(outp) or "(ConditionalRequestConflict)" in outp:
     return false
@@ -944,7 +962,7 @@ method putMany*(s: S3ObjectStore, items: seq[BulkItem]) =
     var args = @["s3api", "put-object", "--bucket", s.bucket, "--key", s.fullKey(it.key),
                  "--if-none-match", "*", "--body", it.srcPath]
     if it.contentEncoding.len > 0: args.add ["--content-encoding", it.contentEncoding]
-    if it.cacheControl.len > 0: args.add ["--cache-control", it.cacheControl]
+    args.add cacheControlArgs(it.key)
     let (outp, code) = s.run(args & s.endpointArgs())
     if code == 0: continue
     if isPreconditionFailure(outp):
@@ -958,7 +976,7 @@ method putMany*(s: S3ObjectStore, items: seq[BulkItem]) =
   var byEncoding = initOrderedTable[string, seq[BulkItem]]()
   for it in items:
     if it.createOnly: continue
-    let g = it.contentEncoding & "\t" & it.cacheControl
+    let g = it.contentEncoding & "\t" & cacheControlFor(it.key)
     if not byEncoding.hasKey(g):
       byEncoding[g] = @[]
     byEncoding[g].add it
@@ -966,7 +984,7 @@ method putMany*(s: S3ObjectStore, items: seq[BulkItem]) =
     (if s.prefix.len > 0: s.prefix.strip(chars = {'/'}) & "/" else: "")
   for groupKey, group in byEncoding:
     let enc = group[0].contentEncoding
-    let cc = group[0].cacheControl
+    let cc = cacheControlFor(group[0].key)
     let stage = getTempDir() / "bt-bulk-" & $getpid() & "-" & $epochTime().int64 & "-" &
                 $(cast[uint](group[0].key.hash) mod 1_000_000'u)
     createDir stage

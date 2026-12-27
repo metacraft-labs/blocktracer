@@ -229,7 +229,7 @@ SK1=$(field "content skipped" "$WORK/p1.log")
 PT1=$(field "pointers written" "$WORK/p1.log")
 FLIP1=$(field "pointer flipped" "$WORK/p1.log")
 GEN1=$(field "published generation" "$WORK/p1.log")
-STORED=$(find "$STORE" -type f -not -path "$STORE/_leases/*" | wc -l)
+STORED=$(find "$STORE" -type f -not -path "$STORE/_leases/*" -not -path "$STORE/_headers" | wc -l)   # _headers: the local store's own record
 check "$([ "$FLIP1" = "true" ] && echo 0 || echo 1)" "the per-chain pointer was flipped" \
   "generation $GEN1"
 check "$([ "$SK1" = "0" ] && echo 0 || echo 1)" "nothing pre-existed to skip" "skipped=$SK1"

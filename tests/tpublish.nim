@@ -544,16 +544,10 @@ RequestId: 9F41236A412C0E11
 # appended keeps only the final group's rules and silently drops the rest, which
 # is the original defect wearing a fix's clothes.
 #
-# MEASURED, not asserted — each perturbation was applied to `putMany` and the
-# suite re-run:
-#
-#   dropping `prior &`      (rewrite)         → arm 3 FAILS
-#   `if headers.len > 0` → `if true`          → arm 4 FAILS
-#   both together                             → arms 3, 4 AND 5 FAIL
-#
-# Arm 5 is deliberately the joint one: an identity group can only erase a brotli
-# group's rules if the write is BOTH unguarded and truncating, and that pair is
-# the shape a well-meaning "just rewrite it each time" refactor produces.
+# Arm 3 fails when the file is rewritten instead of appended to, arm 4 when it is written
+# without a rule, and arm 5 is the joint one: an identity group can only erase a brotli
+# group's rules if the write is BOTH unguarded and truncating, the shape a well-meaning
+# "just rewrite it each time" refactor produces.
 suite "DEL-1b — a local tree advertises Content-Encoding via `_headers`":
   proc seeded(dir: string, keys: openArray[string]): seq[BulkItem] =
     ## Items whose bytes exist on disk, as the publisher's always do.
@@ -2082,7 +2076,8 @@ suite "a block object is recognised by its EXACT key shape, and is never uploade
     discard publishTree(newLocalObjectStore(dest), tree, defaultOptions())
     let hp = dest / "_headers"
     let rules = if fileExists(hp): readFile(hp) else: ""
-    check "Cache-Control" notin rules
+    check rules.len > 0
+    check ("/d/" & DemoChain & "/block/") notin rules
 
 # ---------------------------------------------------------------------------
 # S1-S6: the sitemap index is a merged pointer (Publishing-And-Caching §2.5)
@@ -2261,7 +2256,6 @@ suite "S1/S7/S8/S9 — limits, a deferred merge, the operator's forget step, sho
       check i >= 0
       check rules[i .. min(rules.high, i + 160)].contains("Cache-Control: " & sitemapCacheControl)
     check "immutable" notin sitemapCacheControl
-    check cacheControlFor("d/demo/current.json") == ""
 
 suite "after the merge, cacheControlFor keeps BOTH rules":
   test "block objects: no Cache-Control, and the guard still refuses immutable or over 1 h":
@@ -2274,6 +2268,119 @@ suite "after the merge, cacheControlFor keeps BOTH rules":
     check cacheControlFor("sitemap/aztec/e0.xml") == sitemapCacheControl
     check "immutable" notin sitemapCacheControl
     check immutableCacheProblem("sitemap/aztec/e0.xml", cacheControlFor("sitemap/aztec/e0.xml")) == ""
+
+suite "§4 — a mutable object carries its Cache-Control, in the request that writes it":
+  # The values are Publishing-And-Caching §4's, spelled out here and not taken from the code.
+  const pointerCc = "public, max-age=0, s-maxage=5, stale-while-revalidate=60"
+  const sourceCc = "public, max-age=60, s-maxage=60, stale-while-revalidate=3600"
+  const shortCc = "public, max-age=300, stale-while-revalidate=86400"
+  const pageCc = "public, max-age=60, stale-while-revalidate=600"
+  const rows = {
+    "d/aztec/current.json": pointerCc, "idx/hash/current.json": pointerCc,
+    "idx/aztec/names/current.json": pointerCc, "idx/hash/meta.json": pointerCc,
+    "src/aztec/0xab/current.json": sourceCc,
+    "d/aztec/labels/ab.json": shortCc, "registry/chains.v1.json": shortCc,
+    "sitemap.xml": shortCc, "sitemap/aztec/e0.xml": shortCc,
+    "index.html": pageCc, "aztec/index.html": pageCc, "aztec/tx/0xab/debug/index.html": pageCc}
+  const noRow = ["d/aztec/tx/ab/0xab.json", "d/aztec/block/0xab.json", "d/aztec/ts/1/ab/0xab.json",
+    "d/aztec/seg/ab/0xab/1-1.json", "d/aztec/g/g1/root.json", "d/aztec/g/g1/addr/ab/0xab.json",
+    "d/aztec/g/current.json", "src/aztec/0xab/0xcd.json", "idx/hash/1/d-g1/ab.bin",
+    "t/ab/cd/x/trace.ct", "t/ab/cd/x/manifest.json", "t/ab/index.html", "assets/a.js", "_a/0.js",
+    "robots.txt", "_leases/aztec.lock", "sitemap", "nothing/of/ours.json", ""]
+
+  test "every mutable row of the table has its value, and a key without a row has none":
+    for (key, value) in rows:
+      checkpoint key
+      check cacheControlFor(key) == value
+      check "immutable" notin value
+    for key in noRow:
+      checkpoint key
+      check cacheControlFor(key) == ""
+
+  test "each way to write an object to the bucket names the header in its own request":
+    let dir = tmp("cc-aws")
+    let log = dir / "calls"
+    writeFile(dir / "aws", """#!/usr/bin/env bash
+printf '%s\t' "$@" >> """" & log & """"
+if [ "$1 $2 $3" = "s3 cp -" ]; then cat > /dev/null; fi
+if [ "$1 $2" = "s3 cp" ] && [ "$3" != "-" ]; then (cd "$3" && find . -type f | sort | tr '\n' ' ') >> """" & log & """"; fi
+echo >> """" & log & """"
+""")
+    setFilePermissions(dir / "aws", {fpUserRead, fpUserWrite, fpUserExec})
+    let s = newS3ObjectStore("b", awsBin = dir / "aws")
+    proc sent(write: proc ()): seq[string] =
+      writeFile(log, "")
+      write()
+      readFile(log).strip(leading = false, chars = {'\n'}).splitLines
+    let key = "d/aztec/current.json"
+    let wanted = "\t--cache-control\t" & pointerCc & "\t"
+    for call in [sent(proc () = s.put(key, "{}")),
+                 sent(proc () = discard s.putIfAbsent(key, "{}")),
+                 sent(proc () = discard s.putIfMatch(key, "{}", "e"))]:
+      check call.len == 1
+      check wanted in call[0]
+    for call in [sent(proc () = s.put("robots.txt", "x")),
+                 sent(proc () = discard s.putIfAbsent("_leases/aztec.lock", "x")),
+                 sent(proc () = discard s.putIfMatch("robots.txt", "x", "e"))]:
+      check call.len == 1
+      check "--cache-control" notin call[0]
+    # One batch: each object is in the call that names its own header, or in the one without.
+    writeFile(dir / "body", "x")
+    var items: seq[BulkItem]
+    for k in ["aztec/index.html", "aztec/blocks/index.html", "registry/chains.v1.json",
+              "d/aztec/block/0xab.json"]: items.add BulkItem(key: k, srcPath: dir / "body")
+    items.add BulkItem(key: "t/ab/cd/x/manifest.json", srcPath: dir / "body", createOnly: true)
+    let calls = sent(proc () = s.putMany(items))
+    check calls.len == 4
+    for (key, value) in {"./aztec/index.html": pageCc, "./aztec/blocks/index.html": pageCc,
+                         "./registry/chains.v1.json": shortCc, "./d/aztec/block/0xab.json": "",
+                         "t/ab/cd/x/manifest.json": ""}:
+      checkpoint key
+      let mine = calls.filterIt(key in it)
+      check mine.len == 1
+      if value.len > 0: check ("\t--cache-control\t" & value & "\t") in mine[0]
+      else: check "--cache-control" notin mine[0]
+
+  test "an object that was there already leaves no rule in `_headers`":
+    let dir = tmp("cc-there")
+    writeFile(dir / "body", "x")
+    let s = newLocalObjectStore(dir / "store")
+    let key = "t/ab/cd/x/trace.ct"
+    let item = @[BulkItem(key: key, srcPath: dir / "body", contentEncoding: "br", createOnly: true)]
+    createDir((dir / "store" / key).parentDir)
+    writeFile(dir / "store" / key, "older")
+    expect CatchableError: s.putMany(item)
+    check not fileExists(dir / "store" / "_headers")
+    removeFile(dir / "store" / key)
+    s.putMany(item)                                    # control: written, so it has its rule
+    check ("/" & key & "\n  Content-Encoding: br\n") == readFile(dir / "store" / "_headers")
+
+  test "a publish sends it for the pointer, for a new page and for a page written again":
+    let one = tmp("cc-tree1")
+    let two = tmp("cc-tree2")
+    genGen1(one, seed)
+    genGen2(two, seed)
+    let dest = tmp("cc-store")
+    proc rules(): string = (if fileExists(dest / "_headers"): readFile(dest / "_headers") else: "")
+    proc rule(key, value: string): string = "/" & key & "\n  Cache-Control: " & value & "\n"
+    discard publishTree(newLocalObjectStore(dest), one, defaultOptions())
+    var again = ""                                     # an entity page both trees hold
+    for f in walkDirRec(one / DemoChain / "block", relative = true):
+      if fileExists(two / DemoChain / "block" / f): again = DemoChain & "/block/" & f.replace('\\', '/')
+    check again.endsWith("/index.html")
+    check rule("d/" & DemoChain & "/current.json", pointerCc) in rules()
+    check rule(again, pageCc) in rules()
+    check rule("index.html", pageCc) in rules()
+    check ("/d/" & DemoChain & "/block/") notin rules()
+    # A page the store already holds is written after the pointer, by another batch.
+    removeFile(dest / "_headers")
+    var opts = defaultOptions()
+    opts.overwritePages = @[again]
+    let res = publishTree(newLocalObjectStore(dest), two, opts)[0]
+    check again in res.pagesRewritten
+    check rule(again, pageCc) in rules()
+    check rule("d/" & DemoChain & "/current.json", pointerCc) in rules()
+    check rules().count("/" & again & "\n") == 1
 
 suite "SEC-962 — the container scan: no switch without a passing verdict for exactly this generation":
   # Every arm calls `publisher.publishTree` itself (not the stand-in above) with the

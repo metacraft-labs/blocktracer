@@ -43,6 +43,8 @@ import ../contract/sha256
 from ../contract/shards import txStateShardEpoch
 
 import ./objectstore
+import ./cache_policy
+export cache_policy
 
 # ---------------------------------------------------------------------------
 # Object classification (§2.1) and ordering rank (§2.2).
@@ -870,13 +872,7 @@ proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
 
 type SitemapLeaseBusy* = object of PublishError
 
-const sitemapCacheControl* = "public, max-age=300, stale-while-revalidate=86400"
 const sitemapTombstonePrefix* = "sitemap/_forgotten/"
-
-func cacheControlFor*(key: string): string =
-  ## S9. The Cache-Control a published object is uploaded with; "" leaves the edge's rule.
-  if key == "sitemap.xml" or (key.startsWith("sitemap/") and key.endsWith(".xml")): sitemapCacheControl
-  else: ""
 
 proc forgetSitemapPart*(store: ObjectStore, part, reason, writer: string) =
   ## S8. The operator's explicit, logged step for a part that is lost, or deleted on purpose
@@ -993,8 +989,7 @@ proc mergeSitemapIndexUnderLease*(store: ObjectStore, treeDir: string, treeParts
       let tmp = getTempDir() / "bt-sitemap-index-" & $getCurrentProcessId() & ".xml"
       writeFile(tmp, merged)
       defer: removeFile(tmp)
-      store.putMany(@[BulkItem(key: "sitemap.xml", srcPath: tmp,
-                               cacheControl: cacheControlFor("sitemap.xml"))])   # S9
+      store.putMany(@[BulkItem(key: "sitemap.xml", srcPath: tmp)])
       res.sitemapIndexWritten = true
       res.pointersWritten.add "sitemap.xml"
   finally:
@@ -1977,13 +1972,12 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
     m{"container"}{"encoding"}.getStr("")
 
   proc item(key, srcPath: string): BulkItem =
-    let cc = cacheControlFor(key)
-    let bad = immutableCacheProblem(key, cc)
+    let bad = immutableCacheProblem(key, cacheControlFor(key))
     if bad.len > 0: raise newException(PublishError, bad)
     # A `/t/**` container or manifest is written CREATE-ONLY (SEC-962): it is never
     # overwritten, so one another writer put there after this run's read-back is
     # refused instead of replaced.
-    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key), cacheControl: cc,
+    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key),
              createOnly: strategyOf(classOf(key)) == stContentHash)
 
   let overwrite = toHashSet(opts.overwritePages)
