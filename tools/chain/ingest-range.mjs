@@ -1106,12 +1106,15 @@ async function decideRow(t, ctx) {
   const started = Date.now();
   const ctRel = `ct/${t.txHash}.ct`;
   const srcRel = `sources/${t.txHash}.json`;
+  // ITS OWN PATH ON THE PROXY, one per replay, so its state answers are counted for it alone.
+  const session = proxy.replaySession(t.txHash);
   // NOTHING OLD UNDER THESE NAMES: the row being re-decided names no file (cleared above), and a
   // replay that writes no sources must not have an earlier replay's file named on its row.
   rmSync(join(ctx.dir, ctRel), { force: true });
   rmSync(join(ctx.dir, srcRel), { force: true });
   const decided = await replayTransaction({
-    nodeBin, runtime, url: proxy.url, txHash: t.txHash, blockNumber: t.blockNumber,
+    // the session above: `session.take()` below reads its account
+    nodeBin, runtime, url: session.url, txHash: t.txHash, blockNumber: t.blockNumber,
     ctPath: join(ctx.dir, ctRel), ctRelative: ctRel,
     sourcesPath: join(ctx.dir, srcRel), sourcesRelative: srcRel,
     avm, ctWriter, compactThreshold, budgetS: txBudgetS, metaDatV7,
@@ -1121,6 +1124,24 @@ async function decideRow(t, ctx) {
     if (!(e instanceof ContainerConversionFailed)) throw e;
     return { conversionFailed: e.message };
   });
+  // A STATE ANSWER THAT COULD NOT BE PROVEN (the second node had pruned the block, and the first
+  // node's answer carried no proof: Chain-Data-Ingestion §4.9 limit 4) DECIDES NOTHING. The
+  // replay ran on an answer the proxy refused, so whatever it concluded is not this
+  // transaction's: the row stays EXACTLY as it was found, it is counted, and the run goes on
+  // with the next one. A later run offers it again; it never stops a run, so it cannot hold
+  // every later run at the same transaction. (A real contradiction stops the run in the proxy.)
+  const account = session.take();
+  if (account.unprovable.length) {
+    ctx.attempted--;
+    say(`  ${t.txHash}: ${account.unprovable.length} state answer(s) could not be proven `
+      + `(${account.unprovable[0].method}: ${account.unprovable[0].why}); deferred, left as it was`);
+    rmSync(join(ctx.dir, ctRel), { force: true });
+    rmSync(join(ctx.dir, srcRel), { force: true });
+    putBack();
+    ctx.deferredUnprovable.push({ txHash: t.txHash, blockNumber: t.blockNumber,
+      unprovable: account.unprovable });
+    return { left: 'state-unprovable' };
+  }
   // A CONVERSION THAT FAILED IS NO ROW: the row stays EXACTLY as it was found (not attempted,
   // with its own reason; its judgement was cleared above, so it is put back) and its files go;
   // re-running the range offers it again.
@@ -1167,12 +1188,27 @@ async function decideRow(t, ctx) {
                      // PER ROW (§4.9): rows replayed against a declared node stay distinguishable
                      // from earlier rows, whose node nobody declared. Never a URL.
                      replayNode: REPLAY_NODE.provenance,
-                     replayedAt: new Date().toISOString(), replayMs: ms }, decided);
+                     replayedAt: new Date().toISOString(), replayMs: ms,
+                     // HOW ITS STATE WAS CHECKED, only when there was a second node: compared with
+                     // it, or proven against a header both gave (it had pruned the block).
+                     // Absent when it read no state at all, so it never claims a check that did not happen.
+                     ...(proxy.stats.crossCheck.url && account.compared + account.proven > 0
+                       ? { stateCheck: account.proven === 0 ? 'compared' : account.compared === 0 ? 'proven' : 'mixed' }
+                       : {}) }, decided);
   // A traced row must carry NO refusal reason — `auditRefusals` refuses the two
   // statements folded together — and `decided` does not clear a key it does not
   // set, so a placeholder's reason would survive onto a successful replay.
   if (decided.replayed) { delete t.refusalReason; delete t.reason; delete t.detail; }
   return {};
+}
+
+/** A run's state answers by how they were checked (Chain-Data-Ingestion §4.9 limit 4): compared
+ *  with the second node, proven against a header both gave, or unprovable (deferred). Null when
+ *  there was no second node. */
+function stateCheckCounts(proxy) {
+  const c = proxy.stats.crossCheck;
+  return c.url ? { compared: c.compared, proven: c.proven, unprovable: c.unprovable,
+    prunedAnswers: c.pruned, headersCompared: c.headers } : null;
 }
 
 async function replayRange(dir) {
@@ -1185,7 +1221,7 @@ async function replayRange(dir) {
   const { pre, base, basePath, proxy, runtimeCommit } = session;
   const ctx = { proxy, dir, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
                 blocks: new BlockBudgets(blockBudgetS),
-                mismatchedBodies: [], notConverted: [] };
+                mismatchedBodies: [], notConverted: [], deferredUnprovable: [] };
   let stoppedBy = null;
   mkdirSync(join(dir, 'ct'), { recursive: true });
   mkdirSync(join(dir, 'sources'), { recursive: true });
@@ -1210,7 +1246,7 @@ async function replayRange(dir) {
   // WHICH of the run's own limits stopped it. The reason id is the same because
   // the statement is the same; the sentence differs because the operator's next
   // action differs — wait out a ban, or raise a budget.
-  const unconverted = new Set(ctx.notConverted.map((x) => x.txHash));
+  const unconverted = new Set([...ctx.notConverted, ...ctx.deferredUnprovable].map((x) => x.txHash));
   if (stoppedBy) {
     for (const t of snap.transactions) {
       if (t.outcome !== 'not-attempted') continue;
@@ -1307,6 +1343,8 @@ async function replayRange(dir) {
     bodySourceUnreachable: storeUnreachable,
     mismatchedBodies,
     notConverted: ctx.notConverted,
+    deferredUnprovable: ctx.deferredUnprovable,
+    stateCheck: stateCheckCounts(proxy),
     stoppedBy,
     wallMs: Date.now() - t0,
     perTxMs: perTxMs.length
@@ -1576,7 +1614,7 @@ async function runRedecide(nodeInfoAtStart) {
   set.runtimeCommit = runtimeCommit;
   const ctx = { proxy, dir: out, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
                 blocks: new BlockBudgets(blockBudgetS),
-                mismatchedBodies: [], notConverted: [] };
+                mismatchedBodies: [], notConverted: [], deferredUnprovable: [] };
 
   // A POOL BEHIND ONE PROXY. Each worker decides a CLONE and swaps it in when finished, so
   // a checkpoint taken while a replay is in flight saves that row as the placeholder it
@@ -1646,6 +1684,8 @@ async function runRedecide(nodeInfoAtStart) {
     outcomes: outcomeCounts(set.transactions),
     refusals: refusalCounts(set.transactions).byReason,
     notConverted: ctx.notConverted,
+    deferredUnprovable: ctx.deferredUnprovable,
+    stateCheck: stateCheckCounts(proxy),
     perTxMs: (() => { const ms = [...ctx.perTxMs].sort((a, b) => a - b);
       return ms.length ? { min: ms[0], median: ms[Math.floor(ms.length / 2)],
         max: ms[ms.length - 1] } : null; })(),

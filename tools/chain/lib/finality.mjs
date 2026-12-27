@@ -385,6 +385,12 @@ async function rowReincluded(snap, report, { getBlock, seen, log, fetchedThisPas
 /** What a deferred candidate's row says was observed of it, once its block left the window. */
 export const DEFERRED_OBSERVED_AS = 'it was in the replayable window when this follower saw it, '
   + 'and its block finalized before a tick reached it (the ticks that offered it were bounded)';
+/** The same, for a candidate deferred because a state answer of its replay could not be proven
+ *  (Chain-Data-Ingestion §4.9 limit 4: the second node had pruned the block, and the first node's
+ *  answer carried no proof), and its block finalized before a replay of it could be proven. */
+export const UNPROVABLE_OBSERVED_AS = 'it was in the replayable window when this follower saw it, '
+  + 'and its block finalized before a replay of it could be checked: a state answer its replay needed '
+  + 'could not be proven (the second node had pruned that block)';
 /** The `observedAs` of a late row the backfill writes for a transaction whose earlier row named a
  *  block a reorg replaced, recorded where its block had already finalized. */
 export const REORGED_OBSERVED_AS = 'this follower had written its row for a block a reorg replaced before that '
@@ -421,16 +427,24 @@ export const REORGED_OBSERVED_AS = 'this follower had written its row for a bloc
  * block it did not see in time, once it is not.
  */
 export class DeferredCandidates {
-  constructor() { this.byTx = new Map(); }           // txHash -> blockNumber
+  constructor() {
+    this.byTx = new Map();                           // txHash -> blockNumber
+    this.why = new Map();                            // txHash -> 'state-unprovable' (absent: bounded/moved)
+  }
   get size() { return this.byTx.size; }
   has(txHash) { return this.byTx.has(txHash); }
-  /** Defer the candidates a tick left (`runBoundedTick`'s `left`). */
-  defer(candidates) {
-    for (const c of candidates) this.byTx.set(c.txHash, c.blockNumber);
+  /** Defer the candidates a tick left (`runBoundedTick`'s `left`), or ones whose replay decided
+   *  nothing; `why` 'state-unprovable' for a replay with a state answer that could not be proven,
+   *  so a late row says that and not that a tick was bounded. The last deferral's reason holds. */
+  defer(candidates, why) {
+    for (const c of candidates) {
+      this.byTx.set(c.txHash, c.blockNumber);
+      if (why === 'state-unprovable') this.why.set(c.txHash, why); else this.why.delete(c.txHash);
+    }
   }
   /** The candidates a tick reached are no longer deferred, whatever it decided for them. */
   reached(candidates) {
-    for (const c of candidates) this.byTx.delete(c.txHash);
+    for (const c of candidates) { this.byTx.delete(c.txHash); this.why.delete(c.txHash); }
   }
   /** The highest block the record may hold this tick (see the class comment). */
   ceiling(tip, finalized) {
@@ -444,8 +458,10 @@ export class DeferredCandidates {
    */
   rowObservedAs(txHash) {
     if (!this.byTx.has(txHash)) return undefined;
+    const why = this.why.get(txHash);
     this.byTx.delete(txHash);
-    return DEFERRED_OBSERVED_AS;
+    this.why.delete(txHash);
+    return why === 'state-unprovable' ? UNPROVABLE_OBSERVED_AS : DEFERRED_OBSERVED_AS;
   }
   /**
    * A candidate the node no longer lists at its height is no longer deferred there: a replay that
@@ -457,12 +473,12 @@ export class DeferredCandidates {
   notListed(n, listed) {
     if (listed === null) return [];
     const out = [];
-    for (const [t, at] of [...this.byTx]) if (at === n && !listed.has(t)) { this.byTx.delete(t); out.push(t); }
+    for (const [t, at] of [...this.byTx]) if (at === n && !listed.has(t)) { this.byTx.delete(t); this.why.delete(t); out.push(t); }
     return out;
   }
   /** Forget what can no longer matter: a candidate with a row, or one at or below `recordedTo`. */
   prune(seen, recordedTo) {
-    for (const [t, n] of [...this.byTx]) if (seen.has(t) || n <= recordedTo) this.byTx.delete(t);
+    for (const [t, n] of [...this.byTx]) if (seen.has(t) || n <= recordedTo) { this.byTx.delete(t); this.why.delete(t); }
   }
 }
 

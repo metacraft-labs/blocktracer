@@ -1813,6 +1813,9 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // Needs a built chain runtime (`--runtime`): `just body-proxy-selftest <runtime>` and
     // its own `ci.yml` step, after the runtime is built.
     ['body-proxy-selftest.mjs', 'tools/chain/body-proxy-selftest.mjs'],
+    // Needs the v6 chain runtime (`--runtime`): its proofs use the runtime's own hashers.
+    // `just pruned-second-node-selftest <runtime>` and its own `ci.yml` step.
+    ['pruned-second-node-selftest.mjs', 'tools/chain/pruned-second-node-selftest.mjs'],
     // Needs the current and a stale chain runtime: `just body-recheck-selftest` and its
     // own `ci.yml` step.
     ['body-recheck-selftest.mjs', 'tools/chain/body-recheck-selftest.mjs'],
