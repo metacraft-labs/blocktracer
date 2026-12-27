@@ -7123,9 +7123,16 @@ suite "one bundle per class on the judged path: bound records, recomputed digest
       check judgedPointer(follower.outDir) == k.chosenBundleId
       check twoTxManifestBundle(follower.outDir, TwoTxA) == k.chosenBundleId
       check twoTxManifestBundle(follower.outDir, TwoTxB) == ""
+    # …and B's trace, addressed under A's bundle with none of its text, is a tree the
+    # validator accepts.
+    let findings = judgedFindings(follower.outDir)
+    if findings.len > 0: checkpoint(findings.join("\n"))
+    check findings.len == 0
     let fixed = ingestTwoTxJudged("withheld-refuse", proc (d: string) =
       editTxBundle(d, TwoTxB, proc (b: JsonNode) = b["debugDigest"] = %wrong), bcpRefuse)
     defer: removeDir fixed.outDir
     check not fixed.ok
     check "withholds its bundle" in fixed.said and TwoTxB in fixed.said
     check not dirExists(fixed.outDir / "src")
+    check not dirExists(fixed.outDir / "t")
+    check not dirExists(fixed.outDir / "d")

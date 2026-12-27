@@ -224,8 +224,8 @@ proc main() =
     # be able to record WHICH range was refused and why.
     # `bundleConflicts` is in the refusal's line too: the conflicts themselves when
     # they are what was refused (`--bundle-conflicts refuse`), and `null` when the
-    # run was refused for another reason before they were counted, so that a
-    # refusal never reads as "no conflicts".
+    # run was refused for another reason, so that a refusal never reads as "no
+    # conflicts".
     let conflicts =
       if e of BundleConflictError: conflictReport((ref BundleConflictError)(e).conflicts)
       else: newJNull()

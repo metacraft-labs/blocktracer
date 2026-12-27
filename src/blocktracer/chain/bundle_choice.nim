@@ -161,7 +161,7 @@ proc withheldConflict*(choice: BundleChoice, codeHash: string,
   var txs: seq[string]
   var first = 0
   for i, w in withheld:
-    txs.add w.txHash
+    if w.txHash notin txs: txs.add w.txHash
     if w.txHash < withheld[first].txHash: first = i
   BundleConflict(codeHash: codeHash, chosenTx: choice.chosenTx,
     chosenBundleId: offers[choice.chosen].bundleId, otherTx: withheld[first].txHash,
