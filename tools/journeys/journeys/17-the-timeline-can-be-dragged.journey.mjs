@@ -89,7 +89,11 @@ export const spec = "Debugger-Integration.md §3, §4.2 — BlockTracer";
 // the gesture's result. See "REAL: each drag ran to a LIVE session with no seek
 // still outstanding" — the demo arm's equivalent has existed since the `alive`
 // correction and this arm, the slow one, had no version of it.
-export const assertions = 36;
+//
+// 36 -> 37. The chain arm's mid-drag reading rested on a slow engine and never said
+// so. The seeks are held back now (`SEEK_GATE`), and that each reading was taken
+// with one unanswered is its own claim.
+export const assertions = 37;
 export const needsEngine = true;
 
 /** The three fractions every arm drags to. Named once so both arms drag the same. */
@@ -152,6 +156,8 @@ const readTrack = (page) =>
       // The session's step, read in the SAME evaluate as the handle, so the two
       // describe one paint (`steppingReadings`).
       step: document.querySelector(".dbg")?.getAttribute("data-step") ?? null,
+      // Seeks the page has asked for and the gate has kept from the engine.
+      heldSeeks: window.__seekGate?.held.length ?? 0,
       rect: { x: r.left, y: r.top, w: r.width, h: r.height },
       ticks: ticks.length,
       // 1-based, matching the control's own numbering; 0 = no handle drawn.
@@ -352,14 +358,67 @@ async function settlePosition(page, quietMs = 6000, capMs = 90000) {
 }
 
 /**
+ * A gate on the scrubber's seeks, installed before any script of the page runs.
+ *
+ * While it is closed, a `ct/goto-ticks` the page posts is kept here instead of
+ * reaching the worker. To the page that is an engine that has not answered yet:
+ * its one seek stays in flight and newer targets wait behind it. `open` sends what
+ * was kept, in order, and everything after it passes. The engine is the real one
+ * and answers every seek; only WHEN it hears of one is the journey's.
+ *
+ * WHY A GATE AND NOT A SLOW ENGINE. Whether the handle follows the pointer by itself
+ * can only be read while a seek is unanswered. That used to be left to the chain
+ * capture's engine, which took about 2.1 s for one. Then the page stopped asking
+ * for values it does not draw and started the engine with its log off, a seek was
+ * answered before the reading was taken, and a page that never painted the handle
+ * passed. `ms` keeps how long each seek took once sent, for the journey's note.
+ */
+const SEEK_GATE = () => {
+  const gate = (window.__seekGate = { closed: false, held: [], ms: [] });
+  const sentAt = new Map();
+  let release = () => {};
+  gate.close = () => { gate.closed = true; };
+  gate.open = () => { gate.closed = false; release(); };
+  const Base = window.Worker;
+  window.Worker = class extends Base {
+    constructor(...args) {
+      super(...args);
+      const send = (m, rest) => {
+        sentAt.set(m.seq, performance.now());
+        super.postMessage(m, ...rest);
+      };
+      release = () => { for (const [m, rest] of gate.held.splice(0)) send(m, rest); };
+      this.sendSeek = send;
+      super.addEventListener("message", (e) => {
+        const d = typeof e.data === "string" && e.data.startsWith("{") ? JSON.parse(e.data) : e.data;
+        if (d?.type !== "response" || !sentAt.has(d.request_seq)) return;
+        gate.ms.push(Math.round(performance.now() - sentAt.get(d.request_seq)));
+        sentAt.delete(d.request_seq);
+      });
+    }
+    postMessage(m, ...rest) {
+      if (m?.command !== "ct/goto-ticks") return super.postMessage(m, ...rest);
+      if (gate.closed) gate.held.push([m, rest]);
+      else this.sendSeek(m, rest);
+      return undefined;
+    }
+  };
+};
+
+/**
  * ONE REAL DRAG: press, move, release — and a reading taken WHILE THE BUTTON IS
  * STILL DOWN.
  *
  * The mid-drag reading is the entire reason this is a drag and not two clicks.
  * It is taken at the last move, before `mouse.up`, so what it measures is the
  * handle under a pointer the visitor has not yet let go of.
+ *
+ * With `hold`, no seek of the drag reaches the engine before that reading is taken
+ * and the button is up (`SEEK_GATE`), so the handle can only have been moved by the
+ * page. Without it the engine answers as it likes, and its answers repaint the
+ * control under the pointer.
  */
-async function drag(page, fraction, total) {
+async function drag(page, fraction, total, { hold = false } = {}) {
   const t0 = await readTrack(page);
   const r = t0.rect;
   const y = r.y + r.h / 2;
@@ -369,6 +428,7 @@ async function drag(page, fraction, total) {
   const endX = r.x + Math.min(r.w - 1, r.w * fraction);
   const before = await readFacts(page);
 
+  if (hold) await page.evaluate(() => window.__seekGate.close());
   await page.mouse.move(startX, y);
   await page.mouse.down();
   let mid = null;
@@ -378,6 +438,7 @@ async function drag(page, fraction, total) {
     if (i === MOVES) mid = await readTrack(page);
   }
   await page.mouse.up();
+  if (hold) await page.evaluate(() => window.__seekGate.open());
 
   const dropFraction = (endX - r.x) / r.w;
   const wanted = stepFor(dropFraction, total);
@@ -401,6 +462,8 @@ async function drag(page, fraction, total) {
     // Did the session end up there? Read from the session, never from the handle.
     landedAtDrop: Math.abs(Number(after.facts.step) - wanted) <= Math.ceil(total / (TICKS * 2)),
     exact: Number(after.facts.step) === wanted,
+    // Was the reading above taken with the drag's seek asked for and unanswered?
+    unanswered: mid.heldSeeks === 1 && mid.step === before.step,
     markMoved:
       after.facts.markedNumber !== null &&
       (after.facts.markedNumber !== before.markedNumber ||
@@ -447,12 +510,12 @@ export async function run({ browser, site, j }) {
   const withSession = all.filter((t) => landingOf(t.phase) === "session" && t.hasListing);
 
   // TWO SUBJECT LISTS, EACH ASSERTED NON-EMPTY, AND NO FALLBACK BETWEEN THEM —
-  // journey 09's rule, and it earned its place on THIS control too. The two
-  // engines behave completely differently under a scrub: the demo answers a
-  // seek in a median of 46 ms and a chain capture takes about 2.1 s, so the
-  // coalescing that keeps a drag honest is exercised in one shape by the first
-  // and in a quite different one by the second. A synthetic-only run would have
-  // judged the easy half.
+  // journey 09's rule, and it earned its place on THIS control too. The two arms
+  // drag in two different conditions: the demo's engine answers while the pointer
+  // is still down, and the chain capture's hears of no seek until it is up
+  // (`SEEK_GATE`). So the coalescing that keeps a drag honest is exercised in one
+  // shape by the first and in a quite different one by the second. A
+  // synthetic-only run would have judged the easy half.
   const synthetic = withSession.filter((t) => !t.real);
   const realCaptures = withSession.filter((t) => t.real);
   j.atLeast(synthetic.length, 1, "SUBJECTS: synthetic sessions, so the demo arm has a subject");
@@ -765,12 +828,12 @@ async function demoArm(browser, site, j, subject) {
 }
 
 /**
- * The same claim against a REAL chain capture, whose engine is roughly 45x
- * slower per seek.
+ * The same claim against a REAL chain capture, with every seek of a drag held back
+ * until the button is up (`SEEK_GATE`).
  *
  * THIS ARM IS WHERE THE COALESCING IS ACTUALLY JUDGED. Against the demo engine
  * a drag drains as fast as it is made and every pointer position reaches the
- * wire; against this one only the first target and the drop point do, and the
+ * wire; here only the first target and the drop point do, and the
  * gesture is correct precisely BECAUSE the intermediate ones were superseded
  * rather than queued. A suite that ran only on the demo chain would call a
  * scrubber that replays the whole drag at 2 s a frame — arriving at the drop
@@ -783,6 +846,7 @@ async function demoArm(browser, site, j, subject) {
 async function chainArm(browser, site, j, subject) {
   j.note(`dragging REAL capture ${subject.debugPath}`);
   const live = await visit(browser, site.origin, subject.debugPath, {
+    initScript: SEEK_GATE,
     settle: (f) => f.phase === "ready" && f.controlsLive > 0,
   });
   const page = live.page;
@@ -832,11 +896,18 @@ async function chainArm(browser, site, j, subject) {
     );
 
     const drags = [];
-    for (const f of DROPS) drags.push(await drag(page, f, total));
+    for (const f of DROPS) drags.push(await drag(page, f, total, { hold: true }));
     j.countIs(
       new Set(drags.map((d) => d.wanted)).size,
       DROPS.length,
       "REAL: three drags were performed on the chain capture, each releasing somewhere else",
+    );
+    // THE NEXT VERDICT'S PRECONDITION. A handle that an answered seek has moved is in
+    // the right place too, on a page that never paints it.
+    j.countIs(
+      drags.filter((d) => d.unanswered).length,
+      drags.length,
+      "REAL: CONTROL — each mid-drag reading was taken with the drag's seek asked for and unanswered",
     );
     j.countIs(
       drags.filter((d) => d.handleFollowed).length,
@@ -849,7 +920,7 @@ async function chainArm(browser, site, j, subject) {
     //
     // The demo arm has carried "every drag left a LIVE session at a position
     // that stopped changing" since the `alive` correction; this arm — the one
-    // the header calls the interesting one, on the engine that is 45x slower —
+    // the header calls the interesting one —
     // computed `settled`, `alive` and `quiet` for every drag and asserted none
     // of them. So a reading taken while the engine was still travelling was
     // indistinguishable from a reading taken after it arrived, and the next
@@ -878,7 +949,8 @@ async function chainArm(browser, site, j, subject) {
     );
     j.note(
       "REAL drops " +
-        drags.map((d) => `f=${d.fraction} want ${d.wanted} got ${d.landed}`).join("; "),
+        drags.map((d) => `f=${d.fraction} want ${d.wanted} got ${d.landed}`).join("; ") +
+        ` — the engine took ${(await page.evaluate(() => window.__seekGate.ms)).join(", ")} ms per seek`,
     );
 
     // THIS ARM HAD NO DISCRIMINATION CONTROL AT ALL — not even the broken one

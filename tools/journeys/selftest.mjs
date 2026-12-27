@@ -1105,12 +1105,11 @@ const ARMS = [
     why:
       "Stop painting the handle under the pointer, so it only moves when a seek is" +
       " answered. The session still ends up exactly where it was dropped — every" +
-      " landing assertion stays green — and the control becomes unusable, because" +
-      " on a real chain capture a seek takes about 2.1 s and the handle spends the" +
-      " whole gesture two seconds behind the hand. Aimed at the REAL arm because" +
-      " that is where the lag is large enough to be a fact rather than a" +
-      " stopwatch argument, and because it is the arm that proves the mid-drag" +
-      " reading is doing work no post-release reading could do.",
+      " landing assertion stays green — and the handle spends the gesture behind" +
+      " the hand by as long as a seek takes. Aimed at the REAL arm because the" +
+      " journey keeps that arm's seeks from the engine until the reading is taken," +
+      " so the lag is a fact on a fast engine too: the arm survived when it was left" +
+      " to a slow one and the engine became quick.",
     file: join(CLIENT, "hydrate", "hydrate.nim"),
     find: `  let track = ui.controls.querySelector(".dctl")
   if track == nil: return
