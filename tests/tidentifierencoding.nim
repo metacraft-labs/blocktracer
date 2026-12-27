@@ -2524,7 +2524,9 @@ suite "the boundary: who knows about each half of the seam":
     # out of `static_export.nim` into `hash_index.nim`, which the release and the
     # opening's one-chain rebuild both call; the release keeps keying its delta
     # layer, and `test_render_pack.nim` writes a stored index with a delta shard.
-    ck expectedLen("indexKey", "client") == 5
+    # FOUR AND NOT FIVE (2026-12-27): the release's file, `static_export.nim`, left. The
+    # layer that a publish adds is keyed in `hash_index.nim` (`addIndexLayer`) now.
+    ck expectedLen("indexKey", "client") == 4
     ck expectedLen("indexKey", "tools") == 1
     # EVERY expected entry carries the REASON it is one. An allowlist whose
     # entries say nothing is a list nobody reviews.
@@ -2792,4 +2794,6 @@ suite "the boundary: who knows about each half of the seam":
 # 927 -> 928 (2026-12-22): `islands.nim` joined the `declaration`/`client` census (it
 # writes each entry page's #bt-data island from /d objects read at declaration-keyed
 # paths), one more `ck fileExists(...)` by the same arithmetic.
-expectCount(928)
+# 928 -> 927 (2026-12-27): `static_export.nim` left the `indexKey`/`client` census (the
+# layer that a publish adds is keyed in `hash_index.nim`), and with it its own check.
+expectCount(927)
