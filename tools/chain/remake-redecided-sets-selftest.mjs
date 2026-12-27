@@ -482,8 +482,61 @@ test('what the review found: a resealed input, changed winners, OUT in redecide/
   ck('... even when it points nowhere near an input', /symbolic link/.test(outDirProblem(c3, join(c3, 'linked'), []) ?? ''));
 }
 
+test('--leave-out: exactly the named rows go into no new set');
+{
+  const c = join(tmp, 'leave-out'); mkdirSync(c);
+  // Block 5 was replaced: tx 5 was only in the old block, tx 6 is in the block the chain has now.
+  // tx 7 moved from block 7 to 8: one set has it at each. tx 4 is another row that must stay.
+  makeSet(c, 'a', OLD, [{ tx: tx(5), block: 5, outcome: 'replayed' }, { tx: tx(6), block: 5, index: 1, outcome: 'replayed' },
+    { tx: tx(7), block: 7, outcome: 'replayed' }]);
+  makeSet(c, 'b', NEW, [{ tx: tx(5), block: 5, outcome: 'runtime-refused', reason: 'r' }, { tx: tx(7), block: 8, outcome: 'replayed' },
+    { tx: tx(4), block: 4, outcome: 'runtime-refused', reason: 'r' }]);
+  makeSet(c, 'only', MID, [{ tx: tx(9), block: 9, outcome: 'replayed' }]);
+  const o = join(c, 'remade');
+  const line = (n, b, why = 'not in its block') => `${tx(n)}\t${b}\t${why}\n`;
+  const list = line(5, 5) + line(7, 7) + line(9, 9);
+  const run = (leaveOut, extra = {}) => remakeSets({ chainDir: c, outDir: o, metaDatV7: conv, ctMemberDiff: diff, leaveOut, ...extra });
+  const refused = async (leaveOut) => { try { await run(leaveOut); return ''; } catch (e) { return e.message; } };
+  ck('without the list the two places of tx 7 stop the run', /at another place/.test(await refused(null)));
+  for (const [label, text, why] of [
+    ['a row that no set holds at that block (tx 6 is at 5, not 6)', list + line(6, 6), /names 1 row\(s\) that no input set holds at that block/],
+    ['a transaction that no set holds', list + line(99, 5), /no input set holds/],
+    ['a line with no reason', `${tx(5)}\t5\n`, /line 1 is not/],
+    ['a repeated line', line(5, 5) + line(5, 5), /twice/],
+    ['an empty file', '', /names no row/]]) {
+    ck(`${label}: refused, nothing written`, why.test(await refused(text)) && !existsSync(o));
+  }
+  const p = await run(list, { plan: true });
+  ck('--plan names the rows and writes nothing', p.leftOutByList.rows.length === 4 && !existsSync(o));
+  const r = await run(list);
+  const a = readSealedRedecidedSet(join(o, 'a' + REMADE_SUFFIX)), b = readSealedRedecidedSet(join(o, 'b' + REMADE_SUFFIX));
+  const at = (s) => s.set.transactions.map((t) => `${Number(t.txHash)}@${t.blockNumber}`).join();
+  ck('the named rows are gone from every set, an older answer does not come back', at(a) === '6@5' && at(b) === '7@8,4@4');
+  ck('the other row of the same block stays, with its trace', existsSync(join(a.dir, `ct/${tx(6)}.ct`)) && a.set.transactions[0].outcome === 'replayed');
+  ck('no file of a named row is copied', !existsSync(join(a.dir, `ct/${tx(5)}.ct`)) && !existsSync(join(a.dir, `ct/${tx(7)}.ct`)));
+  ck('a set with only named rows makes no new set', !existsSync(join(o, 'only' + REMADE_SUFFIX)));
+  ck('the report names them apart from the rows to record again', r.toRecordAgain.length === 0 && r.leftOutByList.sha256 === sha(list)
+    && r.leftOutByList.rows.length === 4 && r.leftOutByList.rows.every((x) => x.why === 'not in its block'));
+  ck('they are not counted as kept in another set', r.sets.every((l) => l.rowsInAnotherSet === 0));
+  ck('each new set names its own', a.set.remadeLeftOutByList.length === 2 && b.set.remadeLeftOutByList.length === 1);
+  const ok = checkRemade({ chainDir: c, outDir: o, leaveOut: list });
+  ck('--check passes with the list', ok.transactions === 3 && ok.leftOut === 0 && ok.leftOutByList === 4);
+  const checkSays = (leaveOut) => { try { checkRemade({ chainDir: c, outDir: o, leaveOut }); return ''; } catch (e) { return e.message; } };
+  ck('--check refuses another list', /not of this --leave-out file/.test(checkSays(line(5, 5))));
+  const again = await run(list);
+  ck('a second run with the same list keeps the sealed sets', again.sets.filter((l) => /^already sealed/.test(l.resumed ?? '')).length === 2);
+  ck('a second run with another list is refused', /other rows than this run keeps|another --leave-out list/.test(await refused(list + line(4, 4))));
+  await run(list);
+  const f = join(o, 'remake-report.json'), good = readFileSync(f, 'utf8');
+  const doc = JSON.parse(good); doc.leftOutByList.rows.pop(); writeFileSync(f, JSON.stringify(doc));
+  ck('--check refuses a report that hides a row left out', /in no new set and not on the left-out list|not the ones the inputs hold/.test(checkSays(null)));
+  const other = JSON.parse(good); other.leftOutByList.rows[0].outcome = 'divergent'; writeFileSync(f, JSON.stringify(other));
+  ck('--check refuses a report that says something else of a row left out', /not the ones the inputs hold/.test(checkSays(null)));
+  writeFileSync(f, good);
+}
+
 rmSync(tmp, { recursive: true, force: true });
-const EXPECTED = 105;
+const EXPECTED = 125;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) { console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`); process.exit(1); }
 if (failed) { console.error(`\nFAIL — ${failed} problem(s)`); process.exit(1); }
