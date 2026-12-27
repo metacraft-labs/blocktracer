@@ -347,6 +347,33 @@ names no layers any more, arrives within seconds. A search would then read old b
 miss every entry that was only in a layer. Whoever has to do it anyway purges `/idx/hash/`
 at the edge right after the publish. An ordinary tick never rewrites a base shard.
 
+**Repair: the stored `idx/hash/meta.json` does not parse.** Every chain's tick then refuses
+with `hash-index-base` and publishes nothing. Each chain's base mirror still holds the
+descriptor of its own last publish, which names all of that chain's layers.
+
+1. Pause the site ticks of all chains, and keep a copy of the damaged object.
+2. Copy `base/idx/hash/meta.json` from the site state of two chains to `own.json` and
+   `other.json`. This must print `true` (the same base index in both). If not, stop:
+   ```
+   jq -n '[inputs | del(.deltas, .versions[]?.deltas)] | .[0] == .[1]' own.json other.json
+   ```
+3. Take the second chain's layers from its own copy (`$c` is its slug). A third chain is
+   joined to the result in the same way. With one chain, `own.json` is the result.
+   ```
+   jq -s --arg c "$OTHER_SLUG" '
+     def from($x): .deltas = ((.deltas // [] | map(select(.chain != $c)))
+                              + ($x.deltas // [] | map(select(.chain == $c))));
+     .[1] as $o | .[0] | from($o)
+     | if .versions then .versions |= map(.version as $v
+         | from($o.versions[] | select(.version == $v))) else . end' own.json other.json > meta.json
+   ```
+4. With the site's store credential, write `meta.json` to `idx/hash/meta.json`, content type
+   `application/json`, with the cache header that `cache_policy.nim` gives this key.
+5. End the pauses. For each chain,
+   `node tools/chain/search-served.mjs --origin <site> --chain <slug> --manifest <its last-manifest.json> --wait 90`
+   must exit 0 with nothing in `missing`, and the report of
+   the next tick that publishes must show `hash-index-base: pass`.
+
 **Preconditions for step 2:**
 
 - the `refusalName` fix (generic `Error` is not a name), which is not on `agents`;
