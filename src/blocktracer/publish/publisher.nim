@@ -299,6 +299,10 @@ type
     haltedBeforePointer*: bool     ## crash simulated before the visibility flip
     registryMerged*: bool          ## the registry row was merged into the stored one (§2.5)
     registryWritten*: bool         ## …and the merge changed it, so it was written
+    hashIndexMerged*: bool         ## this chain's index layers were merged into the stored descriptor
+    hashIndexWritten*: bool        ## …and the merge changed it, so it was written
+    hashIndexNotWritten*: string   ## non-empty: why the descriptor could NOT be written. The publish
+                                   ## goes on, and search does not find what this one added
     sitemapIndexParts*: int        ## parts the merged sitemap index names (0 = not merged)
     sitemapIndexWritten*: bool     ## …and the merge changed it, so it was written
     sitemapLegacyReplaced*: bool   ## the stored sitemap.xml was a single urlset, now an index
@@ -861,6 +865,90 @@ proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
     res.pointersWritten.add rel
   finally:
     releaseLease(store, registryLeaseName, opts.writer)
+
+# ---------------------------------------------------------------------------
+# The hash index's descriptor: one object that every chain's publish changes.
+# ---------------------------------------------------------------------------
+#
+# `idx/hash/meta.json` names the index's base and the layers that publishes added
+# (`client/src/hash_index.addIndexLayer`). A pack builds it from the stored one, minutes
+# before the publish. Written as it is, it would drop a layer that another chain's publish
+# added meanwhile, and search would not find that chain's newest transactions. So a merged
+# publish reads the stored descriptor again, replaces only its own chain's layers in it, and
+# writes it only while nobody changed it since that read (`putIfMatch`).
+#
+# A tree that carries BASE parts (a whole-site release, `--rebuild-hash-index`) replaces the
+# whole index on purpose, and its descriptor is written as it is.
+
+const hashIndexDescriptor* = "idx/hash/meta.json"
+
+func isHashIndexBasePart(k: string): bool =
+  ## `idx/hash/{format}/{prefix}.bin`; a layer's part has one segment more.
+  k.startsWith("idx/hash/") and k.endsWith(".bin") and k.count('/') == 3
+
+proc mergeHashIndexDescriptor*(stored, tree: JsonNode, chain: string): JsonNode =
+  ## `stored`, with the layers of `chain` replaced by those `tree` names, in every format both
+  ## know. The base and the layers of every other chain, or of none, stay as stored.
+  proc withLayers(node, ours: JsonNode): JsonNode =
+    if node{"prefixLen"} != ours{"prefixLen"}:
+      raise newException(PublishError, "the stored " & hashIndexDescriptor &
+        " has another prefixLen than this tree's layers")
+    result = node.copy()
+    var layers = newJArray()
+    let mine = ours{"deltas"}.getElems.filterIt(it{"chain"}.getStr == chain)
+    for d in node{"deltas"}.getElems:
+      if d{"chain"}.getStr != chain or d in mine: layers.add d
+    for d in mine:
+      if d notin layers.getElems: layers.add d
+    if layers.len > 0 or node.hasKey("deltas"): result["deltas"] = layers
+  if stored.kind != JObject or stored{"indexVersion"} != tree{"indexVersion"}:
+    raise newException(PublishError, "the stored " & hashIndexDescriptor &
+      " is of another format than this tree's")
+  result = withLayers(stored, tree)
+  if stored{"versions"} != nil:
+    var versions = newJArray()
+    for v in stored{"versions"}.getElems:
+      let ours = tree{"versions"}.getElems.filterIt(it{"version"} == v{"version"})
+      if ours.len != 1:
+        raise newException(PublishError, "the stored " & hashIndexDescriptor & " names format " &
+          v{"version"}.getStr & ", for which this tree has no layers")
+      versions.add withLayers(v, ours[0])
+    result["versions"] = versions
+
+proc mergeHashIndexUnderCas*(store: ObjectStore, treeDir, chain: string,
+                             res: var PublishResult, tries = 5) =
+  ## Bounded, and never raises: an index that cannot be written must not stop the chain's
+  ## pages. What went wrong is said on stderr and in `hashIndexNotWritten`.
+  var r = initRand(getCurrentProcessId() + int(epochTime() * 1000))
+  var why = ""
+  try:
+    let text = readFile(treeDir / hashIndexDescriptor)
+    let tree = parseJson(text)
+    for attempt in 1 .. tries:
+      let (data, outcome, etag) = store.fetchTagged(hashIndexDescriptor)
+      var written = false
+      case outcome
+      of foUnreadable: why = "the store did not answer for it"
+      of foAbsent: written = store.putIfAbsent(hashIndexDescriptor, text)
+      of foFound:
+        let stored = parseJson(data)
+        let merged = mergeHashIndexDescriptor(stored, tree, chain)
+        if merged == stored:
+          res.hashIndexMerged = true
+          return
+        written = store.putIfMatch(hashIndexDescriptor, pretty(merged), etag)
+      if written:
+        res.hashIndexMerged = true
+        res.hashIndexWritten = true
+        res.pointersWritten.add hashIndexDescriptor
+        return
+      if outcome != foUnreadable:
+        why = "another publish changed it during each of " & $attempt & " tries"
+      if attempt < tries: sleep(100 + r.rand(400))
+  except CatchableError as e: why = e.msg
+  res.hashIndexNotWritten = why
+  stderr.writeLine "hash index: ", hashIndexDescriptor, " NOT WRITTEN (", why, "). The publish ",
+    "goes on; search does not find what it added to '", chain, "' until those pages are rendered again."
 
 # ---------------------------------------------------------------------------
 # The sitemap index (Publishing-And-Caching §2.5, S1): a merged pointer, like the registry.
@@ -2066,6 +2154,11 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
       flush()
       mergeRegistryUnderLease(store, treeDir, regRel, @[chain], opts, result)
       continue
+    if key == hashIndexDescriptor and opts.mergeRegistry and not keys.anyIt(isHashIndexBasePart(it)):
+      # After the parts it names (a lower rank, flushed here), before the pointer.
+      flush()
+      mergeHashIndexUnderCas(store, treeDir, chain, result)
+      continue
 
     let rank = rankOf(cls)
     if rank != batchRank:
@@ -2431,7 +2524,8 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
 const knownGlobalPointers = [
   "registry/",      # merged by ingest.nim within a tree; guarded semantically below
   "src/",           # src/{chain}/{contentHash}/current.json — chain- AND content-scoped
-  "idx/",           # global hash index, built over every chain by buildGlobalHashIndex
+  "idx/",           # global hash index: a release builds it over every chain, a one-chain
+                    # publish merges its layers into the stored descriptor (compare-and-set)
   "assets/", "_a/", # fonts and immutable client assets
   "index.html", "sitemap.xml", "robots.txt", "404.html",
   "sitemap/",       # sitemap parts; the index over them is merged under the lease (S1)

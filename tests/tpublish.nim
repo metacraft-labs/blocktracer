@@ -823,6 +823,152 @@ suite "§2.5 R1/R4 — a one-chain publish MERGES its row into the stored regist
     check store.get(regRel).data == snap
     store.del(leaseKey(registryLeaseName))
 
+# The descriptor of the hash index is one object for every chain. THE STAND-IN: `MeanwhileStore`
+# is the real directory store; between this run's read of the descriptor and its conditional
+# write it lets another publish run to its end, as often as the test says.
+const idxKey = "idx/hash/meta.json"
+
+type MeanwhileStore = ref object of LocalObjectStore
+  meanwhile: proc ()
+  times, casCalls: int
+
+method putIfMatch(s: MeanwhileStore, key, data, etag: string): bool =
+  if key == idxKey:
+    inc s.casCalls
+    if s.times > 0:
+      dec s.times
+      s.meanwhile()
+  procCall putIfMatch(LocalObjectStore(s), key, data, etag)
+
+type DeafStore = ref object of LocalObjectStore
+
+method fetchTagged(s: DeafStore, key: string):
+    tuple[data: string, outcome: FetchOutcome, etag: string] =
+  if key == idxKey: ("", foUnreadable, "")
+  else: procCall fetchTagged(LocalObjectStore(s), key)
+
+proc layer(chain, dir: string): JsonNode =
+  %*{"dir": dir, "chain": chain, "entryCount": 1, "shards": ["03"]}
+
+proc descriptor(layers: varargs[JsonNode]): JsonNode =
+  %*{"indexVersion": "1", "prefixLen": 2, "shardCount": 1, "entryCount": 9, "shards": ["03"],
+     "deltas": @layers}
+
+proc dirsIn(store: ObjectStore): seq[string] =
+  parseJson(store.get(idxKey).data)["deltas"].getElems.mapIt(it["dir"].getStr)
+
+proc treeWith(name: string, d: JsonNode): string =
+  ## A directory that holds only the descriptor: what the merge reads of a tree.
+  result = tmp(name)
+  createDir result / "idx/hash"
+  writeFile(result / idxKey, pretty(d))
+
+suite "two chains publish at once: the hash index keeps the layers of both":
+  # Both packs were built on the same stored descriptor: `old` is a layer of each chain, and
+  # each pack folded its own into a new one.
+  let before = descriptor(layer("aztec", "d-a1"), layer("demo", "d-d1"))
+  let a = treeWith("idx-a", descriptor(layer("demo", "d-d1"), layer("aztec", "d-a2")))
+  let d = treeWith("idx-d", descriptor(layer("aztec", "d-a1"), layer("demo", "d-d2")))
+
+  for (first, firstChain, second, secondChain) in [(a, "aztec", d, "demo"), (d, "demo", a, "aztec")]:
+    test "one after the other, " & firstChain & " first":
+      let store = newLocalObjectStore(tmp("idx-seq-" & firstChain))
+      store.put(idxKey, pretty(before))
+      var r1, r2: PublishResult
+      mergeHashIndexUnderCas(store, first, firstChain, r1)
+      mergeHashIndexUnderCas(store, second, secondChain, r2)
+      check r1.hashIndexWritten and r2.hashIndexWritten
+      check dirsIn(store).sorted == @["d-a2", "d-d2"]
+
+    test "interleaved, " & firstChain & " writes between the other's read and write: the loser's second try":
+      let dir = tmp("idx-int-" & firstChain)
+      let store = MeanwhileStore(root: dir, times: 1)
+      store.put(idxKey, pretty(before))
+      var r1, r2: PublishResult
+      store.meanwhile = proc () = mergeHashIndexUnderCas(newLocalObjectStore(dir), first, firstChain, r1)
+      mergeHashIndexUnderCas(store, second, secondChain, r2)
+      check store.casCalls == 2
+      check r1.hashIndexWritten and r2.hashIndexWritten and r2.hashIndexNotWritten == ""
+      check dirsIn(store).sorted == @["d-a2", "d-d2"]
+
+  test "both find no descriptor: the second one adds its layer to the first one's":
+    let store = newLocalObjectStore(tmp("idx-none"))
+    var r1, r2: PublishResult
+    mergeHashIndexUnderCas(store, treeWith("idx-n1", descriptor(layer("aztec", "d-a2"))), "aztec", r1)
+    mergeHashIndexUnderCas(store, treeWith("idx-n2", descriptor(layer("demo", "d-d2"))), "demo", r2)
+    check dirsIn(store) == @["d-a2", "d-d2"]
+
+  test "always beaten: it stops after its tries, says so, and leaves the stored one alone":
+    let dir = tmp("idx-beaten")
+    let store = MeanwhileStore(root: dir, times: 99)
+    store.put(idxKey, pretty(before))
+    var n = 0
+    store.meanwhile = proc () =
+      inc n
+      newLocalObjectStore(dir).put(idxKey, pretty(descriptor(layer("aztec", "d-x" & $n), layer("demo", "d-d1"))))
+    var r: PublishResult
+    mergeHashIndexUnderCas(store, d, "demo", r, tries = 3)
+    check store.casCalls == 3 and not r.hashIndexWritten and not r.hashIndexMerged
+    check "3 tries" in r.hashIndexNotWritten
+    check dirsIn(store) == @["d-x3", "d-d1"]
+
+  test "a stored one that is damaged, of another format, or not readable is not overwritten":
+    var deeper = before.copy
+    deeper["prefixLen"] = %3
+    var newer = before.copy
+    newer["versions"] = %*[{"version": "2", "prefixLen": 2, "shards": []}]
+    for i, text in ["{", pretty(deeper), pretty(newer)]:
+      let store = newLocalObjectStore(tmp("idx-odd-" & $i))
+      store.put(idxKey, text)
+      var r: PublishResult
+      mergeHashIndexUnderCas(store, d, "demo", r)
+      check r.hashIndexNotWritten.len > 0 and store.get(idxKey).data == text
+    let deaf = DeafStore(root: tmp("idx-deaf"))
+    deaf.put(idxKey, pretty(before))
+    var r: PublishResult
+    mergeHashIndexUnderCas(deaf, d, "demo", r, tries = 2)
+    check "did not answer" in r.hashIndexNotWritten and dirsIn(deaf) == @["d-a1", "d-d1"]
+
+  test "layers that name no chain and the stored base stay, and every format is merged":
+    var stored = descriptor(%*{"dir": "d-old", "entryCount": 1, "shards": ["03"]}, layer("demo", "d-d1"))
+    stored["entryCount"] = %77
+    var tree = descriptor(layer("demo", "d-d2"))
+    for (n, dirs) in [(stored, "d-e1"), (tree, "d-e2")]:
+      n["versions"] = %*[{"version": "2", "prefixLen": 2, "shards": ["04"], "deltas": [layer("demo", dirs)]}]
+    let merged = mergeHashIndexDescriptor(stored, tree, "demo")
+    check merged["entryCount"].getInt == 77
+    check merged["deltas"].getElems.mapIt(it["dir"].getStr) == @["d-old", "d-d2"]
+    check merged["versions"][0]["deltas"].getElems.mapIt(it["dir"].getStr) == @["d-e2"]
+    check mergeHashIndexDescriptor(merged, tree, "demo") == merged
+
+  test "a whole publish merges it, and one whose index cannot be written still switches the chain":
+    let tree = tmp("idx-tree")
+    genGen1(tree, seed)
+    createDir tree / "idx/hash/1/d-d2"
+    writeFile(tree / "idx/hash/1/d-d2/03.bin", "part")
+    writeFile(tree / idxKey, readFile(d / idxKey))
+    for damaged in [false, true]:
+      let store = newLocalObjectStore(tmp("idx-publish-" & $damaged))
+      seedRegistry(store, tree, withDemo = true)
+      store.put(idxKey, (if damaged: "{" else: pretty(descriptor(layer("aztec", "d-a2"), layer("demo", "d-d1")))))
+      let res = publishTree(store, tree, mergedOpts(tree))[0]
+      check res.pointerFlipped and res.hashIndexMerged == not damaged
+      check store.exists("idx/hash/1/d-d2/03.bin")
+      if damaged: check res.hashIndexNotWritten.len > 0 and store.get(idxKey).data == "{"
+      else: check dirsIn(store) == @["d-a2", "d-d2"]
+
+  test "a tree with base parts replaces the descriptor, as a release and a rebuild do":
+    let tree = tmp("idx-base")
+    genGen1(tree, seed)
+    createDir tree / "idx/hash/1"
+    writeFile(tree / "idx/hash/1/03.bin", "base part")
+    writeFile(tree / idxKey, pretty(descriptor()))
+    let store = newLocalObjectStore(tmp("idx-base-store"))
+    seedRegistry(store, tree, withDemo = true)
+    store.put(idxKey, pretty(before))
+    let res = publishTree(store, tree, mergedOpts(tree))[0]
+    check res.pointerFlipped and not res.hashIndexMerged and dirsIn(store).len == 0
+
 suite "§2.5 R2 — adding a chain is a promotion, not a publish":
   let tree = tmp("r2-tree")
   genGen1(tree, seed)

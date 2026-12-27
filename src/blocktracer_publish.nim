@@ -324,6 +324,10 @@ proc main() =
       echo "  pointer flipped         : ", r.pointerFlipped
       if r.registryMerged:
         echo "  registry merged         : ", (if r.registryWritten: "written" else: "unchanged")
+      if r.hashIndexMerged:
+        echo "  hash index merged       : ", (if r.hashIndexWritten: "written" else: "unchanged")
+      if r.hashIndexNotWritten.len > 0:
+        echo "  HASH INDEX NOT WRITTEN  : ", r.hashIndexNotWritten
       echo "  listed prefixes         : ", r.listedPrefixes.len
       if r.pagesRewritten.len + r.pagesGuarded.len > 0:
         echo "  pages rewritten         : ", r.pagesRewritten.len
