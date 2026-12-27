@@ -753,6 +753,9 @@ chain-selftest:
     # earlier one is a matching trace), each container converted and checked or its row left
     # out to be recorded again, stop and continue, and where the new sets may be written.
     node tools/chain/remake-redecided-sets-selftest.mjs
+    # Offline, no node and no runtime: ingest-range's re-decide leaves a row whose container
+    # could not be converted exactly as it was, needs no publisher, and compacts by default (§6.2 ⑥).
+    node tools/chain/redecide-conversion-selftest.mjs
     # Offline: the follower re-checks its block record at finality and replaces a block a
     # reorg replaced, with its rows re-decided (lib/finality.mjs), and bounds each tick so a
     # burst cannot hold off the next poll (lib/follower-tick.mjs).

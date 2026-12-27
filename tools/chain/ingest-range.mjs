@@ -161,7 +161,8 @@ import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
          refuseBodyUnavailable, refuseBodySourceUnreachable,
          chainPublishedNoPublicExecution, positionInBlock } from './lib/refusal.mjs';
 import { BlockBudgets, blockBudgetSpent, parseBlockBudgetS, parseReplayBudgetS, preflightToolchain,
-         replayTransaction, metaDatV7Problem, ContainerConversionFailed } from './lib/replay.mjs';
+         replayTransaction, metaDatV7Problem, ContainerConversionFailed,
+         CONVERTIBLE_COMPACT_THRESHOLD, keepRowAsFound, JUDGEMENT_FIELDS } from './lib/replay.mjs';
 import { startBodyProxy } from './lib/body-proxy.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { headerAnswerProblem, transactionsAnswerProblem } from './lib/block-answer.mjs';
@@ -267,15 +268,18 @@ const metaDatV7 = arg('meta-dat-v7', process.env.CT_META_DAT_V7 ?? '');
 //
 // `ctfs-container.md` §1e's threshold is a CEILING IN RAW BYTES. A container at
 // or below it is written at container version 6 with profile byte 1; one above
-// it is written full, at version 5. ZERO therefore means "never compact", and
-// is the default, so a run that does not pass this writes exactly the
-// containers it wrote before the option existed.
+// it is written full, at version 5. ZERO means "never compact". It is NOT the
+// default: every replay's container is converted to meta.dat 7, and meta-dat-v7
+// refuses a version-5 container, so with 0 no row would ever be traced. The
+// default is the deployed follower's 1 GiB (CONVERTIBLE_COMPACT_THRESHOLD).
 //
 // It is read here and forwarded unconditionally rather than only when set —
 // see `lib/replay.mjs` for why an option exercised only on request is an option
 // whose absence is found by the one run that needs it.
 const compactThreshold = (() => {
-  const raw = arg('compact-threshold', process.env.CT_COMPACT_THRESHOLD ?? '0');
+  // THE DEFAULT IS ONE THE CONVERTER ACCEPTS (lib/replay.mjs CONVERTIBLE_COMPACT_THRESHOLD):
+  // every replay here is converted to meta.dat 7, and only a compact container converts.
+  const raw = arg('compact-threshold', process.env.CT_COMPACT_THRESHOLD ?? String(CONVERTIBLE_COMPACT_THRESHOLD));
   if (!/^[0-9]+$/.test(String(raw))) {
     die(`--compact-threshold must be a non-negative integer of raw bytes, got [${raw}]. ` +
         'It is a CEILING: 0 means never compact, and a value below a container\'s own ' +
@@ -419,7 +423,8 @@ if (registrySeed) {
 // range and a re-decide left pending each keep their own answer) and before anything is
 // fetched, replayed or written: a missing or non-executable publisher is refused now, not
 // after the fetch, the replay and the ingest (lib/publish-bin.mjs).
-{ const why = publishBinRefusal(publishBin, { publishes: !noPublish }); if (why) die(why); }
+// A RE-DECIDE PUBLISHES NOTHING (it writes a set under --out), so it needs no publisher.
+{ const why = publishBinRefusal(publishBin, { publishes: !noPublish && !redecideMode }); if (why) die(why); }
 
 const say = (m) => { if (!jsonOnly) console.error(`ingest-range: ${m}`); };
 const padN = (n) => String(n).padStart(pad, '0');
@@ -970,9 +975,11 @@ async function openReplaySession() {
 
 /** Decide ONE row (any index since L6) in place: ask the store, then replay. Returns `{}`, or
  *  `{ stop }` when the run must end (a throttled node, an unreachable store) — the row is
- *  then left as it was found apart from its cleared judgement fields. */
+ *  then left as it was found apart from its cleared judgement fields — or `{ left }` when the
+ *  container could not be converted: the row is then EXACTLY as it was found. */
 async function decideRow(t, ctx) {
   const { proxy } = ctx;
+  const putBack = keepRowAsFound(t);
   // ── A RE-RUN RE-DECIDES, AND A STALE VERDICT MUST NOT SURVIVE IT ──────
   //
   // This loop is resumable, so a row reaching it may already carry the
@@ -984,10 +991,7 @@ async function decideRow(t, ctx) {
   // not. Every field that is a JUDGEMENT is dropped; every field that is an
   // OBSERVATION about the transaction — hash, block, index, revertCode, fee —
   // is untouched, because those came from the chain and not from us.
-  for (const k of ['refusal', 'refusalReason', 'reason', 'detail',
-                   'storeOutcome', 'storeReason', 'container', 'containerBytes', 'containerSha256', 'sourcesSha256',
-                   'sourceBundles', 'effects', 'recording', 'artifacts',
-                   'skipped', 'roots', 'rootsAnyAgree', 'publicCalls', 'replayNode']) {
+  for (const k of JUDGEMENT_FIELDS) { // lib/replay.mjs
     delete t[k];
   }
 
@@ -1117,14 +1121,19 @@ async function decideRow(t, ctx) {
     if (!(e instanceof ContainerConversionFailed)) throw e;
     return { conversionFailed: e.message };
   });
-  // A CONVERSION THAT FAILED IS NO ROW: the row stays as it was (not attempted) and its files go;
+  // A CONVERSION THAT FAILED IS NO ROW: the row stays EXACTLY as it was found (not attempted,
+  // with its own reason; its judgement was cleared above, so it is put back) and its files go;
   // re-running the range offers it again.
   if (decided.conversionFailed) {
     ctx.attempted--;
     say(`  ${t.txHash}: ${decided.conversionFailed}; left not attempted`);
     rmSync(join(ctx.dir, ctRel), { force: true });
     rmSync(join(ctx.dir, srcRel), { force: true });
-    return {};
+    putBack();
+    // COUNTED, so a row that can never be converted (a container over the threshold is written
+    // at version 5) is seen in the summary and not only as an exit 75 that repeats.
+    ctx.notConverted.push({ txHash: t.txHash, blockNumber: t.blockNumber, why: decided.conversionFailed });
+    return { left: 'container-conversion-failed' };
   }
   const ms = Date.now() - started;
   ctx.blocks.spend(t.blockNumber, ms);
@@ -1176,7 +1185,7 @@ async function replayRange(dir) {
   const { pre, base, basePath, proxy, runtimeCommit } = session;
   const ctx = { proxy, dir, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
                 blocks: new BlockBudgets(blockBudgetS),
-                mismatchedBodies: [] };
+                mismatchedBodies: [], notConverted: [] };
   let stoppedBy = null;
   mkdirSync(join(dir, 'ct'), { recursive: true });
   mkdirSync(join(dir, 'sources'), { recursive: true });
@@ -1201,6 +1210,7 @@ async function replayRange(dir) {
   // WHICH of the run's own limits stopped it. The reason id is the same because
   // the statement is the same; the sentence differs because the operator's next
   // action differs — wait out a ban, or raise a budget.
+  const unconverted = new Set(ctx.notConverted.map((x) => x.txHash));
   if (stoppedBy) {
     for (const t of snap.transactions) {
       if (t.outcome !== 'not-attempted') continue;
@@ -1210,6 +1220,9 @@ async function replayRange(dir) {
       // otherwise overwrite a measured store outage with a sentence claiming the body is
       // served and nobody asked. The reason id is what distinguishes them.
       if (t.refusalReason !== 'not-attempted') continue;
+      // NOR IS A ROW IT REPLAYED WHOSE CONTAINER COULD NOT BE CONVERTED: it was reached, and it
+      // keeps the sentence it was found with (decideRow put it back).
+      if (unconverted.has(t.txHash)) continue;
       Object.assign(t, classifyRefusal({
         condition: stoppedBy === 'body-store-unreachable-this-run'
           ? 'body-source-could-not-be-asked' : stoppedBy,
@@ -1293,6 +1306,7 @@ async function replayRange(dir) {
     // driver, matching `backfill-bodies.mjs`, which exits 1 on `counts.mismatched`.
     bodySourceUnreachable: storeUnreachable,
     mismatchedBodies,
+    notConverted: ctx.notConverted,
     stoppedBy,
     wallMs: Date.now() - t0,
     perTxMs: perTxMs.length
@@ -1562,7 +1576,7 @@ async function runRedecide(nodeInfoAtStart) {
   set.runtimeCommit = runtimeCommit;
   const ctx = { proxy, dir: out, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
                 blocks: new BlockBudgets(blockBudgetS),
-                mismatchedBodies: [] };
+                mismatchedBodies: [], notConverted: [] };
 
   // A POOL BEHIND ONE PROXY. Each worker decides a CLONE and swaps it in when finished, so
   // a checkpoint taken while a replay is in flight saves that row as the placeholder it
@@ -1603,6 +1617,9 @@ async function runRedecide(nodeInfoAtStart) {
       const work = structuredClone(set.transactions[i]);
       const r = await decideRow(work, ctx);
       if (r.stop) { stoppedBy = r.stop; break; }
+      // NOT DECIDED: the set keeps its row as it was (still open, so the set is not sealed and a
+      // re-run offers it again); the work copy is dropped.
+      if (r.left) continue;
       // Every body on this path is the proxy's, and the proxy answers `getTxByHash` from
       // the TxFileStore; the earlier source is kept under `redecided.from`.
       work.bodySource = 'store';
@@ -1628,6 +1645,7 @@ async function runRedecide(nodeInfoAtStart) {
     runtimeCommit, mismatchedBodies: ctx.mismatchedBodies,
     outcomes: outcomeCounts(set.transactions),
     refusals: refusalCounts(set.transactions).byReason,
+    notConverted: ctx.notConverted,
     perTxMs: (() => { const ms = [...ctx.perTxMs].sort((a, b) => a - b);
       return ms.length ? { min: ms[0], median: ms[Math.floor(ms.length / 2)],
         max: ms[ms.length - 1] } : null; })(),

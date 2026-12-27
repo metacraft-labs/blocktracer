@@ -1245,6 +1245,34 @@ export function metaDatV7Problem(path) {
   return null;
 }
 
+/** THE `--compact-threshold` A REPLAY USES WHEN NONE IS GIVEN, in raw bytes: a CEILING under
+ *  which the container is written compact (version 6). `meta-dat-v7` converts only a compact
+ *  container, and every traced row is converted, so a threshold of 0 ("never compact") makes
+ *  every replay's container unconvertible and no row is ever traced. 1 GiB is the value the
+ *  deployed follower is given (infra services/blocktracer-ingest `compactThreshold`), measured
+ *  there on a live testnet replay of 31,950 steps: compact at 6,590,206 B, converted, opened. */
+export const CONVERTIBLE_COMPACT_THRESHOLD = 1073741824;
+
+/** THE FIELDS OF A ROW THAT ARE A JUDGEMENT (ours), which a re-run clears before it decides the
+ *  row again; every other field is an observation from the chain and is never touched. */
+export const JUDGEMENT_FIELDS = Object.freeze(['refusal', 'refusalReason', 'reason', 'detail',
+  'storeOutcome', 'storeReason', 'container', 'containerBytes', 'containerSha256', 'sourcesSha256',
+  'sourceBundles', 'effects', 'recording', 'artifacts',
+  'skipped', 'roots', 'rootsAnyAgree', 'publicCalls', 'replayNode']);
+
+/** Keep `t` as it is now; the returned function puts it back exactly, every key as it was and
+ *  no other. A replay whose container could not be converted DECIDED NOTHING, so the row it
+ *  started from (its outcome and its reason) is what stays: not a row with its judgement
+ *  cleared and no reason, which `assertRefusalsAreClosed` refuses as an unexplained absence. */
+export function keepRowAsFound(t) {
+  const asFound = structuredClone(t);
+  return () => {
+    for (const k of Object.keys(t)) delete t[k];
+    Object.assign(t, structuredClone(asFound));
+    return t;
+  };
+}
+
 /** A conversion that did not happen: the replay is NOT a traced row. Its caller writes no row
  *  and drops the container, and the transaction is offered again, like any replay that ended
  *  without one (`event: 'container-conversion-failed'`). */

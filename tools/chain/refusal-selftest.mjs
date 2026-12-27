@@ -1776,6 +1776,9 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // THE ONE-TIME REMAKE OF A CHAIN'S RE-DECIDED SETS, offline (stand-in converters), so its
     // EXPECTED is its total. Chain-Data-Ingestion §6.2 ⑥.
     ['remake-redecided-sets-selftest.mjs', /^const EXPECTED = (\d+);/m],
+    // THE RE-DECIDE WHEN A CONVERSION IS REFUSED, offline (no node, no runtime), so its EXPECTED
+    // is its total. Chain-Data-Ingestion §6.2 ⑥.
+    ['redecide-conversion-selftest.mjs', /^const EXPECTED = (\d+);/m],
     // THE FOLLOWER'S FINALITY RE-CHECK, offline (the node is a function). Its EXPECTED is
     // its total, the source mutant included. Issue 2026-12-16 (orphaned reorged blocks).
     ['follower-finality-selftest.mjs', /^const EXPECTED = (\d+);/m],
