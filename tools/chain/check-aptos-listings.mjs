@@ -77,7 +77,10 @@ export function checkListings(root, modules, disassemble) {
   for (const row of snap.transactions ?? []) {
     // A row that names no file has the ingest read this one.
     const file = row.sourceBundles || `sources/${row.txHash}.json`;
-    if (!existsSync(join(root, file))) continue;
+    if (!existsSync(join(root, file))) {
+      if (row.sourceBundles) problems.push(`${file}: transaction ${row.txHash} names it, and the tree does not hold it`);
+      continue;
+    }
     const doc = JSON.parse(readFileSync(join(root, file), 'utf8'));
     for (const b of doc.bundles ?? []) {
       if (b.shape !== 'disassembly') continue;

@@ -1998,6 +1998,16 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
          const r = checkListings(d, chainMods, () => 'another text');
          return r.listings === 1 && r.problems.some((x) => /not what the disassembler makes/.test(x));
        })());
+    ck('a row that names a source file the tree does not hold is refused, not passed over',
+       (() => {
+         const d = join(dir, 'missing-source-file');
+         cpSync(tree, d, { recursive: true });
+         const s = JSON.parse(readFileSync(join(d, 'snapshot.json'), 'utf8'));
+         s.transactions.push({ txHash: '0xnone', sourceBundles: 'sources/none.json' });
+         writeFileSync(join(d, 'snapshot.json'), JSON.stringify(s));
+         const r = checkListings(d, chainMods, made);
+         return r.listings === 1 && r.problems.length === 1 && /does not hold it/.test(r.problems[0]);
+       })());
     ck('a listing for bytes the chain never answered with is refused, and so is a tree with no listing to compare',
        checkListings(tree, new Map(), made).problems.some((x) => /hold no module of that code hash/.test(x))
        && checkListings(pristineTree(), chainMods, made).problems.some((x) => /nothing was compared/.test(x)));
@@ -2250,8 +2260,8 @@ let realFailed = 0;
 
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 259) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 259 — a case was added, removed or skipped.`);
+if (asserted !== 260) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 260 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);
