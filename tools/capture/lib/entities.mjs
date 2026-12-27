@@ -12,6 +12,7 @@
 
 import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { ownTraceVersions } from "../../lib/trace-versions.mjs";
 
 function readJson(path) {
   return JSON.parse(readFileSync(path, "utf8"));
@@ -155,7 +156,15 @@ export function buildEntityIndex(distDir) {
     const tsv = current.traceSelectionVersion ?? "1";
     // The two sharded object trees this loop reads, indexed once by the
     // identifier the producer NAMED each file with. See `indexShardedDir`.
-    const overlayByTx = indexShardedDir(join(distDir, "d", chain, "ts", tsv));
+    const recordsAt = (version) => indexShardedDir(join(distDir, "d", chain, "ts", version));
+    const overlayByTx = recordsAt(tsv);
+    const own = ownTraceVersions(chain, current, (rel) =>
+      (existsSync(join(distDir, rel)) ? readJson(join(distDir, rel)) : null));
+    for (const [tx, version] of own) {
+      const at = recordsAt(version).get(tx);
+      if (at === undefined) throw new Error(`${chain}: ${tx} names a trace record that is not published`);
+      overlayByTx.set(tx, at);
+    }
     const factsByTx = indexShardedDir(join(distDir, "d", chain, "tx"));
     for (const t of txs) {
       const overlayPath = overlayByTx.get(t.hash);

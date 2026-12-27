@@ -23,7 +23,7 @@
 import std/[json, sequtils, strutils, tables]
 import ../contract/sha256
 import std/sha1
-import ../contract/[shards, identifier_encoding]
+import ../contract/[shards, identifier_encoding, trace_record]
 
 const sourceDisplayJson = staticRead("../../../tools/chain/source-display.json")
 
@@ -1033,6 +1033,44 @@ proc servedSourceWithheld*(read: PublishedRead, chain, txHash: string, height: i
       if st != nil: return sourceWithheldMember(st)
     return SourceWithheldUnstated
   sourceWithheldMember(node(txStatePath(chain, gen, txHash, enc)))
+
+proc ownTraceVersions*(read: PublishedRead, chain: string): tuple[versionOf: Table[string, string], error: string] =
+  ## The transactions whose trace record has a version of its own in the generation the
+  ## chain's `d/<chain>/current.json` serves, by state key (`txStateKey`), and why they
+  ## cannot be known. A chain that serves nothing has none.
+  let cur = read("d/" & chain & "/current.json")
+  let gen = (if cur.node != nil and cur.node.kind == JObject: cur.node{"generation"}.getStr else: "")
+  if gen.len == 0: return
+  let root = read("d/" & chain & "/g/" & gen & "/root.json").node
+  let listed = (if root != nil and root.kind == JObject: root{"maps"}{"txstate"} else: nil)
+  if listed == nil or listed.kind != JArray: return
+  for p in listed:
+    let rel = p.getStr
+    let node = read(rel).node
+    if node == nil or node.kind != JObject:
+      result.error = "the state entries at " & rel & " cannot be read"
+      return
+    if txStateShardEpoch(rel) < 0:
+      let v = node{"traceVersion"}.getStr
+      if v.len > 0: result.versionOf[rel.rsplit('/', maxsplit = 1)[^1][0 ..< ^".json".len]] = v
+    elif node{"states"} != nil and node{"states"}.kind == JObject:
+      for key, st in node["states"]:
+        let v = (if st.kind == JObject: st{"traceVersion"}.getStr else: "")
+        if v.len > 0: result.versionOf[key] = v
+
+proc servedReplayRecord*(read: PublishedRead, own: tuple[versionOf: Table[string, string], error: string],
+                         chain, txHash: string,
+                         enc: ChainIdentifierEncoding): tuple[rel: string, node: JsonNode, error: string] =
+  ## The record that adds to the transaction's facts (`contract/trace_record`) in the
+  ## generation `own` was read from: `node` is nil where the facts are the whole of it.
+  if own.error.len > 0: return ("", nil, own.error)
+  let version = own.versionOf.getOrDefault(txStateKey(enc, txHash))
+  if version.len == 0: return
+  result.rel = traceSelectionPath(chain, version, txHash, enc)
+  let r = read(result.rel)
+  if r.node == nil or r.node.kind != JObject:
+    result.error = "its trace record " & result.rel & " cannot be read"
+  elif addsReplay(r.node): result.node = r.node
 
 proc admissionOf*(chain, codeHash: string, judged, syntheticGeneration: bool,
                   read: PublishedRead): Admission =

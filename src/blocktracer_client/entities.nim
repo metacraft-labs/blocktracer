@@ -376,12 +376,24 @@ proc transaction*(store: ObjectStore, session: ChainSession,
     v.sourceWithheld = sourceWithheldMember(if v.hasState: st.node else: nil)
 
   let ov = store.getJson(
-    traceSelectionPath(session.chain, session.traceSelectionVersion, txHash,
-                       session.identifierEncoding))
+    traceSelectionPath(session.chain,
+                       traceVersionOf((if v.hasState: st.node else: nil),
+                                      session.traceSelectionVersion),
+                       txHash, session.identifierEncoding))
+  # A state entry that names a version of its own promises a record there: another one is
+  # never tried, and none at all is an error, not a transaction without a trace.
+  if (not ov.found or ov.error.len > 0) and v.hasState and st.node{"traceVersion"} != nil:
+    return TransactionResult(outcome: roMalformed,
+      reason: "the state of " & txHash & " names a trace record that cannot be read")
   if ov.found and ov.error.len == 0:
     try:
       v.selection = decodeTraceSelection(ov.node)
       v.hasSelection = true
+      # What the replay established, where the record says it (`contract/trace_record`).
+      if addsReplay(ov.node):
+        let own = decodeTransactionFacts(withReplay(f.node, ov.node))
+        v.facts.native = own.native
+        v.facts.codeEdges = own.codeEdges
     except ContractDecodeError as e:
       return TransactionResult(outcome: roMalformed, reason: e.msg)
 

@@ -77,8 +77,10 @@
 import std/strutils
 import ../blocktracer/contract/shards
 import ../blocktracer/contract/version
+import ../blocktracer/contract/trace_record
 
 export shardKeyFor, traceShards, ShardWidth
+export traceVersionOf, withReplay, addsReplay
 export blockPath, txFactsPath, txStatePath, traceSelectionPath,
        addressIndexPath, addressSegmentPath, addressSegmentName
 export EpochBlocks, epochOf, heightShardPath, blockIndexShardPath, txStateShardPath,

@@ -19,7 +19,7 @@
 ## (Trace-Artifacts.md §8) — and it recomputes container hashes only structurally.
 
 import std/[json, os, strutils, sets, tables]
-import ./contract/[model, version, ids, searchidx, entrypage, chain_profile]
+import ./contract/[model, version, ids, searchidx, entrypage, chain_profile, trace_record]
 import ./publish/encoding
 import ./chain/refusal_reasons
 import ./chain/contract_rules
@@ -1084,6 +1084,7 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
   # amended 2026-12-02), found by the height the facts state; otherwise the
   # per-transaction object every older generation publishes.
   let fh = (if f != nil: f{"order"}{"height"} else: nil)
+  var stateEntry: JsonNode
   if txShards.len > 0 and fh != nil and fh.kind == JInt:
     # The block that lists it says where it is; its facts can state the height a
     # reorganisation took it from. One state, in that epoch's shard and in no other:
@@ -1101,6 +1102,7 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
       if st == nil:
         v.err(ctx, "the epoch's txstate shard has no state for " & txHash)
       else:
+        stateEntry = st
         discard v.need(st, ctx, "canonical")
         discard v.need(st, ctx, "finality")
         # Optional: a generation published before it states none.
@@ -1115,24 +1117,33 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
     let strel = "d" / chain / "g" / gen / "txstate" / sh / txHash & ".json"
     let st = v.loadJson(strel)
     if st != nil:
+      stateEntry = st
       discard v.need(st, strel, "canonical")
       discard v.need(st, strel, "finality")
       v.readSourceWithheld(chain, strel, st)
+  # --- TraceSelection overlay (§2.3a/§2.3b) ---
+  let version = traceVersionOf(stateEntry, tsv)
+  let orel = "d" / chain / "ts" / version / sh / txHash & ".json"
+  let ov = v.loadJson(orel)
+  # A version of its own is the name of the record's bytes, so the two cannot disagree.
+  if ov != nil and version != tsv and version != ownVersionOf(readFile(v.root / orel)):
+    v.err(orel, "the record's version is not the name of its content")
+  if version == tsv and addsReplay(ov):
+    v.err(orel, "the record adds to the transaction's facts, and its state names no version for it")
+  # The facts as a reader takes them: with what the record says of the replay.
+  let served = withReplay(f, ov)
   # THE CLASS EACH EXECUTED ADDRESS RAN, from the transaction's code edges, for the
   # frame and position checks the overlay walk below reaches. The display decision
   # itself is read from the `/src` pointers (`classWhyNot`), never from this object.
   v.currentClassOf = initTable[string, string]()
   v.currentCodeHashes = @[]
-  let edges = (if f != nil: f{"codeEdges"} else: nil)
+  let edges = (if served != nil: served{"codeEdges"} else: nil)
   if edges != nil and edges.kind == JArray:
     for e in edges:
       let ad = e{"address"}.getStr.toLowerAscii
       let cls = e{"codeHash"}.getStr
       if ad.len > 0 and cls.len > 0: v.currentClassOf[ad] = cls
       if cls.len > 0 and cls notin v.currentCodeHashes: v.currentCodeHashes.add cls
-  # --- TraceSelection overlay (§2.3a/§2.3b) ---
-  let orel = "d" / chain / "ts" / tsv / sh / txHash & ".json"
-  let ov = v.loadJson(orel)
   if ov != nil:
     if "executions" in ov:
       for t in ov["executions"]:

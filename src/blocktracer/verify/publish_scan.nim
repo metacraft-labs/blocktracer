@@ -40,7 +40,7 @@ import std/[algorithm, json, os, sequtils, sets, strutils, tables]
 import results
 
 import ../chain/[source_display, display_decision]
-import ../contract/[identifier_encoding, sha256, shards]
+import ../contract/[identifier_encoding, sha256, shards, trace_record]
 import ../publish/[objectstore, publisher]
 import ./[container_scan, private_paths, served_facts_rules, served_trace_rules, upstream_paths]
 
@@ -161,6 +161,13 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
     if reg != nil and reg.kind == JObject and reg{"chains"} != nil and
        reg{"chains"}.kind == JObject: reg{"chains"}{chain} else: nil
   template fail(crel, what: string) = result.add crel & ": " & what
+  var ownVersions = initTable[string, tuple[versionOf: Table[string, string], error: string]]()
+  proc asServed(facts: JsonNode, chain, tx: string,
+                enc: ChainIdentifierEncoding): tuple[facts: JsonNode, error: string] =
+    ## The facts as a reader takes them: with what the transaction's record adds.
+    if chain notin ownVersions: ownVersions[chain] = ownTraceVersions(read, chain)
+    let r = servedReplayRecord(read, ownVersions[chain], chain, tx, enc)
+    (withReplay(facts, r.node), r.error)
   proc decisionWithholds(chain, cls: string, judged, synthetic: bool): string =
     ## As the served-tree check's `decisionAllowsExcuse`: why the current decision
     ## forbids excusing a listed path of class `cls`, or "".
@@ -200,10 +207,14 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
       fail(crel, "its transaction cannot be keyed (" & e.msg & "), so its classes " &
         "cannot be judged")
       continue
-    let facts = v.jsonAt(factsRel)
-    if facts == nil or facts.kind != JObject:
+    let factsNode = v.jsonAt(factsRel)
+    if factsNode == nil or factsNode.kind != JObject:
       fail(crel, "its transaction object " & factsRel & " cannot be read, so its " &
         "classes cannot be judged")
+      continue
+    let (facts, factsWhy) = asServed(factsNode, chain, tx, enc)
+    if factsWhy.len > 0:
+      fail(crel, factsWhy & ", so its classes cannot be judged")
       continue
     # The container, decoded in full.
     let (found, stored, why) = v.fetchRel(crel)
@@ -356,11 +367,17 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
         finding(d / "manifest.json", "[trace] its transaction cannot be keyed (" & e.msg &
           "), so what its trace directory serves cannot be judged")
       continue
-    let facts = v.jsonAt(factsRel)
-    if facts == nil or facts.kind != JObject:
+    let factsNode = v.jsonAt(factsRel)
+    if factsNode == nil or factsNode.kind != JObject:
       if bySide:
         finding(d / "manifest.json", "[trace] its transaction object " & factsRel &
           " cannot be read, so what its trace directory serves cannot be judged")
+      continue
+    let (facts, factsWhy) = asServed(factsNode, chain, tx, enc)
+    if factsWhy.len > 0:
+      if bySide:
+        finding(d / "manifest.json", "[trace] " & factsWhy &
+          ", so what its trace directory serves cannot be judged")
       continue
     if chainJudgedBySourceDisplay(treeDir, chain):
       let withheld = servedSourceWithheld(read, chain, tx, facts{"order"}{"height"}.getInt(-1), enc)
@@ -410,15 +427,28 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
     decisionWithholds(chain, cls, chainJudgedBySourceDisplay(treeDir, chain), syntheticChain(chain))
   var excused = 0
   for k in servedKeys:
-    if not isTxFactsKey(k): continue
-    for x in served_facts_rules.txFactsLayoutFindings(k, keyOf):
-      finding(x.obj, "[tx-facts] " & x.what)
-    let f = v.jsonAt(k)
+    # …and so does every trace record that adds to them (`contract/trace_record`).
+    let isRecord = isTraceRecordKey(k)
+    if not isRecord and not isTxFactsKey(k): continue
+    if not isRecord:
+      for x in served_facts_rules.txFactsLayoutFindings(k, keyOf):
+        finding(x.obj, "[tx-facts] " & x.what)
+    var f = v.jsonAt(k)
     if f == nil or f.kind != JObject:
-      finding(k, "[tx-facts] does not parse as a JSON object, so what it serves cannot be judged")
+      finding(k, (if isRecord: "[trace-record]" else: "[tx-facts]") &
+        " does not parse as a JSON object, so what it serves cannot be judged")
       continue
     let chain = k.split('/')[1]
     let tx = k.extractFilename.changeFileExt("")
+    if isRecord:
+      if not addsReplay(f): continue
+      let key = keyOf(chain, tx)
+      let facts = (if key.ok: v.jsonAt(key.factsPath) else: nil)
+      if facts == nil or facts.kind != JObject:
+        finding(k, "[trace-record] adds to transaction facts that cannot be read, so what it " &
+          "serves cannot be judged")
+        continue
+      f = withReplay(facts, f)
     var withheld = ""
     let row = rowOf(chain)
     if row != nil and chainJudgedBySourceDisplay(treeDir, chain):

@@ -1726,6 +1726,45 @@ arms: ['a listed path outside sources'] }, F_ARMS);
 await mutantLoses({ name: 'the current decision not consulted for the facts', edits: [[HS, '    if a.admitted: return ""', '    if true: return ""']],
   arms: ['a listed path in the pinned class\'s sources while the decision withholds it'] }, F_ARMS);
 
+// ── What a trace record adds to the facts is judged as the facts are ───────────
+// Static-Site-Architecture §2.3b: a transaction published before it was replayed keeps its
+// facts, and its trace record carries the replay's figures and the contracts it ran. The
+// arms are the trees above with the replay moved there.
+console.log('the replay a trace record adds to the facts is judged as if the facts carried it');
+const RECORD = `d/${CHAIN}/ts/c-${hex('record', 32)}/${TX.slice(2, 6)}/${TX}.json`;
+const inRecord = (build, facts, { recordThere = true } = {}) => (t) => {
+  build(t);
+  put(t.live, UP_FACTS, { chain: CHAIN, codeEdges: [] });
+  if (recordThere) {
+    put(t.live, RECORD, { chain: CHAIN, tx: TX, trace: { availability: 'ready' }, replay: facts.native.replay, codeEdges: facts.codeEdges });
+  }
+  const gen = JSON.parse(readFileSync(join(t.live, `d/${CHAIN}/current.json`), 'utf8')).generation;
+  const state = `d/${CHAIN}/g/${gen}/txstate/${TX.slice(2, 6)}/${TX}.json`;
+  const root = JSON.parse(readFileSync(join(t.live, `d/${CHAIN}/g/${gen}/root.json`), 'utf8'));
+  root.maps.txstate = [state];
+  for (const dir of [t.live, t.origin]) {
+    put(dir, `d/${CHAIN}/g/${gen}/root.json`, root);
+    put(dir, state, { ...JSON.parse(readFileSync(join(t.live, state), 'utf8')), traceVersion: RECORD.split('/')[3] });
+  }
+};
+const R_ARMS = [
+  { name: 'a host path in the replay a record adds', build: inRecord(upServed(), upFacts({ note: HOST_PATHS['home-linux'] })),
+    needle: `[private-path] ${RECORD}: native.replay.note holds a private-path-shaped text (pattern home-linux)` },
+  { name: 'a withheld execution stated by a record alone', build: inRecord(wServed(), wFacts({ sourceWithheld: undefined })),
+    needle: 'bindingRefusal is set and native.replay.sourceWithheld is not' },
+  { name: 'a state that names a record nobody holds', build: inRecord(upServed(), upFacts(), { recordThere: false }),
+    needle: `its trace record ${RECORD} cannot be read, so its classes cannot be judged` },
+];
+await arms(R_ARMS);
+{
+  const r = await run(scenario(inRecord(upServed(), upFacts())));
+  if (r.code !== 0) console.log(r.text);
+  ok(r.code === 0 && excusedOf(r) > 0, 'CONTROL: the shown class known from the record alone: its listed paths PASS');
+}
+await mutantLoses({ name: 'the record not read', edits: [['src/blocktracer/contract/trace_record.nim',
+  '  if facts == nil or facts.kind != JObject or not addsReplay(record): return facts\n', '  if true: return facts\n']],
+arms: R_ARMS.slice(0, 2).map((a) => a.name) }, R_ARMS);
+
 // ── No upstream path excuses a transaction the served generation withholds ─────
 // Source-Resolution §4.4: a transaction whose txstate withholds its source (or, on a
 // judged chain, states nothing) shows nothing from debug data, so neither excuse, the
@@ -2354,6 +2393,20 @@ console.log('the publisher scans the containers it serves in process, with no ve
       ok(r.status === 0 && servedGen(t.live) === '2',
         `MUTANT (${name}): ${ruleArms[i][0]} is published (the arm goes red)`, r.stderr);
     });
+    // …and what a trace record adds to the facts, which are not published again.
+    const recordAt = `d/${CHAIN}/ts/c-${hex('late', 32)}/${TX.slice(2, 6)}/${TX}.json`;
+    const plantRecord = (t) => put(t.site, recordAt, { chain: CHAIN, tx: TX, trace: { availability: 'absent', reason: 'fixture' },
+      replay: { note: '/home/example-user/project/x.nr' } });
+    const late = planted(plantRecord);
+    const refused = bare(late);
+    ok(refused.status !== 0 && refused.stderr.includes(`${recordAt}: [private-path] native.replay.note holds a private-path-shaped text`)
+       && servedGen(late.live) === '1', 'a host path in the replay a trace record adds: the publisher\'s own scan refuses it', refused.stderr);
+    const skips = mutantPublisher('trace records not judged by the publisher', 'src/blocktracer/verify/publish_scan.nim',
+      '    if not isRecord and not isTxFactsKey(k): continue\n', '    if not isTxFactsKey(k): continue\n');
+    const lateMutant = planted(plantRecord);
+    const let_ = bare(lateMutant, skips);
+    ok(let_.status === 0 && servedGen(lateMutant.live) === '2',
+      'MUTANT (trace records not judged by the publisher): it is published (the arm goes red)', let_.stderr);
   }
 
   // ── THE SAME SCAN OVER A WHOLE BUILT SITE (blocktracer-scan-site) ────────────────
@@ -2642,6 +2695,9 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // arms, and the mutant's: its target found once, its three arms red, its sources
   // unchanged.
   + 3 + 5
+  // What a trace record adds to the facts: three arms, the control, and the mutant's: its
+  // target found once, its two arms red, its sources unchanged.
+  + 4 + 4
   // The publish behind this check's verdict, and another checker's verdict refused.
   + 9
   // Every caller publishes through the scan (scanned-publish.mjs, the follower).
@@ -2665,8 +2721,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // refused run, its control and the mutant.
   + 3 + 3
   // The publisher's own trace-manifest, facts-layout and facts private-path rules: three
-  // arms, and a mutant each.
-  + 3 + 3
+  // arms, and a mutant each; and the same for what a trace record adds.
+  + 3 + 3 + 2
   // blocktracer-scan-site: its control, three refusals, and its mutant.
   + 5
   // The fixture writer's determinism, and its mutant.

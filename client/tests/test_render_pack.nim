@@ -20,6 +20,9 @@ import std/[unittest, os, osproc, json, tables, strutils, sets, algorithm, sequt
 import ../../src/blocktracer/contract/hashshard
 import ../../src/blocktracer/contract/ids
 import ../../src/blocktracer/contract/entrypage
+import ../../src/blocktracer/contract/trace_record
+import ../../src/blocktracer/validator
+import ../../src/blocktracer_client
 import ../src/ssr
 import ../src/reader
 import ../src/viewutil
@@ -322,25 +325,38 @@ suite "a row decided again in the same block":
   proc records(tree, version: string): Table[string, string] =
     for f in walkDirRec(tree / "d" / Chain / "ts" / version, relative = true):
       result[f] = readFile(tree / "d" / Chain / "ts" / version / f)
+  proc ownVersions(tree: string): Table[string, string] =      # transaction -> the version its state names
+    let root = parseJson(readFile(tree / "d" / Chain / "g" / pointer(tree, Chain)["generation"].getStr / "root.json"))
+    for p in root["maps"]["txstate"]:
+      for key, st in parseJson(readFile(tree / p.getStr))["states"]:
+        if st{"traceVersion"} != nil: result[key] = st["traceVersion"].getStr
   let first = records(work / "A", "1")
-  let version = pointer(dir / "R", Chain)["traceSelectionVersion"].getStr
+  let own = ownVersions(dir / "R")
   let page = "/" & Chain & "/tx/" & tx
   let blockPage = "/" & Chain & "/block/" & blockRefsOf(work / "A", Chain)[At].toLowerAscii
   let listPage = txsFromUrl(Chain, gridTop(At, BlockPageSize))
 
-  test "two changed records move the layer on once, and the version before stays as it was":
+  test "two changed records get a version of their own each, and the layer stays as it was":
     check tx.len > 0
-    check version.startsWith("2-") and version.len == 14
-    check parseJson(readFile(dir / "R" / "d" / Chain / "g" / "gR" / "root.json"))[
-      "traceSelectionVersion"].getStr == version
-    check toSeq(walkDir(dir / "R" / "d" / Chain / "ts")).len == 2
+    check own.len == 2 and tx in own
+    check pointer(dir / "R", Chain)["traceSelectionVersion"].getStr == "1"
     check records(dir / "R", "1") == first
-    let now = records(dir / "R", version)
-    check now.len == first.len
-    var changed = 0
-    for f, bytes in first:
-      if now.getOrDefault(f) != bytes: inc changed
-    check changed == 2
+    for key, version in own:
+      let now = records(dir / "R", version)
+      check now.len == 1
+      for f, bytes in now:
+        check f.splitFile.name == key
+        check version == ownVersionOf(bytes) and version.len == 34
+        check bytes != first[f] and "this sentence is new" in bytes
+    let found = validateTree(dir / "R")
+    if found.len > 0: checkpoint found.join("\n")
+    check found.len == 0
+
+  test "CONTROL: the validator refuses a record whose version is not the name of its bytes":
+    let bad = dir / "bad"
+    copyDir(dir / "R", bad)
+    for f in walkDirRec(bad / "d" / Chain / "ts" / own[tx]): writeFile(f, readFile(f) & "\n")
+    check validateTree(bad).anyIt("not the name of its content" in it)
 
   test "nothing moves on when no published record changes, also with new transactions":
     discard ingestSnapshot(IngestConfig(outDir: dir / "N", snapshotDir: work / "sB",
@@ -348,15 +364,14 @@ suite "a row decided again in the same block":
     check pointer(dir / "N", Chain)["traceSelectionVersion"].getStr == "1"
     discard ingestSnapshot(IngestConfig(outDir: dir / "S", snapshotDir: dir / "sR",
       generation: "gS", baseDir: dir / "R"))
-    check pointer(dir / "S", Chain)["traceSelectionVersion"].getStr == version
+    check pointer(dir / "S", Chain)["traceSelectionVersion"].getStr == "1"
     check not dirExists(dir / "S" / "d" / Chain / "ts")
-
-  test "the next version is numbered on, and other records give another name":
-    let a = nextTraceSelection("1", [(tx: "0x1", bytes: "a")])
-    check a != nextTraceSelection("1", [(tx: "0x1", bytes: "b")])
-    check a == nextTraceSelection("1", [(tx: "0x1", bytes: "a")])
-    check nextTraceSelection(a, [(tx: "0x1", bytes: "a")]).startsWith("3-")
-    expect ValueError: discard nextTraceSelection("x", [(tx: "0x1", bytes: "a")])
+    let after = dir / "S-served"
+    copyDir(dir / "R", after)
+    for f in walkDirRec(dir / "S", relative = true):
+      createDir((after / f).parentDir)
+      copyFile(dir / "S" / f, after / f)
+    check ownVersions(after) == own          # the two keep theirs
 
   test "its pages are written again, and every page that changed is in the pack":
     let g = gate(work / "A", dir / "R", Chain, "gA")
@@ -372,7 +387,7 @@ suite "a row decided again in the same block":
       checkpoint p
       check p in missing
 
-  test "a listed transaction that lost its row before the layer moved on: its pages are written again":
+  test "a listed transaction that lost its row before another one's record changed":
     # W has no row for it, and keeps its record; the next publish changes another one.
     const Gone = 79_863
     let base = dir / "W"
@@ -404,23 +419,147 @@ suite "a row decided again in the same block":
       drop(d)
       for t in d["transactions"]:
         if t["blockNumber"].getInt == Also: t["reason"] = %"Decided again: this sentence is new.")
-    check pointer(base, Chain)["traceSelectionVersion"].getStr.startsWith("2-")
+    check pointer(base, Chain)["traceSelectionVersion"].getStr == "1" and ownVersions(base).len == 1
     let g = gate(before, base, Chain, "gW")
     if g.missing.len > 0: checkpoint "missing: " & g.missing.join(", ")
     check g.missing.len == 0
-    let aff = routesAffectedBy(newDataRoot(base), RenderDelta(chain: Chain,
-      prevHead: 79_879, prevFinalized: 79_849, prevGeneration: "gW"))
-    check lost.len > 0
-    check ("/" & Chain & "/tx/" & lost) in aff
+    check lost.len > 0 and lost notin ownVersions(base)
 
-  test "a new version that lacks a record is refused":
+  test "a state that names a record which is not there is refused":
     let cut = dir / "cut"
     copyDir(dir / "R", cut)
-    for f in walkDirRec(cut / "d" / Chain / "ts" / version):
-      if f.splitFile.name == tx: removeFile f
+    for f in walkDirRec(cut / "d" / Chain / "ts" / own[tx]): removeFile f
     expect DataPlaneError:
       discard routesAffectedBy(newDataRoot(cut), RenderDelta(chain: Chain,
         prevHead: 79_879, prevFinalized: 79_849, prevGeneration: "gA"))
+
+suite "a trace that arrives after its transaction was published":
+  # Two transactions of one published state, neither with a trace: one was recorded and its
+  # container was on its way, the other was never attempted. The next publish has both.
+  const Chain = "aztec-testnet-frames"
+  const Late = 69_347
+  const Again = 69_357
+  let dir = work / "arrives"
+  # An address page is made for an address that a row names, and no capture of this chain names
+  # one. So each of the two names the contract it called.
+  const LateAt = "0x2a9a1d0e8f1974267536abefa565e7a7351f92ddbe95ec13c57c79b70664f7c8"
+  const AgainAt = "0x28406d385702001e13128d90fcc3251bb55359c8e2238dd8db37e7e6af4e060f"
+  let capture = dir / "capture"
+  createDir dir
+  copyDir(repo / "client" / "fixtures" / "chain" / Chain, capture)
+  block:
+    var d = parseJson(readFile(capture / "snapshot.json"))
+    for t in d["transactions"]:
+      let at = t["blockNumber"].getInt
+      if at in [Late, Again]:
+        t["roles"] = %*[{"role": "initiator", "address": (if at == Late: LateAt else: AgainAt)}]
+    writeFile(capture / "snapshot.json", pretty(d, 1))
+  copyDir(capture, dir / "s1")
+  var late, again: string
+  block:
+    let f = dir / "s1" / "snapshot.json"
+    var d = parseJson(readFile(f))
+    for i in 0 ..< d["transactions"].len:
+      let t = d["transactions"][i]
+      if t["blockNumber"].getInt == Late:
+        late = t["txHash"].getStr
+        for k in ["container", "containerBytes", "containerSha256", "sourcesSha256", "sourceBundles"]:
+          if t.hasKey(k): t.delete k
+        t["outcome"] = %"trace-pending"
+        t["refusalReason"] = %"trace-pending"
+        t["reason"] = %"Its trace is recorded and on its way."
+      elif t["blockNumber"].getInt == Again:
+        again = t["txHash"].getStr
+        let row = %*{"outcome": "not-attempted", "refusalReason": "not-attempted", "replayed": false,
+               "reason": "Nobody has replayed it yet."}
+        for k in ["txHash", "blockNumber", "txIndexInBlock", "revertCode", "transactionFee", "cost",
+                  "executions", "roles", "bodyRetained", "effectVisible", "firstInBlock", "capturedAt", "capturedWindow"]:
+          row[k] = t[k]
+        d["transactions"].elems[i] = row
+    writeFile(f, pretty(d, 1))
+  discard ingestSnapshot(IngestConfig(outDir: dir / "one", snapshotDir: dir / "s1", generation: "g1"))
+  discard ingestSnapshot(IngestConfig(outDir: dir / "tick", snapshotDir: capture, generation: "g2",
+    baseDir: dir / "one"))
+  copyDir(dir / "one", dir / "two")
+  for f in walkDirRec(dir / "tick", relative = true):
+    createDir((dir / "two" / f).parentDir)
+    copyFile(dir / "tick" / f, dir / "two" / f)
+  # What a full ingest of the finished capture says: the figures and contracts to expect.
+  discard ingestSnapshot(IngestConfig(outDir: dir / "whole", snapshotDir: capture, generation: "g"))
+  let slug = toSeq(walkDir(dir / "one" / "d"))[0].path.lastPathPart
+  proc view(tree, tx: string): TransactionView =
+    let r = newDataRoot(tree)
+    let info = chainInfo(r, slug)
+    let res = transaction(info.store, info.session, tx)
+    doAssert res.outcome == roFound, res.reason
+    res.view
+  proc recordOf(tree, tx: string): JsonNode =
+    ## The record its state entry names.
+    let root = parseJson(readFile(tree / "d" / slug / "g" / pointer(tree, slug)["generation"].getStr / "root.json"))
+    for p in root["maps"]["txstate"]:
+      let st = parseJson(readFile(tree / p.getStr))["states"]{tx.toLowerAscii}
+      if st == nil: continue
+      let v = traceVersionOf(st, "1")
+      for f in walkDirRec(tree / "d" / slug / "ts" / v):
+        if f.splitFile.name == tx.toLowerAscii: return parseJson(readFile(f))
+
+  test "the fixture: before, neither has a trace; after, both have one, in the same blocks":
+    for tx in [late, again]:
+      checkpoint tx
+      check view(dir / "one", tx).selection.allExecTraces.allIt(it.availability == taAbsent)
+      check view(dir / "two", tx).selection.allExecTraces.anyIt(it.availability == taReady)
+
+  test "neither transaction's facts are written again":
+    check not dirExists(dir / "tick" / "d" / slug / "tx")
+
+  test "the record of the late one adds nothing, the other's carries its figures and contracts":
+    check not addsReplay(recordOf(dir / "two", late))
+    let r = recordOf(dir / "two", again)
+    check r["replay"]["instructionsExecuted"].getInt == 790
+    check r["codeEdges"].len > 0
+
+  test "a reader sees each as if it had been published with its trace":
+    for tx in [late, again]:
+      checkpoint tx
+      let got = view(dir / "two", tx).facts
+      let want = view(dir / "whole", tx).facts
+      check got.native == want.native and want.native{"replay"} != nil
+      check got.codeEdges == want.codeEdges and want.codeEdges.len > 0
+
+  test "the served tree is valid, so each trace is at the address a reader derives":
+    let found = validateTree(dir / "two")
+    if found.len > 0: checkpoint found.join("\n")
+    check found.len == 0
+
+  test "every page that changed is in the pack, those of the addresses they touched among them":
+    let g = gate(dir / "one", dir / "two", slug, "g1")
+    if g.missing.len > 0: checkpoint "missing: " & g.missing.join(", ")
+    if g.phantom.len > 0: checkpoint "phantom: " & g.phantom.join(", ")
+    check g.missing.len == 0 and g.phantom.len == 0
+    for at in [LateAt, AgainAt]:
+      check ("/" & slug & "/address/" & at) in g.changed
+    for tx in [late, again]:
+      check ("/" & slug & "/tx/" & tx) in g.changed
+      check ("/" & slug & "/tx/" & tx & "/debug") in g.changed
+
+  test "a transaction recorded again shows the figures of its new recording, and keeps its facts":
+    let snap = dir / "s3"
+    copyDir(capture, snap)
+    let f = snap / "snapshot.json"
+    var d = parseJson(readFile(f))
+    for t in d["transactions"]:
+      if t["blockNumber"].getInt == Again: t["instructionsExecuted"] = %791
+    writeFile(f, pretty(d, 1))
+    discard ingestSnapshot(IngestConfig(outDir: dir / "tick3", snapshotDir: snap, generation: "g3",
+      baseDir: dir / "whole"))
+    check not dirExists(dir / "tick3" / "d" / slug / "tx")
+    let served = dir / "three"
+    copyDir(dir / "whole", served)
+    for f in walkDirRec(dir / "tick3", relative = true):
+      createDir((served / f).parentDir)
+      copyFile(dir / "tick3" / f, served / f)
+    check view(served, again).facts.native["replay"]["instructionsExecuted"].getInt == 791
+    check view(dir / "whole", again).facts.native["replay"]["instructionsExecuted"].getInt == 790
 
 suite "the first publish after every trace address moved":
   # The published state is one of artifactSchemaVersion 1: its traces lie at the version 1

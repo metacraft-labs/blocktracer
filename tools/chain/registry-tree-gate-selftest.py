@@ -20,7 +20,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 GATE = os.path.join(HERE, 'registry-tree-gate.py')
 FIX = os.path.join(HERE, 'fixtures', 'registry-tree-gate')
-EXPECTED = 22
+EXPECTED = 25
 
 passed = failed = 0
 
@@ -85,6 +85,33 @@ try:
         json.dump(root, open(root_path, 'w'))
         code, _ = run(GATE, '--origin', tree)
         ok(claim, code == want)
+
+    # A transaction whose state entry names a version of its own is read there: the ready record
+    # moved away from the layer's version counts the same, and a named one that is gone is missing.
+    tree = os.path.join(work, 'own')
+    shutil.copytree(os.path.join(FIX, 'pass'), tree)
+    state_path = os.path.join(tree, 'd', 'gate-fixture', 'g', '1', 'txstate', 'e1.json')
+    states = json.load(open(state_path))
+    tx = next(iter(states['states']))
+    layer = os.path.join(tree, 'd', 'gate-fixture', 'ts', '1', tx[2:6], tx + '.json')
+    own = os.path.join(tree, 'd', 'gate-fixture', 'ts', 'c-own', tx[2:6], tx + '.json')
+    os.makedirs(os.path.dirname(own))
+    shutil.copy(layer, own)
+    late = json.load(open(layer))
+    late['trace']['availability'] = 'absent'
+    json.dump(late, open(layer, 'w'))
+    run(GATE, '--origin', tree, '--json', out_json)
+    ok("CONTROL: a state that names no version reads the layer's record, which has no trace",
+       json.load(open(out_json))['gate-fixture']['ready'] == 1)
+    states['states'][tx]['traceVersion'] = 'c-own'
+    json.dump(states, open(state_path, 'w'))
+    run(GATE, '--origin', tree, '--json', out_json)
+    c = json.load(open(out_json))['gate-fixture']
+    ok('a record under a version of its own is the one read', c['ready'] == 2 and c['at_registry'] == 2)
+    os.remove(own)
+    run(GATE, '--origin', tree, '--json', out_json)
+    ok('...and one that a state names and the tree lacks is counted missing',
+       json.load(open(out_json))['gate-fixture']['missing'] == 1)
 
     # --mirror for the trace-status and facts, the origin for the traces: the same verdict.
     code, _ = run(GATE, '--origin', os.path.join(FIX, 'fail'), '--mirror', os.path.join(FIX, 'fail'))

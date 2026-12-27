@@ -54,7 +54,7 @@
 // on a real chain only by the other chains in this measurement, and here by the
 // fixtures below.
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, renameSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,6 +92,16 @@ const base = (root, over = {}) => build(root, {
   ],
   ...over,
 });
+
+// The second transaction's trace came after its transaction: the layer still says absent.
+const lateTrace = (root) => {
+  const at = (v) => `d/aztec/ts/${v}/bb02/0xbb02bbbbbbbb.json`;
+  write(root, at("c-late"), readFileSync(join(root, at("7")), "utf8"));
+  write(root, at("7"), JSON.stringify({ tx: "0xbb02bbbbbbbb", trace: { availability: "absent" } }));
+  write(root, "d/aztec/g/g1/root.json", JSON.stringify({ maps: { txstate: ["d/aztec/g/g1/txstate/e0.json"] } }));
+  write(root, "d/aztec/g/g1/txstate/e0.json",
+    JSON.stringify({ states: { "0xaa01aaaaaaaa": {}, "0xbb02bbbbbbbb": { traceVersion: "c-late" } } }));
+};
 
 const arms = [
   { name: "self-contained", stays: true, setup: (root) => base(root),
@@ -136,6 +146,17 @@ const arms = [
     ] }),
     mutate: (root) => rmSync(join(root, "t/cc"), { recursive: true }),
     expectFail: /0xcc03cccccccc: page names t\/cc\/03\/r3\/trace\.ct and no root holds it/ },
+
+  // ── a late trace: the state names the record's own version, the layer keeps the old one ──
+  { name: "own-version-read", setup: (root) => { base(root); lateTrace(root); },
+    expectOut: /2 ready over 1 chain\(s\); 2 named container\(s\), 2 resolved/,
+    mutate: (root) => write(root, "aztec/tx/0xbb02bbbbbbbb/debug/index.html",
+      `<!doctype html><html><body><div data-register="debugger" data-trace=""></div></body></html>`),
+    expectFail: /0xbb02bbbbbbbb: overlay says ready, page declines the engine/ },
+
+  { name: "own-version-without-its-shard", setup: (root) => { base(root); lateTrace(root); },
+    mutate: (root) => rmSync(join(root, "d/aztec/g/g1/txstate"), { recursive: true }),
+    expectFail: /the state entries at d\/aztec\/g\/g1\/txstate\/e0\.json cannot be read/ },
 
   // ── the vacuous-pass direction ──────────────────────────────────────────
   { name: "nothing-is-ready", setup: (root) => base(root),

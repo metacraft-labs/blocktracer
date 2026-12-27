@@ -325,9 +325,15 @@ version that this generation's trace addresses were derived with (Trace-Artifact
 without it is from before version 3. When the next generation states another version than the
 one before it, every page of the chain is rendered again once.
 
-**The version's form.** A chain starts at `1`. Each later version is `<n>-<12 hex>`: one more
-than the last, and a digest of the records it was made with. A reader treats it as an opaque
-path segment. Records of new transactions join the current version; none in it is rewritten.
+**The version's form.** A chain starts at `1`, and a reader treats the version as an opaque
+path segment. Records of new transactions join it; none in it is rewritten.
+
+**One transaction's record can have a version of its own** (§2.3b). Its state entry then
+carries `traceVersion`, and its record is read under that version instead of the root's:
+`c-` and 32 hex digits of the SHA-256 of the record's bytes. Such a record can also carry
+`replay` and `codeEdges`, which a reader takes in place of `native.replay` and `codeEdges` of
+the transaction's facts (`src/blocktracer/contract/trace_record.nim`, `withReplay`). Any record
+can carry `sourceDecision`, the display decision its pages were rendered under.
 
 ## `/idx/**` and entry-page decisions (M5c completion, 2026-08-27)
 

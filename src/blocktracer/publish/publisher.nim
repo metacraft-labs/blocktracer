@@ -1659,8 +1659,8 @@ proc assertTraceRecordsSupersedable*(store: ObjectStore, chain: string,
   ##
   ## ONE VERSION, ONE CONTENT. A record a reader read may be held by any cache as
   ## immutable, so under its version it never changes: a delta ingest that finds a record
-  ## in its base changed moves the whole layer to a new version (`ingest.nim`,
-  ## `nextTraceSelection`). The base mirror keeps every record a moved pointer ever
+  ## in its base changed writes the new one under a version of its own, which its content
+  ## names (`contract/trace_record`). The base mirror keeps every record a moved pointer ever
   ## served, so that covers a transaction an earlier generation served, a reorganisation
   ## removed and a later block brings back. What it cannot cover is a record a publish
   ## stopped before its pointer: the base never saw it. So a differing record may be
@@ -1669,7 +1669,7 @@ proc assertTraceRecordsSupersedable*(store: ObjectStore, chain: string,
   ##   * the tree was built on the generation the store serves (`--pointer-cas` with that
   ##     `--base-generation`; the pointer read here is the one the switch compares), and
   ##   * the record is of the version that generation reads (another version was read by
-  ##     another generation, or, if newer, is named by its content and cannot differ), and
+  ##     another generation; a version of its own is named by its content and cannot differ), and
   ##   * that generation lists no state for the transaction, in ANY of its txstate shards
   ##     (a transaction's state is in the epoch it is in now, which its facts may not say).
   ## A tree that is not a delta over the served base, such as a full ingest, which always
@@ -1679,7 +1679,7 @@ proc assertTraceRecordsSupersedable*(store: ObjectStore, chain: string,
   ## WHAT IT TRUSTS: the base mirror. `--base-generation` is the tree's declaration that it
   ## was built on the served generation; the guard checks the store serves that generation,
   ## not that the tree's base mirror really held it. A delta built on a stale or wrong base
-  ## would not have moved the version for a record an earlier generation served.
+  ## would not have given a version of its own to a record an earlier generation served.
   if differing.len == 0: return
   proc refuse(why: string) =
     raise newException(PublishError, "trace-record-supersede refused: " & differing[0] &

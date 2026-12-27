@@ -240,21 +240,28 @@ def main(argv):
         r['pin']['derivation'] = f'artifactSchemaVersion {version}'
         tsv = root.get('traceSelectionVersion') or cur.get('traceSelectionVersion')
         txs = []
+        own = {}    # a transaction whose record has a version of its own (its state entry names it)
         for sp in (root.get('maps') or {}).get('txstate', []):
             # Two layouts: an epoch file (txstate/e<N>.json) holding many transactions'
             # states, or one file per transaction (txstate/<shard>/<tx>.json).
             if os.path.basename(os.path.dirname(sp)) == 'txstate' and os.path.basename(sp).startswith('e'):
                 j = read_json(sp) or {}
-                txs += list((j.get('states') or {}).keys())
+                states = j.get('states') or {}
+                txs += list(states.keys())
+                own.update({k: s['traceVersion'] for k, s in states.items() if s.get('traceVersion')})
             else:
                 txs.append(os.path.basename(sp)[:-len('.json')])
+                j = read_json(sp) or {}
+                if j.get('traceVersion'):
+                    own[txs[-1]] = j['traceVersion']
         schemas = [pin.get('traceSchema')] + [s for s in OTHER_SCHEMAS if s != pin.get('traceSchema')]
 
         def one(tx):
             sh = shard(enc, tx)
-            ts = read_json(f'd/{chain}/ts/{tsv}/{sh}/{tx}.json')
+            ts = read_json(f'd/{chain}/ts/{own.get(tx, tsv)}/{sh}/{tx}.json')
             if not ts:
-                return []
+                # A version of its own promises a record; without one the layer's says there is none.
+                return [('missing', None, tx)] if tx in own else []
             entries = ts.get('executions') or ([ts['trace']] if 'trace' in ts else [])
             live = [e for e in entries if e.get('availability') not in ('absent', 'unsupported')]
             if not live:

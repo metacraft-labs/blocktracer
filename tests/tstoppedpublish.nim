@@ -13,7 +13,8 @@
 ## Driven through the real producer (`ingestSnapshot`, delta scope with a base) over
 ## the committed live mainnet capture, and the real publisher into a local store. The
 ## served bytes are read the way a reader reads them: the pointer names the generation,
-## its root names the trace-record version, and the keys follow from those.
+## its root and the transaction's state entry name the trace-record version, and the keys
+## follow from those.
 ##
 ## A SECOND STAND-IN, for one suite: `Md5ListingStore`, a local store whose listing reports
 ## each object's MD5 as its ETag. That is what S3 and R2 list for an object put in one part,
@@ -34,6 +35,7 @@ import ../src/blocktracer/publish/publisher except publishTree
 from ../src/blocktracer/publish/publisher import nil
 import ../src/blocktracer/rehearse/scan_attestation
 import ../src/blocktracer/contract/version
+import ../src/blocktracer/contract/trace_record
 
 const Chain = "aztec-mainnet"
 const Published = 79_880   # the first publish holds the blocks below this
@@ -101,8 +103,12 @@ proc served(store: string, tx: string): tuple[generation, version, facts, record
   let cur = parseJson(readFile(store / "d" / Chain / "current.json"))
   result.generation = cur["generation"].getStr
   let root = parseJson(readFile(store / "d" / Chain / "g" / result.generation / "root.json"))
-  result.version = root{"traceSelectionVersion"}.getStr("1")
   let enc = encodingOf(store)
+  var state: JsonNode
+  for p in root["maps"]["txstate"]:
+    let st = parseJson(readFile(store / p.getStr)){"states"}{txStateKey(enc, tx)}
+    if st != nil: state = st
+  result.version = traceVersionOf(state, root{"traceSelectionVersion"}.getStr("1"))
   let f = store / txFactsPath(Chain, tx, enc)
   let r = store / traceSelectionPath(Chain, result.version, tx, enc)
   result.facts = if fileExists(f): readFile(f) else: ""
@@ -198,8 +204,8 @@ proc refusal(store, tree: string, opts: PublishOptions): string =
   try: discard publishTree(newLocalObjectStore(store), tree, opts)
   except PublishError: return getCurrentExceptionMsg()
 
-# A row of the FIRST publish decided again, two ways: as a delta over the base, which moves
-# the trace layer to a new version (`nextTraceSelection`), and as a FULL ingest, which has no
+# A row of the FIRST publish decided again, two ways: as a delta over the base, which gives its
+# record a version of its own (`contract/trace_record`), and as a FULL ingest, which has no
 # base and always writes the first version.
 var older: string
 block:
@@ -256,8 +262,8 @@ suite "a full ingest over the store it would change is refused, and writes nothi
     check r.traceRecordsUncompared > 0
     check readFile(copy / v1) == before[v1]
 
-suite "a record of a version an older generation read is never rewritten":
-  # The delta moves the served layer to a later version; the full ingest then writes the
+suite "a published record is never rewritten, also not once its transaction has another one":
+  # The delta gives the row's new record a version of its own; the full ingest then writes the
   # first version again, with a record of that row other than the one generation g0 served.
   let store = work / "store-older"
   firstPublish(store)
@@ -267,18 +273,32 @@ suite "a record of a version an older generation read is never rewritten":
   let moved = publishTree(newLocalObjectStore(store), work / "t3", cas("g0"))[0]
   let before = contents(store)
 
-  test "the fixture: the delta moved the served layer to a later version":
+  test "the fixture: the delta gave the record a version of its own, and kept the first one":
     check moved.pointerFlipped
-    check served(store, older).version != "1"
+    check served(store, older).version == ownVersionOf(served(store, older).record)
+    check readFile(store / v1) == served0
+    check moved.traceRecordsSuperseded.len == 0
     check readFile(work / "f3" / v1) != served0
 
-  test "the full ingest built on the served generation is refused for the older version":
+  test "the full ingest built on the served generation is refused for the record it would rewrite":
     let msg = refusal(store, work / "f3", cas("g3"))
     checkpoint msg
-    check "is of version '1'" in msg
-    check "a version another generation read is never rewritten" in msg
+    check "the served generation 'g3' lists the transaction of " & v1 in msg
     check contents(store) == before
     check readFile(store / v1) == served0
+
+  test "other bytes under a version of its own are refused, as those of any version not read":
+    let spoilt = work / "store-spoilt"
+    firstPublish(spoilt)
+    let at = traceSelectionPath(Chain, served(store, older).version, older, enc)
+    createDir((spoilt / at).parentDir)
+    writeFile(spoilt / at, "{}\n")
+    let was = contents(spoilt)
+    let msg = refusal(spoilt, work / "t3", cas("g0"))
+    checkpoint msg
+    check "is of version 'c-" in msg
+    check "a version another generation read is never rewritten" in msg
+    check contents(spoilt) == was
 
 suite "a transaction an earlier generation served, then lost, comes back with another record":
   # An earlier generation served the record of `tx`, and a reorganisation removed `tx` from
@@ -308,7 +328,7 @@ suite "a transaction an earlier generation served, then lost, comes back with an
       check not sh{"states"}.hasKey(txStateKey(enc, tx))
     check readFile(work / "t2" / v1) != earlier
 
-  test "the delta moves the version for it, so the earlier record is never superseded":
+  test "its new record gets a version of its own, so the earlier one is never superseded":
     check res.pointerFlipped
     check served(store, tx).version != "1"
     check readFile(store / v1) == earlier
@@ -408,6 +428,78 @@ suite "the served generation's listing, read the way the client reads it":
     removeFile(s / "d" / Chain / "current.json")
     check refusal(s, work / "t2", cas("")) == ""
     check readFile(s / v1) == readFile(work / "t2" / v1)
+
+# ── a late trace, cut between each two of the objects it is published in ───────
+#
+# The order is fixed: the trace's container, its manifest, the record, the state entry that
+# names it, the root, the pointer (Static-Site-Architecture §2.3b).
+
+type CutStore = ref object of LocalObjectStore
+  cutAt: ObjClass   ## the publish dies in the middle of the first upload of this class
+
+method putMany(s: CutStore, items: seq[BulkItem]) =
+  if classOf(items[0].key) != s.cutAt:
+    procCall LocalObjectStore(s).putMany(items)
+    return
+  if items.len > 1: procCall LocalObjectStore(s).putMany(items[0 ..< items.len div 2])
+  raise newException(IOError, "cut")
+
+method putIfMatch(s: CutStore, key, data, etag: string): bool =
+  if classOf(key) == s.cutAt: raise newException(IOError, "cut")
+  procCall LocalObjectStore(s).putIfMatch(key, data, etag)
+
+suite "a late trace whose publish is cut anywhere is published by the next one":
+  const Frames = "aztec-testnet-frames"
+  const Late = 69_347
+  let capture = repo / "client" / "fixtures" / "chain" / Frames
+  let before = work / "late-before"
+  copyDir(capture, before)
+  var lateTx: string
+  block:
+    var d = parseJson(readFile(before / "snapshot.json"))
+    for t in d["transactions"]:
+      if t["blockNumber"].getInt != Late: continue
+      lateTx = t["txHash"].getStr.toLowerAscii
+      for k in ["container", "containerBytes", "containerSha256", "sourcesSha256", "sourceBundles"]:
+        if t.hasKey(k): t.delete k
+      t["outcome"] = %"trace-pending"
+      t["refusalReason"] = %"trace-pending"
+      t["reason"] = %"Its trace is recorded and on its way."
+    writeFile(before / "snapshot.json", pretty(d, 1))
+  let lateBase = work / "late-base"
+  discard ingestSnapshot(IngestConfig(outDir: lateBase, snapshotDir: before, generation: "g0"))
+  let slug = toSeq(walkDir(lateBase / "d"))[0].path.lastPathPart
+  for (tree, gen) in {"late-t1": "g1", "late-t2": "g2"}:
+    discard ingestSnapshot(IngestConfig(outDir: work / tree, snapshotDir: capture, generation: gen,
+                                        baseDir: lateBase))
+
+  proc readyNow(store: string): tuple[generation: string, ready: bool] =
+    ## What a reader of the store gets for the late transaction; every object must be there.
+    let cur = parseJson(readFile(store / "d" / slug / "current.json"))
+    result.generation = cur["generation"].getStr
+    let root = parseJson(readFile(store / "d" / slug / "g" / result.generation / "root.json"))
+    let enc = parseChainIdentifierEncoding(parseJson(readFile(
+      store / "registry" / ("chains.v" & $ContractVersion & ".json")))["chains"][slug])
+    for p in root["maps"]["txstate"]:
+      let st = parseJson(readFile(store / p.getStr))["states"]{txStateKey(enc, lateTx)}
+      if st == nil: continue
+      let r = parseJson(readFile(store / traceSelectionPath(slug,
+        traceVersionOf(st, root["traceSelectionVersion"].getStr), lateTx, enc)))
+      result.ready = r["trace"]["availability"].getStr == "ready"
+
+  for cut in [ocTraceContainer, ocTraceManifest, ocContent, ocGenMap, ocGenRoot, ocCurrent]:
+    test "cut in the upload of " & $cut:
+      let store = work / ("store-late-" & $cut)
+      discard publishTree(newLocalObjectStore(store), lateBase, defaultOptions())
+      check readyNow(store) == ("g0", false)
+      expect CatchableError:
+        discard publishTree(CutStore(root: store, cutAt: cut), work / "late-t1", cas("g0"))
+      # The site is as it was, and nobody is sent to a trace that is not there.
+      check readyNow(store) == ("g0", false)
+      # The next tick starts from the same base, under another generation.
+      check publishTree(newLocalObjectStore(store), work / "late-t2", cas("g0"))[0].pointerFlipped
+      check readyNow(store) == ("g2", true)
+      check staleKeys(store, work / "late-t2").len == 0
 
 suite "CONTROL: the same two rows without the stopped publish":
   let store = work / "store-control"

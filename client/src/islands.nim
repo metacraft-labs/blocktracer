@@ -63,7 +63,7 @@ proc txIsland*(r: DataRoot, info: ChainInfo, txHash: string): JsonNode =
       if covers: discard required(info.store, p, "tx state")
   let txstate = optional(st, "txstate of " & txHash, "tx state")
   let tsv = (if info.traceSelectionVersion.len > 0: info.traceSelectionVersion else: "1")
-  let tsPath = traceSelectionPath(info.slug, tsv, txHash, enc)
+  let tsPath = traceSelectionPath(info.slug, traceVersionOf(txstate, tsv), txHash, enc)
   let trace = optional(info.store.getJson(tsPath), tsPath, "trace selection")
   %*{"kind": "tx", "chain": info.slug, "txHash": txHash,
      "facts": facts, "txstate": txstate, "trace": trace}

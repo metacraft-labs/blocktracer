@@ -100,7 +100,7 @@ import std/[json, os, sets, sequtils, strutils, tables, times, algorithm, monoti
 import results
 
 import blocktracer/chain/[source_display, display_decision]
-import blocktracer/contract/[sha256, identifier_encoding, shards, container_encoding]
+import blocktracer/contract/[sha256, identifier_encoding, shards, container_encoding, trace_record]
 import blocktracer/publish/[objectstore, publisher, encoding]
 import blocktracer/verify/[checker_version, container_scan, private_paths, upstream_paths, served_trace_rules,
                            served_facts_rules]
@@ -365,6 +365,17 @@ proc main(): int =
     if chain notin syntheticOf: syntheticOf[chain] = isSynthetic(roots, chain)
     syntheticOf[chain]
 
+  var ownVersions = initTable[string, tuple[versionOf: Table[string, string], error: string]]()
+  proc replayRecord(chain, tx: string): tuple[rel: string, node: JsonNode, error: string] =
+    ## The trace record that adds to the facts of `tx` in the served generation
+    ## (`contract/trace_record`), or a nil node. Every rule below that judges a transaction by
+    ## its facts reads them with that record, as every reader of the site does.
+    let row = rowOf(chain)
+    if row == nil: return
+    if chain notin ownVersions: ownVersions[chain] = ownTraceVersions(read, chain)
+    try: servedReplayRecord(read, ownVersions[chain], chain, tx, parseChainIdentifierEncoding(row))
+    except CatchableError as e: ("", nil, "the chain's identifier encoding cannot be read: " & e.msg)
+
   proc decisionAllowsExcuse(chain, cls: string): string =
     ## Why the current decision forbids excusing a listed path of class `cls`, or
     ## `""`. AN ALLOW-LISTED PATH NEVER OVERRIDES A WITHHELD DECISION: where the
@@ -423,9 +434,12 @@ proc main(): int =
         break
     if holder.len == 0:
       return "the tree serves no transaction facts for the trace's tx (" & k.factsPath & ")"
-    let f = readJsonAt([holder], k.factsPath)
-    if f == nil or f.kind != JObject:
+    let stored = readJsonAt([holder], k.factsPath)
+    if stored == nil or stored.kind != JObject:
       return k.factsPath & " does not parse as a JSON object"
+    let record = replayRecord(chain, manifest{"tx"}.getStr)
+    if record.error.len > 0: return record.error
+    let f = withReplay(stored, record.node)
     let (es, notChosen) = allow.chooseExcusing(f{"native"}{"replay"}, names)
     if notChosen.len > 0: return k.factsPath & ": " & notChosen
     let why = replayExcuseWhyNot(f{"native"}{"replay"}, k.factsPath, es)
@@ -554,10 +568,11 @@ proc main(): int =
           "), so its classes cannot be judged")
         continue
       let txRel = k.factsPath
-      let txObj = readJsonAt(roots, txRel)
-      if txObj == nil:
-        fail("container", chain, crel, "its transaction object " & txRel &
-          " cannot be read, so its classes cannot be judged")
+      let record = replayRecord(chain, tx)
+      let txObj = withReplay(readJsonAt(roots, txRel), record.node)
+      if txObj == nil or record.error.len > 0:
+        fail("container", chain, crel, (if txObj == nil: "its transaction object " & txRel &
+          " cannot be read" else: record.error) & ", so its classes cannot be judged")
         continue
       var subject = ScanSubject(txHash: tx, recorderId: recorderId,
         privatePaths: privatePaths, classOfAddress: initTable[string, string](),
@@ -918,11 +933,17 @@ proc main(): int =
   proc executedClassFindings() =
     for rel, holder in factsFiles:
       let chain = rel.split('/')[1]
-      let f = readJsonAt([holder], rel)
-      if f == nil or f.kind != JObject:
+      let stored = readJsonAt([holder], rel)
+      if stored == nil or stored.kind != JObject:
         fail("executed-class", chain, rel, "does not parse as a JSON object, so whether it " &
           "withholds the transaction's source cannot be read")
         continue
+      let record = replayRecord(chain, rel.extractFilename.changeFileExt(""))
+      if record.error.len > 0:
+        fail("executed-class", chain, rel, record.error & ", so whether the transaction's " &
+          "source is withheld cannot be read")
+        continue
+      let f = withReplay(stored, record.node)
       let w = factsWithholding(f)
       if not w.withholds: continue
       let why = w.why
@@ -1003,6 +1024,12 @@ proc main(): int =
       for x in served_facts_rules.factsPrivatePathFindings(rel, f, privatePaths, allow, withheld,
                                                           decisionAllowsExcuse, excused):
         fail("private-path", x.chain, x.obj, x.what)
+      # What its trace record adds, under the record's own name.
+      let record = replayRecord(chain, rel.extractFilename.changeFileExt(""))
+      if record.node != nil:
+        for x in served_facts_rules.factsPrivatePathFindings(record.rel, withReplay(f, record.node),
+            privatePaths, allow, withheld, decisionAllowsExcuse, excused):
+          fail("private-path", x.chain, x.obj, x.what)
   factsPrivatePathFindings()
 
   stats["excused"] = %excused

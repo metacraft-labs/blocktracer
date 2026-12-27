@@ -93,7 +93,7 @@
 ## is published.
 
 import std/[json, os, algorithm, sha1, strutils, tables, times]
-import ../contract/[model, ids, version, identifier_encoding, chain_profile]
+import ../contract/[model, ids, version, identifier_encoding, chain_profile, trace_record]
 import ../publish/encoding
 import ./refusal_reasons
 import ./snapshot_format
@@ -423,8 +423,8 @@ const
   # Neither names a chain, a VM, a fee token or a language, and neither would be
   # different for a second chain ingested by this same build.
   profileName = "default"
-  # `firstTraceSelection` is where a chain starts; a delta moves it on when a record that
-  # was published changes (`nextTraceSelection`).
+  # `firstTraceSelection` is what a full ingest writes. A delta never moves it: a record that
+  # differs from the published one gets a version of its own (`contract/trace_record`).
   firstTraceSelection = "1"
 
 type
@@ -530,20 +530,27 @@ proc baseTraceSelection*(cfg: IngestConfig, chain: string): string =
   let cur = cfg.baseDir / "d" / chain / "current.json"
   if fileExists(cur): result = parseJson(readFile(cur)){"traceSelectionVersion"}.getStr(result)
 
-proc nextTraceSelection*(version: string, records: openArray[tuple[tx, bytes: string]]): string =
-  ## The version after `version`: `<n+1>-<12 hex of the records>`. A version is immutable,
-  ## and an upload that stopped before its pointer moved leaves objects behind. Naming the
-  ## content keeps those from being taken for the next attempt's, whose records can differ.
-  var n = 0
-  try: n = parseInt(version.split('-')[0])
-  except ValueError:
-    raise newException(ValueError, "delta ingest: the base's trace-selection version '" &
-      version & "' has no number to move on from")
-  var st = newSha1State()
-  for r in records:
-    st.update(r.tx & "\0" & $r.bytes.len & "\0")
-    st.update(r.bytes)
-  $(n + 1) & "-" & ($SecureHash(st.finalize())).toLowerAscii[0 ..< 12]
+proc baseJson(cfg: IngestConfig, rel: string): JsonNode =
+  ## Delta mode: the object the base holds at `rel`, or nil when it holds none.
+  if cfg.baseDir.len == 0 or not fileExists(cfg.baseDir / rel): return nil
+  try: result = parseJson(readFile(cfg.baseDir / rel))
+  except CatchableError as e:
+    raise newException(ValueError, "delta ingest: the base's " & rel & " does not parse: " & e.msg)
+
+proc baseTraceVersions(cfg: IngestConfig, baseShards: Table[string, string]): Table[string, string] =
+  ## Delta mode: the transactions whose record has a version of its own in the base's
+  ## generation, by state key (`txStateKey`).
+  for _, rel in baseShards:
+    if "/txstate/" notin rel: continue
+    let shard = cfg.baseJson(rel)
+    if shard == nil:
+      raise newException(ValueError, "delta ingest: the base's generation lists " & rel & " and does not hold it")
+    if shard{"states"} != nil:
+      for key in shard["states"].keys:
+        let own = shard["states"][key]{"traceVersion"}
+        if own != nil: result[key] = own.getStr
+    elif shard{"traceVersion"} != nil:
+      result[rel.splitFile.name] = shard["traceVersion"].getStr
 
 proc baseRenderLayer*(cfg: IngestConfig, chain: string): JsonNode =
   ## Delta mode: the `render` the base tree's current generation of `chain` declares
@@ -2483,13 +2490,14 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # Delta mode's view of what the base generation lists, and the per-epoch
   # transaction states the loop below collects (M1/M2; see `IngestConfig.baseDir`).
   let baseShards = cfg.baseListing(chain)
-  var traceRecords: seq[tuple[tx, bytes: string]]   # written at the end, under one version
+  var traceRecords: seq[tuple[tx: string, node: JsonNode, edges: seq[CodeEdge]]]   # written at the end
   var traceRecordAt: Table[string, int]
   # The render layer the root will declare, settled while the base is first read so a
   # delta asked to change it is refused before it writes (`IngestConfig.renderLayer`).
   let renderLayer = effectiveRenderLayer(cfg, chain)
   var txStateByEpoch = initTable[int, JsonNode]()
-  var txStateLegacy: seq[string]
+  var txStateLegacy = initOrderedTable[string, JsonNode]()   # path -> object
+  var stateOfTx = initTable[string, JsonNode]()              # hash -> its entry in either form
 
   # ---- blocks --------------------------------------------------------------
   # Every enumerated block is published, including the empty ones. A block list
@@ -3943,7 +3951,13 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # from the same binding, so the declaration and the published rows cannot
     # come to disagree.
     orderKinds.incl facts.order.kind
-    cfg.writeJson(txFactsPath(chain, txHash, identifierEncoding), facts.toJson)
+    # FACTS THAT ARE SERVED ARE NEVER WRITTEN AGAIN: the publisher keeps the stored object, so
+    # a tree with other bytes would describe a transaction nobody can read. What a later replay
+    # established goes into the trace record instead, further down.
+    let factsNode = facts.toJson
+    let servedFacts = cfg.baseJson(txFactsPath(chain, txHash, identifierEncoding))
+    if servedFacts == nil:
+      cfg.writeJson(txFactsPath(chain, txHash, identifierEncoding), factsNode)
 
     # -- mutable per-generation state ---------------------------------------
     # ONE SHARD PER EPOCH for a chain ordered by block height, so a generation
@@ -3970,11 +3984,12 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       let e = epochOf(height)
       if e notin txStateByEpoch: txStateByEpoch[e] = newJObject()
       txStateByEpoch[e][txStateKey(identifierEncoding, txHash)] = stateNode
+      stateOfTx[txHash] = stateNode
     else:
-      var legacy = %*{"chain": chain, "tx": txHash}
+      let legacy = %*{"chain": chain, "tx": txHash}
       for k, v in stateNode: legacy[k] = v
-      cfg.writeJson(txStatePath(chain, gen, txHash, identifierEncoding), legacy)
-      txStateLegacy.add txStatePath(chain, gen, txHash, identifierEncoding)
+      txStateLegacy[txStatePath(chain, gen, txHash, identifierEncoding)] = legacy
+      stateOfTx[txHash] = legacy
 
     # -- the §7.0 overlay ----------------------------------------------------
     var et: ExecTrace
@@ -4996,7 +5011,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       else:
         TraceSelection(chain: chain, tx: txHash, executions: etRows,
                        hasSingle: false)
-    let record = (tx: txHash, bytes: overlay.toJson.pretty & "\n")
+    let recordNode = overlay.toJson
+    if servedFacts != nil: recordNode.addReplay(servedFacts, factsNode)
+    let record = (tx: txHash, node: recordNode,
+                  edges: (if txWithheld.len > 0: newSeq[CodeEdge]() else: codeEdges))
     if txHash in traceRecordAt: traceRecords[traceRecordAt[txHash]] = record  # the last row wins
     else:
       traceRecordAt[txHash] = traceRecords.len
@@ -5173,6 +5191,41 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   reg["chains"][chain] = row
   cfg.writeJson(regRel, reg)
 
+  # ---- the trace records ---------------------------------------------------
+  # Written here, after the last source pointer and before the state entries, which name the
+  # version of a record that has one of its own (Static-Site-Architecture §2.3b).
+  #
+  # `sourceDecision` IS THE DECISION THE TRANSACTION'S PAGES WERE RENDERED UNDER, so a class
+  # that gets another bundle, or loses its own, changes the record of every transaction that
+  # ran it, and those pages are written again. No reader decides by it: they read the pointers.
+  let tsv = cfg.baseTraceSelection(chain)
+  let noClass = deriveDisplayDecisionId(newSeq[DisplayDecisionPair]())
+  let ownVersions = cfg.baseTraceVersions(baseShards)
+  var decisions = initTable[string, string]()
+  for r in traceRecords:
+    if r.edges.len > 0:
+      var key = ""
+      for e in r.edges: key.add e.codeHash & "\n"
+      if key notin decisions:
+        decisions[key] = cfg.publishedDecisionId(chain, r.edges, publishedJudged)
+      if decisions[key] != noClass: r.node["sourceDecision"] = %decisions[key]
+    let bytes = r.node.pretty & "\n"
+    let state = stateOfTx.getOrDefault(r.tx)
+    var version = ownVersions.getOrDefault(txStateKey(identifierEncoding, r.tx), tsv)
+    let rel = traceSelectionPath(chain, version, r.tx, identifierEncoding)
+    # A PUBLISHED RECORD IS NEVER REWRITTEN. The base holds every record it ever published,
+    # those of transactions a reorganisation has taken away in the meantime included. And a
+    # record that adds to the facts always has its own version, so a reader of the state
+    # entries alone knows which facts are not the whole of it (`ownTraceVersions`).
+    let changed = cfg.baseDir.len > 0 and fileExists(cfg.baseDir / rel) and not cfg.sameInBase(rel, bytes)
+    if changed or (version == tsv and addsReplay(r.node)): version = ownVersionOf(bytes)
+    if version != tsv:
+      if state == nil:
+        raise newException(ValueError, "transaction " & r.tx & " has a trace record and no state " &
+          "entry that could name its version")
+      state["traceVersion"] = %version
+    cfg.writeBytes(traceSelectionPath(chain, version, r.tx, identifierEncoding), bytes)
+
   # ---- address history -----------------------------------------------------
   addrOrder.sort()
   var addrRels: seq[string]
@@ -5226,7 +5279,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # transaction loop skipped is a root that points at nothing. The loop filled
   # `txStateByEpoch` only for rows inside the window, so every shard written here
   # holds exactly the rows it wrote.
-  var txstateRels = txStateLegacy
+  var txstateRels: seq[string]
+  for rel, node in txStateLegacy:
+    cfg.writeJson(rel, node)
+    txstateRels.add rel
   var stateEpochs: seq[int]
   for e in txStateByEpoch.keys: stateEpochs.add e
   stateEpochs.sort()
@@ -5538,21 +5594,6 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   if cfg.baseDir.len == 0 or baseStatesSourceDecision(cfg, chain):
     summaryNode["sourceDecision"] = %SourceDecisionRule
   cfg.writeJson(summaryRel, summaryNode)
-
-  # THE TRACE RECORDS. One is never rewritten: when any that was published changes, the
-  # whole layer moves on to a new version, once for all the changes of this run, and the
-  # root names it (Static-Site-Architecture §2.3b). A record that is only NEW joins the
-  # version there is. So the pages and the records change in the same publish. A version
-  # holds the records of the transactions that have a row: one without gets none.
-  var tsv = cfg.baseTraceSelection(chain)
-  if cfg.baseDir.len > 0:
-    for r in traceRecords:
-      let rel = traceSelectionPath(chain, tsv, r.tx, identifierEncoding)
-      if fileExists(cfg.baseDir / rel) and not cfg.sameInBase(rel, r.bytes):
-        tsv = nextTraceSelection(tsv, traceRecords)
-        break
-  for r in traceRecords:
-    cfg.writeBytes(traceSelectionPath(chain, tsv, r.tx, identifierEncoding), r.bytes)
 
   let root = GenerationRoot(contractVersion: ContractVersion, chain: chain,
     generation: gen, traceSelectionVersion: tsv,

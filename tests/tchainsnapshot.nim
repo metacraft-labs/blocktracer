@@ -74,6 +74,7 @@ import ../src/blocktracer/validator
 # shard layout written out here. A test that spelled the shard itself would pass while
 # the producer keyed somewhere else.
 import ../src/blocktracer/contract/ids
+import ../src/blocktracer/contract/trace_record
 # The CONSUMER side of the seam, because the control below is about all three
 # checks rather than about the reader alone.
 import ../src/blocktracer_client/store
@@ -5276,6 +5277,18 @@ proc manifestAt(root, tid: string): JsonNode =
   let p = root / "t" / sh.a / sh.b / tid / "manifest.json"
   if fileExists(p): parseJson(readFile(p)) else: nil
 
+proc servedRecordPath(root: string): string =
+  ## The trace record the positioned transaction's state entry names.
+  let gen = parseJson(readFile(root / "d" / ShownChain / "current.json"))["generation"].getStr
+  let doc = parseJson(readFile(root / "d" / ShownChain / "g" / gen / "root.json"))
+  for p in doc["maps"]["txstate"]:
+    let st = parseJson(readFile(root / p.getStr))["states"]{PositionedTx}
+    if st != nil:
+      return traceSelectionPath(ShownChain, traceVersionOf(st, doc["traceSelectionVersion"].getStr),
+                                PositionedTx, hexIdentifierEncoding())
+
+proc servedRecord(root: string): JsonNode = parseJson(readFile(root / servedRecordPath(root)))
+
 template expectWithdrawn(served: string, admittedId: string) =
   # THE POINTER says the class is not shown, and names no bundle.
   let cur = servedPointer(served)
@@ -5348,6 +5361,36 @@ suite "a class a later run withholds is withdrawn from the served tree":
     expectWithdrawn(served, admitted)
     # The delta's own trace was addressed under the withdrawal while it was written.
     ck manifestAt(delta, traceIdUnder(served, deriveDisplayDecisionId([]))) != nil
+    # PAGES FOLLOW THE CHANGED DECISION: the record of the transaction that ran the class
+    # stated it, the new one states none, and so its pages are written again (`ssr.nim`).
+    ck servedRecord(base)["sourceDecision"].getStr == servedDecision(base).id
+    ck servedRecord(served){"sourceDecision"} == nil
+    ck servedRecord(served) != servedRecord(base)
+
+  test "DELTA: another bundle for the class changes the record of the transaction that ran it":
+    # The base as it was published while the class had another bundle.
+    let bound = boundCaptureAt("wd-other-in")
+    let base = tempOut("wd-other-base")
+    let delta = tempOut("wd-other-out")
+    defer:
+      removeDir bound
+      removeDir base
+      removeDir delta
+    discard ingestInto(bound, base, "", "1")
+    let rel = servedRecordPath(base)
+    var was = servedRecord(base)
+    was["sourceDecision"] = %deriveDisplayDecisionId([(codeHash: ShownClass, sourceBundleId: "ab".repeat(32))])
+    writeFile(base / rel, was.pretty & "\n")
+    discard ingestInto(bound, delta, base, "2")
+    let served = servedOver(base, delta, "wd-other-served")
+    defer: removeDir served
+    ck servedRecordPath(served) != rel
+    ck servedRecord(served)["sourceDecision"].getStr == servedDecision(served).id
+    # CONTROL: once more under the same bundle, nothing of the layer is written.
+    let same = tempOut("wd-other-same")
+    defer: removeDir same
+    discard ingestInto(bound, same, served, "3")
+    ck not dirExists(same / "d" / ShownChain / "ts")
 
   test "a class the run never admitted is withdrawn too, so no older pointer can stand":
     let outDir = tempOut("wd-never")
@@ -5357,7 +5400,7 @@ suite "a class a later run withholds is withdrawn from the served tree":
        %*{"chain": ShownChain, "codeHash": SecondClass, "withheld": true}
 
   test "assertion count":
-    expectCount(3 + (1 + 6) + (2 + 6 + 1) + 1)
+    expectCount(3 + (1 + 6) + (2 + 6 + 1 + 3) + 3 + 1)
 
 # ───────────────────────────────────────────────────────────────────────────
 # A CLASS IS WITHDRAWN WHEREVER THE RUN WITHHOLDS IT, NOT ONLY IN A TRACED

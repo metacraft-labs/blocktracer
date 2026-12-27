@@ -1051,26 +1051,32 @@ proc changedTransactions(info: ChainInfo, prev: GenerationRoot): seq[TxChange] =
   for tx, st in before:
     if tx notin now: result.add TxChange(tx: tx, before: st)
 
-proc retracedBlocks(r: DataRoot, info: ChainInfo, prev: GenerationRoot,
-                    refs: seq[BlockRef]): seq[BlockRef] =
-  ## The blocks that hold a transaction whose trace record is another one than in the
-  ## previous generation: a row decided again in the same place, or a listed transaction
-  ## that has no row, and so no record, now. The layer's version moves on when any record
-  ## changes, so under one version there is nothing to compare.
-  if prev.traceSelectionVersion == info.traceSelectionVersion: return
-  let enc = info.session.identifierEncoding
-  for b in refs:
-    var changed = false
-    for tx in readBlockDetail(r, info, b.hash).transactions:
-      let before = info.store.get(traceSelectionPath(info.slug, prev.traceSelectionVersion, tx, enc))
-      if not before.found: continue          # new since then: found by its place
-      let now = info.store.get(traceSelectionPath(info.slug, info.traceSelectionVersion, tx, enc))
-      if not now.found and readTxState(info.store, info.session, tx, b.height).found:
-        raise newException(DataPlaneError, "/" & info.slug & "/tx/" &
-          identifierKeyForm(enc, KindTransaction, tx) &
-          ": it is on the chain, and the new version of the trace records has none for it")
-      if now.found != before.found or now.body != before.body: changed = true
-    if changed: result.add b
+proc retracedTransactions(info: ChainInfo, prev: GenerationRoot): Table[string, int] =
+  ## The transactions, by key form, whose trace record is another one than in the previous
+  ## generation, with the height of each: a late trace, a row decided again in the same place,
+  ## or one whose source decision changed. Such a record has a version of its own, which the
+  ## transaction's state entry names (`contract/trace_record`), so the entries alone say it.
+  proc entries(paths, other: seq[string]): Table[string, JsonNode] =
+    for p in paths:
+      if p in other: continue
+      let doc = info.store.getJson(p)
+      if not doc.found or doc.error.len > 0 or doc.node.kind != JObject:
+        raise newException(DataPlaneError, "a transaction state cannot be read: " & p)
+      if txStateShardEpoch(p) < 0:
+        result[p.rsplit('/', maxsplit = 1)[^1][0 ..< ^".json".len]] = doc.node
+      elif doc.node{"states"} != nil and doc.node{"states"}.kind == JObject:
+        for tx, st in doc.node["states"]: result[tx] = st
+  let before = entries(prev.txstatePaths, info.session.root.txstatePaths)
+  for tx, st in entries(info.session.root.txstatePaths, prev.txstatePaths):
+    if tx notin before: continue             # new since then: found by its place
+    if traceVersionOf(before[tx], prev.traceSelectionVersion) !=
+       traceVersionOf(st, info.traceSelectionVersion):
+      result[tx] = st{"inclusion"}{"height"}.getInt(-1)
+
+func segmentStart(id: string): int =
+  ## The first block of a segment id, `from-to`; -1 when it does not read as one.
+  let first = id.split('-')[0]
+  if first.len in 1 .. 18 and first.allCharsInSet(Digits): parseInt(first) else: -1
 
 func segmentEnd(id: string): int =
   ## The last block of a segment id, `from-to`; -1 when it does not read as one.
@@ -1167,7 +1173,34 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
         if gridTop(height, BlockPageSize) != headCell: txCells.incl gridTop(height, BlockPageSize)
     # A trace record that changed in place: the pages of its transaction, and the block and
     # the list page that show whether it has a trace.
-    for b in retracedBlocks(r, info, prev, refs): touchBlock(b.height, b.hash)
+    # And the pages of the addresses it touched, which list it with its trace and show the
+    # code it ran there: the address, its code, and the segment that holds the transaction.
+    for tx, at in retracedTransactions(info, prev):
+      let t = transaction(info.store, info.session, tx)
+      if t.outcome != roFound:
+        raise newException(DataPlaneError, "/" & chain & "/tx/" & tx & ": its trace record changed, and " &
+          "the transaction cannot be read: " & t.reason)
+      let height = (if at >= 0: at
+                    elif t.view.facts.order.kind == tokBlockIndex: t.view.facts.order.obHeight
+                    else: -1)
+      if height notin byHeight:
+        raise newException(DataPlaneError, "/" & chain & "/tx/" & tx &
+          ": its trace record changed, and the block that holds it is not listed")
+      touchBlock(height, byHeight[height])
+      var touched: seq[string]
+      for x in t.view.facts.roles: touched.add x.address
+      for e in t.view.facts.codeEdges: touched.add e.address
+      touched.add t.view.facts.payloadTarget
+      for a in touched.deduplicate:
+        if a.len == 0: continue
+        let address = identifierKeyForm(enc, KindAddress, a)
+        let listed = addressSegmentPaths(r, info, address)
+        if not listed.found: continue
+        add addressUrl(chain, address)
+        add addressCodeUrl(chain, address)
+        for i in 1 ..< listed.paths.len:
+          let id = segmentIdOf(listed.paths[i])
+          if segmentStart(id) <= height and height <= segmentEnd(id): add addressSegmentUrl(chain, address, id)
   # The previous head's cell becomes a sealed page once the head leaves it, even
   # if no block in it changed.
   let prevCell = gridTop(d.prevHead, BlockPageSize)
@@ -1188,7 +1221,7 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
   # is another object now, that was the newest one, or whose older neighbour is another
   # range, at any height; and all of them when the history became complete, or stopped being
   # it. NOT SEEN HERE: an address whose index did not change (its block was replaced by one
-  # with the same transaction, or a trace record changed in place), and the lowest recorded block, which every page of an address
+  # with the same transaction), and the lowest recorded block, which every page of an address
   # names and a backfill moves.
   let windowStart = if refs.len > 0: refs[^1].height else: 0
   for rel in info.session.root.addrPaths:
