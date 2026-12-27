@@ -987,8 +987,9 @@ type RenderDelta* = object
   prevFinalized*: int
   prevGeneration*: string
     ## The generation of that publication, "" when it is not known. Its height map says
-    ## which blocks were replaced since (`replacedBlocks`); without it, a block replaced
-    ## below the previous head is not seen.
+    ## which blocks were replaced since (`replacedBlocks`), and its state entries say which
+    ## trace records changed (`retracedTransactions`); without it, neither a block replaced
+    ## below the previous head nor a trace that arrived late is seen.
 
 proc previousRoot(info: ChainInfo, prevGeneration: string): GenerationRoot =
   ## The root of the generation the last publish wrote.
@@ -1180,9 +1181,14 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
       if t.outcome != roFound:
         raise newException(DataPlaneError, "/" & chain & "/tx/" & tx & ": its trace record changed, and " &
           "the transaction cannot be read: " & t.reason)
-      let height = (if at >= 0: at
+      var height = (if at >= 0: at
                     elif t.view.facts.order.kind == tokBlockIndex: t.view.facts.order.obHeight
                     else: -1)
+      if height < 0:                      # neither says: the block that lists it does
+        for b in refs:
+          if readBlockDetail(r, info, b.hash).transactions.anyIt(identifierKeyForm(enc, KindTransaction, it) == tx):
+            height = b.height
+            break
       if height notin byHeight:
         raise newException(DataPlaneError, "/" & chain & "/tx/" & tx &
           ": its trace record changed, and the block that holds it is not listed")

@@ -1042,7 +1042,10 @@ proc ownTraceVersions*(read: PublishedRead, chain: string): tuple[versionOf: Tab
   let gen = (if cur.node != nil and cur.node.kind == JObject: cur.node{"generation"}.getStr else: "")
   if gen.len == 0: return
   let root = read("d/" & chain & "/g/" & gen & "/root.json").node
-  let listed = (if root != nil and root.kind == JObject: root{"maps"}{"txstate"} else: nil)
+  if root == nil or root.kind != JObject:
+    result.error = "the root of the generation " & gen & " cannot be read"
+    return
+  let listed = root{"maps"}{"txstate"}
   if listed == nil or listed.kind != JArray: return
   for p in listed:
     let rel = p.getStr

@@ -351,7 +351,11 @@ proc txPage*(chain: string, v: TxView, info: ChainInfo): string =
           # mode `test_explorer_breadth`'s scanners were written for. An
           # `absent` execution with no refusal reason gets no label and no
           # attribute, which is what makes the two different markup.
-          if v.executions.len == 1 and v.executions[0].refusalReason.len > 0:
+          #
+          # A TRACE ON ITS WAY HAS A MEMBER TOO, AND NOBODY REFUSED ANYTHING: the execution was
+          # replayed. It gets the plain note (Static-Site-Architecture §2.3a).
+          if v.executions.len == 1 and v.executions[0].refusalReason.len > 0 and
+             absenceKind(v.executions[0].refusalReason, isRetiredNetwork(chain)) != akOnItsWay:
             p(class = "note refusal", `data-refusal` = v.executions[0].refusalReason):
               span(class = "refusal-label"): text "Refused"
               text " — "
@@ -371,7 +375,8 @@ proc txPage*(chain: string, v: TxView, info: ChainInfo): string =
                   # public, and a public half this pipeline may have declined.
                   # Rendering both as a bare reason would put the strongest
                   # available evidence for their difference in the prose alone.
-                  if e.refusalReason.len > 0:
+                  if e.refusalReason.len > 0 and
+                     absenceKind(e.refusalReason, isRetiredNetwork(chain)) != akOnItsWay:
                     span(class = "refusal", `data-refusal` = e.refusalReason):
                       span(class = "refusal-label"): text "Refused"
                       text " — "

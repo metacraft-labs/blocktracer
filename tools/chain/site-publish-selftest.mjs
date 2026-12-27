@@ -266,7 +266,7 @@ test('L2 — a trace that has not reached the archive holds nothing back: its tr
   const rowOf = (x, tx) => x.snapshot.transactions.find((t) => t.txHash === tx) ?? {};
   ck('nothing is held: the head is the follower\'s, and the manifest counts the three on their way and the oldest block',
      d.manifest.head === 13 && d.manifest.pending === null
-     && JSON.stringify(d.manifest.tracesOnTheirWay) === JSON.stringify({ count: 3, oldestBlock: 12 }));
+     && JSON.stringify(d.manifest.tracesOnTheirWay) === JSON.stringify({ count: 3, oldestBlock: 12, wrongFiles: [] }));
   ck('each is trace-pending in outcome and reason, says the trace is recorded, and names no container',
      LATES.every((x) => { const r = rowOf(d, x); return r.outcome === 'trace-pending'
        && r.refusalReason === 'trace-pending' && /trace is recorded/.test(r.reason)
@@ -345,9 +345,10 @@ test('L2 — late traces: at most --late-limit per run, oldest first, and new bl
   writeFileSync(join(cap, archiveNames(half).ct), 'CT');
   const waits = computeDelta({ follower: { ...f, transactions: [...f.transactions, half] }, mirrorDir: mirror,
     instance: 'aztec-testnet', base: first.manifest, lateLimit: 2 });
-  ck('one whose files are not whole neither stops the site nor uses up the limit',
+  ck('one whose files are not whole neither stops the site nor uses up the limit, and is named',
      waits.manifest.head === first.manifest.head && waits.manifest.pending === null && outcomes(waits) === 'replayed,replayed,trace-pending'
-     && waits.snapshot.transactions.find((t) => t.txHash === SRC).outcome === 'trace-pending');
+     && waits.snapshot.transactions.find((t) => t.txHash === SRC).outcome === 'trace-pending'
+     && waits.manifest.tracesOnTheirWay.wrongFiles.join() === SRC);
   rmSync(join(cap, archiveNames(half).ct));
   for (const x of [L1, L2, L3, NEW]) rmSync(join(cap, `${x}.ct`));
 }

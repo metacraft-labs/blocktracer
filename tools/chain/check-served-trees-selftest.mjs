@@ -1765,6 +1765,25 @@ await mutantLoses({ name: 'the record not read', edits: [['src/blocktracer/contr
   '  if facts == nil or facts.kind != JObject or not addsReplay(record): return facts\n', '  if true: return facts\n']],
 arms: R_ARMS.slice(0, 2).map((a) => a.name) }, R_ARMS);
 
+// A transaction that a reorganisation took off the chain: no state entry names its record any
+// more, its trace is still served, and its facts name no contract.
+{
+  const leftTheChain = (withRecord) => scenario((t) => {
+    servedMarked(t);
+    const facts = `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`;
+    const { codeEdges, ...rest } = JSON.parse(readFileSync(join(t.live, facts), 'utf8'));
+    assert.ok(codeEdges.length > 0, 'the fixture\'s facts name the contract');
+    put(t.live, facts, { ...rest, codeEdges: [] });
+    if (withRecord) put(t.live, RECORD, { chain: CHAIN, tx: TX, trace: { availability: 'ready' }, codeEdges });
+    for (const d of [t.live, t.origin]) rmSync(join(d, `d/${CHAIN}/g/1/txstate/${TX.slice(2, 6)}/${TX}.json`));
+  });
+  const r = await run(leftTheChain(true));
+  if (r.code !== 0) console.log(r.text);
+  ok(r.code === 0, 'a transaction that left the chain: its trace is judged by the contracts its own record names, and passes');
+  ok(failsWith(await run(leftTheChain(false)), 'which the transaction maps to no class'),
+    'CONTROL: the same without the record fails, a call at an unknown address');
+}
+
 // ── No upstream path excuses a transaction the served generation withholds ─────
 // Source-Resolution §4.4: a transaction whose txstate withholds its source (or, on a
 // judged chain, states nothing) shows nothing from debug data, so neither excuse, the
@@ -2696,8 +2715,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // unchanged.
   + 3 + 5
   // What a trace record adds to the facts: three arms, the control, and the mutant's: its
-  // target found once, its two arms red, its sources unchanged.
-  + 4 + 4
+  // target found once, its two arms red, its sources unchanged; and one that left the chain.
+  + 4 + 4 + 2
   // The publish behind this check's verdict, and another checker's verdict refused.
   + 9
   // Every caller publishes through the scan (scanned-publish.mjs, the follower).

@@ -92,7 +92,7 @@
 ## actually had. Both are answers about source that nobody measured, so neither
 ## is published.
 
-import std/[json, os, algorithm, sha1, strutils, tables, times]
+import std/[json, os, algorithm, sets, sha1, strutils, tables, times]
 import ../contract/[model, ids, version, identifier_encoding, chain_profile, trace_record]
 import ../publish/encoding
 import ./refusal_reasons
@@ -336,6 +336,9 @@ type
     blocks*: int
     transactions*: int
     withTrace*: int        ## transactions that got a container (ready + divergent)
+    tracesKept*: seq[string]
+      ## Transactions a reorganisation moved and whose new recording differs from the published
+      ## one at the same address: the published trace and its record stay.
     divergent*: int        ## recorded, but the effects did not reproduce
     pruned*: int           ## visible to the node, no longer replayable
     containerBytes*: int   ## total bytes of published containers
@@ -474,6 +477,13 @@ proc sameInBase(cfg: IngestConfig, rel, bytes: string): bool =
   let b = cfg.baseDir / rel
   if not fileExists(b) or getFileSize(b) != bytes.len: return false
   readFile(b) == bytes
+
+proc changesPublished(cfg: IngestConfig, dir: string): bool =
+  ## Delta mode: did this run write an object below `dir` that the base holds with other
+  ## bytes? (`writeBytes` and `writeJson` skip one that is the same.)
+  if cfg.baseDir.len == 0 or not dirExists(cfg.outDir / dir): return false
+  for f in walkDirRec(cfg.outDir / dir, relative = true):
+    if fileExists(cfg.baseDir / dir / f): return true
 
 proc isAlwaysWritten(rel: string): bool =
   ## Generation-scoped objects, pointers and the registry are decided by their own
@@ -2498,6 +2508,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   var txStateByEpoch = initTable[int, JsonNode]()
   var txStateLegacy = initOrderedTable[string, JsonNode]()   # path -> object
   var stateOfTx = initTable[string, JsonNode]()              # hash -> its entry in either form
+  var keptTraces = initHashSet[string]()                     # hash: the published trace stays
 
   # ---- blocks --------------------------------------------------------------
   # Every enumerated block is published, including the empty ones. A block list
@@ -3993,6 +4004,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
 
     # -- the §7.0 overlay ----------------------------------------------------
     var et: ExecTrace
+    var traceDir = ""        # where this run put the transaction's trace; "" when it has none
     # THE ROW'S OWN CLOSED-SET MEMBER, HOISTED TO THE SCOPE THAT PUBLISHES THE
     # OVERLAY. `rr` is bound inside the not-replayed branch, beside the rules
     # that validate it, and that is where it belongs; the overlay rows are built
@@ -4350,6 +4362,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
                                       pRef.hash, traceSchema, displayDecisionId)
       let shards = traceShards(tid)
       let dir = "t" / shards.a / shards.b / tid
+      traceDir = dir
       cfg.writeBytes(dir / "trace.ct", storedCt)
 
 
@@ -5011,6 +5024,16 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       else:
         TraceSelection(chain: chain, tx: txHash, executions: etRows,
                        hasSingle: false)
+    # A TRANSACTION THAT A REORGANISATION MOVED IS REPLAYED AGAIN, in another block, and its
+    # recording can differ. The address of a trace names the transaction and the recorder, not
+    # the block, and a published object is never rewritten: the publisher would refuse this and
+    # every later run. So the published trace stays, with its record (Static-Site-Architecture
+    # §2.3b), and the result names it. A trace that differs for any other reason is still the
+    # publisher's to refuse.
+    if traceDir.len > 0 and servedFacts != nil and
+       servedFacts{"order"}{"block"}.getStr != blockHash and cfg.changesPublished(traceDir):
+      removeDir(cfg.outDir / traceDir)
+      keptTraces.incl txHash
     let recordNode = overlay.toJson
     if servedFacts != nil: recordNode.addReplay(servedFacts, factsNode)
     let record = (tx: txHash, node: recordNode,
@@ -5202,7 +5225,16 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   let noClass = deriveDisplayDecisionId(newSeq[DisplayDecisionPair]())
   let ownVersions = cfg.baseTraceVersions(baseShards)
   var decisions = initTable[string, string]()
+  var tracesKept: seq[string]
   for r in traceRecords:
+    if r.tx in keptTraces:
+      let version = ownVersions.getOrDefault(txStateKey(identifierEncoding, r.tx), tsv)
+      let rel = traceSelectionPath(chain, version, r.tx, identifierEncoding)
+      if not fileExists(cfg.baseDir / rel) or r.tx notin stateOfTx:
+        raise newException(ValueError, "transaction " & r.tx & " has a published trace and no " & rel)
+      if version != tsv: stateOfTx[r.tx]["traceVersion"] = %version
+      tracesKept.add r.tx
+      continue
     if r.edges.len > 0:
       var key = ""
       for e in r.edges: key.add e.codeHash & "\n"
@@ -5636,7 +5668,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
 
   IngestResult(chain: chain, scope: scope, scopeFellBack: scopeFellBack,
                blocks: blockRows.len, transactions: txCount,
-               withTrace: withTrace, divergent: divergentCount,
+               withTrace: withTrace, tracesKept: tracesKept, divergent: divergentCount,
                pruned: prunedCount, containerBytes: totalContainerBytes,
                observedBlocks: observedBlocks,
                observedTransactions: observedTransactions,

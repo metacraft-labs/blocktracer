@@ -77,6 +77,16 @@ proc readTxState*(store: ObjectStore, session: ChainSession, txHash: string,
   store.getJson(txStatePath(session.chain, session.generation, txHash,
                             session.identifierEncoding))
 
+proc withdrawPromise(s: var TraceSelection) =
+  ## A transaction that no block of this generation holds: what its record says of a trace on
+  ## its way is no longer so. The record is immutable, so its reader says it.
+  proc fix(e: var ExecTrace) =
+    if e.refusalReason != "trace-pending": return
+    e.refusalReason = ""
+    e.reason = "The block that held this transaction was replaced before its trace reached this site."
+  if s.hasSingle: s.singleTrace.fix
+  for e in s.executions.mitems: e.fix
+
 type
   ReadOutcome* = enum
     roFound = "found"
@@ -389,6 +399,7 @@ proc transaction*(store: ObjectStore, session: ChainSession,
     try:
       v.selection = decodeTraceSelection(ov.node)
       v.hasSelection = true
+      if not st.found and st.error.len == 0: v.selection.withdrawPromise
       # What the replay established, where the record says it (`contract/trace_record`).
       if addsReplay(ov.node):
         let own = decodeTransactionFacts(withReplay(f.node, ov.node))

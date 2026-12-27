@@ -73,6 +73,7 @@ const write = (root, rel, body) => {
 // `dataTrace` of null omits the attribute; "" is the incident's empty value.
 function build(root, { chain = "aztec", version = "7", rows, containersIn = root }) {
   write(root, `d/${chain}/current.json`, JSON.stringify({ traceSelectionVersion: version, generation: "g1" }));
+  write(root, `d/${chain}/g/g1/root.json`, JSON.stringify({ maps: { txstate: [] } }));
   for (const [tx, availability, validation, dataTrace] of rows) {
     const shard = tx.slice(2, 6);
     const overlay = { tx, trace: { availability, ...(validation ? { validation: { status: validation } } : {}) } };

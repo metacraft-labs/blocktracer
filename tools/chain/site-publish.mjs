@@ -366,14 +366,15 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   // HELD, WITH ITS BLOCK AND EVERYTHING ABOVE IT, in two cases only: the container is there and
   // the files are not the ones the row names, in a block that is not published yet; and a
   // transaction whose trace the site already serves. A published trace never goes back to
-  // pending, and a transaction published without its trace never stops the site. The base manifest says which traces
-  // are served (`traced`); one written before it said so holds every such row it covers.
+  // pending, and a transaction published without its trace never stops the site (its wrong files
+  // are named in `tracesOnTheirWay.wrongFiles`). The base manifest says which traces are served
+  // (`traced`); one written before it said so holds every such row it covers.
   const servedTraces = Array.isArray(base?.traced) ? new Set(base.traced) : null;
   const traceIsServed = (t) => (servedTraces ? servedTraces.has(t.txHash) : t.blockNumber <= (base?.head ?? -1));
   const capDir = join(mirrorDir, 'captures', instance);
   // LATE TRACES: of transactions published without one. A backlog of them must not make new
-  // blocks wait, so a run adds at most `lateLimit`, oldest first, and leaves the others exactly
-  // as they are published. No limit without a base that says which traces it serves: that is a
+  // blocks wait, so a run adds at most `lateLimit`, oldest first, and publishes the others without
+  // their traces, as `trace-pending`. No limit without a base that says which traces it serves: that is a
   // first publish, or one that re-reads everything.
   if (lateLimit !== null && servedTraces) {
     const isLate = (t) => t.blockNumber <= baseHead && !servedTraces.has(t.txHash);
@@ -399,6 +400,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   const copies = [];
   let firstPending = Infinity;
   const noContainer = new Map(); // txHash -> its lowest block: a follower can repeat a row
+  const wrongFiles = new Set();  // published without their traces: the files are there, and not the row's
   const replacing = [];          // { tx, blockHash }: held because its files are not yet the row's (stale)
   // THE TERMS GATE (§4.8, §8.2): a row whose body came from a source that is not cleared is
   // withheld, whatever its outcome, before anything derived from the body is published.
@@ -464,6 +466,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       const ctBytes = readIfThere(ct), srcBytes = src === null ? null : readIfThere(src);
       const stale = statedBytesProblem(t0, ctBytes, srcBytes);
       if (!traceIsServed(t0) && (ctBytes === null || deferred.has(t0.txHash) || (stale && t0.blockNumber <= baseHead))) {
+        if (stale && ctBytes !== null) wrongFiles.add(t0.txHash);
         rows.push(traceOnItsWay(t0));
         continue;
       }
@@ -622,7 +625,9 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     // Published without a trace that is recorded and not in the archive yet. One that stays here
     // is a trace that never arrives.
     tracesOnTheirWay: { count: onTheirWay.length,
-      oldestBlock: onTheirWay.length ? Math.min(...onTheirWay.map((t) => t.blockNumber)) : null },
+      oldestBlock: onTheirWay.length ? Math.min(...onTheirWay.map((t) => t.blockNumber)) : null,
+      // Of these, the ones whose files are in the archive and are not the ones the row names.
+      wrongFiles: onTheirWay.filter((t) => wrongFiles.has(t.txHash)).map((t) => t.txHash).sort() },
     // Traces this run adds to transactions published before, and those it leaves for later runs.
     lateTraces: { added: lateAdded, left: deferred.size, limit: lateLimit },
     pending: firstPending === Infinity ? null

@@ -29,6 +29,8 @@ import ../src/viewutil
 import ../src/hash_index
 import ../../src/blocktracer/chain/ingest
 import ../../src/blocktracer/demo/generator
+from ../../src/blocktracer/publish/objectstore import newLocalObjectStore
+from ../../src/blocktracer/publish/publisher import storedTraceConflicts
 import ./hydration_output
 
 let repo = currentSourcePath().parentDir.parentDir.parentDir
@@ -560,6 +562,98 @@ suite "a trace that arrives after its transaction was published":
       copyFile(dir / "tick3" / f, served / f)
     check view(served, again).facts.native["replay"]["instructionsExecuted"].getInt == 791
     check view(dir / "whole", again).facts.native["replay"]["instructionsExecuted"].getInt == 790
+
+  test "the page of a trace on its way says so, and does not call it refused":
+    let r = newDataRoot(dir / "one")
+    let page = renderRoute(r, "/" & slug & "/tx/" & late).body
+    check "Its trace is recorded and on its way." in page
+    check "Trace on its way" in page
+    check "class=\"refusal-label\"" notin page and "data-refusal=" notin page
+    # CONTROL: the other one was not attempted, and is labelled.
+    let refused = renderRoute(r, "/" & slug & "/tx/" & again).body
+    check "data-refusal=\"not-attempted\"" in refused and "class=\"refusal-label\"" in refused
+
+  # ── the chain replaces the blocks from one of them up ────────────────────
+  proc replaceFrom(snap: string, at: int, edit: proc (d: JsonNode) = nil) =
+    ## Every block of the capture `snap` from `at` up becomes another block with the same rows.
+    let f = snap / "snapshot.json"
+    var s = readFile(f)
+    for b in parseJson(s)["blocks"]:
+      if b["number"].getInt < at: continue
+      for k in ["hash", "archiveRoot"]:
+        let was = b[k].getStr
+        s = s.replace(was, was[0 ..< ^4] & (if was.endsWith("beef"): "f00d" else: "beef"))
+    let d = parseJson(s)
+    if edit != nil: edit(d)
+    writeFile(f, pretty(d, 1))
+  proc over(base, tick, to: string) =
+    copyDir(base, to)
+    for f in walkDirRec(tick, relative = true):
+      createDir((to / f).parentDir)
+      copyFile(tick / f, to / f)
+  proc otherBytes(snap, tx: string) =
+    ## The container of `tx` recorded again: as long, and not the same bytes.
+    let f = snap / "ct" / tx & ".ct"
+    var b = readFile(f)
+    b[^1] = char(ord(b[^1]) xor 1)
+    writeFile(f, b)
+  proc conflicts(origin, tick: string): seq[string] =
+    ## The trace objects of `tick` the publisher refuses over `origin`, as it does before its
+    ## first write.
+    var keys: seq[string]
+    for f in walkDirRec(tick / "t", relative = true): keys.add "t/" & f.replace('\\', '/')
+    storedTraceConflicts(newLocalObjectStore(origin), tick, keys).findings
+
+  test "a transaction that left the chain before its trace came promises no trace any more":
+    copyDir(dir / "s1", dir / "s4")
+    replaceFrom(dir / "s4", Late, proc (d: JsonNode) =
+      for b in d["blocks"]:
+        if b["number"].getInt == Late: b["transactions"] = newJArray()
+      var kept = newJArray()
+      for t in d["transactions"]:
+        if t["blockNumber"].getInt != Late: kept.add t
+      d["transactions"] = kept
+      d["counts"]["transactions"] = %kept.len
+      d["counts"]["accountedFor"] = %kept.len)
+    discard ingestSnapshot(IngestConfig(outDir: dir / "tick4", snapshotDir: dir / "s4", generation: "g4",
+      baseDir: dir / "one"))
+    over(dir / "one", dir / "tick4", dir / "four")
+    check not view(dir / "four", late).hasState
+    let page = renderRoute(newDataRoot(dir / "four"), "/" & slug & "/tx/" & late).body
+    check "was replaced before its trace reached this site" in page
+    check "on its way" notin page
+
+  test "one recorded again in another block, with other bytes, keeps its published trace: no run refuses":
+    copyDir(capture, dir / "s5")
+    replaceFrom(dir / "s5", Again)
+    otherBytes(dir / "s5", again)
+    let was = view(dir / "two", again)
+    let res = ingestSnapshot(IngestConfig(outDir: dir / "tick5", snapshotDir: dir / "s5", generation: "g5",
+      baseDir: dir / "two"))
+    check again in res.tracesKept
+    check conflicts(dir / "two", dir / "tick5").len == 0
+    over(dir / "two", dir / "tick5", dir / "five")
+    let now = view(dir / "five", again)
+    check now.facts.order.obBlock != was.facts.order.obBlock
+    check now.selection == was.selection
+    check now.facts.native == was.facts.native
+    let found = validateTree(dir / "five")
+    if found.len > 0: checkpoint found.join("\n")
+    check found.len == 0
+    # And so does the run after it, whose base already has the new blocks.
+    let next = ingestSnapshot(IngestConfig(outDir: dir / "tick6", snapshotDir: dir / "s5", generation: "g6",
+      baseDir: dir / "five"))
+    check again in next.tracesKept
+    check conflicts(dir / "five", dir / "tick6").len == 0
+
+  test "CONTROL: other bytes for a transaction that did not move are still the publisher's to refuse":
+    copyDir(capture, dir / "s7")
+    otherBytes(dir / "s7", again)
+    let res = ingestSnapshot(IngestConfig(outDir: dir / "tick7", snapshotDir: dir / "s7", generation: "g7",
+      baseDir: dir / "two"))
+    check res.tracesKept.len == 0
+    let refused = conflicts(dir / "two", dir / "tick7")
+    check refused.len > 0 and refused.anyIt("trace.ct" in it)
 
 suite "the first publish after every trace address moved":
   # The published state is one of artifactSchemaVersion 1: its traces lie at the version 1

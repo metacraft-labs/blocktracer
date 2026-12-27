@@ -124,9 +124,12 @@ node site-publish.mjs delta --snapshot "$SNAP" --mirror "$MIRROR" --instance "$C
     --runtime <the pinned runtime> --store-base "$STORE_BASE" \
     --replacing-state "$STATE/replacing.json" --late-limit "$LATE_LIMIT"
 #    `--late-limit`: at most so many traces of transactions already published, oldest first, so
-#    that new blocks never wait for a backlog. The others stay as published until a later run;
-#    `lateTraces` says how many were added and how many are left.
-#    A traced row whose archived files are not the bytes it names is held the same way, as
+#    that new blocks never wait for a backlog. The others are published without their traces until
+#    a later run; `lateTraces` says how many were added and how many are left. The one run after a
+#    manifest that does not say which traces are served (`traced`) has no limit.
+#    A traced row whose archived files are not the bytes it names never stops the site once its
+#    transaction is published without a trace: `tracesOnTheirWay.wrongFiles` names it. Above the
+#    published head, and where the trace is served, it is held with its block, as
 #    replacing (`pending.replacing`, the follower is replacing that trace). `replacing.json`
 #    counts each such hold's runs in a row. It is read and rewritten on every run that decides the
 #    holds, published or not, because the last manifest moves only on a publish. The same

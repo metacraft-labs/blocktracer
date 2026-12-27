@@ -249,6 +249,8 @@ proc main() =
     "transactions": ing.transactions,
     "withTrace": ing.withTrace,
     "divergent": ing.divergent,
+    # Moved by a reorganisation and recorded again with other bytes: the published trace stays.
+    "tracesKept": ing.tracesKept,
     "pruned": ing.pruned,
     "containerBytes": ing.containerBytes,
     "observedBlocks": ing.observedBlocks,

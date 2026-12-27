@@ -376,6 +376,19 @@ proc main(): int =
     try: servedReplayRecord(read, ownVersions[chain], chain, tx, parseChainIdentifierEncoding(row))
     except CatchableError as e: ("", nil, "the chain's identifier encoding cannot be read: " & e.msg)
 
+  var heldVersions = initTable[string, seq[string]]()
+  proc ownVersionsHeld(chain: string): seq[string] =
+    ## The record versions of single transactions that either tree holds, in a fixed order.
+    if chain notin heldVersions:
+      var vs: seq[string]
+      for r in roots:
+        if r.len == 0: continue
+        for kind, p in walkDir(r / "d" / chain / "ts", relative = true):
+          if kind == pcDir and p.startsWith(OwnVersionPrefix) and p notin vs: vs.add p
+      vs.sort()
+      heldVersions[chain] = vs
+    heldVersions[chain]
+
   proc decisionAllowsExcuse(chain, cls: string): string =
     ## Why the current decision forbids excusing a listed path of class `cls`, or
     ## `""`. AN ALLOW-LISTED PATH NEVER OVERRIDES A WITHHELD DECISION: where the
@@ -592,6 +605,20 @@ proc main(): int =
       # withholding still carries what it showed, and the origin still serves it.
       let txHeight = txObj{"order"}{"height"}.getInt(-1)
       let txWithheld = servedSourceWithheld(read, chain, tx, txHeight, enc)
+      # ONE THAT NO BLOCK OF THE GENERATION HOLDS ANY MORE has no state entry, so nothing names
+      # the record its trace was served with. The contracts it ran are still in the records under
+      # versions of their own; without them every call would be one at an unknown address. This
+      # shows nothing more: all its classes are withheld above.
+      if txWithheld == SourceWithheldUnstated and record.node == nil:
+        for v in ownVersionsHeld(chain):
+          let r = readJsonAt(roots, traceSelectionPath(chain, v, tx, enc))
+          if r == nil or r{"codeEdges"} == nil or r["codeEdges"].kind != JArray: continue
+          for e in r["codeEdges"]:
+            let ad = e{"address"}.getStr.toLowerAscii
+            let cls = e{"codeHash"}.getStr
+            if ad.len == 0 or cls.len == 0: continue
+            if ad notin subject.classOfAddress: subject.classOfAddress[ad] = cls
+            if cls notin codeHashes: codeHashes.add cls
       var decisionError = ""
       for cls in codeHashes:
         if txWithheld.len > 0:

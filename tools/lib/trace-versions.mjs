@@ -8,7 +8,8 @@ import { basename } from "node:path";
 export function ownTraceVersions(chain, current, readJson) {
   const own = new Map();
   const root = readJson(`d/${chain}/g/${current.generation}/root.json`);
-  for (const rel of root?.maps?.txstate ?? []) {
+  if (!root) throw new Error(`${chain}: the root of the generation ${current.generation} cannot be read`);
+  for (const rel of root.maps?.txstate ?? []) {
     const doc = readJson(rel);
     if (!doc) throw new Error(`${chain}: the state entries at ${rel} cannot be read`);
     const entries = doc.states ? Object.entries(doc.states) : [[basename(rel, ".json"), doc]];
