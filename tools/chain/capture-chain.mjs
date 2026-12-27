@@ -137,6 +137,7 @@ const REPLAY_NODE = (() => {
   try { return declaredReplayNode({ url, chain, ...nodeDeclarationFromArgv(argv) }); }
   catch (e) { die(e.message); }
 })();
+await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 
 // §1e's ceiling in RAW bytes. 0 is never compact and is the default, so a run
 // that does not ask for it writes exactly the containers it wrote before this
@@ -635,5 +636,9 @@ console.error(`capture-chain: ${snapshot.counts.replayed} reproduced, ${snapshot
 if (stopped) {
   console.error(`capture-chain: the window stopped at block ${stopped.block} (${stopped.reason}): ${enumeratedDepth} of `
     + `${depth} blocks enumerated; exit 75`);
+  process.exit(75);
+}
+if (nodeRefused) {
+  console.error(`capture-chain: ${nodeRefused}; the capture is partial; exit 75`);
   process.exit(75);
 }

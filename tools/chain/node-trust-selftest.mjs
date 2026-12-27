@@ -40,7 +40,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // and `ci.yml`'s step for this suite states the same figure (`refusal-selftest.mjs` compares
 // the two). A run that executes a different number of arms fails, so an arm that stopped
 // running cannot pass by being absent.
-const BASE_ARMS = 239;
+const BASE_ARMS = 243;
 let n = 0, failed = 0;
 const ok = (cond, what) => { n++; if (!cond) { failed++; console.log(`FAIL ${what}`); } else console.log(`ok   ${what}`); };
 const N = 'https://node.example.org';
@@ -613,6 +613,19 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
   const run1 = declaredReplayNode({ ...base });
   ok(run1.refusedNow() === null && (run1.refusedNow(new Date('2027-01-27T00:00:01Z')) ?? '').includes('EXPIRED')
     && run1.provenance.decision === good.decision, 'I8 a run asks again before each replay, and its record needs no second look');
+  let damaged = false;
+  const run2 = declaredReplayNode({ ...base, get entries() {
+    if (damaged) throw new SyntaxError('Unexpected end of JSON input');
+    return [good];
+  } });
+  ok(run2.refusedNow() === null, 'I8 control: a list that can be read allows the next replay');
+  damaged = true;
+  ok((run2.refusedNow() ?? '').includes('cannot be read: Unexpected end of JSON input'),
+    'I8 a list that is damaged during a run is a refusal, not an exception, so the run can save');
+  ok(/await admitWhenLoadBelow\([\s\S]{0,500}?if \(REPLAY_NODE\.refusedNow\(\)\)[\s\S]{0,400}?queue\.shift\(\)/
+    .test(readFileSync(join(HERE, 'ingest-range.mjs'), 'utf8')), 'I8 ingest-range asks again after the wait for a lower load');
+  ok(/if \(nodeRefused\) \{\n[^\n]*\n\s*process\.exit\(75\);\n\}\s*$/.test(readFileSync(join(HERE, 'capture-chain.mjs'), 'utf8')),
+    'I8 a capture that the end of the entry cut short exits 75');
   // (6) the tools pass the chain and the cross-check on: every declaration they check names both,
   // and a real run refuses the mainnet endpoint for the other chain, before any request.
   // Each tool declares its node ONCE, and asks again right before it replays.

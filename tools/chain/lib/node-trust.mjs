@@ -200,7 +200,10 @@ export function declaredReplayNode(decl) {
   return Object.freeze({
     provenance,
     refusedNow(now = decl.now) {
-      const problems = replayNodeProblems({ ...decl, now });
+      // A list that cannot be read now allows nothing, and the run still saves what it has.
+      let problems;
+      try { problems = replayNodeProblems({ ...decl, now }); }
+      catch (e) { problems = [`the list of trusted public nodes cannot be read: ${e.message}`]; }
       return problems.length ? new ReplayNodeNotDeclared(problems).message : null;
     },
   });

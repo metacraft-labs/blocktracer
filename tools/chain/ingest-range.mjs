@@ -1595,6 +1595,8 @@ async function runRedecide(nodeInfoAtStart) {
         stop: () => stoppedBy !== null || !admissionOpen(admitUntil),
         onWait: (load5) => progress(`load-wait (load5 ${load5.toFixed(1)} >= ${maxLoad5})`) });
       if (!queue.length || stoppedBy) break;
+      // The wait has no limit, so the declaration can have ended in it.
+      if (REPLAY_NODE.refusedNow()) { stoppedBy ??= 'replay-node-refused-this-run'; break; }
       // THE WINDOW CLOSED: start nothing new; the rows other workers hold still finish.
       if (!admissionOpen(admitUntil)) { stoppedBy ??= 'admission-window-closed'; break; }
       const i = queue.shift();
