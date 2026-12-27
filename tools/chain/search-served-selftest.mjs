@@ -6,6 +6,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { encodeHashShard, FMT_HEX_BYTES } from '../deploy/lib/hash-shard.mjs';
 import { partsFor, searchServed } from './search-served.mjs';
 
 const TOOL = join(dirname(fileURLToPath(import.meta.url)), 'search-served.mjs');
@@ -16,12 +17,10 @@ const ck = (name, ok, got = '') => {
   console.log(`${ok ? '  ok  ' : '  FAIL'} ${name}${ok ? '' : ` ${JSON.stringify(got)}`}`);
 };
 
-/** A format-1 part (src/blocktracer/contract/hashshard.nim). */
-const part = (chain, kind, ...hashes) => {
-  const head = Buffer.alloc(12); head.write('BThx'); head.set([1, 2, 32, 1], 4); head.writeUInt32LE(hashes.length, 8);
-  return Buffer.concat([head, Buffer.from([chain.length]), Buffer.from(chain),
-    ...hashes.map((h) => Buffer.concat([Buffer.from(h.slice(2), 'hex'), Buffer.from([0, kind])]))]);
-};
+/** A format-1 part, from the shared builder, so that this file does not spell the layout out again. */
+const part = (chain, kind, ...hashes) => Buffer.from(encodeHashShard({
+  fmt: FMT_HEX_BYTES, chains: [chain], entries: hashes.map((h) => ({ hex: h.slice(2), chainIndex: 0, kind })),
+}));
 const OLD = `0x03${'11'.repeat(31)}`; const NEW = `0x03${'22'.repeat(30)}20`; const LATE = `0x07${'33'.repeat(31)}`;
 const descriptor = (...deltas) => ({ indexVersion: '1', prefixLen: 2, shards: ['03'], deltas });
 const layer = (dir, ...shards) => ({ dir, chain: 'aztec', entryCount: shards.length, shards });
