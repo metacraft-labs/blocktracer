@@ -5329,7 +5329,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     cfg.writeBytes(traceSelectionPath(chain, tsv, r.tx, identifierEncoding), r.bytes)
 
   let root = GenerationRoot(contractVersion: ContractVersion, chain: chain,
-    generation: gen, traceSelectionVersion: tsv, summaryPath: summaryRel,
+    generation: gen, traceSelectionVersion: tsv,
+    artifactSchemaVersion: ArtifactSchemaVersion, summaryPath: summaryRel,
     heightPaths: heightRels, blockIndexPaths: blocksRels,
     addrPaths: addrRels, txstatePaths: txstateRels, idx: nil,
     render: renderLayer)

@@ -1344,7 +1344,8 @@ proc generate*(cfg: DemoConfig): int =
 
   # The sealed, immutable generation root — every derived map is reachable here.
   let root = GenerationRoot(contractVersion: ContractVersion, chain: chain,
-    generation: gen, traceSelectionVersion: tsv, summaryPath: summaryRel,
+    generation: gen, traceSelectionVersion: tsv,
+    artifactSchemaVersion: ArtifactSchemaVersion, summaryPath: summaryRel,
     heightPaths: @[heightRel], blockIndexPaths: @[blocksRel], addrPaths: addrRels,
     txstatePaths: txstateRels, idx: idxJson, render: renderJson)
   cfg.writeJson("d" / chain / "g" / gen / "root.json", root.toJson)

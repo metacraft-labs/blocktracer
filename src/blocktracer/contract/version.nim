@@ -20,7 +20,7 @@ const
   ContractTag* = "blocktracer/contract/v1"
     ## Human-readable domain tag for the contract, used for logs and diagnostics.
 
-  ArtifactSchemaVersion* = 2
+  ArtifactSchemaVersion* = 3
     ## `artifactSchemaVersion` input to `traceArtifactId` derivation
     ## (Trace-Artifacts.md §2.1). Kept separate from `ContractVersion` because
     ## the trace-id derivation is a distinct, narrower schema.

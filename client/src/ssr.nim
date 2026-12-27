@@ -1126,6 +1126,10 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
   let compared = d.prevGeneration.len > 0 and d.prevGeneration != info.generation
   if compared:
     let prev = previousRoot(info, d.prevGeneration)
+    if prev.artifactSchemaVersion != info.session.root.artifactSchemaVersion:
+      # The address of every trace moved, and a debug page names it (Trace-Artifacts §2.1).
+      for route in staticRoutes(r):
+        if route.startsWith("/" & chain & "/"): add route
     for p in prev.addrPaths: listedBefore[genScopedSuffix(p)] = p
     var byHeight: Table[int, string]
     for b in refs: byHeight[b.height] = b.hash

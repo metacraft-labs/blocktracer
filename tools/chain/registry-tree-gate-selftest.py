@@ -20,7 +20,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 GATE = os.path.join(HERE, 'registry-tree-gate.py')
 FIX = os.path.join(HERE, 'fixtures', 'registry-tree-gate')
-EXPECTED = 19
+EXPECTED = 22
 
 passed = failed = 0
 
@@ -70,6 +70,22 @@ try:
        c.get('at_registry') == 1 and c.get('other_only') == 1
        and c.get('other_by_variant') == {'recorder=pin traceSchema=ctfs/v4 artifactSchemaVersion=1': 1})
 
+    # The root states version 3: BLAKE3 addresses. The same traces under a root that states
+    # nothing are at another derivation; a version nobody knows is refused.
+    code, text = run(GATE, '--origin', os.path.join(FIX, 'pass-v3'), '--json', out_json)
+    c = json.load(open(out_json)).get('gate-fixture', {})
+    ok('a version 3 tree whose root says so PASSES (exit 0)', code == 0 and c.get('at_registry') == 2)
+    tree = os.path.join(work, 'v3')
+    shutil.copytree(os.path.join(FIX, 'pass-v3'), tree)
+    root_path = os.path.join(tree, 'd', 'gate-fixture', 'g', '1', 'root.json')
+    root = json.load(open(root_path))
+    for value, claim, want in ((None, 'version 3 traces under a root that states no version FAIL (exit 1)', 1),
+                               (9, 'a root that states an unknown version is refused (exit 2)', 2)):
+        root['artifactSchemaVersion'] = value
+        json.dump(root, open(root_path, 'w'))
+        code, _ = run(GATE, '--origin', tree)
+        ok(claim, code == want)
+
     # --mirror for the trace-status and facts, the origin for the traces: the same verdict.
     code, _ = run(GATE, '--origin', os.path.join(FIX, 'fail'), '--mirror', os.path.join(FIX, 'fail'))
     ok('--mirror beside the same origin gives the same verdict (exit 1)', code == 1)
@@ -85,7 +101,7 @@ try:
     # MUTANT: the registry-derivation check skipped. It must let fail/ through.
     src = open(GATE, encoding='utf-8').read()
     target = ("                at_registry = reachable(trace_dir(ex['executionInputId'], rec, pin['profile']['hash'],\n"
-              "                                                  pin['traceSchema'], '1'))\n")
+              "                                                  pin['traceSchema'], version))\n")
     ok('mutation "registry check skipped": its target occurs once', src.count(target) == 1)
     mutant = os.path.join(work, 'registry-tree-gate-mutant.py')
     with open(mutant, 'w', encoding='utf-8') as f:

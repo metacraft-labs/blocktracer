@@ -104,6 +104,7 @@ type
       ## to the class they ran in. Empty outside one.
     classWhyNotCache: Table[string, string]
       ## `classWhyNot` per `<chain>/<class>`, so each pointer is read once.
+    artifactVersion: int                 ## `artifactSchemaVersion` of the generation being walked
     currentCodeHashes: seq[string]
     currentTxWithheld: string
       ## Why the transaction being walked binds no class at source level, from its
@@ -892,6 +893,11 @@ proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
       v.err(ctx, "overlay execution selector '" & sel &
             "' has no matching executionInputId in the transaction facts")
       return
+    if v.artifactVersion != ArtifactSchemaVersion:
+      v.err(ctx, "the generation root states artifactSchemaVersion " & $v.artifactVersion &
+            " (0: none), and the client derives this trace's address under version " &
+            $ArtifactSchemaVersion & " (Trace-Artifacts.md §2.1)")
+      return
     let reg = v.registryFor(chain)
     if reg == nil: return
     # EXACTLY AS THE CLIENT WOULD: the row's own recorder when it names one, the
@@ -1335,6 +1341,7 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
             " (validator supports " & $ContractVersion &
             "); refused by name rather than read in part — Data-Contract.md §3.1 rule 1")
       return
+  v.artifactVersion = root{"artifactSchemaVersion"}.getInt
   let tsv = root{"traceSelectionVersion"}.getStr("1")
   let maps = root{"maps"}
   if maps == nil:

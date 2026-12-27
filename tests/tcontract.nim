@@ -9,7 +9,7 @@
 ##   - M5b test_both_producers_satisfy_one_contract (demo + a hand-built EVM tree)
 
 import std/[unittest, os, json, strutils, algorithm, sha1, sequtils, tables, sets, unicode, times]
-import ../src/blocktracer/contract/[model, version, ids, searchidx, entrypage]
+import ../src/blocktracer/contract/[blake3, model, version, ids, searchidx, entrypage]
 import ../client/src/viewmodel/search_shapes
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
@@ -1359,7 +1359,7 @@ suite "M5b — malformed trees fail conformance":
 
 suite "contract version wiring":
   test "the artifact-schema constant is in lock-step with version.nim":
-    check ArtifactSchemaVersion == 2
+    check ArtifactSchemaVersion == 3
     check ContractVersion == 1
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1410,18 +1410,42 @@ suite "display decision — the shared vectors and the trace address":
     check t0 != deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1", one)
     check t0.len == 26
 
+  test "BLAKE3 matches the reference program at every length where it takes another path":
+    # The values are b3sum 1.8.5's, over the input of the official test vectors: byte i is
+    # i mod 251. One block and two, one chunk and two, whole and unbalanced trees.
+    for (n, want) in {
+      0: "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      1: "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+      63: "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b",
+      64: "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98",
+      65: "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee",
+      1023: "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11",
+      1024: "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+      1025: "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+      2048: "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+      2049: "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+      3073: "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3",
+      5121: "628bd2cb2004694adaab7bbd778a25df25c47b9d4155a55f8fbd79f2fe154cff",
+      102400: "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"}:
+      var input = newString(n)
+      for i in 0 ..< n: input[i] = char(i mod 251)
+      var got = ""
+      for b in blake3(input): got.add toHex(b).toLowerAscii
+      checkpoint $n
+      check got == want
+
   test "the trace address is the §2.1 preimage, field for field":
     # Computed independently of this package, from the spec's text alone:
-    # base32(SHA-1("blocktracer/trace/v1" ␟ "2" ␟ exec ␟ recorder ␟ build ␟
-    # profile ␟ schema ␟ displayDecisionId))[0..25], and "1" with no decision
-    # for version 1.
+    # base32(BLAKE3("blocktracer/trace/v1" ␟ "3" ␟ exec ␟ recorder ␟ build ␟
+    # profile ␟ schema ␟ displayDecisionId))[0..25] with the reference program b3sum,
+    # and SHA-1 over "1" with no decision for version 1.
     check deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1",
                                 deriveDisplayDecisionId([])) ==
-      "pr3kdkqhket2lqgx5kgmdndfpm"
+      "nytr5i5cawnidiinyclcxo65ap"
     check deriveTraceArtifactIdV1("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1") ==
       "h5fru53nt6qoufit3du57qwns7"
 
-  test "a version 1 address can still be derived, and it is not a version 2 one":
+  test "a version 1 address can still be derived, and it is not a current one":
     let v1 = deriveTraceArtifactIdV1("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1")
     check v1.len == 26
     for d in [deriveDisplayDecisionId([]), ""]:

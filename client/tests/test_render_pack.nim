@@ -18,6 +18,7 @@
 
 import std/[unittest, os, osproc, json, tables, strutils, sets, algorithm, sequtils]
 import ../../src/blocktracer/contract/hashshard
+import ../../src/blocktracer/contract/ids
 import ../../src/blocktracer/contract/entrypage
 import ../src/ssr
 import ../src/reader
@@ -419,6 +420,112 @@ suite "a row decided again in the same block":
     expect DataPlaneError:
       discard routesAffectedBy(newDataRoot(cut), RenderDelta(chain: Chain,
         prevHead: 79_879, prevFinalized: 79_849, prevGeneration: "gA"))
+
+suite "the first publish after every trace address moved":
+  # The published state is one of artifactSchemaVersion 1: its traces lie at the version 1
+  # addresses and its root states no version. One tick over it, with two new blocks.
+  const Chain = "aztec-testnet-frames"
+  const Cut = 69_360
+  let dir = work / "moved"
+  let capture = repo / "client" / "fixtures" / "chain" / Chain
+  copyDir(capture, dir / "sOld")
+  block:
+    let f = dir / "sOld" / "snapshot.json"
+    var d = parseJson(readFile(f))
+    for (list, at) in {"blocks": "number", "transactions": "blockNumber"}:
+      var kept = newJArray()
+      for x in d[list]:
+        if x[at].getInt < Cut: kept.add x
+      d[list] = kept
+      d["counts"][list] = %kept.len
+    d["window"]["tip"] = %(Cut - 1)
+    d["window"]["replayableTo"] = %(Cut - 1)
+    writeFile(f, pretty(d, 1))
+  discard ingestSnapshot(IngestConfig(outDir: dir / "old", snapshotDir: dir / "sOld", generation: "gOld"))
+  let slug = toSeq(walkDir(dir / "old" / "d"))[0].path.lastPathPart
+  let pin = parseJson(readFile(dir / "old" / "registry" / "chains.v1.json"))["chains"][slug]
+  proc manifests(tree: string): Table[string, JsonNode] =     # directory -> manifest
+    for f in walkDirRec(tree / "t", relative = true):
+      if f.lastPathPart == "manifest.json":
+        result["t" / f.parentDir] = parseJson(readFile(tree / "t" / f))
+  var oldDirOf: Table[string, string]                          # transaction -> its version 1 directory
+  for at, m in manifests(dir / "old"):
+    let v1 = deriveTraceArtifactIdV1(m["executionInputId"].getStr, m["recorder"]["id"].getStr,
+      m["recorder"]["build"].getStr, m["profile"]["hash"].getStr, pin["traceSchema"].getStr)
+    let sh = traceShards(v1)
+    let to = "t" / sh.a / sh.b / v1
+    createDir((dir / "old" / to).parentDir)
+    moveDir(dir / "old" / at, dir / "old" / to)
+    m["traceArtifactId"] = %v1
+    writeFile(dir / "old" / to / "manifest.json", m.pretty & "\n")
+    oldDirOf[m["tx"].getStr] = to
+  let oldRoot = dir / "old" / "d" / slug / "g" / "gOld" / "root.json"
+  block:
+    let root = parseJson(readFile(oldRoot))
+    root.delete "artifactSchemaVersion"
+    writeFile(oldRoot, root.pretty & "\n")
+  discard ingestSnapshot(IngestConfig(outDir: dir / "tick", snapshotDir: capture,
+    generation: "gNew", baseDir: dir / "old"))
+  copyDir(dir / "old", dir / "new")
+  for f in walkDirRec(dir / "tick", relative = true):
+    createDir((dir / "new" / f).parentDir)
+    copyFile(dir / "tick" / f, dir / "new" / f)
+  let g = gate(dir / "old", dir / "new", slug, "gOld")
+  let pack = toHashSet(routesAffectedBy(newDataRoot(dir / "new"), RenderDelta(chain: slug,
+    prevHead: Cut - 1, prevFinalized: 69_335, prevGeneration: "gOld")))
+  proc debugPage(tx: string): string = "/" & slug & "/tx/" & tx.toLowerAscii & "/debug"
+
+  test "the fixture: old traces at version 1 addresses only, and the new root states version 3":
+    check oldDirOf.len >= 4
+    check parseJson(readFile(dir / "new" / "d" / slug / "g" / "gNew" / "root.json"))[
+      "artifactSchemaVersion"].getInt == 3
+    let routes = staticRoutes(newDataRoot(dir / "old"))
+    for tx in oldDirOf.keys: check debugPage(tx) in routes
+
+  test "the tick writes every old trace again, with the same container":
+    var newDirOf: Table[string, string]
+    for at, m in manifests(dir / "tick"): newDirOf[m["tx"].getStr] = at
+    for tx, was in oldDirOf:
+      checkpoint tx
+      check tx in newDirOf
+      check newDirOf.getOrDefault(tx) != was
+      check readFile(dir / "tick" / newDirOf.getOrDefault(tx) / "trace.ct") ==
+        readFile(dir / "old" / was / "trace.ct")
+      check fileExists(dir / "new" / was / "trace.ct")       # a saved link still answers
+
+  test "every old transaction's debug page is in the pack and names the file at the new address":
+    let r = newDataRoot(dir / "new")
+    for tx, was in oldDirOf:
+      let page = debugPage(tx)
+      checkpoint page
+      check page in pack
+      let body = renderRoute(r, page).body
+      let i = body.find("data-trace=\"/")
+      check i >= 0
+      let named = body[i + 13 ..< body.find('"', i + 13)]
+      check fileExists(dir / "new" / named)
+      check was notin body
+
+  test "every page that changed is in the pack, and the pack is every page of the chain":
+    if g.missing.len > 0: checkpoint "missing: " & g.missing.join(", ")
+    check g.missing.len == 0 and g.phantom.len == 0 and g.removed.len == 0
+    for route in staticRoutes(newDataRoot(dir / "new")):
+      if route.startsWith("/" & slug & "/"):
+        checkpoint route
+        check route in pack
+
+  test "CONTROL: when the previous root states the same version, an old page is not rendered again":
+    let same = dir / "same"
+    copyDir(dir / "new", same)
+    let f = same / "d" / slug / "g" / "gOld" / "root.json"
+    let root = parseJson(readFile(f))
+    root["artifactSchemaVersion"] = %3
+    writeFile(f, root.pretty & "\n")
+    let missing = gate(dir / "old", same, slug, "gOld").missing
+    var old = 0
+    for tx in oldDirOf.keys:
+      if debugPage(tx) in missing: inc old
+    check old > 0
 
 # ── fixture 2: the demo chain, generation 1 → 2 ─────────────────────────────
 

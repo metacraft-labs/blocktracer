@@ -13,8 +13,9 @@ Per chain it reports:
   pin          the registry's recorder build, profile hash and traceSchema
   ready        trace-status entries that are not absent/unsupported
   at_registry  of those, manifest AND container present at the registry-derived address
-               (artifactSchemaVersion 1; the entry's own recorder when it names one, else
-               the pin's: the derivation the served client uses)
+               (the artifactSchemaVersion that the generation's root states, or 1 when it
+               states none, as every tree published before version 3; the entry's own
+               recorder when it names one, else the pin's). The client reads version 3 only.
   other_only   present ONLY under another derivation, with which one(s)
   missing      present under none of the derivations tried
   PASS         only if other_only == 0
@@ -25,8 +26,8 @@ outside 1..8), an unreadable registry, a request that could not be answered afte
 a path the registry or the tree names that is absolute or climbs with '..'.
 
 Derivations tried when the registry one misses: recorder (the entry's, the pin's) x
-traceSchema (the pin's, ctfs/v6, v5, v4, v3) x artifactSchemaVersion (1; 2 with the EMPTY
-display decision). A version-2 address under a non-empty display decision is not tried:
+traceSchema (the pin's, ctfs/v6, v5, v4, v3) x artifactSchemaVersion (1; 2 and 3 with the
+EMPTY display decision). Their address under a non-empty display decision is not tried:
 it depends on source pointers, so such a trace counts as "missing", never as a pass.
 
 Reads only. `--origin` is an https base (GET, and HEAD for containers; no credential, a
@@ -39,6 +40,7 @@ import base64
 import hashlib
 import json
 import os
+import struct
 import sys
 import threading
 import time
@@ -49,6 +51,7 @@ from concurrent.futures import ThreadPoolExecutor
 UA = 'Mozilla/5.0 (compatible)'
 EMPTY_DECISION = 'sha256:' + hashlib.sha256(b'blocktracer/display-decision/v1\n').hexdigest()
 OTHER_SCHEMAS = ('ctfs/v6', 'ctfs/v5', 'ctfs/v4', 'ctfs/v3')
+VERSIONS = ('1', '2', '3')
 
 
 MAX_CONCURRENCY = 8
@@ -138,14 +141,43 @@ def shard(enc, ident):
     raise ValueError(f'no shard rule here for transaction encoding {enc}')
 
 
+def blake3_chunk(data):
+    """BLAKE3 of at most 1,024 bytes (one chunk): a trace id's input is a few hundred."""
+    if len(data) > 1024:
+        raise ValueError('longer than one BLAKE3 chunk')
+    iv = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    order = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+    lanes = [(0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
+             (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14)]
+    cv, last = iv, max(0, (len(data) - 1) // 64)
+    for k in range(last + 1):
+        block = data[64 * k:64 * k + 64]
+        m = list(struct.unpack('<16I', block.ljust(64, b'\0')))
+        # flags: 1 the chunk's first block, 2 its last, 8 the root
+        s = cv + iv[:4] + [0, 0, len(block), (1 if k == 0 else 0) | (10 if k == last else 0)]
+        for _ in range(7):
+            for i, (a, b, c, d) in enumerate(lanes):
+                for x, r, t in ((m[2 * i], 16, 12), (m[2 * i + 1], 8, 7)):
+                    s[a] = (s[a] + s[b] + x) & 0xffffffff
+                    v = s[d] ^ s[a]
+                    s[d] = (v >> r | v << (32 - r)) & 0xffffffff
+                    s[c] = (s[c] + s[d]) & 0xffffffff
+                    v = s[b] ^ s[c]
+                    s[b] = (v >> t | v << (32 - t)) & 0xffffffff
+            m = [m[i] for i in order]
+        cv = [s[i] ^ s[i + 8] for i in range(8)]
+    return struct.pack('<8I', *cv)
+
+
 def trace_id(parts):
-    digest = hashlib.sha1('\x1f'.join(parts).encode()).digest()
+    material = '\x1f'.join(parts).encode()
+    digest = blake3_chunk(material) if parts[1] == '3' else hashlib.sha1(material).digest()
     return base64.b32encode(digest).decode().lower().rstrip('=')[:26]
 
 
 def trace_dir(eid, rec, profile_hash, schema, version):
     parts = ['blocktracer/trace/v1', version, eid, rec['id'], rec['build'], profile_hash, schema]
-    if version == '2':
+    if version != '1':
         parts.append(EMPTY_DECISION)
     t = trace_id(parts)
     return f't/{t[:2]}/{t[2:4]}/{t}'
@@ -200,6 +232,12 @@ def main(argv):
             print(f"{chain:22s} FAIL: no d/{chain}/current.json", flush=True)
             continue
         root = read_json(f"d/{chain}/g/{cur['generation']}/root.json") or {}
+        version = str(root.get('artifactSchemaVersion') or 1)
+        if version not in VERSIONS:
+            print(f'{chain}: the root states artifactSchemaVersion {version}, which this gate does not know',
+                  file=sys.stderr)
+            return 2
+        r['pin']['derivation'] = f'artifactSchemaVersion {version}'
         tsv = root.get('traceSelectionVersion') or cur.get('traceSelectionVersion')
         txs = []
         for sp in (root.get('maps') or {}).get('txstate', []):
@@ -233,7 +271,7 @@ def main(argv):
                     continue
                 rec = e.get('recorder') or pin['recorder']
                 at_registry = reachable(trace_dir(ex['executionInputId'], rec, pin['profile']['hash'],
-                                                  pin['traceSchema'], '1'))
+                                                  pin['traceSchema'], version))
                 if at_registry:
                     out.append(('registry', None, tx))
                     continue
@@ -241,8 +279,8 @@ def main(argv):
                 recs = ([('entry', e['recorder'])] if e.get('recorder') else []) + [('pin', pin['recorder'])]
                 for rname, rr in recs:
                     for schema in schemas:
-                        for ver in ('1', '2'):
-                            if rr is rec and schema == pin['traceSchema'] and ver == '1':
+                        for ver in VERSIONS:
+                            if rr is rec and schema == pin['traceSchema'] and ver == version:
                                 continue
                             if reachable(trace_dir(ex['executionInputId'], rr, pin['profile']['hash'], schema, ver)):
                                 hit = f'recorder={rname} traceSchema={schema} artifactSchemaVersion={ver}'

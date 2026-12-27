@@ -26,7 +26,7 @@ import ./decode
 import ./session
 import ./entities
 import ./sources
-import ../blocktracer/contract/ids
+import ../blocktracer/contract/[ids, version]
 
 type
   TraceResolutionKind* = enum
@@ -234,6 +234,18 @@ proc resolveExec*(store: ObjectStore, session: ChainSession,
     result.reason = "no recording profile or trace schema pinned for chain '" &
       session.chain & "' in " & registryPath(session.contractVersion) &
       "; the trace address cannot be derived (Trace-Artifacts.md §2.1)"
+    return
+
+  # A generation published under another version of the trace address holds its
+  # traces elsewhere. Said by name: the file is not gone, and no other address is
+  # tried, for the reason given below.
+  if session.root.artifactSchemaVersion != ArtifactSchemaVersion:
+    result.kind = trkUnresolvable
+    result.reason = "this generation's traces were published under " &
+      (if session.root.artifactSchemaVersion == 0: "an earlier version"
+       else: "version " & $session.root.artifactSchemaVersion) &
+      " of the trace address, and this reader derives version " &
+      $ArtifactSchemaVersion & " (Trace-Artifacts.md §2.1)"
     return
 
   # THE DISPLAY DECISION, from the pointers of the transaction's code hashes —

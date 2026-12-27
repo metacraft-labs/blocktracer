@@ -88,7 +88,7 @@ the client relies on.
 The objects beside a trace container (its manifest, position stream and call
 trace) depend on which contract classes' source may be shown, and every object
 under `/t/` is immutable. So which classes are shown is an input of the address
-(`artifactSchemaVersion` 2), computed by `deriveDisplayDecisionId` in
+(from `artifactSchemaVersion` 2 on), computed by `deriveDisplayDecisionId` in
 `contract/ids.nim`:
 
 ```
@@ -256,10 +256,10 @@ work:
 - **On-demand trace generation.** `availability: onDemand` is emitted and the
   client can compute the artifact URL, but nothing here records a trace in
   response to a request.
-- **BLAKE3 identity.** The demo derivation uses SHA-1 (Nim stdlib has no BLAKE3)
-  and tags its ids honestly (`sha1:…`). The contract treats ids as opaque, so
-  swapping in BLAKE3 behind `contract/ids.nim` is a producer change, not a
-  contract change.
+- **BLAKE3 for every id.** `traceArtifactId` is BLAKE3 from `artifactSchemaVersion` 3 on
+  (Trace-Artifacts §2.1). `executionInputId`, the recorder build and the profile hash are
+  still SHA-1 and say so (`sha1:…`). The contract treats them as opaque, so replacing them is
+  a producer change, not a contract change; it moves the trace addresses again.
 
 ## Resolved contract decisions (M5b/M5c review, 2026-08-27)
 
@@ -304,7 +304,7 @@ transaction with several executions (Aztec private/public) has one `executionInp
 per execution, which a single top-level field could not represent. §2.2's "lists the
 executions" confirms the per-execution granularity.
 
-### D3 — `root.json` field names (`maps`, `traceSelectionVersion`)
+### D3 — `root.json` field names (`maps`, `traceSelectionVersion`, `artifactSchemaVersion`)
 
 **Decision.** The generation root nests its derived-map references under a `maps`
 object (`summary`, `height`, `blocks`, `addr`, `txstate`), alongside
@@ -319,6 +319,11 @@ JSON field names. `traceSelectionVersion` is taken verbatim from that §2.3b sen
 whole generation from one object. This is the most defensible reading of a genuinely
 silent point; if the real pipeline (M7) needs different names, that is an additive
 contract change under the Publishing-And-Caching §6.1 rule, not a re-interpretation.
+
+**The version of the trace addresses.** `artifactSchemaVersion` (a number, optional) states the
+version that this generation's trace addresses were derived with (Trace-Artifacts §2.1). A root
+without it is from before version 3. When the next generation states another version than the
+one before it, every page of the chain is rendered again once.
 
 **The version's form.** A chain starts at `1`. Each later version is `<n>-<12 hex>`: one more
 than the last, and a digest of the records it was made with. A reader treats it as an opaque

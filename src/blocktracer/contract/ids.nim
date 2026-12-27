@@ -7,15 +7,14 @@
 ## derivation lives in ONE module, the demo generator and the conformance validator
 ## necessarily agree on where every `/t/...` artifact must live.
 ##
-## DEMO STAND-IN NOTE: the real pipeline hashes with BLAKE3. The Nim standard
-## library ships SHA-1 but not BLAKE3, so this demo derivation uses SHA-1 and tags
-## its opaque ids with the algorithm honestly (`sha1:...`). The *contract* treats
-## these ids as opaque strings — the browser cannot recompute `executionInputId`
-## either (Trace-Artifacts.md §2.1) — so swapping in BLAKE3 behind this module is a
-## producer change, not a contract change.
+## `traceArtifactId` is a BLAKE3 hash. The ids that go into it and name an algorithm
+## (`sha1:...`: `executionInputId`, the recorder build, the recording profile) are SHA-1
+## stand-ins that say so. The contract treats those as opaque strings; the browser cannot
+## recompute `executionInputId` either (Trace-Artifacts.md §2.1).
 
 import std/[algorithm, sha1, strutils]
 
+import ./blake3
 import ./sha256
 import ./shards
 export shards   # `shardKeyFor`, `traceShards` and the identifier-keyed path
@@ -25,10 +24,10 @@ export shards   # `shardKeyFor`, `traceShards` and the identifier-keyed path
 const
   ContractTagTrace = "blocktracer/trace/v1"
     ## Domain-separation tag for `traceArtifactId` (Trace-Artifacts.md §2.1). The
-    ## same under every `artifactSchemaVersion`: the version is its own input, so
-    ## a version 2 id (which adds the display decision) never equals a version 1
-    ## one.
-  ArtifactSchemaVersionInt = 2
+    ## same under every `artifactSchemaVersion`: the version is its own input.
+    ## Version 1 hashes with SHA-1; version 2 adds the display decision; version 3
+    ## hashes with BLAKE3.
+  ArtifactSchemaVersionInt = 3
     ## `artifactSchemaVersion` input; kept in lock-step with
     ## version.ArtifactSchemaVersion by the test suite.
   DisplayDecisionPrefix* = "blocktracer/display-decision/v1\n"
@@ -128,8 +127,8 @@ proc deriveDisplayDecisionId*(pairs: openArray[DisplayDecisionPair]): string =
 proc deriveTraceArtifactId*(executionInputId, recorderId, recorderBuild,
                             profileHash, traceSchema,
                             displayDecisionId: string): string =
-  ## `traceArtifactId = base32(hash(...))[0..25]` — Trace-Artifacts.md §2.1,
-  ## `artifactSchemaVersion` 2.
+  ## `traceArtifactId = base32(BLAKE3(...))[0..25]` — Trace-Artifacts.md §2.1,
+  ## `artifactSchemaVersion` 3.
   ## `recorderBuild` is load-bearing: changing the recorder must change the URL so
   ## a stale artifact cannot outlive a bug fix. `displayDecisionId`
   ## (`deriveDisplayDecisionId`) is the last input for the same reason: the
@@ -138,11 +137,11 @@ proc deriveTraceArtifactId*(executionInputId, recorderId, recorderBuild,
   let material = [ContractTagTrace, $ArtifactSchemaVersionInt, executionInputId,
                   recorderId, recorderBuild, profileHash, traceSchema,
                   displayDecisionId].join(idSep)
-  base32Lower(sha1Bytes(material))[0 .. 25]
+  base32Lower(blake3(material))[0 .. 25]
 
 proc deriveTraceArtifactIdV1*(executionInputId, recorderId, recorderBuild,
                               profileHash, traceSchema: string): string =
-  ## The `artifactSchemaVersion` 1 derivation, which had no display decision.
+  ## The `artifactSchemaVersion` 1 derivation: SHA-1, and no display decision.
   ## Artifacts written under it keep their ids (Trace-Artifacts.md §2.1a); this
   ## exists to address them, and no producer writes under it.
   let material = [ContractTagTrace, "1", executionInputId,

@@ -36,6 +36,8 @@ nimcache/
 
 # Compiled test binaries (`nim c -r tests/foo.nim` drops a `tests/foo` next to it)
 /tests/tcontract
+/tests/tblake3
+/tests/tblake3.js
 /tests/tpublish
 /tests/tmutcheck
 /tests/tclientsdk

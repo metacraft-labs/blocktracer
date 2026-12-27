@@ -228,6 +228,9 @@ type
     chain*: string
     generation*: string
     traceSelectionVersion*: string
+    artifactSchemaVersion*: int
+      ## The version of the trace addresses this generation holds (Trace-Artifacts.md §2.1).
+      ## 0: not stated, which is a tree from before version 3.
     summaryPath*: string
     heightPaths*: seq[string]
     blockIndexPaths*: seq[string]
@@ -477,6 +480,7 @@ proc toJson*(x: GenerationRoot): JsonNode =
   result["chain"] = %x.chain
   result["generation"] = %x.generation
   result["traceSelectionVersion"] = %x.traceSelectionVersion
+  if x.artifactSchemaVersion > 0: result["artifactSchemaVersion"] = %x.artifactSchemaVersion
   var maps = newJObject()
   maps["summary"] = %x.summaryPath
   maps["height"] = %x.heightPaths
