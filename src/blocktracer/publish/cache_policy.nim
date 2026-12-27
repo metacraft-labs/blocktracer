@@ -3,7 +3,8 @@
 ## every store takes the header from here, so a pointer moved by a conditional put carries
 ## the same one as a page in a batch.
 ##
-## ONE IMMUTABLE ROW IS SENT: an address segment whose name carries its content hash. The table
+## TWO IMMUTABLE ROWS ARE SENT, both for names that carry a content hash: an address segment
+## and a release asset under `_a/`. The table
 ## gives a year to other classes whose bytes can still change under the same key (a block object
 ## is superseded, a transaction included again keeps its hash), so a key of those classes, like
 ## one that no row names, gets no header and the edge's own rule applies.
@@ -23,6 +24,18 @@ const
   immutableCacheControl* = "public, max-age=31536000, immutable"
     ## A key that other bytes can never take.
 
+func isReleaseAssetName(parts: seq[string]): bool =
+  ## `_a/<16 hex>.<ext>` (the stylesheet, the page's script) and `_a/<16 hex>/<file>` (the
+  ## replay engine: files that import each other share one directory, named by the hash of
+  ## all of them). Any other name under `_a/` says nothing about its bytes.
+  if parts.len < 2 or parts[0] != "_a": return false
+  let name = parts[1]
+  if name.len < 16: return false
+  for c in name[0 ..< 16]:
+    if c notin {'0'..'9', 'a'..'f'}: return false
+  if parts.len == 2: name.len > 17 and name[16] == '.'
+  else: name.len == 16 and "" notin parts and ".." notin parts and "." notin parts
+
 func cacheControlFor*(key: string): string =
   ## "" = no header.
   let k = key.replace('\\', '/')
@@ -41,5 +54,6 @@ func cacheControlFor*(key: string): string =
   elif p.len == 2 and p[0] == "registry" and p[1].startsWith("chains.v") and
        p[1].endsWith(".json"): shortCacheControl
   elif k == "sitemap.xml" or (p[0] == "sitemap" and p.len > 1 and k.endsWith(".xml")): sitemapCacheControl
+  elif isReleaseAssetName(p): immutableCacheControl
   elif k.endsWith(".html") and p[0] notin ["d", "t", "idx", "src"]: pageCacheControl
   else: ""

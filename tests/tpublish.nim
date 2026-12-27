@@ -2301,6 +2301,24 @@ suite "§4 — a mutable object carries its Cache-Control, in the request that w
       checkpoint key
       check cacheControlFor(key) == ""
 
+  test "a release asset is kept for a year only when its name carries its content hash":
+    for key in ["_a/20204154da48a25b.css", "_a/84dab0ef233bd1bc.js", "_a/89e8aacdf9bc1396/worker.js",
+                "_a/89e8aacdf9bc1396/pkg/db_backend.js", "_a/89e8aacdf9bc1396/pkg/db_backend_bg.wasm"]:
+      checkpoint key
+      check cacheControlFor(key) == "public, max-age=31536000, immutable"
+      check strategyOf(classOf(key)) == stKeyExistence
+      check not supersedableKey(key)
+    # Too short, too long, not hex, upper case, no ending, a hash that is not the name, a path
+    # that leads elsewhere, and the addresses whose bytes change with a release.
+    for key in ["_a/0.js", "_a/20204154da48a25.css", "_a/20204154da48a25b0.css", "_a/20204154da48a25g.css",
+                "_a/20204154DA48A25B.css", "_a/20204154da48a25b", "_a/20204154da48a25b.",
+                "_a/app.20204154da48a25b.js", "_a/89e8aacdf9bc139/worker.js",
+                "_a/89e8aacdf9bc13960/worker.js", "_a/engine/worker.js", "_a/89e8aacdf9bc1396/",
+                "_a/89e8aacdf9bc1396/../worker.js", "_a", "_a/", "x/_a/20204154da48a25b.css",
+                "assets/20204154da48a25b.js", "assets/hydrate.js", "replay-engine/worker.js"]:
+      checkpoint key
+      check cacheControlFor(key) == ""
+
   test "an address segment is kept for a year only when its name carries its content hash":
     const digest = "0123456789abcdef0123456789abcdef"
     for name in ["1-1-" & digest, "79889-79889-" & digest]:
@@ -2346,12 +2364,13 @@ echo >> """" & log & """"
     writeFile(dir / "body", "x")
     var items: seq[BulkItem]
     for k in ["aztec/index.html", "aztec/blocks/index.html", "registry/chains.v1.json",
-              "d/aztec/block/0xab.json"]: items.add BulkItem(key: k, srcPath: dir / "body")
+              "d/aztec/block/0xab.json", "_a/89e8aacdf9bc1396/worker.js"]: items.add BulkItem(key: k, srcPath: dir / "body")
     items.add BulkItem(key: "t/ab/cd/x/manifest.json", srcPath: dir / "body", createOnly: true)
     let calls = sent(proc () = s.putMany(items))
-    check calls.len == 4
+    check calls.len == 5
     for (key, value) in {"./aztec/index.html": pageCc, "./aztec/blocks/index.html": pageCc,
                          "./registry/chains.v1.json": shortCc, "./d/aztec/block/0xab.json": "",
+                         "./_a/89e8aacdf9bc1396/worker.js": "public, max-age=31536000, immutable",
                          "t/ab/cd/x/manifest.json": ""}:
       checkpoint key
       let mine = calls.filterIt(key in it)
