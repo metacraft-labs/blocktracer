@@ -33,6 +33,7 @@ import blocktracer/contract/versionidx  # the per-chain ledger-version index (gl
 import blocktracer/demo/generator
 import blocktracer/contract/entrypage  # `entryPagesRender`: the root's render declaration
 import blocktracer/chain/ingest
+import blocktracer/chain/bundle_choice  # `conflictLine`: one bundle conflict per log line
 import blocktracer/chain/rederive  # `nodeDebugDigester`: the digest tool a production ingest runs
 import blocktracer/contract/container_encoding
 
@@ -657,15 +658,25 @@ proc exportSite() =
     # pinned binding would be published at the bytecode level here while the chain ingest
     # admits it. `node` is on the build's PATH (`packages.default`'s `nodejs`); a missing
     # one makes the digester answer "not recomputed", which withholds, never admits.
-    let ing = ingestSnapshot(IngestConfig(outDir: OutputDir,
-                                          snapshotDir: snapshotDir,
-                                          scope: isCuratedIfWhole,
-                                          containerEncoding: PublishedEncoding,
-                                          # This export renders the chain's home and
-                                          # entry pages, so its root declares them.
-                                          renderLayer: entryPagesRender(),
-                                          debugDigest: nodeDebugDigester(
-                                            repoRoot() / "tools" / "chain" / "debug-digest.mjs")))
+    # A CAPTURE WHOSE TRANSACTIONS OFFER CONFLICTING SOURCE BUNDLES is refused (this is a
+    # fixed capture build), and every conflict is printed here, one per line, before
+    # the refusal: its message is bounded so that it survives Nim's printer of an
+    # uncaught exception, and it points to these lines for the whole list.
+    let ing =
+      try:
+        ingestSnapshot(IngestConfig(outDir: OutputDir,
+                                    snapshotDir: snapshotDir,
+                                    scope: isCuratedIfWhole,
+                                    containerEncoding: PublishedEncoding,
+                                    # This export renders the chain's home and
+                                    # entry pages, so its root declares them.
+                                    renderLayer: entryPagesRender(),
+                                    debugDigest: nodeDebugDigester(
+                                      repoRoot() / "tools" / "chain" / "debug-digest.mjs")))
+      except BundleConflictError as e:
+        echo "  ! source bundle conflicts in " & snapshotDir & " (" & $e.conflicts.len & "):"
+        for c in e.conflicts: echo "    " & conflictLine(c)
+        raise
     # A chain with NO traces is reported as such rather than omitted. It is the
     # expected outcome on a chain whose transactions arrive further apart than
     # the replay window is wide, and a build log that quietly said nothing about
