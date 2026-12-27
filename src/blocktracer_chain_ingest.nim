@@ -65,7 +65,7 @@
 ## name for the case the zero value existed for: publishing into a store whose
 ## delivery layer does not set the header.
 
-import std/[json, os, parseopt]
+import std/[json, os, parseopt, sequtils]
 import blocktracer/chain/ingest
 import blocktracer/chain/bundle_choice
 import blocktracer/contract/container_encoding
@@ -249,8 +249,8 @@ proc main() =
     "transactions": ing.transactions,
     "withTrace": ing.withTrace,
     "divergent": ing.divergent,
-    # Moved by a reorganisation and recorded again with other bytes: the published trace stays.
-    "tracesKept": ing.tracesKept,
+    # Recorded again with other bytes, each with why: the published trace stays.
+    "tracesKept": ing.tracesKept.mapIt(%*{"tx": it.tx, "reason": it.reason}),
     "pruned": ing.pruned,
     "containerBytes": ing.containerBytes,
     "observedBlocks": ing.observedBlocks,

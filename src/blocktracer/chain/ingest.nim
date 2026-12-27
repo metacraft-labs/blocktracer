@@ -92,7 +92,7 @@
 ## actually had. Both are answers about source that nobody measured, so neither
 ## is published.
 
-import std/[json, os, algorithm, sets, sha1, strutils, tables, times]
+import std/[json, os, algorithm, sha1, strutils, tables, times]
 import ../contract/[model, ids, version, identifier_encoding, chain_profile, trace_record]
 import ../publish/encoding
 import ./refusal_reasons
@@ -330,15 +330,18 @@ type
       ## sha256). Flipping this before that lands would hand compressed bytes to
       ## every existing consumer with nothing telling them so.
 
+  KeptTrace* = object
+    tx*, reason*: string
+
   IngestResult* = object
     chain*: string
     scope*: IngestScope
     blocks*: int
     transactions*: int
     withTrace*: int        ## transactions that got a container (ready + divergent)
-    tracesKept*: seq[string]
-      ## Transactions a reorganisation moved and whose new recording differs from the published
-      ## one at the same address: the published trace and its record stay.
+    tracesKept*: seq[KeptTrace]
+      ## Transactions whose new recording differs from the published one at the same address:
+      ## the published trace and its record stay.
     divergent*: int        ## recorded, but the effects did not reproduce
     pruned*: int           ## visible to the node, no longer replayable
     containerBytes*: int   ## total bytes of published containers
@@ -459,6 +462,10 @@ type
       ## the deciding transaction's artifact entry for the class, which a bundle
       ## re-derived from its release takes its attestation from
 
+  TraceAt = object
+    ## Where a run put a transaction's trace, and the recorder its address names.
+    dir, recorder, build: string
+
   ClassVerdict = object
     ## What one transaction with entries of its own decided for a class: whether it
     ## shows the class at source level, and the binding its records state.
@@ -484,6 +491,16 @@ proc changesPublished(cfg: IngestConfig, dir: string): bool =
   if cfg.baseDir.len == 0 or not dirExists(cfg.outDir / dir): return false
   for f in walkDirRec(cfg.outDir / dir, relative = true):
     if fileExists(cfg.baseDir / dir / f): return true
+
+proc baseTraceRecords(cfg: IngestConfig, chain: string): Table[string, seq[string]] =
+  ## Delta mode: every version of its own a record has in the base, by the record's file name
+  ## (`txStateKey`), those that no generation lists any more included.
+  let dir = cfg.baseDir / "d" / chain / "ts"
+  if cfg.baseDir.len == 0 or not dirExists(dir): return
+  for kind, p in walkDir(dir, relative = true):
+    if kind != pcDir or not p.startsWith(OwnVersionPrefix): continue
+    for f in walkDirRec(dir / p): result.mgetOrPut(f.splitFile.name, @[]).add p
+  for versions in result.mvalues: versions.sort()
 
 proc isAlwaysWritten(rel: string): bool =
   ## Generation-scoped objects, pointers and the registry are decided by their own
@@ -2500,7 +2517,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # Delta mode's view of what the base generation lists, and the per-epoch
   # transaction states the loop below collects (M1/M2; see `IngestConfig.baseDir`).
   let baseShards = cfg.baseListing(chain)
-  var traceRecords: seq[tuple[tx: string, node: JsonNode, edges: seq[CodeEdge]]]   # written at the end
+  var traceRecords: seq[tuple[tx: string, node: JsonNode, edges: seq[CodeEdge],
+                              factsBlock, nowIn: string, trace: TraceAt]]   # written at the end
   var traceRecordAt: Table[string, int]
   # The render layer the root will declare, settled while the base is first read so a
   # delta asked to change it is refused before it writes (`IngestConfig.renderLayer`).
@@ -2508,7 +2526,6 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   var txStateByEpoch = initTable[int, JsonNode]()
   var txStateLegacy = initOrderedTable[string, JsonNode]()   # path -> object
   var stateOfTx = initTable[string, JsonNode]()              # hash -> its entry in either form
-  var keptTraces = initHashSet[string]()                     # hash: the published trace stays
 
   # ---- blocks --------------------------------------------------------------
   # Every enumerated block is published, including the empty ones. A block list
@@ -4004,7 +4021,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
 
     # -- the §7.0 overlay ----------------------------------------------------
     var et: ExecTrace
-    var traceDir = ""        # where this run put the transaction's trace; "" when it has none
+    var traceAt: TraceAt     # where this run put the transaction's trace; `dir` "" when it has none
     # THE ROW'S OWN CLOSED-SET MEMBER, HOISTED TO THE SCOPE THAT PUBLISHES THE
     # OVERLAY. `rr` is bound inside the not-replayed branch, beside the rules
     # that validate it, and that is where it belongs; the overlay rows are built
@@ -4362,7 +4379,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
                                       pRef.hash, traceSchema, displayDecisionId)
       let shards = traceShards(tid)
       let dir = "t" / shards.a / shards.b / tid
-      traceDir = dir
+      traceAt = TraceAt(dir: dir, recorder: txRRef.id, build: txRRef.build)
       cfg.writeBytes(dir / "trace.ct", storedCt)
 
 
@@ -5024,20 +5041,11 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       else:
         TraceSelection(chain: chain, tx: txHash, executions: etRows,
                        hasSingle: false)
-    # A TRANSACTION THAT A REORGANISATION MOVED IS REPLAYED AGAIN, in another block, and its
-    # recording can differ. The address of a trace names the transaction and the recorder, not
-    # the block, and a published object is never rewritten: the publisher would refuse this and
-    # every later run. So the published trace stays, with its record (Static-Site-Architecture
-    # §2.3b), and the result names it. A trace that differs for any other reason is still the
-    # publisher's to refuse.
-    if traceDir.len > 0 and firstServedElsewhere(servedFacts, blockHash) and
-       cfg.changesPublished(traceDir):
-      removeDir(cfg.outDir / traceDir)
-      keptTraces.incl txHash
     let recordNode = overlay.toJson
     if servedFacts != nil: recordNode.addReplay(servedFacts, factsNode)
     let record = (tx: txHash, node: recordNode,
-                  edges: (if txWithheld.len > 0: newSeq[CodeEdge]() else: codeEdges))
+                  edges: (if txWithheld.len > 0: newSeq[CodeEdge]() else: codeEdges),
+                  factsBlock: servedBlock(servedFacts), nowIn: blockHash, trace: traceAt)
     if txHash in traceRecordAt: traceRecords[traceRecordAt[txHash]] = record  # the last row wins
     else:
       traceRecordAt[txHash] = traceRecords.len
@@ -5225,22 +5233,51 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   let noClass = deriveDisplayDecisionId(newSeq[DisplayDecisionPair]())
   let ownVersions = cfg.baseTraceVersions(baseShards)
   var decisions = initTable[string, string]()
-  var tracesKept: seq[string]
+  var tracesKept: seq[KeptTrace]
+  var ownInBase: Table[string, seq[string]]
+  var ownInBaseRead = false
+  proc publishedRecord(tx: string, trace: TraceAt, decision: string): tuple[version: string, node: JsonNode] =
+    ## The base's record of the trace it holds at `trace`; `node` is nil when none fits. The
+    ## one its generation reads comes first, then every other: a transaction that left the
+    ## chain and came back is in no list, and a source decision can go back to an older one.
+    let key = txStateKey(identifierEncoding, tx)
+    if not ownInBaseRead:
+      ownInBase = cfg.baseTraceRecords(chain)
+      ownInBaseRead = true
+    for version in @[ownVersions.getOrDefault(key, tsv), tsv] & ownInBase.getOrDefault(key):
+      let node = cfg.baseJson(traceSelectionPath(chain, version, tx, identifierEncoding))
+      if fitsTrace(node, trace.recorder, trace.build, decision): return (version, node)
   for r in traceRecords:
-    if r.tx in keptTraces:
-      let version = ownVersions.getOrDefault(txStateKey(identifierEncoding, r.tx), tsv)
-      let rel = traceSelectionPath(chain, version, r.tx, identifierEncoding)
-      if not fileExists(cfg.baseDir / rel) or r.tx notin stateOfTx:
-        raise newException(ValueError, "transaction " & r.tx & " has a published trace and no " & rel)
-      if version != tsv: stateOfTx[r.tx]["traceVersion"] = %version
-      tracesKept.add r.tx
-      continue
     if r.edges.len > 0:
       var key = ""
       for e in r.edges: key.add e.codeHash & "\n"
       if key notin decisions:
         decisions[key] = cfg.publishedDecisionId(chain, r.edges, publishedJudged)
       if decisions[key] != noClass: r.node["sourceDecision"] = %decisions[key]
+    # A TRANSACTION CAN BE RECORDED AGAIN WITH OTHER BYTES, in another block after a
+    # reorganisation above all. The address of a trace names the transaction, its recorder and
+    # the source decision, not the block, and a published object is never rewritten: the
+    # publisher would refuse this run and every later one. So for each such transaction, for
+    # whatever reason, the published trace stays, with the record that belongs to it
+    # (Static-Site-Architecture §2.3b), and the result names it. Where the base holds no
+    # record that fits, nothing is kept: the publisher refuses, as it does without a base.
+    var recordedIn = r.nowIn
+    if r.trace.dir.len > 0 and cfg.baseDir.len > 0 and dirExists(cfg.baseDir / r.trace.dir):
+      let published = publishedRecord(r.tx, r.trace, r.node{"sourceDecision"}.getStr)
+      if published.node != nil:
+        let was = recordedBlock(published.node, r.factsBlock)
+        if cfg.changesPublished(r.trace.dir):
+          if r.tx notin stateOfTx:
+            raise newException(ValueError, "transaction " & r.tx & " has a published trace and no state " &
+              "entry that could name its record")
+          removeDir(cfg.outDir / r.trace.dir)
+          if published.version != tsv: stateOfTx[r.tx]["traceVersion"] = %published.version
+          tracesKept.add KeptTrace(tx: r.tx, reason: (
+            if was.len > 0 and was != r.nowIn: "recorded again in another block, with other bytes"
+            else: "recorded again in the same block, with other bytes"))
+          continue
+        recordedIn = was           # the same bytes: the published recording
+    r.node.addRecordedBlock(r.factsBlock, recordedIn)
     let bytes = r.node.pretty & "\n"
     let state = stateOfTx.getOrDefault(r.tx)
     var version = ownVersions.getOrDefault(txStateKey(identifierEncoding, r.tx), tsv)

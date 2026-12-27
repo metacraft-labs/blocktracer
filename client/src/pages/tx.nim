@@ -188,6 +188,9 @@ proc txPage*(chain: string, v: TxView, info: ChainInfo): string =
       of akOnItsWay:
         "come from the execution trace. It is recorded and on its way to this " &
         "site, so this section is empty until it arrives."
+      of akReplaced:
+        "come from the execution trace. The block that held this transaction " &
+        "is no longer on the chain, so no trace is shown and this section is empty."
       of akUnstated:
         "come from the execution trace. No trace was recorded for this " &
         "execution. The reason above states why; this build does not " &
@@ -355,7 +358,7 @@ proc txPage*(chain: string, v: TxView, info: ChainInfo): string =
           # A TRACE ON ITS WAY HAS A MEMBER TOO, AND NOBODY REFUSED ANYTHING: the execution was
           # replayed. It gets the plain note (Static-Site-Architecture §2.3a).
           if v.executions.len == 1 and v.executions[0].refusalReason.len > 0 and
-             absenceKind(v.executions[0].refusalReason, isRetiredNetwork(chain)) != akOnItsWay:
+             absenceKind(v.executions[0].refusalReason, isRetiredNetwork(chain)) notin {akOnItsWay, akReplaced}:
             p(class = "note refusal", `data-refusal` = v.executions[0].refusalReason):
               span(class = "refusal-label"): text "Refused"
               text " — "
@@ -376,7 +379,7 @@ proc txPage*(chain: string, v: TxView, info: ChainInfo): string =
                   # Rendering both as a bare reason would put the strongest
                   # available evidence for their difference in the prose alone.
                   if e.refusalReason.len > 0 and
-                     absenceKind(e.refusalReason, isRetiredNetwork(chain)) != akOnItsWay:
+                     absenceKind(e.refusalReason, isRetiredNetwork(chain)) notin {akOnItsWay, akReplaced}:
                     span(class = "refusal", `data-refusal` = e.refusalReason):
                       span(class = "refusal-label"): text "Refused"
                       text " — "

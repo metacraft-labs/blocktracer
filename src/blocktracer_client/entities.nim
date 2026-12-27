@@ -82,8 +82,8 @@ proc withdrawPromise(s: var TraceSelection) =
   ## its way is no longer so. The record is immutable, so its reader says it.
   proc fix(e: var ExecTrace) =
     if e.refusalReason != "trace-pending": return
-    e.refusalReason = ""
-    e.reason = "The block that held this transaction was replaced before its trace reached this site."
+    e.refusalReason = "block-replaced"      # a reader's word, in no record (`viewutil.absenceKind`)
+    e.reason = "The block that held this transaction was replaced, so no trace is shown for it here."
   if s.hasSingle: s.singleTrace.fix
   for e in s.executions.mitems: e.fix
 

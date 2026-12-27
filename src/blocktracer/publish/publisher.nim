@@ -1564,8 +1564,8 @@ proc keepsStoredCopy*(key: string, opts: PublishOptions): bool =
   ## * `/t/**` containers and manifests (`stContentHash`) are never overwritten;
   ## * any other content (`stKeyExistence`) is skipped when present, unless the run
   ##   supersedes it: under `refreshContent`, for a block object always, and for a trace
-  ##   record under `pointerCas` (`supersedes`), a differing stored copy is replaced by the
-  ##   tree's bytes.
+  ##   record or a transaction's facts under `pointerCas` (`supersedes`), a differing stored
+  ##   copy is replaced by the tree's bytes.
   if key in opts.overwritePages: return false
   case strategyOf(classOf(key))
   of stUnconditional: false

@@ -159,6 +159,10 @@ const arms = [
     mutate: (root) => rmSync(join(root, "d/aztec/g/g1/txstate"), { recursive: true }),
     expectFail: /the state entries at d\/aztec\/g\/g1\/txstate\/e0\.json cannot be read/ },
 
+  { name: "own-version-without-its-root", setup: (root) => { base(root); lateTrace(root); },
+    mutate: (root) => rmSync(join(root, "d/aztec/g/g1/root.json")),
+    expectFail: /the root of the generation g1 cannot be read/ },
+
   // ── the vacuous-pass direction ──────────────────────────────────────────
   { name: "nothing-is-ready", setup: (root) => base(root),
     mutate: (root) => build(root, { rows: [

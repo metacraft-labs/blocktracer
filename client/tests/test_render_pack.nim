@@ -28,6 +28,8 @@ import ../src/reader
 import ../src/viewutil
 import ../src/hash_index
 import ../../src/blocktracer/chain/ingest
+from ../../src/blocktracer/chain/display_decision import fileReader
+from ../../src/blocktracer/chain/source_display import ownTraceVersions
 import ../../src/blocktracer/demo/generator
 from ../../src/blocktracer/publish/objectstore import newLocalObjectStore
 from ../../src/blocktracer/publish/publisher import storedTraceConflicts
@@ -592,11 +594,16 @@ suite "a trace that arrives after its transaction was published":
       createDir((to / f).parentDir)
       copyFile(tick / f, to / f)
   proc otherBytes(snap, tx: string) =
-    ## The container of `tx` recorded again: as long, and not the same bytes.
+    ## The container of `tx` recorded again: as long, and not the same bytes, with one step more.
     let f = snap / "ct" / tx & ".ct"
     var b = readFile(f)
     b[^1] = char(ord(b[^1]) xor 1)
     writeFile(f, b)
+    let s = snap / "snapshot.json"
+    let d = parseJson(readFile(s))
+    for t in d["transactions"]:
+      if t["txHash"].getStr == tx: t["instructionsExecuted"] = %(t["instructionsExecuted"].getInt + 1)
+    writeFile(s, pretty(d, 1))
   proc conflicts(origin, tick: string): seq[string] =
     ## The trace objects of `tick` the publisher refuses over `origin`, as it does before its
     ## first write.
@@ -620,8 +627,9 @@ suite "a trace that arrives after its transaction was published":
     over(dir / "one", dir / "tick4", dir / "four")
     check not view(dir / "four", late).hasState
     let page = renderRoute(newDataRoot(dir / "four"), "/" & slug & "/tx/" & late).body
-    check "was replaced before its trace reached this site" in page
-    check "on its way" notin page
+    check "was replaced, so no trace is shown for it here" in page
+    check "on its way" notin page and "class=\"refusal-label\"" notin page
+    check "No trace was recorded for this" notin page
 
   test "one recorded again in another block, with other bytes, keeps its published trace: no run refuses":
     copyDir(capture, dir / "s5")
@@ -630,7 +638,7 @@ suite "a trace that arrives after its transaction was published":
     let was = view(dir / "two", again)
     let res = ingestSnapshot(IngestConfig(outDir: dir / "tick5", snapshotDir: dir / "s5", generation: "g5",
       baseDir: dir / "two"))
-    check again in res.tracesKept
+    check res.tracesKept == @[KeptTrace(tx: again, reason: "recorded again in another block, with other bytes")]
     check conflicts(dir / "two", dir / "tick5").len == 0
     over(dir / "two", dir / "tick5", dir / "five")
     let now = view(dir / "five", again)
@@ -643,17 +651,113 @@ suite "a trace that arrives after its transaction was published":
     # And so does the run after it, whose base already has the new blocks.
     let next = ingestSnapshot(IngestConfig(outDir: dir / "tick6", snapshotDir: dir / "s5", generation: "g6",
       baseDir: dir / "five"))
-    check again in next.tracesKept
+    check next.tracesKept == res.tracesKept
     check conflicts(dir / "five", dir / "tick6").len == 0
 
-  test "CONTROL: other bytes for a transaction that did not move are still the publisher's to refuse":
+  proc tick(base, snap, name: string): IngestResult =
+    ## One publish of `snap` over the tree `base`: its output in `tick-name`, the site after it
+    ## in `site-name`. The publisher refuses none of it, and what is served is valid.
+    result = ingestSnapshot(IngestConfig(outDir: dir / "tick-" & name, snapshotDir: snap,
+      generation: "g-" & name, baseDir: base))
+    let refused = conflicts(base, dir / "tick-" & name)
+    doAssert refused.len == 0, name & ": " & refused.join("\n")
+    over(base, dir / "tick-" & name, dir / "site-" & name)
+    let found = validateTree(dir / "site-" & name)
+    doAssert found.len == 0, name & ": " & found.join("\n")
+  proc without(snap, tx: string): string =
+    ## The capture `snap` in which the block of `tx` is another one that does not hold it.
+    result = snap & "-gone"
+    copyDir(snap, result)
+    let at = parseJson(readFile(snap / "snapshot.json"))["transactions"].elems.filterIt(
+      it["txHash"].getStr == tx)[0]["blockNumber"].getInt
+    let blk = parseJson(readFile(snap / "snapshot.json"))["blocks"].elems.filterIt(it["number"].getInt == at)[0]
+    doAssert blk["transactions"].len == 1, "the fixture: the block holds this transaction only"
+    replaceFrom(result, at, proc (d: JsonNode) =
+      for b in d["blocks"]:
+        if b["number"].getInt == at: b["transactions"] = newJArray()
+      var kept = newJArray()
+      for t in d["transactions"]:
+        if t["txHash"].getStr != tx: kept.add t
+      d["transactions"] = kept
+      d["counts"]["transactions"] = %kept.len
+      d["counts"]["accountedFor"] = %kept.len)
+
+  test "traced in a second block and back in its first with other bytes: the trace stays":
+    copyDir(capture, dir / "second")
+    replaceFrom(dir / "second", Again)
+    copyDir(capture, dir / "back")
+    otherBytes(dir / "back", again)
+    check tick(dir / "one", dir / "second", "second").tracesKept.len == 0
+    let was = recordOf(dir / "site-second", again)
+    check was{"recordedIn"}.getStr.len > 0
+    for (base, name) in [("site-second", "back"), ("site-back", "back2")]:
+      checkpoint name
+      check tick(dir / base, dir / "back", name).tracesKept.mapIt(it.tx) == @[again]
+      check recordOf(dir / "site-" & name, again) == was
+
+  test "one whose trace arrived, that left the chain and came back with other bytes, has its trace":
+    let was = recordOf(dir / "two", late)
+    copyDir(capture, dir / "returned")
+    for i in 1 .. 2: replaceFrom(dir / "returned", Late)     # a third block, not the one without it
+    otherBytes(dir / "returned", late)
+    discard tick(dir / "two", without(capture, late), "left")
+    check not view(dir / "site-left", late).hasState
+    let page = renderRoute(newDataRoot(dir / "site-left"), "/" & slug & "/tx/" & late).body
+    check "so no trace is shown for it here" in page and "before its trace reached" notin page
+    let res = tick(dir / "site-left", dir / "returned", "returned")
+    check res.tracesKept.mapIt(it.tx) == @[late]
+    check recordOf(dir / "site-returned", late) == was
+    check view(dir / "site-returned", late).selection.allExecTraces.anyIt(it.availability == taReady)
+
+  test "other bytes in the same block, which no rule expects: that transaction keeps its trace, the run goes on":
     copyDir(capture, dir / "s7")
     otherBytes(dir / "s7", again)
-    let res = ingestSnapshot(IngestConfig(outDir: dir / "tick7", snapshotDir: dir / "s7", generation: "g7",
-      baseDir: dir / "two"))
-    check res.tracesKept.len == 0
+    let was = recordOf(dir / "two", again)
+    check tick(dir / "two", dir / "s7", "same").tracesKept ==
+      @[KeptTrace(tx: again, reason: "recorded again in the same block, with other bytes")]
+    check recordOf(dir / "site-same", again) == was
+
+  test "CONTROL: a publish that has no record to keep is still the publisher's to refuse":
+    discard ingestSnapshot(IngestConfig(outDir: dir / "tick7", snapshotDir: dir / "s7", generation: "g7"))
     let refused = conflicts(dir / "two", dir / "tick7")
     check refused.len > 0 and refused.anyIt("trace.ct" in it)
+    # The base holds the trace, and its record says another source decision: nothing is kept.
+    copyDir(dir / "two", dir / "misfit")
+    for f in walkDirRec(dir / "misfit" / "d" / slug / "ts"):
+      if f.splitFile.name != again.toLowerAscii: continue
+      let r = parseJson(readFile(f))
+      r["sourceDecision"] = %"another decision"
+      writeFile(f, pretty(r) & "\n")
+    let res = ingestSnapshot(IngestConfig(outDir: dir / "tick8", snapshotDir: dir / "s7", generation: "g8",
+      baseDir: dir / "misfit"))
+    check res.tracesKept.len == 0
+    check conflicts(dir / "misfit", dir / "tick8").len > 0
+
+  test "a late trace on a chain not ordered by height: the block that lists the transaction is found":
+    let tree = dir / "noheight"
+    copyDir(dir / "two", tree)
+    let facts = view(tree, late).facts
+    for p in parseJson(readFile(tree / "d" / slug / "g" / "g2" / "root.json"))["maps"]["txstate"]:
+      let d = parseJson(readFile(tree / p.getStr))
+      if d["states"]{late.toLowerAscii} == nil: continue
+      d["states"][late.toLowerAscii]["inclusion"].delete "height"
+      writeFile(tree / p.getStr, pretty(d) & "\n")
+    for f in walkDirRec(tree / "d" / slug / "tx"):
+      if f.splitFile.name != late.toLowerAscii: continue
+      let d = parseJson(readFile(f))
+      d["order"] = %*{"kind": "globalVersion", "version": "7"}
+      writeFile(f, pretty(d) & "\n")
+    let p = pointer(dir / "one", slug)
+    let routes = routesAffectedBy(newDataRoot(tree), RenderDelta(chain: slug,
+      prevHead: p["head"]["height"].getInt, prevFinalized: p["finalized"]["height"].getInt,
+      prevGeneration: "g1"))
+    check ("/" & slug & "/block/" & facts.order.obBlock) in routes
+
+  test "a generation whose root cannot be read is an error, not one without records of their own":
+    check ownTraceVersions(fileReader([dir / "two"]), slug).versionOf.len > 0
+    copyDir(dir / "two", dir / "noroot")
+    removeFile(dir / "noroot" / "d" / slug / "g" / "g2" / "root.json")
+    check "the root of the generation g2 cannot be read" in ownTraceVersions(fileReader([dir / "noroot"]), slug).error
 
 suite "the first publish after every trace address moved":
   # The published state is one of artifactSchemaVersion 1: its traces lie at the version 1

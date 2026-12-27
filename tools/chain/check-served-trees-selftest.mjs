@@ -2721,9 +2721,10 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   + 9
   // Every caller publishes through the scan (scanned-publish.mjs, the follower).
   + 9
-  // The publisher's own in-process scan, its run-before-any-write arm, its two mutants,
-  // and --backend s3's zero writes on a failing scan with its control and mutant.
-  + 10
+  // The publisher's own in-process scan (its control and four kinds of container), its
+  // run-before-any-write arm, its two mutants, and --backend s3's zero writes on a failing
+  // scan with its control and mutant.
+  + 11
   // A transaction the served generation withholds: five arms and a mutant.
   + 6
   // The objects beside a withheld transaction's container: four arms and a control per

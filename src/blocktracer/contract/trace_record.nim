@@ -10,6 +10,9 @@
 ## again. What the replay established then stands in the record: `replay` (its figures) and
 ## `codeEdges` (the contracts it ran). Every reader takes them from there, through `withReplay`,
 ## because the address of the trace is derived from those contracts.
+##
+## `recordedIn` is the block the trace was recorded in, where that is not the block the facts
+## name. A trace's address names neither, so this is how a publish knows whose recording it is.
 
 import std/[json, strutils]
 import ./sha256
@@ -36,10 +39,33 @@ proc addReplay*(record, servedFacts, facts: JsonNode) =
   if servedFacts{"codeEdges"} != facts{"codeEdges"}:
     record["codeEdges"] = (if facts{"codeEdges"} == nil: newJArray() else: facts["codeEdges"])
 
-proc firstServedElsewhere*(servedFacts: JsonNode, blockHash: string): bool =
-  ## Whether the facts already served of a transaction name another block than `blockHash`,
-  ## the one that holds it now. False when none are served.
-  servedFacts != nil and servedFacts{"order"}{"block"}.getStr != blockHash
+proc servedBlock*(servedFacts: JsonNode): string =
+  ## The block the facts already served of a transaction name; "" when none are served, or on a
+  ## chain whose transactions are not ordered by block.
+  (if servedFacts != nil: servedFacts{"order"}{"block"}.getStr else: "")
+
+proc recordedBlock*(record: JsonNode, factsBlock: string): string =
+  ## The block the trace of `record` was recorded in.
+  result = record{"recordedIn"}.getStr
+  if result.len == 0: result = factsBlock
+
+proc addRecordedBlock*(record: JsonNode, factsBlock, recordedIn: string) =
+  ## Say in `record` where its trace was recorded, when the facts name another block.
+  if recordedIn.len > 0 and factsBlock.len > 0 and recordedIn != factsBlock:
+    record["recordedIn"] = %recordedIn
+
+proc fitsTrace*(record: JsonNode, recorderId, recorderBuild, sourceDecision: string): bool =
+  ## Whether `record` is one of a trace by this recorder under this source decision (""
+  ## when it admits no source): the parts of the trace's address that a record states.
+  if record == nil or record.kind != JObject or
+     record{"sourceDecision"}.getStr != sourceDecision: return false
+  proc fits(e: JsonNode): bool =
+    e != nil and e.kind == JObject and e{"availability"}.getStr in ["ready", "divergent"] and
+      e{"recorder"}{"id"}.getStr == recorderId and e{"recorder"}{"build"}.getStr == recorderBuild
+  if fits(record{"trace"}): return true
+  if record{"executions"} != nil and record["executions"].kind == JArray:
+    for e in record["executions"]:
+      if fits(e): return true
 
 proc addsReplay*(record: JsonNode): bool =
   ## Whether `record` says of the replay what the facts do not.

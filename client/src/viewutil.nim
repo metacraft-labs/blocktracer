@@ -142,6 +142,7 @@ type
     akStranded      ## it could have been had, and the network that would serve
                     ## the repair has since been retired
     akOnItsWay      ## replayed and recorded; the trace file has not arrived yet
+    akReplaced      ## its trace was on its way, and its block is no longer on the chain
     akUnstated      ## a member this build does not recognise — claim nothing
 
 func absenceKind*(refusalReason: string; networkRetired: bool): AbsenceKind =
@@ -189,6 +190,7 @@ func absenceKind*(refusalReason: string; networkRetired: bool): AbsenceKind =
   # BEFORE THE RETIRED NETWORK IS ASKED ABOUT: the replay is finished, so nothing is
   # needed from the network any more (Static-Site-Architecture §2.3a).
   if refusalReason == "trace-pending": return akOnItsWay
+  if refusalReason == "block-replaced": return akReplaced     # `entities.withdrawPromise`
   case refusalReasonDurability(refusalReason)
   of "permanent": akUnobservable
   of "repairable":
@@ -231,6 +233,7 @@ proc availabilityLabel*(a: TraceAvailability; refusalReason: string;
     # the NOTE carries the why, which is a DIFFERENT why from akUnobservable's.
     of akStranded: "Not observable"
     of akOnItsWay: "Trace on its way"
+    of akReplaced: "No trace shown"
     of akUnstated: "No trace published"
   of taDivergent: "Debug (divergent)"
 
@@ -399,6 +402,7 @@ proc availabilityState*(a: TraceAvailability; refusalReason: string;
     # the NOTE carries the why, which is a DIFFERENT why from akUnobservable's.
     of akStranded: "Not observable"
     of akOnItsWay: "Trace on its way"
+    of akReplaced: "No trace shown"
     of akUnstated: "No trace published"
   of taDivergent: "Divergent"
 
@@ -613,6 +617,8 @@ proc availabilityNote*(a: TraceAvailability; refusalReason: string;
       "No trace was produced for this execution, and none can be now: what stopped it was on our side, but the network that would serve the repair has since been retired. The published reason states what this run did not do — it was written while that repair was still possible."
     of akOnItsWay:
       "This execution was replayed and its trace is recorded. The trace file is on its way to this site, and a later update adds it."
+    of akReplaced:
+      "The block that held this transaction is no longer on the chain, so no trace is shown for it here."
     of akUnstated:
       "No trace is published for this execution. The published reason states why; this build does not recognise its id, so it makes no claim about whether one can be had."
   of taUnsupported:

@@ -333,7 +333,8 @@ carries `traceVersion`, and its record is read under that version instead of the
 `c-` and 32 hex digits of the SHA-256 of the record's bytes. Such a record can also carry
 `replay` and `codeEdges`, which a reader takes in place of `native.replay` and `codeEdges` of
 the transaction's facts (`src/blocktracer/contract/trace_record.nim`, `withReplay`). Any record
-can carry `sourceDecision`, the display decision its pages were rendered under.
+can carry `sourceDecision`, the display decision its pages were rendered under, and
+`recordedIn`, the hash of the block its trace was recorded in when the facts name another one.
 
 ## `/idx/**` and entry-page decisions (M5c completion, 2026-08-27)
 

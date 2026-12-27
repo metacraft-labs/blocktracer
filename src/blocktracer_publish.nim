@@ -331,7 +331,7 @@ proc main() =
       if r.haltedBeforePointer:
         echo "  HALTED before pointer flip (content is in place, not yet visible)"
       if r.traceRecordsSuperseded.len > 0:
-        echo "  trace records superseded: ", r.traceRecordsSuperseded.len,
+        echo "  records, facts replaced : ", r.traceRecordsSuperseded.len,
           " (every key in the --report file, for an edge purge)"
         for k in r.traceRecordsSuperseded[0 ..< min(5, r.traceRecordsSuperseded.len)]: echo "    > ", k
       if r.traceRecordsKept.len > 0:
