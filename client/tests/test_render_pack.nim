@@ -26,6 +26,7 @@ import ../src/viewutil
 import ../src/hash_index
 import ../../src/blocktracer/chain/ingest
 import ../../src/blocktracer/demo/generator
+import ./hydration_output
 
 let repo = currentSourcePath().parentDir.parentDir.parentDir
 let work = getTempDir() / ("bt-render-pack-" & $getCurrentProcessId())
@@ -795,6 +796,115 @@ suite "the pack CLI: S2 delta shards make a tick's hashes findable before a rele
     let meta = parseJson(readFile(work / "pack-again" / "idx" / "hash" / "meta.json"))
     check meta["deltas"].len == 1
 
+
+suite "a pack carries the hydration bundle its pages name":
+  # A second compilation of the CLI, with the define a deployed exporter has. The one
+  # above has none, and is the control for the build that hydrates nothing.
+  let exe = work / "static_export_hydrated"
+  let (buildOut, code) = execCmdEx("nim c --mm:orc -d:isServer -d:release --hints:off " &
+    "--warnings:off -d:hydrationBundle=/assets/hydrate.js --nimcache:" & work / "nc-hydrated" &
+    " -o:" & exe & " " & (repo / "client" / "src" / "static_export.nim"))
+  if code != 0: checkpoint buildOut
+  let bundle = work / "bundle.js"
+  const Bytes = "console.log(\"a bundle for this suite\");\n"
+  writeFile(bundle, Bytes)
+  # The bundle is always named here: a working tree may or may not have built its own.
+  proc packWith(dest, options: string): tuple[output: string, exitCode: int] =
+    execCmdEx(exe & " --routes-affected-by " & work / "m.json" & " --data " & work / "B" &
+      " --out " & dest & " --hash-meta " & work / "meta.json" & options,
+      workingDir = repo / "client")
+  proc declaredIn(pack: string): seq[string] =
+    readFile(pack / "_pack" / "declared-globals.txt").splitLines
+  let first = work / "pack-hydrated"
+
+  test "every page that hydrates names a script in the pack, which is its own hash, and it is declared":
+    check code == 0
+    let (o, c) = packWith(first, " --hydration-bundle " & bundle)
+    if c != 0: checkpoint o
+    check c == 0
+    check debuggerPages(first).len > 0                        # anti-vacuity
+    let problems = hydrationProblems(first)
+    checkpoint problems.join("; ")
+    check problems.len == 0
+    check bundleFiles(first) == @[bundleNameOf(Bytes)]
+    check readFile(first / "_a" / bundleNameOf(Bytes)) == Bytes
+    check ("_a/" & bundleNameOf(Bytes)) in declaredIn(first)
+    # The old fixed address is not written: a page published earlier still names it.
+    check not fileExists(first / "assets" / "hydrate.js")
+
+  test "CONTROL: a script whose bytes changed after it was named, or that is missing, is a problem":
+    let broken = work / "pack-hydrated-broken"
+    copyDir(first, broken)
+    let page = pagesNamingABundle(broken)[0]
+    check bundleProblem(broken, page) == ""
+    let file = broken / "_a" / bundleNameOf(Bytes)
+    writeFile(file, Bytes & " ")
+    check "holds the bytes of" in bundleProblem(broken, page)
+    removeFile(file)
+    check "not in the output" in bundleProblem(broken, page)
+
+  test "CONTROL: a debugger page that lost its script, or kept the old address, is a problem":
+    let page = debuggerPages(first)[0]
+    let html = readFile(first / page)
+    # Only the attribute: the renderer writes a key of its own before it in the tag.
+    let src = " src=\"/_a/" & bundleNameOf(Bytes) & "\""
+    check html.count(src) == 1
+    for (name, instead, reason) in [
+        ("pack-hydrated-lost", " data-lost=\"\"", "names 0 hydration bundles"),
+        ("pack-hydrated-old", " src=\"/assets/hydrate.js\"", "names the old fixed address")]:
+      let broken = work / name
+      copyDir(first, broken)
+      check hydrationProblems(broken).len == 0
+      writeFile(broken / page, html.replace(src, instead))
+      let problems = hydrationProblems(broken)
+      check problems.len > 0
+      check reason in problems.join("; ")
+      for p in problems: check p.startsWith(page)
+
+  test "one changed byte of the bundle changes the name; the same bytes keep it":
+    let other = work / "bundle-other.js"
+    writeFile(other, Bytes.replace("this", "thIs"))
+    check readFile(other).len == Bytes.len
+    let second = work / "pack-hydrated-other"
+    check packWith(second, " --hydration-bundle " & other).exitCode == 0
+    check bundleFiles(second).len == 1
+    check bundleFiles(second) != bundleFiles(first)
+    check hydrationProblems(second).len == 0
+    let copy = work / "bundle-copy.js"
+    writeFile(copy, Bytes)
+    let third = work / "pack-hydrated-same"
+    check packWith(third, " --hydration-bundle " & copy).exitCode == 0
+    check bundleFiles(third) == bundleFiles(first)
+
+  test "a hydrating pack without its bundle is refused by name, and nothing is written":
+    writeFile(work / "empty.js", "")
+    for (options, reason) in [
+        (" --hydration-bundle " & work / "no-such.js", "hydration bundle not found: "),
+        (" --hydration-bundle " & work / "empty.js", "hydration bundle is empty: "),
+        (" --hydration-bundle", "--hydration-bundle needs a file")]:
+      let dest = work / "pack-refused"
+      let (o, c) = packWith(dest, options)
+      checkpoint o
+      check c == 2
+      check reason in o
+      check not dirExists(dest)
+      check not dirExists(dest & ".partial")
+
+  test "a build that does not hydrate refuses a bundle it would ignore":
+    let dest = work / "pack-plain-with-bundle"
+    let (o, c) = execCmdEx(work / "static_export" & " --routes-affected-by " & work / "m.json" & " --data " &
+      work / "B" & " --out " & dest & " --hash-meta " & work / "meta.json" &
+      " --hydration-bundle " & bundle, workingDir = repo / "client")
+    check c == 2
+    check "was compiled without -d:hydrationBundle" in o
+    check not dirExists(dest)
+
+  test "CONTROL: a build that does not hydrate needs no bundle, names none and writes none":
+    # The pack the suite above rendered, with the CLI compiled without the define.
+    let plain = work / "pack"
+    check fileExists(plain / "_pack" / "pages.txt")
+    check pagesNamingABundle(plain).len == 0
+    check bundleFiles(plain).len == 0
 
 suite "the opening rebuilds one chain's hash index over the stored one (site-publish.md §5)":
   # The pack suite above compiled the CLI into `work`; this reuses it.

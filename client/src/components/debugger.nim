@@ -409,7 +409,7 @@ proc renderPositionHead(pos: DebugControlsPane): string =
   ## That is not a styling gap. It is the debugger's single most important
   ## affordance missing on a whole class of page, and it is missing on BOTH
   ## builds: `client/dist` (what `just export` ships and the capture harness
-  ## photographs) and the `flake.nix` build that serves `/assets/hydrate.js`,
+  ## photographs) and the `flake.nix` build that serves the hydration bundle,
   ## because hydration re-renders this pane through this same function and
   ## `projectEditor` puts a chain session on `srcUnverified` exactly as the
   ## static exporter does. One renderer, one defect, two artefacts.

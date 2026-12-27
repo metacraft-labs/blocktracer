@@ -20,6 +20,10 @@
 ## Usage:
 ##   nim c -r --mm:orc -d:isServer -d:release src/static_export.nim
 ##   # or via the Justfile:  just export
+##
+## A build with `-d:hydrationBundle` also takes `--hydration-bundle <file>`, for the
+## whole site and for a render pack: the finished bundle to publish, for an exporter
+## that runs without its source tree.
 
 import std/[os, strutils, times, algorithm, sets, tables, json, sha1]
 import blocktracer/contract/hashshard   # §5's shard codec + its published depth
@@ -250,10 +254,30 @@ proc requireFreshBundle(built: string; sourceDirs: openArray[string];
   stderr.writeLine "  " & remedy
   quit 2
 
-proc installHydrationBundle() =
-  ## Put the built hydration bundle where the pages say it is — or fail.
+proc contentName(bytes, ext: string): string =
+  ## THE ONE RULE for the name of a content-addressed asset: the first 16 hex digits
+  ## of the hash of the bytes that are served. The stylesheet and the hydration
+  ## bundle both use it, in the whole-site export and in a render pack.
+  ($secureHash(bytes)).toLowerAscii[0 ..< 16] & "." & ext
+
+proc writeContentAddressed(bytes, ext: string): string =
+  ## Write `bytes` into the output under their own name; returns the key.
+  result = "_a/" & contentName(bytes, ext)
+  ensureDir(OutputDir / "_a")
+  writeFile(OutputDir / result, bytes)
+
+const HydrationBundleOption = "--hydration-bundle"
+
+proc hydrationBundleBytes(): string =
+  ## The bytes of the hydration bundle this output will carry — or fail. `""` means
+  ## a build that does not hydrate.
   ##
-  ## `HydrationBundle` is a build-time URL (`replay_engine.nim`) and its
+  ## Two sources. `--hydration-bundle <file>` names a finished file: a packaged
+  ## exporter has no source tree beside it, and its wrapper passes the bundle the
+  ## whole-site build publishes. Without the option it is the working tree's
+  ## `client/hydrate/hydrate.js`, which must also be as new as its sources.
+  ##
+  ## `HydrationBundle` is a build-time switch (`replay_engine.nim`) and its
   ## default is empty, which is a build that ships no script and produces the
   ## page this route has always produced. That case does nothing here, and it
   ## must not warn: it is the ordinary shape of a build without the CodeTracer
@@ -266,13 +290,34 @@ proc installHydrationBundle() =
   ## will ever ask for. That is the affordance-that-lies defect with a build
   ## error's cause, so it is made a build error: `quit 2`, at the point where a
   ## missing file is still cheap to notice.
-  if HydrationBundle.len == 0: return
+  if HydrationBundle.len == 0:
+    if HydrationBundleOption in commandLineParams():
+      quit(HydrationBundleOption & " was given, and this exporter was compiled without " &
+           "-d:hydrationBundle: its pages would carry no script", 2)
+    return ""
+  proc refuseEmpty(path: string) =
+    stderr.writeLine "hydration bundle is empty: " & path
+    stderr.writeLine "  An empty script hydrates nothing, and the page would claim that it does."
+    quit 2
+  let args = commandLineParams()
+  let oi = args.find(HydrationBundleOption)
+  if oi >= 0:
+    if oi + 1 >= args.len: quit(HydrationBundleOption & " needs a file", 2)
+    let given = args[oi + 1]
+    if not fileExists(given):
+      stderr.writeLine "hydration bundle not found: " & given
+      stderr.writeLine "  " & HydrationBundleOption & " must name the built bundle."
+      quit 2
+    result = readFile(given)
+    if result.len == 0: refuseEmpty(given)
+    return
   let built = repoRoot() / "client" / "hydrate" / "hydrate.js"
   if not fileExists(built):
     stderr.writeLine "hydration bundle not built: " & built
     stderr.writeLine "  This build declares -d:hydrationBundle=" & HydrationBundle &
                      ", so every debug page carries a <script> for it."
-    stderr.writeLine "  Build it first (cd client && just hydrate) or drop the define."
+    stderr.writeLine "  Build it first (cd client && just hydrate), name a built one with " &
+                     HydrationBundleOption & " <file>, or drop the define."
     quit 2
   requireFreshBundle(built,
                      [repoRoot() / "client" / "hydrate",
@@ -280,11 +325,19 @@ proc installHydrationBundle() =
                       repoRoot() / "src"],
                      "hydration bundle",
                      "Build it first (cd client && just hydrate) or drop the define.")
-  let dest = OutputDir / HydrationBundle.strip(chars = {'/'})
-  ensureDir(parentDir(dest))
-  copyFile(built, dest)
-  echo "  + hydration bundle: " & HydrationBundle & " (" &
-    $(getFileSize(built) div 1024) & " KB)"
+  result = readFile(built)
+  if result.len == 0: refuseEmpty(built)
+
+proc installHydrationBundle(bytes: string): string =
+  ## Write the bundle under its own hash and tell the pages that name, BEFORE the
+  ## first page is rendered. Returns the key written, `""` in a build without one.
+  ##
+  ## The fixed `/assets/hydrate.js` is not written: a page published earlier names
+  ## it, and replacing it would give that page a script it was not rendered with.
+  if bytes.len == 0: return ""
+  result = writeContentAddressed(bytes, "js")
+  useHydrationBundle("/" & result)
+  echo "  + hydration bundle: /" & result & " (" & $(bytes.len div 1024) & " KB)"
 
 
 proc buildVersionIndexes(root: DataRoot, routes: seq[string]) =
@@ -500,6 +553,9 @@ proc exportSite() =
   # Fresh output tree.
   if dirExists(OutputDir): removeDir(OutputDir)
   ensureDir(OutputDir)
+
+  # Asked first, so a hydrating build without its bundle stops before the ingest.
+  let hydrationBytes = hydrationBundleBytes()
 
   # Step 1: ingest every captured live-chain snapshot. Two producers, one tree, one
   # contract — everything below (route enumeration, reader, the five §7.0 views, the
@@ -793,12 +849,12 @@ proc exportSite() =
   # rendered because every page's `<head>` names it.
   block:
     let cssBytes = siteCss()
-    let cssName = ($secureHash(cssBytes)).toLowerAscii[0 ..< 16] & ".css"
-    ensureDir(OutputDir / "_a")
-    writeFile(OutputDir / "_a" / cssName, cssBytes)
-    useExternalCss("/_a/" & cssName)
-    echo "  + stylesheet: /_a/" & cssName & " (" & $cssBytes.len &
+    let cssKey = writeContentAddressed(cssBytes, "css")
+    useExternalCss("/" & cssKey)
+    echo "  + stylesheet: /" & cssKey & " (" & $cssBytes.len &
       " bytes, once instead of per page)"
+  # The hydration bundle the same way, for the same reason and at the same moment.
+  discard installHydrationBundle(hydrationBytes)
   var rendered = 0
   # SAME REASONING AS THE ENUMERATION ABOVE: over a production data plane this
   # loop is 288,000-odd renders and a write each, and its only output was the
@@ -849,7 +905,6 @@ proc exportSite() =
 
   # Step 3: assets + crawl files.
   copyStaticAssets()
-  installHydrationBundle()
   installSearchBundle()
   installSettingsBundle()
   # `sitemapRoutes`, not `routes`: every route is RENDERED, and a `noindex`
@@ -885,6 +940,9 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
       stderr.writeLine "static-export: REFUSED --out " & outDir &
         ": it is not empty; a render pack is written to a new directory"
       quit 2
+  # A pack's pages carry the same <script> as a release's, so the pack carries the file
+  # it names. Asked before anything is written: a pack without it is refused whole.
+  let hydrationBytes = hydrationBundleBytes()
   let partial = outDir.normalizedPath & ".partial"
   if dirExists(partial): removeDir(partial)
   OutputDir = partial
@@ -897,12 +955,11 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   enableSingletonJsonCache()
   enableBlockRefMemo()
   enableHeightIndexMemo()
-  let cssBytes = siteCss()
-  let cssName = ($secureHash(cssBytes)).toLowerAscii[0 ..< 16] & ".css"
-  ensureDir(OutputDir / "_a")
-  writeFile(OutputDir / "_a" / cssName, cssBytes)
-  useExternalCss("/_a/" & cssName)
-  var declared = @["_a/" & cssName, "sitemap.xml"]
+  let cssKey = writeContentAddressed(siteCss(), "css")
+  useExternalCss("/" & cssKey)
+  var declared = @[cssKey, "sitemap.xml"]
+  let bundleKey = installHydrationBundle(hydrationBytes)
+  if bundleKey.len > 0: declared.add bundleKey
   var rendered = 0
   var pages: seq[string]       # every page this pack rendered: the publisher
                                # overwrites the ones the store already holds

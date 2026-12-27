@@ -91,6 +91,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { hostname, cpus, loadavg } from "node:os";
 
+import { bundleKeysIn } from "../capture/lib/hydration-bundle.mjs";
+
 // ── IS THIS FILE BEING RUN, OR MERELY LOADED? ─────────────────────────────
 //
 // It writes to real product source, so the two must not be the same thing.
@@ -2382,7 +2384,6 @@ async function judgesHydratedArtefact(journeyId) {
 }
 
 const DIST = join(CLIENT, "dist");
-const BUNDLE = join(DIST, "assets", "hydrate.js");
 
 /**
  * WHICH ARTEFACT WAS MEASURED — printed beside every verdict, and checked.
@@ -2499,7 +2500,8 @@ async function instrumentIdentity() {
 }
 
 async function artefactIdentity() {
-  const bundle = await readFile(BUNDLE).catch(() => null);
+  const [bundleKey] = bundleKeysIn(DIST);
+  const bundle = bundleKey ? await readFile(join(DIST, bundleKey)).catch(() => null) : null;
   const files = await filesUnder(DIST);
   const h = createHash("sha256");
   for (const f of files.sort()) {

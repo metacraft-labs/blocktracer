@@ -79,9 +79,10 @@ hydrate:
     ./hydrate/build.sh
 
 # export, with hydration. The two-step order is the point: the bundle is built
-# FIRST, and only then is the exporter compiled with a -d:hydrationBundle that
-# names it — so a page can never carry a <script> for a file that was not
-# produced. `installHydrationBundle` re-checks that and fails the build.
+# FIRST, and only then is the exporter compiled with -d:hydrationBundle, which
+# says that this build hydrates. The exporter publishes the bundle as
+# `/_a/<hash of its bytes>.js` before it renders, and fails the build when there
+# is none — so a page can never carry a <script> for a file that was not produced.
 #
 # `settings-bundle` IS A DEPENDENCY HERE FOR THE SAME REASON IT IS ONE OF
 # `export`, and its absence is a defect this recipe carried. `export` and

@@ -522,14 +522,14 @@ Where they cannot agree, the difference is the assertion.
   marker was missing and did not follow the rows they clicked. Every journey on
   `dev` was green, and `dev` was genuinely correct: the same tree, the same
   engine and the same browser move the mark to the row's step. The site was
-  serving an `assets/hydrate.js` older than `dev` — 1,162,553 bytes against
+  serving a hydration bundle older than `dev` — 1,162,553 bytes against
   `dev`'s 1,168,994 — that predated both fixes recorded in `ledger.json`'s
   `_closed`, and on it the two defects those entries describe reproduced
   verbatim: 0 lines marked after hydration, `data-step` pinned at 128, `?t=` and
   the recovery anchor advancing on every click.
 
   Isolating it is a two-line experiment, and it is how journey 09's red arm was
-  obtained: build the tree, replace `client/dist/assets/hydrate.js` with the one
+  obtained: build the tree, replace the bytes of `client/dist/_a/<hash>.js` with the one
   the deployed origin serves, and re-run. Nothing else changes, so whatever
   reddens is the bundle. **A green run here means the artefact `nix build`
   produces is correct. It says nothing whatsoever about which artefact is

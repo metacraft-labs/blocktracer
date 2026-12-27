@@ -60,6 +60,7 @@ import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { staleness, newestBuildInput, oldestBuiltArtefact, MTIME_FLOOR_MS } from "./lib/build-freshness.mjs";
+import { bundleKeyFor, bundleKeysIn, bundleUrlOfPage } from "./lib/hydration-bundle.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolvePath(HERE, "..", "..");
@@ -73,7 +74,7 @@ const ROOT = mkdtempSync(join(tmpdir(), "build-freshness-selftest-"));
 const SEC = 1000;
 
 /** A synthetic pair: a source tree and a built tree, with mtimes we choose. */
-function world({ sourceAt, builtAt, artefacts = ["index.html", "assets/hydrate.js"], sources = ["src/a.nim"] }) {
+function world({ sourceAt, builtAt, artefacts = ["index.html", BUNDLE], sources = ["src/a.nim"] }) {
   const w = mkdtempSync(join(ROOT, "w-"));
   const repo = join(w, "repo");
   const built = join(w, "dist");
@@ -91,6 +92,9 @@ function world({ sourceAt, builtAt, artefacts = ["index.html", "assets/hydrate.j
   }
   return { repo, built };
 }
+
+/** The hydration bundle of a synthetic tree, named as the exporter names one. */
+const BUNDLE = "_a/0123456789abcdef.js";
 
 const T2020 = Date.UTC(2020, 0, 1);
 const T2021 = Date.UTC(2021, 0, 1);
@@ -129,16 +133,16 @@ console.log("  ── PART 1: does the freshness question DECIDE? ──");
 }
 
 // 4. THE PARTIAL REBUILD. `just export` after `just export-hydrated` leaves a
-//    fresh index.html beside a stale assets/hydrate.js, and taking the NEWEST
+//    fresh index.html beside a stale hydration bundle, and taking the NEWEST
 //    artefact would call that tree current.
 {
   const w = world({ sourceAt: T2020, builtAt: T2021 });
-  utimesSync(join(w.built, "assets", "hydrate.js"), Date.UTC(2019, 0, 1) / SEC, Date.UTC(2019, 0, 1) / SEC);
+  utimesSync(join(w.built, BUNDLE), Date.UTC(2019, 0, 1) / SEC, Date.UTC(2019, 0, 1) / SEC);
   utimesSync(join(w.repo, "src", "a.nim"), T2020 / SEC, T2020 / SEC);
   const s = staleness(w.built, w.repo);
   if (s === null || s.why !== "stale") {
     bad("a partially rebuilt tree is stale", `reported ${s === null ? "fresh" : s.why} — the oldest artefact is the question`);
-  } else if (!s.message.includes("hydrate.js")) {
+  } else if (!s.message.includes(BUNDLE)) {
     bad("a partially rebuilt tree is stale", `named ${s.built.path}, not the stale half`);
   } else ok("a partially rebuilt tree is stale", "the OLDEST artefact decides, not the newest");
 }
@@ -381,10 +385,41 @@ const SITES = [
 // directly rather than only through `staleness`.
 {
   const w = world({ sourceAt: T2020, builtAt: T2021 });
-  utimesSync(join(w.built, "assets", "hydrate.js"), T2020 / SEC, T2020 / SEC);
+  utimesSync(join(w.built, BUNDLE), T2020 / SEC, T2020 / SEC);
   const o = oldestBuiltArtefact(w.built);
-  if (!o || !o.path.endsWith("hydrate.js")) bad("oldestBuiltArtefact takes the oldest", `got ${o?.path ?? "null"}`);
+  if (!o || !o.path.endsWith(BUNDLE)) bad("oldestBuiltArtefact takes the oldest", `got ${o?.path ?? "null"}`);
   else ok("oldestBuiltArtefact takes the oldest");
+  // The bundle is found by its ending, and only by it: the stylesheet beside it is not
+  // in the set, so an old one there decides nothing.
+  const css = join(w.built, "_a", "fedcba9876543210.css");
+  writeFileSync(css, "old\n");
+  utimesSync(css, Date.UTC(2019, 0, 1) / SEC, Date.UTC(2019, 0, 1) / SEC);
+  const again = oldestBuiltArtefact(w.built);
+  if (again?.path !== o?.path) bad("only the bundle in _a/ is an artefact here", `got ${again?.path ?? "null"}`);
+  else ok("only the bundle in _a/ is an artefact here");
+}
+
+// WHERE THE BUNDLE IS, which the tools read from the page and the tree. Each answer
+// has its control: a finder that always found one, or never did, fails here.
+{
+  const w = world({ sourceAt: T2020, builtAt: T2021 });
+  const cases = [
+    ["a page's bundle is the one its script tag names",
+      bundleUrlOfPage(`<script data-hk="7" src="/${BUNDLE}" defer=""></script>`), `/${BUNDLE}`],
+    ["another script is not the bundle",
+      bundleUrlOfPage(`<script src="/assets/search.js" defer=""></script>`), null],
+    ["a stylesheet beside it is not the bundle",
+      bundleUrlOfPage(`<link rel="stylesheet" href="/_a/0123456789abcdef.css">`), null],
+    ["a tree's bundle is found by its name's shape", bundleKeysIn(w.built).join(), BUNDLE],
+    ["a tree without _a/ holds none", bundleKeysIn(w.repo).join(), ""],
+    // SHA-1 of "abc" is a9993e364706816aba3e25717850c26c9cd0d89d (FIPS 180).
+    ["the name is the first 16 digits of the bytes' hash", bundleKeyFor("abc"), "_a/a9993e364706816a.js"],
+    ["one changed byte is another name", bundleKeyFor("abd") !== bundleKeyFor("abc"), true],
+  ];
+  for (const [name, got, want] of cases) {
+    if (got === want) ok(name);
+    else bad(name, `got ${got}, want ${want}`);
+  }
 }
 
 rmSync(ROOT, { recursive: true, force: true });

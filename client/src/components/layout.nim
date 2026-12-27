@@ -70,6 +70,16 @@ proc useExternalCss*(href: string) =
 
 proc externalCssInUse*(): bool = externalCssHref.len > 0
 
+# THE HYDRATION BUNDLE IS NAMED THE SAME WAY, by the hash of its own bytes. A page
+# therefore keeps the script it was rendered with: a later build writes a new name
+# beside the old one and never replaces it (Rendering-And-Delivery §3.1).
+var hydrationBundleHref = ""
+
+proc useHydrationBundle*(href: string) =
+  ## The `src` of the hydration `<script>`: the content-addressed URL of the file the
+  ## exporter has just written into the same output.
+  hydrationBundleHref = href
+
 proc siteCss*(): string =
   ## One stylesheet for both registers.
   ##
@@ -219,9 +229,16 @@ proc hydrationScriptTag(): string =
   ## cannot fail silently, and M9 proves the failure mode is not hypothetical —
   ## but it did not restore a live session, and nobody should undo the engine
   ## step believing this one replaced it.
+  ##
+  ## `HydrationBundle` says only THAT this build hydrates. The URL is the one the
+  ## exporter hands over after it wrote the file, so a hydrating build that wrote no
+  ## bundle stops here instead of naming a script nobody can fetch.
   if HydrationBundle.len == 0: return ""
+  doAssert hydrationBundleHref.len > 0,
+    "this build declares -d:hydrationBundle and no bundle was written: " &
+    "call useHydrationBundle with the published URL before rendering"
   ui:
-    script(src = HydrationBundle, `defer` = "")
+    script(src = hydrationBundleHref, `defer` = "")
 
 const SearchBundle* {.strdefine: "searchBundle".} = ""
   ## Where `client/searchboot/search.js` was published, or "" for a build that

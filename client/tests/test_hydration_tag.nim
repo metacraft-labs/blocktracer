@@ -26,6 +26,11 @@
 ## in the tree that a declared bundle is actually referenced, and the gap it
 ## covers is genuine even though the incident that prompted it was misread.
 ##
+## THE URL IS NOT THE DEFINE. The exporter names the bundle by the hash of its bytes
+## and hands the URL over with `useHydrationBundle`; the define says only that the
+## build hydrates. So the tag must carry the URL that was handed over, and a hydrating
+## build that was handed none must stop rather than name a script nobody wrote.
+##
 ## Run under `-d:hydrationBundle=…` by `just test-hydration-tag`.
 
 import std/[strutils, unittest]
@@ -33,7 +38,17 @@ import ../src/debugger/replay_engine
 import ../src/components/layout
 import ./hydration_keys
 
+const PublishedUrl = "/_a/0123456789abcdef.js"
+
 suite "the hydration bundle is referenced by the page that needs it":
+
+  test "a hydrating build that was handed no bundle URL renders no page":
+    # First in the file, because the URL is handed over once for the whole process.
+    expect AssertionDefect:
+      discard debugLayout("t", "d", "<main>x</main>")
+    # The control: the same call succeeds as soon as there is a URL.
+    useHydrationBundle(PublishedUrl)
+    check "<script" in debugLayout("t", "d", "<main>x</main>")
 
   test "a declared bundle appears as a deferred script in the debug shell":
     # Guard the guard: if the define did not reach this compilation the test
@@ -45,7 +60,10 @@ suite "the hydration bundle is referenced by the page that needs it":
     # quoted form. HTML defines the two as the same boolean attribute, and the
     # DSL is what makes the tag scannable by `tools/design/check-tokens.mjs`
     # A7 — a hand-built fragment is markup the token layer never sees.
-    check "<script src=\"" & HydrationBundle & "\" defer=\"\"></script>" in html
+    check "<script src=\"" & PublishedUrl & "\" defer=\"\"></script>" in html
+    # …and the define's value is not a path any page names.
+    check HydrationBundle != PublishedUrl
+    check HydrationBundle notin html
 
   test "it is deferred and last in the body, so first paint is static":
     let html = debugLayout("t", "d", "<main>x</main>")

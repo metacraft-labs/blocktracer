@@ -1221,7 +1221,7 @@ proc renderPanes(ui: Ui; view: DebugSessionView; latch: var PaneLatch;
   # instruction-level pane has no line to mark, so its position head is drawn
   # from the session's step. Omitting it here would have shipped the fix on the
   # build the capture harness photographs and NOT on the build a visitor loads —
-  # this route defers `/assets/hydrate.js`, and this call re-renders the pane the
+  # this route defers this bundle, and this call re-renders the pane the
   # static export drew. The two artefacts differ, and a fix has to land on both.
   writeEditor(ui.editor, view.editor, view.controls, latch)
   # A pane holding a shared view keeps its rows up to date by itself; what is

@@ -35,7 +35,7 @@
 // The site publishes three classes of artefact with three different origins,
 // and a check that treated them alike would be wrong about at least two:
 //
-//   BUILT     `/assets/hydrate.js`, every page, every stylesheet. This
+//   BUILT     the hydration bundle, every page, every stylesheet. This
 //             repository builds them, from this commit, in this run. Freshness
 //             is EXACT IDENTITY with `nix build .#default`'s output: the
 //             staged byte and the built byte must be the same byte. Anything
@@ -117,16 +117,21 @@ import { readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from "n
 import { dirname, join, relative, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { BUNDLE_URL_PATTERN, bundleKeysOf } from "../capture/lib/hydration-bundle.mjs";
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolvePath(HERE, "..", "..");
 
 // The URL prefix the vendored engine is published under. Written as a literal
-// for the same reason `check-assets.mjs` writes the bundle URL as one: this
-// file reads PUBLISHED BYTES, and the published bytes are where the build
-// configuration ended up. Reading the config instead would make the guard agree
+// because this file reads PUBLISHED BYTES, and the published bytes are where the
+// build configuration ended up. Reading the config instead would make the guard agree
 // with the intent rather than with the deployment.
 const ENGINE_PREFIX = "replay-engine/";
-const HYDRATION_BUNDLE = "assets/hydrate.js";
+
+// The hydration bundle is named by the hash of its bytes, so its key is read from the
+// recorded artefacts. A build publishes exactly one; F0 refuses none, and refuses more
+// than one, which is a tree holding two builds' files.
+const recordedBundles = (artefacts) => bundleKeysOf(Object.keys(artefacts));
 
 // Where local fixture preparation writes trace containers. Two roots because
 // it has two: chain captures live beside the chain fixtures, the language tour
@@ -254,7 +259,7 @@ export function record({ built, staged, engineFetch, nimSourcePath, repoRoot, pr
   const critical = [];
   const add = (rel) => { if (artefacts[rel] && !critical.includes(rel)) critical.push(rel); };
   add("index.html");
-  add(HYDRATION_BUNDLE);
+  for (const rel of recordedBundles(artefacts)) add(rel);
   add(`${ENGINE_PREFIX}worker.js`);
   add(`${ENGINE_PREFIX}pkg/db_backend.js`);
   add(`${ENGINE_PREFIX}pkg/db_backend_bg.wasm`);
@@ -314,6 +319,8 @@ export async function verify({ manifest, target }) {
   const add = (id, title, ok, detail) => checks.push({ id, title, ok, detail });
 
   const A = manifest.artefacts ?? {};
+  const bundles = recordedBundles(A);
+  const bundle = bundles[0] ?? null;
   const inClass = (c) => Object.keys(A).filter((r) => A[r].class === c).sort();
   const fmt = (arr, render, n = 12) =>
     arr.slice(0, n).map((v) => `        ${render(v)}`).join("\n") +
@@ -341,19 +348,22 @@ export async function verify({ manifest, target }) {
       `and it contains built=${inClass("built").length} vendored=${inClass("vendored").length} ` +
       `frozen=${inClass("frozen").length}. A manifest that miscounts itself cannot be ` +
       `the standard anything else is held to.`);
-  } else if (!A[HYDRATION_BUNDLE]) {
+  } else if (bundles.length !== 1) {
     // The one artefact this whole investigation was about. A manifest that
     // does not record it cannot fail on it, and F1 would be green.
     add("F0", "the manifest records artefacts, and its own counts are true", false,
-      `${total} artefact(s) recorded but NONE of them is /${HYDRATION_BUNDLE}. The hydration ` +
-      `bundle is the artefact this gate exists for; a manifest without it holds the deploy to ` +
-      `nothing on the file whose staleness is user-visible. Check that nix build produced it ` +
-      `(hydrate/build.sh --require runs first in packages.default).`);
+      bundles.length === 0
+        ? `${total} artefact(s) recorded but NONE of them is ${BUNDLE_URL_PATTERN}. The hydration ` +
+          `bundle is the artefact this gate exists for; a manifest without it holds the deploy to ` +
+          `nothing on the file whose staleness is user-visible. Check that nix build produced it ` +
+          `(packages.default publishes packages.hydration-bundle).`
+        : `${bundles.length} hydration bundles are recorded (${bundles.map((r) => "/" + r).join(", ")}) ` +
+          `and one build publishes one. The others are another build's files in this output.`);
   } else {
     add("F0", "the manifest records artefacts, and its own counts are true", true,
       `${total} artefact(s): ${recorded.built} built, ${recorded.vendored} vendored, ` +
-      `${recorded.frozen} frozen; /${HYDRATION_BUNDLE} is recorded ` +
-      `(${A[HYDRATION_BUNDLE].bytes} bytes, sha256 ${A[HYDRATION_BUNDLE].sha256.slice(0, 12)}…)`);
+      `${recorded.frozen} frozen; /${bundle} is recorded ` +
+      `(${A[bundle].bytes} bytes, sha256 ${A[bundle].sha256.slice(0, 12)}…)`);
   }
 
   if (target.canEnumerate) {
@@ -381,8 +391,8 @@ export async function verify({ manifest, target }) {
             ...absent.map((r) => `/${r}  built, and ABSENT from ${target.what}`),
           ], (s) => s)
         : `all ${builtRels.length} built artefact(s) match` +
-          (A[HYDRATION_BUNDLE]
-            ? `, including /${HYDRATION_BUNDLE} at ${A[HYDRATION_BUNDLE].bytes} bytes`
+          (bundle
+            ? `, including /${bundle} at ${A[bundle].bytes} bytes`
             : ` (this build shipped no hydration bundle — F0 owns that)`));
 
     // ── F2 — nothing was published that this deploy cannot account for ─────
@@ -673,7 +683,8 @@ export async function verify({ manifest, target }) {
     // nothing. The set is built by rule in `record`, so a tree that stopped
     // producing the bundle or the engine would quietly shrink it — and that is
     // exactly the deploy this check must not bless.
-    const MUST = ["index.html", HYDRATION_BUNDLE, `${ENGINE_PREFIX}pkg/db_backend_bg.wasm`];
+    const MUST = ["index.html", bundle ?? BUNDLE_URL_PATTERN.slice(1),
+                  `${ENGINE_PREFIX}pkg/db_backend_bg.wasm`];
     const absent = MUST.filter((r) => !critical.includes(r));
     add("F6b", "the critical set names one artefact of every class that must be checked",
       absent.length === 0,

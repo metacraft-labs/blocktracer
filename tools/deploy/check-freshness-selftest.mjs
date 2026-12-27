@@ -66,6 +66,7 @@ import { spawn } from "node:child_process";
 import { brotliCompressSync } from "node:zlib";
 
 import { approxMegabytes, declaredEngineBytes } from "./check-freshness.mjs";
+import { bundleKeyFor } from "../capture/lib/hydration-bundle.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CHECKER = join(HERE, "check-freshness.mjs");
@@ -117,6 +118,10 @@ const CT_BODY = "CTFMT0\0the frozen capture\n";
 
 const DEBUG_SHELL = "aztec/tx/0xabc123/debug/index.html";
 
+// The bundle this commit builds, under the name its own bytes give it.
+const BUNDLE_BODY = "/* bundle built from THIS commit */\n" + "y".repeat(4096);
+const BUNDLE = bundleKeyFor(BUNDLE_BODY);
+
 const baseWorld = () => ({
   // Committed captures, the source of truth for the FROZEN class.
   fixtures: { [FIXTURE]: CT_BODY },
@@ -124,11 +129,11 @@ const baseWorld = () => ({
   // builds" means.
   built: {
     "index.html": `<!doctype html><html><body><a href="/aztec">chain</a></body></html>`,
-    "assets/hydrate.js": "/* bundle built from THIS commit */\n" + "y".repeat(4096),
+    [BUNDLE]: BUNDLE_BODY,
     [DEBUG_SHELL]:
       `<!doctype html><html><body>` +
       `<div class="dbg" data-replay-engine="/replay-engine/" data-trace="/${CONTAINER}"></div>` +
-      `<script src="/assets/hydrate.js" defer></script></body></html>`,
+      `<script src="/${BUNDLE}" defer></script></body></html>`,
     [CONTAINER]: CT_BODY,
   },
   // What `fetch-engine.sh` copied to this origin — the VENDORED class.
@@ -297,7 +302,7 @@ const arms = [
     // on this tree in every one of A1–A6. F1 is the only thing that is not.
     name: "2  F1 — the staged bundle is a PREVIOUS build's, under the right name",
     mutateStaged: (root) => {
-      writeFileSync(join(root, "staged", "assets", "hydrate.js"),
+      writeFileSync(join(root, "staged", BUNDLE),
         "/* bundle built from an EARLIER commit */\n" + "y".repeat(3900));
     },
     expect: "F1",
@@ -308,14 +313,14 @@ const arms = [
   },
   {
     name: "3  F1 — a built artefact is ABSENT from the staged tree",
-    mutateStaged: (root) => rmSync(join(root, "staged", "assets", "hydrate.js")),
+    mutateStaged: (root) => rmSync(join(root, "staged", BUNDLE)),
     expect: "F1",
   },
 
   {
     name: "4  F2 — the staged tree carries a file no step in this deploy produced",
     mutateStaged: (root) => {
-      writeFileSync(join(root, "staged", "assets", "hydrate.js.orig"),
+      writeFileSync(join(root, "staged", `${BUNDLE}.orig`),
         "/* a leftover from a previous run on a dirty workspace */\n");
     },
     expect: "F2",
@@ -567,7 +572,18 @@ const arms = [
 
   {
     name: "12 F0 — the manifest records no hydration bundle at all",
-    mutateWorld: (w) => { delete w.built["assets/hydrate.js"]; return w; },
+    mutateWorld: (w) => { delete w.built[BUNDLE]; return w; },
+    expect: "F0",
+  },
+  {
+    // An output directory that was not emptied keeps the previous build's bundle under
+    // its own name. The pages name one of the two, and F1 would hold both to this build.
+    name: "12c F0 — the build output holds TWO hydration bundles",
+    mutateWorld: (w) => {
+      const older = "/* an earlier build's bundle */\n";
+      w.built[bundleKeyFor(older)] = older;
+      return w;
+    },
     expect: "F0",
   },
   {
@@ -589,7 +605,7 @@ const arms = [
     name: "13 F6 — the ORIGIN serves a bundle this run did not publish",
     origin: true,
     mutateStaged: (root) => {
-      writeFileSync(join(root, "staged", "assets", "hydrate.js"),
+      writeFileSync(join(root, "staged", BUNDLE),
         "/* what the origin actually serves: an EARLIER build */\n" + "y".repeat(3900));
     },
     expect: "F6",
@@ -614,7 +630,7 @@ const arms = [
     mutateStaged: (root) => {
       const p = join(root, "freshness.json");
       const m = JSON.parse(readFileSync(p, "utf8"));
-      m.critical = m.critical.filter((r) => r !== "assets/hydrate.js");
+      m.critical = m.critical.filter((r) => r !== BUNDLE);
       writeFileSync(p, JSON.stringify(m, null, 2));
     },
     expect: "F6b",

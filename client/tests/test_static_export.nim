@@ -37,6 +37,7 @@ import ../src/design_system/tokens
 import blocktracer/contract/entrypage
 import ../src/islands
 import blocktracer/validator
+import ./hydration_output
 
 const
   Chain = "demo"
@@ -916,5 +917,56 @@ suite "The rendered tree conforms":
       for e in validateTree(dist):
         if "no inlined #bt-data island" in e and (c & "/tx/" & h) in e: refused = true
       check refused
+
+suite "a hydrating export names its bundle by the bundle's own hash":
+  # The exporter compiled as the deployed one is, over the same tree. The bundle is a
+  # stand-in handed over with `--hydration-bundle`: what is asked here is the name, not
+  # what the script does, and the real one needs the debugger SDK to build.
+  let hydratedBin = workDir / "static_export_hydrated"
+  let (buildOut, buildCode) = execCmdEx(
+    "nim c --mm:orc -d:isServer -d:release --hints:off -d:hydrationBundle=/assets/hydrate.js" &
+    " --nimcache:" & quoteShell(workDir / "nimcache-hydrated") & " -o:" &
+    quoteShell(hydratedBin) & " " & quoteShell(exporterSrc))
+  if buildCode != 0: checkpoint buildOut
+  const Bytes = "console.log(\"a bundle for this suite\");\n"
+  proc exportWith(name, bytes: string): tuple[output: string, exitCode: int] =
+    ## A whole export into `workDir/<name>/dist`; no bundle file when `bytes` is empty.
+    createDir(workDir / name)
+    let file = workDir / name / "bundle.js"
+    if bytes.len > 0: writeFile(file, bytes)
+    execCmdEx(quoteShell(hydratedBin) & " --hydration-bundle " & quoteShell(file),
+              workingDir = workDir / name)
+  let first = workDir / "hydrated-1" / "dist"
+
+  test "every page that hydrates names a script in the same output, which is its own hash":
+    check buildCode == 0
+    let (o, c) = exportWith("hydrated-1", Bytes)
+    if c != 0: checkpoint o
+    check c == 0
+    check debuggerPages(first).len > 0                        # anti-vacuity
+    let problems = hydrationProblems(first)
+    checkpoint problems.join("; ")
+    check problems.len == 0
+    check bundleFiles(first) == @[bundleNameOf(Bytes)]
+    check not fileExists(first / "assets" / "hydrate.js")
+
+  test "one changed byte of the bundle changes the name":
+    let (o, c) = exportWith("hydrated-2", Bytes.replace("this", "thIs"))
+    if c != 0: checkpoint o
+    check c == 0
+    let second = workDir / "hydrated-2" / "dist"
+    check bundleFiles(second).len == 1
+    check bundleFiles(second) != bundleFiles(first)
+
+  test "a hydrating export without its bundle is refused before it renders a page":
+    let (o, c) = exportWith("hydrated-none", "")
+    check c == 2
+    check "hydration bundle not found: " in o
+    check not fileExists(workDir / "hydrated-none" / "dist" / "index.html")
+
+  test "CONTROL: the export without the define names no bundle and writes none":
+    check fileExists(dist / "index.html")
+    check pagesNamingABundle(dist).len == 0
+    check bundleFiles(dist).len == 0
 
 removeDir(workDir)

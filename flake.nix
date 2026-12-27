@@ -833,6 +833,21 @@
         # the measurement that settled which version is right.
         followerNodejs = pkgs.nodejs_22;
 
+        # The packaged exporter, run as the follower runs it, writes the bundle the
+        # whole-site build publishes: a pack's `/_a/*.js` is byte for byte
+        # `packages.hydration-bundle`. The data directory is empty, so the run ends
+        # there or soon after; the bundle is written before the first route is read, and
+        # the file is what is compared. Without the wrapper's option no file is written.
+        staticExportBundleCheck = ''
+          mkdir -p bundle-check/data
+          echo '{"chain": "none"}' > bundle-check/m.json
+          $out/bin/static-export --routes-affected-by bundle-check/m.json \
+            --data bundle-check/data --out bundle-check/pack > bundle-check/log 2>&1 || true
+          packed=$(find bundle-check/pack bundle-check/pack.partial -path '*/_a/*.js' 2>/dev/null || true)
+          test -n "$packed" || { cat bundle-check/log; echo "static-export wrote no hydration bundle"; exit 1; }
+          cmp "$packed" ${self.packages.${system}.hydration-bundle}/hydrate.js
+        '';
+
         chain = pkgs.callPackage ./tools/chain/nix {
           nodejs = followerNodejs;
           blocktracerSrc = ./.;
@@ -1145,10 +1160,11 @@
         # `blocktracer-chain-ingest` (the delta ingest), `static-export` (the
         # render pack, `--routes-affected-by`) and `blocktracer-publish` (the
         # guarded, merged, compare-and-set publish). Compiled with the SAME
-        # bundle defines `packages.default` renders with, so a pack's pages name
-        # the bundles the full render published. `static-export` reads the design
-        # tokens at run time and the ingest shells out to `brotli`, so both are
-        # wrapped in rather than left to the host's environment.
+        # bundle defines `packages.default` renders with, and wrapped with the SAME
+        # `packages.hydration-bundle`, so a pack's pages name the bundles the full
+        # render published. `static-export` reads the design tokens at run time and
+        # the ingest shells out to `brotli`, so both are wrapped in rather than left
+        # to the host's environment.
         packages.site-publisher = pkgs.stdenv.mkDerivation {
           pname = "blocktracer-site-publisher";
           version = "0";
@@ -1201,7 +1217,8 @@
               --add-flags "--rederive-releases ${chain.avmRuntime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES}"''}
             install -m 0755 bin/static-export $out/bin/.static-export-unwrapped
             makeWrapper $out/bin/.static-export-unwrapped $out/bin/static-export \
-              --set DESIGN_SYSTEM_SRC ${codetracer-design-system}
+              --set DESIGN_SYSTEM_SRC ${codetracer-design-system} \
+              --add-flags "--hydration-bundle ${self.packages.${system}.hydration-bundle}/hydrate.js"
           '';
           # The ingest's re-derivation, checked in the sandbox (no network): the wrapper carries
           # both flags, and the packaged tool re-derives a class from the pinned-release set it
@@ -1227,9 +1244,11 @@
             grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-publish \
               || { echo "blocktracer-publish is not wrapped with brotli on PATH"; exit 1; }
             test -x ${pkgs.brotli}/bin/brotli
+            ${staticExportBundleCheck}
             runHook postInstallCheck
           '' else ''
             runHook preInstallCheck
+            ${staticExportBundleCheck}
             w=$out/bin/blocktracer-chain-ingest
             grep -qF -- '--rederive-tool ${chain.chainTools}/tools/chain/rederive-class.mjs' "$w"
             grep -qF -- '--rederive-releases ${chain.avmRuntime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES}' "$w"
@@ -1390,6 +1409,35 @@
           '';
         });
 
+        # THE HYDRATION BUNDLE, BUILT ONCE. The site publishes it under the hash of its
+        # bytes and every hydrating page names that file, so the whole-site export and a
+        # render pack must carry the same bytes: `packages.default` and
+        # `packages.site-publisher` both take this output and neither builds its own.
+        # An override that patches the source of one of those does not reach this script:
+        # override this package too, or patch the source tree itself.
+        packages.hydration-bundle = pkgs.stdenv.mkDerivation {
+          name = "blocktracer-hydration-bundle";
+          src = ./.;
+          nativeBuildInputs = [ pkgs.nim pkgs.bash ];
+          # The repository's `config.nims` reads the first two for every Nim build in it.
+          CT_TRACE_FORMAT_NIM_SRC = codetracer-trace-format-nim;
+          CT_NIM_EXTRA_PATHS = builtins.concatStringsSep ":" [ nim-stew nim-results nim-unittest2 ];
+          CODETRACER_SRC = codetracer;
+          CODETRACER_REF = codetracerPin.rev;
+          ISONIM_SRC = isonim;
+          NIM_EVERYWHERE_SRC = nim-everywhere;
+          ISONIM_TUI_SRC = isonim-tui;
+          DESIGN_SYSTEM_SRC = codetracer-design-system;
+          buildPhase = ''
+            export HOME=$TMPDIR
+            bash ./client/hydrate/build.sh --require
+          '';
+          installPhase = ''
+            mkdir -p $out
+            install -m 0644 client/hydrate/hydrate.js $out/hydrate.js
+          '';
+        };
+
         # Static-site build: the IsoNim client rendered over the demo data tree.
         # Hermetic — isonim + nim-everywhere + the design system all come from the
         # pinned flake inputs above. `src = ./.` is the whole repo, so the client
@@ -1428,13 +1476,12 @@
             export HOME=$TMPDIR
             cd client
 
-            # 1. The hydration bundle FIRST, because step 2 declares its URL
-            #    and `installHydrationBundle` refuses to finish if that URL
-            #    names a file that was not produced. A page must never carry a
-            #    <script> for something that does not exist: its controls would
-            #    sit inert forever, saying they are waiting for an engine
+            # 1. The hydration bundle is `packages.hydration-bundle`, handed to the
+            #    exporter in step 2, which publishes it as `/_a/<hash>.js` before it
+            #    renders a page and refuses to render without it. A page must never
+            #    carry a <script> for something that does not exist: its controls
+            #    would sit inert forever, saying they are waiting for an engine
             #    nothing will ever ask for.
-            bash ./hydrate/build.sh --require
 
             # 1b. The SEARCH bundle, for the same reason and with the same
             #     refusal downstream (`installSearchBundle`). Plain `nim js`
@@ -1464,7 +1511,8 @@
               -d:hydrationBundle=/assets/hydrate.js \
               -d:searchBundle=/assets/search.js \
               -d:settingsBundle=/assets/settings.js \
-              src/static_export.nim
+              src/static_export.nim \
+              --hydration-bundle ${self.packages.${system}.hydration-bundle}/hydrate.js
           '';
           installPhase = ''
             mkdir -p $out
