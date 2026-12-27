@@ -1258,7 +1258,7 @@ export const CONVERTIBLE_COMPACT_THRESHOLD = 1073741824;
 export const JUDGEMENT_FIELDS = Object.freeze(['refusal', 'refusalReason', 'reason', 'detail',
   'storeOutcome', 'storeReason', 'container', 'containerBytes', 'containerSha256', 'sourcesSha256',
   'sourceBundles', 'effects', 'recording', 'artifacts',
-  'skipped', 'roots', 'rootsAnyAgree', 'publicCalls', 'replayNode']);
+  'skipped', 'roots', 'rootsAnyAgree', 'publicCalls', 'replayNode', 'stateCheck']);
 
 /** Keep `t` as it is now; the returned function puts it back exactly, every key as it was and
  *  no other. A replay whose container could not be converted DECIDED NOTHING, so the row it

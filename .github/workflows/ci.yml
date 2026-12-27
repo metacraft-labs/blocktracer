@@ -4334,6 +4334,16 @@ jobs:
           "${FOLLOWER_NODE}/bin/node" tools/chain/body-proxy-selftest.mjs \
             --runtime "${histo}"
 
+      - name: Does a cross-check whose second node pruned the block prove the first node's state?
+        # Chain-Data-Ingestion §4.9 limit 4: real mainnet witnesses at block 60301, proven against
+        # the real header with the runtime's own per-tree hashers; a changed value, path or header
+        # stops the run, "pruned" inside the second node's window stops it, and an answer without a
+        # proof defers only its own replay. Against CHAIN_RUNTIME (v6), which this job has built.
+        run: |
+          set -euo pipefail
+          "${FOLLOWER_NODE}/bin/node" tools/chain/pruned-second-node-selftest.mjs \
+            --runtime "${CHAIN_RUNTIME}"
+
       - name: The Linux-built .ct writer is a wasm module this node can compile
         # `nix build` succeeding says the linker ran. It does not say the bytes
         # are a loadable module — and `lld` is the wasm32 linker that the

@@ -66,6 +66,8 @@
 // than restating it.
 
 import { createServer } from 'node:http';
+import { WITNESS_METHODS, prunedAnswer, headersAgree, verifyWitness, loadProofKit, absenceProofRequest,
+         askedBlock } from './state-proof.mjs';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -280,10 +282,49 @@ export async function startBodyProxy({
     // and a second node that cannot be asked leaves the answer unchecked.
     crossCheck: { url: crossCheckUrl || null, batches: 0, calls: 0, compared: 0,
                   mismatches: 0, firstMismatch: null, mismatched: false, unreachable: false,
-                  refusedMethods: [] },
+                  refusedMethods: [],
+                  // A SECOND NODE THAT HAS PRUNED THE BLOCK (Chain-Data-Ingestion §4.9 limit 4,
+                  // lib/state-proof.mjs): the first node's witness used only when it proves
+                  // itself against a header both nodes gave. `proven` such answers, `pruned`
+                  // "pruned" answers recognised, `unprovable` answers that carried no proof (their
+                  // transaction is deferred, never decided on them), `headers` headers compared.
+                  pruned: 0, proven: 0, unprovable: 0, headers: 0 },
   };
 
   const answers = new Map();      // `${method} ${JSON.stringify(params)}` -> result
+  const answeredHow = new Map();  // the same key -> 'compared' | 'proven' (cross-checked answers only)
+  // PER REPLAY, by the token in the path it posts to (`<url>/r/<token>`, the caller's txHash):
+  // how its state answers were checked, and the ones that could not be proven.
+  const byToken = new Map();      // token -> { compared, proven, unprovable: [{method, params, why}] }
+  const tokenStats = (tok) => {
+    if (!byToken.has(tok)) byToken.set(tok, { compared: 0, proven: 0, unprovable: [] });
+    return byToken.get(tok);
+  };
+  let kitPromise = null;          // the runtime's proof classes, loaded on the first "pruned"
+  const headerAt = new Map();     // block -> Promise<{ header } | { contradiction|unreachable: why }>
+  async function commonHeader(block) {
+    if (!headerAt.has(block)) {
+      headerAt.set(block, (async () => {
+        const rq = [{ jsonrpc: '2.0', id: 1, method: 'aztec_getBlock', params: [block] }];
+        const [p, c] = [await postUpstream(rq), await postUpstream(rq, crossCheckUrl)];
+        const one = (g) => (g.throttled || g.transport || g.exhausted ? null
+          : (Array.isArray(g.response) ? g.response[0] : g.response));
+        const [a, b] = [one(p), one(c)];
+        if (!a?.result?.header || !b?.result?.header) {
+          return { unreachable: `the header of block ${block} could not be had from both nodes` };
+        }
+        stats.crossCheck.headers++;
+        // THE HEADER OF THE BLOCK ASKED, by its own number, before it is compared.
+        if (Number(a.result.header?.globalVariables?.blockNumber) !== block) {
+          return { contradiction: `the first node's header for block ${block} names block ${a.result.header?.globalVariables?.blockNumber}` };
+        }
+        return headersAgree(a.result.header, b.result.header, canonicalJson)
+          ? { header: a.result.header }
+          : { contradiction: `the two nodes gave different headers for block ${block}` };
+      })());
+    }
+    return headerAt.get(block);
+  }
 
   // THE SECOND NODE IS ON THE SAME NETWORK, checked before anything is served: the same L1
   // chain, rollup version and rollup address. A second node on another network would agree on
@@ -613,6 +654,7 @@ export async function startBodyProxy({
   }
 
   const server = createServer((req, res) => {
+    const token = /^\/r\/([0-9A-Za-z_-]{1,80})$/.exec(String(req.url ?? ''))?.[1] ?? '';
     let raw = '';
     req.on('data', (d) => { raw += d; });
     req.on('end', async () => {
@@ -646,6 +688,7 @@ export async function startBodyProxy({
         }
         if (CACHEABLE.has(rq?.method) && answers.has(key)) {
           stats.cacheHits++;
+          if (token && answeredHow.has(key) && WITNESS_METHODS.has(rq.method)) tokenStats(token)[answeredHow.get(key)]++;
           out[i] = { jsonrpc: '2.0', id: rq.id, result: answers.get(key) };
           continue;
         }
@@ -694,6 +737,8 @@ export async function startBodyProxy({
           // THE CROSS-CHECK, when on: the CROSS_CHECKED calls of this batch are asked of the
           // second node too, and an answer is used (and cached) only when both agree.
           const disagrees = new Map();     // k -> refusal message
+          const how = new Map();           // k -> 'compared' | 'proven'
+          const unprovable = new Set();    // k: no proof, its transaction deferred
           const checkAt = crossCheckUrl
             ? [...forward.keys()].filter((k) => CROSS_CHECKED.has(forward[k].method)) : [];
           if (checkAt.length > 0) {
@@ -709,11 +754,65 @@ export async function startBodyProxy({
                 disagrees.set(k, `proxy: cross-check node could not be asked for ${forward[k].method}`);
                 continue;
               }
-              stats.crossCheck.compared++;
               const same = Object.prototype.hasOwnProperty.call(a ?? {}, 'result')
                 && Object.prototype.hasOwnProperty.call(b, 'result')
                 && canonicalJson(a.result) === canonicalJson(b.result);
-              if (!same) {
+              if (same) {
+                stats.crossCheck.compared++;
+                how.set(k, 'compared');
+                continue;
+              }
+              // THE SECOND NODE HAS PRUNED THIS BLOCK: recognised strictly, and then the first
+              // node's answer must prove itself (lib/state-proof.mjs). A contradiction stops the
+              // run as a mismatch does; an answer without a proof defers its transaction.
+              const pruned = prunedAnswer(forward[k].method, forward[k].params, b);
+              if (pruned) {
+                stats.crossCheck.pruned++;
+                // eslint-disable-next-line no-await-in-loop
+                const verdict = await proveFirstAnswer(forward[k], a, pruned.block);
+                if (verdict.ok) {
+                  stats.crossCheck.proven++;
+                  how.set(k, 'proven');
+                  if (verdict.result !== undefined) primary.set(key, { ...a, result: verdict.result });
+                  continue;
+                }
+                if (verdict.unreachable) {
+                  stats.crossCheck.unreachable = true;
+                  disagrees.set(k, `proxy: ${verdict.why}`);
+                  continue;
+                }
+                if (!verdict.contradiction && !token) {
+                  // NO REPLAY TO DEFER: a request not on a replay's own path cannot be put to its
+                  // transaction, and one that went on would decide a row on a refused answer. So it
+                  // stops the run, as an answer that could not be checked does.
+                  stats.crossCheck.unreachable = true;
+                  stats.crossCheck.unprovable++;
+                  disagrees.set(k, `proxy: state unprovable, and the request names no replay: ${verdict.why}`);
+                  log(`state UNPROVABLE on a request with no replay path: ${forward[k].method} — stopping`);
+                  continue;
+                }
+                if (!verdict.contradiction) {
+                  stats.crossCheck.unprovable++;
+                  unprovable.add(k);
+                  if (token) tokenStats(token).unprovable.push({ method: forward[k].method, params: forward[k].params ?? [], why: verdict.why });
+                  disagrees.set(k, `proxy: state unprovable: ${verdict.why}`);
+                  log(`state UNPROVABLE (the second node has pruned block ${pruned.block}): ${forward[k].method} `
+                    + `${JSON.stringify(forward[k].params ?? [])}: ${verdict.why}${token ? ` — ${token} is deferred` : ''}`);
+                  continue;
+                }
+                stats.crossCheck.compared++;
+                stats.crossCheck.mismatches++;
+                stats.crossCheck.mismatched = true;
+                stats.crossCheck.firstMismatch ??= {
+                  method: forward[k].method, params: forward[k].params ?? [], at: new Date().toISOString(),
+                  why: verdict.why,
+                };
+                disagrees.set(k, `proxy: state proof failed on ${forward[k].method}: ${verdict.why}`);
+                log(`state proof FAILED: ${forward[k].method} ${JSON.stringify(forward[k].params ?? [])}: ${verdict.why} — stopping`);
+                continue;
+              }
+              stats.crossCheck.compared++;
+              {
                 stats.crossCheck.mismatches++;
                 stats.crossCheck.mismatched = true;
                 stats.crossCheck.firstMismatch ??= {
@@ -731,10 +830,13 @@ export async function startBodyProxy({
               : (primary.get(JSON.stringify(forward[k].id)) ?? { jsonrpc: '2.0', id: forward[k].id,
                   error: { code: -32000, message: 'proxy: upstream returned no answer for this request id' } });
             out[at] = answer;
+            // PER REPLAY, ONLY ITS STATE (the witnesses): how its state was checked, not its headers.
+            if (token && how.has(k) && WITNESS_METHODS.has(forward[k].method)) tokenStats(token)[how.get(k)]++;
             if (CACHEABLE.has(forward[k].method) && !disagrees.has(k)
                 && Object.prototype.hasOwnProperty.call(answer, 'result')) {
-              answers.set(`${forward[k].method} ${JSON.stringify(forward[k].params ?? [])}`,
-                          answer.result);
+              const ck = `${forward[k].method} ${JSON.stringify(forward[k].params ?? [])}`;
+              answers.set(ck, answer.result);
+              if (how.has(k)) answeredHow.set(ck, how.get(k));
             }
           }
         }
@@ -755,6 +857,48 @@ export async function startBodyProxy({
       res.end(JSON.stringify(wasArray ? out : out[0]));
     });
   });
+
+  /**
+   * The first node's answer `a` to witness request `rq` at `block`, when the second node has
+   * pruned that block: does it prove itself? Returns `{ ok, result? }` (result: the answer to
+   * serve, when it is not `a.result` itself), or `{ unreachable, why }`, `{ contradiction, why }`
+   * or `{ why }` (unprovable).
+   */
+  async function proveFirstAnswer(rq, a, block) {
+    if (!a || !Object.prototype.hasOwnProperty.call(a, 'result')) {
+      return { why: `the first node gave no answer to ${rq.method} (${a?.error?.message ?? 'none'})` };
+    }
+    const h = await commonHeader(block);
+    if (h.unreachable) return { unreachable: true, why: h.unreachable };
+    if (h.contradiction) return { contradiction: true, why: h.contradiction };
+    kitPromise ??= loadProofKit(runtime);
+    let kit;
+    try { kit = await kitPromise; } catch (e) { return { unreachable: true, why: `the proof classes could not be loaded: ${e.message}` }; }
+    const v = await verifyWitness(kit, rq.method, rq.params, a.result, h.header);
+    if (v.ok) return { ok: true };
+    if (v.contradiction) return { contradiction: true, why: v.why };
+    // A NULLIFIER SAID TO BE ABSENT is proven absent by its low leaf, asked of the first node.
+    if (rq.method === 'aztec_getNullifierMembershipWitness' && a.result === null) {
+      const got = await postUpstream([absenceProofRequest(rq.params, 1)]);
+      const low = got.throttled || got.transport || got.exhausted ? null
+        : (Array.isArray(got.response) ? got.response[0] : got.response);
+      if (!low || !Object.prototype.hasOwnProperty.call(low, 'result')) {
+        return { why: 'a nullifier said to be absent, and its low leaf could not be had from the first node' };
+      }
+      const lv = await verifyWitness(kit, 'aztec_getLowNullifierMembershipWitness', rq.params, low.result, h.header);
+      if (lv.ok) return { ok: true, result: null };
+      return lv.contradiction ? { contradiction: true, why: `absence: ${lv.why}` } : { why: `absence: ${lv.why}` };
+    }
+    return { why: v.why };
+  }
+
+  let replaySeq = 0;
+  function takeReplayOf(token) {
+    const t = String(token).replace(/[^0-9A-Za-z_-]/g, '').slice(0, 80);
+    const got = byToken.get(t) ?? { compared: 0, proven: 0, unprovable: [] };
+    byToken.delete(t);
+    return got;
+  }
 
   // KEEP-ALIVE OUTLIVES A REPLAY'S IDLE GAP. With Node's default (5 s) the runtime's fetch
   // client (undici, which honours the `Keep-Alive: timeout=5` hint) kept idle sockets ~4 s,
@@ -786,6 +930,18 @@ export async function startBodyProxy({
     /** The cross-check node could not be asked, so an answer went unchecked: the caller MUST
      *  stop on this too. */
     get crossCheckUnreachable() { return stats.crossCheck.unreachable; },
+    /** The URL one replay posts to, so its state answers are counted for it (`takeReplay`). */
+    replayUrl: (token) => `${url}/r/${String(token).replace(/[^0-9A-Za-z_-]/g, '').slice(0, 80)}`,
+    /** A path of its own for ONE replay, even of a transaction replayed twice at once: `url` to
+     *  give the replay, `take()` for its account (`takeReplay`) once it has ended. */
+    replaySession: (txHash) => {
+      const token = `${String(txHash).replace(/[^0-9A-Za-z]/g, '').slice(0, 66)}-${++replaySeq}`;
+      return { token, url: `${url}/r/${token}`, take: () => takeReplayOf(token) };
+    },
+    /** One replay's account, removed as it is read: how many of its state answers were compared
+     *  with the second node or proven against a common header, and those that could not be
+     *  proven. A replay with any unprovable answer decided nothing: its caller defers it. */
+    takeReplay: (token) => takeReplayOf(token),
     /**
      * What the store says about one transaction, WITHOUT the driver being spawned.
      *

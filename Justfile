@@ -1344,6 +1344,14 @@ chain-replay-range from to runtime node avm ctwriter *ARGS:
 body-proxy-selftest runtime:
     node tools/chain/body-proxy-selftest.mjs --runtime {{runtime}}
 
+# A cross-check whose second node has pruned the block (Chain-Data-Ingestion §4.9 limit 4):
+# real mainnet witnesses proven against the real header with the runtime's own hashers, lies
+# and real differences stop, an unprovable answer defers only its replay. Needs the v6 runtime:
+#
+#     just pruned-second-node-selftest "$(nix build .#chain-runtime --no-link --print-out-paths)"
+pruned-second-node-selftest runtime:
+    node tools/chain/pruned-second-node-selftest.mjs --runtime {{runtime}}
+
 # The publish gate against the REAL verifier (`txResultFromBody` in the runtime). Not in
 # `chain-selftest` for the reason above: it needs the runtime's `replay/node_modules`.
 #

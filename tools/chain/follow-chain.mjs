@@ -889,6 +889,7 @@ async function main() {
     // Candidates whose block moved around their replay: deferred after the tick, so the record
     // stops below them and the backfill writes them no late row while they are in the window.
     const movedThisTick = [];
+    const unprovableThisTick = [];   // replays with a state answer that could not be proven: deferred, with that reason
     const offer = async (c) => {
       // ONE ROW PER TRANSACTION: a candidate listed twice in one poll (a torn view: a replaced block
       // and a recorded one both listing it) is replayed once; and a candidate a row of the record
@@ -1017,6 +1018,8 @@ async function main() {
       // left of its block's, whichever is less, and none at all once the block's is spent.
       const txBudgetS = publicCalls === 0 ? 0 : blockBudgets.budgetFor(c.blockNumber, replayBudgetS);
       const replayStarted = Date.now();
+      // ITS OWN PATH ON THE PROXY, one per replay: its state answers are counted for it alone.
+      const session = proxy ? proxy.replaySession(c.txHash) : null;
       const decided = publicCalls === 0
         ? { replayed: false, publicCalls: 0,
             ...chainPublishedNoPublicExecution({ blockNumber: c.blockNumber }) }
@@ -1027,7 +1030,8 @@ async function main() {
             // and forwards everything else, so a body the node has pruned is transparent to
             // the driver — and the proxy is also the one choke point pacing the endpoint,
             // which `aztec-testnet.drpc.org` makes necessary at 12 req/s sustained.
-            nodeBin, runtime, url: replayUrl, txHash: c.txHash, blockNumber: c.blockNumber,
+            // the session above: its own path, so its state answers are counted for it alone
+            nodeBin, runtime, url: session ? session.url : replayUrl, txHash: c.txHash, blockNumber: c.blockNumber,
             // the store's answer for this key, when this run asked it: what decides whether a
             // runtime SettledTransactionNotFound is body-unavailable or not-attempted
             storeOutcome: storeOutcome ?? undefined,
@@ -1054,6 +1058,23 @@ async function main() {
           await rm(join(snapDir, ctRel), { force: true });
           await rm(join(snapDir, srcRel), { force: true });
         }
+        return;
+      }
+      // A STATE ANSWER THAT COULD NOT BE PROVEN (the second node had pruned the block and the
+      // first node's answer carried no proof: Chain-Data-Ingestion §4.9 limit 4) DECIDES NOTHING:
+      // no row, its files go, and it is DEFERRED like a replay whose block moved, so the follower
+      // goes on with the next one and never stands still at it. (A contradiction stops above.)
+      const account = session ? session.take() : { compared: 0, proven: 0, unprovable: [] };
+      if (account.unprovable.length) {
+        log({ event: 'state-unprovable', tx: c.txHash, block: c.blockNumber, unprovable: account.unprovable,
+              consequence: 'no row written; the replay\'s files are dropped, and it is deferred' });
+        if (writeBase === snapDir) {
+          await rm(join(snapDir, ctRel), { force: true });
+          await rm(join(snapDir, srcRel), { force: true });
+        } else {
+          await discardHeld(snapDir, [{ txHash: c.txHash, blockHash: c.blockHash }], { dropEmptyAfter: false });
+        }
+        unprovableThisTick.push(c);
         return;
       }
       // A CONVERSION THAT FAILED IS NO ROW: the container is dropped and the transaction is
@@ -1118,6 +1139,9 @@ async function main() {
         recordedBy: runtimeCommit,
         // PER ROW (§4.9): the node this row was replayed against, never a URL.
         replayNode: REPLAY_NODE.provenance,
+        // HOW ITS STATE WAS CHECKED, only with a second node and only when it read state.
+        ...(proxy?.stats.crossCheck.url && account.compared + account.proven > 0
+          ? { stateCheck: account.proven === 0 ? 'compared' : account.compared === 0 ? 'proven' : 'mixed' } : {}),
         ...decided,
         // the candidate's height and index, as numbers, over any the driver reported (checked equal above)
         blockNumber: c.blockNumber,
@@ -1298,6 +1322,7 @@ async function main() {
     // What the tick reached is no longer deferred, whatever it decided for it.
     deferred.reached(replayable.slice(0, tick.done));
     deferred.defer(movedThisTick);
+    deferred.defer(unprovableThisTick, 'state-unprovable');
     if (tick.left.length) {
       // NO OUTCOME FOR WHAT THE TICK DID NOT REACH: deferred, so the record stops below it and
       // the backfill writes no row for it; the next poll offers it again while it is in the

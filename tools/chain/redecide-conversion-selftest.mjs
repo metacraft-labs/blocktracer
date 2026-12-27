@@ -80,7 +80,8 @@ const checks = {
 };
 const mutants = {
   kept: SRC.replace('  const putBack = keepRowAsFound(t);\n', '  const putBack = () => {};\n'),
-  putBack: SRC.replace('    putBack();\n', ''),
+  // the conversion branch's own putBack (another branch, a state answer that could not be proven, has its own)
+  putBack: SRC.replace(/(if \(decided\.conversionFailed\) \{[\s\S]{0,600}?\n)\s*putBack\(\);\n/, '$1'),
   skip: SRC.replace('      if (r.left) continue;\n', ''),
   cleared: SRC.replace('  for (const k of JUDGEMENT_FIELDS) { // lib/replay.mjs', "  for (const k of ['refusalReason']) {"),
   counted: SRC.replace('    notConverted: ctx.notConverted,\n', ''),
