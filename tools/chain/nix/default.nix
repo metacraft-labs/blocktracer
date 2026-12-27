@@ -242,7 +242,7 @@
 let
   # ── The chain tooling itself ────────────────────────────────────────────────
   #
-  # `tools/chain` and nothing else: the follower, its `lib/`, and the sibling
+  # `tools/chain`, and the one module of `tools/deploy` it imports: the follower, its `lib/`, and the sibling
   # tools it shares that library with. No npm dependencies — the tooling imports
   # only `node:` builtins and its own modules, which is why a plain source
   # derivation is a complete answer here and is not one for the runtime below.
@@ -258,6 +258,8 @@ let
       runHook preInstall
       mkdir -p "$out/tools"
       cp -r tools/chain "$out/tools/chain"
+      # The reader of the search index's parts, which search-served.mjs imports.
+      install -Dm444 tools/deploy/lib/hash-shard.mjs "$out/tools/deploy/lib/hash-shard.mjs"
       # The module names this exact path; assert it rather than assume the copy.
       test -f "$out/tools/chain/follow-chain.mjs"
       test -f "$out/tools/chain/lib/replay.mjs"

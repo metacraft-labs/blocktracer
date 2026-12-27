@@ -753,6 +753,10 @@ chain-selftest:
     # earlier one is a matching trace), each container converted and checked or its row left
     # out to be recorded again, stop and continue, and where the new sets may be written.
     node tools/chain/remake-redecided-sets-selftest.mjs
+
+# Is a search that misses a newly published transaction noticed? Offline, a server on the loopback.
+search-served-selftest:
+    node tools/chain/search-served-selftest.mjs
     # Offline, no node and no runtime: ingest-range's re-decide leaves a row whose container
     # could not be converted exactly as it was, needs no publisher, and compacts by default (§6.2 ⑥).
     node tools/chain/redecide-conversion-selftest.mjs

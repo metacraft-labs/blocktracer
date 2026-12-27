@@ -1470,6 +1470,11 @@ jobs:
         # resumes from this run's inputs only; every new set passes the provenance gate and --check.
         run: node tools/chain/remake-redecided-sets-selftest.mjs
 
+      - name: Is a search that misses a newly published transaction noticed?
+        # 13 assertions, offline: a server on the loopback. Search-And-Routing §5: the index is asked
+        # as a browser asks it, so an old descriptor in a cache is red and not hidden.
+        run: node tools/chain/search-served-selftest.mjs
+
       - name: Does a re-decide leave a row whose container could not be converted as it was?
         # 14 assertions, offline: no node is reached and no runtime runs. Chain-Data-Ingestion
         # §6.2 ⑥: a refused meta.dat 7 conversion leaves the row exactly as it was found (not
