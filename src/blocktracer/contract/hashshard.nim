@@ -544,6 +544,29 @@ proc encodeHashShard*(entries: seq[HashEntry], prefixLen: int): string =
     result.putU8 encIdx(e.encoding)
     result.putU8 e.kind
 
+const HexIdentifierDigits = [16, 40, 64]
+  ## The lengths a hex identifier has, in digits: a Flow address, an EVM address, and a hash or
+  ## address of 32 bytes. Two chains differ, below.
+
+func unpaddedHex(stored, chain: string): string =
+  ## A format-1 entry's identifier from its stored digits, without what the writer added. A shard
+  ## states one width for all its entries and fills a shorter one with zeros at the end; nothing
+  ## stored says how many. So the length is the shortest one an identifier has that keeps every
+  ## digit other than 0.
+  ##
+  ## Not "without the zeros at the end": one hash in 16 ends in the digit 0. A reader that drops it
+  ## does not find that hash, and links to a page that does not exist.
+  var used = stored.len
+  while used > 1 and stored[used - 1] == '0': dec used
+  if chain.startsWith("starknet"):
+    # A field element without its leading zeros: 63 digits, and often 62. The stored digits do not
+    # say which, so one that ends in 0 is read without it, as it always was.
+    return stored[0 ..< used]
+  if used <= 2: return stored[0 ..< used]          # Aptos writes its framework address as `0x1`
+  for digits in HexIdentifierDigits:
+    if used <= digits and digits <= stored.len: return stored[0 ..< digits]
+  stored
+
 proc decodeHashShard*(data: string): tuple[fmt, prefixLen, unitLen: int,
                       entries: seq[HashEntry], err: string] =
   ## Read a shard of EITHER published format.
@@ -602,10 +625,8 @@ proc decodeHashShard*(data: string): tuple[fmt, prefixLen, unitLen: int,
       result.entries.add HashEntry(
         encoding: HashIndexLegacyEncoding,
         identifier: identifierEncodingRule(HashIndexLegacyEncoding).stripPrefix &
-          bytesToHex(unit).strip(leading = false, trailing = true, chars = {'0'}),
+          unpaddedHex(bytesToHex(unit), chains[ci]),
         chain: chains[ci], kind: kind)
-  # NB: the format-1 trailing-zero strip above is cosmetic for lookup; an exact
-  # match there compares bytes at the stored width.
   if r.err.len > 0: result.err = r.err
 
 proc entryPayload*(e: HashEntry): string =
