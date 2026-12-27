@@ -7222,3 +7222,182 @@ suite "one bundle per class on the judged path: bound records, recomputed digest
     check not dirExists(fixed.outDir / "src")
     check not dirExists(fixed.outDir / "t")
     check not dirExists(fixed.outDir / "d")
+
+# ── PARTIAL VIEWS OF ONE CLASS ARE JOINED (the Sui producer's shape) ───────────────
+#
+# The Sui producer publishes, per transaction, only the modules of a package that the
+# transaction stepped into, so two transactions that ran one package offer different
+# file SETS that agree on every file they share. A fixed site build refused that as a
+# conflict, and its refusal printed as an empty message. Here each of the two
+# transactions drops a different file that no step of its stream lands in: neither
+# offers the whole package, and the run must publish the union, as one bundle, with
+# no conflict and no position lost.
+proc unsteppedPaths(dir: string): seq[string] =
+  ## The bundle's files no step of the (shared) position stream names.
+  let pos = parseJson(readFile(dir / "positions" / (TwoTxB & ".json")))
+  var stepped: seq[string]
+  for p in pos["paths"]: stepped.add p.getStr
+  let doc = parseJson(readFile(dir / "sources" / (TwoTxB & ".json")))
+  for b in doc["bundles"]:
+    if b{"codeHash"}.getStr == TwoTxClass:
+      for p, _ in b["files"]:
+        if p notin stepped: result.add p
+  result.sort()
+
+suite "partial views of one class are joined into one bundle, and a fixed build accepts them":
+
+  test "each transaction offers a different part of the class: the union is published, no conflict":
+    var allFiles = 0
+    var dropped: seq[string]
+    let control = ingestTwoTx("join-control", proc (d: string) = discard, bcpRefuse)
+    defer: removeDir control.outDir
+    check control.ok
+    let controlId = twoTxPointer(control.outDir)
+    let r = ingestTwoTx("join", proc (d: string) =
+      let spare = unsteppedPaths(d)
+      doAssert spare.len >= 2, "the fixture needs two files no step lands in"
+      dropped = spare[0 .. 1]
+      editTxBundle(d, TwoTxA, proc (b: JsonNode) =
+        allFiles = b["files"].len
+        b["files"].delete(dropped[0]))
+      editTxBundle(d, TwoTxB, proc (b: JsonNode) = b["files"].delete(dropped[1])),
+      bcpRefuse)
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    check r.ok
+    check r.conflicts.len == 0
+    check twoTxBundleObjects(r.outDir) == 1
+    let id = twoTxPointer(r.outDir)
+    expectBothUnder(r, id)
+    # The union: every file of the class, both dropped files included — the same
+    # bundle the control run published from two whole offers.
+    let obj = parseJson(readFile(r.outDir / sourceBundleObjectPath(TwoTxChain, TwoTxClass, id)))
+    check allFiles > 0 and obj["sources"].len == allFiles
+    check dropped.len == 2 and obj["sources"].hasKey(dropped[0]) and obj["sources"].hasKey(dropped[1])
+    check id == controlId
+    # No position lost: both transactions keep as many as in the control run.
+    for tx in [TwoTxA, TwoTxB]:
+      let now = positionsOutside(r.outDir, tx, id)
+      let before = positionsOutside(control.outDir, tx, controlId)
+      check now.positioned > 0 and now.positioned == before.positioned
+      check now.outside == 0
+
+suite "the join and the refusal on their own":
+
+  test "joinSourceBundles: union of agreeing parts, in every order; a path with two texts stays apart":
+    proc part(tx: string, files: openArray[(string, string)], prov = "p"): BundleOffer =
+      var srcs = newJObject()
+      for (p, t) in files: srcs[p] = %*{"content": t}
+      let b = %*{"schema": 1, "provider": prov & tx, "sources": srcs,
+                 "debug": {"corroboration": "single-distributor"}}
+      BundleOffer(txHash: tx, bundleId: sourceBundleId(b), bundle: b)
+    let offers = @[part("0x01", [("a", "A"), ("b", "B")]),
+                   part("0x02", [("b", "B"), ("c", "C")]),
+                   part("0x03", [("a", "A")])]
+    var idx = @[0, 1, 2]
+    var ids: seq[string]
+    while true:
+      var perm: seq[BundleOffer]
+      for i in idx: perm.add offers[i]
+      let j = joinSourceBundles(perm)
+      check j.len == 3
+      check j.allIt(it.bundleId == j[0].bundleId)
+      check j[0].bundle["sources"].len == 3
+      check toSeq(j[0].bundle["sources"].keys) == @["a", "b", "c"]
+      check j.mapIt(it.txHash) == perm.mapIt(it.txHash)
+      ids.add j[0].bundleId
+      if not idx.nextPermutation(): break
+    check ids.len == 6 and ids.allIt(it == ids[0])
+    # The joined bundle is then the one choice, with no conflict.
+    check chooseSourceBundle("cls", joinSourceBundles(offers)).conflicts.len == 0
+    # A path with two texts: nothing joins, and the choice names the conflict.
+    let clash = @[part("0x01", [("a", "A")]), part("0x02", [("a", "X"), ("c", "C")])]
+    let jc = joinSourceBundles(clash)
+    check jc[0].bundleId == clash[0].bundleId and jc[1].bundleId == clash[1].bundleId
+    check chooseSourceBundle("cls", jc).conflicts.len == 1
+    # Another member differing (the attestation): not joined either.
+    var strong = part("0x02", [("c", "C")])
+    strong.bundle["debug"]["corroboration"] = %"corroborated"
+    strong.bundleId = sourceBundleId(strong.bundle)
+    let js = joinSourceBundles(@[part("0x01", [("a", "A")]), strong])
+    check js[0].bundle["sources"].len == 1 and js[1].bundle["sources"].len == 1
+
+  test "conflictRefusal stays inside the printer's buffer, names the counts and points to the list":
+    var many: seq[BundleConflict]
+    for i in 0 ..< 60:
+      many.add BundleConflict(codeHash: "0x" & ($i).align(64, '0'),
+        chosenTx: "0x" & "a".repeat(64), chosenBundleId: "sha1:" & "1".repeat(40),
+        otherTx: "0x" & "b".repeat(64), otherBundleId: "sha1:" & "2".repeat(40),
+        otherTxHashes: @["0x" & "b".repeat(64)], differs: @["sources"])
+    let msg = conflictRefusal("sui-mainnet", many)
+    check msg.len > 0 and msg.len <= MaxRefusalBytes
+    check msg.startsWith("chain 'sui-mainnet': 60 conflict(s)")
+    check "60 class(es)" in msg
+    check "First: class 0x" in msg
+    check "more)." in msg
+    check "whole list" in msg
+    # One conflict fits whole, with nothing "more".
+    let one = conflictRefusal("c", many[0 .. 0])
+    check conflictLine(many[0]) in one and "more)" notin one
+
+# ── ONE ADDRESS, TWO VERSIONS OF ITS CODE (a package upgraded in place) ────────────
+#
+# Sui upgrades its system packages in place: one address names other module texts
+# after an upgrade, and the real Sui capture holds both texts of one module, from two
+# checkpoints. The producer keys each package by the digest of its modules, so the two
+# versions are two classes at one address. Here the second transaction ran another
+# version of the class: its bundle and its artifact entry carry another class id, and
+# one stepped file has another text. Nothing is joined or chosen between them: a fixed
+# build accepts it, and each trace opens with its own text.
+suite "one address, two versions of its code: two classes, each trace with its own text":
+
+  test "two checkpoints, one path, two texts: both traces open, each with the text that ran":
+    const Upgraded = "0x" & "ab".repeat(32)
+    var path = ""
+    let r = ingestTwoTx("versions", proc (d: string) =
+      let pos = parseJson(readFile(d / "positions" / (TwoTxB & ".json")))
+      for i in 0 ..< pos["pathId"].len:
+        if pos["pathId"][i].kind == JInt:
+          path = pos["paths"][pos["pathId"][i].getInt].getStr
+          break
+      let sp = d / "sources" / (TwoTxB & ".json")
+      var doc = parseJson(readFile(sp))
+      for b in doc["bundles"]:
+        if b{"codeHash"}.getStr == TwoTxClass:
+          b["codeHash"] = %Upgraded
+          b["files"][path] = %(b["files"][path].getStr & "\n// the upgraded version\n")
+      writeFile(sp, $doc)
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      for t in snap["transactions"]:
+        if t{"txHash"}.getStr != TwoTxB: continue
+        for a in t["artifacts"]:
+          if a{"contractClassId"}.getStr == TwoTxClass: a["contractClassId"] = %Upgraded
+      writeFile(d / "snapshot.json", pretty(snap, 1)), bcpRefuse)
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    check r.ok
+    check path.len > 0
+    check r.conflicts.len == 0
+    # Two classes, one bundle each, each pointer naming its own.
+    let idOld = twoTxPointer(r.outDir)
+    let pUp = r.outDir / sourcePointerPath(TwoTxChain, Upgraded)
+    check fileExists(pUp)
+    let idUp = (if fileExists(pUp): parseJson(readFile(pUp)){"sourceBundleId"}.getStr else: "")
+    check idOld.len > 0 and idUp.len > 0 and idOld != idUp
+    check twoTxManifestBundle(r.outDir, TwoTxA) == idOld
+    var bNames = ""
+    for p in walkDirRec(r.outDir / "t"):
+      if p.extractFilename != "manifest.json": continue
+      let m = parseJson(readFile(p))
+      if m{"tx"}.getStr == TwoTxB: bNames = m{"sourceBundles"}{Upgraded}.getStr
+    check bNames == idUp
+    # Each bundle carries the text that ran.
+    let oldObj = parseJson(readFile(r.outDir / sourceBundleObjectPath(TwoTxChain, TwoTxClass, idOld)))
+    let upObj = parseJson(readFile(r.outDir / sourceBundleObjectPath(TwoTxChain, Upgraded, idUp)))
+    check "the upgraded version" notin oldObj["sources"][path]["content"].getStr
+    check "the upgraded version" in upObj["sources"][path]["content"].getStr
+    # Both keep their positions.
+    check positionsOutside(r.outDir, TwoTxA, idOld).positioned > 0
+    let findings = twoTxFindings(r.outDir)
+    if findings.len > 0: checkpoint(findings.join("\n"))
+    check findings.len == 0

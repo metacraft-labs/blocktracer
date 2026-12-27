@@ -698,7 +698,7 @@ proc readStated(snapPath, txHash, path, member: string, stated: JsonNode,
 proc sourceBundleObject(chain, codeHash, provider, language: string,
                         files: seq[tuple[path, content: string]],
                         attestation: JsonNode): JsonNode =
-  ## The source bundle object `writeSourceBundle` publishes, built by itself so a
+  ## The source bundle object `writeSourceBundleObject` publishes, built by itself so a
   ## bundle re-derived from a release (`ownPointerFromServed`) is built by the same
   ## code and can be compared with a served one byte for byte.
   ##
@@ -764,17 +764,14 @@ proc sourceBundleObject(chain, codeHash, provider, language: string,
     "debug": attestation}
   bundle
 
-proc writeSourceBundle(cfg: IngestConfig, chain, codeHash, provider, language: string,
-                       files: seq[tuple[path, content: string]],
-                       attestation: JsonNode): string =
-  ## Publish one content-addressed source bundle plus its `current.json` pointer
-  ## (Source-Resolution.md §5) and return its `sourceBundleId`. The object is
-  ## `sourceBundleObject`'s.
-  let bundle = sourceBundleObject(chain, codeHash, provider, language, files,
-                                  attestation)
+proc writeSourceBundleObject(cfg: IngestConfig, chain, codeHash: string,
+                             bundle: JsonNode): string =
+  ## Publish a bundle object already built (by `sourceBundleObject`, or joined from
+  ## several of them by `bundle_choice.joinSourceBundles`) and its pointer, and return
+  ## its `sourceBundleId`.
   # `writeJson` emits exactly `pretty & "\n"`, so hashing that string content-
   # addresses the bytes actually published.
-  let bundleId = contentHashSha1(bundle.pretty & "\n")
+  let bundleId = sourceBundleId(bundle)
   # The filename must be the id with ONLY its algorithm tag stripped. A consumer
   # reaching the bundle through a manifest's `sourceBundles` has no pointer to
   # read, so it reconstructs this path from the id alone and may not assume any
@@ -3181,13 +3178,12 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # is published (`bcpRefuse`); a follower tick publishes the chosen bundle and goes
   # on (`bcpReport`), because a live chain must not stop on one resolution's answer.
   var offersOf = initTable[string, seq[BundleOffer]]()
-  var offerOf = initTable[string, BundleWorkItem]()   # by bundle id
   var bundleOf = initTable[string, JsonNode]()        # by bundle id
   # THE TRANSACTIONS THAT WITHHELD THEIR BUNDLE FOR A CLASS, and why, by class.
   var withheldOf = initTable[string, seq[tuple[txHash, why: string]]]()
   # WHAT EACH TRANSACTION OFFERS, as the render loop publishes it: per bundle its class
   # and whether it was admitted or withheld (and why). The files of an admitted bundle
-  # are kept once per distinct bundle (`offerOf`), not per transaction.
+  # are kept once per distinct bundle (`bundleOf`), not per transaction.
   var offersOfTx = initTable[string, seq[BundleWorkItem]]()
   for t in snap["transactions"]:
     let txHash = t["txHash"].getStr
@@ -3400,9 +3396,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         k.bundleId = id
         # ONE OBJECT AND ONE COPY OF THE FILES PER DISTINCT BUNDLE, however many
         # transactions offer it: a framework class can be offered by thousands.
-        if id notin offerOf:
-          offerOf[id] = o
-          bundleOf[id] = bundle
+        if id notin bundleOf: bundleOf[id] = bundle
         offersOf.mgetOrPut(o.codeHash, @[]).add BundleOffer(txHash: txHash,
                                                             bundleId: id, bundle: bundleOf[id])
       kept.add k
@@ -3413,30 +3407,38 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   var offeredClasses: seq[string]
   for cls in offersOf.keys: offeredClasses.add cls
   offeredClasses.sort()
+  # WHICH TRANSACTIONS PUBLISH, FOR A CLASS, A BUNDLE THAT DOES NOT CARRY ALL OF THEIR
+  # OWN FILES WITH THEIR OWN TEXT, by "txHash class": their positions were written
+  # against files the published bundle may lack, so the render loop judges them.
+  var substituted = initTable[string, bool]()
+  var chosenObject = initTable[string, JsonNode]()
   for cls in offeredClasses:
-    let choice = chooseSourceBundle(cls, offersOf[cls], cfg.servedBundleId(chain, cls))
+    # PARTIAL VIEWS OF THE CLASS ARE JOINED FIRST (`joinSourceBundles`), then one
+    # bundle is chosen out of what is left, by the rule that does not look at order.
+    let offers = joinSourceBundles(offersOf[cls])
+    let choice = chooseSourceBundle(cls, offers, cfg.servedBundleId(chain, cls))
     bundleConflicts.add choice.conflicts
     if cls in withheldOf:
-      bundleConflicts.add withheldConflict(choice, cls, offersOf[cls], withheldOf[cls])
-    let o = offersOf[cls][choice.chosen]
-    let w = offerOf[o.bundleId]
-    chosenBundle[cls] = (bundleId: o.bundleId, language: w.language, files: w.files)
+      bundleConflicts.add withheldConflict(choice, cls, offers, withheldOf[cls])
+    let o = offers[choice.chosen]
+    let chosenSrcs = o.bundle["sources"]
+    var files: seq[tuple[path, content: string]]
+    for path in chosenSrcs.keys: files.add (path: path, content: chosenSrcs[path]{"content"}.getStr)
+    chosenBundle[cls] = (bundleId: o.bundleId, language: o.bundle{"language"}.getStr,
+                         files: files)
+    chosenObject[cls] = o.bundle
+    for raw in offersOf[cls]:
+      if raw.bundleId == o.bundleId: continue
+      let rawSrcs = raw.bundle["sources"]
+      for path in rawSrcs.keys:
+        if chosenSrcs{path} != rawSrcs[path]:
+          substituted[raw.txHash & " " & cls] = true
+          break
   if bundleConflicts.len > 0 and cfg.bundleConflicts == bcpRefuse:
-    var named: seq[string]
-    for c in bundleConflicts:
-      if c.otherBundleId.len == 0:
-        named.add "class " & c.codeHash & ": " & c.chosenTx & " offers " &
-          c.chosenBundleId & " and " & c.otherTx & " withholds its bundle (" &
-          c.withheldWhy & ")"
-      else:
-        named.add "class " & c.codeHash & ": " & c.chosenTx & " offers " &
-          c.chosenBundleId & " and " & c.otherTx & " offers " & c.otherBundleId &
-          ", which differ in " & c.differs.join(", ")
-    raise newBundleConflictError(bundleConflicts,
-      "this capture offers different source bundles for one class in different " &
-      "transactions, and a fixed capture build publishes one bundle per class " &
-      "(Trace-Artifacts.md §2.1a): " & named.join("; ") & ". Capture it again; a " &
-      "follower tick would publish the chosen bundle and report the conflict")
+    # THE MESSAGE IS BOUNDED (`conflictRefusal`), AND THE WHOLE LIST TRAVELS WITH THE
+    # EXCEPTION, which the ingest CLI and the site build print in full.
+    let msg = conflictRefusal(chain, bundleConflicts)
+    raise newBundleConflictError(bundleConflicts, msg)
   # THE BLOCKS ARE WRITTEN ONLY NOW, after both passes above, so a capture they
   # refuse (its records disagree, or its transactions decide a class differently)
   # publishes nothing at all.
@@ -3480,9 +3482,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # (the choice above, made before the blocks were written).
   for cls in offeredClasses:
     let c = chosenBundle[cls]
-    let w = offerOf[c.bundleId]
-    let written = cfg.writeSourceBundle(chain, cls, w.provider, w.language, w.files,
-                                        w.attestation)
+    let written = cfg.writeSourceBundleObject(chain, cls, chosenObject[cls])
     if written != c.bundleId:
       raise newException(ValueError, "the chosen source bundle of " & cls & " (" &
         c.bundleId & ") was published as " & written & "; refusing to address traces " &
@@ -4332,7 +4332,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
             withheldForDigest.add (txHash: txHash, codeHash: o.codeHash, why: o.why)
         of bwAdmitted:
           let c = chosenBundle[o.codeHash]
-          if c.bundleId != o.bundleId: bundleSubstituted = true
+          if substituted.hasKey(txHash & " " & o.codeHash): bundleSubstituted = true
           for f in c.files:
             publishedFiles[f.path] = f.content
             filesOfClass.mgetOrPut(o.codeHash, initTable[string, string]())[f.path] = f.content

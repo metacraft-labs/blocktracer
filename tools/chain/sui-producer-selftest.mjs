@@ -165,7 +165,9 @@ import { graphqlUrlFor, inputVersionsOf } from './lib/sui-graphql.mjs';
 import {
   CHAIN_SLUG, IDENTITY, INSTRUCTION_SET, costVectorForRow, executionsForRow, IDENTIFIER_ENCODING, MIN_TRACED_PROTOCOL, payloadForRow, PRESTATE_STRATEGY, reachReasonFor, RECORDER, rolesForRow, VERIFICATION,
 } from './lib/sui-producer-facts.mjs';
-import { ACQUISITION_FORMAT, effectsFacts, main as produce } from './produce-sui-snapshot.mjs';
+import {
+  ACQUISITION_FORMAT, effectsFacts, main as produce, packageClassIds,
+} from './produce-sui-snapshot.mjs';
 import { compareReadings } from './sui-horizon-probe.mjs';
 import { mergeWindows } from './merge-sui-windows.mjs';
 import { isTipDependent, requestKey, startTranscriptServer } from './sui-graphql-transcript.mjs';
@@ -3272,12 +3274,32 @@ let realFailed = 0;
     + '(counted apart from the declared total)');
 }
 
+test('§12 a package is keyed by the digest of its modules, not by its storage id');
+{
+  // The system packages are upgraded IN PLACE: one storage id, another module set. A
+  // capture spanning an upgrade holds two texts of one module under one id, and every
+  // trace of a class is addressed under the one bundle its id names, so the id has to
+  // follow the code. Built inputs: the file records `sui replay` paths produce.
+  const P = '0x0000000000000000000000000000000000000000000000000000000000000002';
+  const v1 = [{ path: `${P}/bytecode/coin.mvb`, package: P, text: 'coin v1' },
+              { path: `${P}/bytecode/clock.mvb`, package: P, text: 'clock' },
+              { path: 'transaction.mvb', package: null, text: null }];
+  const v2 = v1.map((f) => (f.path.endsWith('coin.mvb') ? { ...f, text: 'coin v2' } : f));
+  const a = packageClassIds(v1).get(P);
+  ck('one storage id with another module text is another class id (an in-place upgrade)',
+     /^0x[0-9a-f]{64}$/.test(a) && a !== packageClassIds(v2).get(P));
+  ck('CONTROL: the same modules in another order are the same class id',
+     a === packageClassIds([...v1].reverse()).get(P));
+  ck('the textless fallback belongs to no package and gets no class id',
+     packageClassIds(v1).size === 1);
+}
+
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml. Arms skipped by name on this
 // platform are added to what ran, never counted as passes.
 const skipped = skips.count;
-if (asserted + skipped !== 244) {
-  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 244 — a case was added, `
+if (asserted + skipped !== 247) {
+  console.error(`ASSERTION COUNT IS ${asserted} run + ${skipped} skipped, EXPECTED 247 — a case was added, `
     + 'removed or skipped without its name.');
   failed++;
 } else {

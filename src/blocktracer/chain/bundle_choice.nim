@@ -26,6 +26,15 @@
 ##    not offered gets no preference;
 ## 3. then the smaller bundle id, which is a hash of the bundle's bytes.
 ##
+## PARTIAL VIEWS OF ONE CLASS ARE JOINED FIRST (`joinSourceBundles`). A producer may
+## publish, per transaction, only the files of the class that transaction ran in (a Sui
+## transaction's bundle for a package carries the modules it stepped into, of a package
+## whose code is immutable). Two such bundles differ in their file SET and agree on
+## every file they share. They are one class's code seen twice, so the run publishes
+## their union, and neither transaction loses a position. Offers are joined when every
+## member but `provider` and `sources` is equal and no path carries two texts; a path
+## with two texts is a real disagreement about the code, and those offers stay apart.
+##
 ## WHAT A CONFLICT IS. Two offered bundles that differ in anything but `provider`
 ## (the distributor's own words about where the files came from, which is
 ## provenance text and carries per-transaction detail). Files, language, or any
@@ -42,7 +51,9 @@
 ## Kept apart from `ingest.nim` so the publisher of a live chain can call the same
 ## function across ticks. It reads no file and writes none.
 
-import std/[algorithm, json, tables]
+import std/[algorithm, json, strutils, tables]
+
+import ../contract/ids
 
 type
   BundleOffer* = object
@@ -99,6 +110,63 @@ proc bundleDifferences*(a, b: JsonNode): seq[string] =
     elif x != y:
       result.add k
   result.sort()
+
+proc sourceBundleId*(bundle: JsonNode): string =
+  ## The id of a bundle object: the hash of its published bytes, exactly as the
+  ## ingest writes them (`pretty` and a newline).
+  contentHashSha1(bundle.pretty & "\n")
+
+proc joinSourceBundles*(offers: openArray[BundleOffer]): seq[BundleOffer] =
+  ## `offers`, each replaced by the union of the offers it can be joined with (this
+  ## module's header): same members but `provider` and `sources`, and no path with two
+  ## texts among them. A joined bundle carries every file of its group, sorted by path
+  ## as the ingest sorts them, and the `provider` of the group's member with the
+  ## smallest bundle id; its `bundleId` is recomputed. An offer that joins with nothing,
+  ## or whose group has a path with two texts, is returned as it is. The result has one
+  ## entry per offer, in the same order, and depends only on the set of offers.
+  result = @offers
+  var groups = initTable[string, seq[int]]()
+  for i, o in offers:
+    var key = newJObject()
+    if o.bundle != nil and o.bundle.kind == JObject:
+      for k, v in o.bundle:
+        if k != "provider" and k != "sources": key[k] = v
+    groups.mgetOrPut($key, @[]).add i
+  for _, members in groups:
+    var ids: seq[string]
+    for i in members:
+      if offers[i].bundleId notin ids: ids.add offers[i].bundleId
+    if ids.len < 2: continue
+    var text = initTable[string, JsonNode]()
+    var clash = false
+    var first = members[0]
+    for i in members:
+      if offers[i].bundleId < offers[first].bundleId: first = i
+      let srcs = offers[i].bundle{"sources"}
+      if srcs == nil or srcs.kind != JObject:
+        clash = true
+        break
+      for path, f in srcs:
+        if path in text and text[path] != f:
+          clash = true
+          break
+        text[path] = f
+      if clash: break
+    if clash: continue
+    var paths: seq[string]
+    for path in text.keys: paths.add path
+    paths.sort()
+    var joined = newJObject()
+    for k, v in offers[first].bundle:
+      if k == "sources":
+        var srcs = newJObject()
+        for path in paths: srcs[path] = text[path]
+        joined[k] = srcs
+      else:
+        joined[k] = v
+    let id = sourceBundleId(joined)
+    for i in members:
+      result[i] = BundleOffer(txHash: offers[i].txHash, bundleId: id, bundle: joined)
 
 proc chooseSourceBundle*(codeHash: string, offers: openArray[BundleOffer],
                          publishedBundleId = ""): BundleChoice =
@@ -167,6 +235,48 @@ proc withheldConflict*(choice: BundleChoice, codeHash: string,
     chosenBundleId: offers[choice.chosen].bundleId, otherTx: withheld[first].txHash,
     otherBundleId: "", otherTxHashes: sorted(txs), differs: @["withheld"],
     withheldWhy: withheld[first].why)
+
+proc conflictLine*(c: BundleConflict): string =
+  ## One conflict in one line of text, for a refusal and for a build log.
+  if c.otherBundleId.len == 0:
+    "class " & c.codeHash & ": " & c.chosenTx & " offers " & c.chosenBundleId &
+      " and " & c.otherTx & " withholds its bundle (" & c.withheldWhy & ")"
+  else:
+    "class " & c.codeHash & ": " & c.chosenTx & " offers " & c.chosenBundleId &
+      " and " & c.otherTx & " offers " & c.otherBundleId & ", which differ in " &
+      c.differs.join(", ")
+
+const MaxRefusalBytes* = 1200
+  ## The longest refusal `conflictRefusal` writes. A Nim release build prints an
+  ## exception nobody catches through a fixed 2000-byte buffer, shared with the stack
+  ## trace, and drops a message that does not fit, whole (system/excpt.nim,
+  ## `reportUnhandledErrorAux`): a refusal that named every conflict of a capture with
+  ## many classes printed as an empty message.
+
+proc conflictRefusal*(chain: string, conflicts: openArray[BundleConflict]): string =
+  ## The refusal of a fixed capture build over `conflicts`: the counts, as many whole
+  ## conflicts as fit in `MaxRefusalBytes`, and where the whole list is (the ingest
+  ## CLI's `bundleConflicts`, and the lines a site build prints before the refusal).
+  var classes: seq[string]
+  for c in conflicts:
+    if c.codeHash notin classes: classes.add c.codeHash
+  let head = "chain '" & chain & "': " & $conflicts.len &
+    " conflict(s) between the source bundles this capture's transactions offer for " &
+    $classes.len & " class(es); a fixed capture build publishes one bundle per class " &
+    "and refuses them (Trace-Artifacts.md §2.1a). Capture it again. "
+  let tail = " The whole list is in the run's report: the ingest CLI's `bundleConflicts` " &
+    "and the lines a site build prints before this one."
+  var named = ""
+  var shown = 0
+  for c in conflicts:
+    let line = (if shown == 0: "First: " else: "; ") & conflictLine(c)
+    if head.len + named.len + line.len + tail.len + 24 > MaxRefusalBytes: break
+    named.add line
+    inc shown
+  result = head & named &
+    (if shown < conflicts.len: " (and " & $(conflicts.len - shown) & " more)." else: ".") &
+    tail
+  if result.len > MaxRefusalBytes: result = result[0 ..< MaxRefusalBytes]
 
 proc `%`*(c: BundleConflict): JsonNode =
   result = %*{"codeHash": c.codeHash, "chosenTx": c.chosenTx,

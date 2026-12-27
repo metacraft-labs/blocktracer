@@ -227,7 +227,11 @@ proc main() =
     # run was refused for another reason, so that a refusal never reads as "no
     # conflicts".
     let conflicts =
-      if e of BundleConflictError: conflictReport((ref BundleConflictError)(e).conflicts)
+      if e of BundleConflictError:
+        # EVERY conflict is named on a refusal (the refusal's own message names only
+        # those that fit, and points here).
+        let all = (ref BundleConflictError)(e).conflicts
+        conflictReport(all, named = all.len)
       else: newJNull()
     echo (%*{"ok": false, "snapshot": snapshotDir, "out": outDir,
              "error": e.msg, "errorType": $e.name,
