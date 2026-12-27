@@ -212,7 +212,9 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
       continue
     let decoded = decodeStoredContainer(stored, c{"encoding"}.getStr(""))
     if decoded.isErr:
-      fail(crel, "undecodable: " & decoded.error)
+      # The scan opens a container with the reader the site's debugger is pinned to, so a
+      # container that reader cannot open is never published; the version is in the error.
+      fail(crel, "undecodable: " & decoded.error & " (transaction " & tx & ")")
       continue
     let cf = decoded.get
     let judged = chainJudgedBySourceDisplay(treeDir, chain)

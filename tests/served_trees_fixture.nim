@@ -9,7 +9,8 @@
 ## SPEC: `{out, paths: [{path, lineCount?}], lineCountTable, functions: [name],
 ## body: [{call, address, args?} | {step, line, values?} | {return} | {event}],
 ## sourceViews: [{path, text}], varnames: [name], types: [name], extraMember,
-## pathsDatSuffix, truncate}`. `pathsDatSuffix` appends those bytes to the
+## pathsDatSuffix, metaDatVersion, truncate}`. `metaDatVersion` overwrites the version field
+## of the `meta.dat` member, as in a container of an older recorder. `pathsDatSuffix` appends those bytes to the
 ## `paths.dat` member after its last record, outside every entry `paths.off`
 ## delimits. `varnames` and `types` are interned and used by nothing. `call` and `step` index `functions` and
 ## `paths`; `event` is a trace-log event's text, recorded at the current step.
@@ -164,6 +165,15 @@ proc main(): int =
         for c in suffix: m.payload.add byte(c)
         found = true
     doAssert found, "the container has no paths.dat member"
+  let metaDatVersion = spec{"metaDatVersion"}.getInt(0)
+  if metaDatVersion > 0:
+    var found = false
+    for m in members.mitems:
+      if m.name == "meta.dat":
+        m.payload[4] = byte(metaDatVersion and 0xff)       # after the four magic bytes
+        m.payload[5] = byte(metaDatVersion shr 8)
+        found = true
+    doAssert found, "the container has no meta.dat member"
   let extra = spec{"extraMember"}.getStr
   if extra.len > 0:
     members.add CompactMember(name: extra, encodedName: base40Encode(extra),

@@ -1884,6 +1884,8 @@ console.log('the publisher scans the containers it serves in process, with no ve
     '[private-path]'],
     ['a withheld class\'s debug data', withDebug(), '[withheld-debug-data]'],
     ['an undecodable container', { ...withDebug(), truncate: 300 }, 'undecodable'],
+    // A recording older than the reader: the control's own container, its metadata at version 6.
+    ['a container whose metadata the reader does not read', { ...bytecodeOnly, metaDatVersion: 6 }, 'version 6'],
   ];
   const clean = rebuild(bytecodeOnly);
   const c = bare(clean);
@@ -1894,7 +1896,8 @@ console.log('the publisher scans the containers it serves in process, with no ve
     const t = rebuild(spec);
     const r = bare(t);
     ok(r.status !== 0 && r.stderr.includes('the container scan has not passed for generation 2')
-       && r.stderr.includes(needle) && servedGen(t.live) === '1',
+       && r.stderr.includes(needle) && (needle !== 'version 6' || r.stderr.includes(`(transaction ${TX})`))
+       && servedGen(t.live) === '1',
        `${what} in a served container: the publish is refused by its own scan, naming it; generation 1 stays served`);
   }
   // THE SCAN RUNS BEFORE ANY WRITE, whatever the run switches: a run halted before its
