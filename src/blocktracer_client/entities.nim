@@ -23,6 +23,11 @@ import ./session
 # The rule's scope table, read at compile time (no I/O); the same module the SDK's
 # `sources.nim` and the producers judge with.
 import ../blocktracer/chain/source_display
+# Which version of a transaction's record to read, and what the record adds to its facts.
+# Exported here and not from `./paths`: no path is computed with them, and the module
+# hashes, which the browser's path entry point must not carry.
+import ../blocktracer/contract/trace_record
+export traceVersionOf, withReplay, addsReplay
 
 proc sourceDisplayJudges*(s: ChainSession): bool =
   ## Whether the source-display rule judges this chain: its slug, the instruction set
