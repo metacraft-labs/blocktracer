@@ -1108,7 +1108,7 @@ async function main() {
   {
     const chainDir = dirname(fileURLToPath(import.meta.url));
     const runTool = (file, args) => spawnSync(process.execPath, [join(chainDir, file), ...args],
-      { encoding: 'utf8', timeout: 60_000, cwd: chainDir });
+      { encoding: 'utf8', timeout: 60_000, cwd: chainDir, env: { ...process.env, CT_META_DAT_V7: '' } });
     for (const tool of ['follow-chain', 'ingest-range']) {
       for (const [flag, value] of [['--compact-threshold', 'abc'], ['--replay-budget-s', '0']]) {
         const r = runTool(`${tool}.mjs`, [flag, value]);

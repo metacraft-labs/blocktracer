@@ -279,12 +279,6 @@ const compactThreshold = (() => {
   return String(raw);
 })();
 
-// ── `--meta-dat-v7`, THE CONVERTER EVERY TRACED ROW'S BYTES COME FROM ─────────
-// The container is converted before its digest is stated (lib/replay.mjs convertToMetaDat7), so
-// the archive's copy, which the uploader converts again and leaves as it is, is the row's.
-const metaDatV7 = arg('meta-dat-v7', process.env.CT_META_DAT_V7 ?? '');
-{ const why = metaDatV7Problem(metaDatV7); if (why) die(why); }
-
 // ── `--replay-budget-s`, THE TIME A REPLAY MAY TAKE ───────────────────────────
 //
 // Forwarded to every replay as the runtime's `--budget-s`, and `run` stops the
@@ -300,6 +294,13 @@ const replayBudgetS = (() => {
     die(e.message);
   }
 })();
+
+// ── `--meta-dat-v7`, THE CONVERTER EVERY TRACED ROW'S BYTES COME FROM ─────────
+// The container is converted before its digest is stated (lib/replay.mjs convertToMetaDat7), so
+// the archive's copy, which the uploader converts again and leaves as it is, is the row's. Asked
+// after the flags above, so a bad value of one is named on a host without the converter too.
+const metaDatV7 = arg('meta-dat-v7', process.env.CT_META_DAT_V7 ?? '');
+{ const why = metaDatV7Problem(metaDatV7); if (why) die(why); }
 
 // ── `--block-budget-s`, THE TIME ONE BLOCK'S REPLAYS MAY TAKE TOGETHER ─────────
 //
