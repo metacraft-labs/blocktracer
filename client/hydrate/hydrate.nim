@@ -3798,7 +3798,10 @@ proc servedFrame(ui: Ui): DebugSessionView =
   ## the banner are NOT rebuilt from anything here — §7.1 requires those facts
   ## to come "from one source", and this bundle is not it. They stay exactly as
   ## served, which is also why hydration cannot make them wrong.
-  result.engineBase = ReplayEngineBase
+  # The page's own, so that it starts the engine it was rendered for whatever
+  # this script was built with.
+  result.engineBase = attr(ui.root, "data-replay-engine")
+  if result.engineBase.len == 0: result.engineBase = ReplayEngineBase
   result.engineCrossOrigin = replayEngineIsCrossOrigin()
   result.engineBytes = ReplayEngineWasmBytes
   result.hasFrame = true
@@ -3933,7 +3936,7 @@ proc hydrate() =
   # sentence: the deadline is for silence, and that page was not silent.
   afterMs(EngineDeadlineMs, proc() =
     if h.live or h.stopped: return
-    let verdict = deadlineVerdict(h.watch, ReplayEngineBase, EngineDeadlineMs,
+    let verdict = deadlineVerdict(h.watch, h.base.engineBase, EngineDeadlineMs,
                                   totalSteps = h.base.controls.totalSteps)
     h.fail(verdict.sentence)
     # The stage the deadline found, on the root beside the sentence. Only this
@@ -3945,7 +3948,7 @@ proc hydrate() =
     h.session.debugger.failStart(verdict.kind,
       "no answer within " & $EngineDeadlineMs & " ms (" & $verdict.stage & ")"))
 
-  if not startWorker(ReplayEngineBase & "worker.js",
+  if not startWorker(h.base.engineBase & "worker.js",
                      proc(raw: string) =
                        # Read BEFORE the transport settles anything: the
                        # pinned engine's refusal is the second response to a
@@ -3962,7 +3965,7 @@ proc hydrate() =
     # `SecurityError`. The URL is in the message the transport built, and it is
     # already on the page as `data-replay-engine`, so a reader can see which
     # origin this build asked for.
-    h.fail("The replay engine could not be started from " & ReplayEngineBase &
+    h.fail("The replay engine could not be started from " & h.base.engineBase &
            ". Its worker must be served from this site's own origin.")
 
 when isMainModule:

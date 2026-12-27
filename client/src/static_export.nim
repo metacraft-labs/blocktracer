@@ -23,7 +23,8 @@
 ##
 ## A build with `-d:hydrationBundle` also takes `--hydration-bundle <file>`, for the
 ## whole site and for a render pack: the finished bundle to publish, for an exporter
-## that runs without its source tree.
+## that runs without its source tree. Every build takes `--replay-engine <dir>`: the
+## engine's three files, published under their own hash for the pages rendered here.
 
 import std/[os, strutils, times, algorithm, sets, tables, json, sha1]
 import blocktracer/contract/hashshard   # §5's shard codec + its published depth
@@ -340,6 +341,41 @@ proc installHydrationBundle(bytes: string): string =
   useHydrationBundle("/" & result)
   echo "  + hydration bundle: /" & result & " (" & $(bytes.len div 1024) & " KB)"
 
+const ReplayEngineOption = "--replay-engine"
+const EngineFiles = ["worker.js", "pkg/db_backend.js", "pkg/db_backend_bg.wasm"]
+  ## What `client/hydrate/engine-pin.txt` pins. The worker imports the other two
+  ## relative to itself, so they are published as one directory.
+
+proc installReplayEngine(): seq[string] =
+  ## `--replay-engine <dir>`: write the engine under a name taken from the hash of
+  ## its three files, and tell the pages that name, BEFORE the first page is
+  ## rendered. Returns the keys written; none without the option, and the pages
+  ## then name `ReplayEngineBase`, where a deployment puts an engine itself.
+  ##
+  ## That address holds one engine at a time, for every page ever published. Here a
+  ## new engine gets a new address, and an earlier page keeps the one it was
+  ## rendered with.
+  let args = commandLineParams()
+  let oi = args.find(ReplayEngineOption)
+  if oi < 0: return @[]
+  if oi + 1 >= args.len: quit(ReplayEngineOption & " needs a directory", 2)
+  let given = args[oi + 1]
+  var bytes: seq[string]
+  var named = ""
+  for f in EngineFiles:
+    if not fileExists(given / f):
+      quit("replay engine is incomplete: " & given / f & " is not there", 2)
+    bytes.add readFile(given / f)
+    if bytes[^1].len == 0: quit("replay engine is incomplete: " & given / f & " is empty", 2)
+    named.add f & " " & ($secureHash(bytes[^1])).toLowerAscii & "\n"
+  let dir = "_a/" & ($secureHash(named)).toLowerAscii[0 ..< 16]
+  for i, f in EngineFiles:
+    let key = dir & "/" & f
+    ensureDir(parentDir(OutputDir / key))
+    writeFile(OutputDir / key, bytes[i])
+    result.add key
+  useReplayEngine("/" & dir & "/")
+  echo "  + replay engine: /" & dir & "/"
 
 proc buildVersionIndexes(root: DataRoot, routes: seq[string]) =
   ## The ledger-version index (`contract/versionidx.nim`), one per chain whose registry
@@ -866,6 +902,7 @@ proc exportSite() =
       " bytes, once instead of per page)"
   # The hydration bundle the same way, for the same reason and at the same moment.
   discard installHydrationBundle(hydrationBytes)
+  discard installReplayEngine()
   var rendered = 0
   # SAME REASONING AS THE ENUMERATION ABOVE: over a production data plane this
   # loop is 288,000-odd renders and a write each, and its only output was the
@@ -971,6 +1008,7 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   var declared = @[cssKey, "sitemap.xml"]
   let bundleKey = installHydrationBundle(hydrationBytes)
   if bundleKey.len > 0: declared.add bundleKey
+  declared.add installReplayEngine()
   var rendered = 0
   var pages: seq[string]       # every page this pack rendered: the publisher
                                # overwrites the ones the store already holds

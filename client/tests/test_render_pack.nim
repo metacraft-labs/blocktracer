@@ -1254,6 +1254,68 @@ suite "a pack carries the hydration bundle its pages name":
     check packWith(third, " --hydration-bundle " & copy).exitCode == 0
     check bundleFiles(third) == bundleFiles(first)
 
+  # A stand-in engine: what is asked is where it is published and what the pages name.
+  proc engineAt(dir: string; glue: string): string =
+    createDir(dir / "pkg")
+    writeFile(dir / "worker.js", "import \"./pkg/db_backend.js\";\n")
+    writeFile(dir / "pkg" / "db_backend.js", glue)
+    writeFile(dir / "pkg" / "db_backend_bg.wasm", "\0asm")
+    dir
+  proc engineDirs(pack: string): seq[string] =
+    for kind, d in walkDir(pack / "_a", relative = true):
+      if kind == pcDir: result.add d
+  proc enginesNamed(pack: string): seq[string] =
+    ## The value of every page's `data-replay-engine`, once each.
+    const open = "data-replay-engine=\""
+    for page in debuggerPages(pack):
+      let html = readFile(pack / page)
+      let at = html.find(open)
+      if at < 0: continue
+      let url = html[at + open.len ..< html.find('"', at + open.len)]
+      if url notin result: result.add url
+  let withBundle = " --hydration-bundle " & bundle & " --replay-engine "
+
+  test "a pack given an engine publishes it under its own hash, names that on every page and declares it":
+    let pack = work / "pack-engine"
+    let engine = engineAt(work / "engine-1", "glue one")
+    let (o, c) = packWith(pack, withBundle & engine)
+    if c != 0: checkpoint o
+    check c == 0
+    let dirs = engineDirs(pack)
+    check dirs.len == 1
+    check enginesNamed(pack) == @["/_a/" & dirs[0] & "/"]
+    for f in ["worker.js", "pkg/db_backend.js", "pkg/db_backend_bg.wasm"]:
+      check readFile(pack / "_a" / dirs[0] / f) == readFile(engine / f)
+      check ("_a/" & dirs[0] & "/" & f) in declaredIn(pack)
+    check not dirExists(pack / "replay-engine")
+    check hydrationProblems(pack).len == 0
+
+    # One changed file is another engine, at another address; the same bytes are not.
+    let other = work / "pack-engine-other"
+    check packWith(other, withBundle & engineAt(work / "engine-2", "glue two")).exitCode == 0
+    check engineDirs(other).len == 1
+    check engineDirs(other) != dirs
+    let same = work / "pack-engine-same"
+    check packWith(same, withBundle & engineAt(work / "engine-3", "glue one")).exitCode == 0
+    check engineDirs(same) == dirs
+
+  test "CONTROL: a pack given no engine names the address a deployment fills, and writes none":
+    check enginesNamed(first) == @["/replay-engine/"]
+    check engineDirs(first).len == 0
+
+  test "an engine that is not whole is refused by the file's name, and no pack is left":
+    let engine = engineAt(work / "engine-broken", "glue")
+    writeFile(engine / "pkg" / "db_backend_bg.wasm", "")
+    var said: seq[(string, string)] = @[(withBundle & engine, "db_backend_bg.wasm is empty")]
+    said.add (withBundle & work / "no-such-engine", "worker.js is not there")
+    said.add (" --hydration-bundle " & bundle & " --replay-engine", "--replay-engine needs a directory")
+    for (options, reason) in said:
+      let dest = work / "pack-engine-refused"
+      let (o, c) = packWith(dest, options)
+      check c == 2
+      check reason in o
+      check not dirExists(dest)
+
   test "a hydrating pack without its bundle is refused by name, and nothing is written":
     writeFile(work / "empty.js", "")
     for (options, reason) in [

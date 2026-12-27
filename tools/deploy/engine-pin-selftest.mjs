@@ -556,6 +556,26 @@ const wasmRow = rows.find((r) => r.dest === "pkg/db_backend_bg.wasm");
   }
 }
 
+// R6 — the copy of the mutable file and the exporter's list are the pin's too.
+// `packages.replay-engine` takes `worker.js` from this repository, because the
+// publisher's own name for it is overwritten by the next release, and the exporter
+// publishes the files it lists (`EngineFiles`).
+{
+  const problems = [];
+  for (const r of rows.filter((x) => x.mut === "mutable")) {
+    const file = join(dirname(REAL_PIN), "engine", r.src);
+    const got = existsSync(file) ? sha256(readFileSync(file)) : "no such file";
+    if (got !== r.sha) problems.push(`${file}: ${got}, the pin says ${r.sha}`);
+  }
+  const exporter = readFileSync(join(dirname(REAL_PIN), "..", "src", "static_export.nim"), "utf8");
+  const list = /const EngineFiles = \[([^\]]*)\]/.exec(exporter)?.[1] ?? "";
+  const listed = [...list.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  if (listed.join(" ") !== rows.map((r) => r.dest).join(" "))
+    problems.push(`static_export.nim lists ${listed.join(", ") || "nothing"}`);
+  if (problems.length) bad("R6 the repository's worker.js and the exporter's list are the pin's", problems.join("; "));
+  else ok("R6 the repository's worker.js and the exporter's list are the pin's", `${listed.length} files`);
+}
+
 rmSync(ROOT, { recursive: true, force: true });
 
 console.log("");

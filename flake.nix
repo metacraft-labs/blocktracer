@@ -843,9 +843,12 @@
           echo '{"chain": "none"}' > bundle-check/m.json
           $out/bin/static-export --routes-affected-by bundle-check/m.json \
             --data bundle-check/data --out bundle-check/pack > bundle-check/log 2>&1 || true
-          packed=$(find bundle-check/pack bundle-check/pack.partial -path '*/_a/*.js' 2>/dev/null || true)
+          packed=$(find bundle-check/pack/_a bundle-check/pack.partial/_a -maxdepth 1 -name '*.js' 2>/dev/null || true)
           test -n "$packed" || { cat bundle-check/log; echo "static-export wrote no hydration bundle"; exit 1; }
           cmp "$packed" ${self.packages.${system}.hydration-bundle}/hydrate.js
+          worker=$(find bundle-check -path '*/_a/*/worker.js')
+          test -n "$worker" || { cat bundle-check/log; echo "static-export wrote no replay engine"; exit 1; }
+          diff -r "$(dirname "$worker")" ${self.packages.${system}.replay-engine}
         '';
 
         chain = pkgs.callPackage ./tools/chain/nix {
@@ -1218,7 +1221,8 @@
             install -m 0755 bin/static-export $out/bin/.static-export-unwrapped
             makeWrapper $out/bin/.static-export-unwrapped $out/bin/static-export \
               --set DESIGN_SYSTEM_SRC ${codetracer-design-system} \
-              --add-flags "--hydration-bundle ${self.packages.${system}.hydration-bundle}/hydrate.js"
+              --add-flags "--hydration-bundle ${self.packages.${system}.hydration-bundle}/hydrate.js" \
+              --add-flags "--replay-engine ${self.packages.${system}.replay-engine}"
           '';
           # The ingest's re-derivation, checked in the sandbox (no network): the wrapper carries
           # both flags, and the packaged tool re-derives a class from the pinned-release set it
@@ -1408,6 +1412,25 @@
             echo "design-system tokens from DESIGN_SYSTEM_SRC — no sibling checkout required."
           '';
         });
+
+        # THE PINNED REPLAY ENGINE, for an exporter that publishes it under its own hash.
+        # The rows of `client/hydrate/engine-pin.txt`, each checked against the pin. The
+        # publisher keeps the two built files under content-addressed names, which are
+        # fetched; its `worker.js` has only a name that the next release overwrites, so
+        # the pinned one is in this repository.
+        packages.replay-engine = let
+          lib = pkgs.lib;
+          rows = map (l: lib.filter (w: w != "") (lib.splitString " " l))
+            (lib.filter (l: l != "" && !(lib.hasPrefix "#" l))
+              (lib.splitString "\n" (builtins.readFile ./client/hydrate/engine-pin.txt)));
+          fileOf = row: let from = builtins.elemAt row 1; sha256 = builtins.elemAt row 2; in
+            if builtins.elemAt row 4 == "immutable"
+            then pkgs.fetchurl { url = "https://web-codetracer.pages.dev/${from}"; inherit sha256; }
+            else ./client/hydrate/engine + "/${from}";
+        in pkgs.runCommand "blocktracer-replay-engine" { } (lib.concatMapStrings (row: ''
+          install -D -m 0644 ${fileOf row} $out/${builtins.elemAt row 0}
+          echo "${builtins.elemAt row 2}  $out/${builtins.elemAt row 0}" | sha256sum -c -
+        '') rows);
 
         # THE HYDRATION BUNDLE, BUILT ONCE. The site publishes it under the hash of its
         # bytes and every hydrating page names that file, so the whole-site export and a

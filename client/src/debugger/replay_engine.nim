@@ -51,6 +51,16 @@ const ReplayEngineBase* {.strdefine: "replayEngineBase".} = "/replay-engine/"
   ## Override at build time (the production IDE origin):
   ##   nim c -d:replayEngineBase=https://ide.codetracer.com/ …
 
+var engineHref = ReplayEngineBase
+
+proc useReplayEngine*(href: string) =
+  ## The directory the pages rendered from here on start the engine from: the
+  ## one the exporter has just written into the same output, under its own hash.
+  ## A page keeps the engine it was rendered with, as it keeps its script.
+  engineHref = href
+
+proc replayEngineHref*(): string = engineHref
+
 func isCrossOrigin*(base: string): bool =
   ## Whether `base` names another origin.
   ##
@@ -65,7 +75,7 @@ func isCrossOrigin*(base: string): bool =
                     base.len >= 7 and base[0 .. 6] == "http://" or
                     base.len >= 8 and base[0 .. 7] == "https://")
 
-func replayEngineIsCrossOrigin*(): bool = isCrossOrigin(ReplayEngineBase)
+proc replayEngineIsCrossOrigin*(): bool = isCrossOrigin(engineHref)
 
 const HydrationBundle* {.strdefine: "hydrationBundle".} = ""
   ## Non-empty for a build that hydrates, `""` for a build that ships no bundle.

@@ -13,7 +13,8 @@
 # the unpinned state wearing a file. Re-pinning is a decision — this repository
 # choosing to move to a new engine — and a decision leaves a commit.
 #
-# So this script writes ONLY `engine-pin.txt`. It does not stage an engine, it
+# So this script writes ONLY `engine-pin.txt`, and `engine/worker.js`: the pinned
+# copy of the one file the publisher keeps under a mutable name. It does not stage an engine, it
 # does not touch `site/`, and a deploy that has not had the resulting diff
 # committed still fails at the fetch, which is what makes the pin worth having.
 #
@@ -145,6 +146,7 @@ if cmp -s "${pin}" "${tmp}/pin.new"; then
 fi
 
 cp "${tmp}/pin.new" "${pin}" || exit 1
+mkdir -p "$(dirname "${pin}")/engine" && cp "${tmp}/worker.js" "$(dirname "${pin}")/engine/worker.js" || exit 1
 
 echo ""
 echo "--- rewrote ${pin}. REVIEW AND COMMIT THIS DIFF:"
