@@ -3349,11 +3349,17 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
                                              codeHash: codeHash, why: why)
             continue
         # PER FILE, WHERE THE CAPTURE CARRIES REBUILD RECORDS: a text file is published
-        # only when a record states its digest; a bundle left with none is withheld.
+        # only when a record states its digest; a bundle left with none is withheld. The
+        # disassembly of a module's own bytes is not source text and no record speaks of
+        # it, so a listing (`isModuleListing`) needs none, where the source-display rule
+        # does not judge the transaction.
         if recordsApply:
+          let shape = b{"shape"}.getStr
           var admitted: seq[tuple[path, content: string]]
           for f in files:
-            if recordAdmitsText(rebuildChecks, f.path, f.content): admitted.add f
+            if (not txInScope and
+                isModuleListing(shape, b{"language"}.getStr, f.path, f.content)) or
+               recordAdmitsText(rebuildChecks, f.path, f.content): admitted.add f
           files = admitted
           if files.len == 0:
             work.add BundleWorkItem(kind: bwWithheld, codeHash: codeHash,
@@ -3686,11 +3692,21 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # THE CLASS EACH EXECUTED ADDRESS RAN, for the call frames, which name an
     # address and not a class.
     var classOfAddress = initTable[string, string]()
+    var severalClasses = initTable[string, bool]()
     if artifactsOf != nil:
       for a in artifactsOf:
         let addr0 = a{"address"}.getStr.toLowerAscii
         let cls = a{"contractClassId"}.getStr
-        if addr0.len > 0 and cls.len > 0: classOfAddress[addr0] = cls
+        if addr0.len > 0 and cls.len > 0:
+          if classOfAddress.getOrDefault(addr0, cls) != cls: severalClasses[addr0] = true
+          classOfAddress[addr0] = cls
+    # AN ADDRESS CAN HOLD SEVERAL CLASSES: a Move account holds many modules, each its
+    # own code. A frame's address then does not say which class ran, so it places no
+    # step, and the step is judged as one no frame places. In the source-display rule's
+    # scope a contract address has one class, and this changes nothing there.
+    var stepClassOfAddress = classOfAddress
+    if not txInScope:
+      for a in severalClasses.keys: stepClassOfAddress.del a
     # WHETHER ANY CLASS THE TRANSACTION EXECUTED IS SHOWN AT THE BYTECODE LEVEL, which
     # keeps the manifest from claiming `sourceLevel` and keeps an unattributed step
     # from keeping a position.
@@ -4193,6 +4209,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # can carry a file under one path (a standard-library file, say), and a
       # withheld class's step must not borrow a shown class's text.
       var filesOfClass = initTable[string, Table[string, string]]()
+      # …AND WHICH OF THEM ARE A MODULE'S DISASSEMBLY, which no source map positions.
+      var listings = initTable[string, bool]()
       # THE LANGUAGES THIS ROW'S BUNDLES STATE, collected as they are published.
       # The manifest used to name one constant language for every source-level
       # recording of every chain; it now names exactly the distinct languages the
@@ -4337,6 +4355,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           for f in c.files:
             publishedFiles[f.path] = f.content
             filesOfClass.mgetOrPut(o.codeHash, initTable[string, string]())[f.path] = f.content
+            listings[f.path] = not txInScope and
+              isModuleListing(chosenObject[o.codeHash]{"debug"}{"shape"}.getStr, c.language, f.path, f.content)
           if c.language.len > 0 and c.language notin bundleLanguages:
             bundleLanguages.add c.language
           bundles[o.codeHash] = %c.bundleId
@@ -4530,12 +4550,14 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         var positionedCount = orNull(pos{"positioned"})
         if positionsJudged and not positionsWithheld:
           # WITH REBUILD RECORDS, a step keeps its position only in a file whose unit's
-          # source map the record names and the tree carries (rule 2).
+          # source map the record names and the tree carries (rule 2), or in a module's
+          # disassembly, which no source map positions.
           var positionFiles = publishedFiles
           if recordsApply:
             positionFiles = initTable[string, string]()
             for path, content in publishedFiles:
-              if recordAdmitsPositions(rebuildChecks, path): positionFiles[path] = content
+              if listings.getOrDefault(path) or recordAdmitsPositions(rebuildChecks, path, content):
+                positionFiles[path] = content
           # THE CLASS EACH STEP RAN IN, from the recording's own call frames: the
           # deepest frame that names a contract address and spans the step
           # (`source_display.stepClasses`). A step no frame places is judged against
@@ -4556,7 +4578,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
                   endStep: (if fEnd != nil and fEnd.kind == JInt: fEnd.getInt else: -1),
                   depth: fr{"depth"}.getInt(0),
                   address: fr{"contractAddress"}.getStr)
-          let stepClass = stepClasses(spans, declared, classOfAddress)
+          let stepClass = stepClasses(spans, declared, stepClassOfAddress)
           var classFiles = initTable[string, Table[string, string]]()
           for cls, files in filesOfClass:
             var admitted = initTable[string, string]()

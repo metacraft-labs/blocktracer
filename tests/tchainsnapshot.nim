@@ -4830,6 +4830,198 @@ suite "rebuild records license each artifact, never the whole unit":
 
 
 # ───────────────────────────────────────────────────────────────────────────
+# A MOVE CAPTURE IN ITS PRODUCER'S OWN FORM KEEPS EVERY STEP ON ITS DOCUMENT.
+#
+# `produce-aptos-snapshot.mjs` lists a rebuild record as exactly `{unit, path, sha256}`
+# and names the source map in the record; its bundles are published sources for the
+# modules it proved and disassemblies for the rest; and one account holds many modules,
+# so one address runs several classes. The suite above writes its record by hand with
+# the entry naming the map, at one class per address, and saw none of the three.
+#
+# The capture is the shipped conformance template with ONE row rewritten to that form.
+
+const
+  MoveTx = "0x" & "a1".repeat(32)
+  MoveAt = "0x" & "0".repeat(63) & "1"
+  MoveM = MoveAt & "/source/m.move"
+  MoveN = MoveAt & "/source/n.move"
+  MoveK = MoveAt & "/bytecode/k.mv.masm"
+  MoveListing = "// Bytecode version v10\nmodule 0x1::k\n  ret\n"
+  MoveSteps = [MoveM, MoveN, MoveK, MoveM]     ## the file each step is on
+
+proc moveCapture(dir: string, mapOf = "present", kShape = "disassembly",
+                 kPath = MoveK, kText = MoveListing, kRecorded = false) =
+  ## `mapOf`: whether module m's source map is "present", "absent" or "altered".
+  ## `kRecorded`: whether m's record states the digest of k's file too.
+  copyDir(templateRoot / "complete", dir)
+  let texts = {MoveM: "module m {\n  fun a() {}\n}\n",
+               MoveN: "module n {\n  fun b() {}\n}\n",
+               kPath: kText}.toTable
+  # n is compiled with a function of m inlined, so n's bundle and record carry m's file.
+  let modules = [(name: "m", hash: "0x" & "c1".repeat(32), shape: "source", files: @[MoveM]),
+                 (name: "n", hash: "0x" & "c2".repeat(32), shape: "source", files: @[MoveN, MoveM]),
+                 (name: "k", hash: "0x" & "c3".repeat(32), shape: kShape, files: @[kPath])]
+  var artifacts = newJArray()
+  var bundles = newJArray()
+  var records = newJArray()
+  createDir dir / "rebuild" / "aptos"
+  createDir dir / "sourcemaps" / "aptos"
+  for m in modules:
+    artifacts.add %*{"address": MoveAt, "contractClassId": m.hash, "resolved": m.name != "k"}
+    var files = newJObject()
+    var digests = newJObject()
+    for f in m.files:
+      files[f] = %texts[f]
+      digests[f] = %sha256Hex(texts[f])
+    bundles.add %*{"address": MoveAt, "codeHash": m.hash, "files": files, "shape": m.shape,
+                   "origin": "the chain", "corroboration": "single-distributor",
+                   "language": (if m.shape == "source": "move" else: "move-disassembly")}
+    if m.name == "k": continue
+    if kRecorded and m.name == "m": digests[kPath] = %sha256Hex(kText)
+    let unit = MoveAt & "::" & m.name
+    let file = MoveAt & "--" & m.name & ".json"
+    let map = $(%*{"unit": unit})
+    if m.name != "m" or mapOf != "absent":
+      writeFile(dir / "sourcemaps" / "aptos" / file,
+                (if m.name == "m" and mapOf == "altered": map & " " else: map))
+    let body = pretty(%*{
+      "sourceDigest": {"kind": "registry", "value": "x", "files": digests, "dependencies": []},
+      "units": {unit: {"match": {"result": "full", "rule": "move-bytes-equal@1"}}},
+      "artifacts": {"sourceMap:" & unit: {"path": "sourcemaps/aptos/" & file,
+        "sha256": sha256Hex(map), "translation": "codetracer/aptos-source-map@1"}}}) & "\n"
+    writeFile(dir / "rebuild" / "aptos" / file, body)
+    records.add %*{"unit": unit, "path": "rebuild/aptos/" & file, "sha256": sha256Hex(body)}
+  var snap = parseJson(readFile(dir / "snapshot.json"))
+  snap["rebuildRecords"] = records
+  for t in snap["transactions"]:
+    if t["txHash"].getStr != MoveTx: continue
+    t["artifacts"] = artifacts
+    let text = pretty(%*{"txHash": MoveTx, "bundles": bundles})
+    writeFile(dir / t["sourceBundles"].getStr, text)
+    t["sourcesSha256"] = %sha256Hex(text)
+    writeFile(dir / t["positions"].getStr, pretty(%*{"schema": "move-positions/1",
+      "tx": MoveTx, "steps": 4, "positioned": 4, "measuredPostHoc": false,
+      "paths": [MoveM, MoveN, kPath], "pathId": [0, 1, 2, 0], "line": [2, 2, 2, 1],
+      "column": [3, 3, 3, 1]}))
+    writeFile(dir / t["callTrace"].getStr, pretty(%*{"frames": 2, "frame": [
+      {"name": "<transaction>", "depth": 0, "step": 0},
+      {"name": "0x1::m::a", "depth": 1, "step": 0, "endStep": 4, "path": MoveM, "line": 2,
+       "args": [], "contractAddress": MoveAt}]}))
+  writeFile(dir / "snapshot.json", pretty(snap, 1))
+
+proc moveRun(tag: string, edit: proc (dir: string)): tuple[steps: seq[string], bundles: int,
+                                                           errs: seq[string]] =
+  ## The file each published step is on ("" when it has none), how many bundles the
+  ## manifest recommends, and what the producer-side validator says of the tree.
+  let inDir = tempOut("move-in-" & tag)
+  let outDir = tempOut("move-out-" & tag)
+  defer:
+    removeDir inDir
+    removeDir outDir
+  edit(inDir)
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir,
+                                      snapshotDir: inDir, generation: "1", scope: isFull))
+  result.errs = validateTree(outDir)
+  for f in walkDirRec(outDir / "t"):
+    if f.extractFilename != "manifest.json": continue
+    let m = parseJson(readFile(f))
+    if m["tx"].getStr != MoveTx: continue
+    result.bundles = m["sourceBundles"].len
+    let pf = f.parentDir / "positions.json"
+    if not fileExists(pf): continue
+    let pos = parseJson(readFile(pf))
+    for id in pos["pathId"]:
+      result.steps.add(if id.kind == JInt: pos["paths"][id.getInt].getStr else: "")
+
+suite "a Move capture in its producer's form keeps every step on its document":
+  asserted = 0
+
+  test "every step keeps its file, source and disassembly, at one address":
+    let r = moveRun("ok", proc (d: string) = moveCapture(d))
+    if r.errs.len > 0: checkpoint(r.errs.join("; "))
+    ck r.errs.len == 0
+    ck r.bundles == 3
+    ck r.steps == @MoveSteps
+
+  for how in ["absent", "altered"]:
+    let how0 = how
+    test "module m's source map " & how0 & ": the steps on a file only it positions are held back":
+      # n's own map is intact and names m's file too (inlined code), so that file stays
+      # licensed; only a module whose every record lost its map loses its positions.
+      let r = moveRun("map-" & how0, proc (d: string) =
+        moveCapture(d, mapOf = how0)
+        # Take m's file out of n's record, so m's own record is the only one that has it.
+        let p = d / "rebuild" / "aptos" / (MoveAt & "--n.json")
+        var rec = parseJson(readFile(p))
+        rec["sourceDigest"]["files"].delete(MoveM)
+        writeFile(p, pretty(rec) & "\n")
+        var snap = parseJson(readFile(d / "snapshot.json"))
+        for e in snap["rebuildRecords"]:
+          if e["path"].getStr.endsWith("--n.json"): e["sha256"] = %sha256Hex(readFile(p))
+        writeFile(d / "snapshot.json", pretty(snap, 1)))
+      ck r.bundles == 3
+      ck r.steps == @["", MoveN, MoveK, ""]
+
+  test "a source text that calls itself a disassembly is held back":
+    let r = moveRun("lie", proc (d: string) =
+      moveCapture(d, kPath = MoveAt & "/source/k.move"))
+    ck r.bundles == 2
+    ck MoveAt & "/source/k.move" notin r.steps
+
+  test "a file at a disassembly's path in a bundle that is not one is held back":
+    let r = moveRun("shape", proc (d: string) = moveCapture(d, kShape = "source"))
+    ck r.bundles == 2
+    ck MoveK notin r.steps
+
+  test "a source text under a listing's label and path is held back":
+    let r = moveRun("label", proc (d: string) =
+      moveCapture(d, kText = "module 0x1::k {\n  fun c() {}\n}\n"))
+    ck r.bundles == 2
+    ck MoveK notin r.steps
+
+  test "a source text at a listing's path that a record states is shown, and no step is on it without a map":
+    let r = moveRun("rule2", proc (d: string) =
+      moveCapture(d, mapOf = "absent", kShape = "source", kRecorded = true))
+    ck r.bundles == 3
+    ck r.steps == @[MoveM, MoveN, "", MoveM]
+
+  test "the map of one build of a module positions nothing in the text of another":
+    let r = moveRun("upgrade", proc (d: string) =
+      moveCapture(d, mapOf = "absent")
+      # n's record, whose map is intact, states ANOTHER digest for m's file.
+      let p = d / "rebuild" / "aptos" / (MoveAt & "--n.json")
+      var rec = parseJson(readFile(p))
+      rec["sourceDigest"]["files"][MoveM] = %sha256Hex("module m, the build before\n")
+      writeFile(p, pretty(rec) & "\n")
+      var snap = parseJson(readFile(d / "snapshot.json"))
+      for e in snap["rebuildRecords"]:
+        if e["path"].getStr.endsWith("--n.json"): e["sha256"] = %sha256Hex(readFile(p))
+      writeFile(d / "snapshot.json", pretty(snap, 1)))
+    ck r.bundles == 3
+    ck r.steps == @["", MoveN, MoveK, ""]
+
+  test "isModuleListing: the recorder's listing and nothing near it":
+    const D = "disassembly"
+    const L = "move-disassembly"
+    ck isModuleListing(D, L, MoveK, MoveListing)
+    ck isModuleListing(D, L, "0x1/bytecode/a$b.mv.masm", "// Bytecode version v7\nmodule 0x01::a$b\n")
+    ck not isModuleListing("source", L, MoveK, MoveListing)
+    ck not isModuleListing(D, "move", MoveK, MoveListing)
+    for p in ["0x1/source/k.move", "0x1/bytecode/k.move", "bytecode/k.mv.masm", "0x2/bytecode/k.mv.masm",
+              "0x1/bytecode/j.mv.masm", "0x1/bytecode/x/k.mv.masm", "0x1/bytecode/.mv.masm",
+              "0x/bytecode/k.mv.masm", "1/bytecode/k.mv.masm", "/0x1/bytecode/k.mv.masm", ""]:
+      checkpoint(p)
+      ck not isModuleListing(D, L, p, MoveListing)
+    for text in ["", "module 0x1::k\n", "// Bytecode version v\nmodule 0x1::k\n",
+                 "// Bytecode version v10\nmodule 0x2::k\n", "// Bytecode version v10\nmodule 0x1::k {\n"]:
+      checkpoint(text)
+      ck not isModuleListing(D, L, MoveK, text)
+
+  test "assertion count":
+    expectCount(3 + 2 * 2 + 2 + 2 + 2 + 2 + 2 + 4 + 11 + 5)
+
+
+# ───────────────────────────────────────────────────────────────────────────
 # A TRANSACTION OBJECT CARRIES NO DISPLAY DECISION, SO RE-INGESTING A CAPTURE LEAVES
 # EVERY ONE OF THEM BYTE-IDENTICAL (Static-Site-Architecture.md §2.1a, §2.9).
 #
