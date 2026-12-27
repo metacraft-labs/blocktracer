@@ -88,7 +88,11 @@ suite "the layers of the hash index":
     let shard = "idx/hash/1" / first["dir"].getStr / first["shards"][0].getStr & ".bin"
     copyDir(s.dir, work / "gone-data")
     let whole = readFile(work / "gone-data" / shard)
-    for damaged in ["", whole[0 ..< whole.len - 3]]:
+    # The last one has the right length and header: it decodes, to another hash.
+    var changed = whole
+    changed[whole.len - 10] = chr(ord(changed[whole.len - 10]) xor 1)
+    check decodeHashShard(changed).err.len == 0 and decodeHashShard(changed).entries != decodeHashShard(whole).entries
+    for damaged in ["", whole[0 ..< whole.len - 3], changed]:
       writeFile(work / "gone-data" / shard, damaged)
       var m = meta.copy
       discard s.publish(m, "aztec", toSeq(3 ..< 9).mapIt(entry(it)), work / "gone-data")

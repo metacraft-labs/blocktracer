@@ -276,16 +276,27 @@ const LayerFoldRatio* = 4
 
 type StoredLayer = tuple[ok: bool, entries: seq[HashEntry]]
 
+proc layerDir(parts: seq[tuple[prefix, bytes: string]]): string =
+  ## A layer's directory, named by its content: every part's prefix and SHA-256, in order.
+  var content = ""
+  for (prefix, bytes) in parts: content.add prefix & " " & sha256Hex(bytes) & "\n"
+  "d-" & sha256Hex(content)[0 ..< 32]
+
 proc readLayer(verDir: string, layer: JsonNode): StoredLayer =
-  ## The entries of a layer from `verDir`, or `ok = false` when it is not there whole.
+  ## The entries of a layer from `verDir`, or `ok = false` when it is not there whole. The name of
+  ## the directory is the test (`layerDir`): a part whose bytes are damaged can still decode, and
+  ## folding it would drop its entries for good.
   if layer{"dir"}.getStr.len == 0: return
+  var parts: seq[tuple[prefix, bytes: string]]
   for s in layer{"shards"}.getElems:
     let p = verDir / layer{"dir"}.getStr / s.getStr & ".bin"
     if not fileExists(p): return
-    let dec = decodeHashShard(readFile(p))
+    let bytes = readFile(p)
+    parts.add (s.getStr, bytes)
+    let dec = decodeHashShard(bytes)
     if dec.err.len > 0: return
     result.entries.add dec.entries
-  result.ok = result.entries.len == layer{"entryCount"}.getInt(-1)
+  result.ok = layerDir(parts) == layer{"dir"}.getStr
 
 proc addIndexLayer*(outDir, dataDir, chain: string, meta: JsonNode,
                     entries: seq[HashEntry]): seq[string] =
@@ -337,12 +348,8 @@ proc addIndexLayer*(outDir, dataDir, chain: string, meta: JsonNode,
     for p in byPrefix.keys: prefixes.add p
     prefixes.sort()
     var shards: seq[tuple[prefix, bytes: string]]
-    var content = ""
-    for p in prefixes:
-      let bytes = encodeHashShard(byPrefix[p], prefixLen)
-      shards.add (p, bytes)
-      content.add p & " " & sha256Hex(bytes) & "\n"
-    let dir = "d-" & sha256Hex(content)[0 ..< 32]
+    for p in prefixes: shards.add (p, encodeHashShard(byPrefix[p], prefixLen))
+    let dir = layerDir(shards)
     var names = newJArray()
     for (p, bytes) in shards:
       let rel = "idx/hash/" & ver & "/" & dir & "/" & p & ".bin"

@@ -340,6 +340,13 @@ release overwrites them. Tested in `client/tests/test_render_pack.nim`: the outp
 byte-identical to a release over the same content, and the release's own index is
 unchanged by the refactor.
 
+**Do not use it, and do not make a whole-site release, on a site that a cache serves, until the
+base shards have a directory of their own per rebuild.** Both write `/idx/hash/<format>/<prefix>.bin`
+again under the same name, and the edge keeps those for a year, while the new `meta.json`, which
+names no layers any more, arrives within seconds. A search would then read old base shards and
+miss every entry that was only in a layer. Whoever has to do it anyway purges `/idx/hash/`
+at the edge right after the publish. An ordinary tick never rewrites a base shard.
+
 **Preconditions for step 2:**
 
 - the `refusalName` fix (generic `Error` is not a name), which is not on `agents`;
