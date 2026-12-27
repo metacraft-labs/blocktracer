@@ -2587,7 +2587,8 @@ suite "an address's chain history below the window is its oldest segment, and op
       ck after["segments"][i] == before["segments"][i]
     let lo = lowestBlock(parseJson(readFile(framesCapture / "snapshot.json")))
     let last = after["segments"][^1].getStr
-    ck last.endsWith("/" & $(lo - 2) & "-" & $(lo - 1) & ".json")
+    ck addressSegmentName(last).blocks == $(lo - 2) & "-" & $(lo - 1)
+    ck addressSegmentName(last).digest == sha256Hex(readFile(tree / last))[0 ..< 32]
     let seg = parseJson(readFile(tree / last))
     ck seg["transactions"].len == 0
     ck seg["untraced"].len == 2
@@ -2668,11 +2669,12 @@ suite "an address's chain history below the window is its oldest segment, and op
       doc["addressHistory"] = %[historyOf(doc, HistAddr, newJArray())]) == ""
 
   test "assertion count":
-    #   1 + 1 + 1 + 1 + 6 — both indexes; one more segment; the window's one
-    #               segment unchanged; the range; the segment's six facts
+    #   1 + 1 + 1 + 2 + 6 — both indexes; one more segment; the window's one
+    #               segment unchanged; the range and the hash in its name; the
+    #               segment's six facts
     #               (`complete` and `limit` asserted together)
     #   9 × 2 + 2 — nine refusals, each citing and naming; two controls
-    expectCount(1 + 1 + 1 + 1 + 6 + 9 * 2 + 2)
+    expectCount(1 + 1 + 1 + 2 + 6 + 9 * 2 + 2)
 
 # ───────────────────────────────────────────────────────────────────────────
 proc traceIdsByTx(outDir: string): Table[string, string] =

@@ -469,6 +469,14 @@ proc writeBytes(cfg: IngestConfig, rel: string, bytes: string) =
   createDir parentDir(p)
   writeFile(p, bytes)
 
+proc writeAddressSegment(cfg: IngestConfig, chain, address: string, node: JsonNode,
+                         enc: ChainIdentifierEncoding): string =
+  ## Write one segment and return its path, which its own bytes name.
+  let bytes = node.pretty & "\n"
+  result = addressSegmentPath(chain, address, node["fromBlock"].getInt,
+                              node["toBlock"].getInt, bytes, enc)
+  cfg.writeBytes(result, bytes)
+
 proc baseListing*(cfg: IngestConfig, chain: string): Table[string, string] =
   ## Delta mode: generation-relative suffix → the path the BASE generation's root
   ## lists for it (which may itself sit under an older generation). Empty when there
@@ -4948,12 +4956,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     heights.sort(SortOrder.Descending)
     var segRels: seq[string]
     for h in heights:
-      let rel = addressSegmentPath(chain, address, $h & "-" & $h,
-                                   identifierEncoding)
-      cfg.writeJson(rel, %*{"chain": chain, "address": address,
-        "fromBlock": h, "toBlock": h,
-        "transactions": addrTxsByHeight[address][h]})
-      segRels.add rel
+      segRels.add cfg.writeAddressSegment(chain, address,
+        %*{"chain": chain, "address": address, "fromBlock": h, "toBlock": h,
+           "transactions": addrTxsByHeight[address][h]}, identifierEncoding)
     # THE CHAIN'S OWN HISTORY BELOW THE WINDOW, when the producer carried it
     # (`addressHistory`, §5.3). One segment, listed LAST because it is the
     # oldest, holding no `transactions` — none of these has a container here —
@@ -4961,12 +4966,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # than render them as rows that open nothing. Absent: nothing changes.
     if address in historyByAddress:
       let seg = historyByAddress[address]
-      let rel = addressSegmentPath(chain, address,
-        $seg["fromBlock"].getInt & "-" & $seg["toBlock"].getInt, identifierEncoding)
       var obj = %*{"chain": chain, "address": address}
       for k, v in seg: obj[k] = v
-      cfg.writeJson(rel, obj)
-      segRels.add rel
+      segRels.add cfg.writeAddressSegment(chain, address, obj, identifierEncoding)
     let rel = addressIndexPath(chain, gen, address, identifierEncoding)
     var segArray = newJArray()
     for s in segRels: segArray.add %s

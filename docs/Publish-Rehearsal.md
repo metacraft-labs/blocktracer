@@ -81,7 +81,7 @@ that writes and loses a row does not.
 `--mode partial` buckets the corpus by the things the publish path branches on —
 `(class, family, chain, generation)` — and takes a fixed number from each,
 **spread** across that bucket's keys sorted by their last path element, so the
-two extremes are always in. For `seg/` the last element is the block range, so
+two extremes are always in. For `seg/` the last element begins with the block range, so
 this guarantees the lowest and the highest range are both selected.
 
 The bucket set is `O(classes × families × chains × generations)`, which does not

@@ -2283,7 +2283,7 @@ suite "§4 — a mutable object carries its Cache-Control, in the request that w
     "sitemap.xml": shortCc, "sitemap/aztec/e0.xml": shortCc,
     "index.html": pageCc, "aztec/index.html": pageCc, "aztec/tx/0xab/debug/index.html": pageCc}
   const noRow = ["d/aztec/tx/ab/0xab.json", "d/aztec/block/0xab.json", "d/aztec/ts/1/ab/0xab.json",
-    "d/aztec/seg/ab/0xab/1-1.json", "d/aztec/g/g1/root.json", "d/aztec/g/g1/addr/ab/0xab.json",
+    "d/aztec/g/g1/root.json", "d/aztec/g/g1/addr/ab/0xab.json",
     "d/aztec/g/current.json", "src/aztec/0xab/0xcd.json", "idx/hash/1/d-g1/ab.bin",
     "t/ab/cd/x/trace.ct", "t/ab/cd/x/manifest.json", "t/ab/index.html", "assets/a.js", "_a/0.js",
     "robots.txt", "_leases/aztec.lock", "sitemap", "nothing/of/ours.json", ""]
@@ -2296,6 +2296,20 @@ suite "§4 — a mutable object carries its Cache-Control, in the request that w
     for key in noRow:
       checkpoint key
       check cacheControlFor(key) == ""
+
+  test "an address segment is kept for a year only when its name carries its content hash":
+    const digest = "0123456789abcdef0123456789abcdef"
+    for name in ["1-1-" & digest, "79889-79889-" & digest]:
+      checkpoint name
+      check cacheControlFor("d/aztec/seg/ab/0xab/" & name & ".json") == "public, max-age=31536000, immutable"
+    # An older name, and names that only look like the new form: too short, too long, not hex,
+    # and a hash without a range.
+    for name in ["1-1", "1-2", "1-1-" & digest[1 .. ^1], "1-1-" & digest & "0",
+                 "1-1-" & digest[0 .. ^2] & "g", "1-1-" & digest.toUpperAscii, "1-" & digest]:
+      checkpoint name
+      check cacheControlFor("d/aztec/seg/ab/0xab/" & name & ".json") == shortCc
+    check strategyOf(classOf("d/aztec/seg/ab/0xab/1-1-" & digest & ".json")) == stKeyExistence
+    check not supersedableKey("d/aztec/seg/ab/0xab/1-1-" & digest & ".json")
 
   test "each way to write an object to the bucket names the header in its own request":
     let dir = tmp("cc-aws")

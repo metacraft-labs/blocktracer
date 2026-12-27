@@ -1169,9 +1169,9 @@ proc generate*(cfg: DemoConfig): int =
     for h in heights:
       let node = %*{"chain": chain, "address": address, "fromBlock": h,
                     "toBlock": h, "transactions": addrTxsByHeight[address][h]}
-      let rel = addressSegmentPath(chain, address, $h & "-" & $h,
-                                   identifierEncoding)
-      cfg.writeJson(rel, node)
+      let bytes = node.pretty & "\n"
+      let rel = addressSegmentPath(chain, address, h, h, bytes, identifierEncoding)
+      cfg.writeText(rel, bytes)
       segRels.add rel
       segNodes.add node
     addrSegs.add (address, segRels, segNodes)

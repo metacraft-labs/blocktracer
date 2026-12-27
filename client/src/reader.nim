@@ -1749,14 +1749,11 @@ proc readAddressSegment*(info: ChainInfo, path: string): AddressSegmentRow =
     result.limit = res.node{"limit"}.getInt
 
 func segmentIdOf*(path: string): string =
-  ## The cursor a segment's published PATH carries, read out of the path rather
-  ## than recomputed from the object — so a page link cannot name a range the
-  ## generation did not list.
-  var last = path
-  let slash = path.rfind('/')
-  if slash >= 0: last = path[slash + 1 .. ^1]
-  if last.endsWith(".json"): last = last[0 ..< last.len - 5]
-  last
+  ## The cursor a segment's published PATH carries, its block range, read out of the
+  ## path rather than recomputed from the object — so a page link cannot name a range
+  ## the generation did not list. The content hash in the name is not part of it: the
+  ## page of a range keeps its URL when the range's content changes.
+  addressSegmentName(path).blocks
 
 func segmentId*(row: AddressSegmentRow): string =
   ## The cursor a paged URL carries: the block range itself.
@@ -1781,9 +1778,8 @@ proc addressView*(r: DataRoot, info: ChainInfo, address: string;
   if segmentId.len > 0:
     want = -1
     for i, p in listed.paths:
-      # The path ENDS with the range, so matching on the suffix reads the
-      # cursor out of the published path rather than re-deriving it.
-      if p.endsWith("/" & segmentId & ".json"): want = i; break
+      # The cursor is read out of the published path rather than re-derived.
+      if segmentIdOf(p) == segmentId: want = i; break
     if want < 0:
       result.indexed = false
       result.reason = "no segment " & segmentId & " in " & address &

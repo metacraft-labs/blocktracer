@@ -182,6 +182,12 @@ suite "path reading: a chain is a directory under d/, not a top-level folder":
     check familyOf("d/demo/tx/0xaa.json") == "tx"
     check classOf("d/demo/block/0x01.json") == classOf("d/demo/seg/aa/0xaa/1-1.json")
 
+  test "two addresses in one block are one block range, whatever their names' hashes":
+    let a = "d/demo/seg/aa/0xaa/1-1-" & "a".repeat(32) & ".json"
+    let b = "d/demo/seg/bb/0xbb/1-1-" & "b".repeat(32) & ".json"
+    check Tree(keys: @[a, b]).addressRangesOf == @["1-1"]
+    check Tree(keys: @[a, b, "d/demo/seg/aa/0xaa/2-2.json"]).addressRangesOf == @["1-1", "2-2"]
+
 suite "mentions is a token test, because a substring test cannot see the loss":
   test "a chain named as a JSON key or a path segment is mentioned":
     check mentions("""{"chains":{"demo":{}}}""", "demo")

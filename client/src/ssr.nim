@@ -1122,8 +1122,11 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
   # A block that took another's place, at any height: its pages, the block below it (its
   # child is another one now), and the page of the block it replaced with that block's
   # transactions, which say that it is no longer on the chain (§14).
-  if d.prevGeneration.len > 0 and d.prevGeneration != info.generation:
+  var listedBefore: Table[string, string]     # an address index's path within its generation -> the path listed before
+  let compared = d.prevGeneration.len > 0 and d.prevGeneration != info.generation
+  if compared:
     let prev = previousRoot(info, d.prevGeneration)
+    for p in prev.addrPaths: listedBefore[genScopedSuffix(p)] = p
     var byHeight: Table[int, string]
     for b in refs: byHeight[b.height] = b.hash
     for x in replacedBlocks(info, prev):
@@ -1177,7 +1180,12 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
   # under an earlier generation): the address, its code, and every segment but the newest
   # that may have no page of its own yet. Those are the ones at or above the previous
   # head (it can have been replaced by a block that adds one), and the one before them,
-  # whose page was the address itself.
+  # whose page was the address itself. Against the previous generation: every segment that
+  # is another object now, that was the newest one, or whose older neighbour is another
+  # range, at any height; and all of them when the history became complete, or stopped being
+  # it. NOT SEEN HERE: an address whose index did not change (its block was replaced by one
+  # with the same transaction, or a trace record changed in place), and the lowest recorded block, which every page of an address
+  # names and a backfill moves.
   let windowStart = if refs.len > 0: refs[^1].height else: 0
   for rel in info.session.root.addrPaths:
     if ("/g/" & info.generation & "/addr/") notin rel: continue
@@ -1198,6 +1206,30 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
     if listed.paths.len > 1 and segmentEnd(segmentIdOf(listed.paths[^1])) in 0 ..< windowStart:
       for i in max(1, listed.paths.len - 2) ..< listed.paths.len:
         add addressSegmentUrl(chain, address, segmentIdOf(listed.paths[i]))
+    if compared:
+      var before: seq[string]
+      if genScopedSuffix(rel) in listedBefore:
+        let old = listedBefore[genScopedSuffix(rel)]
+        let was = info.store.getJson(old)
+        if not was.found or was.error.len > 0 or was.node.isNil or was.node.kind != JObject:
+          raise newException(DataPlaneError, "the previous generation's history of " & address &
+            " cannot be read: " & old & ". Without it nobody knows which of its pages changed")
+        if was.node{"segments"} != nil and was.node["segments"].kind == JArray:
+          for s in was.node["segments"]: before.add s.getStr
+      var place: Table[string, int]
+      for i, p in before: place[p] = i
+      proc older(paths: seq[string], i: int): string =
+        if i < paths.high: segmentIdOf(paths[i + 1]) else: ""
+      # Every page of the address says whether its history is complete, and the oldest
+      # segment's object says that (`addressView`).
+      proc complete(paths: seq[string]): bool =
+        paths.len > 0 and readAddressSegment(info, paths[^1]).complete
+      let all = listed.paths.len > 1 and before.len > 0 and before[^1] != listed.paths[^1] and
+                complete(before) != complete(listed.paths)
+      for i in 1 ..< listed.paths.len:
+        let j = place.getOrDefault(listed.paths[i], 0)
+        if all or j < 1 or older(before, j) != older(listed.paths, i):
+          add addressSegmentUrl(chain, address, segmentIdOf(listed.paths[i]))
   result = acc
 
 proc sitemapRoutes*(r: DataRoot): seq[string] =

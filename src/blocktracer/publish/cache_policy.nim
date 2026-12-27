@@ -1,13 +1,14 @@
 ## The `Cache-Control` a published object is served with, by its key: the mutable rows of
-## Publishing-And-Caching §4, and `idx/**/meta.json` as an index pointer. Every write of
+## Publishing-And-Caching §4, the row of an address segment, and `idx/**/meta.json` as an index pointer. Every write of
 ## every store takes the header from here, so a pointer moved by a conditional put carries
 ## the same one as a page in a batch.
 ##
-## NO IMMUTABLE ROW IS SENT YET. The table gives a year to several classes whose bytes can
-## still change under the same key (a block object is superseded, an address segment is named
-## by its range alone, a transaction included again keeps its hash), so a key of those
-## classes, like one that no row names, gets no header and the edge's own rule applies.
+## ONE IMMUTABLE ROW IS SENT: an address segment whose name carries its content hash. The table
+## gives a year to other classes whose bytes can still change under the same key (a block object
+## is superseded, a transaction included again keeps its hash), so a key of those classes, like
+## one that no row names, gets no header and the edge's own rule applies.
 import std/strutils
+import ../contract/shards
 
 const
   pointerCacheControl* = "public, max-age=0, s-maxage=5, stale-while-revalidate=60"
@@ -19,6 +20,8 @@ const
   pageCacheControl* = "public, max-age=60, stale-while-revalidate=600"
     ## Every HTML page.
   sitemapCacheControl* = shortCacheControl
+  immutableCacheControl* = "public, max-age=31536000, immutable"
+    ## A key that other bytes can never take.
 
 func cacheControlFor*(key: string): string =
   ## "" = no header.
@@ -31,6 +34,10 @@ func cacheControlFor*(key: string): string =
     pointerCacheControl
   elif p.len == 4 and p[0] == "src" and p[3] == "current.json": sourcePointerCacheControl
   elif p.len >= 4 and p[0] == "d" and p[2] == "labels": shortCacheControl
+  elif p.len >= 5 and p[0] == "d" and p[2] == "seg" and k.endsWith(".json"):
+    # Under a name of the older form, by range alone, the object can be behind the chain's
+    # history, so no cache keeps it long.
+    if addressSegmentName(k).digest.len > 0: immutableCacheControl else: shortCacheControl
   elif p.len == 2 and p[0] == "registry" and p[1].startsWith("chains.v") and
        p[1].endsWith(".json"): shortCacheControl
   elif k == "sitemap.xml" or (p[0] == "sitemap" and p.len > 1 and k.endsWith(".xml")): sitemapCacheControl

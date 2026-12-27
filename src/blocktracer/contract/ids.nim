@@ -35,6 +35,15 @@ const
     ## The domain prefix of the `displayDecisionId` preimage
     ## (Trace-Artifacts.md §2.1a). Also the whole preimage of the empty decision.
 
+proc addressSegmentPath*(chain, address: string, fromBlock, toBlock: int, bytes: string,
+                         enc: ChainIdentifierEncoding): string =
+  ## The path of an address segment that holds `bytes`, exactly as they are stored
+  ## (uncompressed). The name carries their hash (Static-Site-Architecture §2.2): the history
+  ## of a block range can change, and a published object is never written again. Every
+  ## producer names a segment here.
+  addressSegmentPath(chain, address, $fromBlock & "-" & $toBlock & "-" &
+    sha256Hex(bytes)[0 ..< SegmentDigestWidth], enc)
+
 const b32Alphabet = "abcdefghijklmnopqrstuvwxyz234567"
   ## RFC 4648 base32, lowercased (base32 is used for `traceArtifactId`,
   ## Trace-Artifacts.md §2.1).

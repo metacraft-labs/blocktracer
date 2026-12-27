@@ -301,6 +301,21 @@ func addressSegmentPath*(chain, address, segment: string,
   "d/" & chain & "/seg/" & shardKeyFor(enc, KindAddress, address) & "/" &
     identifierKeyForm(enc, KindAddress, address) & "/" & segment & ".json"
 
+const SegmentDigestWidth* = 32
+  ## Hex digits of the content hash in an address segment's name (Static-Site-Architecture §2.2).
+
+func addressSegmentName*(path: string): tuple[blocks, digest: string] =
+  ## What a segment's PUBLISHED path says: its block range `from-to`, and the content hash in
+  ## its name, "" for a name of the older form `from-to.json`. The range is the cursor in the
+  ## page's URL; the object itself is found by the path the generation lists, never by a range.
+  var name = path[path.rfind('/') + 1 .. ^1]
+  if name.endsWith(".json"): name.setLen(name.len - 5)
+  let cut = name.rfind('-')
+  if cut > 0 and name.len - cut - 1 == SegmentDigestWidth and '-' in name[0 ..< cut] and
+     name[cut + 1 .. ^1].allCharsInSet({'0'..'9', 'a'..'f'}):
+    (name[0 ..< cut], name[cut + 1 .. ^1])
+  else: (name, "")
+
 func blockPath*(chain, blockHash: string,
                 enc: ChainIdentifierEncoding): string =
   ## Content-addressed and generation-independent (§2) — and KEY-FORMED, like

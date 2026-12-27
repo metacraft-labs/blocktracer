@@ -81,6 +81,7 @@
 
 import std/[algorithm, json, os, sequtils, strutils, tables]
 
+import ../contract/shards
 import ../publish/publisher
 
 type
@@ -277,13 +278,13 @@ proc indexShardsOf*(t: Tree): seq[string] =
     if classOf(k) == ocIndexShard and k notin result: result.add k
 
 proc addressRangesOf*(t: Tree): seq[string] =
-  ## `d/{chain}/seg/{shard}/{address}/{from}-{to}.json` — the RANGE component,
-  ## which is what is distinct between two segments of one address. Read off
-  ## the last path element so nothing here assumes the shard depth any
-  ## particular chain's encoding produces.
+  ## `d/{chain}/seg/{shard}/{address}/{from}-{to}-{digest}.json` — the RANGE in the
+  ## name. Two addresses in one block have one range and two digests, so the
+  ## digest is left out. Read off the last path element so nothing here assumes
+  ## the shard depth any particular chain's encoding produces.
   for k in t.keys:
     if not k.contains("/seg/"): continue
-    let r = extractFilename(k)
+    let r = addressSegmentName(k).blocks
     if r notin result: result.add r
   result.sort()
 

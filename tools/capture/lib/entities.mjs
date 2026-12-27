@@ -530,11 +530,12 @@ export const addressWithSegments = (least) => (ix) => {
 };
 
 /** The id of the nth segment of an address's history, as it appears in the
- *  paged URL — read out of the published path, never recomputed. */
+ *  paged URL — its block range, read out of the published path, never recomputed.
+ *  The content hash in the object's name is not part of the URL. */
 export const segmentIdOf = (address, n) => (ix) => {
   const segs = ix.chain().addressDetails?.[address]?.segments ?? [];
   if (segs.length <= n) throw new Error(`${address} has no segment at offset ${n}`);
-  return segs[n].split("/").pop().replace(/\.json$/, "");
+  return segs[n].split("/").pop().replace(/(-[0-9a-f]{32})?\.json$/, "");
 };
 
 /** The transaction with more than one execution — the Aztec private/public
