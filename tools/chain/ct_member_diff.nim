@@ -7,8 +7,9 @@
 ## a container member. This tool decodes the member list of BOTH files from disk, with the
 ## pinned trace-format library, and requires the same members in the same order with
 ## byte-identical payloads, except bytes 4-5 of `meta.dat` (its schema version). Equal
-## payloads decode to equal steps and values. It then decodes the converted file in full,
-## the walk `meta_dat_v7.nim` does, and prints the counts.
+## payloads decode to equal steps and values. It then decodes every path, step, value, call
+## and event of the converted file with the pinned reader and prints the counts. (It does not
+## repeat `meta_dat_v7.nim`'s step-map walk: that tool has already done it before it wrote.)
 ##
 ## Output, one line on stdout:
 ##   members <n> identical except meta.dat <from> -> <to>; decoded: <p> paths, <s> steps, <v> values, <c> calls, <e> events

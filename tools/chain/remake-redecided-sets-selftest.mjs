@@ -112,7 +112,7 @@ const C = makeSet(chain, 'set-mid', MID, [
   { tx: tx(8), block: 8, outcome: 'replayed' },
   { tx: tx(9), block: 9, outcome: 'runtime-refused', reason: 'only-here' },
 ]);
-mkdirSync(join(chain, 'redecide', 'hist-sample'));
+makeSet(chain, 'hist-sample', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);   // sealed, so only the name leaves it out
 const hist = makeSet(chain, 'hist-sample-set', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
 // Retained bodies, outside the seal: tx 1 and tx 2 in the old set (tx 2's row is kept from the
 // new one, which has no body for it), tx 7 in the new set, and one for a transaction no set holds.
@@ -160,13 +160,15 @@ test('where it may write');
   ck('redecide-remade/ inside the chain: allowed', outDirProblem(chain, join(chain, 'redecide-remade'), [A, B, C]) === null);
 }
 
+let planBytes = -1;
 test('--plan writes nothing');
 {
   const out = join(chain, 'plan-out');
   const r = await remakeSets({ chainDir: chain, outDir: out, plan: true });
   ck('no folder is written', !existsSync(out));
   ck('hist-sample and hist-sample-set are left out', r.sets.length === 3 && !r.sets.some((l) => l.set.startsWith('hist-')));
-  ck('it counts the bytes to copy (5 kept traces, sources for 4)', r.sets.reduce((n, l) => n + l.bytes, 0) > 5 * 64);
+  planBytes = r.sets.reduce((n, l) => n + l.bytes, 0);
+  ck('it counts the bytes to copy: 7 kept traces, 6 sources files, 3 bodies', planBytes === 7 * 64 + 6 * 15 + 3 * 6);
 }
 
 test('the run: one set per input, each transaction in exactly one');
@@ -196,6 +198,7 @@ const report = await remakeSets({ chainDir: chain, outDir: out, metaDatV7: count
   ck('nothing is left over in ct/ that the seal does not name', all.every((s) =>
     readdirSync(join(s.dir, 'ct')).every((f) => `ct/${f}` in s.seal.files)));
   ck('the report is written beside the sets', existsSync(join(out, 'remake-report.json')));
+  ck('--plan counted the bytes the run wrote', report.sets.reduce((n, l) => n + l.bytes, 0) === planBytes);
   const rep = JSON.parse(readFileSync(join(out, 'remake-report.json'), 'utf8'));
   ck('the report says complete', rep.complete === true && !existsSync(join(out, 'remake-report.json.tmp')));
   ck('the report names the original RECHECKED.json by its sha256, and none where there was none',
@@ -230,12 +233,14 @@ test('stop and continue');
   ck('a second run converts nothing it had converted', convAfter === convBefore);
   const sealAfter = JSON.parse(readFileSync(join(s, 'SEALED.json'), 'utf8'));
   ck('the set is sealed again over the same files', JSON.stringify(sealAfter.files) === JSON.stringify(sealBefore.files));
-  ck('the two sealed sets are kept as they were', again.sets.filter((l) => l.resumed === 'already sealed').length === 2);
+  ck('the two sealed sets are kept as they were, checked again', again.sets.filter((l) => /^already sealed/.test(l.resumed ?? '')).length === 2);
   // A converted file changed since its record: converted again.
   unlinkSync(join(s, 'SEALED.json')); unlinkSync(join(s, 'snapshot.json'));
-  writeFileSync(join(s, `ct/${tx(7)}.ct`), Buffer.alloc(64, 1));
+  const cache = join(out, '.work', readdirSync(join(out, '.work')).find((n) => n.endsWith('-set-new')));
+  writeFileSync(join(cache, `${tx(7)}.ct`), Buffer.alloc(64, 1));
   await remakeSets({ chainDir: chain, outDir: out, metaDatV7: countingConv, ctMemberDiff: diff });
-  ck('a file that changed since its record is converted again', readFileSync(join(calls, 'conv'), 'utf8').length === convAfter + 1);
+  ck('a cached conversion that changed since its record is converted again', readFileSync(join(calls, 'conv'), 'utf8').length === convAfter + 1
+    && readFileSync(join(s, `ct/${tx(7)}.ct`))[0] !== 1);
   // A sealed set from ANOTHER seal of the same input is never written over.
   const chain4 = join(tmp, 'other-seal'); mkdirSync(chain4);
   makeSet(chain4, 'x', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
@@ -253,7 +258,13 @@ test('refused inputs');
 {
   // A set made anew, given as an input.
   let msg = ''; try { await remakeSets({ chainDir: chain, outDir: join(chain, 'again'), dirs: [join(out, 'set-old' + REMADE_SUFFIX)], plan: true }); } catch (e) { msg = e.message; }
-  ck('a set already made anew is refused as an input', /already a set made anew/.test(msg));
+  ck('a SET given outside CHAIN/redecide is refused', /not a set directly in/.test(msg));
+  msg = ''; try { await remakeSets({ chainDir: chain, outDir: join(chain, 'again'), dirs: [join(chain, 'redecide', 'hist-sample')], plan: true }); } catch (e) { msg = e.message; }
+  ck('a sample given as a SET is refused', /is a sample/.test(msg));
+  const chain11 = join(tmp, 'named-remade'); mkdirSync(chain11);
+  makeSet(chain11, 'x' + REMADE_SUFFIX, OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
+  msg = ''; try { await remakeSets({ chainDir: chain11, outDir: join(chain11, 'remade'), plan: true }); } catch (e) { msg = e.message; }
+  ck('a set named as made anew is refused as an input', /already a set made anew/.test(msg));
   // The same, renamed so the name does not give it away: refused by its remadeFrom.
   const chain7 = join(tmp, 'renamed'); mkdirSync(join(chain7, 'redecide'), { recursive: true });
   const { cpSync } = await import('node:fs');
@@ -318,8 +329,79 @@ console.log(f + ': meta.dat 6 -> 7');
     r6.toRecordAgain.length === 1 && r6.toRecordAgain[0].txHash === tx(1) && /ct-member-diff exited 1/.test(r6.toRecordAgain[0].reason));
 }
 
+test('the rule over three sets, and a later divergent');
+{
+  const c = join(tmp, 'three'); mkdirSync(c);
+  const T1 = '2026-12-01T00:00:00.000Z', T2 = '2026-12-02T00:00:00.000Z', T3 = '2026-12-03T00:00:00.000Z';
+  makeSet(c, 'a', T1, [{ tx: tx(1), block: 1, outcome: 'replayed' }, { tx: tx(2), block: 2, outcome: 'replayed' }, { tx: tx(3), block: 3, outcome: 'divergent' }]);
+  makeSet(c, 'b', T2, [{ tx: tx(1), block: 1, outcome: 'divergent' }, { tx: tx(2), block: 2, outcome: 'replayed', seed: 22 }, { tx: tx(3), block: 3, outcome: 'replayed' }]);
+  makeSet(c, 'd', T3, [{ tx: tx(1), block: 1, outcome: 'runtime-refused', reason: 'r3' }, { tx: tx(2), block: 2, outcome: 'runtime-refused', reason: 'r3' }, { tx: tx(3), block: 3, outcome: 'runtime-refused', reason: 'r3' }]);
+  const sets = ['a', 'b', 'd'].map((n) => readSealedRedecidedSet(join(c, 'redecide', n)));
+  const { kept, keptOlder } = chooseRows(sets);
+  const k1 = keptOlder.find((k) => k.txHash === tx(1));
+  ck('old replayed, then divergent, then refused: the old replay stays, and both later rows are named',
+    kept.get(tx(1)) === 0 && k1?.passedOver.length === 2 && k1.passedOver[0].outcome === 'runtime-refused' && k1.passedOver[1].outcome === 'divergent');
+  ck('two replays and a later refusal: the LATER replay stays', kept.get(tx(2)) === 1 && keptOlder.find((k) => k.txHash === tx(2))?.passedOver.length === 1);
+  ck('an earlier divergent never stays: the middle replay does', kept.get(tx(3)) === 1);
+  const c2 = join(tmp, 'later-divergent'); mkdirSync(c2);
+  makeSet(c2, 'a', T1, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
+  makeSet(c2, 'b', T2, [{ tx: tx(1), block: 1, outcome: 'divergent' }]);
+  const r2 = chooseRows(['a', 'b'].map((n) => readSealedRedecidedSet(join(c2, 'redecide', n))));
+  ck('a later divergent does not beat an earlier replay', r2.kept.get(tx(1)) === 0 && r2.keptOlder[0]?.later.outcome === 'divergent');
+}
+
+test('what the review found: a resealed input, changed winners, OUT in redecide/, a link, a stray file');
+{
+  // 1. A run stops before its seal; the input is then resealed with other bytes for tx 1, no
+  //    sources for it, and no tx 2. The next run must use none of the old files.
+  const c = join(tmp, 'resealed'); mkdirSync(c);
+  makeSet(c, 'a', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }, { tx: tx(2), block: 2, outcome: 'replayed' }]);
+  const o = join(c, 'remade');
+  await remakeSets({ chainDir: c, outDir: o, metaDatV7: conv, ctMemberDiff: diff });
+  const sa = join(o, 'a' + REMADE_SUFFIX);
+  unlinkSync(join(sa, 'SEALED.json')); unlinkSync(join(o, 'remake-report.json'));   // as if stopped before the seal
+  rmSync(join(c, 'redecide', 'a'), { recursive: true });
+  makeSet(c, 'a', NEW, [{ tx: tx(1), block: 1, outcome: 'replayed', seed: 77, sources: false }]);
+  const r = await remakeSets({ chainDir: c, outDir: o, metaDatV7: conv, ctMemberDiff: diff });
+  const back = readSealedRedecidedSet(sa);
+  ck('after a reseal, the container is converted from the new input', readFileSync(join(sa, `ct/${tx(1)}.ct`))[0] === 77);
+  ck('... no sources file or digest is left from the old input', !existsSync(join(sa, `sources/${tx(1)}.json`)) && back.set.transactions[0].sourcesSha256 === undefined);
+  ck('... and no file of a row the input no longer has', !existsSync(join(sa, `ct/${tx(2)}.ct`)) && !existsSync(join(sa, `sources/${tx(2)}.json`))
+    && back.set.transactions.length === 1 && r.complete === true);
+  // 2. A later set takes tx 1: the set sealed before holds it, so the run stops and says so.
+  makeSet(c, 'b', '2026-12-25T00:00:00.000Z', [{ tx: tx(1), block: 1, outcome: 'replayed', seed: 88 }]);
+  let msg = ''; try { await remakeSets({ chainDir: c, outDir: o, metaDatV7: conv, ctMemberDiff: diff }); } catch (e) { msg = e.message; }
+  ck('a sealed set from another list of inputs is refused, and no report says complete',
+    /another list of input sets|not a set this run makes/.test(msg) && !existsSync(join(o, 'remake-report.json')));
+  // The input list changes but set a keeps its row: its sealed new set is not this run's.
+  rmSync(join(c, 'redecide', 'b'), { recursive: true }); rmSync(join(o, 'b' + REMADE_SUFFIX), { recursive: true });
+  makeSet(c, 'b', '2026-12-25T00:00:00.000Z', [{ tx: tx(9), block: 9, outcome: 'replayed' }]);
+  msg = ''; try { await remakeSets({ chainDir: c, outDir: o, metaDatV7: conv, ctMemberDiff: diff }); } catch (e) { msg = e.message; }
+  ck('a sealed set whose rows still fit, made from another list of inputs, is refused', /another list of input sets/.test(msg));
+  // A set this run does not make, left sealed in OUT: the run does not end complete.
+  const c3 = join(tmp, 'stray'); mkdirSync(c3);
+  makeSet(c3, 'a', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
+  const o3 = join(c3, 'remade'); mkdirSync(join(o3, 'foreign'), { recursive: true });
+  msg = ''; try { await remakeSets({ chainDir: c3, outDir: o3, metaDatV7: conv, ctMemberDiff: diff }); } catch (e) { msg = e.message; }
+  ck('a folder in OUT that this run does not make stops it before "complete"', /not a set this run makes/.test(msg) && !existsSync(join(o3, 'remake-report.json')));
+  rmSync(join(o3, 'foreign'), { recursive: true });
+  // 4. A sealed new set is checked again on resume: a stray body is found.
+  await remakeSets({ chainDir: c3, outDir: o3, metaDatV7: conv, ctMemberDiff: diff });
+  mkdirSync(join(o3, 'a' + REMADE_SUFFIX, 'bodies'), { recursive: true });
+  writeFileSync(join(o3, 'a' + REMADE_SUFFIX, 'bodies', `${tx(5)}.bin`), 'stray');
+  msg = ''; try { await remakeSets({ chainDir: c3, outDir: o3, metaDatV7: conv, ctMemberDiff: diff }); } catch (e) { msg = e.message; }
+  ck('a sealed set is checked again when a later run finds it', /is not a listed body of a kept row/.test(msg));
+  // 3. OUT = CHAIN/redecide; a link on the way to OUT.
+  ck('OUT = CHAIN/redecide is refused', /the sets' own folder/.test(outDirProblem(c3, join(c3, 'redecide'), [join(c3, 'redecide', 'a')]) ?? ''));
+  const { symlinkSync } = await import('node:fs');
+  symlinkSync(join(c3, 'redecide', 'a'), join(c3, 'linked'));
+  ck('an OUT reached through a link is refused', /symbolic link/.test(outDirProblem(c3, join(c3, 'linked', 'x'), []) ?? '')
+    || /inside the input set/.test(outDirProblem(c3, join(c3, 'linked', 'x'), [join(c3, 'redecide', 'a')]) ?? ''));
+  ck('... even when it points nowhere near an input', /symbolic link/.test(outDirProblem(c3, join(c3, 'linked'), []) ?? ''));
+}
+
 rmSync(tmp, { recursive: true, force: true });
-const EXPECTED = 61;
+const EXPECTED = 78;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) { console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`); process.exit(1); }
 if (failed) { console.error(`\nFAIL — ${failed} problem(s)`); process.exit(1); }

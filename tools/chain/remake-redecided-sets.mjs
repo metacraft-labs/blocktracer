@@ -12,10 +12,10 @@
 //
 //   * A TRANSACTION IN TWO SETS is two answers to one question, and the site unit refuses it.
 //     One answer is kept, by this rule: THE LATER SEAL WINS. An earlier row stays only when it
-//     is a trace checked as matching the chain (outcome `replayed`) and the later row has no
-//     trace: the later run may have refused it for a reason, but a refusal does not undo a
-//     replay that matched. An earlier `divergent` does not beat a later row without a trace.
-//     Every case where the earlier row stays is printed with both outcomes and the later reason.
+//     is a trace checked as matching the chain (outcome `replayed`) and the later row is not:
+//     the later run may have refused it or diverged, but that does not undo a replay that
+//     matched. An earlier `divergent` never beats a later row. Every case where an earlier row
+//     stays is printed with both outcomes, the later reason, and every later row it beat.
 //     The time of a seal is the original one: a set made anew keeps it in `remadeFrom.sealedAt`.
 //   * A CONTAINER WITH `meta.dat` 6 is refused by the viewer of the new site, which reads 7 only.
 //     Each container is converted with the uploader's tool (`meta-dat-v7`, which leaves a 7 as
@@ -39,17 +39,22 @@
 // "complete": true, which is written last, by the run that made every set.
 //
 // STOP AND CONTINUE. A run can be stopped at any point and started again with the same
-// arguments. Each converted container is recorded in OUT/.work/<set>/<txHash>.json, beside its
-// checksum; a later run reuses it when the file still has those bytes. A set already sealed with
-// the same input seal is checked and kept. Nothing is ever deleted except a container copy whose
-// conversion failed (by its exact path).
+// arguments. Each converted container is kept in OUT/.work/<input seal>/, named by the input
+// set's whole SEALED.json, so a resealed input never reuses a conversion made from other bytes.
+// Each new set's folder is assembled afresh from that cache and the inputs until it is sealed; a
+// sealed one is kept only when it was made from the same input list and holds the same rows,
+// and is checked again as when it was made. Otherwise the run stops and names it: a sealed set
+// is never written over or removed. Before the report says "complete", every sealed set in OUT
+// must be one this run expects, and each transaction must be in one of them only. The only
+// things removed are this tool's own: an unsealed set folder it is about to assemble again, a
+// part-converted container, and the previous report — each by its exact path.
 //
 // --plan: write nothing; print the winners, the cases where an earlier row stays, and the disk
-// the new sets need (the bytes of every container and sources file copied).
+// the new sets need (the bytes of every container, sources file and body copied).
 
 import { execFile } from 'node:child_process';
-import { copyFileSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync,
-  renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync,
+  renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -86,7 +91,8 @@ function bodyFor(sets, i, txHash) {
 const reasonOf = (row) => row.refusalReason ?? row.reason ?? null;
 
 /** For each txHash, the index in `sets` of the one set whose row is kept, and every case where
- *  an earlier row beat a later one (`keptOlder`). */
+ *  an earlier row beat a later one (`keptOlder`, naming every later row it beat). The latest
+ *  row wins unless it is not `replayed` and an earlier one is: then the latest earlier replay. */
 export function chooseRows(sets) {
   const times = sets.map((s) => {
     const t = Date.parse(sealedAt(s));
@@ -117,11 +123,13 @@ export function chooseRows(sets) {
       throw new RedecidedSetRefused(`${tx} is in ${sets[order[0].i].dir} and ${sets[order[1].i].dir}, sealed at the same time`);
     }
     let win = order[0];
-    if (!traced(win.row)) {
-      const replayed = order.slice(1).find((c) => c.row.outcome === 'replayed');
-      if (replayed) {
+    if (win.row.outcome !== 'replayed') {
+      const at = order.findIndex((c) => c.row.outcome === 'replayed');   // the latest replay, if any
+      if (at > 0) {
+        const replayed = order[at];
+        const passedOver = order.slice(0, at).map((c) => ({ set: basename(sets[c.i].dir), outcome: c.row.outcome, reason: reasonOf(c.row) }));
         keptOlder.push({ txHash: tx, kept: { set: basename(sets[replayed.i].dir), outcome: replayed.row.outcome },
-          later: { set: basename(sets[win.i].dir), outcome: win.row.outcome, reason: reasonOf(win.row) } });
+          later: passedOver[0], passedOver });
         win = replayed;
       }
     }
@@ -139,8 +147,36 @@ export function discoverSets(chainDir) {
     .map((d) => join(root, d.name)).sort();
 }
 
+/** A given SET must be a sealed set directly in CHAIN/redecide, and not a sample. */
+export function inputProblem(chainDir, dir) {
+  const root = realpathSync(join(chainDir, 'redecide'));
+  if (lstatSync(dir).isSymbolicLink()) return `${dir} is a symbolic link`;
+  const real = realpathSync(dir);
+  if (relative(root, real) !== basename(real)) return `${dir} is not a set directly in ${root}`;
+  if (LEFT_OUT_SETS.includes(basename(real))) return `${dir} is a sample, which is never made anew`;
+  if (!existsSync(join(real, 'SEALED.json'))) return `${dir} holds no SEALED.json`;
+  return null;
+}
+
+/** A path from CHAIN to `p` that passes through a symbolic link, or null. */
+function linkOnTheWay(chain, p) {
+  let cur = chain;
+  for (const part of relative(chain, p).split(sep).filter(Boolean)) {
+    cur = join(cur, part);
+    if (!existsSync(cur) && !isLink(cur)) return null;
+    if (isLink(cur)) return cur;
+  }
+  return null;
+}
+const isLink = (p) => { try { return lstatSync(p).isSymbolicLink(); } catch { return false; } };
+
 export function outDirProblem(chainDir, outDir, inputDirs) {
   const chain = realpathSync(chainDir);
+  const link = linkOnTheWay(chain, join(chain, relative(chain, resolve(outDir))));
+  if (link) return `${link} is a symbolic link; the new sets are written through no link`;
+  if (resolve(outDir) === join(chain, 'redecide') || resolve(outDir) === resolve(chainDir, 'redecide')) {
+    return `${outDir} is the sets' own folder: the new sets would be taken as inputs on the next run`;
+  }
   let parent = resolve(outDir);
   while (!existsSync(parent)) parent = resolve(parent, '..');
   const real = join(realpathSync(parent), relative(parent, resolve(outDir)));
@@ -166,33 +202,82 @@ function runTool(bin, args) {
 
 const lastLine = (s) => String(s).trim().split('\n').slice(-1)[0]?.slice(0, 300) ?? '';
 
-/** Copy, convert and check one traced row's container. Returns the record kept in .work, or
- *  `{ failed: reason }`. */
-async function convertOne({ src, out, row, metaDatV7, ctMemberDiff }) {
-  const ct = `ct/${row.txHash}.ct`, srcRel = `sources/${row.txHash}.json`;
-  const outCt = join(out, ct), outSrc = join(out, srcRel);
-  copyFileSync(join(src, ct), outCt, constants.COPYFILE_FICLONE);
-  const hasSources = existsSync(join(src, srcRel));
-  if (hasSources) copyFileSync(join(src, srcRel), outSrc, constants.COPYFILE_FICLONE);
-  const fail = (why) => {
-    unlinkSync(outCt);
-    if (hasSources && existsSync(outSrc)) unlinkSync(outSrc);
-    return { failed: why };
-  };
-  const conv = await runTool(metaDatV7, [outCt]);
+/** Copy, convert and check one traced row's container into the cache `work`. Returns the
+ *  record (also written beside it), or `{ failed: reason }`. */
+async function convertOne({ src, work, row, metaDatV7, ctMemberDiff }) {
+  const ct = `ct/${row.txHash}.ct`;
+  const part = join(work, `${row.txHash}.ct.part`), done = join(work, `${row.txHash}.ct`);
+  copyFileSync(join(src, ct), part, constants.COPYFILE_FICLONE);
+  const fail = (why) => { unlinkSync(part); return { failed: why }; };
+  const conv = await runTool(metaDatV7, [part]);
   if (conv.code !== 0) return fail(`meta-dat-v7 exited ${conv.code}: ${lastLine(conv.err || conv.out)}`);
   const from = /already meta\.dat 7/.test(conv.out) ? 7 : /meta\.dat 6 -> 7/.test(conv.out) ? 6 : null;
   if (from === null) return fail(`meta-dat-v7 said neither "6 -> 7" nor "already 7": ${lastLine(conv.out)}`);
-  const diff = await runTool(ctMemberDiff, [join(src, ct), outCt]);
+  const diff = await runTool(ctMemberDiff, [join(src, ct), part]);
   if (diff.code !== 0) return fail(`ct-member-diff exited ${diff.code}: ${lastLine(diff.err || diff.out)}`);
   const m = /identical except meta\.dat (\d+) -> (\d+); decoded: (\d+) paths, (\d+) steps, (\d+) values/.exec(diff.out);
   if (!m || Number(m[1]) !== from || Number(m[2]) !== 7) return fail(`ct-member-diff did not confirm ${from} -> 7: ${lastLine(diff.out)}`);
-  const bytes = readFileSync(outCt);
-  return {
+  const bytes = readFileSync(part);
+  const rec = {
     txHash: row.txHash, from, steps: Number(m[4]), values: Number(m[5]),
-    containerBytes: bytes.length, ...fileDigests(bytes, hasSources ? readFileSync(outSrc) : null),
+    containerBytes: bytes.length, containerSha256: sha256(bytes),
     original: { containerSha256: sha256(readFileSync(join(src, ct))) },
   };
+  renameSync(part, done);
+  writeFileSync(join(work, `${row.txHash}.json.tmp`), JSON.stringify(rec) + '\n');
+  renameSync(join(work, `${row.txHash}.json.tmp`), join(work, `${row.txHash}.json`));
+  return rec;
+}
+
+/** A conversion in the cache, when its record and file agree and it was made from the input's
+ *  sealed container; else null. */
+function cached(work, row, sealedCtSha) {
+  const rec = join(work, `${row.txHash}.json`), f = join(work, `${row.txHash}.ct`);
+  if (!existsSync(rec) || !existsSync(f)) return null;
+  const r = JSON.parse(readFileSync(rec, 'utf8'));
+  if (r.txHash !== row.txHash || r.original?.containerSha256 !== sealedCtSha) return null;
+  return sha256(readFileSync(f)) === r.containerSha256 ? r : null;
+}
+
+/** What a new set must hold, checked against the folder: before its seal, after it, and when a
+ *  later run finds it sealed. `rows` are the rows it must state. */
+function verifySet(out, rows, { sealed }) {
+  const fail = (why) => { throw new RedecidedSetRefused(`${out}: ${why}`); };
+  const want = new Map(rows.filter(traced).map((t) => [t.txHash, t]));
+  for (const sub of ['ct', 'sources']) {
+    for (const f of existsSync(join(out, sub)) ? readdirSync(join(out, sub)) : []) {
+      const tx = f.replace(/\.(ct|json)$/, '');
+      if (!want.has(tx) || f !== (sub === 'ct' ? `${tx}.ct` : `${tx}.json`)) fail(`${sub}/${f} belongs to no kept trace`);
+    }
+  }
+  for (const [tx, t] of want) {
+    const ct = join(out, `ct/${tx}.ct`), src = join(out, `sources/${tx}.json`);
+    if (!existsSync(ct)) fail(`${tx}: its container is missing`);
+    const b = readFileSync(ct);
+    if (sha256(b) !== t.containerSha256 || b.length !== t.containerBytes) fail(`${tx}: the container is not the bytes its row states`);
+    const has = existsSync(src);
+    if (has !== (t.sourcesSha256 !== undefined)) fail(`${tx} states ${t.sourcesSha256 ? 'a' : 'no'} sources digest with ${has ? 'a' : 'no'} sources file`);
+    if (has && sha256(readFileSync(src)) !== t.sourcesSha256) fail(`${tx}: the sources file is not the bytes its row states`);
+  }
+  if (existsSync(join(out, 'bodies'))) {
+    const sums = existsSync(join(out, 'BODIES.SHA256SUMS')) ? readFileSync(join(out, 'BODIES.SHA256SUMS'), 'utf8').split('\n').filter(Boolean) : [];
+    const listed = new Map(sums.map((l) => [l.slice(66), l.slice(0, 64)]));
+    const kept = new Set(rows.map((t) => `bodies/${t.txHash.toLowerCase()}.bin`));
+    for (const f of readdirSync(join(out, 'bodies'))) {
+      const k = `bodies/${f}`;
+      if (!kept.has(k) || listed.get(k) !== sha256(readFileSync(join(out, k)))) fail(`${k} is not a listed body of a kept row`);
+    }
+    if (listed.size !== readdirSync(join(out, 'bodies')).length) fail('BODIES.SHA256SUMS lists a body that is not there');
+  }
+  if (sealed) {
+    const back = readSealedRedecidedSet(out);
+    const names = Object.keys(back.seal.files).sort();
+    const expect = [...want.values()].flatMap((t) => [`ct/${t.txHash}.ct`, ...(t.sourcesSha256 ? [`sources/${t.txHash}.json`] : [])]).sort();
+    if (JSON.stringify(names) !== JSON.stringify(expect)) fail('its seal names other files than its kept traces');
+    if (JSON.stringify(back.set.transactions.map((t) => t.txHash).sort()) !== JSON.stringify(rows.map((t) => t.txHash).sort())) {
+      fail('it states other rows than this run keeps');
+    }
+  }
 }
 
 export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDiff, plan = false,
@@ -200,6 +285,10 @@ export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDi
   chainDir = resolve(chainDir); outDir = resolve(outDir);
   const inputs = (dirs?.length ? dirs.map((d) => resolve(d)) : discoverSets(chainDir));
   if (inputs.length === 0) throw new RedecidedSetRefused(`no sealed set below ${chainDir}/redecide`);
+  for (const d of dirs?.length ? inputs : []) {
+    const why = inputProblem(chainDir, d);
+    if (why) throw new RedecidedSetRefused(why);
+  }
   const problem = outDirProblem(chainDir, outDir, inputs);
   if (problem) throw new RedecidedSetRefused(problem);
   if (!plan) {
@@ -221,14 +310,20 @@ export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDi
       if (!TX_RE.test(String(t.txHash))) throw new RedecidedSetRefused(`${s.dir}: a row's txHash is not a transaction hash`);
     }
   }
-  // A report says "complete" only for the run that wrote it: an older one goes before anything is written.
-  if (!plan && existsSync(join(outDir, REPORT_NAME))) unlinkSync(join(outDir, REPORT_NAME));
   const chains = new Set(sets.map((s) => s.set.chain));
   if (chains.size !== 1) throw new RedecidedSetRefused(`the sets are of ${chains.size} chains: ${[...chains].join(', ')}`);
   const { kept, keptOlder } = chooseRows(sets);
   for (const k of keptOlder) say({ keptOlder: k });
+  // What this run is made from: every input's name and whole seal. A sealed new set from
+  // another list is not this run's.
+  const sealShas = sets.map((s) => sealFileSha(s.dir));
+  const inputsSha256 = sha256(JSON.stringify(names.map((n, i) => [n, sealShas[i]]).sort()));
+  // A report says "complete" only for the run that wrote it: an older one goes before anything is written.
+  if (!plan && existsSync(join(outDir, REPORT_NAME))) unlinkSync(join(outDir, REPORT_NAME));
 
-  const report = { format: 'blocktracer/remake-report@1', complete: false, chain: [...chains][0], sets: [], keptOlder, toRecordAgain: [], plan };
+  const report = { format: 'blocktracer/remake-report@1', complete: false, chain: [...chains][0], inputsSha256,
+    inputs: names.map((n, i) => ({ set: n, sealSha256: sealShas[i] })), sets: [], keptOlder, toRecordAgain: [], plan };
+  const expected = new Set();
   for (const [i, s] of sets.entries()) {
     const rows = s.set.transactions.filter((t) => kept.get(t.txHash) === i).map((t) => ({ ...t }));
     const newName = names[i] + REMADE_SUFFIX;
@@ -240,7 +335,7 @@ export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDi
       originalHasBodies: existsSync(join(s.dir, 'bodies')),
     };
     report.sets.push(line);
-    if (rows.length === 0) { line.note = 'every row is kept in another set'; say(line); continue; }
+    if (rows.length === 0) { line.note = 'every row is kept in another set: no new set'; say(line); continue; }
     if (plan) {
       for (const r of rows.filter(traced)) {
         line.bytes += statSync(join(s.dir, `ct/${r.txHash}.ct`)).size;
@@ -253,44 +348,51 @@ export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDi
       }
       say(line); continue;
     }
-    const out = join(outDir, newName), work = join(outDir, '.work', newName);
+    const out = join(outDir, newName), work = join(outDir, '.work', `${sealShas[i].slice(0, 32)}-${names[i]}`);
+    for (const p of [outDir, join(outDir, '.work'), work, out]) {
+      if (isLink(p)) throw new RedecidedSetRefused(`${p} is a symbolic link`);
+    }
+    const rowsSha256 = sha256(rows.map((t) => t.txHash).sort().join('\n'));
     if (existsSync(join(out, 'SEALED.json'))) {
       const done = readSealedRedecidedSet(out);
-      if (done.set.remadeFrom?.sealSha256 !== sealFileSha(s.dir)) {
-        throw new RedecidedSetRefused(`${out} is sealed, but from another seal of ${names[i]}; a sealed set is never written over`);
+      const f = done.set.remadeFrom ?? {};
+      if (f.sealSha256 !== sealShas[i] || f.inputsSha256 !== inputsSha256) {
+        throw new RedecidedSetRefused(`${out} is sealed, but from another seal or another list of input sets; a sealed set is never written over (move it away by hand)`);
       }
-      Object.assign(line, done.set.remadeCounts ?? {}, { resumed: 'already sealed' });
-      report.toRecordAgain.push(...(done.set.remadeLeftOut ?? []));
+      const leftOut = done.set.remadeLeftOut ?? [];
+      if (f.rowsSha256 !== rowsSha256) throw new RedecidedSetRefused(`${out} is sealed with other rows than this run keeps`);
+      verifySet(out, done.set.transactions, { sealed: true });
+      Object.assign(line, done.set.remadeCounts ?? {}, { resumed: 'already sealed, checked again' });
+      report.toRecordAgain.push(...leftOut);
+      expected.add(newName);
       say(line); continue;
     }
+    // Not sealed: whatever a stopped run left in the folder is assembled again from the cache.
+    if (existsSync(out)) rmSync(out, { recursive: true });
     for (const sub of ['ct', 'sources']) mkdirSync(join(out, sub), { recursive: true });
     mkdirSync(work, { recursive: true });
     const leftOut = [];
     const queue = rows.filter(traced);
     const worker = async () => {
       for (let row = queue.shift(); row; row = queue.shift()) {
-        const rec = join(work, `${row.txHash}.json`);
-        let r = null;
-        if (existsSync(rec)) {
-          const prev = JSON.parse(readFileSync(rec, 'utf8'));
-          const ctPath = join(out, `ct/${row.txHash}.ct`);
-          if (existsSync(ctPath) && sha256(readFileSync(ctPath)) === prev.containerSha256) r = prev;
-        }
-        if (!r) {
-          r = await convertOne({ src: s.dir, out, row, metaDatV7, ctMemberDiff });
-          if (!r.failed) writeFileSync(`${rec}.tmp`, JSON.stringify(r) + '\n'), renameSync(`${rec}.tmp`, rec);
-        }
+        const sealedCt = s.seal.files[`ct/${row.txHash}.ct`];
+        let r = cached(work, row, sealedCt);
+        if (!r) r = await convertOne({ src: s.dir, work, row, metaDatV7, ctMemberDiff });
+        if (!r.failed && r.original.containerSha256 !== sealedCt) r = { failed: 'the container is not the one the input set seals' };
         if (r.failed) {
           line.failed++;
           leftOut.push({ txHash: row.txHash, set: names[i], blockNumber: row.blockNumber, reason: r.failed });
           say({ leftOut: leftOut[leftOut.length - 1] });
           continue;
         }
+        copyFileSync(join(work, `${row.txHash}.ct`), join(out, `ct/${row.txHash}.ct`), constants.COPYFILE_FICLONE);
+        const srcIn = join(s.dir, `sources/${row.txHash}.json`);
+        const srcBytes = existsSync(srcIn) ? readFileSync(srcIn) : null;
+        if (srcBytes) writeFileSync(join(out, `sources/${row.txHash}.json`), srcBytes);
         if (r.from === 6) line.metaDat6++; else line.metaDat7++;
-        line.bytes += r.containerBytes;
+        line.bytes += r.containerBytes + (srcBytes?.length ?? 0);
         delete row.containerSha256; delete row.sourcesSha256;
-        Object.assign(row, { containerBytes: r.containerBytes, containerSha256: r.containerSha256 },
-          r.sourcesSha256 ? { sourcesSha256: r.sourcesSha256 } : {});
+        Object.assign(row, { containerBytes: r.containerBytes }, fileDigests(readFileSync(join(out, `ct/${row.txHash}.ct`)), srcBytes));
       }
     };
     await Promise.all(Array.from({ length: jobs }, worker));
@@ -314,29 +416,36 @@ export async function remakeSets({ chainDir, outDir, dirs, metaDatV7, ctMemberDi
     const counts = { metaDat6: line.metaDat6, metaDat7: line.metaDat7, failed: line.failed, bytes: line.bytes, bodies: line.bodies,
       rows: keptRows.length, tracedRows: keptRows.filter(traced).length, rowsInAnotherSet: line.rowsInAnotherSet };
     Object.assign(line, counts);
-    if (keptRows.length === 0) { line.note = 'every kept row was left out'; say(line); continue; }
+    if (keptRows.length === 0) {
+      rmSync(out, { recursive: true });
+      line.note = 'every kept row was left out: no new set'; say(line); continue;
+    }
     writeFileSync(join(out, 'snapshot.json'), JSON.stringify({
       ...s.set, transactions: keptRows,
-      remadeFrom: { set: names[i], sha256: s.seal.sha256, sealSha256: sealFileSha(s.dir), sealedAt: sealedAt(s) },
+      remadeFrom: { set: names[i], sha256: s.seal.sha256, sealSha256: sealShas[i], sealedAt: sealedAt(s), inputsSha256, rowsSha256 },
       remadeCounts: counts, remadeLeftOut: leftOut,
     }, null, 1) + '\n');
     if (statSync(join(out, 'snapshot.json')).size > MAX_SNAPSHOT_BYTES) {
       throw new RedecidedSetRefused(`${out}/snapshot.json is above ${MAX_SNAPSHOT_BYTES} bytes; the site unit would not take it as a set`);
     }
+    verifySet(out, keptRows, { sealed: false });
     sealRedecidedSet(out);
-    // Read back as the site unit reads it, and hold it to the rows' own rule: a sources file
-    // present = its digest stated, absent = no digest.
-    const back = readSealedRedecidedSet(out);
-    for (const t of back.set.transactions.filter(traced)) {
-      const has = existsSync(join(out, `sources/${t.txHash}.json`));
-      if (has !== (t.sourcesSha256 !== undefined) || !t.containerSha256) {
-        throw new RedecidedSetRefused(`${out}: ${t.txHash} states ${t.sourcesSha256 ? 'a' : 'no'} sources digest with ${has ? 'a' : 'no'} sources file`);
-      }
-    }
+    verifySet(out, keptRows, { sealed: true });
+    expected.add(newName);
     line.sealed = true;
     say(line);
   }
   if (!plan) {
+    // Every sealed set in OUT must be one of this run's, and each transaction in one of them only.
+    const seen = new Map();
+    for (const e of readdirSync(outDir, { withFileTypes: true })) {
+      if (e.name === '.work' || e.name === REPORT_NAME || e.name === `${REPORT_NAME}.tmp`) continue;
+      if (!expected.has(e.name)) throw new RedecidedSetRefused(`${join(outDir, e.name)} is not a set this run makes; move it away by hand`);
+      for (const t of readSealedRedecidedSet(join(outDir, e.name)).set.transactions) {
+        if (seen.has(t.txHash)) throw new RedecidedSetRefused(`${t.txHash} is in ${seen.get(t.txHash)} and ${e.name}`);
+        seen.set(t.txHash, e.name);
+      }
+    }
     // LAST, and only now "complete": the originals may leave the chain's directory after this.
     report.complete = true;
     mkdirSync(outDir, { recursive: true });
