@@ -3469,6 +3469,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # and those two are different sentences that the page keeps apart.
     let replayed = outcome == "replayed" or outcome == "divergent"
     let reproduced = outcome == "replayed"
+    # The replay is done and its container has not arrived (Data-Contract.md §5.2). The row
+    # publishes as absent, with the replay's figures: the transaction object is immutable, so it
+    # must already read as it will when the trace is there.
+    let traceOnItsWay = outcome == "trace-pending"
     let blockHash = byHeight.getOrDefault(height, "")
     inc txCount
 
@@ -3823,7 +3827,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       "revertCode": t["revertCode"],
       "bodyRetainedAtCapture": orNull(t{"bodyRetained"}),
       "effectVisibleAtCapture": orNull(t{"effectVisible"})}
-    if replayed:
+    if replayed or traceOnItsWay:
       # The replay's own measurements, republished verbatim under `native`. They
       # are chain-native truth about this execution and the contract keeps such
       # payloads whole rather than flattening them.
@@ -3893,7 +3897,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         # unverified word. That difference has to be legible in the published
         # tree and not only inside the container, because the tree is what a
         # page, a check or a reader can look at.
-        "sourceLevel": %measuredSourceLevel,
+        "sourceLevel": %t{"recording"}{"sourceLevel"}.getBool,
         "contractRungs": orNull(t["recording"]{"contractRungs"}),
         "artifacts": artifactSummary,
         # WHEN THE RESOLUTION WAS MEASURED, AND BY WHAT. Present only where the answer came

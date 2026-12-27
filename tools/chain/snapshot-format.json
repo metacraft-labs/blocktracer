@@ -118,7 +118,7 @@
   },
   "outcomes": {
     "traced": ["replayed", "divergent"],
-    "untraced": ["refused", "pruned", "not-first-in-block", "not-attempted"],
+    "untraced": ["refused", "pruned", "not-first-in-block", "not-attempted", "trace-pending"],
     "chainAbsent": ["private-only"]
   }
 }

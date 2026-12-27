@@ -152,9 +152,9 @@ test('S5-CONTAINER-BYTES — files that are not the bytes the row names are "not
   const f = { ...follower, transactions: [...follower.transactions, rA, rB, rE, rC, rD] };
   const d = computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet', replacingState: {} });
   const runs = d.manifest.pending?.replacing ?? {};
-  ck('other bytes under the row\'s key and a container without its stated sources are held and named as replacing, run 1; a container that has not arrived is held as missing, not replacing',
+  ck('other bytes under the row\'s key and a container without its stated sources are held and named as replacing, run 1; a container that has not arrived is not held',
      d.manifest.pending?.fromBlock === 12 && JSON.stringify(runs) === JSON.stringify({ [RC]: 1, [RE]: 1 })
-     && d.manifest.pending.missing === 3
+     && d.manifest.pending.missing === 2
      && d.manifest.pending.replacingNote === 'the follower is replacing this trace, the next run should pass');
   ck('…and the rows whose files are their bytes are not among them', !(RA in runs) && !(RD in runs) && !(RB in runs));
   const alone = computeDelta({ follower: { ...follower, transactions: [...follower.transactions, rA, rD] },
@@ -254,7 +254,7 @@ test('L2 — the terms gate is an allow-list: a body source that is not cleared 
      Object.keys(CLEARED_BODY_SOURCES).sort().join() === 'node,store');
 }
 
-test('L2 — a trace that has not reached the archive holds back its block and above');
+test('L2 — a trace that has not reached the archive holds nothing back: its transaction is published as trace-pending');
 {
   // Two of block 12, not in hash order and one of them listed twice, and one of block 13.
   const [LATE_2, LATE_3] = ['0', 'f'].map((c) => `0x${c.repeat(64)}`);
@@ -262,12 +262,51 @@ test('L2 — a trace that has not reached the archive holds back its block and a
   const f = { ...follower, transactions: [...follower.transactions,
     late(12, LATE), late(12, LATE_2), late(12, LATE), late(13, LATE_3)] };
   const d = computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet' });
-  ck('the head stops below the pending block, and the manifest names the containers it waits for',
-     d.manifest.head === 11 && d.manifest.pending?.fromBlock === 12
-     && d.manifest.pending?.transactions?.join() === [LATE_2, LATE].join()
-     && d.manifest.pending?.missing === 3);
-  ck('…and no row at or above it is in the snapshot',
-     d.snapshot.transactions.every((t) => t.blockNumber <= 11));
+  const LATES = [LATE, LATE_2, LATE_3];
+  const rowOf = (x, tx) => x.snapshot.transactions.find((t) => t.txHash === tx) ?? {};
+  ck('nothing is held: the head is the follower\'s, and the manifest counts the three on their way and the oldest block',
+     d.manifest.head === 13 && d.manifest.pending === null
+     && JSON.stringify(d.manifest.tracesOnTheirWay) === JSON.stringify({ count: 3, oldestBlock: 12 }));
+  ck('each is trace-pending in outcome and reason, says the trace is recorded, and names no container',
+     LATES.every((x) => { const r = rowOf(d, x); return r.outcome === 'trace-pending'
+       && r.refusalReason === 'trace-pending' && /trace is recorded/.test(r.reason)
+       && !('container' in r) && !('containerBytes' in r); })
+     && !d.copies.some(([, rel]) => LATES.some((x) => rel.includes(x))));
+  ck('…and keeps what the finished replay established',
+     LATES.every((x) => { const r = rowOf(d, x); return r.effects?.matched === 3 && r.recording?.steps === 9
+       && r.recordedBy === 'abc' && r.bodySource === 'store'; }));
+  ck('the manifest lists as traced exactly the transactions published with a trace',
+     d.manifest.traced.slice().sort().join() === [NODE, STORE, UNLAB].sort().join());
+  // The container arrives: the same row is published with its trace.
+  for (const x of LATES) writeFileSync(join(cap, `${x}.ct`), `CT-${x}`);
+  const at = (base) => computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet', base });
+  const served = at(d.manifest);
+  ck('CONTROL: once the containers are there the same rows publish their traces, and none is on its way',
+     LATES.every((x) => rowOf(served, x).outcome === 'replayed' && !rowOf(served, x).refusalReason)
+     && served.manifest.tracesOnTheirWay.count === 0 && served.manifest.tracesOnTheirWay.oldestBlock === null
+     && LATES.every((x) => served.manifest.traced.includes(x)));
+  for (const x of LATES) rmSync(join(cap, `${x}.ct`));
+  const still = at(d.manifest);
+  ck('one that was published without its trace stays pending below the published head, and holds nothing',
+     still.manifest.pending === null && still.manifest.head === 13 && still.manifest.tracesOnTheirWay.count === 3);
+  const gone = at(served.manifest);
+  ck('a transaction whose trace is already served never goes back to pending: its block is held instead',
+     gone.manifest.head === 11 && gone.manifest.pending?.fromBlock === 12 && gone.manifest.pending.missing === 3
+     && gone.manifest.tracesOnTheirWay.count === 0 && gone.manifest.changed === false);
+  const oldBase = at({ head: 12, generation: 'r000000000000' });
+  ck('a base manifest that does not say which traces it serves holds every such row it covers, and none above it',
+     oldBase.manifest.pending?.fromBlock === 12 && oldBase.manifest.pending.missing === 2);
+  // Only the site publish knows whether a file has arrived, so no input may say so.
+  const bad = { txHash: h(61), blockNumber: 12, txIndexInBlock: 0, outcome: 'trace-pending',
+    refusalReason: 'trace-pending', reason: 'r' };
+  const base = { follower, mirrorDir: mirror, instance: 'aztec-testnet' };
+  const refuses = (x) => { try { computeDelta({ ...base, ...x }); return false; } catch (e) {
+    return e instanceof InputRefused && /only the site publish writes/.test(e.message); } };
+  ck('an input that carries trace-pending is refused: the follower, a history, a re-decided set; and the reason alone is enough',
+     refuses({ follower: { ...follower, transactions: [...follower.transactions, bad] } })
+     && refuses({ follower: { ...follower, transactions: [...follower.transactions, { ...bad, outcome: 'refused' }] } })
+     && refuses({ history: { provenance: prov, blocks: [], transactions: [bad] }, fromBlock: 10 })
+     && refuses({ redecided: [{ set: { transactions: [bad] }, dir: 'a-set' }] }));
 }
 
 test('L2 — a block that lists a transaction with no row holds back its block and above');
@@ -300,13 +339,15 @@ test('L2 — a block that lists a transaction with no row holds back its block a
   ck('…but in a block already published it is not held, and the manifest names it there',
      p.manifest.head === 13 && p.manifest.rowless === null
      && JSON.stringify(p.manifest.rowlessPublished) === JSON.stringify([{ txHash: ROWLESS, block: 12 }]));
-  // Its row is still at 13, where it was before the move, and a trace pending at 13 cuts that
+  // Its row is still at 13, where it was before the move, and a trace held at 13 cuts that
   // row: block 12 would be published listing a transaction the snapshot does not carry.
   // (Its index in block 13 does not matter here.)
   const cut = { ...listing(false), transactions: [...follower.transactions,
     { txHash: ROWLESS, blockNumber: 13, txIndexInBlock: 1, revertCode: 0, outcome: 'not-attempted',
       refusalReason: 'not-attempted', reason: 'orphaned' }, traced(13, LATE, { bodySource: 'store' })] };
-  const k = computeDelta({ follower: cut, mirrorDir: mirror, instance: 'aztec-testnet' });
+  // Held because the site already serves its trace and the container is gone.
+  const k = computeDelta({ follower: cut, mirrorDir: mirror, instance: 'aztec-testnet',
+    base: { head: 11, generation: 'r000000000000', traced: [LATE] } });
   ck('…a row cut by a hold above its listing block holds that block too (pending and rowless both named)',
      k.manifest.head === 11 && k.manifest.pending?.fromBlock === 13 && k.manifest.rowless?.fromBlock === 12
      && k.manifest.rowless?.transactions?.join() === ROWLESS);
@@ -1350,6 +1391,16 @@ const MUTANTS = [
    '        first = Math.min(first, b.number);'],
   ['a row cut by a hold above its listing block counts as present',
    'site-publish.mjs', 'if (at !== undefined && at <= readyTo) continue;', 'if (at !== undefined) continue;'],
+  ['a trace that has not arrived holds its block back again',
+   'site-publish.mjs', '      if (ctBytes === null && !traceIsServed(t0)) { rows.push(traceOnItsWay(t0)); continue; }\n', ''],
+  ['a trace that is already served goes back to pending',
+   'site-publish.mjs', 'if (ctBytes === null && !traceIsServed(t0))', 'if (ctBytes === null)'],
+  ['a pending row loses the figures of the finished replay',
+   'site-publish.mjs', "'sourcesSha256', 'sourceBundles'])", "'sourcesSha256', 'sourceBundles', 'effects', 'recording'])"],
+  ['a pending row still names its container',
+   'site-publish.mjs', "for (const k of ['container', 'containerBytes',", "for (const k of ['containerBytes',"],
+  ['an input may say trace-pending',
+   'site-publish.mjs', '  if (t) {\n    throw new InputRefused(`${what} carries', '  if (false) {\n    throw new InputRefused(`${what} carries'],
   ['a listing is matched to its row by exact letter case',
    'site-publish.mjs', 'const key = String(tx).toLowerCase();', 'const key = String(tx);'],
   ['a head below the published one is published as changed (held no more)',
@@ -1520,7 +1571,8 @@ rmSync(tmp, { recursive: true, force: true });
 // +1 for both holds in one tick: a replacing trace and a block listing a transaction with no row.
 // +6 for the runs kept by the tick (--replacing-state): 5 behaviour arms, 1 mutant (today's --base count).
 // +1 for the uploader's converted container, whose row is published.
-const BASE_ARMS = 222;
+// +12 for a trace that has not arrived (`trace-pending`): 7 behaviour arms, 5 mutants.
+const BASE_ARMS = 234;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

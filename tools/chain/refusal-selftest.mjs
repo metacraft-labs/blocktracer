@@ -44,6 +44,7 @@ import {
 } from './lib/refusal.mjs';
 import { decideOutcome } from './lib/replay.mjs';
 import { scanVerdict } from './scan-tx-index.mjs';
+import { traceOnItsWay } from './site-publish.mjs';
 import { countsDisagreements, recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT, READABLE_SNAPSHOT_FORMATS, requiresRefusalReason,
          isReadableSnapshotFormat, requiresStatedFacts, assertStatedFacts }
@@ -281,6 +282,10 @@ function untracedRowOfEveryReason() {
                                    + 'elapsed of 1200 s after 21 hydration round(s), noticed '
                                    + 'before round 22.') },
                                'ct/m.ct', false, 0) });
+  // 15. trace-pending — THE TRACE IS RECORDED AND ITS FILE HAS NOT ARRIVED. Reached through
+  //     `traceOnItsWay`, the function `site-publish.mjs delta` applies, over a traced row.
+  rows.push(traceOnItsWay({ txHash: '0x0f', blockNumber: 112, txIndexInBlock: 0, revertCode: 0,
+                            outcome: 'replayed', container: 'ct/n.ct', containerBytes: 4 }));
   return rows;
 }
 
@@ -1035,9 +1040,11 @@ test('the committed captures are inside the closed set');
   // TEN BECAME ELEVEN on 2026-12-20 with `runtime-budget-exceeded`: the replay's time budget
   // (aztec-avm-runtime `ReplayBudgetExceeded`, and `run`'s hard stop) postdates every
   // committed capture, whose replays ran without one.
-  ck('eleven members are not yet reached by any committed capture, and that is stated '
+  //
+  // ELEVEN BECAME TWELVE on 2026-12-27 with `trace-pending`, which only a site publish writes.
+  ck('twelve members are not yet reached by any committed capture, and that is stated '
      + `rather than silent: ${REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).join(', ')}`,
-     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 11);
+     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 12);
 }
 
 // ── the version policy, and the four store outcomes that are not one fact ───────────────
@@ -2983,6 +2990,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //       them pending end to end (1). Both sides' lists include the member (existing arm).
 //   +2  `hydration-unconverged` picks a HydrationDidNotConverge row alone (1) and no other class or
 //       a traced row (1).
+//   +1  the member-is-reached loop gains `trace-pending` (2026-12-27).
 // = 333 with thirty-two suites registered. Then the expected count became `BASE_ARMS` plus
 //   one per registered suite — 301 + 32, the same 333 — so the "+1 a suite joined" entries
 //   above stop here: registering a suite no longer edits this file's figure, its `ci.yml`
@@ -3050,7 +3058,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
  *  316 → 320: capture-chain's stopped window: the tip itself unanswered writes nothing and
  *  exits 75 (1); a window stopped below the tip states the depth it reached, the depth asked
  *  for and where it stopped, and exits 75 (1); two mutants (the asked-for depth, exit 0). */
-const BASE_ARMS = 320;
+const BASE_ARMS = 321;
 expectCount(BASE_ARMS + registeredSuites);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'

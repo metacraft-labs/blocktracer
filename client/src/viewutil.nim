@@ -141,10 +141,11 @@ type
     akNotAttempted  ## it could have been had; this run did not get it
     akStranded      ## it could have been had, and the network that would serve
                     ## the repair has since been retired
+    akOnItsWay      ## replayed and recorded; the trace file has not arrived yet
     akUnstated      ## a member this build does not recognise — claim nothing
 
 func absenceKind*(refusalReason: string; networkRetired: bool): AbsenceKind =
-  ## Which of the four an `absent` execution is, from its published member AND
+  ## Which of these an `absent` execution is, from its published member AND
   ## whether the chain's upstream still exists.
   ##
   ## ## `networkRetired` IS REQUIRED AND HAS NO DEFAULT
@@ -185,6 +186,9 @@ func absenceKind*(refusalReason: string; networkRetired: bool): AbsenceKind =
   ## not hold. Guessing `permanent` there would be the confident wrong answer;
   ## guessing `repairable` would promise a trace nobody has evidence for.
   if refusalReason.len == 0: return akUnobservable
+  # BEFORE THE RETIRED NETWORK IS ASKED ABOUT: the replay is finished, so nothing is
+  # needed from the network any more (Static-Site-Architecture §2.3a).
+  if refusalReason == "trace-pending": return akOnItsWay
   case refusalReasonDurability(refusalReason)
   of "permanent": akUnobservable
   of "repairable":
@@ -226,6 +230,7 @@ proc availabilityLabel*(a: TraceAvailability; refusalReason: string;
     # network is gone. So this falls back to the vocabulary that stays true, and
     # the NOTE carries the why, which is a DIFFERENT why from akUnobservable's.
     of akStranded: "Not observable"
+    of akOnItsWay: "Trace on its way"
     of akUnstated: "No trace published"
   of taDivergent: "Debug (divergent)"
 
@@ -393,6 +398,7 @@ proc availabilityState*(a: TraceAvailability; refusalReason: string;
     # network is gone. So this falls back to the vocabulary that stays true, and
     # the NOTE carries the why, which is a DIFFERENT why from akUnobservable's.
     of akStranded: "Not observable"
+    of akOnItsWay: "Trace on its way"
     of akUnstated: "No trace published"
   of taDivergent: "Divergent"
 
@@ -605,6 +611,8 @@ proc availabilityNote*(a: TraceAvailability; refusalReason: string;
     # though the producer had misreported its own refusal.
     of akStranded:
       "No trace was produced for this execution, and none can be now: what stopped it was on our side, but the network that would serve the repair has since been retired. The published reason states what this run did not do — it was written while that repair was still possible."
+    of akOnItsWay:
+      "This execution was replayed and its trace is recorded. The trace file is on its way to this site, and a later update adds it."
     of akUnstated:
       "No trace is published for this execution. The published reason states why; this build does not recognise its id, so it makes no claim about whether one can be had."
   of taUnsupported:

@@ -97,9 +97,12 @@ aws s3 sync "s3://$INGEST_BUCKET/captures/$CHAIN/" "$MIRROR/captures/$CHAIN/" \
 #    re-decided set, filtered by the terms gate (§3); containers come ONLY from the
 #    mirror. An unchanged delta ends the tick here (success, nothing published), except a
 #    `heldBelowPublished` one (below), which ends it with nothing published but is no success.
-#    A traced row whose container is not in the mirror holds back its block and all above
-#    it. The manifest's `pending` names the block and the containers, and the tick puts
-#    them in its report (`held`), its log and its gauges on every outcome.
+#    A traced row whose container is not in the mirror is published at once, as
+#    `trace-pending`, and a later tick adds the trace; `tracesOnTheirWay` counts them. If the
+#    site already serves its trace, the row holds back its block and all above it instead: a
+#    published trace never goes back to pending. The manifest's `pending` names the block and
+#    the containers, and the tick puts them in its report (`held`), its log and its gauges on
+#    every outcome.
 #    A block above the published head that lists a transaction whose row is not among the
 #    rows kept is held back the same way, with no row invented: `rowless` names the block
 #    and the transactions (a reorganisation moved them into a block the follower could not

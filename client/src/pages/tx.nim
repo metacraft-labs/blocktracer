@@ -185,6 +185,9 @@ proc txPage*(chain: string, v: TxView, info: ChainInfo): string =
         "execution, and none can be now: what stopped it was on our side — " &
         "the reason above says what — but the network that would serve the " &
         "repair has since been retired, so this section is empty permanently."
+      of akOnItsWay:
+        "come from the execution trace. It is recorded and on its way to this " &
+        "site, so this section is empty until it arrives."
       of akUnstated:
         "come from the execution trace. No trace was recorded for this " &
         "execution. The reason above states why; this build does not " &

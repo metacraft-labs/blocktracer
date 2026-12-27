@@ -40,7 +40,8 @@
 // `delta` writes OUT/snap/{snapshot.json, ct/, sources/} — a snapshot `blocktracer-chain-
 // ingest` reads — and OUT/manifest.json, which says what is new relative to --base (the
 // manifest of the last published tick), which rows a re-decided set replaced, and what is
-// pending because its container has not reached the archive yet.
+// held back (`pending`). A trace that has not reached the archive holds nothing back: its
+// transaction is published as `trace-pending` and counted in `tracesOnTheirWay`.
 //
 // `reverify` is the daily FULL store-body re-verify (Chain-Data-Ingestion §6.2 ③b): the same
 // inputs as `delta`, NO --base (refused), every store-body row's bytes verified again, and a
@@ -59,7 +60,7 @@ import { statedBytesProblem, readIfThere, archiveNames, REPLACING_NOTE, REPLACIN
          readReplacingState, replacingCounts, writeReplacingState } from './lib/stated-bytes.mjs';
 
 import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
-  isClearedBodySource, withholdNoTerms }
+  isClearedBodySource, withholdNoTerms, classifyRefusal }
   from './lib/refusal.mjs';
 import { readSealedRedecidedSet, isRedecidable, RedecidedSetRefused, awaitsRedecision,
   pendingRedecision }
@@ -115,6 +116,33 @@ export function republishWithheldHistoryRow(t) {
   return { ...t, ...historicStoreBodyNotReplayed({ blockNumber: t.blockNumber,
     txIndexInBlock: t.txIndexInBlock,
     where: 'site-publish.mjs delta (history sealed before the store was cleared)' }) };
+}
+
+/** The outcome, and the refusal reason, of a transaction whose trace is recorded and not in the
+ *  archive yet (Data-Contract §5.2). The site publish is its only writer. */
+export const TRACE_PENDING = 'trace-pending';
+
+/**
+ * A traced row as it is published while its trace file is on its way: everything the finished
+ * replay established, without the container's own members. The transaction's facts are immutable,
+ * so they are complete at the first publish and need no change when the trace arrives.
+ */
+export function traceOnItsWay(t) {
+  const row = { ...t };
+  for (const k of ['container', 'containerBytes', 'containerSha256', 'sourcesSha256', 'sourceBundles']) delete row[k];
+  return { ...row, outcome: TRACE_PENDING,
+    ...classifyRefusal({ condition: 'trace-not-in-the-archive-yet', where: 'site-publish.mjs delta',
+      narrative: 'This transaction was replayed and its trace is recorded. The trace file is still '
+        + 'on its way to this site; a later update adds it.' }) };
+}
+
+/** No input may say `trace-pending`: only a publish knows whether a trace file has arrived. */
+function assertNoPendingInput(snap, what) {
+  const t = (snap?.transactions ?? []).find((r) => r?.outcome === TRACE_PENDING || r?.refusalReason === TRACE_PENDING);
+  if (t) {
+    throw new InputRefused(`${what} carries ${t.txHash} as ${TRACE_PENDING}, which only the site publish `
+      + 'writes, for one publish (Data-Contract §5.2)');
+  }
 }
 
 /** The sealed history snapshot (backfill-history.mjs) must be the one that was sealed. */
@@ -199,9 +227,9 @@ export function assertContiguous(blocks) {
  *
  * @returns {{snapshot: object, copies: Array<[string,string]>, manifest: object}}
  */
-/** How DECIDED a row is: a trace (4), any decided refusal or chain-absent row (3), the retired
+/** How DECIDED a row is: a trace, in the archive or on its way (4), any decided refusal or chain-absent row (3), the retired
  *  `not-first-in-block` (2), `not-attempted`, the run did not look (1). */
-const decidedness = (t) => (TRACED_OUTCOMES.includes(t.outcome) ? 4
+const decidedness = (t) => (TRACED_OUTCOMES.includes(t.outcome) || t.outcome === TRACE_PENDING ? 4
   : t.refusalReason === 'not-attempted' ? 1 : t.refusalReason === 'not-first-in-block' ? 2 : 3);
 const SIDE_RANK = { redecided: 3, follower: 2, history: 1 };
 
@@ -243,6 +271,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
                                fromBlock = 0, base = null, slug = '', replacingState = null }) {
   const histories = (Array.isArray(history) ? history : history ? [history] : []);
   for (const hs of histories) assertSameRollup(hs, follower, 'history and follower disagree');
+  assertNoPendingInput(follower, 'the follower\'s snapshot');
+  for (const hs of histories) assertNoPendingInput(hs, 'a sealed history');
 
   const blocks = new Map();
   const historyTo = fromBlock - 1;
@@ -295,6 +325,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   const sets = (Array.isArray(redecided) ? redecided : [redecided]).filter(Boolean);
   const replacement = new Map();
   for (const { set, dir } of sets) {
+    assertNoPendingInput(set, `the re-decided set ${dir}`);
     for (const t of set.transactions ?? []) {
       if (replacement.has(t.txHash)) {
         throw new RedecidedSetRefused(`${t.txHash} is in two re-decided sets `
@@ -325,10 +356,15 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   };
 
   // Containers come ONLY from the archive mirror (L2), or for a re-decided row from its
-  // sealed set. A traced row whose container is not in the mirror yet is PENDING: the
-  // archive publish has not drained it. The tick then publishes only up to the block below
-  // the first pending one, so a listing never shows a transaction whose trace arrives a
-  // tick later as untraced.
+  // sealed set. A traced row whose container is not in the mirror yet is published without
+  // it, as `trace-pending` (§6.2 ③, `traceOnItsWay`), and a later tick adds the trace.
+  //
+  // HELD, WITH ITS BLOCK AND EVERYTHING ABOVE IT, in two cases only: the container is there and
+  // the files are not the ones the row names, and a transaction whose trace the site already
+  // serves. A published trace never goes back to pending. The base manifest says which traces
+  // are served (`traced`); one written before it said so holds every such row it covers.
+  const servedTraces = Array.isArray(base?.traced) ? new Set(base.traced) : null;
+  const traceIsServed = (t) => (servedTraces ? servedTraces.has(t.txHash) : t.blockNumber <= (base?.head ?? -1));
   const capDir = join(mirrorDir, 'captures', instance);
   const rows = [];
   const copies = [];
@@ -395,9 +431,10 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       // NOT THERE YET, TOO: a container or sources file that is not the bytes the row names
       // (S5-CONTAINER-BYTES, lib/stated-bytes.mjs); held like a missing one. It is named as
       // REPLACING only when a file is there with other bytes, or a container is there without its
-      // stated sources; a container that has not arrived is only missing.
+      // stated sources; a container that is not there is only missing.
       const ctBytes = readIfThere(ct), srcBytes = src === null ? null : readIfThere(src);
       const stale = statedBytesProblem(t0, ctBytes, srcBytes);
+      if (ctBytes === null && !traceIsServed(t0)) { rows.push(traceOnItsWay(t0)); continue; }
       if (stale && ctBytes !== null) replacing.push({ tx: t0.txHash, blockHash: t0.blockHash ?? null });
       if (ctBytes === null || stale) {
         firstPending = Math.min(firstPending, t0.blockNumber);
@@ -524,6 +561,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   // The runs in a row of each replacing hold, from the tick's state file (`replacingState`, the
   // entries read; null when the run was given none, and then the count is "not kept").
   const counts = replacingCounts(replacing, replacingState);
+  const onTheirWay = keptRows.filter((t) => t.outcome === TRACE_PENDING);
   const manifest = {
     format: 'blocktracer/site-delta@1',
     instance,
@@ -546,6 +584,12 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     duplicateRowsResolved: duplicateRows.filter((d) => keptHashes.has(d.txHash)),
     // Rows published as waiting for re-decision: answered by a later `--redecided` set.
     awaitingRedecision: awaiting.filter((h) => keptHashes.has(h)).length,
+    // The transactions this publish serves with a trace: the next one reads them (`traceIsServed`).
+    traced: keptRows.filter((t) => TRACED_OUTCOMES.includes(t.outcome)).map((t) => t.txHash),
+    // Published without a trace that is recorded and not in the archive yet. One that stays here
+    // is a trace that never arrives.
+    tracesOnTheirWay: { count: onTheirWay.length,
+      oldestBlock: onTheirWay.length ? Math.min(...onTheirWay.map((t) => t.blockNumber)) : null },
     pending: firstPending === Infinity ? null
       : { fromBlock: firstPending,
         // The transactions of that block without a container, and how many lack one in all,
@@ -1040,6 +1084,7 @@ export async function main(argv) {
                                  newTransactions: d.manifest.newTransactions.length,
                                  newBlocks: d.manifest.newBlocks.length,
                                  redecided: d.manifest.redecided.length,
+                                 traced: d.manifest.traced.length,
                                  replacingState: replacingStateSaid }));
     // AN UNREADABLE STATE FILE IS NAMED, never a silent new start; it has been written fresh, so the
     // next run counts again from this one.

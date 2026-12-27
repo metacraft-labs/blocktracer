@@ -253,6 +253,8 @@ const CONDITIONS = Object.freeze({
   // trace it, and a re-decided set retries it (lib/redecided-set.mjs).
   'replay-budget-exhausted': 'runtime-budget-exceeded',
   'beyond-this-run-budget': 'not-attempted',
+  // The replay is done and its trace recorded; only the file has not arrived. Site publish only.
+  'trace-not-in-the-archive-yet': 'trace-pending',
   // ── THREE CONDITIONS, ONE REASON, AND THAT IS THE POINT OF THE INDIRECTION ──────────
   //
   // A CONDITION is what a producer observed; a REASON is what the row says. These three

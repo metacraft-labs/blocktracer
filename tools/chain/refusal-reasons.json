@@ -108,6 +108,12 @@
             "durability": "repairable",
             "statedBy": "tools/chain/site-publish.mjs delta; Chain-Data-Ingestion.md §4.8/§8.2",
             "condition": "THE ONLY BODY THIS PIPELINE HAS FOR THE TRANSACTION CAME FROM A SOURCE WITH NO TERMS OF USE, so nothing derived from it may be published. The node no longer serves the body; the keyless transaction file store does, and Chain-Data-Ingestion.md §4.8 forbids publishing an artifact traceable only to that store until the operator answers the terms question. The row is still published, because its hash, block, index, revert code and fee come from the node's BLOCK and not from the body: it keeps exactly those and drops every replay-derived field. A statement about publication, not about the chain or the runtime. `durability` is `repairable`: an answer on the store's terms, or a node that still serves the body, would let it be traced and published."
+        },
+        {
+            "id": "trace-pending",
+            "durability": "repairable",
+            "statedBy": "tools/chain/site-publish.mjs delta; Data-Contract.md §5.2",
+            "condition": "THE TRANSACTION WAS REPLAYED AND ITS TRACE IS RECORDED, BUT THE TRACE FILE IS NOT IN THE ARCHIVE YET. The site publishes the transaction at once and a later publish adds the trace. Written by the site publish alone, always as the outcome and the reason together, and never by a follower, a history or a re-decided set: whether a file has arrived is a fact about one publish, not about the transaction. It says nothing against the replay, which is finished."
         }
     ]
 }

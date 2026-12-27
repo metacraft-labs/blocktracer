@@ -5520,6 +5520,14 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     # An id this build does not recognise still claims nothing. The retirement
     # overrules a durability this build READ; it cannot supply one it never had.
     ck absenceKind("no-such-member", true) == akUnstated
+    # A trace that is recorded and on its way needs nothing from the network any more.
+    ck absenceKind("trace-pending", false) == akOnItsWay
+    ck absenceKind("trace-pending", true) == akOnItsWay
+    ck availabilityState(taAbsent, "trace-pending", true) == "Trace on its way"
+    ck availabilityLabel(taAbsent, "trace-pending", false) == "Trace on its way"
+    let onItsWay = availabilityNote(taAbsent, "trace-pending", true)
+    ck "its trace is recorded" in onItsWay
+    ck "No trace" notin onItsWay
 
   test "the page stops promising a later it cannot deliver":
     let live = availabilityNote(taAbsent, "not-attempted", false)
@@ -5593,6 +5601,7 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     #       as the permanent subject: 9 -> 10)
     #   9 — the pair: 4 (2 members x live/retired) + 2 permanent + the retired
     #       member reading as repairable + absent + unstated (L6: 8 -> 9)
+    #   6 — a trace on its way: its kind on both networks, 2 wordings, 2 on its note
     #   6 — live/dead differ, the claim present then absent, 3 badge readings
     #   3 — the retired sentence's shape
     #   3 — the registry is populated: length, the list itself, 1 note for the
@@ -5602,7 +5611,7 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     #   5 — the two registries do not contradict each other: the compile-time
     #       verdict, both lists non-empty, 1 non-membership for the one retired
     #       chain, and the live list holds the reused slug
-    expectCount(10 + 9 + 6 + 3 + 3 + 5)
+    expectCount(10 + 9 + 6 + 6 + 3 + 3 + 5)
 
 # ───────────────────────────────────────────────────────────────────────────
 # SUITE 20 — THE BADGE COUNTS THE CLASSES THE SOURCE-DISPLAY RULE WITHHOLDS

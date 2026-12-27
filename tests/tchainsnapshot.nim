@@ -4870,6 +4870,11 @@ proc ingestCaptureAt(capture, outDir: string, synthetic = false) =
                                       containerEncoding: ceBrotli,
                                       syntheticSidecars: synthetic))
 
+proc summaryOf(outDir, chain: string): JsonNode =
+  let cur = parseJson(readFile(outDir / "d" / chain / "current.json"))
+  parseJson(readFile(outDir / "d" / chain / "g" / cur["generation"].getStr /
+                     "summary.json"))
+
 suite "transaction objects carry no display decision: re-ingest is byte-identical":
   asserted = 0
   let repoRoot = currentSourcePath().parentDir.parentDir
@@ -4924,9 +4929,45 @@ suite "transaction objects carry no display decision: re-ingest is byte-identica
     ck got.files == want["files"].getInt
     ck got.digest == want["digest"].getStr
 
+  test "a transaction whose trace is on its way has the bytes it will have with the trace":
+    # The object is immutable, and it is first published before the trace arrives
+    # (Data-Contract.md §5.2, `trace-pending`). The members taken off are the ones
+    # `tools/chain/site-publish.mjs` takes off (`traceOnItsWay`).
+    let inDir = tempOut("txid-pending-in")
+    let outDir = tempOut("txid-pending-out")
+    defer:
+      removeDir inDir
+      removeDir outDir
+    copyCapture(inDir)
+    let snapPath = inDir / "snapshot.json"
+    var snap = parseJson(readFile(snapPath))
+    var pending = 0
+    for t in snap["transactions"]:
+      if t["outcome"].getStr notin ["replayed", "divergent"]: continue
+      inc pending
+      for k in ["container", "containerBytes", "containerSha256", "sourcesSha256",
+                "sourceBundles"]:
+        if t.hasKey(k): t.delete(k)
+      t["outcome"] = %"trace-pending"
+      t["refusalReason"] = %"trace-pending"
+      t["reason"] = %"recorded, on its way"
+    ck pending > 0
+    writeFile(snapPath, pretty(snap, 1))
+    ingestCaptureAt(inDir, outDir)
+    let want = txIdentity["captures"]["client/fixtures/chain/aztec-testnet-frames"]
+    let got = txObjectsDigest(outDir)
+    ck got.files == want["files"].getInt
+    ck got.digest == want["digest"].getStr
+    # Nothing under `/t/`, and the generation says why.
+    ck not dirExists(outDir / "t")
+    let sum = summaryOf(outDir, ShownChain)
+    ck sum["refusals"]["byReason"]["trace-pending"].getInt == pending
+    ck sum["refusals"]["traced"].getInt == 0
+    ck sum["refusals"]["accountedFor"].getInt == sum["refusals"]["transactions"].getInt
+
   test "assertion count":
     ck synthetic == 2
-    expectCount(1 + 4 * 2 + 2 * 2 + 3 + 1)
+    expectCount(1 + 4 * 2 + 2 * 2 + 3 + 7 + 1)
 
 # ───────────────────────────────────────────────────────────────────────────
 # THE GENERATION STATES WHICH RULE WROTE ITS POINTERS (Static-Site-Architecture.md
@@ -4935,11 +4976,6 @@ suite "transaction objects carry no display decision: re-ingest is byte-identica
 # generation of a chain written under the rule is a full one. The real ingest over
 # the committed capture; a base without the marker is that same tree with the member
 # removed, which is what a tree written before the rule looks like.
-
-proc summaryOf(outDir, chain: string): JsonNode =
-  let cur = parseJson(readFile(outDir / "d" / chain / "current.json"))
-  parseJson(readFile(outDir / "d" / chain / "g" / cur["generation"].getStr /
-                     "summary.json"))
 
 suite "summary.json states the source-decision rule, and a delta inherits it":
   asserted = 0
