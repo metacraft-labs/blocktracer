@@ -89,7 +89,7 @@
 //   node tools/chain/ingest-range.mjs --redecide --input SNAPDIR --out SETDIR \
 //     --runtime R [--select generic-error|history-undecided|budget-exceeded|...] [--concurrency N] \
 //     [--replay-rps R] [--replay-budget-s S] [--block-budget-s B] [--limit N] [--from N --to M] \
-//     [--body-dir DIR] --trusted-node <rpc> --node-trust operator-run|trusted \
+//     [--body-dir DIR] --trusted-node <rpc> --node-trust operator-run|trusted|trusted-public \
 //     [--cross-check-url U]
 //
 //   --trusted-node / --node-trust   REQUIRED whenever a row is replayed (Chain-Data-Ingestion
@@ -149,7 +149,7 @@ import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { scannedPublishArgv } from './scanned-publish.mjs';
 import { binDigestFields, defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
-import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance,
+import { declaredReplayNode, nodeDeclarationFromArgv,
   publishableProvenance } from './lib/node-trust.mjs';
 import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { join, resolve, dirname, basename } from 'node:path';
@@ -366,12 +366,10 @@ if (redecideMode) {
     process.exit(0);
   }
 }
+let REPLAY_NODE = null; // the declared node (§4.9); null when nothing is replayed
 if (doReplay || redecideMode) {
-  const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
-  if (problems.length) {
-    console.error(`ingest-range: ${new ReplayNodeNotDeclared(problems).message}`);
-    process.exit(2);
-  }
+  try { REPLAY_NODE = declaredReplayNode({ url, chain, crossCheckUrl, ...nodeDeclarationFromArgv(argv) }); }
+  catch (e) { console.error(`ingest-range: ${e.message}`); process.exit(2); }
   await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
   const why = metaDatV7Problem(metaDatV7);
   if (why) { console.error(`ingest-range: ${why}`); process.exit(2); }
@@ -802,7 +800,7 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
       kind: 'live-capture',
       chain, label,
       // §4.9: the node this run's replays read state from, and why it is acceptable.
-      ...(doReplay ? { replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) } : {}),
+      ...(doReplay ? { replayNode: REPLAY_NODE.provenance } : {}),
       capturedAt: new Date().toISOString(),
       firstCapturedAt: new Date().toISOString(),
       // §5.3: who recorded this and in what schema, and how the prestate was obtained —
@@ -916,10 +914,8 @@ async function openReplaySession() {
       + 'this repository carries no AVM'] };
   }
   // The node a replay reads state from must be declared (Chain-Data-Ingestion §4.9).
-  const nodeProblems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
-  if (nodeProblems.length) {
-    return { ok: false, problems: [new ReplayNodeNotDeclared(nodeProblems).message] };
-  }
+  const nodeRefused = REPLAY_NODE.refusedNow();
+  if (nodeRefused) return { ok: false, problems: [nodeRefused] };
   const pre = await preflightToolchain({ nodeBin, runtime, avm, ctWriter });
   if (!pre.ok) return { ok: false, problems: pre.problems };
 
@@ -991,7 +987,7 @@ async function decideRow(t, ctx) {
   for (const k of ['refusal', 'refusalReason', 'reason', 'detail',
                    'storeOutcome', 'storeReason', 'container', 'containerBytes', 'containerSha256', 'sourcesSha256',
                    'sourceBundles', 'effects', 'recording', 'artifacts',
-                   'skipped', 'roots', 'rootsAnyAgree', 'publicCalls']) {
+                   'skipped', 'roots', 'rootsAnyAgree', 'publicCalls', 'replayNode']) {
     delete t[k];
   }
 
@@ -1160,8 +1156,8 @@ async function decideRow(t, ctx) {
   // this field first. Same reason `follow-chain.mjs` stamps it.
   Object.assign(t, { bodyRetained: true, recordedBy: ctx.runtimeCommit,
                      // PER ROW (§4.9): rows replayed against a declared node stay distinguishable
-                     // from earlier rows, whose node nobody declared. {kind, label}, never a URL.
-                     replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }),
+                     // from earlier rows, whose node nobody declared. Never a URL.
+                     replayNode: REPLAY_NODE.provenance,
                      replayedAt: new Date().toISOString(), replayMs: ms }, decided);
   // A traced row must carry NO refusal reason — `auditRefusals` refuses the two
   // statements folded together — and `decided` does not clear a key it does not
@@ -1191,6 +1187,7 @@ async function replayRange(dir) {
     // EVERY INDEX IS ATTEMPTED since L6: this skipped index > 0, which the runtime could
     // not replay. It now replays transaction k against the parent state plus the effects
     // of 0..k-1 from the block body. `snap.transactions` is in block and index order.
+    if (REPLAY_NODE.refusedNow()) { stoppedBy = 'replay-node-refused-this-run'; break; }
     if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
     if (proxy.crossCheckMismatched) { stoppedBy = 'node-cross-check-mismatch-this-run'; break; }
     if (proxy.crossCheckUnreachable) { stoppedBy = 'node-cross-check-unreachable-this-run'; break; }
@@ -1229,6 +1226,11 @@ async function replayRange(dir) {
             + `Before the run reached it, the second node every state read is checked against `
             + `stopped answering, so reads could no longer be checked and the run stopped. `
             + `Re-running this range replays it.`
+          : stoppedBy === 'replay-node-refused-this-run'
+          ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
+            + `the keyless transaction file store, so it is replayable from published data. `
+            + `Before the run reached it, the declaration of the node it reads from had ended, `
+            + `so the run stopped. Re-running this range with a declared node replays it.`
           : stoppedBy === 'endpoint-throttled-this-run'
           ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
             + `the keyless transaction file store, so it is replayable from published data. `
@@ -1531,7 +1533,7 @@ async function runRedecide(nodeInfoAtStart) {
                sha256: sha(bytes), format: src.format ?? null, selected, limit: limit || null },
       provenance: { chain: p.chain ?? chain, l1ChainId: p.l1ChainId, rollupVersion: p.rollupVersion,
                     rollupAddress: p.rollupAddress, kind: 'redecided-set',
-                    replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) },
+                    replayNode: REPLAY_NODE.provenance },
       createdAt: new Date().toISOString(),
       transactions: rows.map((t) => pendingRedecision(t, select, 'ingest-range.mjs --redecide')),
     };
@@ -1584,6 +1586,7 @@ async function runRedecide(nodeInfoAtStart) {
   };
   const worker = async () => {
     while (queue.length && !stoppedBy) {
+      if (REPLAY_NODE.refusedNow()) { stoppedBy = 'replay-node-refused-this-run'; break; }
       if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
       if (proxy.crossCheckMismatched) { stoppedBy = 'node-cross-check-mismatch-this-run'; break; }
       if (proxy.crossCheckUnreachable) { stoppedBy = 'node-cross-check-unreachable-this-run'; break; }
@@ -1848,6 +1851,13 @@ if (doReplay) {
     console.error(`ingest-range: the cross-check ${report.replay.stoppedBy === 'node-cross-check-mismatch-this-run'
       ? `found two nodes answering differently (first: ${JSON.stringify(cc.firstMismatch)})`
       : `node ${cc.url} could not be asked`}; ${report.replay.replayed} traced before it, saved; `
+      + `the rest is recorded not-attempted.`);
+    console.log(JSON.stringify(report, null, 2));
+    process.exit(5);
+  }
+  // The declaration of the node ended during the run (§4.9): saved, and a person renews it.
+  if (report.replay.stoppedBy === 'replay-node-refused-this-run') {
+    console.error(`ingest-range: ${REPLAY_NODE.refusedNow()}; ${report.replay.replayed} traced before it, saved; `
       + `the rest is recorded not-attempted.`);
     console.log(JSON.stringify(report, null, 2));
     process.exit(5);

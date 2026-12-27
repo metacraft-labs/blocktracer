@@ -279,6 +279,9 @@ const CONDITIONS = Object.freeze({
   // sources, never about the transaction, and re-running repairs it.
   'node-cross-check-mismatch-this-run': 'not-attempted',
   'node-cross-check-unreachable-this-run': 'not-attempted',
+  // The declaration of the node a replay reads from ended while the run was going on (§4.9). A
+  // fact about our configuration; re-running with a declared node repairs it.
+  'replay-node-refused-this-run': 'not-attempted',
   // ── AND THE FOURTH, WHICH IS THE ONE 912 ROWS WERE PUBLISHED WITHOUT ─────────────────
   //
   // The producer watched the NODE prune the body — a real observation, and the only one

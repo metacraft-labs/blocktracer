@@ -64,7 +64,7 @@
 
 import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
-import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
+import { declaredReplayNode, nodeDeclarationFromArgv }
   from './lib/node-trust.mjs';
 import { mkdir, rm, writeFile, readFile, copyFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -133,13 +133,8 @@ if (!avm) die('--avm <avm.wasm> (or $AVM_WASM_PATH) is required. It must be the 
 if (!ctWriter) die('--ct-writer <aztec_ct_writer.wasm> (or $CT_WRITER_WASM_PATH) is required.');
 // Every capture replays against `url` and checks it against nothing else (Chain-Data-Ingestion
 // §4.9): refuse, before any request, unless that node is the declared one.
-{
-  const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(argv) });
-  if (problems.length) die(new ReplayNodeNotDeclared(problems).message);
-}
-await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 const REPLAY_NODE = (() => {
-  try { return replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }); }
+  try { return declaredReplayNode({ url, chain, ...nodeDeclarationFromArgv(argv) }); }
   catch (e) { die(e.message); }
 })();
 
@@ -290,7 +285,11 @@ await mkdir(join(outDir, 'sources'), { recursive: true });
 // replay could hold indefinitely. The argv below is still this file's own; see its comment.
 
 const replays = new Map();
+// The declaration can end while the capture runs (§4.9): no further replay; what is done is kept.
+let nodeRefused = null;
 for (const c of candidates) {
+  nodeRefused = REPLAY_NODE.refusedNow();
+  if (nodeRefused) { console.error(`capture-chain: ${nodeRefused}; the remaining candidates are not attempted`); break; }
   const ctPath = join(outDir, 'ct', `${c.txHash}.ct`);
   // ASKED FOR ON EVERY REPLAY, NOT ONLY THE ONES EXPECTED TO PRODUCE ONE. Whether a
   // transaction reaches source level is decided by whether every contract it executed had a
@@ -519,10 +518,10 @@ for (const c of candidates) {
 // ---- the snapshot ------------------------------------------------------------------------------
 const transactions = rows.map((r) => {
   const rep = replays.get(r.txHash);
-  // PER ROW (§4.9): a row this capture replayed names the node it read state from, as
-  // {kind, label}, never a URL.
-  if (rep?.replayed) return { ...r, outcome: rep.kind, ...rep, replayNode: REPLAY_NODE };
-  if (rep) return { ...r, outcome: 'refused', ...rep, replayNode: REPLAY_NODE };
+  // PER ROW (§4.9): a row this capture replayed names the node it read state from, never a
+  // URL.
+  if (rep?.replayed) return { ...r, outcome: rep.kind, ...rep, replayNode: REPLAY_NODE.provenance };
+  if (rep) return { ...r, outcome: 'refused', ...rep, replayNode: REPLAY_NODE.provenance };
   if (!r.bodyRetained) {
     // The clause that names THIS capture's measured finalized tip is what this producer
     // knows and the other two do not; the claim about the chain is `lib/refusal.mjs`'s.
@@ -547,9 +546,13 @@ const transactions = rows.map((r) => {
   // An index > 0 row with a served body was `refuseNotFirstInBlock` here until L6. It is
   // now a candidate like any other, so reaching this line means the run's --max stopped it.
   return { ...r, outcome: 'not-attempted', ...classifyRefusal({
-    condition: 'beyond-this-run-budget',
+    condition: nodeRefused ? 'replay-node-refused-this-run' : 'beyond-this-run-budget',
     where: 'capture-chain.mjs',
-    narrative: `This transaction was replayable when it was seen — inside the window, body `
+    narrative: nodeRefused
+      ? `This transaction was replayable when it was seen — inside the window, body still served, `
+        + `${positionInBlock(r.blockNumber, r.txIndexInBlock)}. The declaration of the node this `
+        + `capture reads from ended before it took the transaction, so it was not replayed.`
+      : `This transaction was replayable when it was seen — inside the window, body `
       + `still served, ${positionInBlock(r.blockNumber, r.txIndexInBlock)} — and this `
       + `capture reached its own `
       + `--max of ${maxReplays} before taking it. Nothing about the transaction or the chain `
@@ -568,7 +571,7 @@ const snapshot = {
     label,
     // NO `endpoint`: the node URL is never published (§4.9).
     // §4.9: the node this capture's replays read state from, and why it is acceptable.
-    replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }),
+    replayNode: REPLAY_NODE.provenance,
     capturedAt,
     // §5.3: who recorded this and in what schema, and how the prestate was obtained.
     // These were `const`s in the READER until they moved here, which is where they were

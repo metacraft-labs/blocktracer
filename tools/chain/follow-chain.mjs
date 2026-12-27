@@ -81,13 +81,14 @@
 //   node tools/chain/follow-chain.mjs --runtime <aztec-avm-runtime> --node <node>=24 \
 //     [--url <rpc>] [--chain <slug>] [--snapshot <dir>] [--interval 60] \
 //     [--deadline-min 480] [--until 1] [--log <file>] [--dry-run] \
-//     --trusted-node <rpc> --node-trust operator-run|trusted \
+//     --trusted-node <rpc> --node-trust operator-run|trusted|trusted-public \
 //     [--cross-check-url <rpc>]
 //
 //   --trusted-node / --node-trust   REQUIRED to replay (Chain-Data-Ingestion §4.9): the node a
 //                    replay reads state from, declared by configuration, and why it is
 //                    acceptable. `--url` must BE that node, or the follower refuses (exit 65)
 //                    before polling. `--dry-run` replays nothing and needs neither.
+//                    `trusted-public` needs a current entry in trusted-public-nodes.json.
 //
 //   --cross-check-url  the INTERIM cross-check (Chain-Data-Ingestion §4.9), off by default: a
 //                    second, independent node every historic state read is also asked of.
@@ -167,7 +168,7 @@ import { parseTickBound, runBoundedTick } from './lib/follower-tick.mjs';
 import { initialiseRecordStart, requireRecordStart, assertRecordStartKept, keptRecordStart, lowerRecordStart,
   markHistoryComplete, assertInitialiseFlagSpent } from './lib/record-start.mjs';
 import { readSealedHistory } from './site-publish.mjs';
-import { assertReplayNodeDeclared, nodeDeclarationFromArgv, replayNodeProvenance, publishableProvenance }
+import { declaredReplayNode, nodeDeclarationFromArgv, publishableProvenance }
   from './lib/node-trust.mjs';
 import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
   from './lib/aztec-network-config.mjs';
@@ -341,6 +342,7 @@ const dryRun = flag('dry-run');
 // access 'die' before initialization" instead of the sentence it was meant to print.
 function die(m) { console.error(`follow-chain: ${m}`); process.exit(2); }
 
+let REPLAY_NODE = null; // the declared node (§4.9); null for a dry run, which replays nothing
 if (!dryRun) {
   if (!runtime) die('--runtime <path-to-aztec-avm-runtime> is required. This repository carries no AVM.');
   if (!avm) die('--avm <avm.wasm> (or $AVM_WASM_PATH) is required. It must be the --import-memory build.');
@@ -350,7 +352,7 @@ if (!dryRun) {
   }
   // Every replay reads state from `url` and checks it against nothing else (§4.9): refuse,
   // before any request, unless that node is the declared one.
-  try { assertReplayNodeDeclared({ url, ...nodeDeclarationFromArgv(argv) }); }
+  try { REPLAY_NODE = declaredReplayNode({ url, chain, crossCheckUrl, ...nodeDeclarationFromArgv(argv) }); }
   catch (e) { console.error(`follow-chain: ${e.message}`); process.exit(e.exitCode ?? 65); }
   await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 }
@@ -442,10 +444,10 @@ async function loadSnapshot() {
     // These were `const`s in the READER until they moved here, which is where they were
     // always facts — every published trace address is derived from the first two.
     // NO `endpoint`: the node URL is never published (it rode into snapshot.json, the chain
-    // summary and the R2 observation record). The replay node is published as {kind, label}.
+    // summary and the R2 observation record). The replay node is published as its kind, label and decision.
     provenance: { kind: 'live-capture', chain, label,
                   // §4.9: the node replays read state from, and why it is acceptable.
-                  ...(dryRun ? {} : { replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) }),
+                  ...(dryRun ? {} : { replayNode: REPLAY_NODE.provenance }),
                   recorder: { ...RECORDER }, prestateStrategy: PRESTATE_STRATEGY },
     captures: [],
     window: null,
@@ -783,7 +785,12 @@ async function main() {
   // a deferred block is not in the record, so a restart simply lists it again.
   const deferred = new DeferredCandidates();
 
+  // THE DECLARATION CAN END WHILE THIS RUN GOES ON (§4.9: a trusted-public entry expires). Asked
+  // before each poll and before each replay; what was replayed until then is saved.
+  let nodeRefused = null;
   while (Date.now() < deadline) {
+    nodeRefused = REPLAY_NODE?.refusedNow() ?? null;
+    if (nodeRefused) break;
     polls++;
     const tickStartedAt = Date.now();
     const tip = await rpc('node_getBlockNumber');
@@ -901,6 +908,9 @@ async function main() {
               consequence: 'not replayed this run; no row written for it' });
         return;
       }
+      // The declaration ended: no further replay. The candidate is deferred, so the record stops
+      // below it, and the run ends after this tick's save.
+      if (REPLAY_NODE?.refusedNow()) { movedThisTick.push(c); return 'stop'; }
       const byHash = await rpc('node_getTxByHash', [c.txHash]);
       const bodyRetained = !!byHash && !byHash.__err;
       let bodySource = 'node';
@@ -1105,8 +1115,8 @@ async function main() {
         // `recorderVersion` from this field first for exactly that reason — grep
         // `recordedBy` there for the full fallback chain.
         recordedBy: runtimeCommit,
-        // PER ROW (§4.9): the node this row was replayed against, as {kind, label}, never a URL.
-        replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }),
+        // PER ROW (§4.9): the node this row was replayed against, never a URL.
+        replayNode: REPLAY_NODE.provenance,
         ...decided,
         // the candidate's height and index, as numbers, over any the driver reported (checked equal above)
         blockNumber: c.blockNumber,
@@ -1136,12 +1146,12 @@ async function main() {
       // chain was looked at and is the honest lower bound for "captured over".
       const priorCapturedAt = snap.provenance?.capturedAt;
       // The grown snapshot's provenance is PUBLISHABLE: an `endpoint` an earlier build wrote
-      // is dropped here, and this run's replay node is stated as {kind, label}.
+      // is dropped here, and this run's replay node is stated without its URL.
       snap.provenance = {
         ...publishableProvenance(snap.provenance),
         kind: 'live-capture',
         chain, label,
-        ...(dryRun ? {} : { replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(argv) }) }),
+        ...(dryRun ? {} : { replayNode: REPLAY_NODE.provenance }),
         capturedAt,
         firstCapturedAt: snap.provenance?.firstCapturedAt ?? priorCapturedAt ?? capturedAt,
         // §5.3's two, RESTATED ON THE GROW PATH and not only on the start path.
@@ -1392,6 +1402,18 @@ async function main() {
       return 0;
     }
     await sleep(intervalS * 1000);
+  }
+
+  // The code a start with the same declaration exits with, so a supervisor sees one reason.
+  if (nodeRefused) {
+    console.error(`follow-chain: ${nodeRefused}`);
+    log({ event: 'done', reason: 'replay-node-refused', caught, polls,
+          bodiesFromStore, completeBlocks: completeBlockCount(snap),
+          completeBlockNumbers: completeBlockNumbers(snap),
+          ...bodyStoreStats(),
+          elapsedMin: Math.round((Date.now() - startedAt) / 60000) });
+    await proxy?.close();
+    return 65;
   }
 
   // THE BREAKER GETS ITS OWN REASON AND ITS OWN EXIT CODE, which is the whole point:

@@ -1,5 +1,5 @@
-// node-trust.mjs: the node a replay reads state from must be DECLARED operator-run or trusted
-// (Chain-Data-Ingestion §4.9, Deployment-And-Operations §6c.5).
+// node-trust.mjs: the node a replay reads state from must be DECLARED operator-run, trusted
+// or trusted-public (Chain-Data-Ingestion §4.9, Deployment-And-Operations §6c.5).
 //
 // A replay takes every pre-state value, block's data, published effect and contract from ONE node
 // and checks them against nothing outside that node, so a node that answers falsely but
@@ -7,18 +7,22 @@
 // check below applies to every replay, whatever the runtime.
 //
 // The declaration is configuration, never discovery: `--trusted-node URL` names the node, and
-// `--node-trust operator-run|trusted` says why it is acceptable. A replay runs only when its
+// `--node-trust operator-run|trusted|trusted-public` says why it is acceptable. A replay runs only when its
 // `--url` IS that declared node. With no declaration the replay refuses: there is no default
 // node and no default trust.
 
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { registerNodeRef } from './redact-node-refs.mjs';
 
-export const NODE_TRUST_KINDS = Object.freeze(['operator-run', 'trusted']);
+export const NODE_TRUST_KINDS = Object.freeze(['operator-run', 'trusted', 'trusted-public']);
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 
 /** dRPC, the public aggregator the deployment module ships as its default, by PARSED,
  *  lower-cased host: `drpc.org` itself or any subdomain, whatever the port, path or case.
- *  A public default is never a replay node (Deployment-And-Operations §6c.5). */
+ *  A public default is a replay node only through the reviewed override below
+ *  (Deployment-And-Operations §6c.5). */
 export function isPublicDefaultHost(u) {
   let host;
   try { host = new URL(String(u)).hostname.toLowerCase().replace(/\.+$/, ''); } catch { return false; }
@@ -26,15 +30,16 @@ export function isPublicDefaultHost(u) {
 }
 
 /** The DEFAULT public label for a node of each kind. A label is published; a URL never is. */
-const DEFAULT_LABEL = Object.freeze({ 'operator-run': 'operator-run node', trusted: 'operator-trusted node' });
+const DEFAULT_LABEL = Object.freeze({ 'operator-run': 'operator-run node', trusted: 'operator-trusted node',
+  'trusted-public': 'operator-trusted public node' });
 export const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9 ()_-]{0,59}$/;
 /** A decision is an operator decision ID (a fleet-ask id), never prose: q-YYYYMMDDTHHMMSS-xxxxxx. */
 export const DECISION_ID_RE = /^q-\d{8}T\d{6}-[0-9a-f]{6}$/;
 
 export class ReplayNodeNotDeclared extends Error {
   constructor(problems) {
-    super('refusing to replay: the node a replay reads state from must be declared operator-run '
-      + 'or trusted (Chain-Data-Ingestion §4.9): ' + problems.join('; '));
+    super('refusing to replay: the node a replay reads state from must be declared operator-run, '
+      + 'trusted or trusted-public (Chain-Data-Ingestion §4.9): ' + problems.join('; '));
     this.name = 'ReplayNodeNotDeclared';
     this.exitCode = 65;
   }
@@ -51,24 +56,101 @@ export function normaliseNodeUrl(u) {
   if (p.username || p.password || p.search || p.hash) return null;
   const port = p.port && !((p.protocol === 'https:' && p.port === '443')
     || (p.protocol === 'http:' && p.port === '80')) ? `:${p.port}` : '';
-  return `${p.protocol}//${p.hostname.toLowerCase()}${port}${p.pathname.replace(/\/+$/, '')}`;
+  // "node.example.org." is the same host as "node.example.org".
+  return `${p.protocol}//${p.hostname.toLowerCase().replace(/\.+$/, '')}${port}${p.pathname.replace(/\/+$/, '')}`;
+}
+
+// ── THE NARROW OVERRIDE (Chain-Data-Ingestion §4.9; trusted-public-nodes.json) ─────────────────
+// A public node is a replay node only by an entry in the REVIEWED config: one exact endpoint per
+// chain, a format-checked operator decision and the day it was given, an expiry (default and
+// maximum 30 days later), and the cross-check ON wherever an independent second node exists.
+export const TRUSTED_PUBLIC_CONFIG = join(dirname(fileURLToPath(import.meta.url)), '../trusted-public-nodes.json');
+const isLoopback = (u) => { try { return LOOPBACK.has(new URL(String(u)).hostname.toLowerCase()); } catch { return true; } };
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_DAYS = 30;
+const day = (d) => Date.parse(`${d}T00:00:00Z`);
+
+export function loadTrustedPublic(path = TRUSTED_PUBLIC_CONFIG) {
+  const c = JSON.parse(readFileSync(path, 'utf8'));
+  if (c.format !== 'blocktracer/trusted-public-nodes@1' || !Array.isArray(c.entries)) {
+    throw new Error(`${path}: not a blocktracer/trusted-public-nodes@1 file`);
+  }
+  return c.entries;
+}
+
+/** Why an entry is not a valid override, or [] when it is (ignoring expiry, checked at use). */
+export function trustedPublicEntryProblems(e) {
+  const p = [];
+  if (!e || typeof e !== 'object') return ['an entry is not an object'];
+  if (typeof e.chain !== 'string' || !e.chain) p.push('no chain');
+  if (normaliseNodeUrl(e.endpoint) === null || !String(e.endpoint).startsWith('https://')) p.push(`endpoint ${e.endpoint} is not one exact https URL`);
+  else if (/[*?]/.test(e.endpoint)) p.push('endpoint has a wildcard');
+  else if (!isPublicDefaultHost(e.endpoint)) p.push(`endpoint ${e.endpoint} is not a public default; an override is only for one`);
+  const asked = DECISION_ID_RE.test(String(e.decision ?? ''))
+    ? e.decision.replace(/^q-(\d{4})(\d{2})(\d{2}).*$/, '$1-$2-$3') : null;
+  if (!asked) p.push(`decision ${JSON.stringify(e.decision)} is not a fleet-ask id q-YYYYMMDDTHHMMSS-xxxxxx`);
+  if (!DATE_RE.test(String(e.decidedOn ?? '')) || Number.isNaN(day(e.decidedOn))) p.push('decidedOn is not YYYY-MM-DD');
+  // The id carries the day the question was ASKED; the answer comes that day or later.
+  else if (asked && e.decidedOn < asked) p.push(`decidedOn ${e.decidedOn} is before the question was asked (${asked})`);
+  if (!DATE_RE.test(String(e.expires ?? '')) || Number.isNaN(day(e.expires))) p.push('expires is not YYYY-MM-DD');
+  else if (DATE_RE.test(String(e.decidedOn ?? ''))) {
+    const span = (day(e.expires) - day(e.decidedOn)) / 86_400_000;
+    if (span < 0 || span > MAX_DAYS) p.push(`expires ${e.expires} is not within ${MAX_DAYS} days of decidedOn`);
+  }
+  const cc = e.crossCheck;
+  if (!cc || (cc.required !== true && cc.required !== false)) p.push('crossCheck.required is not stated');
+  else if (cc.required === false && !(typeof cc.reason === 'string' && cc.reason.trim())) p.push('crossCheck is not required but no reason is stated');
+  return p;
+}
+
+/** The override for a replay against a PUBLIC node: problems, or [] and the entry. */
+export function trustedPublicProblems({ url, chain, crossCheckUrl, now = new Date(), entries }) {
+  const want = normaliseNodeUrl(url);
+  const mine = (entries ?? []).filter((e) => e?.chain === chain);
+  if (mine.length > 1) return { problems: [`${mine.length} trusted-public entries for chain ${chain}; one is allowed`] };
+  const e = mine[0];
+  if (!e || want === null || normaliseNodeUrl(e.endpoint) !== want) {
+    return { problems: [`no reviewed trusted-public entry names ${url} for chain ${chain}`] };
+  }
+  const problems = trustedPublicEntryProblems(e).map((x) => `trusted-public entry for ${chain}: ${x}`);
+  // A decision dated in the future would carry its expiry with it, past the 30 days.
+  if (!problems.length && now.getTime() < day(e.decidedOn)) {
+    problems.push(`trusted-public entry for ${chain}: decidedOn ${e.decidedOn} is in the future`);
+  }
+  if (!problems.length && now.getTime() >= day(e.expires) + 86_400_000) {
+    problems.push(`trusted-public entry for ${chain} EXPIRED on ${e.expires} (decision ${e.decision}); the refusal is back`);
+  }
+  if (!problems.length && e.crossCheck.required && !crossCheckUrl) {
+    problems.push(`trusted-public entry for ${chain} requires the cross-check (an independent node exists): pass --cross-check-url`);
+  }
+  // A second node on this machine may be a proxy in front of the first one.
+  if (!problems.length && crossCheckUrl && isLoopback(crossCheckUrl)) {
+    problems.push(`trusted-public entry for ${chain}: the cross-check node is on loopback, which may be the same node again`);
+  }
+  return { problems, entry: e };
 }
 
 /** The problems with a replay's node declaration; empty when the replay may run. */
-export function replayNodeProblems({ url, trustedNode, nodeTrust }) {
+export function replayNodeProblems({ url, trustedNode, nodeTrust, chain, crossCheckUrl, now, entries }) {
   // Every node named here is replaced literally in every published row detail (B3), whether
   // or not the declaration passes: a refused run's stderr names it too.
   registerNodeRef(url);
   registerNodeRef(trustedNode);
   const problems = [];
+  // A PUBLIC node only as 'trusted-public', and only through the reviewed override.
+  if (nodeTrust === 'trusted-public') {
+    if (!isPublicDefaultHost(url)) problems.push(`--node-trust trusted-public is only for a public node; ${url} is not one`);
+    else problems.push(...trustedPublicProblems({ url, chain, crossCheckUrl, now,
+      entries: entries ?? loadTrustedPublic() }).problems);
+  }
   if (!trustedNode) problems.push('no --trusted-node is declared');
   if (!NODE_TRUST_KINDS.includes(nodeTrust)) {
     problems.push(`--node-trust is ${nodeTrust === undefined ? 'not set' : JSON.stringify(nodeTrust)}, `
       + `not one of ${NODE_TRUST_KINDS.join(', ')}`);
   }
   for (const [what, u] of [['--trusted-node', trustedNode], ['the replay endpoint', url]]) {
-    if (u && isPublicDefaultHost(u)) {
-      problems.push(`${what} ${u} is a dRPC host, a public default, which is never a replay node (Deployment-And-Operations §6c.5)`);
+    if (u && isPublicDefaultHost(u) && nodeTrust !== 'trusted-public') {
+      problems.push(`${what} ${u} is a dRPC host, a public default, which is a replay node only as trusted-public (Deployment-And-Operations §6c.5)`);
     }
   }
   if (trustedNode) {
@@ -95,11 +177,51 @@ export function assertReplayNodeDeclared(decl) {
 export function replayNodeProvenance(decl) {
   const d = assertReplayNodeDeclared(decl);
   const label = decl.nodeLabel ?? DEFAULT_LABEL[d.kind];
+  if (d.kind === 'trusted-public') {
+    // the decision id, never the host: {kind, label, decision}
+    const { entry } = trustedPublicProblems({ ...decl, entries: decl.entries ?? loadTrustedPublic() });
+    // The label is ours for this kind: free text beside it could call the node something else.
+    if (decl.nodeLabel !== undefined) throw new ReplayNodeNotDeclared(['--node-label is not for a trusted-public node; its label is fixed']);
+    return { kind: d.kind, label, decision: entry.decision };
+  }
   if (!LABEL_RE.test(label)) {
     throw new ReplayNodeNotDeclared([`--node-label ${JSON.stringify(label)} is not a plain label `
       + '(letters, digits, spaces, ( ) _ -; at most 60; no dots, colons or slashes, so never a host)']);
   }
   return { kind: d.kind, label };
+}
+
+/** The node of ONE RUN: declared when the run starts (it throws otherwise), with what every row and
+ *  snapshot of the run records about it. A declaration can end while the run is going on, so
+ *  `refusedNow()` is asked again before each replay: null, or why there may be no further one. What
+ *  was replayed before that keeps its record: the node was a declared one then. */
+export function declaredReplayNode(decl) {
+  const provenance = Object.freeze(replayNodeProvenance(decl));
+  return Object.freeze({
+    provenance,
+    refusedNow(now = decl.now) {
+      const problems = replayNodeProblems({ ...decl, now });
+      return problems.length ? new ReplayNodeNotDeclared(problems).message : null;
+    },
+  });
+}
+
+/** The problems with a recorded replay node, named by its path: {kind, label}, and the decision
+ *  where the kind needs one. */
+export function recordedReplayNodeProblems(rn, path) {
+  if (!rn || typeof rn !== 'object' || Array.isArray(rn)) return [`${path} is not an object`];
+  const problems = [];
+  for (const k of Object.keys(rn)) {
+    if (!['kind', 'label', 'decision'].includes(k)) problems.push(`${path}.${k} is not a published member (kind, label, decision)`);
+  }
+  if (!NODE_TRUST_KINDS.includes(rn.kind)) problems.push(`${path}.kind ${JSON.stringify(rn.kind)} is not one of ${NODE_TRUST_KINDS.join(', ')}`);
+  if (typeof rn.label !== 'string' || !LABEL_RE.test(rn.label)) problems.push(`${path}.label is not a plain label`);
+  if (rn.decision === undefined) {
+    if (rn.kind === 'trusted-public') problems.push(`${path}.decision is missing: a trusted-public node is one by a decision`);
+  } else if (!(typeof rn.decision === 'string' && DECISION_ID_RE.test(rn.decision))) {
+    problems.push(`${path}.decision is not an operator decision id (q-YYYYMMDDTHHMMSS-xxxxxx), and prose is never published`);
+  }
+  return problems;
 }
 
 /** The provenance members a published Aztec snapshot carries: an ALLOW-list (as infra's

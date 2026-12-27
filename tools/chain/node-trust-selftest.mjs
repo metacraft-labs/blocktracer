@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // node-trust-selftest.mjs: proof that a replay refuses unless the node it reads state from is
-// DECLARED operator-run or trusted (lib/node-trust.mjs, Chain-Data-Ingestion §4.9).
+// DECLARED operator-run, trusted or trusted-public (lib/node-trust.mjs, Chain-Data-Ingestion §4.9).
 //
 //   node tools/chain/node-trust-selftest.mjs
 //
@@ -25,10 +25,11 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   NODE_TRUST_KINDS, ReplayNodeNotDeclared, assertReplayNodeDeclared, replayNodeProblems,
   normaliseNodeUrl, nodeDeclarationFromArgv, replayNodeProvenance, publishableProvenance, isPublicDefaultHost,
+  loadTrustedPublic, trustedPublicEntryProblems, declaredReplayNode,
 } from './lib/node-trust.mjs';
 import { useMetaDatV7Stub } from './lib/meta-dat-v7-stub.mjs';
 // The replaying tools this runs as children refuse to start without a meta.dat 7 converter.
@@ -39,13 +40,13 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // and `ci.yml`'s step for this suite states the same figure (`refusal-selftest.mjs` compares
 // the two). A run that executes a different number of arms fails, so an arm that stopped
 // running cannot pass by being absent.
-const BASE_ARMS = 195;
+const BASE_ARMS = 239;
 let n = 0, failed = 0;
 const ok = (cond, what) => { n++; if (!cond) { failed++; console.log(`FAIL ${what}`); } else console.log(`ok   ${what}`); };
 const N = 'https://node.example.org';
 
 // ── A. the library ──────────────────────────────────────────────────────────────────────────
-ok(NODE_TRUST_KINDS.join() === 'operator-run,trusted', 'A0 the two kinds, and only them');
+ok(NODE_TRUST_KINDS.join() === 'operator-run,trusted,trusted-public', 'A0 the three kinds, and only them');
 ok(replayNodeProblems({ url: N }).length === 2, 'A1 no declaration at all: refused (node and kind both missing)');
 ok(replayNodeProblems({ url: N, trustedNode: N, nodeTrust: 'operator-run' }).length === 0, 'A1 control: declared operator-run is admitted');
 ok(replayNodeProblems({ url: N, trustedNode: N }).some((p) => p.includes('--node-trust')), 'A2 a node with no kind: refused');
@@ -104,10 +105,10 @@ await rm(tmp, { recursive: true, force: true });
 // ── D. ingest-range checks before it starts the body proxy ──────────────────────────────────
 const src = readFileSync(join(HERE, 'ingest-range.mjs'), 'utf8');
 const session = src.slice(src.indexOf('async function openReplaySession('));
-const check = session.indexOf('replayNodeProblems(');
+const check = session.indexOf('REPLAY_NODE.refusedNow()');
 const proxy = session.indexOf('startBodyProxy(');
 ok(check > 0 && proxy > 0 && check < proxy, 'D1 ingest-range: the declaration is checked before the body proxy starts');
-ok(/if \(nodeProblems\.length\)[\s\S]{0,120}return \{ ok: false/.test(session), 'D2 ingest-range: an undeclared node ends the session (ok: false)');
+ok(/if \(nodeRefused\) return \{ ok: false/.test(session), 'D2 ingest-range: an undeclared node ends the session (ok: false)');
 
 // ── E. every other producer that replays, end to end ─────────────────────────────────────────
 {
@@ -165,9 +166,9 @@ ok(replayNodeProblems({ url: 'http://127.0.0.1:8080', trustedNode: 'http://127.0
   'F1 control: plain http on loopback is admitted');
 const prov = replayNodeProvenance({ url: `${N}/`, trustedNode: N, nodeTrust: 'operator-run' });
 ok(prov.kind === 'operator-run' && prov.label === 'operator-run node' && Object.keys(prov).sort().join() === 'kind,label',
-  'F2 the published record is {kind, label} only: no URL, no host');
+  'F2 the published record of a node of our own is {kind, label} only: no URL, no host');
 for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'rerecord-snapshot.mjs']) {
-  ok(/replayNode(: | = )replayNodeProvenance\(/.test(readFileSync(join(HERE, f), 'utf8')), `F3 ${f} records the replay node in its provenance`);
+  ok(/provenance[\s\S]*replayNode(: | = )REPLAY_NODE\.provenance/.test(readFileSync(join(HERE, f), 'utf8')), `F3 ${f} records the replay node in its provenance`);
 }
 
 // ── G. dRPC by parsed host, every bypass fr-1 named ──────────────────────────────────────────
@@ -250,7 +251,7 @@ ok(/\.\.\.publishableProvenance\(snap\.provenance\)/.test(readFileSync(join(HERE
 const nim = readFileSync(join(HERE, '../../src/blocktracer/chain/ingest.nim'), 'utf8');
 ok(!/"endpoint": provOrNull/.test(nim), 'H4 the summary writer does not publish provenance.endpoint');
 for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'rerecord-snapshot.mjs']) {
-  ok(/replayNode(: | = )(replayNodeProvenance\(|REPLAY_NODE)/.test(readFileSync(join(HERE, f), 'utf8')), `H5 ${f} records the node PER ROW`);
+  ok((readFileSync(join(HERE, f), 'utf8').match(/replayNode(: | = )REPLAY_NODE\.provenance/g) ?? []).length >= 2, `H5 ${f} records the node PER ROW`);
 }
 
 // ── J. a row's detail (driver stderr) never publishes a URL or host ───────────────────────────
@@ -341,7 +342,14 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
     [(p) => { p.replayNode.decision = 'q-2026-12-20-fa1ce4'; }, 'a malformed decision id'],
     [(p) => { p.replayNode.label = 'node.example.org'; }, 'a host passed off as a label'],
     [(p) => { p.replayNode.kind = 'public'; }, 'an unknown kind'],
+    [(p) => { p.replayNode.kind = 'trusted-public'; }, 'a trusted-public node with no decision'],
+    [(p) => { p.rerecordings = [{ replayNode: { kind: 'trusted-public', label: 'x' } }]; }, 'the same in a re-recording'],
   ]) { const x = base(); mut(x.provenance); ok(publishableProblems(x).length > 0, `L3 refused at write time: ${what}`); }
+  const inRow = (replayNode) => publishableProblems({ ...base(), transactions: [{}, { replayNode }] });
+  ok(inRow({ kind: 'trusted-public', label: 'x' }).join().includes('transactions[1].replayNode.decision is missing')
+    && inRow({ kind: 'trusted', label: 'x', url: N }).length > 0, 'L3 refused at write time: the same faults on a ROW');
+  ok(inRow({ kind: 'trusted-public', label: 'operator-trusted public node', decision: 'q-20261220T083345-fa1ce4' }).length === 0,
+    'L3 control: a row with a complete record passes');
   const okDecision = base(); okDecision.provenance.replayNode.decision = 'q-20261220T083345-fa1ce4';
   ok(publishableProblems(okDecision).length === 0, 'L3 control: a decision that is a fleet-ask id passes');
   // DISCOVERED: every tool that writes a snapshot calls the gate at least once per write
@@ -530,6 +538,131 @@ for (const f of ['follow-chain.mjs', 'ingest-range.mjs', 'capture-chain.mjs', 'r
   ok(r('dial ip10.0.0.6:80 x') === 'dial ip<host> x', `J8 any IPv4 after a letter is redacted generically, port included: ${JSON.stringify(r('dial ip10.0.0.6:80 x'))}`);
   ok(r('ip10.0.0.50 x') === 'ip<host> x' && r('ip110.0.0.5 x') === 'ip<host> x',
     'J8 near miss: 10.0.0.50 and 110.0.0.5 after a letter are not the node, and are still redacted');
+}
+
+// ── I. the narrow override for a PUBLIC node (trusted-public-nodes.json) ─────────────────────────
+{
+  const D = 'https://aztec.drpc.org';
+  const good = { chain: 'aztec-mainnet', endpoint: D, decision: 'q-20261220T083345-fa1ce4', decidedOn: '2026-12-27',
+    expires: '2027-01-26', crossCheck: { required: true } };
+  const now = new Date('2026-12-28T12:00:00Z');
+  const base = { url: D, trustedNode: D, nodeTrust: 'trusted-public', chain: 'aztec-mainnet',
+    crossCheckUrl: 'https://rpc.example.org', now, entries: [good] };
+  const probs = (over) => replayNodeProblems({ ...base, ...over });
+  // The committed config: exactly the decision's two entries, one endpoint for each chain.
+  const committed = loadTrustedPublic();
+  ok(committed.map((e) => `${e.chain} ${e.endpoint} ${e.decision} ${e.decidedOn} ${e.expires} ${e.crossCheck?.required}`).join('; ')
+      === 'aztec-mainnet https://aztec.drpc.org q-20261220T083345-fa1ce4 2026-12-27 2027-01-26 true; '
+        + 'aztec-testnet https://aztec-testnet.drpc.org q-20261220T083345-fa1ce4 2026-12-27 2027-01-26 false'
+    && committed.every((e) => trustedPublicEntryProblems(e).length === 0),
+    'I0 the committed config holds exactly the decision\'s two entries, each valid');
+  ok(probs({ entries: committed }).length === 0
+     && probs({ entries: committed, crossCheckUrl: '' }).some((x) => x.includes('requires the cross-check'))
+     && probs({ entries: committed, now: new Date('2027-01-27T00:00:01Z') }).some((x) => x.includes('EXPIRED')),
+     'I0 …so the mainnet node is admitted ONLY with the cross-check, and the refusal returns after the expiry');
+  ok(probs({}).length === 0, 'I1 control: a complete, current entry with the cross-check on is admitted');
+  ok(probs({ nodeTrust: 'trusted' }).some((x) => x.includes('dRPC host')), 'I1 a public node under any other kind is still refused');
+  ok(probs({ url: 'https://aztec-node.example.org', trustedNode: 'https://aztec-node.example.org' }).some((x) => x.includes('only for a public node')),
+    'I1 trusted-public on a node that is not public is refused');
+  // (1) one exact endpoint per chain
+  ok(probs({ chain: 'aztec-testnet' }).some((x) => x.includes('no reviewed trusted-public entry')), 'I2 an entry for another chain does not cover this one');
+  ok(probs({ url: `${D}/rpc`, trustedNode: `${D}/rpc` }).some((x) => x.includes('no reviewed trusted-public entry')), 'I2 the endpoint must match EXACTLY (another path is refused)');
+  ok(probs({ entries: [good, { ...good }] }).some((x) => x.includes('one is allowed')), 'I2 two entries for one chain and endpoint are refused');
+  ok(probs({ entries: [good, { ...good, endpoint: 'https://lb.drpc.org' }] }).some((x) => x.includes('one is allowed')),
+    'I2 a second endpoint for the same chain is refused');
+  ok(probs({ chain: undefined }).some((x) => x.includes('no reviewed trusted-public entry')), 'I2 a caller that names no chain is refused');
+  ok(trustedPublicEntryProblems({ ...good, endpoint: 'https://*.drpc.org' }).length > 0, 'I2 a wildcard endpoint is not an entry');
+  ok(trustedPublicEntryProblems({ ...good, endpoint: 'https://aztec-node.example.org' }).some((x) => x.includes('not a public default')),
+    'I2 an override is only for a public default node');
+  // (2) the decision id
+  ok(probs({ entries: [{ ...good, decision: 'operator said yes' }] }).some((x) => x.includes('not a fleet-ask id')), 'I3 free-text decision refused');
+  ok(probs({ entries: [{ ...good, decidedOn: '2026-12-19' }] }).some((x) => x.includes('before the question was asked')),
+    'I3 an answer dated before its question is refused');
+  ok(probs({ entries: [{ ...good, decidedOn: '2026-12-20', expires: '2027-01-19' }] }).length === 0, 'I3 control: an answer on the day of the question is admitted');
+  ok(probs({ entries: [{ ...good, decidedOn: '2027-03-01', expires: '2027-03-31' }] }).some((x) => x.includes('in the future')),
+    'I3 a decision dated in the future is refused, so it cannot carry the expiry with it');
+  ok(probs({ now: new Date('2026-12-26T23:59:59Z') }).some((x) => x.includes('in the future')), 'I3 …also when it is only the next day');
+  // (3) expiry
+  ok(probs({ entries: [{ ...good, expires: '2027-02-28' }] }).some((x) => x.includes('within 30 days')), 'I4 an expiry beyond 30 days is refused');
+  ok(probs({ now: new Date('2027-01-27T00:00:01Z') }).some((x) => x.includes('EXPIRED')), 'I4 after the expiry the refusal returns');
+  ok(probs({ now: new Date('2027-01-26T23:00:00Z') }).length === 0, 'I4 control: on the expiry day it still holds');
+  // (5) cross-check
+  ok(probs({ crossCheckUrl: '' }).some((x) => x.includes('requires the cross-check')), 'I5 cross-check required and missing: refused');
+  ok(probs({ crossCheckUrl: '', entries: [{ ...good, crossCheck: { required: false, reason: 'testnet: no independent second node found' } }] }).length === 0,
+    'I5 control: not required, with the reason stated, is admitted');
+  ok(probs({ crossCheckUrl: '', entries: [{ ...good, crossCheck: { required: false, reason: '  ' } }] }).some((x) => x.includes('no reason')),
+    'I5 not required with a blank reason is refused');
+  ok(probs({ crossCheckUrl: 'http://127.0.0.1:8080' }).some((x) => x.includes('loopback')),
+    'I5 a cross-check node on this machine, which may be the first node again, is refused');
+  {
+    const { crossCheckUrlFromArgv } = await import('./lib/cross-check-url.mjs');
+    const why = (u, primary = D) => { try { return `admitted ${crossCheckUrlFromArgv(['--cross-check-url', u], primary)}`; } catch (e) { return e.message; } };
+    ok(why(`${D}.`).includes('dRPC host') && why('https://LB.drpc.org../x').includes('dRPC host'),
+      'I5 the public node spelled with a trailing dot is not a second node');
+    ok(why('https://rpc.example.org.', 'https://rpc.example.org').includes('primary node itself'), 'I5 …nor is any primary spelled that way');
+    ok(why('https://rpc.example.org') === 'admitted https://rpc.example.org', 'I5 control: an independent node is admitted');
+  }
+  // (4) published provenance: kind and decision id, never the host
+  const pv = replayNodeProvenance({ ...base });
+  ok(pv.kind === 'trusted-public' && pv.decision === good.decision && !JSON.stringify(pv).includes('drpc'),
+    'I6 published provenance is {kind: trusted-public, label, decision}, with no host');
+  let labelled = '';
+  try { replayNodeProvenance({ ...base, nodeLabel: 'operator-run node' }); } catch (e) { labelled = e.message; }
+  ok(labelled.includes('--node-label'), 'I6 a label of one\'s own beside this kind is refused');
+  // THE END COMES WHILE A RUN GOES ON: the record stays what it was, and there is no further replay.
+  const run1 = declaredReplayNode({ ...base });
+  ok(run1.refusedNow() === null && (run1.refusedNow(new Date('2027-01-27T00:00:01Z')) ?? '').includes('EXPIRED')
+    && run1.provenance.decision === good.decision, 'I8 a run asks again before each replay, and its record needs no second look');
+  // (6) the tools pass the chain and the cross-check on: every declaration they check names both,
+  // and a real run refuses the mainnet endpoint for the other chain, before any request.
+  // Each tool declares its node ONCE, and asks again right before it replays.
+  for (const [f, want, asks] of [
+    ['follow-chain.mjs', 'url, chain, crossCheckUrl, ...', /while \(Date\.now\(\) < deadline\) \{\n\s*nodeRefused = REPLAY_NODE\?\.refusedNow\(\)[\s\S]*const offer = async[\s\S]*if \(REPLAY_NODE\?\.refusedNow\(\)\) \{ movedThisTick\.push\(c\); return 'stop'; \}[\s\S]*await replayTransaction\(/],
+    ['ingest-range.mjs', 'url, chain, crossCheckUrl, ...', /for \(const t of snap\.transactions\) \{[\s\S]*REPLAY_NODE\.refusedNow\(\)[\s\S]*await decideRow\(t, ctx\)[\s\S]*const worker = async[\s\S]*REPLAY_NODE\.refusedNow\(\)[\s\S]*await decideRow\(work, ctx\)/],
+    ['capture-chain.mjs', 'url, chain, ...', /for \(const c of candidates\) \{\n\s*nodeRefused = REPLAY_NODE\.refusedNow\(\);\n\s*if \(nodeRefused\) \{[^\n]*break; \}[\s\S]*await run\(nodeBin/],
+    ['rerecord-snapshot.mjs', 'url, chain: snapshot?.provenance?.chain, ...', /for \(const row of subjects\) \{[\s\S]*REPLAY_NODE\.refusedNow\(\)[\s\S]*await replayTransaction\([\s\S]*await copyFile\(/]]) {
+    const code = readFileSync(join(HERE, f), 'utf8');
+    const calls = code.match(/\w+\(\{ [^{}]*\.\.\.nodeDeclarationFromArgv\(/g) ?? [];
+    ok(calls.length === 1 && calls[0] === `declaredReplayNode({ ${want}nodeDeclarationFromArgv(`, `I7 ${f} declares its node once, with what the entry is checked against`);
+    ok(asks.test(code), `I8 ${f} asks again before each replay`);
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'node-trust-public-'));
+  for (const f of ['avm.wasm', 'ct.wasm']) await writeFile(join(dir, f), '');
+  const follow = async (chain, url, extra = [], nodeArgs = []) => {
+    const child = spawn(process.execPath, [...nodeArgs, join(HERE, 'follow-chain.mjs'), '--runtime', dir, '--avm', join(dir, 'avm.wasm'),
+      '--ct-writer', join(dir, 'ct.wasm'), '--url', url, '--trusted-node', url, '--node-trust', 'trusted-public', '--chain', chain,
+      '--snapshot', join(dir, 'snap'), '--until', '1', ...extra], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (b) => { err += b; });
+    const t = setTimeout(() => child.kill('SIGKILL'), 30000);
+    const code = await new Promise((r) => child.on('close', r));
+    clearTimeout(t);
+    return { code, err };
+  };
+  const other = await follow('aztec-testnet', D, ['--deadline-min', '0']);
+  ok(other.code === 65 && other.err.includes('no reviewed trusted-public entry') && other.err.includes('for chain aztec-testnet'),
+    `I7 follow-chain refuses the mainnet endpoint for testnet, exit 65 (got ${other.code})`);
+  // THE REAL FOLLOWER, RUNNING WHEN THE ENTRY ENDS. The preload is its clock and its node: the entry
+  // is current until the first poll, and every later moment is after the end. No network.
+  await mkdir(join(dir, 'replay/src'), { recursive: true });
+  await writeFile(join(dir, 'replay/src/artifact_resolution.ts'), '');
+  const testnet = committed.find((e) => e.chain === 'aztec-testnet');
+  await writeFile(join(dir, 'clock.mjs'), `
+    let polls = 0; const Real = Date; let shift = Real.parse('2027-01-26T12:00:00Z') - Real.now();
+    globalThis.Date = class extends Real { constructor(...a) { if (a.length) super(...a); else super(Real.now() + shift); } static now() { return Real.now() + shift; } };
+    globalThis.fetch = async (u, o) => {
+      const m = JSON.parse(o.body).method;
+      console.error('ASKED ' + m);
+      if (m === 'node_getNodeInfo') return new Response(JSON.stringify({ result: { nodeVersion: 'stub' } }));
+      if (m === 'node_getBlockNumber' && ++polls === 2) shift = Real.parse('2027-01-28T12:00:00Z') - Real.now();
+      throw new Error('offline');
+    };`);
+  const ends = await follow('aztec-testnet', testnet.endpoint, ['--deadline-min', '100000', '--interval', '1', '--no-body-store',
+    '--initialise-record-start', '1'], ['--import', pathToFileURL(join(dir, 'clock.mjs')).href]);
+  ok(ends.code === 65 && ends.err.includes('EXPIRED') && ends.err.includes('"reason":"replay-node-refused"')
+     && (ends.err.match(/ASKED node_getBlockNumber/g) ?? []).length === 2,
+    `I8 a running follower polls while the entry holds, and ends with exit 65 at the first poll after it (got ${ends.code})`);
+  await rm(dir, { recursive: true, force: true });
 }
 
 console.log(`\n${n - failed}/${n} passed`);

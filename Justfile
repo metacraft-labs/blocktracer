@@ -759,7 +759,7 @@ chain-selftest:
     # its control — an undeclared id refused, a planted protocol-constant block time on
     # the rollup caught.
     node tools/chain/eth-producer-facts-selftest.mjs
-    # Offline: a replay refuses unless its node is declared operator-run or trusted,
+    # Offline: a replay refuses unless its node is declared operator-run, trusted or trusted-public,
     # end to end through every producer that replays, each refusal beside its control.
     node tools/chain/node-trust-selftest.mjs
     # Offline, two local nodes and a stub runtime: the body proxy's interim
@@ -1302,7 +1302,7 @@ chain-range from to *ARGS:
 #
 # THE NODE MUST BE DECLARED (Chain-Data-Ingestion §4.9): a replay reads state from
 # `--url` and checks it against nothing else, so pass `--trusted-node <that url>
-# --node-trust operator-run|trusted` in ARGS, or the replay session refuses.
+# --node-trust operator-run|trusted|trusted-public` in ARGS, or the replay session refuses.
 #
 #     just chain-replay-range 45000 45199 \
 #       ../aztec-avm-runtime /path/to/node /path/to/avm.wasm /path/to/aztec_ct_writer.wasm \
