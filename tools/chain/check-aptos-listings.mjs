@@ -9,9 +9,10 @@
 // author published. For every bundle of the tree whose shape is `disassembly` this
 //
 //   * takes the module's bytes from the REST transcript the capture read, by the bundle's code
-//     hash (the SHA-256 of those bytes), never from the capture's own files;
-//   * disassembles them again with the pinned `aptos`, alone in an empty directory, because
-//     `aptos move disassemble` also reads a source file and a source map it finds beside them;
+//     hash (the SHA-256 of those bytes), never from the capture's own files, and requires that
+//     the chain answered with them for the bundle's own address;
+//   * disassembles them again with the pinned `aptos`, alone in an empty directory, so
+//     that nothing beside them can take part;
 //   * requires the published text to be that output, byte for byte (control characters pictured,
 //     as the producer does), at `<address>/bytecode/<module>.mv.masm`.
 //
@@ -30,6 +31,9 @@ import { pictureControlChars } from './lib/producer-runtime.mjs';
 
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
+/** An address without the leading zeros a REST path may or may not write. */
+const canonicalAddress = (a) => String(a).toLowerCase().replace(/^0x0*(?=[0-9a-f])/, '0x');
+
 /** Every module the transcript answered with, by the SHA-256 of its bytes. */
 export function transcriptModules(transcript) {
   const found = new Map();
@@ -42,7 +46,9 @@ export function transcriptModules(transcript) {
     const hex = JSON.parse(body.toString('utf8')).bytecode;
     if (typeof hex !== 'string' || !/^0x([0-9a-f]{2})+$/.test(hex)) continue;
     const bytes = Buffer.from(hex.slice(2), 'hex');
-    found.set(sha256(bytes), { module: m[2], bytes });
+    const hash = sha256(bytes);
+    if (!found.has(hash)) found.set(hash, { module: m[2], bytes, addresses: new Set() });
+    found.get(hash).addresses.add(canonicalAddress(m[1]));
   }
   return found;
 }
@@ -54,7 +60,7 @@ export function disassembleWith(aptos) {
     try {
       writeFileSync(join(dir, `${module}.mv`), bytes);
       execFileSync(aptos, ['move', 'disassemble', '--assume-yes', '--bytecode-path', join(dir, `${module}.mv`)],
-        { stdio: ['ignore', 'pipe', 'pipe'], env: { HOME: dir, PATH: '' } });
+        { stdio: ['ignore', 'pipe', 'pipe'], env: { HOME: dir, PATH: '', APTOS_DISABLE_TELEMETRY: 'true' } });
       const out = readdirSync(dir).filter((f) => f !== `${module}.mv`);
       if (out.length !== 1) throw new Error(`aptos wrote ${out.length} files for ${module}: ${out.join(', ')}`);
       return readFileSync(join(dir, out[0]), 'utf8');
@@ -69,15 +75,21 @@ export function checkListings(root, modules, disassemble) {
   let listings = 0;
   const snap = JSON.parse(readFileSync(join(root, 'snapshot.json'), 'utf8'));
   for (const row of snap.transactions ?? []) {
-    if (!row.sourceBundles) continue;
-    const doc = JSON.parse(readFileSync(join(root, row.sourceBundles), 'utf8'));
+    // A row that names no file has the ingest read this one.
+    const file = row.sourceBundles || `sources/${row.txHash}.json`;
+    if (!existsSync(join(root, file))) continue;
+    const doc = JSON.parse(readFileSync(join(root, file), 'utf8'));
     for (const b of doc.bundles ?? []) {
       if (b.shape !== 'disassembly') continue;
       listings++;
-      const where = `${row.sourceBundles}: the disassembly of ${b.address} (code ${b.codeHash})`;
+      const where = `${file}: the disassembly of ${b.address} (code ${b.codeHash})`;
       const hash = String(b.codeHash ?? '').replace(/^0x/, '');
       const chain = modules.get(hash);
       if (!chain) { problems.push(`${where}: the chain's answers hold no module of that code hash`); continue; }
+      if (!chain.addresses.has(canonicalAddress(b.address))) {
+        problems.push(`${where}: the chain answered with that code for another address`);
+        continue;
+      }
       const shown = Object.entries(b.files ?? {});
       const path = `${b.address}/bytecode/${chain.module}.mv.masm`;
       if (shown.length !== 1 || shown[0][0] !== path) {

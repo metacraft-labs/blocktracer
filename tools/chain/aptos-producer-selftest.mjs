@@ -76,7 +76,7 @@
 // the other branch, so the arm measures the rule and not the fixture
 // (spec/Testing/Verification-Harness-Traps.md).
 
-import {
+import { cpSync,
   copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -1980,6 +1980,24 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
        good.problems.length === 0 && good.listings === 1 && chainMods.size === 2);
     ck('a published listing that is not the disassembler\'s output is refused',
        checkListings(tree, chainMods, () => 'another text').problems.some((x) => /not what the disassembler makes/.test(x)));
+    const elsewhere = new Map([...chainMods].map(([h, m]) => [h, { ...m, addresses: new Set(['0xdead']) }]));
+    ck('a listing shown at an address the chain did not answer with that code for is refused',
+       checkListings(tree, elsewhere, made).problems.some((x) => /for another address/.test(x)));
+    ck('a row that names no source file has the default one compared, as the ingest reads it',
+       (() => {
+         const d = join(dir, 'default-source-file');
+         cpSync(tree, d, { recursive: true });
+         const s = JSON.parse(readFileSync(join(d, 'snapshot.json'), 'utf8'));
+         for (const t of s.transactions) {
+           if (!t.sourceBundles) continue;
+           const want = join(d, 'sources', `${t.txHash}.json`);
+           if (join(d, t.sourceBundles) !== want) cpSync(join(d, t.sourceBundles), want);
+           delete t.sourceBundles;
+         }
+         writeFileSync(join(d, 'snapshot.json'), JSON.stringify(s));
+         const r = checkListings(d, chainMods, () => 'another text');
+         return r.listings === 1 && r.problems.some((x) => /not what the disassembler makes/.test(x));
+       })());
     ck('a listing for bytes the chain never answered with is refused, and so is a tree with no listing to compare',
        checkListings(tree, new Map(), made).problems.some((x) => /hold no module of that code hash/.test(x))
        && checkListings(pristineTree(), chainMods, made).problems.some((x) => /nothing was compared/.test(x)));
@@ -2232,8 +2250,8 @@ let realFailed = 0;
 
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 257) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 257 — a case was added, removed or skipped.`);
+if (asserted !== 259) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 259 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);
