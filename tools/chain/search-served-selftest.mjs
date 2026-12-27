@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { partsFor } from './search-served.mjs';
+import { partsFor, searchServed } from './search-served.mjs';
 
 const TOOL = join(dirname(fileURLToPath(import.meta.url)), 'search-served.mjs');
 const tmp = mkdtempSync(join(tmpdir(), 'search-served-'));
@@ -29,7 +29,7 @@ const layer = (dir, ...shards) => ({ dir, chain: 'aztec', entryCount: shards.len
 let files; let asked; let onMeta = () => {};
 const server = createServer((q, r) => {
   asked.push(q.url); if (q.url === '/idx/hash/meta.json') onMeta();
-  const body = files[q.url]; r.writeHead(body ? 200 : 404); r.end(body ?? 'none');
+  const body = files[q.url]; if (body === 'SILENT') return; r.writeHead(body ? 200 : 404); r.end(body ?? 'none');
 });
 await new Promise((done) => server.listen(0, '127.0.0.1', done));
 const origin = `http://127.0.0.1:${server.address().port}`;
@@ -65,6 +65,12 @@ site(descriptor(layer('d-1', '03')), { ...BASE, '/idx/hash/1/d-1/03.bin': part('
 ck('the hash on another chain does not count', (await run([NEW])).rc === 1);
 site(descriptor(layer('d-1', '03')), { ...BASE, '/idx/hash/1/d-1/03.bin': part('aztec', 2, NEW) });
 ck('nor does a block of the same hash', (await run([NEW])).rc === 1);
+site(descriptor(layer('d-1', '03')), { '/idx/hash/1/d-1/03.bin': part('aztec', 1, NEW) });
+ck('a part that fails does not hide a hit in another one', (await run([NEW])).rc === 0);
+site(descriptor(layer('d-1', '03')), { ...BASE, '/idx/hash/1/d-1/03.bin': 'SILENT' });
+asked = [];
+r = await searchServed({ origin, chain: 'aztec', hashes: [NEW], waitMs: 0, requestMs: 200 });
+ck('a server that never answers is red, and does not hold the check', /d-1\/03\.bin: the request failed/.test(r.missing[0]?.why), r);
 files = {};
 r = await run([NEW]);
 ck('no descriptor is red', r.rc === 1 && /meta\.json answers 404/.test(r.json.missing[0].why), r);
@@ -73,12 +79,12 @@ ck('without a new transaction it is green, says 0, and asks for nothing', r.rc =
 ck('a missing manifest and an origin with a path are usage errors',
   (await run([], '0', ['--origin', origin, '--chain', 'aztec', '--manifest', join(tmp, 'none.json')])).rc === 2
   && (await run([], '0', ['--origin', `${origin}/x`, '--chain', 'aztec', '--manifest', join(tmp, 'manifest.json')])).rc === 2);
-ck('the preferred format is the one that is read',
-  partsFor({ indexVersion: '1', shards: ['03'], preferredVersion: '2', versions: [{ version: '2', shards: [], deltas: [layer('d-9', '03')] }] }, '03')
-    .join() === '/idx/hash/2/d-9/03.bin');
-server.close();
+ck('the preferred format is the one that is read, at its own prefix length',
+  partsFor({ indexVersion: '1', prefixLen: 2, shards: ['03'], preferredVersion: '2', versions: [{ version: '2', prefixLen: 3, shards: [], deltas: [layer('d-9', '032')] }] }, NEW)
+    .join() === '/idx/hash/2/d-9/032.bin');
+server.closeAllConnections(); server.close();
 rmSync(tmp, { recursive: true, force: true });
-const EXPECTED = 13;
+const EXPECTED = 15;
 console.log(`\nassertion count: ${asserted}`);
 if (asserted !== EXPECTED) { console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`); process.exit(1); }
 if (failed) { console.error(`FAIL: ${failed} problem(s)`); process.exit(1); }
