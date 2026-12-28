@@ -1128,13 +1128,14 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
   }
 
   // ── BACKOFF ─────────────────────────────────────────────────────────────────────────
-  const retried = async (backoff, script, random) => {
+  const retried = async (backoff, script, random, { ownSleep = false } = {}) => {
     const up = await stubUpstream(script);
     const dir = scratch();
     const logLines = [];
     const { asked, sleepFn } = recordedSleep();
     const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false,
-      retry: { baseMs: 40, capMs: 2_000, maxWaitMs: 60_000, backoff }, random, sleepFn,
+      retry: { baseMs: 40, capMs: 2_000, maxWaitMs: 60_000, backoff }, random,
+      ...(ownSleep ? {} : { sleepFn }),
       log: (m) => logLines.push(m) });
     const r = await ask(p.url, '/v1/blocks/by_height/5');
     const s = await p.close();
@@ -1172,8 +1173,9 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
      + `with it four are asked for [${b.asked}] ms`,
      tight.r.status === 200 && tight.s.rateLimited === 4 && tight.arrivals.length === 5
      && tight.asked.length === 0 && b.asked.length === 4);
+  // With the proxy's own sleep, which nothing else here times. A lower limit only.
   const ra = await retried(true, { '/v1/blocks': [{ status: 429, headers: { 'retry-after': '1' } },
-                                                  { status: 200 }] }, () => 0);
+                                                  { status: 200 }] }, () => 0, { ownSleep: true });
   ck(`a retry-after is honoured: the retry came ${gaps(ra.arrivals)[0].toFixed(0)} ms after the 429`,
      ra.r.status === 200 && gaps(ra.arrivals)[0] >= 995);
   const fivexx = await retried(true, { '/v1/blocks': [{ status: 503 }, { status: 502 }, { status: 200 }] },
