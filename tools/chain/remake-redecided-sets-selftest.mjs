@@ -8,7 +8,7 @@
 // ct-member-diff stand-in compares the two files byte for byte except that byte, printing the
 // real tool's line. Each stand-in counts its calls in a file, so the resume arm can see that a
 // second run converts nothing it had converted.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync,
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, rmSync,
   unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -28,7 +28,7 @@ const ck = (label, cond) => {
 const test = (name) => console.log(`\n── ${name} ──`);
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const tx = (n) => '0x' + n.toString(16).padStart(64, '0');
-const tmp = mkdtempSync(join(tmpdir(), 'remake-selftest-'));
+const tmp = mkdtempSync(join(realpathSync(tmpdir()), 'remake-selftest-'));
 
 // ── stand-ins ──
 const tools = join(tmp, 'tools'); mkdirSync(tools);

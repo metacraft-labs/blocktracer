@@ -14,7 +14,7 @@
 // caller's `previous` through) can only bite where the shared verifier HAS an incremental skip
 // path (the tick's SEC-930 rule); on a base without one it is not run, and the suite says so.
 
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync, statSync,
+import { mkdtempSync, realpathSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync, statSync,
          linkSync, readdirSync, symlinkSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
@@ -45,7 +45,7 @@ const IN_MUTANT = process.env.REVERIFY_SELFTEST_MUTANT === '1';
 const HAS_SKIP = typeof bodyRecheck.previousVerified === 'function';
 const ESC = String.fromCharCode(27);
 
-const tmp = mkdtempSync(join(tmpdir(), 'reverify-selftest-'));
+const tmp = mkdtempSync(join(realpathSync(tmpdir()), 'reverify-selftest-'));
 chmodSync(tmp, 0o755);
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const h = (n) => `0x${String(n).padStart(64, '0')}`;

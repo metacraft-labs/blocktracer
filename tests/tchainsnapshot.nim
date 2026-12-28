@@ -7069,6 +7069,31 @@ template expectBothUnder(r: TwoTxRun, id: string) =
 proc corroborate(b: JsonNode) =
   b["corroboration"] = %"corroborated"
 
+suite "every object of a tree lies below the tree":
+  test "a path that leaves its root is refused, and one below it is the plain join":
+    check fileBelow("/tree", "src/c/0x1/current.json") == "/tree" / "src/c/0x1/current.json"
+    for rel in ["", "/x.json", "../x.json", "src/c/../../../x/current.json"]:
+      expect ValueError: discard fileBelow("/tree", rel)
+      check "is not a path below the tree" in fileReader(["/tree"])(rel).error
+
+  test "a capture whose class id is a path out of the tree is refused, and writes nothing there":
+    # The class is renamed in every file of the capture, so that nothing disagrees about it.
+    const Odd = "../../../outside-the-tree"
+    let parent = tempOut("below-the-tree")
+    removeDir parent
+    proc rename(dir: string) =
+      for f in walkDirRec(dir):
+        if not f.endsWith(".json"): continue
+        let was = readFile(f)
+        if TwoTxClass in was: writeFile(f, was.replace(TwoTxClass, Odd))
+    let r = ingestTwoTx("below", rename, bcpRefuse, outDir = parent / "tree")
+    if not r.ok: checkpoint("refused: " & r.said)
+    check not r.ok
+    check "is not a path below the tree" in r.said
+    check Odd in r.said
+    check not dirExists(parent / "outside-the-tree")
+    removeDir parent
+
 suite "one bundle per class per run, chosen by a rule the order of the transactions does not change":
 
   test "CONTROL: the two transactions really both offer the class's bundle":

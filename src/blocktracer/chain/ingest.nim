@@ -478,10 +478,19 @@ type
     cls, artifactHash, debugDigest: string
     admitted: bool
 
+proc fileBelow*(root, rel: string): string =
+  ## `rel` below `root`, for every object this module writes or looks up in the base. A tree path
+  ## is built from what the capture says (a class id, an address, a hash), so one that is not a
+  ## path below the tree is refused here, whichever member it came from.
+  if not insideTreePath(rel):
+    raise newException(ValueError, "'" & rel & "' is not a path below the tree: the capture " &
+      "states an identifier that is not one")
+  root / rel
+
 proc sameInBase(cfg: IngestConfig, rel, bytes: string): bool =
   ## Delta mode: does the base tree already hold exactly these bytes at `rel`?
   if cfg.baseDir.len == 0: return false
-  let b = cfg.baseDir / rel
+  let b = cfg.baseDir.fileBelow(rel)
   if not fileExists(b) or getFileSize(b) != bytes.len: return false
   readFile(b) == bytes
 
@@ -511,13 +520,13 @@ proc isAlwaysWritten(rel: string): bool =
 proc writeJson(cfg: IngestConfig, rel: string, node: JsonNode) =
   let bytes = node.pretty & "\n"
   if not isAlwaysWritten(rel) and cfg.sameInBase(rel, bytes): return
-  let p = cfg.outDir / rel
+  let p = cfg.outDir.fileBelow(rel)
   createDir parentDir(p)
   writeFile(p, bytes)
 
 proc writeBytes(cfg: IngestConfig, rel: string, bytes: string) =
   if not isAlwaysWritten(rel) and cfg.sameInBase(rel, bytes): return
-  let p = cfg.outDir / rel
+  let p = cfg.outDir.fileBelow(rel)
   createDir parentDir(p)
   writeFile(p, bytes)
 
@@ -635,7 +644,7 @@ proc writeGenShard(cfg: IngestConfig, listing: Table[string, string],
   let suf = genScopedSuffix(rel)
   if suf in listing and cfg.sameInBase(listing[suf], bytes):
     return listing[suf]
-  let p = cfg.outDir / rel
+  let p = cfg.outDir.fileBelow(rel)
   createDir parentDir(p)
   writeFile(p, bytes)
   rel
@@ -847,7 +856,7 @@ proc servedBundleId(cfg: IngestConfig, chain, codeHash: string): string =
   ## then gives no bundle the preference of being published.
   for root in [cfg.outDir, cfg.baseDir]:
     if root.len == 0: continue
-    let p = root / sourcePointerPath(chain, codeHash)
+    let p = root.fileBelow(sourcePointerPath(chain, codeHash))
     if fileExists(p):
       try:
         return parseJson(readFile(p)){"sourceBundleId"}.getStr
