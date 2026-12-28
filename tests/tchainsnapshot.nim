@@ -7295,6 +7295,63 @@ suite "a conflict that renames a file: no published position names a file the tr
       # …and B really lost the renamed file's steps: fewer positioned than A.
       check b.positioned < a.positioned
 
+  test "two different losing bundles of one class: each is judged on its own, whichever comes first":
+    # Whether a losing bundle's files are all in the chosen one is decided once per
+    # distinct bundle id and remembered. This case has two DIFFERENT losing bundles
+    # for the class and the covered one comes first, so a verdict remembered under
+    # any key coarser than the bundle id gives the second bundle the first one's
+    # answer. The fixture has two transactions that run the class, not three, so B's
+    # sources carry both bundles: X, all of whose files the chosen bundle has with
+    # their text (A's files without the renamed one, corroborated, so it joins A), and
+    # then B's own bundle with the old path, which the chosen bundle does not carry.
+    var renamed = ""
+    let r = ingestTwoTx("two-losers", proc (d: string) =
+      let pp = d / "positions" / (TwoTxA & ".json")
+      var pos = parseJson(readFile(pp))
+      var first = -1
+      for i in 0 ..< pos["pathId"].len:
+        if pos["pathId"][i].kind == JInt:
+          first = pos["pathId"][i].getInt
+          break
+      let old = pos["paths"][first].getStr
+      renamed = old
+      pos["paths"].elems[first] = %(old & ".renamed")
+      writeFile(pp, $pos)
+      editTxBundle(d, TwoTxA, proc (b: JsonNode) =
+        let text = b["files"][old]
+        b["files"].delete(old)
+        b["files"][old & ".renamed"] = text
+        corroborate(b))
+      # X goes in FRONT of B's own bundle, so it is the first of the two compared.
+      let sp = d / "sources" / (TwoTxB & ".json")
+      var doc = parseJson(readFile(sp))
+      var own = -1
+      for i in 0 ..< doc["bundles"].len:
+        if doc["bundles"][i]{"codeHash"}.getStr == TwoTxClass: own = i
+      doAssert own >= 0
+      let x = doc["bundles"][own].copy
+      x["files"].delete(old)
+      corroborate(x)
+      doc["bundles"].elems.insert(x, own)
+      writeFile(sp, $doc), bcpReport)
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    check r.ok
+    check renamed.len > 0
+    # ONE conflict, B's own bundle against the chosen one: X joined A and is no conflict.
+    check r.conflicts.len == 1
+    if r.conflicts.len == 1:
+      let k = r.conflicts[0]
+      check k.chosenTx == TwoTxA
+      let a = positionsOutside(r.outDir, TwoTxA, k.chosenBundleId)
+      let b = positionsOutside(r.outDir, TwoTxB, k.chosenBundleId)
+      check a.positioned > 0
+      check a.outside == 0
+      # B's steps in the old path are judged and lose their position. A verdict
+      # remembered from X would leave them positioned on a file the tree lacks.
+      check b.outside == 0
+      check b.positioned < a.positioned
+
 # ── THE SAME CHOICE ON THE JUDGED PATH ───────────────────────────────────────────
 #
 # The two transactions as above, left in the rule's scope (chain `aztec-testnet`),
