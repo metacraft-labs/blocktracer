@@ -549,7 +549,8 @@ test('--leave-out: exactly the named rows go into no new set');
   const empty = join(c, 'none.tsv'); writeFileSync(empty, '');
   const emptied = cli('--check', '--leave-out', empty);
   ck('command line: an emptied list does not pass --check for a report that has one', emptied.status === 1 && /not of this --leave-out file/.test(emptied.stderr));
-  ck('command line: nor does the word none', cli('--check', '--leave-out', 'none').status === 1);
+  const word = cli('--check', '--leave-out', 'none');
+  ck('command line: nor does the word none', word.status === 1 && /none is given/.test(word.stderr));
   const oNone = join(tmp, 'leave-out-none'); mkdirSync(oNone);
   makeSet(oNone, 'x', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
   const plain = (...more) => spawnSync(process.execPath, [join(import.meta.dirname, 'remake-redecided-sets.mjs'), '--chain-dir', oNone, '--meta-dat-v7', conv,

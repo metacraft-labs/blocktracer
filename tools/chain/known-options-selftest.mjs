@@ -38,7 +38,7 @@ console.log('the helper');
 }
 
 // Every tool with a command line in which one option is misspelt. `typo` is what is misspelt and
-// `right` the option it should have been. The two backfills would ask and write with this command
+// `right` the option it should have been. The two backfills would send requests with this command
 // line; the others also lack something that would stop them later (a runtime, a publisher), so for
 // them the refusal by name is the assertion that shows the check.
 const snapshot = (dir) => {
