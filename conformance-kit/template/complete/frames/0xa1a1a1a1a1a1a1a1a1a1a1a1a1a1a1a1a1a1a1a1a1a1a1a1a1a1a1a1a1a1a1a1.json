@@ -6,9 +6,17 @@
     },
     {
       "name": "entry",
+      "step": 0,
+      "endStep": 2,
+      "depth": 1,
       "foldedBy": "example-fold-rule",
       "hiddenSteps": 2,
-      "hiddenDescendants": 1
+      "hiddenDescendants": 1,
+      "path": "src/main.example",
+      "line": 1,
+      "args": [],
+      "contractAddress": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "foldWhy": "an example of a fold rule's reason"
     },
     {
       "name": "inner"

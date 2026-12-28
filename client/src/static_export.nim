@@ -20,6 +20,11 @@
 ## Usage:
 ##   nim c -r --mm:orc -d:isServer -d:release src/static_export.nim
 ##   # or via the Justfile:  just export
+##
+## A build with `-d:hydrationBundle` also takes `--hydration-bundle <file>`, for the
+## whole site and for a render pack: the finished bundle to publish, for an exporter
+## that runs without its source tree. Every build takes `--replay-engine <dir>`: the
+## engine's three files, published under their own hash for the pages rendered here.
 
 import std/[os, strutils, times, algorithm, sets, tables, json, sha1]
 import blocktracer/contract/hashshard   # §5's shard codec + its published depth
@@ -27,7 +32,10 @@ import blocktracer/contract/identifier_encoding  # each chain's declared encodin
 import blocktracer/contract/chain_profile  # `dsDeclared`: whether a registry row states its ordering
 import blocktracer/contract/versionidx  # the per-chain ledger-version index (globalVersion chains)
 import blocktracer/demo/generator
+import blocktracer/contract/entrypage  # `entryPagesRender`: the root's render declaration
 import blocktracer/chain/ingest
+import blocktracer/chain/bundle_choice  # `conflictLine`: one bundle conflict per log line
+import blocktracer/chain/rederive  # `nodeDebugDigester`: the digest tool a production ingest runs
 import blocktracer/contract/container_encoding
 
 const PublishedEncoding* = ceBrotli
@@ -39,8 +47,10 @@ const PublishedEncoding* = ceBrotli
 import ssr
 import reader
 import hash_index
+import islands      # each entry page's #bt-data island (Rendering-And-Delivery §4.2)
 import debugger/replay_engine
 import components/layout   # `SearchBundle`/`SettingsBundle` — the URLs those <script>s name
+import sitemap_xml   # the sitemap's XML: escaped <loc>s, routes checked against the alphabet
 
 const
   DefaultSeed = "blocktracer-demo-0"
@@ -95,6 +105,19 @@ proc writeCleanUrl(path, html: string) =
                    else: OutputDir / path.strip(chars = {'/'}) / "index.html"
   ensureDir(parentDir(outputPath))
   writeFile(outputPath, html)
+
+proc writePage(w: var IslandWriter, route, body: string) =
+  ## One rendered route written as a page (`islands.withIslandFor`). A page that
+  ## cannot be written stops the export with a named finding, the route and the
+  ## reason, and exit 3: never a page written without its island, or with chain text
+  ## that reads as page data.
+  var page: string
+  try:
+    page = w.withIslandFor(route, body)
+  except IslandError as e:
+    stderr.writeLine e.msg                      # islands.refusalLine
+    quit 3
+  writeCleanUrl(route, page)
 
 const StagedAssetSubdirs = ["fonts", "ct-icons"]
   ## Every subdirectory of `client/src/assets/` that MUST reach the publish
@@ -233,10 +256,30 @@ proc requireFreshBundle(built: string; sourceDirs: openArray[string];
   stderr.writeLine "  " & remedy
   quit 2
 
-proc installHydrationBundle() =
-  ## Put the built hydration bundle where the pages say it is — or fail.
+proc contentName(bytes, ext: string): string =
+  ## THE ONE RULE for the name of a content-addressed asset: the first 16 hex digits
+  ## of the hash of the bytes that are served. The stylesheet and the hydration
+  ## bundle both use it, in the whole-site export and in a render pack.
+  ($secureHash(bytes)).toLowerAscii[0 ..< 16] & "." & ext
+
+proc writeContentAddressed(bytes, ext: string): string =
+  ## Write `bytes` into the output under their own name; returns the key.
+  result = "_a/" & contentName(bytes, ext)
+  ensureDir(OutputDir / "_a")
+  writeFile(OutputDir / result, bytes)
+
+const HydrationBundleOption = "--hydration-bundle"
+
+proc hydrationBundleBytes(): string =
+  ## The bytes of the hydration bundle this output will carry — or fail. `""` means
+  ## a build that does not hydrate.
   ##
-  ## `HydrationBundle` is a build-time URL (`replay_engine.nim`) and its
+  ## Two sources. `--hydration-bundle <file>` names a finished file: a packaged
+  ## exporter has no source tree beside it, and its wrapper passes the bundle the
+  ## whole-site build publishes. Without the option it is the working tree's
+  ## `client/hydrate/hydrate.js`, which must also be as new as its sources.
+  ##
+  ## `HydrationBundle` is a build-time switch (`replay_engine.nim`) and its
   ## default is empty, which is a build that ships no script and produces the
   ## page this route has always produced. That case does nothing here, and it
   ## must not warn: it is the ordinary shape of a build without the CodeTracer
@@ -249,13 +292,34 @@ proc installHydrationBundle() =
   ## will ever ask for. That is the affordance-that-lies defect with a build
   ## error's cause, so it is made a build error: `quit 2`, at the point where a
   ## missing file is still cheap to notice.
-  if HydrationBundle.len == 0: return
+  if HydrationBundle.len == 0:
+    if HydrationBundleOption in commandLineParams():
+      quit(HydrationBundleOption & " was given, and this exporter was compiled without " &
+           "-d:hydrationBundle: its pages would carry no script", 2)
+    return ""
+  proc refuseEmpty(path: string) =
+    stderr.writeLine "hydration bundle is empty: " & path
+    stderr.writeLine "  An empty script hydrates nothing, and the page would claim that it does."
+    quit 2
+  let args = commandLineParams()
+  let oi = args.find(HydrationBundleOption)
+  if oi >= 0:
+    if oi + 1 >= args.len: quit(HydrationBundleOption & " needs a file", 2)
+    let given = args[oi + 1]
+    if not fileExists(given):
+      stderr.writeLine "hydration bundle not found: " & given
+      stderr.writeLine "  " & HydrationBundleOption & " must name the built bundle."
+      quit 2
+    result = readFile(given)
+    if result.len == 0: refuseEmpty(given)
+    return
   let built = repoRoot() / "client" / "hydrate" / "hydrate.js"
   if not fileExists(built):
     stderr.writeLine "hydration bundle not built: " & built
     stderr.writeLine "  This build declares -d:hydrationBundle=" & HydrationBundle &
                      ", so every debug page carries a <script> for it."
-    stderr.writeLine "  Build it first (cd client && just hydrate) or drop the define."
+    stderr.writeLine "  Build it first (cd client && just hydrate), name a built one with " &
+                     HydrationBundleOption & " <file>, or drop the define."
     quit 2
   requireFreshBundle(built,
                      [repoRoot() / "client" / "hydrate",
@@ -263,12 +327,55 @@ proc installHydrationBundle() =
                       repoRoot() / "src"],
                      "hydration bundle",
                      "Build it first (cd client && just hydrate) or drop the define.")
-  let dest = OutputDir / HydrationBundle.strip(chars = {'/'})
-  ensureDir(parentDir(dest))
-  copyFile(built, dest)
-  echo "  + hydration bundle: " & HydrationBundle & " (" &
-    $(getFileSize(built) div 1024) & " KB)"
+  result = readFile(built)
+  if result.len == 0: refuseEmpty(built)
 
+proc installHydrationBundle(bytes: string): string =
+  ## Write the bundle under its own hash and tell the pages that name, BEFORE the
+  ## first page is rendered. Returns the key written, `""` in a build without one.
+  ##
+  ## The fixed `/assets/hydrate.js` is not written: a page published earlier names
+  ## it, and replacing it would give that page a script it was not rendered with.
+  if bytes.len == 0: return ""
+  result = writeContentAddressed(bytes, "js")
+  useHydrationBundle("/" & result)
+  echo "  + hydration bundle: /" & result & " (" & $(bytes.len div 1024) & " KB)"
+
+const ReplayEngineOption = "--replay-engine"
+const EngineFiles = ["worker.js", "pkg/db_backend.js", "pkg/db_backend_bg.wasm"]
+  ## What `client/hydrate/engine-pin.txt` pins. The worker imports the other two
+  ## relative to itself, so they are published as one directory.
+
+proc installReplayEngine(): seq[string] =
+  ## `--replay-engine <dir>`: write the engine under a name taken from the hash of
+  ## its three files, and tell the pages that name, BEFORE the first page is
+  ## rendered. Returns the keys written; none without the option, and the pages
+  ## then name `ReplayEngineBase`, where a deployment puts an engine itself.
+  ##
+  ## That address holds one engine at a time, for every page ever published. Here a
+  ## new engine gets a new address, and an earlier page keeps the one it was
+  ## rendered with.
+  let args = commandLineParams()
+  let oi = args.find(ReplayEngineOption)
+  if oi < 0: return @[]
+  if oi + 1 >= args.len: quit(ReplayEngineOption & " needs a directory", 2)
+  let given = args[oi + 1]
+  var bytes: seq[string]
+  var named = ""
+  for f in EngineFiles:
+    if not fileExists(given / f):
+      quit("replay engine is incomplete: " & given / f & " is not there", 2)
+    bytes.add readFile(given / f)
+    if bytes[^1].len == 0: quit("replay engine is incomplete: " & given / f & " is empty", 2)
+    named.add f & " " & ($secureHash(bytes[^1])).toLowerAscii & "\n"
+  let dir = "_a/" & ($secureHash(named)).toLowerAscii[0 ..< 16]
+  for i, f in EngineFiles:
+    let key = dir & "/" & f
+    ensureDir(parentDir(OutputDir / key))
+    writeFile(OutputDir / key, bytes[i])
+    result.add key
+  useReplayEngine("/" & dir & "/")
+  echo "  + replay engine: /" & dir & "/"
 
 proc buildVersionIndexes(root: DataRoot, routes: seq[string]) =
   ## The ledger-version index (`contract/versionidx.nim`), one per chain whose registry
@@ -411,28 +518,22 @@ proc installSettingsBundle() =
   echo "  + settings bundle: " & SettingsBundle & " (" &
     $(getFileSize(built) div 1024) & " KB)"
 
-proc urlsetXml(routes: seq[string]): string =
-  result = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-  result.add "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
-  for route in routes:
-    result.add "  <url><loc>" & SiteDomain & route & "</loc></url>\n"
-  result.add "</urlset>\n"
-
 proc writeSitemapFiles(files: OrderedTable[string, seq[string]], only: HashSet[string]) =
   ## S1 (Rendering-And-Delivery §4.4): `sitemap.xml` is an INDEX of per-chain,
   ## per-epoch files, never one file — the single file had grown to 288,187 URLs,
   ## nearly six times the protocol's 50,000. A sealed epoch's file never changes, so
   ## a pack writes only the files it touched (`only`; empty = all) plus the index.
-  var index = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-  index.add "<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+  ##
+  ## The XML is written by `sitemap_xml`: every `<loc>` is XML-escaped, and a
+  ## route or file name outside the route alphabet raises, failing the export.
+  var names: seq[string]
   for file, routes in files:
     doAssert routes.len <= 50_000, file & " holds " & $routes.len & " URLs"
-    index.add "  <sitemap><loc>" & SiteDomain & "/" & file & "</loc></sitemap>\n"
+    names.add file
     if only.len == 0 or file in only:
       ensureDir(parentDir(OutputDir / file))
-      writeFile(OutputDir / file, urlsetXml(routes))
-  index.add "</sitemapindex>\n"
-  writeFile(OutputDir / "sitemap.xml", index)
+      writeFile(OutputDir / file, urlsetXml(SiteDomain, routes))
+  writeFile(OutputDir / "sitemap.xml", sitemapIndexXml(SiteDomain, names))
 
 proc generateSitemap(r: DataRoot) =
   writeSitemapFiles(sitemapFiles(r), initHashSet[string]())
@@ -489,6 +590,9 @@ proc exportSite() =
   # Fresh output tree.
   if dirExists(OutputDir): removeDir(OutputDir)
   ensureDir(OutputDir)
+
+  # Asked first, so a hydrating build without its bundle stops before the ingest.
+  let hydrationBytes = hydrationBundleBytes()
 
   # Step 1: ingest every captured live-chain snapshot. Two producers, one tree, one
   # contract — everything below (route enumeration, reader, the five §7.0 views, the
@@ -582,10 +686,33 @@ proc exportSite() =
     # brotli has no magic number, the manifest's `encoding`/`storedBytes`/
     # `storedHash` are what say so — which is exactly why those three fields
     # exist.
-    let ing = ingestSnapshot(IngestConfig(outDir: OutputDir,
-                                          snapshotDir: snapshotDir,
-                                          scope: isCuratedIfWhole,
-                                          containerEncoding: PublishedEncoding))
+    # THE DEBUG DIGEST TOOL, AS A PRODUCTION INGEST RUNS IT (SEC-962). The ingest shows a
+    # bundle the capture offers only when its debug digest, recomputed by the shared rule
+    # from the debug information the bundle carries, equals every recorded digest
+    # (`tools/chain/debug-digest.mjs`, which `ingest-range.mjs` passes the chain ingest).
+    # Without a digester every such bundle is withheld, so a class whose records state the
+    # pinned binding would be published at the bytecode level here while the chain ingest
+    # admits it. `node` is on the build's PATH (`packages.default`'s `nodejs`); a missing
+    # one makes the digester answer "not recomputed", which withholds, never admits.
+    # A CAPTURE WHOSE TRANSACTIONS OFFER CONFLICTING SOURCE BUNDLES is refused (this is a
+    # fixed capture build), and every conflict is printed here, one per line, before
+    # the refusal: its message is bounded so that it survives Nim's printer of an
+    # uncaught exception, and it points to these lines for the whole list.
+    let ing =
+      try:
+        ingestSnapshot(IngestConfig(outDir: OutputDir,
+                                    snapshotDir: snapshotDir,
+                                    scope: isCuratedIfWhole,
+                                    containerEncoding: PublishedEncoding,
+                                    # This export renders the chain's home and
+                                    # entry pages, so its root declares them.
+                                    renderLayer: entryPagesRender(),
+                                    debugDigest: nodeDebugDigester(
+                                      repoRoot() / "tools" / "chain" / "debug-digest.mjs")))
+      except BundleConflictError as e:
+        echo "  ! source bundle conflicts in " & snapshotDir & " (" & $e.conflicts.len & "):"
+        for c in e.conflicts: echo "    " & conflictLine(c)
+        raise
     # A chain with NO traces is reported as such rather than omitted. It is the
     # expected outcome on a chain whose transactions arrive further apart than
     # the replay window is wide, and a build log that quietly said nothing about
@@ -610,6 +737,9 @@ proc exportSite() =
       "), " & $ing.transactions & " transactions, " & traceNote &
       "; watched " & $ing.observedBlocks & " blocks / " &
       $ing.observedTransactions & " transactions" & scopeNote
+    # What the capture's artifact-resolution sidecar did not supply, one line each.
+    for n in ing.sidecarNotices:
+      echo "    sidecar: " & n
 
   # Step 1b: the SYNTHETIC demo tree — published again, and the reason is the front page.
   #
@@ -766,23 +896,25 @@ proc exportSite() =
   # rendered because every page's `<head>` names it.
   block:
     let cssBytes = siteCss()
-    let cssName = ($secureHash(cssBytes)).toLowerAscii[0 ..< 16] & ".css"
-    ensureDir(OutputDir / "_a")
-    writeFile(OutputDir / "_a" / cssName, cssBytes)
-    useExternalCss("/_a/" & cssName)
-    echo "  + stylesheet: /_a/" & cssName & " (" & $cssBytes.len &
+    let cssKey = writeContentAddressed(cssBytes, "css")
+    useExternalCss("/" & cssKey)
+    echo "  + stylesheet: /" & cssKey & " (" & $cssBytes.len &
       " bytes, once instead of per page)"
+  # The hydration bundle the same way, for the same reason and at the same moment.
+  discard installHydrationBundle(hydrationBytes)
+  discard installReplayEngine()
   var rendered = 0
   # SAME REASONING AS THE ENUMERATION ABOVE: over a production data plane this
   # loop is 288,000-odd renders and a write each, and its only output was the
   # total at the end. Every 5,000 — a fifth of the enumeration's cadence,
   # because a render is slower than a walk step and a line per 2,000 would be
   # noisier without being more informative.
+  var islandWriter = newIslandWriter(root)
   let renderStart = epochTime()
   for route in routes:
     let (status, body, _) = renderRoute(root, route)
     if status == 200:
-      writeCleanUrl(route, body)
+      islandWriter.writePage(route, body)
       inc rendered
     else:
       echo "  ! " & route & " (status " & $status & ")"
@@ -811,12 +943,16 @@ proc exportSite() =
   # body is two answers to one question, and only one of them would be tested.
   let (notFoundStatus, notFoundBody, _) = renderRoute(root, "/__not_found__")
   doAssert notFoundStatus == 404, "renderRoute stopped 404ing an unknown path"
-  writeFile(OutputDir / "404.html", notFoundBody)
+  # Through the same rewrite as every other page, and the same refusal.
+  let notFoundPage = neutralizeIslandToken(notFoundBody)
+  if pageTokenProblem(notFoundPage).len > 0:
+    stderr.writeLine "static-export: REFUSED page 404.html: " & pageTokenProblem(notFoundPage)
+    quit 3
+  writeFile(OutputDir / "404.html", notFoundPage)
   echo "  + 404.html (Page-Descriptions §14 'not on this chain')"
 
   # Step 3: assets + crawl files.
   copyStaticAssets()
-  installHydrationBundle()
   installSearchBundle()
   installSettingsBundle()
   # `sitemapRoutes`, not `routes`: every route is RENDERED, and a `noindex`
@@ -839,8 +975,25 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   ## (Publishing-And-Caching §2.5).
   let m = parseJson(readFile(manifestPath))
   let delta = RenderDelta(chain: m["chain"].getStr,
-    prevHead: m{"prevHead"}.getInt(-1), prevFinalized: m{"prevFinalized"}.getInt(-1))
-  OutputDir = outDir
+    prevHead: m{"prevHead"}.getInt(-1), prevFinalized: m{"prevFinalized"}.getInt(-1),
+    prevGeneration: m{"prevGeneration"}.getStr)          # "" for a chain's first pack
+  # Rendered into a SIBLING directory and moved into place only when the pack is
+  # complete, so a pack that stops (a refused page exits 3) leaves `outDir` exactly as
+  # it was: never a partial or a stale page beside the new ones. A partial directory
+  # from an earlier stopped run is removed first.
+  # `outDir` must be new or empty: the pack is the whole of it, so nothing stale from
+  # another run can sit beside it, and no data tree given as `--out` is ever removed.
+  if dirExists(outDir):
+    for _ in walkDir(outDir):
+      stderr.writeLine "static-export: REFUSED --out " & outDir &
+        ": it is not empty; a render pack is written to a new directory"
+      quit 2
+  # A pack's pages carry the same <script> as a release's, so the pack carries the file
+  # it names. Asked before anything is written: a pack without it is refused whole.
+  let hydrationBytes = hydrationBundleBytes()
+  let partial = outDir.normalizedPath & ".partial"
+  if dirExists(partial): removeDir(partial)
+  OutputDir = partial
   ensureDir(OutputDir)
   let root = newDataRoot(dataDir)
   # The same three caches the whole-site export turns on, for the same reason
@@ -850,80 +1003,54 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   enableSingletonJsonCache()
   enableBlockRefMemo()
   enableHeightIndexMemo()
-  let cssBytes = siteCss()
-  let cssName = ($secureHash(cssBytes)).toLowerAscii[0 ..< 16] & ".css"
-  ensureDir(OutputDir / "_a")
-  writeFile(OutputDir / "_a" / cssName, cssBytes)
-  useExternalCss("/_a/" & cssName)
-  var declared = @["_a/" & cssName, "sitemap.xml"]
+  let cssKey = writeContentAddressed(siteCss(), "css")
+  useExternalCss("/" & cssKey)
+  var declared = @[cssKey, "sitemap.xml"]
+  let bundleKey = installHydrationBundle(hydrationBytes)
+  if bundleKey.len > 0: declared.add bundleKey
+  declared.add installReplayEngine()
   var rendered = 0
   var pages: seq[string]       # every page this pack rendered: the publisher
                                # overwrites the ones the store already holds
-  let routes = routesAffectedBy(root, delta)
+  let routes =
+    try: routesAffectedBy(root, delta)
+    except DataPlaneError:
+      stderr.writeLine "static-export: REFUSED pack: " & getCurrentExceptionMsg().replace('\n', ' ')
+      quit 3
+  var islandWriter = newIslandWriter(root)
   for route in routes:
-    let (status, body, _) = renderRoute(root, route)
+    # A page whose data the tree does not hold (a block that lists a transaction with no
+    # facts, for one) is a refused pack, by name and route, exit 3 like the refusal
+    # above: never an unhandled exception. `outDir` stays as it was: the partial
+    # directory is the only thing written, and the next run with that `--out` removes it.
+    let (status, body, _) =
+      try: renderRoute(root, route)
+      except DataPlaneError:
+        stderr.writeLine "static-export: REFUSED pack: " & route & ": " &
+          getCurrentExceptionMsg().replace('\n', ' ')
+        quit 3
     if status != 200:
       echo "  ! " & route & " (status " & $status & ")"
       continue
-    writeCleanUrl(route, body)
+    islandWriter.writePage(route, body)
     pages.add (if route == "/": "index.html" else: route.strip(chars = {'/'}) & "/index.html")
     inc rendered
     let seg = route.strip(chars = {'/'}).split('/')[0]
     if seg != delta.chain:
       declared.add (if route == "/": "index.html" else: route.strip(chars = {'/'}) & "/index.html")
   # S2: the hashes this pack added, as a DELTA layer over the stored index
-  # (`--hash-meta`, the descriptor the store serves now). A release folds them.
+  # (`--hash-meta`, the descriptor the store serves now), which takes in this chain's smaller
+  # layers from the data tree (`addIndexLayer`).
   let params = commandLineParams()
   let mi = params.find("--hash-meta")
   if mi >= 0 and mi + 1 < params.len:
     var meta = parseJson(readFile(params[mi + 1]))
-    let prefixLen = meta["prefixLen"].getInt
-    let dir = "d-" & chainInfo(root, delta.chain).generation
     var entityRoutes: seq[string]
     for route in routes:
       if route.strip(chars = {'/'}).split('/').len == 3: entityRoutes.add route
     let entries = hashEntries(root, entityRoutes)
-    proc writeDelta(ver: string, es: seq[HashEntry]): JsonNode =
-      var byPrefix = initTable[string, seq[HashEntry]]()
-      for e in es:
-        byPrefix.mgetOrPut(hashPrefix(e.encoding, e.identifier, prefixLen), @[]).add e
-      var ps: seq[string]
-      for k in byPrefix.keys: ps.add k
-      ps.sort()
-      var shards = newJArray()
-      for p in ps:
-        let rel = "idx" / "hash" / ver / dir / p & ".bin"
-        ensureDir(parentDir(OutputDir / rel))
-        writeFile(OutputDir / rel, encodeHashShard(byPrefix[p], prefixLen))
-        declared.add rel
-        shards.add %p
-      %*{"dir": dir, "entryCount": es.len, "shards": shards}
-    proc appendDelta(node: JsonNode, d: JsonNode) =
-      var kept = newJArray()
-      if node{"deltas"} != nil:
-        for x in node["deltas"]:
-          if x{"dir"}.getStr != dir: kept.add x     # a re-run replaces its own delta
-      kept.add d
-      node["deltas"] = kept
-    var hexEntries: seq[HashEntry]
-    for e in entries:
-      if e.encoding == HashIndexLegacyEncoding: hexEntries.add e
-    let v1 = meta{"indexVersion"}.getStr(HashIndexVersion)
-    var v1Delta: JsonNode = nil
-    if hexEntries.len > 0:
-      v1Delta = writeDelta(v1, hexEntries)
-      appendDelta(meta, v1Delta)
-    if meta{"versions"} != nil:
-      for v in meta["versions"]:
-        let ver = v{"version"}.getStr
-        if ver == v1:
-          if v1Delta != nil: appendDelta(v, v1Delta)
-        elif entries.len > 0:
-          appendDelta(v, writeDelta(ver, entries))
-    ensureDir(OutputDir / "idx" / "hash")
-    writeFile(OutputDir / "idx" / "hash" / "meta.json", pretty(meta))
-    declared.add "idx/hash/meta.json"
-    echo "  + hash index delta " & dir & ": " & $entries.len & " entries"
+    declared.add addIndexLayer(OutputDir, dataDir, delta.chain, meta, entries)
+    echo "  + hash index: " & $entries.len & " entries, " & $meta{"deltas"}.getElems.len & " layer(s)"
   let files = sitemapFiles(root)
   var touched = sitemapFilesOf(root, routes)
   # Every pack writes the site part as well: it is tiny, every chain's pack can build it,
@@ -935,6 +1062,10 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   ensureDir(OutputDir / "_pack")
   writeFile(OutputDir / "_pack" / "declared-globals.txt", declared.join("\n") & "\n")
   writeFile(OutputDir / "_pack" / "pages.txt", pages.join("\n") & "\n")
+  # Complete: the pack becomes `outDir` (new or empty, checked above).
+  if dirExists(outDir): removeDir(outDir)
+  moveDir(partial, outDir)
+  OutputDir = outDir
   echo $(%*{"chain": delta.chain, "routes": routes.len, "rendered": rendered,
             "sitemapFiles": touched.len, "declaredGlobals": declared.len})
 

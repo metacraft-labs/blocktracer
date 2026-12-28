@@ -488,7 +488,7 @@
      "origin": "npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice",
      "shape": "snake_case",
      "artifactHash": "0x1a57ff2a8e653094229bd15c028683e08b2086dfeadecac4c6b950c383b3ae1d",
-     "debugDigest": "f87f9cc0f91809b2a0a607484a65ed5de9aa9ee44d83a1b510eb5a9013228e2a",
+     "debugDigest": "9c4f1c54b0c47d7223369d093bd8971107a4947d9e7f0c5b2cb262426eb6ab35",
      "sourceFiles": 32,
      "corroboration": "single-distributor",
      "agreeingDistributors": [
@@ -625,7 +625,13 @@
       }
      ],
      "reason": "class 0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4 is proved by npm:@aztec/protocol-contracts@5.3.0-nightly.20260819 FeeJuice: computeArtifactHash = 0x1a57ff2a8e653094229bd15c028683e08b2086dfeadecac4c6b950c383b3ae1d equals the class's, public_dispatch is byte-equal to the class's packedBytecode (1947 bytes), and recomputing the class id from them returns 0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4. artifactHash does NOT commit to debug_symbols or file_map, and those are attested by 1 distributor(s) (npm) at digest f87f9cc0f91809b2",
-     "rejected": []
+     "rejected": [],
+     "binding": "pinned-package",
+     "pin": {
+      "name": "@aztec/protocol-contracts",
+      "version": "5.3.0-nightly.20260819",
+      "integrity": "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg=="
+     }
     },
     {
      "address": "0x2fcd3dd598380bd949f7d6cb9d57e0251e512bde7d05c36f7257bf8db6c3041f",

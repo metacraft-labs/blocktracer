@@ -1,0 +1,9 @@
+{
+ "chain": "gate-fixture",
+ "executions": [
+  {
+   "executionInputId": "sha1:e10ba66c48677f4e43be945287974297035faf59",
+   "selector": "tx"
+  }
+ ]
+}

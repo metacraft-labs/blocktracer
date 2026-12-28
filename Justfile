@@ -143,10 +143,19 @@ test: recordings-test prepare-recordings
     # it runs only here. `ci/test/ci-coverage.sh` step 1c fails by name on one
     # that is missing there; four were, and three of them went red unseen.
     {{rq}} nim c -r --hints:off tests/tcontract.nim
+    # BLAKE3 against the official vectors, natively and as JavaScript.
+    {{rq}} nim c -r --hints:off tests/tblake3.nim
+    {{rq}} nim js -r --hints:off tests/tblake3.nim
+    # The inline JSON island writer, as a property over random hostile values.
+    {{rq}} nim c -r --hints:off tests/tislandescape.nim
     {{rq}} nim c -r --hints:off tests/tpublish.nim
     just test-publish-sigterm
     {{rq}} nim c -r --hints:off tests/tclientsdk.nim
     {{rq}} nim c -r --hints:off tests/tchainsnapshot.nim
+    # The mutations that must turn tchainsnapshot's executed-class suite red
+    # (Source-Resolution §4.4): the binding rule, its display gate in the ingest, the
+    # client and the validator.
+    {{rq}} tools/chain/executed-class-gate-mutation-test.sh
     {{rq}} nim c -r --hints:off tests/tidentifierencoding.nim
     {{rq}} nim c -r --hints:off tests/tchainprofile.nim
     # Epoch shards carried forward by path, and the SDK reading through the listing
@@ -559,6 +568,59 @@ check-chain-compat *ARGS:
 check-chain-compat-selftest:
     node tools/chain/check-chain-compat-selftest.mjs
 
+# ── The publish-safety selftests, outside `chain-selftest` ─────────────────
+#
+# Re-deriving a class from its pinned release (the shared digest rule against the
+# runtime's vector, the integrity check, the tar reader; its arm over the real
+# release runs when BT_PROTOCOL_CONTRACTS_53_TGZ names the tarball), the sidecar
+# runtime trust table, the follower re-running a raced publish, and the check of
+# the trees a new client will serve (check-served-trees.mjs builds its helper and
+# its fixture writer against $CT_TRACE_FORMAT_NIM_SRC, so it needs the dev shell).
+# Every workflow and script running `blocktracer-publish` runs the in-repo build with no
+# flag that relaxes the scan (offline, node only).
+# They are kept out of `chain-selftest` because that recipe's membership and
+# counts are mirrored in the CI workflow. CI runs this recipe as its own step in
+# the `contract` job instead.
+# `prepare-recordings` first, as its sibling recipes that read the generated recordings do:
+# synthetic-sidecar-production-selftest ingests client/fixtures/chain/aztec, whose
+# containers are generated, so a clean checkout needs them made before this runs.
+publish-safety-selftest: prepare-recordings
+    node tools/chain/release-rederive-selftest.mjs
+    node tools/chain/frozen-bundles-selftest.mjs
+    node tools/chain/follow-to-tip-raced-selftest.mjs
+    node tools/chain/check-served-trees-selftest.mjs
+    node tools/chain/served-trees-excuse-selftest.mjs
+    node tools/chain/scratch-attestation-guard-selftest.mjs
+    node tools/chain/publish-invocations-selftest.mjs
+    python3 -I tools/chain/registry-tree-gate-selftest.py
+    node tools/chain/chain-data-host-selftest.mjs
+    node tools/chain/synthetic-sidecar-production-selftest.mjs
+    node tools/chain/bind-pinned-records-selftest.mjs
+    node tools/chain/transcript-endpoint-selftest.mjs
+
+# Re-resolve the committed Aztec captures' contract classes against the node's own
+# committed answers (fixtures/chain-inputs/aztec/<rollup>/), served on loopback inside a
+# network namespace with no route out, by the pinned capture runtime (`.#chain-runtime`)
+# with the pinned release set it is packaged with. `just resolve-from-transcripts
+# --json` reports; add `--write` to write the captures' `artifact-resolution.json` sidecars.
+resolve-from-transcripts *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runtime="$(nix build --no-link --print-out-paths .#chain-runtime)"
+    AZTEC_PINNED_RELEASE_FETCHES="$(nix eval --raw .#chain-runtime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES)"
+    export AZTEC_PINNED_RELEASE_FETCHES
+    tools/chain/resolve-from-transcripts.sh "$runtime" {{ARGS}}
+
+# The publisher's container scan over a whole built site: every container, trace
+# directory and facts object of TREE, with an empty store, as a whole-site deploy serves it.
+# `packages.default` runs the same scan over its own output. `just scan-site result`.
+scan-site tree="result":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+    nim c --hints:off --warnings:off -d:release --nimcache:"$w/nimcache" -o:"$w/scan-site" src/blocktracer_scan_site.nim
+    "$w/scan-site" --tree "{{tree}}"
+
 # The replay-node declaration (Chain-Data-Ingestion §4.9): offline. Also a row of
 # `chain-selftest`; this recipe runs it alone.
 node-trust-selftest:
@@ -633,8 +695,9 @@ chain-selftest:
     node tools/chain/starknet-producer-selftest.mjs
     # Offline and toolchain-free: the Solana producer's facts (fee / compute-unit /
     # cost-unit vector, fee-payer sender, ComputeBudget-skipping target), the committed
-    # window's content-addressed inputs refusing a tampered object, and the prestate
-    # token still outside §1.4's set. Traced rows need the recorder and are exercised
+    # window's content-addressed inputs refusing a tampered object, the prestate token
+    # in §1.4's set, and the prestate-unavailable rows being exactly the transactions
+    # the capture lacked accounts for. Traced rows need the recorder and are exercised
     # by `nix build .#sol-capture-tree`.
     node tools/chain/solana-producer-selftest.mjs
     # Chain-Delivery DEL-7's two verification entries. Offline; both read the tree and
@@ -679,6 +742,22 @@ chain-selftest:
     # every row derived from a non-node body, the audit refuses a tree that publishes
     # one — and the history backfill's named rows, seal and refusals.
     node tools/chain/site-publish-selftest.mjs
+    # Offline: the daily FULL store-body re-verify (Chain-Data-Ingestion §6.2 ③b) — every
+    # store body re-read with no earlier run excusing a row, a result record written atomically
+    # on every outcome, and the read-back the site tick stops on (a refusal, a failed or missed
+    # run, a missing or unparseable record, a run that covered other sets or nothing, a
+    # group/other-writable or symlinked record path). Every source mutant must redden it.
+    node tools/chain/reverify-selftest.mjs
+    # Offline, stand-in converter and member check: the one-time remake of a chain's sealed
+    # re-decided sets (§6.2 ⑥) — which of two answers is kept (the later seal, unless only an
+    # earlier one is a matching trace), each container converted and checked or its row left
+    # out to be recorded again, stop and continue, and where the new sets may be written.
+    node tools/chain/remake-redecided-sets-selftest.mjs
+    # Offline, a server on the loopback: a search that misses a newly published transaction is noticed.
+    node tools/chain/search-served-selftest.mjs
+    # Offline, no node and no runtime: ingest-range's re-decide leaves a row whose container
+    # could not be converted exactly as it was, needs no publisher, and compacts by default (§6.2 ⑥).
+    node tools/chain/redecide-conversion-selftest.mjs
     # Offline: the follower re-checks its block record at finality and replaces a block a
     # reorg replaced, with its rows re-decided (lib/finality.mjs), and bounds each tick so a
     # burst cannot hold off the next poll (lib/follower-tick.mjs).
@@ -688,7 +767,7 @@ chain-selftest:
     # its control — an undeclared id refused, a planted protocol-constant block time on
     # the rollup caught.
     node tools/chain/eth-producer-facts-selftest.mjs
-    # Offline: a replay refuses unless its node is declared operator-run or trusted,
+    # Offline: a replay refuses unless its node is declared operator-run, trusted or trusted-public,
     # end to end through every producer that replays, each refusal beside its control.
     node tools/chain/node-trust-selftest.mjs
     # Offline, two local nodes and a stub runtime: the body proxy's interim
@@ -1231,7 +1310,7 @@ chain-range from to *ARGS:
 #
 # THE NODE MUST BE DECLARED (Chain-Data-Ingestion §4.9): a replay reads state from
 # `--url` and checks it against nothing else, so pass `--trusted-node <that url>
-# --node-trust operator-run|trusted` in ARGS, or the replay session refuses.
+# --node-trust operator-run|trusted|trusted-public` in ARGS, or the replay session refuses.
 #
 #     just chain-replay-range 45000 45199 \
 #       ../aztec-avm-runtime /path/to/node /path/to/avm.wasm /path/to/aztec_ct_writer.wasm \
@@ -1266,6 +1345,14 @@ chain-replay-range from to runtime node avm ctwriter *ARGS:
 #     just body-proxy-selftest "$(nix build .#chain-runtime-historical --no-link --print-out-paths)"
 body-proxy-selftest runtime:
     node tools/chain/body-proxy-selftest.mjs --runtime {{runtime}}
+
+# A cross-check whose second node has pruned the block (Chain-Data-Ingestion §4.9 limit 4):
+# real mainnet witnesses proven against the real header with the runtime's own hashers, lies
+# and real differences stop, an unprovable answer defers only its replay. Needs the v6 runtime:
+#
+#     just pruned-second-node-selftest "$(nix build .#chain-runtime --no-link --print-out-paths)"
+pruned-second-node-selftest runtime:
+    node tools/chain/pruned-second-node-selftest.mjs --runtime {{runtime}}
 
 # The publish gate against the REAL verifier (`txResultFromBody` in the runtime). Not in
 # `chain-selftest` for the reason above: it needs the runtime's `replay/node_modules`.
@@ -2189,18 +2276,25 @@ aptos-yield-windows *ARGS:
 # Publish a generated tree into a local object-store directory (M8 delta publisher).
 # Idempotent + resumable: re-run to upload only new objects and flip current.json.
 # SIGTERM releases the publisher's held lease (Publishing-And-Caching §2.5),
-# against a stand-in `aws` that blocks mid-publish, with SIGKILL as the negative
-# control. Builds the CLI and a demo tree into a temp dir.
+# against a stand-in `aws` that names the moment the lease is held and blocks
+# after it, with SIGKILL as the negative control. `--mutants` also builds two
+# publisher variants and checks that each check bites on its own line (no
+# SIGTERM handler; a store that never grants the lease; a lease put without
+# `--if-none-match`). Builds the CLI and a demo tree into a temp dir.
 test-publish-sigterm:
     #!/usr/bin/env bash
     set -euo pipefail
     w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
     nim c --hints:off --warnings:off -o:"$w/blocktracer-publish" src/blocktracer_publish.nim
     nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
-    tests/publish-sigterm-selftest.sh "$w/blocktracer-publish" "$w/tree"
+    tests/publish-sigterm-selftest.sh --mutants "$w/blocktracer-publish" "$w/tree"
 
+# Behind the container scan of the tree over the store (`tools/chain/scanned-publish.mjs`):
+# the publisher switches no chain without that scan's passing verdict.
 publish tree="demo-site" dest="published":
-    nim c -r --hints:off src/blocktracer_publish.nim --tree {{tree}} --backend local --dest {{dest}}
+    nim c --hints:off -o:blocktracer-publish src/blocktracer_publish.nim
+    node tools/chain/scanned-publish.mjs --publish-bin ./blocktracer-publish -- \
+      --tree {{tree}} --backend local --dest {{dest}}
 
 # ── does the Ethereum range capture reach an object store, and do the four ──
 #    properties a deployed follower rests on hold for it?

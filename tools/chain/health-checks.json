@@ -694,6 +694,12 @@
       "justification": "Three different observations that make one statement — the run stopped, the chain did not — so they are three conditions and one reason, and all three carry this outcome."
     },
     {
+      "outcome": "trace-pending",
+      "refusalReason": "trace-pending",
+      "statedBy": "tools/chain/site-publish.mjs delta (trace-not-in-the-archive-yet)",
+      "justification": "The replay is finished and its trace recorded, and the trace file has not reached the archive. The site publish writes both values together, in the snapshot it builds for one publish, and refuses an input that carries either."
+    },
+    {
       "outcome": "not-attempted",
       "refusalReason": "body-source-unreachable",
       "statedBy": "tools/chain/lib/refusal.mjs refuseBodySourceUnreachable",

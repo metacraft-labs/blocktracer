@@ -1,0 +1,8 @@
+{
+ "chain": "gate-fixture",
+ "trace": {
+  "availability": "ready",
+  "selector": "tx"
+ },
+ "tx": "0x0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+}

@@ -35,7 +35,7 @@
 ## What is NOT tested here is the DOM and the fetching, which is the other side of
 ## the module's stated split and needs a browser.
 
-import std/[unittest, strutils]
+import std/[unittest, strutils, sequtils]
 
 import ../searchboot/searchboot
 import blocktracer_client_paths
@@ -423,6 +423,31 @@ suite "the index path still works, and is unchanged by the encoding":
     # the identifier-encoding boundary's consumer population for no reason.
     ck hitsFor(shard, "hex", "accede" & "ab".repeat(29)).len == 1
 
+  test "a hash that ends in the digit 0 is found by its full text and by its start, with its own route":
+    # One hash in 16 ends in 0. The first is a published block; the second, which does not, is the control.
+    for hash in ["0x03009e12f593caf4384f908c7e1ac2386bdf7ee7194b9952230cc34d344e67f0",
+                 "0x24ede4309ba47b36387214fb90af1269be99e4408469e1a9c8b32b19f86da1d1",
+                 "0x" & "ab".repeat(29) & "000000"]:
+      let alone = encodeHashShard(@[HashEntry(encoding: "hex", identifier: hash,
+                                              chain: "aztec", kind: hkBlock)], 2)
+      for query in [hash[2 .. ^1], hash[2 .. 20]]:
+        let hits = hitsFor(alone, "hex", query)
+        ck hits.len == 1
+        if hits.len == 1:
+          ck hits[0].identifier == hash
+          ck hits[0].route == "/aztec/block/" & hash & "/"
+  test "beside a 32-byte hash every chain's identifier keeps its own length, trailing zeros included":
+    for (chain, identifier) in {
+        "ethereum": "0x" & "ac".repeat(20), "demo": "0x" & "ac".repeat(18) & "0000",
+        "flow": "0x" & "ac".repeat(8), "flow-testnet": "0x" & "ac".repeat(7) & "a0",
+        "aptos": "0x1", "aptos-testnet": "0x" & "ac".repeat(31) & "a0",
+        "starknet": "0x" & "ac".repeat(31) & "a", "starknet-sepolia": "0x" & "ac".repeat(31)}:
+      let mixed = encodeHashShard(@[
+        HashEntry(encoding: "hex", identifier: identifier, chain: chain, kind: hkAddress),
+        HashEntry(encoding: "hex", identifier: "0x" & "ac".repeat(32), chain: chain, kind: hkTx)], 2)
+      let found = hitsFor(mixed, "hex", identifier[2 .. ^1]).filterIt(it.kind == hkAddress)
+      ck found.len == 1 and found[0].identifier == identifier
+
   test "a probe below the shard depth is not looked in, and says so":
     # §5.0a's fourth outcome, now per probe. A query that is too short in EVERY
     # reading is "nothing was checked"; one that is answerable in any reading is
@@ -803,5 +828,5 @@ suite "an Aptos ledger version resolves to its transaction; a Sui digest still r
     ck not isHashLike(shapesOf("7881330395"))
 
 echo "assertion count: ", asserted
-doAssert asserted == 304,
-  "assertion count is " & $asserted & ", expected 304 — a case was added or removed."
+doAssert asserted == 330,
+  "assertion count is " & $asserted & ", expected 330 — a case was added or removed."

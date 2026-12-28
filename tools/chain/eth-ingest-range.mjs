@@ -160,11 +160,18 @@
 //
 //   node tools/chain/eth-ingest-range.mjs --snapshot <capture tree> \
 //     [--state .eth-chain-state] [--chain ethereum-mainnet] \
-//     [--ingest-bin blocktracer-chain-ingest] [--publish-bin blocktracer-publish] \
-//     [--backend local|s3] [--dest DIR | --bucket B --endpoint U --prefix P] \
+//     [--ingest-bin blocktracer-chain-ingest] [--publish-bin BIN (default: the in-repo build)] \
+//     [--backend local|s3] [--dest DIR | --bucket B --endpoint U --prefix P \
+//      --live-copy DIR] \
 //     [--expect-from N --expect-to M] [--generation G] [--pad 9] \
 //     [--no-publish] [--no-merge] [--refile] [--json]
 //
+//   --live-copy   a staged copy of the bucket's data plane
+//                 (tools/chain/stage-live-data-plane.sh). The publish runs behind a
+//                 container scan of the tree it publishes over what the origin serves
+//                 (tools/chain/scanned-publish.mjs, SEC-962): a local store is its own
+//                 live copy, and an s3 publish without this flag is REFUSED before the
+//                 store is touched, never published unscanned.
 //   --no-merge    ingest ONLY this range's snapshot, not the union — THE REPRODUCTION of
 //                 the defect above, kept reachable on purpose. With `--generation 1` it
 //                 reproduces the exact key-existence collision and the POINTER failure
@@ -192,6 +199,8 @@ import { spawnSync } from 'node:child_process';
 
 import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
+import { scannedPublishArgv } from './scanned-publish.mjs';
+import { binDigestFields, defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
 
 const HERE = 'tools/chain/eth-ingest-range.mjs';
 
@@ -272,12 +281,13 @@ export function main() {
   const chain = arg('chain', DEFAULT_CHAIN);
   const pad = intArg('pad', 9);
   const ingestBin = arg('ingest-bin', 'blocktracer-chain-ingest');
-  const publishBin = arg('publish-bin', 'blocktracer-publish');
+  const publishBin = arg('publish-bin', defaultPublishBin());
   const backend = arg('backend', 'local');
   const dest = arg('dest', join(stateDir, 'store'));
   const bucket = arg('bucket', '');
   const endpoint = arg('endpoint', '');
   const prefix = arg('prefix', '');
+  const liveCopy = arg('live-copy', '');
   // "" => derived from what the generation CONTAINS. See `generationFor`.
   const generation = arg('generation', '');
   const expectFrom = intArg('expect-from', undefined);
@@ -304,6 +314,11 @@ export function main() {
       + `from=${expectFrom} to=${expectTo}). Half a stated range is a range whose other `
       + `end this tool would have to invent, which is the opposite of checking a claim.`);
   }
+
+  // THE PUBLISHER, after the arguments are checked and before anything runs: a missing or
+  // non-executable publisher is refused now (lib/publish-bin.mjs).
+  const noPublisher = publishBinRefusal(publishBin, { publishes: !noPublish });
+  if (noPublisher) throw refuse(ConfigRefusal, noPublisher);
 
   const say = (m) => { if (!jsonOnly) console.error(`eth-ingest-range: ${m}`); };
   const padN = (n) => String(n).padStart(pad, '0');
@@ -388,9 +403,6 @@ export function main() {
       const r = spawnSync('git', a, { cwd: process.cwd(), encoding: 'utf8' });
       return r.status === 0 ? r.stdout.trim() : '';
     };
-    const digest = (p) => {
-      try { return sha(readFileSync(p)).slice(0, 16); } catch { return ''; }
-    };
     const resolveBin = (b) => {
       if (b.includes('/')) return resolve(b);
       const r = spawnSync('command', ['-v', b], { shell: true, encoding: 'utf8' });
@@ -399,8 +411,10 @@ export function main() {
     return {
       commit: git(['rev-parse', 'HEAD']),
       dirty: git(['status', '--porcelain']).length > 0,
-      ingestBinDigest: digest(resolveBin(ingestBin)),
-      publishBinDigest: digest(resolveBin(publishBin)),
+      // A binary that cannot be read is recorded as absent (`null` and `…Missing: true`),
+      // never as the digest '' (lib/publish-bin.mjs `binDigestFields`).
+      ...binDigestFields('ingestBin', resolveBin(ingestBin)),
+      ...binDigestFields('publishBin', resolveBin(publishBin)),
       snapshotDigest: sha(readFileSync(snapshotPath)).slice(0, 16),
       recorderCommit: snap.provenance?.runtimeCommit ?? '',
     };
@@ -709,7 +723,12 @@ export function main() {
       if (endpoint) pubArgs.push('--endpoint', endpoint);
       if (prefix) pubArgs.push('--prefix', prefix);
     }
-    const pub = spawnSync(publishBin, pubArgs,
+    // THE PUBLISH RUNS BEHIND THE CONTAINER SCAN OF THIS TREE (SEC-962): the publisher
+    // switches no chain without a passing verdict bound to the generation, and
+    // scanned-publish.mjs produces exactly that verdict over this tree and the store's live
+    // copy, then passes it; a scan that does not pass publishes nothing.
+    const pub = spawnSync(process.execPath,
+      scannedPublishArgv({ publishBin, liveCopy, publishArgv: pubArgs }),
       { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     if (pub.error) {
       throw refuse(ConfigRefusal, `could not run '${publishBin}': ${pub.error.message}`);

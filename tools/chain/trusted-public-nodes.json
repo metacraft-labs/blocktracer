@@ -1,0 +1,35 @@
+{
+  "format": "blocktracer/trusted-public-nodes@1",
+  "_comment": [
+    "THE NARROW OVERRIDE (Chain-Data-Ingestion §4.9): a PUBLIC node may be a replay node only",
+    "through an entry here, added by a reviewed change that cites the operator's decision.",
+    "One entry for each chain at most. Each entry:",
+    "  chain       the chain slug, e.g. aztec-mainnet",
+    "  endpoint    ONE exact https URL (no wildcard); the replay --url must equal it",
+    "  decision    the operator decision: a fleet-ask id q-YYYYMMDDTHHMMSS-xxxxxx",
+    "  decidedOn   YYYY-MM-DD, the day the answer was given: the day in the id, or later",
+    "  expires     optional: YYYY-MM-DD, the last day; after it the refusal returns. An entry",
+    "              without it holds until a reviewed change removes the entry",
+    "  crossCheck  {\"required\": true} where an independent second node exists (mainnet), or",
+    "              {\"required\": false, \"reason\": \"…\"} stating why not (testnet: none found)"
+  ],
+  "entries": [
+    {
+      "chain": "aztec-mainnet",
+      "endpoint": "https://aztec.drpc.org",
+      "decision": "q-20261220T083345-fa1ce4",
+      "decidedOn": "2026-12-27",
+      "crossCheck": { "required": true }
+    },
+    {
+      "chain": "aztec-testnet",
+      "endpoint": "https://aztec-testnet.drpc.org",
+      "decision": "q-20261220T083345-fa1ce4",
+      "decidedOn": "2026-12-27",
+      "crossCheck": {
+        "required": false,
+        "reason": "no independent second aztec-testnet node was found (2026-12-20)"
+      }
+    }
+  ]
+}

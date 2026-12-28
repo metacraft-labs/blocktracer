@@ -57,6 +57,7 @@
 
 import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { ownTraceVersions } from "../lib/trace-versions.mjs";
 
 export function parseArgs(argv) {
   const o = { dir: "site", liveOrigin: "" };
@@ -95,11 +96,21 @@ export function run({ dir, liveOrigin }) {
     const ver = String(cur.traceSelectionVersion ?? "");
     if (!ver) { problems.push(`${chain}: current.json names no traceSelectionVersion`); continue; }
 
+    // A transaction whose state names a version of its own is read there, not in the layer.
+    let own;
+    try {
+      own = ownTraceVersions(chain, cur, (rel) => {
+        const at = roots.find((r) => existsSync(join(r, rel)));
+        return at === undefined ? null : readJson(join(at, rel));
+      });
+    } catch (e) { problems.push(e.message); continue; }
+
     let ready = 0, named = 0, divergent = 0;
-    const tsRoot = join(dir, "d", chain, "ts", ver);
-    for (const shard of dirs(tsRoot)) {
-      for (const name of files(join(tsRoot, shard))) {
+    for (const v of new Set([ver, ...own.values()])) {
+      const tsRoot = join(dir, "d", chain, "ts", v);
+      for (const shard of dirs(tsRoot)) for (const name of files(join(tsRoot, shard))) {
         if (!name.endsWith(".json")) continue;
+        if ((own.get(name.replace(/\.json$/, "")) ?? ver) !== v) continue;
         const o = readJson(join(tsRoot, shard, name));
         const trace = o?.trace ?? {};
         const tx = o?.tx ?? name.replace(/\.json$/, "");
@@ -137,11 +148,11 @@ export function run({ dir, liveOrigin }) {
     console.log(`  ${chain}: ${ready} ready, ${named} named by a page${divergent ? `, ${divergent} of them divergent` : ""}`);
   }
 
-  if (chains.length === 0) {
+  if (chains.length === 0 && problems.length === 0) {
     console.log("::error::no chain published a current.json; this check measured nothing.");
     return 1;
   }
-  if (readyTotal === 0) {
+  if (readyTotal === 0 && problems.length === 0) {
     console.log("::error::no transaction in any chain has a ready TraceSelection entry, so this check measured nothing. A tree that publishes recordings must have some.");
     return 1;
   }

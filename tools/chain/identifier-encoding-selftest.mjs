@@ -724,12 +724,23 @@ test('exactly the expected files know about each half of the seam');
   // Sui's base58 declaration into a test tree.
   // SEVEN AND NOT NINE under client/ (2026-12-03): the address and chain view models
   // now ask the Client SDK for the listed path instead of building it.
-  ck('seven under client/, and TEN under tools/ — this suite, the census check, '
-     + 'the hostile corpus that exempts the member, the Sui, Starknet, Solana and Aptos '
-     + 'producers that declare it, the Sui window union that compares it, and the Sui and '
-     + 'Starknet selftests',
-     sizeOf('declaration').client.length === 7
-     && sizeOf('declaration').tools.length === 10);
+  // ELEVEN AND NOT TEN under tools/ (2026-12-20): `check-served-trees-selftest.mjs`
+  // writes the registry row of its fixture trees, so it declares the member as a
+  // published registry does (hex for every kind); the check under test reads that row
+  // through the reader's own parser. A fixture writer, like the producers' selftests.
+  // TWELVE AND NOT ELEVEN under tools/ (2026-12-22): `hostile-corpus-precheck.mjs` lists
+  // the member among the snapshot paths an ingest rule reads, and refuses a hostile corpus
+  // in which it differs from the capture. It compares the member; it derives nothing.
+  // EIGHT AND NOT SEVEN under client/ (2026-12-22): `client/src/islands.nim` writes each
+  // entry page's #bt-data island from the entity's published /d objects, read at the paths
+  // the chain's declaration keys them under, as the reader reads them.
+  ck('eight under client/, and TWELVE under tools/ — this suite, the census check, '
+     + 'the hostile corpus that exempts the member and its pre-check that compares it, '
+     + 'the Sui, Starknet, Solana and Aptos '
+     + 'producers that declare it, the Sui window union that compares it, the Sui and '
+     + 'Starknet selftests, and the served-trees check\'s selftest',
+     sizeOf('declaration').client.length === 8
+     && sizeOf('declaration').tools.length === 12);
   ck('six files under src/ read the case rule', sizeOf('caseRule').src.length === 6);
   ck('three under client/ — the query canonicaliser, the route enumerator and the '
      + 'browser bundle — and one under tools/',
@@ -745,9 +756,11 @@ test('exactly the expected files know about each half of the seam');
   // writer out of `static_export.nim` into `hash_index.nim`, which the release and the
   // opening's one-chain rebuild both call; the release keeps keying its delta layer, and
   // `test_render_pack.nim` writes a stored index with a delta shard.
-  ck('five under client/ — the classifier, the browser bundle, the release, the index\'s '
-     + 'writer and the render-pack suite — and one under tools/',
-     sizeOf('indexKey').client.length === 5 && sizeOf('indexKey').tools.length === 1);
+  // FOUR AND NOT FIVE (2026-12-27): the release's file, `static_export.nim`, left. The layer
+  // that a publish adds is keyed in `hash_index.nim` (`addIndexLayer`) now.
+  ck('four under client/ — the classifier, the browser bundle, the index\'s writer and '
+     + 'the render-pack suite — and one under tools/',
+     sizeOf('indexKey').client.length === 4 && sizeOf('indexKey').tools.length === 1);
 }
 
 test('the §5 index key is ONE derivation, reached from both sides');

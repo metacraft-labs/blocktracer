@@ -163,8 +163,66 @@ export async function prepareContext(context, { theme }) {
 /** The fixed budget of page-time the clock is advanced by after load. */
 export const SETTLE_BUDGET_MS = 2000;
 
+/** How long reading the page's state may take when a load wait has already failed. It
+ *  bounds the DIAGNOSIS, never the wait: a page whose main thread does not answer is
+ *  reported as such. */
+export const DIAGNOSIS_BUDGET_MS = 3000;
+
+/** What a page that missed `domcontentloaded` was doing: `document.readyState`, its
+ *  navigation timing and every deferred script with its resource timing (or the fact
+ *  that it has none yet, i.e. it is still loading). One line, for a refusal. */
+export async function loadDiagnostics(page) {
+  const read = page.evaluate(() => {
+    const ms = (v) => (typeof v === "number" ? Math.round(v) : null);
+    const nav = performance.getEntriesByType("navigation")[0];
+    const resources = performance.getEntriesByType("resource");
+    const deferred = [...document.scripts]
+      .filter((s) => s.defer && s.src)
+      .map((s) => {
+        const entry = resources.find((r) => r.name === s.src);
+        return {
+          src: new URL(s.src).pathname,
+          timing: entry
+            ? { startTime: ms(entry.startTime), responseEnd: ms(entry.responseEnd), duration: ms(entry.duration),
+                transferSize: entry.transferSize ?? null }
+            : null,
+        };
+      });
+    return {
+      readyState: document.readyState,
+      navigation: nav
+        ? { responseEnd: ms(nav.responseEnd), domInteractive: ms(nav.domInteractive),
+            domContentLoadedEventStart: ms(nav.domContentLoadedEventStart), loadEventStart: ms(nav.loadEventStart) }
+        : null,
+      deferred,
+    };
+  });
+  const budget = new Promise((resolve) => setTimeout(() => resolve(null), DIAGNOSIS_BUDGET_MS));
+  let d = null;
+  try { d = await Promise.race([read, budget]); } catch { d = null; }
+  if (!d) return `page state unreadable within ${DIAGNOSIS_BUDGET_MS} ms (its main thread did not answer)`;
+  const nav = d.navigation ? Object.entries(d.navigation).map(([k, v]) => `${k}=${v}`).join(" ") : "none";
+  const scripts = d.deferred.length
+    ? d.deferred.map((x) => x.timing
+        ? `${x.src} (${Object.entries(x.timing).map(([k, v]) => `${k}=${v}`).join(" ")})`
+        : `${x.src} (no resource entry: still loading)`).join("; ")
+    : "none";
+  return `readyState=${d.readyState}; navigation timing: ${nav}; deferred scripts: ${scripts}`;
+}
+
 export async function settlePage(page, { timeoutMs = 15000 } = {}) {
-  await page.waitForLoadState("domcontentloaded", { timeout: timeoutMs });
+  // REFUSED, never retried, when the document does not reach domcontentloaded: the error
+  // says what the page was doing (its readyState, its navigation timing and each deferred
+  // script's resource timing), so a slow page says what took the time.
+  // The elapsed time is measured here, in Node, on the real clock: the page's own clock
+  // is frozen (prepareContext), and its Performance entries can be absent under it.
+  const started = Date.now();
+  try {
+    await page.waitForLoadState("domcontentloaded", { timeout: timeoutMs });
+  } catch (e) {
+    const first = String(e?.message ?? e).split("\n")[0];
+    throw new Error(`${first} (the page did not reach domcontentloaded after ${Date.now() - started} ms of real time; ${await loadDiagnostics(page)})`);
+  }
   await page.waitForLoadState("load", { timeout: timeoutMs }).catch(() => {});
 
   // Stable fonts: do not screenshot mid-swap. The site serves its brand faces

@@ -58,14 +58,14 @@
 import { readFile, writeFile, mkdir, rm, copyFile, mkdtemp } from 'node:fs/promises';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
-import { replayNodeProblems, nodeDeclarationFromArgv, ReplayNodeNotDeclared, replayNodeProvenance }
+import { declaredReplayNode, nodeDeclarationFromArgv }
   from './lib/node-trust.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
-import { replayTransaction } from './lib/replay.mjs';
+import { replayTransaction, metaDatV7Problem } from './lib/replay.mjs';
 import { readRuntimeCommit } from './lib/runtime-commit.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -158,6 +158,9 @@ const CAPTURE_FACTS = new Set([
   'capturedAt', 'capturedWindow', 'bodyRetained', 'effectVisible', 'firstInBlock',
   'cost', 'transactionFee', 'executions', 'blockNumber', 'txIndexInBlock',
   'revertCode', 'txHash', 'container',
+  // A re-record installs the container only, never the sources file, so the digest of the file
+  // in place is not this run's to restate (`containerSha256` is: it names the bytes installed).
+  'sourcesSha256',
 ]);
 export function refreshableKeys(row, decided) {
   return Object.keys(decided ?? {})
@@ -231,6 +234,9 @@ async function main() {
   const url = arg('url', snapshot?.provenance?.endpoint);
   if (!url) die('--url <rpc> is required (the snapshot declares no provenance.endpoint).');
 
+  // The meta.dat 7 converter: a re-recorded container is stated after it (see follow-chain.mjs).
+  const metaDatV7 = arg('meta-dat-v7', process.env.CT_META_DAT_V7 ?? '');
+  { const why = metaDatV7Problem(metaDatV7); if (why) die(why); }
   const compactThreshold = String(arg('compact-threshold', '0'));
   if (!/^[0-9]+$/.test(compactThreshold)) {
     die(`--compact-threshold must be a non-negative integer of raw bytes, got [${compactThreshold}]`);
@@ -244,11 +250,10 @@ async function main() {
   // THE URL IS THE DECLARED NODE OR NOTHING (Chain-Data-Ingestion §4.9). A re-record replays
   // against `url`, which may come from the snapshot's own provenance: a recorded endpoint is
   // history, not a declaration, so it is used only when it IS the node declared now.
-  {
-    // --dry-run is gated too: it replays against the same URL, it only does not install.
-    const problems = replayNodeProblems({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
-    if (problems.length) die(new ReplayNodeNotDeclared(problems).message);
-  }
+  // --dry-run is gated too: it replays against the same URL, it only does not install.
+  let REPLAY_NODE;
+  try { REPLAY_NODE = declaredReplayNode({ url, chain: snapshot?.provenance?.chain, ...nodeDeclarationFromArgv(process.argv.slice(2)) }); }
+  catch (e) { die(e.message); }
   await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 
   const subjects = subjectsOf(snapshot);
@@ -305,6 +310,12 @@ async function main() {
   let refused = 0;
 
   for (const row of subjects) {
+    // The declaration can end while this runs (§4.9). Nothing is installed yet, so nothing is.
+    const nodeRefused = REPLAY_NODE.refusedNow();
+    if (nodeRefused) {
+      await rm(stage, { recursive: true, force: true });
+      die(`${nodeRefused}; nothing was written`);
+    }
     const ctRel = row.container;
     const out = join(stage, `${row.txHash}.ct`);
     const before = readFileSync(join(dir, ctRel));
@@ -314,7 +325,7 @@ async function main() {
       ctPath: out, ctRelative: ctRel,
       sourcesPath: join(stage, `${row.txHash}.sources.json`),
       sourcesRelative: `sources/${row.txHash}.json`,
-      avm, ctWriter, compactThreshold, bodyStore,
+      avm, ctWriter, compactThreshold, bodyStore, metaDatV7,
     });
 
     const wrote = existsSync(out);
@@ -372,7 +383,7 @@ async function main() {
   // The node URL is never published: an `endpoint` the capture recorded is dropped here.
   delete snapshot.provenance.endpoint;
   // §4.9: the node THIS re-record's replays read state from, and why it is acceptable.
-  snapshot.provenance.replayNode = replayNodeProvenance({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
+  snapshot.provenance.replayNode = REPLAY_NODE.provenance;
 
   // ── THE RECORDER IDENTITY MOVES, OR THE NEW BYTES INHERIT THE OLD URL ─────
   //
@@ -414,8 +425,8 @@ async function main() {
   for (const r of results) {
     if (!r.ok) continue;            // `ok`, not `wrote` — see `results.push`
     r.row.recordedBy = runtimeCommit;
-    // PER ROW (§4.9): the node THIS re-record replayed it against, as {kind, label}.
-    r.row.replayNode = replayNodeProvenance({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) });
+    // PER ROW (§4.9): the node THIS re-record replayed it against, never its URL.
+    r.row.replayNode = REPLAY_NODE.provenance;
   }
 
   snapshot.provenance.rerecordings = snapshot.provenance.rerecordings ?? [];
@@ -435,7 +446,7 @@ async function main() {
         return acc;
       }, {})).sort(),
     ),
-    replayNode: replayNodeProvenance({ url, ...nodeDeclarationFromArgv(process.argv.slice(2)) }),
+    replayNode: REPLAY_NODE.provenance,
   });
   assertPublishableProvenance(snapshot, 'tools/chain/rerecord-snapshot.mjs'); // §4.9, the write-time gate
   await writeFile(snapPath, `${JSON.stringify(snapshot, null, indent)}\n`);

@@ -80,9 +80,9 @@ import ../blocktracer/contract/version
 
 export shardKeyFor, traceShards, ShardWidth
 export blockPath, txFactsPath, txStatePath, traceSelectionPath,
-       addressIndexPath, addressSegmentPath
+       addressIndexPath, addressSegmentPath, addressSegmentName
 export EpochBlocks, epochOf, heightShardPath, blockIndexShardPath, txStateShardPath,
-       txStateShardEpoch, txStateKey, genScopedSuffix, listedAddressIndexPath
+       txStateShardEpoch, txStateKey, nearestEpochs, genScopedSuffix, listedAddressIndexPath
 export ChainIdentifierEncoding, encodingFor, declaredOrLegacy,
        hexIdentifierEncoding, chainIdentifierEncoding,
        parseChainIdentifierEncoding, identifierEncodingNode,

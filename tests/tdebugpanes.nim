@@ -74,13 +74,14 @@ type Session = LiveSession
   ## `WorkerBackendService`, this passes a `MockBackendService`, and everything
   ## downstream is the same code.
 
-proc launched(mock: MockBackendService; sourceIsPublished: bool): Session =
+proc launched(mock: MockBackendService; sourceIsPublished: bool;
+              totalSteps = 1315): Session =
   ## A session opened through the SDK's own handshake, with the viewports a
   ## page would have measured for its panes. Here the suite IS the pane host:
   ## the browser reports what it measures (`hydrate.measureViewports`), this
   ## reports a fixed size, and the ViewModels ask for the windows those sizes
   ## call for either way.
-  result = openLiveSession(mock.toBackendService(), sourceIsPublished)
+  result = openLiveSession(mock.toBackendService(), sourceIsPublished, totalSteps)
   result.launchLive(localFolderTrace("trace"))
   doAssert result.ready, "the mock answers the handshake synchronously"
   result.calltrace.setViewport(Viewport(rows: 64, cols: 9))
@@ -528,6 +529,29 @@ suite "M8a — the debug panes render the Embed SDK's own ViewModels":
 
       s.close()
       dispose()
+
+  test "a stop asks for the flow window only where the page can draw it":
+    ## The answer holds every step of the call the debugger is in, so a page that
+    ## drops it, or a recording too long for it, must not ask: not at the
+    ## opening, and not at a stop. The locals are asked for either way, which is
+    ## what shows that the stop was seen.
+    for (published, steps, asks) in [(true, InlineValuesMaxSteps, true),
+                                     (true, InlineValuesMaxSteps + 1, false),
+                                     (false, 1315, false)]:
+      createRoot proc(dispose: proc()) =
+        let mock = newMockBackendService(autoRespond = true)
+        let s = launched(mock, published, steps)
+        s.store.updateDebuggerPosition(175'u64, file = "src/shield.nr", line = 6)
+        s.store.updateDebuggerPosition(176'u64, file = "src/shield.nr", line = 7)
+        var flows, locals = 0
+        for received in mock.receivedCommands:
+          if received.command == "ct/load-flow": inc flows
+          if received.command == "ct/load-locals": inc locals
+        checkpoint($published & " " & $steps & ": " & $flows & " flow requests")
+        check (flows > 0) == asks
+        check locals >= 2
+        s.close()
+        dispose()
 
   test "a recording that DID publish source says nothing about origin":
     ## The other direction, so the check above cannot be satisfied by a pane
@@ -1560,7 +1584,8 @@ proc openScripted(script: WorkerScript): ScriptedOpening =
     o.answer(messageJson))
   o.backend.onControl(proc(message: JsonNode) = o.watch.noteControl(message))
   o.service = o.backend.toBackendService()
-  o.session = openLiveSession(o.service, sourceIsPublished = false)
+  o.session = openLiveSession(o.service, sourceIsPublished = false,
+                              totalSteps = 1315)
   # The worker's bootstrap, in the order the real one posts it.
   o.feed $(%*{"type": "wasm-loaded"})
   o.feed $(%*{"type": "trace-loaded", "files": [{"vfsPath": "trace/trace.ct"}]})

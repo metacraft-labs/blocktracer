@@ -33,8 +33,10 @@
 ## Manifest recommendation first, then the chain-wide pointer
 ## (Trace-Artifacts.md §4: `sourceBundles` "names the recommended
 ## interpretation per code hash — the interpretation the page should use").
-## This VM does not re-decide that order; `resolveSourceBundle` owns it, and a
-## second copy here would be a second thing to keep in sync.
+## This VM does not re-decide that order; `resolveDisplayedSourceBundle` owns it,
+## together with the source-display rule (where the rule judges a chain, the
+## class's pointer and its bundle decide, and a withheld class resolves to no
+## bundle), and a second copy here would be a second thing to keep in sync.
 
 import std/tables
 
@@ -50,6 +52,13 @@ type
 
     # -- State --
     chain*: Signal[string]
+    judged*: bool
+      ## Whether the source-display rule judges the subject's chain, so every bundle
+      ## is resolved through the class's pointer (`resolveDisplayedSourceBundle`).
+      ## Set by `setSubject`, from the session.
+    synthetic*: bool
+      ## Whether the subject's generation declares itself synthetic (the demo
+      ## fixture exemption's half).
     codeHashes*: Signal[seq[string]]
       ## The hashes this page needs source for — `codeHashes(facts)`, already
       ## deduplicated by the Client SDK.
@@ -76,19 +85,32 @@ type
       ## "someone published the wrong source" are different things to tell a
       ## user and only the second is a signal about the tree.
 
-proc setSubject*(vm: SourceBundleVM; chain: string; hashes: seq[string]) =
-  ## Point the VM at a new transaction's code hashes.
+proc setSubject*(vm: SourceBundleVM; s: ChainSession; hashes: seq[string]) =
+  ## Point the VM at a new transaction's code hashes, on the chain `s` is a
+  ## session of.
+  ##
+  ## Whether the source-display rule judges the chain, and whether its generation
+  ## declares itself synthetic, are read from the session
+  ## (`sourceDisplayJudges`, `syntheticGeneration`): the slug, the instruction set
+  ## the registry row declares and the recorder it pins all count, as they do for
+  ## every other reader. There is deliberately no form that takes a chain slug
+  ## alone, because a slug alone cannot see a chain judged by its instruction set
+  ## or its recorder.
   ##
   ## The cache survives a change of subject *within a chain* — that is the
   ## whole point of keying by code hash — and is dropped when the chain
   ## changes, because a code hash is only unique within one chain's namespace
   ## (`/src/{chain}/{codeHash}/`).
+  let judged = sourceDisplayJudges(s)
+  let synthetic = syntheticGeneration(s)
   # One update: the new subject is never shown with the previous chain's
   # cache or the previous transaction's hashes.
   batch proc() =
-    if vm.chain.val != chain:
+    if vm.chain.val != s.chain or vm.judged != judged or vm.synthetic != synthetic:
       vm.bundles.val = initTable[string, BundleResult]()
-      vm.chain.val = chain
+      vm.chain.val = s.chain
+    vm.judged = judged
+    vm.synthetic = synthetic
     vm.codeHashes.val = hashes
 
 proc loadFor*(vm: SourceBundleVM; hash: string;
@@ -100,8 +122,9 @@ proc loadFor*(vm: SourceBundleVM; hash: string;
   # One update: a fetch is never counted before its result is in the cache.
   # The body reads only signals, which are current inside a batch.
   batch proc() =
-    let reference = resolveSourceBundle(vm.store, vm.chain.val, manifest,
-                                        hasManifest, hash)
+    let reference = resolveDisplayedSourceBundle(vm.store, vm.chain.val, manifest,
+                                                 hasManifest, hash, vm.judged,
+                                                 vm.synthetic)
     let res =
       if reference.origin == bsNone:
         # `fetchSourceBundle` would return `boNotPublished` without a read,

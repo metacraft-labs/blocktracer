@@ -127,6 +127,8 @@ proc debugSessionFor*(r: DataRoot, info: ChainInfo, hash: string): DebugSessionV
   ## straddle a generation flip.
   let chain = info.slug
   let v = txView(r, info, hash)
+  # `traceView` has already put the bundles, the positions and the call frames
+  # through the source-display rule (`reader.gateTraceView`).
   let t = traceView(r, info, hash)
   result = demoSession(chain, v, info,
     containerPath = t.containerPath,
@@ -282,6 +284,9 @@ proc debugSessionFor*(r: DataRoot, info: ChainInfo, hash: string): DebugSessionV
   # boundary is between source and DISASSEMBLY, and it is stated the same way.
   if result.editor.coverageNote.len == 0:
     result.editor.coverageNote = disassemblyCoverageNote(result, t.positions)
+  # After the ladder too: it settles whether the pane is at source level.
+  result.editor.valuesNote = inlineValuesNote(
+    result.editor.availability == srcSourceLevel, result.controls.totalSteps)
   # THE CALL TRACE, AND IT IS NOT PART OF THAT CONTEST. The three calls above
   # compete for the CODE pane — a bundle beats positions beats a listing — and
   # this fills a different pane from a different object, so it runs outside the
@@ -664,7 +669,11 @@ proc renderBlock*(r: DataRoot, chain, hash: string): string =
 proc addressCode(r: DataRoot, info: ChainInfo, address: string,
                  rows: seq[TxRow]): seq[SourceBundleView] =
   for h in codeHashesAt(r, info, address, rows):
-    result.add sourceBundleAt(r, info.slug, h)
+    # THE CODE PAGE READS THE SAME DECISION THE SOURCE PANE DOES: `sourceBundleAt`
+    # resolves through `resolveDisplayedSourceBundle`, the class's pointer and the
+    # bundle it names.
+    let b = sourceBundleAt(r, info, h)
+    result.add b
 
 proc renderAddress*(r: DataRoot, info: ChainInfo, address, segmentId: string): string =
   ## §9. One block-range segment of an address's history, with Debug on every
@@ -979,6 +988,104 @@ type RenderDelta* = object
   chain*: string
   prevHead*: int
   prevFinalized*: int
+  prevGeneration*: string
+    ## The generation of that publication, "" when it is not known. Its height map says
+    ## which blocks were replaced since (`replacedBlocks`), and its state entries say which
+    ## trace records changed (`retracedTransactions`); without it, neither a block replaced
+    ## below the previous head nor a trace that arrived late is seen.
+
+proc previousRoot(info: ChainInfo, prevGeneration: string): GenerationRoot =
+  ## The root of the generation the last publish wrote.
+  let rootPath = generationRootPath(info.slug, prevGeneration)
+  let res = info.store.getJson(rootPath)
+  if not res.found or res.error.len > 0:
+    raise newException(DataPlaneError, "the previous generation's root cannot be read: " &
+      rootPath & ". Without it nobody knows what was replaced")
+  try: result = decodeGenerationRoot(res.node)
+  except ValueError as e:         # a decoder's refusal is one too
+    raise newException(DataPlaneError, "the previous generation's root does not read: " &
+      rootPath & ": " & e.msg)
+
+proc replacedBlocks(info: ChainInfo, prev: GenerationRoot):
+    seq[tuple[height: int, before, now: string]] =
+  ## The heights that name another block than they did in the previous generation. An
+  ## epoch's shard that both roots list is the same object, so only the others are read.
+  ## Heights above the new head are not compared, so a caller refuses a lower head.
+  ## A height replaced twice: the page of the first block goes on naming the second.
+  let before = prev.heightPaths
+  proc heights(paths, other: seq[string]): Table[string, string] =
+    for p in paths:
+      if p in other: continue
+      let shard = info.store.getJson(p)
+      if not shard.found or shard.error.len > 0 or shard.node{"heights"}.isNil or
+         shard.node{"heights"}.kind != JObject:
+        raise newException(DataPlaneError, "a height map cannot be read: " & p)
+      for h, hash in shard.node["heights"]:
+        if h.len notin 1 .. 18 or not h.allCharsInSet(Digits):
+          raise newException(DataPlaneError, "a height map names no height: " & p)
+        result[h] = hash.getStr
+  let now = heights(info.session.root.heightPaths, before)
+  for h, hash in heights(before, info.session.root.heightPaths):
+    if h in now and now[h] != hash: result.add (parseInt(h), hash, now[h])
+
+type TxChange = object
+  tx: string            ## its key form
+  before, now: JsonNode ## its state in each generation; nil where it has none
+
+proc changedTransactions(info: ChainInfo, prev: GenerationRoot): seq[TxChange] =
+  ## The transactions that are on the chain now and were not, or the other way round, or
+  ## are in another place. Their block can be the same one: a row can reach the follower's
+  ## snapshot after its block did. Only what says WHERE a transaction is is compared; a
+  ## state written before the member existed says nothing about it.
+  proc states(paths, other: seq[string]): Table[string, JsonNode] =
+    for p in paths:
+      if p in other or txStateShardEpoch(p) < 0: continue
+      let shard = info.store.getJson(p)
+      if not shard.found or shard.error.len > 0 or shard.node{"states"}.isNil or
+         shard.node{"states"}.kind != JObject:
+        raise newException(DataPlaneError, "a transaction-state shard cannot be read: " & p)
+      for tx, st in shard.node["states"]: result[tx] = st
+  let before = states(prev.txstatePaths, info.session.root.txstatePaths)
+  let now = states(info.session.root.txstatePaths, prev.txstatePaths)
+  for tx, st in now:
+    let was = before.getOrDefault(tx)
+    if was == nil or was{"canonical"} != st{"canonical"} or
+       (was{"inclusion"} != nil and was{"inclusion"} != st{"inclusion"}):
+      result.add TxChange(tx: tx, before: was, now: st)
+  for tx, st in before:
+    if tx notin now: result.add TxChange(tx: tx, before: st)
+
+proc retracedTransactions(info: ChainInfo, prev: GenerationRoot): Table[string, int] =
+  ## The transactions, by key form, whose trace record is another one than in the previous
+  ## generation, with the height of each: a late trace, a row decided again in the same place,
+  ## or one whose source decision changed. Such a record has a version of its own, which the
+  ## transaction's state entry names (`contract/trace_record`), so the entries alone say it.
+  proc entries(paths, other: seq[string]): Table[string, JsonNode] =
+    for p in paths:
+      if p in other: continue
+      let doc = info.store.getJson(p)
+      if not doc.found or doc.error.len > 0 or doc.node.kind != JObject:
+        raise newException(DataPlaneError, "a transaction state cannot be read: " & p)
+      if txStateShardEpoch(p) < 0:
+        result[p.rsplit('/', maxsplit = 1)[^1][0 ..< ^".json".len]] = doc.node
+      elif doc.node{"states"} != nil and doc.node{"states"}.kind == JObject:
+        for tx, st in doc.node["states"]: result[tx] = st
+  let before = entries(prev.txstatePaths, info.session.root.txstatePaths)
+  for tx, st in entries(info.session.root.txstatePaths, prev.txstatePaths):
+    if tx notin before: continue             # new since then: found by its place
+    if traceVersionOf(before[tx], prev.traceSelectionVersion) !=
+       traceVersionOf(st, info.traceSelectionVersion):
+      result[tx] = st{"inclusion"}{"height"}.getInt(-1)
+
+func segmentStart(id: string): int =
+  ## The first block of a segment id, `from-to`; -1 when it does not read as one.
+  let first = id.split('-')[0]
+  if first.len in 1 .. 18 and first.allCharsInSet(Digits): parseInt(first) else: -1
+
+func segmentEnd(id: string): int =
+  ## The last block of a segment id, `from-to`; -1 when it does not read as one.
+  let to = id.rsplit('-', maxsplit = 1)[^1]
+  if to.len in 1 .. 18 and to.allCharsInSet(Digits): parseInt(to) else: -1
 
 proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
   let chain = d.chain
@@ -1017,6 +1124,92 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
        (b.height > d.prevFinalized and b.height <= info.finalizedHeight):
       # New, the previous head (it gains a child), or newly finalized.
       touchBlock(b.height, b.hash)
+  if d.prevGeneration.len > 0 and info.headHeight < d.prevHead:
+    # The blocks above it would keep pages that call them canonical, and no later
+    # publish would compare them again. What is published stays until the tip is back.
+    raise newException(DataPlaneError, "the new head " & $info.headHeight &
+      " is below the published one, " & $d.prevHead)
+  # A block that took another's place, at any height: its pages, the block below it (its
+  # child is another one now), and the page of the block it replaced with that block's
+  # transactions, which say that it is no longer on the chain (§14).
+  var listedBefore: Table[string, string]     # an address index's path within its generation -> the path listed before
+  let compared = d.prevGeneration.len > 0 and d.prevGeneration != info.generation
+  if compared:
+    let prev = previousRoot(info, d.prevGeneration)
+    if prev.artifactSchemaVersion != info.session.root.artifactSchemaVersion:
+      # The address of every trace moved, and a debug page names it (Trace-Artifacts §2.1).
+      for route in staticRoutes(r):
+        if route.startsWith("/" & chain & "/"): add route
+    for p in prev.addrPaths: listedBefore[genScopedSuffix(p)] = p
+    var byHeight: Table[int, string]
+    for b in refs: byHeight[b.height] = b.hash
+    for x in replacedBlocks(info, prev):
+      touchBlock(x.height, x.now)
+      if x.height - 1 in byHeight: touchBlock(x.height - 1, byHeight[x.height - 1])
+      let oldPage = "/" & chain & "/block/" & identifierKeyForm(enc, KindBlock, x.before)
+      if not hasBlock(r, info, x.before):
+        raise newException(DataPlaneError, oldPage & ": the block was replaced, and its object is missing")
+      add oldPage
+      let gone = readBlockDetail(r, info, x.before).transactions
+      # A list page that held them changes also when the new block holds none.
+      if gone.len > 0 and gridTop(x.height, BlockPageSize) != headCell:
+        txCells.incl gridTop(x.height, BlockPageSize)
+      for tx in gone:
+        let t = identifierKeyForm(enc, KindTransaction, tx)
+        if not hasTx(r, info, tx):
+          raise newException(DataPlaneError, "/" & chain & "/tx/" & t &
+            ": its block was replaced, and its facts are missing")
+        add "/" & chain & "/tx/" & t
+        add "/" & chain & "/tx/" & t & "/debug"
+    # A transaction whose block stayed and whose own place changed: its pages, and the
+    # block and the list page it is in now, or was.
+    for c in changedTransactions(info, prev):
+      let where = (if c.now != nil: c.now{"inclusion"} else: c.before{"inclusion"})
+      let height = where{"height"}.getInt(-1)
+      if height > d.prevHead: continue    # a new block's: already there
+      if not hasTx(r, info, c.tx):
+        raise newException(DataPlaneError, "/" & chain & "/tx/" & c.tx &
+          ": its place in the chain changed, and its facts are missing")
+      add "/" & chain & "/tx/" & c.tx
+      add "/" & chain & "/tx/" & c.tx & "/debug"
+      if height in byHeight and byHeight[height] == where{"block"}.getStr:
+        touchBlock(height, byHeight[height])
+        if gridTop(height, BlockPageSize) != headCell: txCells.incl gridTop(height, BlockPageSize)
+    # A trace record that changed in place: the pages of its transaction, and the block and
+    # the list page that show whether it has a trace.
+    # And the pages of the addresses it touched, which list it with its trace and show the
+    # code it ran there: the address, its code, and the segment that holds the transaction.
+    for tx, at in retracedTransactions(info, prev):
+      let t = transaction(info.store, info.session, tx)
+      if t.outcome != roFound:
+        raise newException(DataPlaneError, "/" & chain & "/tx/" & tx & ": its trace record changed, and " &
+          "the transaction cannot be read: " & t.reason)
+      var height = (if at >= 0: at
+                    elif t.view.facts.order.kind == tokBlockIndex: t.view.facts.order.obHeight
+                    else: -1)
+      if height < 0:                      # neither says: the block that lists it does
+        for b in refs:
+          if readBlockDetail(r, info, b.hash).transactions.anyIt(identifierKeyForm(enc, KindTransaction, it) == tx):
+            height = b.height
+            break
+      if height notin byHeight:
+        raise newException(DataPlaneError, "/" & chain & "/tx/" & tx &
+          ": its trace record changed, and the block that holds it is not listed")
+      touchBlock(height, byHeight[height])
+      var touched: seq[string]
+      for x in t.view.facts.roles: touched.add x.address
+      for e in t.view.facts.codeEdges: touched.add e.address
+      touched.add t.view.facts.payloadTarget
+      for a in touched.deduplicate:
+        if a.len == 0: continue
+        let address = identifierKeyForm(enc, KindAddress, a)
+        let listed = addressSegmentPaths(r, info, address)
+        if not listed.found: continue
+        add addressUrl(chain, address)
+        add addressCodeUrl(chain, address)
+        for i in 1 ..< listed.paths.len:
+          let id = segmentIdOf(listed.paths[i])
+          if segmentStart(id) <= height and height <= segmentEnd(id): add addressSegmentUrl(chain, address, id)
   # The previous head's cell becomes a sealed page once the head leaves it, even
   # if no block in it changed.
   let prevCell = gridTop(d.prevHead, BlockPageSize)
@@ -1030,8 +1223,16 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
   for c in cells: add blocksFromUrl(chain, c)
   for c in txCells: add txsFromUrl(chain, c)
   # Addresses this generation wrote an index for (a carried-forward index sits
-  # under an earlier generation): the address, its code, and the segment that
-  # stopped being the newest.
+  # under an earlier generation): the address, its code, and every segment but the newest
+  # that may have no page of its own yet. Those are the ones at or above the previous
+  # head (it can have been replaced by a block that adds one), and the one before them,
+  # whose page was the address itself. Against the previous generation: every segment that
+  # is another object now, that was the newest one, or whose older neighbour is another
+  # range, at any height; and all of them when the history became complete, or stopped being
+  # it. NOT SEEN HERE: an address whose index did not change (its block was replaced by one
+  # with the same transaction), and the lowest recorded block, which every page of an address
+  # names and a backfill moves.
+  let windowStart = if refs.len > 0: refs[^1].height else: 0
   for rel in info.session.root.addrPaths:
     if ("/g/" & info.generation & "/addr/") notin rel: continue
     let res = info.store.getJson(rel)
@@ -1042,8 +1243,39 @@ proc routesAffectedBy*(r: DataRoot, d: RenderDelta): seq[string] =
     add addressUrl(chain, address)
     add addressCodeUrl(chain, address)
     let listed = addressSegmentPaths(r, info, address)
-    if listed.paths.len > 1:
-      add addressSegmentUrl(chain, address, segmentIdOf(listed.paths[1]))
+    for i in 1 ..< listed.paths.len:
+      let id = segmentIdOf(listed.paths[i])
+      add addressSegmentUrl(chain, address, id)
+      if segmentEnd(id) in 0 ..< d.prevHead: break
+    # The chain's history below the window can arrive, or change its range, after the
+    # address is known: its page, and the page that links to it.
+    if listed.paths.len > 1 and segmentEnd(segmentIdOf(listed.paths[^1])) in 0 ..< windowStart:
+      for i in max(1, listed.paths.len - 2) ..< listed.paths.len:
+        add addressSegmentUrl(chain, address, segmentIdOf(listed.paths[i]))
+    if compared:
+      var before: seq[string]
+      if genScopedSuffix(rel) in listedBefore:
+        let old = listedBefore[genScopedSuffix(rel)]
+        let was = info.store.getJson(old)
+        if not was.found or was.error.len > 0 or was.node.isNil or was.node.kind != JObject:
+          raise newException(DataPlaneError, "the previous generation's history of " & address &
+            " cannot be read: " & old & ". Without it nobody knows which of its pages changed")
+        if was.node{"segments"} != nil and was.node["segments"].kind == JArray:
+          for s in was.node["segments"]: before.add s.getStr
+      var place: Table[string, int]
+      for i, p in before: place[p] = i
+      proc older(paths: seq[string], i: int): string =
+        if i < paths.high: segmentIdOf(paths[i + 1]) else: ""
+      # Every page of the address says whether its history is complete, and the oldest
+      # segment's object says that (`addressView`).
+      proc complete(paths: seq[string]): bool =
+        paths.len > 0 and readAddressSegment(info, paths[^1]).complete
+      let all = listed.paths.len > 1 and before.len > 0 and before[^1] != listed.paths[^1] and
+                complete(before) != complete(listed.paths)
+      for i in 1 ..< listed.paths.len:
+        let j = place.getOrDefault(listed.paths[i], 0)
+        if all or j < 1 or older(before, j) != older(listed.paths, i):
+          add addressSegmentUrl(chain, address, segmentIdOf(listed.paths[i]))
   result = acc
 
 proc sitemapRoutes*(r: DataRoot): seq[string] =

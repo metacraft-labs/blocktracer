@@ -25,6 +25,7 @@
 
 import { mkdtemp, writeFile, rm, mkdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
@@ -180,6 +181,32 @@ console.error('\ncase 5 — the containers have to be there, the right size, and
   await rm(d3, { recursive: true, force: true });
 }
 
+console.error('\ncase 5b — a row that states its files\' digests names their bytes (S5-CONTAINER-BYTES)');
+{
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const { dir, snap } = await makeGood();
+  const ctA = await readFile(join(dir, 'ct', '0xaa.ct'));
+  await mkdir(join(dir, 'sources'), { recursive: true });
+  await writeFile(join(dir, 'sources', '0xaa.json'), '{"bundles":[]}');
+  snap.transactions[0].containerSha256 = sha(ctA);
+  snap.transactions[0].sourcesSha256 = sha('{"bundles":[]}');
+  await write(dir, snap);
+  const r = await run(dir, ['--min-complete', '2', '--check-only']);
+  ck('control: digests that are the files\' pass', r.code === 0);
+  const other = Buffer.from(ctA); other[other.length - 1] ^= 1;      // the same size, another trace
+  await writeFile(join(dir, 'ct', '0xaa.ct'), other);
+  const r2 = await run(dir, ['--min-complete', '2', '--check-only']);
+  bite('mutation: a container of the same size and other bytes refuses, saying a replacement may be under way',
+       r2.code === 1 && /containerSha256 .* the container has sha256/.test(r2.err)
+       && /the follower is replacing this trace, the next run should pass/.test(r2.err));
+  await writeFile(join(dir, 'ct', '0xaa.ct'), ctA);
+  await writeFile(join(dir, 'sources', '0xaa.json'), '{"bundles":[{"old":1}]}');
+  const r3 = await run(dir, ['--min-complete', '2', '--check-only']);
+  bite('mutation: the right container beside another block\'s sources refuses',
+       r3.code === 1 && /sourcesSha256 .* the sources file has sha256/.test(r3.err));
+  await rm(dir, { recursive: true, force: true });
+}
+
 console.error('\ncase 6b — a partial block does not block a freeze the OTHER blocks earn');
 {
   // Three blocks: two whole, one partial. The partial is excluded and named; the freeze
@@ -215,8 +242,8 @@ console.error('\ncase 6 — a snapshot short of the target is not frozen just be
 
 server.close();
 console.error('');
-if (asserted !== 19) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 19 — a case was added, removed or skipped.`);
+if (asserted !== 22) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 22 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);

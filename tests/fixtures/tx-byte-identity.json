@@ -1,0 +1,32 @@
+{
+  "_comment": [
+    "THE TRANSACTION OBJECTS THE PRE-RULE INGEST WROTE, by digest (tests/tchainsnapshot.nim,",
+    "suite 'transaction objects carry no display decision').",
+    "",
+    "Each capture below was ingested by `blocktracer-chain-ingest --snapshot <capture> --out <dir>`",
+    "built from blocktracer commit 50d0c5d3, the last commit before the source-display decision",
+    "moved into the source pointer. `files` is the number of `d/<chain>/tx/**/*.json` objects it",
+    "wrote, and `digest` is the sha256 of the lines `<sha256 of the file>  <path>`, one per file,",
+    "sorted by path and each ending in a newline. A transaction object is immutable",
+    "(Static-Site-Architecture.md \u00a72.9), so the current ingest must write exactly these bytes."
+  ],
+  "measuredWith": "blocktracer 50d0c5d3",
+  "captures": {
+    "client/fixtures/chain/aztec-testnet-frames": {
+      "files": 8,
+      "digest": "006ee58616e1e275e2d3d68b8b21086afb51fa319e083595341f32f7fd0bf3ef"
+    },
+    "client/fixtures/chain/aztec-testnet": {
+      "files": 866,
+      "digest": "5e0544b0525fca2ab79630ca2a53625ea7bd1bbe931ea55d9cf540608e350074"
+    },
+    "client/fixtures/chain/aztec": {
+      "files": 88,
+      "digest": "00f75531475d3635a84d54f216613bb67408a58302ffa6e56c213f095878e9d8"
+    },
+    "tests/fixtures/chain-snapshots/aztec-mainnet-live": {
+      "files": 9,
+      "digest": "e287d7867c6aa627f49cc480ab10d82c5cd6697fc9afba1699b97c8f1e07dd94"
+    }
+  }
+}

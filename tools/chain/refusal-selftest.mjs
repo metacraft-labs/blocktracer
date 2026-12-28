@@ -44,10 +44,14 @@ import {
 } from './lib/refusal.mjs';
 import { decideOutcome } from './lib/replay.mjs';
 import { scanVerdict } from './scan-tx-index.mjs';
+import { traceOnItsWay } from './site-publish.mjs';
 import { countsDisagreements, recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT, READABLE_SNAPSHOT_FORMATS, requiresRefusalReason,
          isReadableSnapshotFormat, requiresStatedFacts, assertStatedFacts }
   from './lib/snapshot-format.mjs';
+import { useMetaDatV7Stub } from './lib/meta-dat-v7-stub.mjs';
+// The replaying tools this runs as children refuse to start without a meta.dat 7 converter.
+useMetaDatV7Stub();
 
 let asserted = 0;
 let failed = 0;
@@ -278,6 +282,10 @@ function untracedRowOfEveryReason() {
                                    + 'elapsed of 1200 s after 21 hydration round(s), noticed '
                                    + 'before round 22.') },
                                'ct/m.ct', false, 0) });
+  // 15. trace-pending — THE TRACE IS RECORDED AND ITS FILE HAS NOT ARRIVED. Reached through
+  //     `traceOnItsWay`, the function `site-publish.mjs delta` applies, over a traced row.
+  rows.push(traceOnItsWay({ txHash: '0x0f', blockNumber: 112, txIndexInBlock: 0, revertCode: 0,
+                            outcome: 'replayed', container: 'ct/n.ct', containerBytes: 4 }));
   return rows;
 }
 
@@ -1032,9 +1040,11 @@ test('the committed captures are inside the closed set');
   // TEN BECAME ELEVEN on 2026-12-20 with `runtime-budget-exceeded`: the replay's time budget
   // (aztec-avm-runtime `ReplayBudgetExceeded`, and `run`'s hard stop) postdates every
   // committed capture, whose replays ran without one.
-  ck('eleven members are not yet reached by any committed capture, and that is stated '
+  //
+  // ELEVEN BECAME TWELVE on 2026-12-27 with `trace-pending`, which only a site publish writes.
+  ck('twelve members are not yet reached by any committed capture, and that is stated '
      + `rather than silent: ${REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).join(', ')}`,
-     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 11);
+     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 12);
 }
 
 // ── the version policy, and the four store outcomes that are not one fact ───────────────
@@ -1760,6 +1770,18 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // THE SITE PATH'S TERMS GATE AND THE HISTORY BACKFILL, offline (stub HTTP on
     // loopback), so its `BASE_ARMS` is its total. Chain-Data-Ingestion §4.8 and §6.2 ⑤.
     ['site-publish-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE DAILY FULL STORE-BODY RE-VERIFY AND ITS READ-BACK, offline (a stub verifier), so its
+    // `BASE_ARMS` is its total. Chain-Data-Ingestion §6.2 ③b.
+    ['reverify-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE ONE-TIME REMAKE OF A CHAIN'S RE-DECIDED SETS, offline (stand-in converters), so its
+    // EXPECTED is its total. Chain-Data-Ingestion §6.2 ⑥.
+    ['remake-redecided-sets-selftest.mjs', /^const EXPECTED = (\d+);/m],
+    // WHETHER A VISITOR'S SEARCH FINDS WHAT WAS PUBLISHED, against a server on the loopback, so its
+    // EXPECTED is its total. Search-And-Routing §5.
+    ['search-served-selftest.mjs', /^const EXPECTED = (\d+);/m],
+    // THE RE-DECIDE WHEN A CONVERSION IS REFUSED, offline (no node, no runtime), so its EXPECTED
+    // is its total. Chain-Data-Ingestion §6.2 ⑥.
+    ['redecide-conversion-selftest.mjs', /^const EXPECTED = (\d+);/m],
     // THE FOLLOWER'S FINALITY RE-CHECK, offline (the node is a function). Its EXPECTED is
     // its total, the source mutant included. Issue 2026-12-16 (orphaned reorged blocks).
     ['follower-finality-selftest.mjs', /^const EXPECTED = (\d+);/m],
@@ -1794,6 +1816,9 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // Needs a built chain runtime (`--runtime`): `just body-proxy-selftest <runtime>` and
     // its own `ci.yml` step, after the runtime is built.
     ['body-proxy-selftest.mjs', 'tools/chain/body-proxy-selftest.mjs'],
+    // Needs the v6 chain runtime (`--runtime`): its proofs use the runtime's own hashers.
+    // `just pruned-second-node-selftest <runtime>` and its own `ci.yml` step.
+    ['pruned-second-node-selftest.mjs', 'tools/chain/pruned-second-node-selftest.mjs'],
     // Needs the current and a stale chain runtime: `just body-recheck-selftest` and its
     // own `ci.yml` step.
     ['body-recheck-selftest.mjs', 'tools/chain/body-recheck-selftest.mjs'],
@@ -1801,6 +1826,36 @@ test('every chain selftest is registered, and each one\'s declared count is its 
     // is offline and needs only node is registered in `declared` instead, with its count in
     // its own `ci.yml` step: `node-trust`, `body-proxy-crosscheck` and `rerecord-snapshot`
     // were listed here, run only by their own recipes, until they were moved there.
+    // The publish-safety suites, run by `just publish-safety-selftest`. check-served-trees needs the dev
+    // shell (it builds its helper against the trace-format library), which this job lacks.
+    // The other three are offline and need only node, so they belong in `declared` with a
+    // count in their own `ci.yml` step; that is a workflow change, which waits for its own
+    // review, so until it lands they are listed here with the recipe that runs them.
+    ['check-served-trees-selftest.mjs', 'tools/chain/check-served-trees-selftest.mjs'],
+    ['follow-to-tip-raced-selftest.mjs', 'tools/chain/follow-to-tip-raced-selftest.mjs'],
+    ['frozen-bundles-selftest.mjs', 'tools/chain/frozen-bundles-selftest.mjs'],
+    ['release-rederive-selftest.mjs', 'tools/chain/release-rederive-selftest.mjs'],
+    // The scratch attestation's guard compiles every production entry point with the
+    // trace-format library on the path, so it needs the dev shell too.
+    ['scratch-attestation-guard-selftest.mjs', 'tools/chain/scratch-attestation-guard-selftest.mjs'],
+    // Offline and node only. ci.yml runs it in its own step, and `just publish-safety-selftest`
+    // runs it too.
+    ['publish-invocations-selftest.mjs', 'tools/chain/publish-invocations-selftest.mjs'],
+    // Builds the production ingest (`nim`, the dev shell) to show it never reads a
+    // sidecar marked synthetic; `just publish-safety-selftest` runs it.
+    ['synthetic-sidecar-production-selftest.mjs', 'tools/chain/synthetic-sidecar-production-selftest.mjs'],
+    // The Linux-only rule for chain data builds both entry points with the decoder.
+    ['chain-data-host-selftest.mjs', 'tools/chain/chain-data-host-selftest.mjs'],
+    // The pinned-release binding tool: its suite re-derives FeeJuice from the release
+    // tarball, which the dev shell exports ($BT_PROTOCOL_CONTRACTS_53_TGZ).
+    ['bind-pinned-records-selftest.mjs', 'tools/chain/bind-pinned-records-selftest.mjs'],
+    // The loopback transcript endpoint: offline and node only, so it belongs in `declared`
+    // with a count in its own `ci.yml` step once that workflow change is reviewed.
+    ['transcript-endpoint-selftest.mjs', 'tools/chain/transcript-endpoint-selftest.mjs'],
+    // The one-deploy excuse's suite: offline and node only, run by `just publish-safety-selftest`.
+    // It belongs in `declared` with a count in its own `ci.yml` step once that workflow
+    // change is reviewed.
+    ['served-trees-excuse-selftest.mjs', 'tools/chain/served-trees-excuse-selftest.mjs'],
   ];
   const terms = [];
   for (const [file, re] of declared) {
@@ -2150,15 +2205,32 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   const callers = PRODUCERS.filter((f) => /refuseNotFirstInBlock\(/.test(producerSrc[f]));
   ck(`L6: no producer calls the legacy \`refuseNotFirstInBlock\` (${callers.join(', ') || 'none'})`,
      callers.length === 0);
+  // PendingReplacements.orderFirst, driven: with one pending block, every candidate comes back once.
+  const orderFirstKeepsAll = await (async () => {
+    const { PendingReplacements } = await import('./lib/finality.mjs');
+    const pr = new PendingReplacements();
+    pr.byBlock.set(106, { n: 106, listed: new Map(), rows: [] });
+    const cs = [107, 106, 106, 105].map((blockNumber, i) => ({ txHash: `t${i}`, blockNumber, txIndexInBlock: i % 2 }));
+    const out = pr.orderFirst(cs);
+    return out.length === cs.length && new Set(out).size === cs.length && cs.every((c) => out.includes(c))
+      && out[0].blockNumber === 106 && out[1].blockNumber === 106;
+  })();
   ck('L6: …and the follower no longer skips index > 0, nor the capture, the range replay or '
      + 'the history backfill',
      !/if \(i !== 0\) \{/.test(producerSrc['follow-chain.mjs'])
        && !/skip: 'not-first-in-block'/.test(producerSrc['follow-chain.mjs'])
        // The follower is a long-running script with no importable selection, so its
        // replayable set is pinned by its one line: every candidate, unfiltered.
-       && /\n    const replayable = candidates;\n/.test(producerSrc['follow-chain.mjs'])
-       && /\n      candidates\.push\(\.\.\.windowCandidates\(n, full, seen\)\);\n/
+       // A replaced block's candidates go first (the swap in place); the order changes, the set does not
+       // (driven below: every candidate, once).
+       && /\n    const replayable = pending\.orderFirst\(candidates\);\n/.test(producerSrc['follow-chain.mjs'])
+       && orderFirstKeepsAll
+       // Only answers fit to be believed give candidates (lib/finality.mjs windowBlockCandidates),
+       // and from a fit one it is every candidate: that function ends by returning them all.
+       && /\n      candidates\.push\(\.\.\.windowBlockCandidates\(\{ knownBlocks, n, head, full, seen, opened: pending\.has\(n\) \}\)\);\n/
             .test(producerSrc['follow-chain.mjs'])
+       && /\n  if \(rec && rec\.hash !== head\.hash && !opened\) return \[\];\n  return windowCandidates\(n, full, seen\);\n\}/
+            .test(producerSrc['lib/finality.mjs'])
        && !/r\.bodyRetained && r\.firstInBlock/.test(producerSrc['capture-chain.mjs'])
        && !/if \(!t\.firstInBlock\) continue;/.test(producerSrc['ingest-range.mjs'])
        && !/if \(i !== 0\) \{/.test(producerSrc['backfill-history.mjs']));
@@ -2507,7 +2579,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
   const block5 = { hash: `0x${'b5'.repeat(32)}`, archive: { root: `0x${'c5'.repeat(32)}` },
     header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'c4'.repeat(32)}` },
-      globalVariables: { timestamp: '1700000005', coinbase: '0x0',
+      globalVariables: { blockNumber: 5, timestamp: '1700000005', coinbase: '0x0',
                          gasFees: { feePerL2Gas: '0x1' } } } };
   const server = createServer((req, res) => {
     let body = '';
@@ -2561,6 +2633,118 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   rmSync(sdir, { recursive: true, force: true });
 }
 
+// ── capture-chain: A BLOCK THAT USED GAS IS NEVER RECORDED FROM AN EMPTY TRANSACTION LIST ──────
+// The node answers block 5's header (gas used) and then an EMPTY transaction list. The capture
+// must record no block 5 and no row, ask the runtime nothing, and say why (lib/block-answer.mjs).
+// The mutation runs a copy of the producer with the check removed: block 5 is then recorded empty.
+{
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync, existsSync } = await import('node:fs');
+  const sdir = mkdtempSync(join(tmpdir(), 'capture-empty-'));
+  const rt = join(sdir, 'runtime');
+  mkdirSync(join(rt, 'replay', 'src'), { recursive: true });
+  mkdirSync(join(rt, 'replay', 'tools'), { recursive: true });
+  writeFileSync(join(rt, 'replay', 'src', 'artifact_resolution.ts'), '// stub\n');
+  const asked = join(sdir, 'asked.txt');
+  writeFileSync(join(rt, 'replay', 'tools', 'replay_settled_transaction.mjs'),
+    `import { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(asked)}, 'asked\\n');\nprocess.exit(1);\n`);
+  for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
+  const block5 = { hash: `0x${'e5'.repeat(32)}`, archive: { root: `0x${'f5'.repeat(32)}` },
+    header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'f4'.repeat(32)}` },
+      globalVariables: { blockNumber: 5, timestamp: '1700000005', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+  // For the partial-window arms: a tip 6 that did no work (answered, empty), above that block 5.
+  const block6 = { hash: `0x${'e6'.repeat(32)}`, archive: { root: `0x${'f6'.repeat(32)}` },
+    header: { totalManaUsed: '0x0', lastArchive: { root: `0x${'f5'.repeat(32)}` },
+      globalVariables: { blockNumber: 6, timestamp: '1700000006', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+  let tipNow = 5;
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const { id, method, params = [] } = JSON.parse(body);
+      let result = null;
+      if (method === 'node_getNodeInfo') result = { nodeVersion: 'stub', l1ChainId: 1, rollupVersion: 1 };
+      else if (method === 'node_getBlockNumber') result = params[0] === undefined ? tipNow : 4;
+      else if (method === 'node_getBlock' && params[0] === 5) {
+        result = { ...block5, ...(params[1]?.includeTransactions ? { body: { txEffects: [] } } : {}) };
+      } else if (method === 'node_getBlock' && params[0] === 6 && tipNow === 6) result = block6;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const capture = (producer, out, depth = 1) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [producer, '--runtime', rt, '--url', url, '--chain', 'aztec-testnet',
+      '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer', join(sdir, 'ct_writer.wasm'), '--depth', String(depth),
+      '--max', '6', '--trusted-node', url, '--node-trust', 'operator-run'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let se = '';
+    p.stderr.on('data', (c) => { se += c; });
+    p.on('close', (code) => {
+      let snap = null;
+      try { snap = JSON.parse(readFileSync(join(out, 'snapshot.json'), 'utf8')); } catch { /* none written */ }
+      resolve({ code, se, written: snap !== null, window: snap?.window ?? null,
+                numbers: (snap?.blocks ?? []).map((b) => b.number), block5: snap?.blocks?.find((b) => b.number === 5) ?? null });
+    });
+  });
+  const producer = new URL('./capture-chain.mjs', import.meta.url).pathname;
+  const fixed = await capture(producer, join(sdir, 'out'));
+  ck('capture-chain: block 5 (which used gas) answered with an empty transaction list is NOT recorded, the runtime is not asked, and the reason is named',
+     fixed.block5 === null && !existsSync(asked) && /block 5: a block that used gas .* answered with no transaction/.test(fixed.se));
+  const src = readFileSync(producer, 'utf8');
+  const guard = "    if (tp) { stopped = { block: n, reason: tp }; console.error(`capture-chain: block ${n}: ${tp}; the window stops above it`); break; }\n";
+  const copy = join(dirname(producer), `.capture-chain-emptylist-${process.pid}.mjs`);
+  try {
+    writeFileSync(copy, src.replace(guard, ''));
+    const broken = await capture(copy, join(sdir, 'out-mut'));
+    bite('mutation: without the transaction-list check capture-chain records the gas-using block 5 EMPTY',
+         src.split(guard).length === 2 && broken.block5 !== null && broken.block5.transactions.length === 0);
+  } finally {
+    rmSync(copy, { force: true });
+  }
+  // A WINDOW THAT STOPS EARLY IS NEVER REPORTED AS COMPLETE. Above: the tip (5) itself could not be
+  // had, so nothing was captured; then a tip 6 that answers, over the same block 5, asked for depth 2.
+  ck('capture-chain: when the TIP itself cannot be had nothing is written and it exits 75, naming the tip',
+     fixed.code === 75 && fixed.written === false && /the tip block 5 itself could not be had/.test(fixed.se));
+  tipNow = 6;
+  const partial = await capture(producer, join(sdir, 'out-partial'), 2);
+  ck('capture-chain: a window stopped by block 5 below the tip 6 is written with 6 only, states enumeratedDepth 1 of requestedDepth 2 and stoppedAt block 5 with its reason, and exits 75',
+     partial.code === 75 && partial.written && partial.numbers.join() === '6'
+     && partial.window?.enumeratedDepth === 1 && partial.window?.requestedDepth === 2
+     && partial.window?.stoppedAt?.block === 5 && /used gas .* answered with no transaction/.test(partial.window?.stoppedAt?.reason ?? ''));
+  const mutantRun = async (needle, replacement, tag) => {
+    const c = join(dirname(producer), `.capture-chain-${tag}-${process.pid}.mjs`);
+    try {
+      if (src.split(needle).length !== 2) return null;
+      writeFileSync(c, src.replace(needle, replacement));
+      return await capture(c, join(sdir, `out-${tag}`), 2);
+    } finally { rmSync(c, { force: true }); }
+  };
+  const askedDepth = await mutantRun('const enumeratedDepth = stopped ? tip - stopped.block : depth;', 'const enumeratedDepth = depth;', 'askeddepth');
+  bite('mutation: writing the depth ASKED FOR, the stopped window claims enumeratedDepth 2', askedDepth?.window?.enumeratedDepth === 2);
+  const zero = await mutantRun("    + `${depth} blocks enumerated; exit 75`);\n  process.exit(75);", "    + `${depth} blocks enumerated; exit 75`);", 'exitzero');
+  bite('mutation: without the partial-window exit the stopped capture exits 0', zero?.code === 0 && zero?.written === true);
+  server.close();
+  rmSync(sdir, { recursive: true, force: true });
+}
+
+// ── ingest-range: a block is recorded only from answers for it (lib/block-answer.mjs) ──────────
+// Pinned by SOURCE: the range ingest's block loop needs the publish toolchain to drive end to end,
+// which this offline suite does not have. Both gates are asserted to stand where the loop reads the
+// node, and a copy with the transaction-list gate removed is asserted NOT to pass the pin.
+{
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./ingest-range.mjs', import.meta.url), 'utf8');
+  const pin = (code) => /if \(headerAnswerProblem\(n, head\)\) \{/.test(code)
+    && /if \(isThrottle\(full\) \|\| transactionsAnswerProblem\(n, head, full\)\) \{\s*\/\/[^\n]*\n[^\n]*\n\s*served--; throttledOut\.push\(n\); continue;/.test(code)
+    && /for \(const \[i, eff\] of full\.body\.txEffects\.entries\(\)\) \{/.test(code);
+  ck('ingest-range: the header gate and the transaction-list gate (an empty list for a gas-using block is a short range, never an empty block) stand in its block loop',
+     pin(src));
+  bite('mutation: ingest-range without the transaction-list gate fails the pin',
+       !pin(src.replace('transactionsAnswerProblem(n, head, full)', 'false')));
+}
+
 // ── capture-chain: A STOPPED RUN IS NEVER A TRACE, whatever its stdout says ───────────────
 //
 // capture-chain parsed the driver's stdout BEFORE asking whether `run` had stopped the driver.
@@ -2593,7 +2777,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
   for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
   const block5 = { hash: `0x${'b5'.repeat(32)}`, archive: { root: `0x${'c5'.repeat(32)}` },
     header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'c4'.repeat(32)}` },
-      globalVariables: { timestamp: '1700000005', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+      globalVariables: { blockNumber: 5, timestamp: '1700000005', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
   const server = createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; });
@@ -2818,6 +3002,7 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
 //       them pending end to end (1). Both sides' lists include the member (existing arm).
 //   +2  `hydration-unconverged` picks a HydrationDidNotConverge row alone (1) and no other class or
 //       a traced row (1).
+//   +1  the member-is-reached loop gains `trace-pending` (2026-12-27).
 // = 333 with thirty-two suites registered. Then the expected count became `BASE_ARMS` plus
 //   one per registered suite — 301 + 32, the same 333 — so the "+1 a suite joined" entries
 //   above stop here: registering a suite no longer edits this file's figure, its `ci.yml`
@@ -2881,8 +3066,11 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
  *  arm spends exactly one more per registered suite (the one that reads that suite's own
  *  count), so the expected total is this base plus the registry's length, and registering
  *  a suite moves neither this figure nor its CI step's comment. Bump this only when an
- *  arm is added or removed here; the registry reads it as this suite's declared count. */
-const BASE_ARMS = 312;
+ *  arm is added or removed here; the registry reads it as this suite's declared count.
+ *  316 → 320: capture-chain's stopped window: the tip itself unanswered writes nothing and
+ *  exits 75 (1); a window stopped below the tip states the depth it reached, the depth asked
+ *  for and where it stopped, and exits 75 (1); two mutants (the asked-for depth, exit 0). */
+const BASE_ARMS = 321;
 expectCount(BASE_ARMS + registeredSuites);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'

@@ -264,6 +264,8 @@ let
       cp -r $TMPDIR/tree $out
       test -s $out/snapshot.json
       node tools/chain/check-aptos-rebuild-records.mjs $out
+      node tools/chain/check-aptos-listings.mjs $out \
+        --transcript fixtures/chain-inputs/aptos-mainnet/${captureWindow.dir} --aptos ${aptosCli}/bin/aptos
       runHook postInstall
     '';
     meta.platforms = [ "x86_64-linux" ];

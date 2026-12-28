@@ -244,7 +244,7 @@ which is the §1a layering and is what keeps `static_export.nim` hermetic.
 | Command | What it does |
 |---------|--------------|
 | `cd client && just hydrate` | build the bundle → `client/hydrate/hydrate.js` |
-| `cd client && just export-hydrated` | build the bundle, then export with `-d:hydrationBundle=/assets/hydrate.js` |
+| `cd client && just export-hydrated` | build the bundle, then export with `-d:hydrationBundle=…`, which publishes it as `/_a/<hash of its bytes>.js` |
 | `cd client && just replay-engine` | copy the published `worker.js` + `pkg/` into `dist/replay-engine/` (§5.1's "copy to own origin"; `new Worker` requires same-origin) |
 | `cd client && just preview-live` | all three, then serve — a genuinely live session on :8080 |
 
@@ -252,7 +252,15 @@ which is the §1a layering and is what keeps `static_export.nim` hermetic.
 Page-Descriptions §7.0's guarantee made structural: a build that cannot produce
 the bundle emits no `<script>` and serves exactly today's page. Never make the
 page carry a script tag for a file the build might not have written —
-`installHydrationBundle` fails the build rather than shipping one.
+the exporter writes the bundle before it renders the first page, and refuses
+when there is none.
+
+**The define is a switch, not the URL.** The bundle is served as
+`/_a/<hash>.js`, named by the hash of its bytes like the stylesheet, so a page
+keeps the script it was rendered with. A tool that needs the URL reads the
+page's script tag or asks `tools/capture/lib/hydration-bundle.mjs`. A render
+pack writes the same file; an exporter without its source tree is given it with
+`--hydration-bundle <file>`.
 
 **The two engine assets are not vendored and not in `dist` by default.** A
 deploy either copies them to its own origin (`just replay-engine`) or points

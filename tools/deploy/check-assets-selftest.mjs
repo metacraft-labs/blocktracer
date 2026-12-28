@@ -56,6 +56,8 @@ import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
+import { bundleKeyFor } from "../capture/lib/hydration-bundle.mjs";
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CHECKER = join(HERE, "check-assets.mjs");
 
@@ -98,6 +100,11 @@ const baseTree = () => ({
 
 const CONTAINER = "t/mk/kx/mkkxsjcmx6uk3l5d76rg2gie3n/trace.ct";
 const CONTAINER_URL = "/" + CONTAINER;
+
+// The hydration bundle under its content-addressed name, and the page's tag for it.
+const BUNDLE_BODY = "console.log('hydrate')\n";
+const BUNDLE = bundleKeyFor(BUNDLE_BODY);
+const BUNDLE_TAG = `<script src="/${BUNDLE}" defer></script>`;
 
 /** Splice markup into the home page at the slot. */
 const inHome = (tree, markup) => {
@@ -152,17 +159,17 @@ const arms = [
     name: "1  control — a clean synthetic publish tree passes",
   },
   {
-    name: "2  A1 — a page names /assets/hydrate.js and the file is ABSENT",
-    mutate: (t) => inHome(t, `<script src="/assets/hydrate.js" defer></script>`),
+    name: "2  A1 — a page names the hydration bundle and the file is ABSENT",
+    mutate: (t) => inHome(t, BUNDLE_TAG),
     expect: "A1",
   },
   {
-    name: "3  A2 — /assets/hydrate.js is named and is ZERO BYTES",
+    name: "3  A2 — the hydration bundle is named and is ZERO BYTES",
     setup: (t) => {
-      t["assets/hydrate.js"] = "console.log('hydrate')\n";
-      return inHome(t, `<script src="/assets/hydrate.js" defer></script>`);
+      t[BUNDLE] = BUNDLE_BODY;
+      return inHome(t, BUNDLE_TAG);
     },
-    mutate: (t) => { t["assets/hydrate.js"] = ""; return t; },
+    mutate: (t) => { t[BUNDLE] = ""; return t; },
     expect: "A2",
     // A missing file and an empty one must not collapse into one finding: they
     // have different causes (a build that never ran vs a copy that ran out of
@@ -170,11 +177,58 @@ const arms = [
     also: { A1: "PASS" },
   },
   {
-    name: "4  A4 — /assets/hydrate.js ships non-empty and NO page references it",
-    mutate: (t) => { t["assets/hydrate.js"] = "x".repeat(96 * 1024); return t; },
+    name: "4  A4 — the hydration bundle ships non-empty and NO page references it",
+    mutate: (t) => {
+      const body = "x".repeat(96 * 1024);
+      t[bundleKeyFor(body)] = body;
+      return t;
+    },
     expect: "A4",
     // The vacuity direction, and the whole reason A4 exists: every reference in
     // the tree still resolves, so A1 is green while the product is broken.
+    also: { A1: "PASS", A2: "PASS" },
+  },
+  {
+    // The fixed address the bundle had before it was named by its hash. A build that
+    // writes it again is caught here: no page this exporter renders names it.
+    name: "4b A4 — a file at the old fixed address that NO page references",
+    setup: (t) => { t[BUNDLE] = BUNDLE_BODY; return inHome(t, BUNDLE_TAG); },
+    mutate: (t) => { t["assets/hydrate.js"] = BUNDLE_BODY; return t; },
+    expect: "A4",
+    also: { A1: "PASS", A2: "PASS" },
+  },
+  {
+    // The control names a bundle that is its own hash; one changed byte is a file
+    // whose immutable address no longer describes it.
+    name: "4c A4 — ONE BYTE of the named bundle changed after it was named",
+    setup: (t) => { t[BUNDLE] = BUNDLE_BODY; return inHome(t, BUNDLE_TAG); },
+    mutate: (t) => { t[BUNDLE] = BUNDLE_BODY.replace("h", "H"); return t; },
+    expect: "A4",
+    also: { A1: "PASS", A2: "PASS" },
+  },
+  {
+    // Two builds' bundles in one tree: the reference resolves, so A1 is green, and the
+    // second file is one nothing loads.
+    name: "4d A4 — a SECOND bundle beside the one the pages name",
+    setup: (t) => { t[BUNDLE] = BUNDLE_BODY; return inHome(t, BUNDLE_TAG); },
+    mutate: (t) => { t[bundleKeyFor("older\n")] = "older\n"; return t; },
+    expect: "A4",
+    also: { A1: "PASS", A2: "PASS" },
+  },
+  {
+    // Another page still names the bundle, so it is referenced; this one is a still frame.
+    name: "4e A4 — ONE debugger page lost its script while another keeps it",
+    setup: (t) => {
+      t[BUNDLE] = BUNDLE_BODY;
+      t["c/tx/1/debug/index.html"] = `<!doctype html><html lang="en" data-register="debugger"><body>${BUNDLE_TAG}</body></html>`;
+      t["c/tx/2/debug/index.html"] = t["c/tx/1/debug/index.html"];
+      return t;
+    },
+    mutate: (t) => {
+      t["c/tx/2/debug/index.html"] = t["c/tx/2/debug/index.html"].replace(BUNDLE_TAG, "");
+      return t;
+    },
+    expect: "A4",
     also: { A1: "PASS", A2: "PASS" },
   },
   {

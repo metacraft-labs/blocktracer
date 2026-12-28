@@ -30,6 +30,9 @@ import std/[unittest, os, json, strutils, tables, sequtils, net]
 import ../src/blocktracer/verify/[source, audit, cachepolicy]
 import ../src/blocktracer/publish/[objectstore, publisher]
 import ../src/blocktracer/demo/generator
+# The suite's store is scratch and its subject is the published-store audit, not the
+# container scan, so its one publish runs behind `scan_attestation`'s verdict.
+import ../src/blocktracer/rehearse/scan_attestation
 
 const fixtureDir = currentSourcePath().parentDir.parentDir / "fixtures" / "trace" / "noir_space_ship"
 const fixture = fixtureDir / "zk_shields.ct"
@@ -56,7 +59,7 @@ let baseStore = tmp("store")
 block:
   let st = newLocalObjectStore(baseStore)
   discard publishTree(st, baseTree, PublishOptions(chain: "", writer: "suite",
-    takeLease: false))
+    containerScanVerdict: unscannedVerdictFor(baseTree), takeLease: false))
 
 let ledgerPath = tmp("ledger") / "coverage.json"
 block:

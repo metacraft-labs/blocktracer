@@ -45,7 +45,7 @@
 // layer's own signature defect (a check that passes by not running) in its other
 // form: a check that runs perfectly over the wrong subject.
 //
-// `bundleIdentity` was not that assertion. It HASHES `assets/hydrate.js` and
+// `bundleIdentity` was not that assertion. It HASHES the hydration bundle and
 // PRINTS the hash, which settles an argument after the fact but compares the
 // bytes to nothing, so no run has ever failed because of it.
 //
@@ -109,6 +109,7 @@ import {
   staleness,
   when,
 } from "../../capture/lib/build-freshness.mjs";
+import { bundleUrlOfPage } from "../../capture/lib/hydration-bundle.mjs";
 import { transactions } from "./corpus.mjs";
 
 const run = promisify(execFile);
@@ -136,8 +137,8 @@ const exists = (p) =>
 export async function hydrationTagPresent(root, debugIndex) {
   if (!debugIndex) return false;
   const html = await readFile(debugIndex, "utf8").catch(() => "");
-  const tagged = /<script[^>]+src="\/assets\/hydrate\.js"/.test(html);
-  return tagged && (await exists(join(root, "assets", "hydrate.js")));
+  const url = bundleUrlOfPage(html);
+  return url !== null && (await exists(join(root, url)));
 }
 
 /**

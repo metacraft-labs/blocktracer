@@ -252,6 +252,7 @@ proc decodeGenerationRoot*(n: JsonNode): GenerationRoot =
   result.chain = reqStr(n, "chain", what)
   result.generation = reqStr(n, "generation", what)
   result.traceSelectionVersion = reqStr(n, "traceSelectionVersion", what)
+  result.artifactSchemaVersion = n{"artifactSchemaVersion"}.getInt
   let maps = req(n, "maps", what)
   result.summaryPath = optStr(maps, "summary")
   result.heightPaths = strSeq(maps{"height"})

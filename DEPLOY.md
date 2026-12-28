@@ -447,7 +447,18 @@ the selection argument and the measured evidence.
 > belonging to no chain rather than skipping it at exit 0.
 >
 > (`-d:hydrationBundle` is a **different** input — it installs the single
-> `client/hydrate/hydrate.js` and has nothing to do with the engine assets.)
+> `client/hydrate/hydrate.js` as `/_a/<hash of its bytes>.js` and has nothing to do with the engine assets.)
+>
+> **An incompatible engine change needs a full re-render in the same publish.** A page
+> names its hydration bundle by content, so a page that is not rendered again keeps the
+> script it was published with. (Pages published before that naming keep
+> `/assets/hydrate.js` as it was last published.) The engine under `/replay-engine/` keeps
+> a fixed address: the publisher skips a file that is already there unless the run has
+> `--refresh`, which replaces it. So an engine whose worker protocol does not fit the
+> published bundles goes out in one publish with every page rendered again: new pages with
+> the old engine fail just as old pages with the new one do. A host that replaces the whole
+> tree (Cloudflare Pages) also drops the older bundles, so a page that has not yet loaded
+> its script there stays a still frame until it is reloaded.
 >
 > **Measured throughput**, for planning: 460,589 objects published in ~15 minutes
 > (~500 objects/sec), peak RSS 300–450 MB, the per-chain lease surviving the whole

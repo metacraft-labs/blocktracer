@@ -828,7 +828,7 @@ export const EXPECTATIONS = [
     inherits: ["site-chrome"],
     mustShow: [
       "A pager carrying BOTH a 'Newest' and an 'Older' control, since this page is neither the first nor necessarily the last.",
-      "A statement of which block range this page covers and which segment of how many it is — a cursor URL, unlike `?page=3`, does not tell a reader where they are, and the honest answer to that is a sentence.",
+      "A statement of which block range this page covers, and no position such as 'segment 2 of 5', which would go stale — a cursor URL, unlike `?page=3`, does not tell a reader where they are, and the honest answer to that is a sentence.",
       "The shared transactions table for THIS segment only, with Debug on every row.",
       "The address identity above it, so a reader deep in history still knows whose history they are in.",
     ],
@@ -840,7 +840,7 @@ export const EXPECTATIONS = [
     watchFor: [
       "The pager appears twice in the product with the same component (block list, transactions list) — check this instance is identical to those and not a variant.",
       "'Newest' and 'Older →' are the two controls; check the asymmetry in their labels reads as direction rather than as inconsistency.",
-      "The segment-position sentence is the only thing telling a reader how deep they are; check it is not lost between the table and the buttons.",
+      "The block-range sentence is the only thing telling a reader how deep they are; check it is not lost between the table and the buttons.",
     ],
   },
 

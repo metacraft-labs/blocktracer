@@ -18,23 +18,37 @@
 ## therefore **bounded**, and bounded in a way that is independent of whether
 ## the chain has 74 thousand blocks or 74 million.
 ##
-## Some objects are never sampled and always taken: `current.json` (it IS the
-## flip), `registry/**` (it is the only thing that lists a chain), the site-root
-## pointers, `idx/**/meta.json`, and each generation's `root.json`. There are
-## O(chains + generations + index shards) of them, they are the objects whose
-## write ORDER is load-bearing, and sampling the one object a whole cycle is
-## ordered around would be a strange economy.
+## Some objects are never sampled and always taken: `d/{chain}/current.json` (it
+## IS the flip), `registry/**` (it is the only thing that lists a chain), the
+## site-root pointers, `idx/**/meta.json`, and each generation's `root.json` and
+## `summary.json`. There are O(chains + generations + index shards) of them; the
+## publisher orders its writes around them or reads them before it switches a
+## chain, and sampling those would be a strange economy.
 ##
-## ## A partial tree is deliberately NOT referentially closed
+## ## A partial tree is closed over what the REHEARSED publisher reads, and no further
 ##
-## `d/{chain}/g/{gen}/root.json` lists every map it seals, and a partial tree
-## keeps the root while dropping most of the maps — so the root names objects
-## that are not there. That is correct for this tool and worth saying plainly:
-## the publisher never dereferences an object it uploads, so a dangling
-## reference cannot change any decision it makes. What such a tree WOULD break
-## is a consumer reading it, which is a different tool's question
-## (`blocktracer-client-conformance`) asked of a different artefact (a whole
-## tree). Mixing the two would produce a rehearsal that is neither.
+## A class's source pointer, `src/{chain}/{codeHash}/current.json`, is sampled
+## like any other object, and the pointer names a bundle. Before it switches a
+## chain the publisher opens the bundle every served pointer names, and refuses
+## the switch when it is not there. So a pointer that is taken takes the bundle it
+## names (`namedBundle`), whatever the bundle's own bucket would have picked. That
+## adds at most one bundle per pointer taken, so the bound above still holds. A
+## bundle the producer's tree does not hold is not made up for: a pointer to it goes
+## in alone, and on a chain whose source display the publisher judges it is refused.
+## A partial run sees that for the pointers it took, a full run for every one.
+##
+## The publisher also reads the `manifest.json` beside each `trace.ct`. A producer
+## writes the two together, so their buckets hold the same directories and the same
+## ones are picked from both. The container scan reads more, and the rehearsal does
+## not run it (`scan_attestation`).
+##
+## Every other reference may dangle. `d/{chain}/g/{gen}/root.json` lists every map
+## it seals, and a partial tree keeps the root while dropping most of the maps.
+## The publisher never opens those, so a dangling one cannot change any decision
+## it makes. What such a tree WOULD break is a consumer reading it, which is a
+## different tool's question (`blocktracer-client-conformance`) asked of a
+## different artefact (a whole tree). Mixing the two would produce a rehearsal that
+## is neither.
 ##
 ## ## The derivations
 ##
@@ -55,11 +69,19 @@
 ## "is my real corpus sufficient on its own?" — and gets a refusal naming
 ## exactly what it lacks.
 ##
-## Neither derivation is a claim about data. A derived chain's block objects
-## still say `"chain": "<the original>"` inside, and that is fine and left
-## alone: the publish path is addressed by KEYS, the derivation moves keys, and
-## rewriting bodies would be inventing a chain rather than constructing a
-## publish situation.
+## Neither derivation is a claim about data. But the publisher reads more than
+## keys: it refuses a source pointer that states another chain than its own path,
+## and it reads the generation root and the summary. So the derived chain's
+## POINTERS (`current.json`, the source pointers, the names index's `meta.json`,
+## labels) and its GENERATION objects are restated for the new chain: their
+## `chain`, and every path they name.
+##
+## Everything else keeps the original chain's name inside, on purpose. A source
+## bundle, an address segment and a `t/**` object are named by a digest of their
+## bytes or of their inputs, so restating one would make it another object. Blocks,
+## transactions, entry pages and the binary name shards are content the publisher
+## carries by key and never asks which chain it is of, and rewriting those would be
+## inventing a chain rather than constructing a publish situation.
 ##
 ## ## What the chain derivation CANNOT construct, stated rather than hidden
 ##
@@ -79,8 +101,10 @@
 ## is the reason `--tree` is repeatable and the reason the report distinguishes
 ## a cell met by the corpus from one met by a derivation.
 
-import std/[algorithm, json, os, sequtils, strutils, tables]
+import std/[algorithm, json, os, sequtils, sets, strutils, tables]
 
+import ../chain/source_display
+import ../contract/shards
 import ../publish/publisher
 
 type
@@ -183,8 +207,22 @@ func isMandatory(key: string): bool =
   if key.startsWith("registry/"): return true
   if key in siteRootKeys: return true
   if key.startsWith("idx/") and key.endsWith("meta.json"): return true
-  if key.endsWith("/root.json") and "/g/" in key: return true
+  if "/g/" in key and (key.endsWith("/root.json") or key.endsWith("/summary.json")):
+    return true
   false
+
+proc namedBundle(dir, key: string): string =
+  ## The bundle the source pointer at `key` names, or "" when `key` is not a source
+  ## pointer or names none: a withdrawal, or a pointer no reader may act on, which
+  ## the publisher refuses by itself. Read through `readSourcePointer`, the reading
+  ## the publisher decides by.
+  let parts = key.split('/')
+  if parts.len != 4 or parts[0] != "src" or parts[3] != "current.json": return ""
+  var pointer: JsonNode
+  try: pointer = parseJson(readFile(dir / key))
+  except ValueError: return ""            # not JSON
+  let p = readSourcePointer(pointer, parts[1], parts[2])
+  if p.kind == pkNames: p.bundle else: ""
 
 func spread(n, k: int): seq[int] =
   ## `k` indices spread over `0 ..< n`, first and last always included. Spread
@@ -201,12 +239,13 @@ func spread(n, k: int): seq[int] =
     if seen.len == 0 or seen[^1] != idx: seen.add idx
   seen
 
-proc selectKeys*(all: seq[string], mode: Mode, perBucket: int): seq[string] =
-  ## The whole of `--mode`. `full` is every key; `partial` is the bucketed
-  ## selection. Both go through the same coverage contract afterwards, and
-  ## **full can fail it too** — a full rehearsal of a one-chain corpus is blind
-  ## in exactly the place the 290-object one was, and 460,589 objects do not
-  ## make it less blind.
+proc selectKeys*(dir: string, all: seq[string], mode: Mode, perBucket: int): seq[string] =
+  ## The whole of `--mode`, over `all`, the keys of the tree at `dir`. `full` is
+  ## every key; `partial` is the bucketed selection and the bundles its source
+  ## pointers name (see the header). Both go through the same coverage contract
+  ## afterwards, and **full can fail it too** — a full rehearsal of a one-chain
+  ## corpus is blind in exactly the place the 290-object one was, and 460,589
+  ## objects do not make it less blind.
   if mode == rmFull: return all
   var buckets = initOrderedTable[string, seq[string]]()
   for k in all:
@@ -229,6 +268,10 @@ proc selectKeys*(all: seq[string], mode: Mode, perBucket: int): seq[string] =
       if fa != fb: cmp(fa, fb) else: cmp(a, b))
     for i in spread(keys.len, perBucket):
       result.add keys[i]
+  let present = all.toHashSet
+  for i in 0 ..< result.len:
+    let bundle = namedBundle(dir, result[i])
+    if bundle in present: result.add bundle
   result.sort()
   result = result.deduplicate(isSorted = true)
 
@@ -277,13 +320,13 @@ proc indexShardsOf*(t: Tree): seq[string] =
     if classOf(k) == ocIndexShard and k notin result: result.add k
 
 proc addressRangesOf*(t: Tree): seq[string] =
-  ## `d/{chain}/seg/{shard}/{address}/{from}-{to}.json` — the RANGE component,
-  ## which is what is distinct between two segments of one address. Read off
-  ## the last path element so nothing here assumes the shard depth any
-  ## particular chain's encoding produces.
+  ## `d/{chain}/seg/{shard}/{address}/{from}-{to}-{digest}.json` — the RANGE in the
+  ## name. Two addresses in one block have one range and two digests, so the
+  ## digest is left out. Read off the last path element so nothing here assumes
+  ## the shard depth any particular chain's encoding produces.
   for k in t.keys:
     if not k.contains("/seg/"): continue
-    let r = extractFilename(k)
+    let r = addressSegmentName(k).blocks
     if r notin result: result.add r
   result.sort()
 
@@ -299,9 +342,37 @@ proc registryKeyOf*(t: Tree): string =
 # The derivations.
 # ---------------------------------------------------------------------------
 
+func rekeyed(path, oldChain, newChain: string): string =
+  ## A data path of `oldChain` as `newChain`'s, and anything else unchanged. One rule
+  ## for the keys of a derived tree and for the paths its objects name, so a name and
+  ## the key it names cannot come apart.
+  for root in ["d/", "src/", "idx/"]:
+    let prefix = root & oldChain & "/"
+    if path.startsWith(prefix):
+      return root & newChain & "/" & path[prefix.len .. ^1]
+  path
+
+proc restated(n: JsonNode, oldChain, newChain: string): JsonNode =
+  ## `n` as `newChain` would state it: `chain` members that name `oldChain`, and
+  ## every string that is one of its data paths.
+  case n.kind
+  of JString:
+    result = %rekeyed(n.getStr, oldChain, newChain)
+  of JArray:
+    result = newJArray()
+    for e in n: result.add restated(e, oldChain, newChain)
+  of JObject:
+    result = newJObject()
+    for k, v in n:
+      result[k] =
+        if k == "chain" and v.kind == JString and v.getStr == oldChain: %newChain
+        else: restated(v, oldChain, newChain)
+  else: result = n
+
 proc deriveChainTree*(src: Tree, dstDir, oldChain, newChain: string): Tree =
-  ## A SECOND producer tree, holding the same data re-keyed onto `newChain`,
-  ## with a registry that names only `newChain`.
+  ## A SECOND producer tree, holding the same data re-keyed onto `newChain`, its
+  ## pointers and generation objects restated for it (see the header), with a
+  ## registry that names only `newChain`.
   ##
   ## That last clause is the whole point and is not an oversight: two chains
   ## ingested into two trees each produce a registry holding one chain, and
@@ -311,11 +382,8 @@ proc deriveChainTree*(src: Tree, dstDir, oldChain, newChain: string): Tree =
   createDir dstDir
   var keys: seq[string] = @[]
   for k in src.keys:
-    var nk = k
-    if k.startsWith("d/" & oldChain & "/"): nk = "d/" & newChain & k[(2 + oldChain.len) .. ^1]
-    elif k.startsWith("src/" & oldChain & "/"): nk = "src/" & newChain & k[(4 + oldChain.len) .. ^1]
-    elif k.startsWith("idx/" & oldChain & "/"): nk = "idx/" & newChain & k[(4 + oldChain.len) .. ^1]
-    elif k.startsWith(oldChain & "/"): nk = newChain & k[oldChain.len .. ^1]
+    var nk = rekeyed(k, oldChain, newChain)
+    if k.startsWith(oldChain & "/"): nk = newChain & k[oldChain.len .. ^1]   # entry pages
     # Linked STRAIGHT to the new key rather than linked-then-moved, so the
     # derived tree never holds a directory belonging to the original chain —
     # a husk under `d/{oldChain}/` would make this tree look like a two-chain
@@ -325,13 +393,16 @@ proc deriveChainTree*(src: Tree, dstDir, oldChain, newChain: string): Tree =
   keys.sort()
   result = Tree(dir: dstDir, label: src.label & "→" & newChain, keys: keys)
 
-  # `current.json` must name the chain it now sits under, or the publisher
-  # resumes a sync state against a slug the store does not have.
-  let cur = "d/" & newChain & "/current.json"
-  if fileExists(dstDir / cur):
-    var j = parseJson(readFile(dstDir / cur))
-    j["chain"] = %newChain
-    result.writeKey(cur, j.pretty & "\n")
+  # The chain's own pointers and generation objects name the chain they now sit
+  # under. A file that is not JSON is left as it is, for the publisher to judge.
+  for k in src.keys:
+    let nk = rekeyed(k, oldChain, newChain)
+    if nk == k or not nk.endsWith(".json"): continue
+    if classOf(nk) notin {ocCurrent, ocPointer, ocGenRoot, ocGenMap}: continue
+    var j: JsonNode
+    try: j = parseJson(result.readKey(nk))
+    except ValueError: continue
+    result.writeKey(nk, restated(j, oldChain, newChain).pretty & "\n")
 
   # a registry holding exactly one chain: the derived one.
   let reg = result.registryKeyOf()

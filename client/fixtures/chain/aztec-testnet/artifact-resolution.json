@@ -6,7 +6,8 @@
  "measuredBy": {
   "tool": "tools/chain/resolve-frozen-artifacts.mjs",
   "resolver": "replay/src/artifact_resolution.ts",
-  "runtimeCommit": "29bd9cfd5b01ea45d9d35ab82c24d1da683dd061"
+  "runtimeCommit": "29bd9cfd5b01ea45d9d35ab82c24d1da683dd061",
+  "synthetic": true
  },
  "capturedWithRuntimeCommit": "29bd9cfd5b01ea45d9d35ab82c24d1da683dd061",
  "snapshotFrozenAt": "2026-09-01T04:50:32.529Z",

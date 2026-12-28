@@ -11,6 +11,7 @@
 //   verify_canary_capture_is_byte_identical
 //   verify_canary_failure_invalidates_the_baselines
 //   verify_full_regen_removes_stale_images
+//   verify_missed_load_wait_says_what_the_page_was_doing (settle-selftest.mjs)
 //   verify_corpus_subject_drift_is_detected
 //
 // Everything runs against a throwaway output directory so a self-test never
@@ -407,6 +408,15 @@ async function main() {
         `client/src/design_system/tokens.nim: :root carries the LIGHT tokens and both ` +
         `[data-theme] overrides are emitted. See capture.mjs's themeParity note.`,
     );
+
+    // ── verify_missed_load_wait_says_what_the_page_was_doing ──────────────
+    // settle-selftest.mjs drives a real browser against a page whose deferred script is
+    // held: the capture must be refused, not retried, naming readyState and the script.
+    {
+      const r = run("settle-selftest.mjs", []);
+      record("verify_missed_load_wait_says_what_the_page_was_doing", r.code === 0,
+        r.out.split("\n").filter((l) => /^\s+(ok|FAIL)\s|^(PASS|FAIL):/.test(l)).join("\n"));
+    }
 
     // ── Named view list shape ─────────────────────────────────────────────
     record(

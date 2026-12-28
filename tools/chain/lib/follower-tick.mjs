@@ -94,9 +94,16 @@ export function parseTickBound({ maxCandidates, maxMin } = {}) {
 export async function runBoundedTick(candidates, offer, {
   now = Date.now, startedAt, maxCandidates = DEFAULT_TICK_MAX_CANDIDATES,
   maxMs = DEFAULT_TICK_MAX_MIN * 60_000, deadline = Infinity,
+  // Which two neighbouring candidates the bound may not separate: by default the same block; the
+  // follower adds the blocks of a pending replacement (lib/finality.mjs `PendingReplacements`).
+  together = (a, b) => a.blockNumber === b.blockNumber,
 } = {}) {
   const t0 = startedAt ?? now();
   let done = 0;
+  // `counted`: the candidates the bound counts. An offer that answers 'skip' spent nothing (a held
+  // group that cannot complete this tick, lib/finality.mjs `PendingReplacements`) and is reached
+  // (`done`) without taking a turn from the rest of the window.
+  let counted = 0;
   const result = (reason, i) => ({ done, left: candidates.slice(i), reason, elapsedMs: now() - t0 });
   for (let i = 0; i < candidates.length; i++) {
     // THE RUN DEADLINE, between candidates. It may land inside a block: it ends the run, so no
@@ -104,12 +111,13 @@ export async function runBoundedTick(candidates, offer, {
     if (now() >= deadline) return result('deadline', i);
     const verdict = await offer(candidates[i]);
     done++;
+    if (verdict !== 'skip') counted++;
     if (verdict === 'stop') return result('stop', i + 1);
     // THE TICK BOUND, only where the next candidate opens a different block: a block is
     // never split across ticks.
     const next = candidates[i + 1];
-    if (next && next.blockNumber !== candidates[i].blockNumber) {
-      if (maxCandidates > 0 && done >= maxCandidates) return result('candidates', i + 1);
+    if (next && !together(candidates[i], next)) {
+      if (maxCandidates > 0 && counted >= maxCandidates) return result('candidates', i + 1);
       if (maxMs > 0 && now() - t0 >= maxMs) return result('time', i + 1);
     }
   }

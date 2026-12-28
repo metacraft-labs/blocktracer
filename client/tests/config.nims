@@ -16,3 +16,9 @@ if isonimSrc.len > 0:
 let nimEverywhereSrc = getEnv("NIM_EVERYWHERE_SRC")
 if nimEverywhereSrc.len > 0:
   switch("path", nimEverywhereSrc & "/src")
+
+# The test target may read a synthetic `artifact-resolution.json` sidecar when its
+# caller asks (`IngestConfig.syntheticSidecars`, SEC-962): the committed fixture
+# sidecars under client/fixtures/chain/ are marked synthetic. No production entry
+# point defines it (tests/tchainsnapshot.nim checks).
+switch("define", "btSyntheticSidecars")

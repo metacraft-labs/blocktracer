@@ -6,9 +6,9 @@
 // loopback, the primary node itself, or any dRPC host (the primary's own substrate today).
 
 import { registerNodeRef } from './redact-node-refs.mjs';
+import { isPublicDefaultHost } from './node-trust.mjs';
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
-const SAME_SUBSTRATE = [/(^|\.)drpc\.org$/i];
 
 export class CrossCheckUrlRefused extends Error {
   constructor(why) {
@@ -26,7 +26,8 @@ export function normaliseCrossCheckUrl(u) {
   if (p.username || p.password || p.search || p.hash) return null;
   const port = p.port && !((p.protocol === 'https:' && p.port === '443')
     || (p.protocol === 'http:' && p.port === '80')) ? `:${p.port}` : '';
-  return `${p.protocol}//${p.hostname.toLowerCase()}${port}${p.pathname.replace(/\/+$/, '')}`;
+  // "node.example.org." is the same host as "node.example.org".
+  return `${p.protocol}//${p.hostname.toLowerCase().replace(/\.+$/, '')}${port}${p.pathname.replace(/\/+$/, '')}`;
 }
 
 /**
@@ -56,7 +57,7 @@ export function crossCheckUrlFromArgv(argv, primaryUrl) {
     throw new CrossCheckUrlRefused(`${found[0]} is not an https URL (plain http only on loopback) without credentials, query or fragment`);
   }
   const host = new URL(url).hostname;
-  if (SAME_SUBSTRATE.some((re) => re.test(host))) {
+  if (isPublicDefaultHost(url)) {
     throw new CrossCheckUrlRefused(`${host} is a dRPC host, the primary's own substrate, so it is not an independent node`);
   }
   if (primaryUrl && normaliseCrossCheckUrl(primaryUrl) === url) {

@@ -1,0 +1,57 @@
+{
+  "_comment": [
+    "WHICH RUNTIME REVISIONS AN ARTIFACT-RESOLUTION SIDECAR IS ACCEPTED FROM. A SECURITY-REVIEWED",
+    "TRUST TABLE: a change to this file needs a security review.",
+    "",
+    "Read at compile time by src/blocktracer/chain/source_display.nim. An",
+    "`artifact-resolution.json` sidecar is written after the capture by",
+    "tools/chain/resolve-frozen-artifacts.mjs --write, and it names the runtime revision",
+    "whose resolver answered in `measuredBy.runtimeCommit` (and may name the flake input in",
+    "`measuredBy.flakeInput`). The ingest reads a sidecar only when that revision is listed",
+    "here, under that input when the sidecar names one; any other sidecar is ignored and",
+    "reported, and the capture is published as if it had none.",
+    "",
+    "`pinned` lists one `{flakeInput, rev}` pair for each flake input whose runtime writes",
+    "sidecars, at the revision flake.lock records for it. An input whose runtime writes no",
+    "sidecar is not listed (tools/chain/lib/sidecar-runtimes.mjs says which inputs write",
+    "them, and why).",
+    "",
+    "`allowListed` lists further `{flakeInput, rev}` pairs, each with the `reason` it is",
+    "accepted. It stays empty until the repository's CODEOWNERS names the security reviewers",
+    "who own this file.",
+    "",
+    "Every entry in both lists carries `review`: who reviewed it (`by`) and the review records",
+    "it was bound under (`record`, a list of one or more `{id, date}` objects, each record with",
+    "its own non-empty `id` and the ISO date `YYYY-MM-DD` of that record, and optionally `bound`,",
+    "the commit that record's review section binds, as 40 lowercase hex; no other member).",
+    "tools/chain/frozen-bundles-selftest.mjs fails",
+    "on an empty `reason`, a missing or incomplete `review`, a revision listed in both lists, a",
+    "`pinned` entry for an input that writes no sidecar, and a `pinned` set that differs from",
+    "flake.lock, so a pin move updates this list in the same change.",
+    "",
+    "An entry may carry `conditions`: the review's requirements on that revision, verbatim, as",
+    "non-empty strings. They are recorded for the reader and for review; no code acts on them.",
+    "",
+    "A revision listed here only lets its sidecar be read: whether a class's source is shown is",
+    "still decided by tools/chain/source-display.json and the rules in source_display.nim."
+  ],
+  "format": "blocktracer/sidecar-runtimes@3",
+  "pinned": [
+    {
+      "flakeInput": "aztec-avm-runtime",
+      "rev": "44341aef94c6822ddf298ab9ab5eb399b05c7210",
+      "review": {
+        "by": "security review",
+        "record": [
+          { "id": "review-blocktracer-runtime-pin-e0f75963-457b2c7e.md", "date": "2026-12-20",
+            "bound": "f646d112ce6a8e26f68bdad7d218ca0fc12c3324" },
+          { "id": "review-aztec-runtime-range-abd5aade-f12b2495.md", "date": "2026-12-20" }
+        ]
+      },
+      "conditions": [
+        "live conditions: (a) a per-request replay budget before any on-demand replay; (b) the trusted-node rule (spec §4.9) met before live takes f12b2495+"
+      ]
+    }
+  ],
+  "allowListed": []
+}

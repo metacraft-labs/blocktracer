@@ -34,6 +34,13 @@ import std/json
 import ./store
 import ./paths
 import ./decode
+import ./session
+import ./entities
+# The one source-display rule, shared with the producer and the validator. It reads
+# a data table at compile time and imports nothing but the standard library.
+import ../blocktracer/chain/source_display
+import ../blocktracer/chain/display_decision   # the trace address's display decision
+export DisplayDecision, DisplayDecisionPair
 
 type
   BundleSource* = enum
@@ -105,32 +112,35 @@ proc resolveFromManifest*(chain: string, manifest: TraceManifest,
     sourceBundleId: id,
     path: sourceBundlePath(chain, codeHash, shortBundleHash(id)))
 
+proc storeReader(store: ObjectStore): PublishedRead =
+  ## `source_display.admissionOf`'s reader over the object store.
+  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string,
+                                     data: string] =
+    # The bytes too, so a bundle is checked against its id (`bundleBytesWhyNot`).
+    let raw = store.get(rel)
+    if not raw.found: return (false, nil, "", "")
+    try: (true, parseJson(raw.body), "", raw.body)
+    except CatchableError as e: (true, nil, rel & ": " & e.msg, raw.body)
+
+proc pointerReference(store: ObjectStore, chain, codeHash: string,
+                      judged, syntheticGeneration: bool): SourceBundleRef =
+  ## The bundle a class's pointer admits, through `source_display.admissionOf` (the
+  ## one admission function the producers and the validator use too), or `bsNone`
+  ## with the reason. A pointer that withdraws the class, or one that does not name
+  ## a single bundle by both its id and its path, reaches no bundle.
+  let a = admissionOf(chain, codeHash, judged, syntheticGeneration, storeReader(store))
+  if not a.admitted:
+    return SourceBundleRef(codeHash: codeHash, chain: chain, origin: bsNone,
+      reason: (if a.error.len > 0: a.error else: a.why))
+  SourceBundleRef(codeHash: codeHash, chain: chain, origin: bsPointer,
+    sourceBundleId: a.sourceBundleId, path: normalisePath(a.bundle))
+
 proc resolveFromPointer*(store: ObjectStore, chain, codeHash: string): SourceBundleRef =
   ## Follow `/src/{chain}/{codeHash}/current.json`. A missing pointer is the
-  ## ordinary "not verified yet" case, reported with its reason.
-  let p = sourceBundlePointerPath(chain, codeHash)
-  let r = store.getJson(p)
-  if not r.found:
-    return SourceBundleRef(codeHash: codeHash, chain: chain, origin: bsNone,
-      reason: "no source bundle published for this code hash")
-  if r.error.len > 0:
-    return SourceBundleRef(codeHash: codeHash, chain: chain, origin: bsNone,
-      reason: r.error)
-  let n = r.node
-  if n.kind != JObject:
-    return SourceBundleRef(codeHash: codeHash, chain: chain, origin: bsNone,
-      reason: p & ": pointer is not an object")
-  # The pointer may name the bundle by id or by its object path; both are in
-  # use across producers and neither is worth a contract change to unify.
-  let id = n{"sourceBundleId"}.getStr
-  var path = n{"bundle"}.getStr
-  if path.len == 0 and id.len > 0:
-    path = sourceBundlePath(chain, codeHash, shortBundleHash(id))
-  if path.len == 0:
-    return SourceBundleRef(codeHash: codeHash, chain: chain, origin: bsNone,
-      reason: p & ": pointer names neither 'sourceBundleId' nor 'bundle'")
-  SourceBundleRef(codeHash: codeHash, chain: chain, origin: bsPointer,
-    sourceBundleId: id, path: normalisePath(path))
+  ## ordinary "not verified yet" case, reported with its reason, and so is one that
+  ## withdraws the class. The pointer must name its bundle by both `sourceBundleId`
+  ## and `bundle`, and the two must be one bundle; anything else reaches no bundle.
+  pointerReference(store, chain, codeHash, judged = false, syntheticGeneration = false)
 
 proc resolveSourceBundle*(store: ObjectStore, chain: string,
                           manifest: TraceManifest, hasManifest: bool,
@@ -141,6 +151,63 @@ proc resolveSourceBundle*(store: ObjectStore, chain: string,
     let m = resolveFromManifest(chain, manifest, codeHash)
     if m.origin == bsManifest: return m
   resolveFromPointer(store, chain, codeHash)
+
+# ── WHICH CLASSES MAY BE SHOWN AT SOURCE LEVEL (Static-Site-Architecture §2.1a) ──
+#
+# Where `tools/chain/source-display.json` judges a chain, a class's source and debug
+# information are shown only from its `/src/{chain}/{codeHash}/current.json` pointer
+# and the bundle that pointer names, and only when that bundle states an admissible
+# binding and pin (`source_display.admissionOf`). A manifest's recommendation is
+# then not a way in: it is an immutable object written before anything was decided
+# about the class, so the bundle shown is the pointer's. An absent pointer, a
+# pointer that withdraws the class, or a bundle without a binding (every tree
+# written before the rule), is shown at the bytecode level. Outside the rule's
+# scope nothing changes.
+
+const BytecodeLevelReason* = "the source for this code is shown at the bytecode level"
+  ## The reason a withheld class's reference carries. It says what the reader gets,
+  ## and nothing about the source itself.
+
+# `sourceDisplayJudges` lives in `entities.nim`, which reads the txstate with it, and
+# is re-exported here for every caller that already asks this module.
+export entities.sourceDisplayJudges
+
+proc syntheticGeneration*(s: ChainSession): bool =
+  ## Whether the session's generation declares itself synthetic, which is half of
+  ## the demo fixture exemption (`source_display.isSyntheticFixtureBundle`).
+  s.provenanceKind == "synthetic"
+
+proc classSourceWhyNot*(store: ObjectStore, chain, codeHash: string,
+                        syntheticGeneration: bool): string =
+  ## `""` when the class's pointer and the bundle it names allow source-level
+  ## display, otherwise why not (`source_display.admissionOf`). Reads the two
+  ## published objects and nothing else.
+  let r = pointerReference(store, chain, codeHash, judged = true, syntheticGeneration)
+  if r.origin == bsPointer: "" else: r.reason
+
+proc resolveDisplayedSourceBundle*(store: ObjectStore, chain: string,
+                                   manifest: TraceManifest, hasManifest: bool,
+                                   codeHash: string,
+                                   judged, syntheticGeneration: bool): SourceBundleRef =
+  ## `resolveSourceBundle`, through the source-display rule: where the rule judges
+  ## the chain (`judged`, from `sourceDisplayJudges`), the class's pointer and its
+  ## bundle decide, and the reference is the pointer's or `bsNone` with
+  ## `BytecodeLevelReason`. Every SDK consumer that displays source goes through
+  ## this, so no reader can reach a bundle the decision withheld.
+  if not judged:
+    return resolveSourceBundle(store, chain, manifest, hasManifest, codeHash)
+  let r = pointerReference(store, chain, codeHash, judged = true, syntheticGeneration)
+  if r.origin != bsPointer:
+    return SourceBundleRef(codeHash: codeHash, chain: chain, origin: bsNone,
+      reason: BytecodeLevelReason)
+  r
+
+proc resolveDisplayedSourceBundle*(store: ObjectStore, s: ChainSession,
+                                   manifest: TraceManifest, hasManifest: bool,
+                                   codeHash: string): SourceBundleRef =
+  ## The same, with the scope and the synthetic declaration read from the session.
+  resolveDisplayedSourceBundle(store, s.chain, manifest, hasManifest, codeHash,
+                               sourceDisplayJudges(s), syntheticGeneration(s))
 
 proc decodeSourceBundle*(n: JsonNode): SourceBundle =
   result.schema = n{"schema"}.getInt
@@ -187,6 +254,51 @@ proc codeHashes*(facts: TransactionFacts): seq[string] =
   ## edges (§2.1a: keyed by code hash, never a column). Deduplicated, because a
   ## transaction touching one contract twice needs its source fetched once —
   ## which is the caching property §5 is built around.
+  ##
+  ## THE FACTS' CLAIM, NOT WHAT MAY BE SHOWN. A consumer that displays source, binds
+  ## an address to a class or derives a trace address reads `boundCodeEdges` /
+  ## `displayedCodeHashes` instead, which honour the generation's withholding.
   for e in facts.codeEdges:
     if e.codeHash.len > 0 and e.codeHash notin result:
       result.add e.codeHash
+
+proc boundCodeEdges*(v: TransactionView): seq[CodeEdge] =
+  ## The transaction's code edges as this generation may show them. Where its txstate
+  ## withholds its source (`TransactionView.sourceWithheld`, Source-Resolution §4.4)
+  ## the class its records name may not be the class it ran, so each edge keeps its
+  ## address and loses its class: no class pointer is read for it, no source is shown,
+  ## and no address is bound to a class on its word.
+  result = v.facts.codeEdges
+  if v.sourceWithheld.len > 0:
+    for e in result.mitems: e.codeHash = ""
+
+proc displayedCodeHashes*(v: TransactionView): seq[string] =
+  ## `codeHashes` over `boundCodeEdges`: empty for a withheld transaction.
+  for e in boundCodeEdges(v):
+    if e.codeHash.len > 0 and e.codeHash notin result:
+      result.add e.codeHash
+
+# ── THE DISPLAY DECISION, FOR THE TRACE'S ADDRESS (Trace-Artifacts.md §2.1a) ──
+#
+# The objects beside a trace container depend on which classes' source may be
+# shown, so that decision is an input of `traceArtifactId`. The client computes it
+# from the pointers this module already reads to show source: one per code hash the
+# transaction references, and, where the rule judges the chain, the bundle each
+# names. They are fetched before the trace, and nothing else is.
+
+proc displayDecisionFor*(store: ObjectStore, chain: string,
+                         codeHashes: openArray[string],
+                         judged, syntheticGeneration: bool): DisplayDecision =
+  ## The display decision over `codeHashes`, from their published pointers, by
+  ## the function the producers and the validator use.
+  decisionFromPointers(chain, codeHashes, judged, syntheticGeneration,
+                       storeReader(store))
+
+proc displayDecisionFor*(store: ObjectStore, s: ChainSession,
+                         v: TransactionView): DisplayDecision =
+  ## The same for one transaction, over the code hashes this generation lets it bind
+  ## (`displayedCodeHashes`: none for a withheld transaction, whose decision is the
+  ## empty set's), with the rule's scope and the synthetic declaration read from the
+  ## session.
+  displayDecisionFor(store, s.chain, displayedCodeHashes(v), sourceDisplayJudges(s),
+                     syntheticGeneration(s))

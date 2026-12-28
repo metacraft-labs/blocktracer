@@ -97,6 +97,7 @@ import { fileURLToPath } from "node:url";
 import { VIEWS } from "./views.mjs";
 import { buildEntityIndex } from "./lib/entities.mjs";
 import { staleness, when } from "./lib/build-freshness.mjs";
+import { BUNDLE_URL_PATTERN, bundleUrlOfPage } from "./lib/hydration-bundle.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolvePath(HERE, "..", "..");
@@ -104,11 +105,6 @@ const DIST = join(REPO_ROOT, "client", "dist");
 const DIST_HYDRATED = join(REPO_ROOT, "client", "dist-hydrated");
 const BUNDLE = join(REPO_ROOT, "client", "hydrate", "hydrate.js");
 export const MAP_PATH = join(HERE, "hydration-divergence.json");
-
-/** The `<script>` `layout.hydrationScriptTag()` emits. Matched on the URL
- *  rather than on the whole tag so an attribute-order change in the SSR
- *  codegen does not read as "the bundle stopped shipping". */
-const BUNDLE_URL = "/assets/hydrate.js";
 
 /** Classes the bundle adds that the stylesheet is right not to have a rule for.
  *
@@ -434,7 +430,7 @@ function measureRoutes() {
       id: v.id,
       route,
       capturedFrom: v.hydrated ? "hydrated" : "plain",
-      shipsBundle: served.body.includes(BUNDLE_URL),
+      shipsBundle: bundleUrlOfPage(served.body) !== null,
     });
   }
   rows.sort((a, b) => a.id.localeCompare(b.id));
@@ -451,7 +447,7 @@ export function buildMap(rows) {
       "of a build no visitor is served. Regenerate with " +
       "`just capture-hydration-divergence-write`; `just capture-hydration-divergence` " +
       "fails when this file and the built trees disagree.",
-    bundleUrl: BUNDLE_URL,
+    bundleUrl: BUNDLE_URL_PATTERN,
     views: Object.fromEntries(
       rows.map((r) => [r.id, { route: r.route, capturedFrom: r.capturedFrom, shipsBundle: r.shipsBundle }]),
     ),

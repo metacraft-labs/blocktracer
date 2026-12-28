@@ -253,6 +253,8 @@ const CONDITIONS = Object.freeze({
   // trace it, and a re-decided set retries it (lib/redecided-set.mjs).
   'replay-budget-exhausted': 'runtime-budget-exceeded',
   'beyond-this-run-budget': 'not-attempted',
+  // The replay is done and its trace recorded; only the file has not arrived. Site publish only.
+  'trace-not-in-the-archive-yet': 'trace-pending',
   // ── THREE CONDITIONS, ONE REASON, AND THAT IS THE POINT OF THE INDIRECTION ──────────
   //
   // A CONDITION is what a producer observed; a REASON is what the row says. These three
@@ -279,6 +281,9 @@ const CONDITIONS = Object.freeze({
   // sources, never about the transaction, and re-running repairs it.
   'node-cross-check-mismatch-this-run': 'not-attempted',
   'node-cross-check-unreachable-this-run': 'not-attempted',
+  // The declaration of the node a replay reads from ended while the run was going on (§4.9). A
+  // fact about our configuration; re-running with a declared node repairs it.
+  'replay-node-refused-this-run': 'not-attempted',
   // ── AND THE FOURTH, WHICH IS THE ONE 912 ROWS WERE PUBLISHED WITHOUT ─────────────────
   //
   // The producer watched the NODE prune the body — a real observation, and the only one
@@ -731,7 +736,7 @@ export function refuseSettledNotFoundStoreNotAsked({ where }) {
  *  ones a `withheld-no-terms` row keeps. Everything else on a row — the replay's verdict,
  *  effects, container, recorder, detail — was derived from the body. */
 export const BLOCK_SUPPLIED_FIELDS = Object.freeze(
-  ['txHash', 'blockNumber', 'txIndexInBlock', 'revertCode', 'transactionFee',
+  ['txHash', 'blockNumber', 'txIndexInBlock', 'blockHash', 'revertCode', 'transactionFee',
    // Derived from the fee and from the chain's execution partition, not from the body
    // (lib/producer-facts.mjs `costVectorForRow`, `executionsForRow`).
    'cost', 'executions', 'effectVisible', 'firstInBlock']);

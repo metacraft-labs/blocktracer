@@ -1,0 +1,22 @@
+{
+  "_comment": [
+    "CLASSES WHOSE SOURCE A DEPLOY MAY STOP SHOWING. A REVIEWED ALLOW-LIST: a change to this",
+    "file needs the same review as tools/chain/source-display.json.",
+    "",
+    "Read by src/blocktracer_served_trees.nim, the tree half of",
+    "tools/chain/check-served-trees.mjs (Static-Site-Architecture.md §2.1a, \"A client is not",
+    "shipped ahead of the pointers it reads\"). A class whose source the served tree showed",
+    "before (a served manifest recommends a bundle for it, or a served pointer names one) and",
+    "that the current decision shows at the bytecode level fails the deploy unless it is",
+    "listed here.",
+    "",
+    "`drops` lists `{chain, codeHash, reason, review}`. `review` is `{by, record}`, and",
+    "`record` lists one or more `{id, date}` review records, each with a non-empty id and the",
+    "ISO date (YYYY-MM-DD) of that record. The check refuses the file when an entry breaks",
+    "that shape, and refuses any format other than the one below.",
+    "",
+    "It is empty: no drop has been reviewed."
+  ],
+  "format": "blocktracer/source-display-drops@1",
+  "drops": []
+}

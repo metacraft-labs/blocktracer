@@ -137,6 +137,27 @@ export const EXIT_USAGE = 2;
 // a timer firing into it must not colour the unit red nor read as success that
 // published something. The infra unit lists it in `SuccessExitStatus`.
 export const EXIT_CAUGHT_UP = 75;
+// A publish that switched the chain and then found a concurrent publish had changed
+// a source pointer it wrote (`blocktracer-publish` exit 4). Not in the unit's
+// `SuccessExitStatus`, so the unit is red until a later tick has re-run the range.
+export const EXIT_PUBLISH_RACED = 4;
+
+/**
+ * The range a raced publish left to re-run, or null. `ingest-range.mjs` marks a
+ * range `publishRaced` when its publish exits 4, and the next tick runs that range
+ * again before any new one: re-running it re-ingests the covered set and re-publishes
+ * the generation's source pointers. The lowest marked range first.
+ */
+export function racedRange(ledger) {
+  let best = null;
+  for (const [key, r] of Object.entries(ledger?.ranges ?? {})) {
+    const m = /^(\d+)-(\d+)$/.exec(key);
+    if (!m || r?.publishRaced !== true) continue;
+    const from = Number(m[1]), to = Number(m[2]);
+    if (best === null || from < best.from) best = { kind: 'range', from, to, rerun: true };
+  }
+  return best;
+}
 
 /**
  * The endpoint each slug is followed from — a TABLE, not a rule.
@@ -427,7 +448,8 @@ async function main() {
   }
 
   const head = o.belowFinalized ? finalized : tip;
-  const plan = planRange({ highest, head, maxBlocks: o.maxBlocks, startAt: o.startAt });
+  const plan = racedRange(ledger)
+    ?? planRange({ highest, head, maxBlocks: o.maxBlocks, startAt: o.startAt });
 
   if (plan.kind === 'usage') { say(plan.message); process.exit(EXIT_USAGE); }
   if (plan.kind === 'refused') { say(`refusing (${plan.reason}): ${plan.message}`); process.exit(EXIT_REFUSED); }

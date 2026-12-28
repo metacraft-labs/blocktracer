@@ -8,7 +8,7 @@
 // (Data-Contract): `provenance.endpoint` and `provenance.rerecordings[].url`. Anything else
 // URL-ish is refused, exit 65.
 import { provenanceValueProblems } from './provenance-scan.mjs';
-import { NODE_TRUST_KINDS, LABEL_RE, DECISION_ID_RE } from './node-trust.mjs';
+import { recordedReplayNodeProblems } from './node-trust.mjs';
 
 export class ProvenanceNotPublishable extends Error {
   constructor(tool, problems) {
@@ -27,20 +27,11 @@ export function publishableProblems(snapshot) {
   delete p.endpoint;
   if (Array.isArray(p.rerecordings)) for (const r of p.rerecordings) if (r && typeof r === 'object') delete r.url;
   const problems = provenanceValueProblems(snapshot).map((path) => `${path} holds a URL, host or IP address`);
-  const rn = p.replayNode;
-  if (rn !== undefined) {
-    if (!rn || typeof rn !== 'object' || Array.isArray(rn)) problems.push('provenance.replayNode is not an object');
-    else {
-      for (const k of Object.keys(rn)) {
-        if (!['kind', 'label', 'decision'].includes(k)) problems.push(`provenance.replayNode.${k} is not a published member (kind, label, decision)`);
-      }
-      if (!NODE_TRUST_KINDS.includes(rn.kind)) problems.push(`provenance.replayNode.kind ${JSON.stringify(rn.kind)} is not one of ${NODE_TRUST_KINDS.join(', ')}`);
-      if (typeof rn.label !== 'string' || !LABEL_RE.test(rn.label)) problems.push('provenance.replayNode.label is not a plain label');
-      if (rn.decision !== undefined && !(typeof rn.decision === 'string' && DECISION_ID_RE.test(rn.decision))) {
-        problems.push('provenance.replayNode.decision is not an operator decision id (q-YYYYMMDDTHHMMSS-xxxxxx), and prose is never published');
-      }
-    }
-  }
+  // Every place that records a replay node: the snapshot, its re-recordings, and each row.
+  const recorded = [[p.replayNode, 'provenance.replayNode'],
+    ...(Array.isArray(p.rerecordings) ? p.rerecordings : []).map((r, i) => [r?.replayNode, `provenance.rerecordings[${i}].replayNode`]),
+    ...(Array.isArray(snapshot.transactions) ? snapshot.transactions : []).map((t, i) => [t?.replayNode, `transactions[${i}].replayNode`])];
+  for (const [rn, path] of recorded) if (rn !== undefined) problems.push(...recordedReplayNodeProblems(rn, path));
   return problems;
 }
 

@@ -16,7 +16,8 @@
 // must go red. A needle that is no longer in the source fails the arm rather than passing
 // it, so an arm a later edit made unkillable is reported, not counted.
 
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync }
+import { createHash } from 'node:crypto';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync, statSync, copyFileSync }
   from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -24,7 +25,10 @@ import { spawnSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 
-import { computeDelta, publishDelta, auditTree, readSealedHistory, InputRefused } from './site-publish.mjs';
+import { computeDelta, publishDelta, auditTree, readSealedHistory, InputRefused, replacingTooLong } from './site-publish.mjs';
+import { archiveNames } from './lib/stated-bytes.mjs';
+import { replayTransaction } from './lib/replay.mjs';
+import { writeMetaDatV7Stub, STUB_META_AT } from './lib/meta-dat-v7-stub.mjs';
 import { BodyRecheckMissing, retainedBodyReader } from './lib/body-recheck.mjs';
 import { sealRedecidedSet, readSealedRedecidedSet, RedecidedSetRefused, REDECIDED_FORMAT,
   admitWhenLoadBelow, admissionOpen, parseMaxLoad5, leavePending }
@@ -34,6 +38,9 @@ import { deletionList, walkTxCursors, v5BlockCursors, DeletionListRefused }
   from './v5-deletion-list.mjs';
 import { SNAPSHOT_FORMAT, STATED_FACTS_FORMAT } from './lib/snapshot-format.mjs';
 import { CLEARED_BODY_SOURCES } from './lib/refusal.mjs';
+import { useMetaDatV7Stub } from './lib/meta-dat-v7-stub.mjs';
+// The replaying tools this runs as children refuse to start without a meta.dat 7 converter.
+useMetaDatV7Stub();
 
 const here = dirname(fileURLToPath(import.meta.url));
 let asserted = 0, failed = 0;
@@ -121,6 +128,100 @@ test('L2 — the delta publishes every trace, node, store and unlabelled, with i
   ck('the follower\'s snapshot is not modified by the delta', JSON.stringify(follower) === followerBytes);
 }
 
+test('S5-CONTAINER-BYTES — files that are not the bytes the row names are "not there yet": held, named, counted');
+{
+  // A row that states its bytes is read from the archive under the keys that name them
+  // (`archiveNames`: <tx>.<digest:16>.ct, <tx>.<digest:16>.json), so a replaced trace arrives
+  // beside the old one. A container that has not arrived is MISSING; a file there with other
+  // bytes, or a container there without its stated sources, is REPLACING. Both are held.
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const [RA, RB, RE, RC, RD] = [31, 32, 35, 33, 34].map(h);
+  const row = (t, extra) => traced(12, t, { bodySource: 'store', ...extra });
+  const rA = row(RA, { containerSha256: sha(`CT-${RA}`), sourcesSha256: sha(`{"s":"${RA}"}`) });   // both there
+  const rB = row(RB, { containerSha256: sha(`CT-NEW-${RB}`) });                                    // not arrived
+  const rE = row(RE, { containerSha256: sha(`CT-NEW-${RE}`) });                                    // other bytes under its key
+  const rC = row(RC, { containerSha256: sha(`CT-${RC}`), sourcesSha256: sha('{"new":1}') });       // stated sources not there
+  const rD = row(RD, { containerSha256: sha(`CT-${RD}`) });                                        // decided with no sources file
+  const placed = [];
+  const put = (name, bytes) => { writeFileSync(join(cap, name), bytes); placed.push(name); };
+  put(archiveNames(rA).ct, `CT-${RA}`); put(archiveNames(rA).sources, `{"s":"${RA}"}`);
+  put(`${RB}.ct`, `CT-OLD-${RB}`);                                     // the old name: never read for a digest row
+  put(archiveNames(rE).ct, `CT-OTHER-${RE}`);
+  put(archiveNames(rC).ct, `CT-${RC}`);
+  put(archiveNames(rD).ct, `CT-${RD}`); put(`${RD}.json`, '{"old":1}'); // an old-name sources file: not this row's
+  const f = { ...follower, transactions: [...follower.transactions, rA, rB, rE, rC, rD] };
+  const d = computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet', replacingState: {} });
+  const runs = d.manifest.pending?.replacing ?? {};
+  ck('other bytes under the row\'s key and a container without its stated sources are held and named as replacing, run 1; a container that has not arrived is not held',
+     d.manifest.pending?.fromBlock === 12 && JSON.stringify(runs) === JSON.stringify({ [RC]: 1, [RE]: 1 })
+     && d.manifest.pending.missing === 2
+     && d.manifest.pending.replacingNote === 'the follower is replacing this trace, the next run should pass');
+  ck('…and the rows whose files are their bytes are not among them', !(RA in runs) && !(RD in runs) && !(RB in runs));
+  const alone = computeDelta({ follower: { ...follower, transactions: [...follower.transactions, rA, rD] },
+    mirrorDir: mirror, instance: 'aztec-testnet' });
+  const pub = (t) => alone.snapshot.transactions.find((x) => x.txHash === t);
+  ck('CONTROL: alone, the rows whose files match publish their traces, read from the digest keys; the row decided without sources copies none (an old-name file is not its)',
+     alone.manifest.pending === null && pub(RA)?.outcome === 'replayed' && pub(RD)?.outcome === 'replayed'
+     && alone.copies.some(([s, rel]) => s === join(cap, archiveNames(rA).ct) && rel === `ct/${RA}.ct`)
+     && alone.copies.some(([s, rel]) => s === join(cap, archiveNames(rA).sources) && rel === `sources/${RA}.json`)
+     && !alone.copies.some(([, rel]) => rel === `sources/${RD}.json`));
+  const bare = computeDelta({ follower: { ...follower, transactions: [...follower.transactions, row(RB, {})] },
+    mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('a row with neither digest is read under the old names, as before (by presence and size only)',
+     bare.manifest.pending === null && bare.snapshot.transactions.some((t) => t.txHash === RB && t.outcome === 'replayed')
+     && bare.copies.some(([s]) => s === join(cap, `${RB}.ct`)));
+  const third = computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet',
+    replacingState: { [RE]: { blockHash: null, runs: 2 }, [RC]: { blockHash: null, runs: 1 } } });
+  ck('runs count across runs (the state), and the same transaction held in 3 runs in a row is an error (replacingTooLong); one held twice is not yet',
+     third.manifest.pending.replacing[RE] === 3 && third.manifest.pending.replacing[RC] === 2
+     && replacingTooLong(third.manifest).join() === RE && replacingTooLong(d.manifest).length === 0);
+  for (const name of placed) rmSync(join(cap, name));
+}
+
+test('the archive holds the container as the uploader makes it (meta.dat 7), and its row is PUBLISHED');
+{
+  // The live pipeline, end to end at its two joins: the follower's replay (lib/replay.mjs, a stub
+  // driver writing a compact container whose stand-in meta.dat is 6), the uploader's step (it
+  // runs meta-dat-v7 on its own copy and uploads that copy under the row's key), and the site's
+  // delta over the mirror of that archive. The row's digest must name the uploaded bytes.
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const PX = h(61);
+  const work = join(tmp, 'pipeline'); mkdirSync(work, { recursive: true });
+  const convert = writeMetaDatV7Stub(work);
+  const ct6 = Buffer.alloc(64, 0x41);
+  Buffer.from([0xc0, 0xde, 0x72, 0xac, 0xe2]).copy(ct6, 0); ct6[5] = 6; ct6[16] = 1; ct6[STUB_META_AT] = 6;
+  writeFileSync(join(work, 'ct6.bytes'), ct6);
+  const payload = JSON.stringify({ l2BlockNumber: 13, txIndexInBlock: 0, preStateReadAt: 12,
+    contractReferenceBlock: 12, rounds: 1, seedSize: 64, instructionsExecuted: 7,
+    published: { revertCode: 0 }, replayed: { revertCode: 0 },
+    verdict: { reproduced: true, matched: 1, mismatched: 0 }, mismatches: [],
+    recording: { bytes: 64, steps: 7, logEvents: 6 }, roots: {}, rootsAnyAgree: true, skipped: [] });
+  const driver = join(work, 'driver.sh');
+  writeFileSync(driver, `#!/bin/sh\nct=""\nwhile [ "$#" -gt 0 ]; do\n  [ "$1" = "--ct" ] && ct="$2"\n  shift\ndone\n`
+    + `cat '${join(work, 'ct6.bytes')}' > "$ct"\ncat <<'JSON'\n${payload}\nJSON\nexit 0\n`, { mode: 0o755 });
+  const follow = join(work, 'follower'); mkdirSync(join(follow, 'ct'), { recursive: true });
+  const decided = await replayTransaction({ nodeBin: driver, runtime: work, url: 'http://unused', txHash: PX,
+    blockNumber: 13, ctPath: join(follow, 'ct', `${PX}.ct`), ctRelative: `ct/${PX}.ct`,
+    sourcesPath: join(follow, 'sources', `${PX}.json`), sourcesRelative: `sources/${PX}.json`,
+    avm: driver, ctWriter: driver, metaDatV7: convert });
+  // THE UPLOADER: a copy, converted, uploaded under the row's key (infra services/blocktracer-ingest)
+  const row = traced(13, PX, { bodySource: 'node', blockHash: h(1013), containerSha256: decided.containerSha256,
+    containerBytes: decided.containerBytes });
+  const upload = join(work, 'upload.ct');
+  copyFileSync(join(follow, 'ct', `${PX}.ct`), upload);
+  const up = spawnSync(convert, [upload], { encoding: 'utf8' });
+  const key = archiveNames(row).ct;
+  copyFileSync(upload, join(cap, key));
+  const d = computeDelta({ follower: { ...follower, blocks: [...follower.blocks, block(14)],
+    transactions: [...follower.transactions, row] }, mirrorDir: mirror, instance: 'aztec-testnet', replacingState: {} });
+  const out = d.snapshot.transactions.find((t) => t.txHash === PX);
+  ck('a replayed row states the CONVERTED container (meta.dat 7), so the uploader\'s converted copy is its bytes and the site publishes it',
+     decided.replayed === true && up.status === 0 && readFileSync(upload)[STUB_META_AT] === 7
+     && decided.containerSha256 === sha(readFileSync(upload)) && d.manifest.pending === null
+     && out?.outcome === 'replayed' && d.copies.some(([src, rel]) => src === join(cap, key) && rel === `ct/${PX}.ct`));
+  rmSync(join(cap, key));
+}
+
 test('L2 — the terms gate is an allow-list: a body source that is not cleared is withheld');
 {
   // The same traced row, container in the mirror, from an UNLISTED source and (the control)
@@ -153,15 +254,273 @@ test('L2 — the terms gate is an allow-list: a body source that is not cleared 
      Object.keys(CLEARED_BODY_SOURCES).sort().join() === 'node,store');
 }
 
-test('L2 — a trace that has not reached the archive holds back its block and above');
+test('L2 — a trace that has not reached the archive holds nothing back: its transaction is published as trace-pending');
 {
+  // Two of block 12, not in hash order and one of them listed twice, and one of block 13.
+  const [LATE_2, LATE_3] = ['0', 'f'].map((c) => `0x${c.repeat(64)}`);
+  const late = (n, h) => traced(n, h, { bodySource: 'store' });
   const f = { ...follower, transactions: [...follower.transactions,
-    traced(12, LATE, { bodySource: 'store' })] };
+    late(12, LATE), late(12, LATE_2), late(12, LATE), late(13, LATE_3)] };
   const d = computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet' });
-  ck('the head stops below the pending block', d.manifest.head === 11
-     && d.manifest.pending?.fromBlock === 12);
-  ck('…and no row at or above it is in the snapshot',
-     d.snapshot.transactions.every((t) => t.blockNumber <= 11));
+  const LATES = [LATE, LATE_2, LATE_3];
+  const rowOf = (x, tx) => x.snapshot.transactions.find((t) => t.txHash === tx) ?? {};
+  ck('nothing is held: the head is the follower\'s, and the manifest counts the three on their way and the oldest block',
+     d.manifest.head === 13 && d.manifest.pending === null
+     && JSON.stringify(d.manifest.tracesOnTheirWay) === JSON.stringify({ count: 3, oldestBlock: 12, wrongFiles: [] }));
+  ck('each is trace-pending in outcome and reason, says the trace is recorded, and names no container',
+     LATES.every((x) => { const r = rowOf(d, x); return r.outcome === 'trace-pending'
+       && r.refusalReason === 'trace-pending' && /trace is recorded/.test(r.reason)
+       && !('container' in r) && !('containerBytes' in r); })
+     && !d.copies.some(([, rel]) => LATES.some((x) => rel.includes(x))));
+  ck('…and keeps what the finished replay established',
+     LATES.every((x) => { const r = rowOf(d, x); return r.effects?.matched === 3 && r.recording?.steps === 9
+       && r.recordedBy === 'abc' && r.bodySource === 'store'; }));
+  ck('the manifest lists as traced exactly the transactions published with a trace',
+     d.manifest.traced.slice().sort().join() === [NODE, STORE, UNLAB].sort().join());
+  // The container arrives: the same row is published with its trace.
+  for (const x of LATES) writeFileSync(join(cap, `${x}.ct`), `CT-${x}`);
+  const at = (base) => computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet', base });
+  const served = at(d.manifest);
+  ck('CONTROL: once the containers are there the same rows publish their traces, and none is on its way',
+     LATES.every((x) => rowOf(served, x).outcome === 'replayed' && !rowOf(served, x).refusalReason)
+     && served.manifest.tracesOnTheirWay.count === 0 && served.manifest.tracesOnTheirWay.oldestBlock === null
+     && LATES.every((x) => served.manifest.traced.includes(x)));
+  for (const x of LATES) rmSync(join(cap, `${x}.ct`));
+  const still = at(d.manifest);
+  ck('one that was published without its trace stays pending below the published head, and holds nothing',
+     still.manifest.pending === null && still.manifest.head === 13 && still.manifest.tracesOnTheirWay.count === 3);
+  const gone = at(served.manifest);
+  ck('a transaction whose trace is already served never goes back to pending: its block is held instead',
+     gone.manifest.head === 11 && gone.manifest.pending?.fromBlock === 12 && gone.manifest.pending.missing === 3
+     && gone.manifest.tracesOnTheirWay.count === 0 && gone.manifest.changed === false);
+  const oldBase = at({ head: 12, generation: 'r000000000000' });
+  ck('a base manifest that does not say which traces it serves holds every such row it covers, and none above it',
+     oldBase.manifest.pending?.fromBlock === 12 && oldBase.manifest.pending.missing === 2);
+  // Only the site publish knows whether a file has arrived, so no input may say so.
+  const bad = { txHash: h(61), blockNumber: 12, txIndexInBlock: 0, outcome: 'trace-pending',
+    refusalReason: 'trace-pending', reason: 'r' };
+  const base = { follower, mirrorDir: mirror, instance: 'aztec-testnet' };
+  const refuses = (x) => { try { computeDelta({ ...base, ...x }); return false; } catch (e) {
+    return e instanceof InputRefused && /only the site publish writes/.test(e.message); } };
+  ck('an input that carries trace-pending is refused: the follower, a history, a re-decided set; and the reason alone is enough',
+     refuses({ follower: { ...follower, transactions: [...follower.transactions, bad] } })
+     && refuses({ follower: { ...follower, transactions: [...follower.transactions, { ...bad, outcome: 'refused' }] } })
+     && refuses({ history: { provenance: prov, blocks: [], transactions: [bad] }, fromBlock: 10 })
+     && refuses({ redecided: [{ set: { transactions: [bad] }, dir: 'a-set' }] }));
+}
+
+test('L2 — late traces: at most --late-limit per run, oldest first, and new blocks never wait for them');
+{
+  const [L1, L2, L3, NEW] = [71, 72, 73, 74].map(h);
+  const [SRC] = [75].map(h);
+  const f = { ...follower, blocks: [...follower.blocks, block(14)], transactions: [...follower.transactions,
+    traced(12, L3, { txIndexInBlock: 2 }), traced(12, L2, { txIndexInBlock: 1 }), traced(11, L1, { txIndexInBlock: 5 })] };
+  const run = (x) => computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet', ...x });
+  const outcomes = (d) => [L1, L2, L3].map((x) => d.snapshot.transactions.find((t) => t.txHash === x).outcome).join();
+  const first = run({ lateLimit: 2 });
+  ck('the fixture: a first publish has the three without their traces, and the limit does not touch it',
+     outcomes(first) === 'trace-pending,trace-pending,trace-pending' && first.manifest.lateTraces.added === 0);
+  for (const x of [L1, L2, L3, NEW]) writeFileSync(join(cap, `${x}.ct`), `CT-${x}`);
+  const second = run({ base: first.manifest, lateLimit: 2 });
+  ck('two arrive, the two oldest by block and place; the third stays exactly as it was published',
+     outcomes(second) === 'replayed,replayed,trace-pending'
+     && JSON.stringify(second.manifest.lateTraces) === JSON.stringify({ added: 2, left: 1, limit: 2 })
+     && JSON.stringify(second.snapshot.transactions.find((t) => t.txHash === L3))
+        === JSON.stringify(first.snapshot.transactions.find((t) => t.txHash === L3)));
+  ck('…and the run publishes, though it has no new block', second.manifest.head === first.manifest.head && second.manifest.changed === true);
+  const third = run({ base: second.manifest, lateLimit: 2 });
+  ck('the next run adds the third, and the one after it has nothing to publish',
+     outcomes(third) === 'replayed,replayed,replayed' && third.manifest.lateTraces.added === 1 && third.manifest.changed === true
+     && run({ base: third.manifest, lateLimit: 2 }).manifest.changed === false);
+  const withNew = computeDelta({ follower: { ...f, transactions: [...f.transactions, traced(14, NEW)] }, mirrorDir: mirror,
+    instance: 'aztec-testnet', base: { ...first.manifest, head: 13 }, lateLimit: 1 });
+  ck('a new block and its trace are published beside them, outside the limit',
+     withNew.manifest.head === 14 && withNew.snapshot.transactions.find((t) => t.txHash === NEW).outcome === 'replayed'
+     && withNew.manifest.lateTraces.added === 1 && withNew.manifest.lateTraces.left === 2);
+  ck('without a limit all three are added at once', outcomes(run({ base: first.manifest })) === 'replayed,replayed,replayed');
+
+  // A trace whose stated source file is not there yet: the oldest of all, already published.
+  const half = traced(10, SRC, { txIndexInBlock: 1, containerSha256: createHash('sha256').update('CT').digest('hex'),
+    sourcesSha256: 'ab'.repeat(32) });
+  writeFileSync(join(cap, archiveNames(half).ct), 'CT');
+  const waits = computeDelta({ follower: { ...f, transactions: [...f.transactions, half] }, mirrorDir: mirror,
+    instance: 'aztec-testnet', base: first.manifest, lateLimit: 2 });
+  ck('one whose files are not whole neither stops the site nor uses up the limit, and is named',
+     waits.manifest.head === first.manifest.head && waits.manifest.pending === null && outcomes(waits) === 'replayed,replayed,trace-pending'
+     && waits.snapshot.transactions.find((t) => t.txHash === SRC).outcome === 'trace-pending'
+     && waits.manifest.tracesOnTheirWay.wrongFiles.join() === SRC);
+  rmSync(join(cap, archiveNames(half).ct));
+  for (const x of [L1, L2, L3, NEW]) rmSync(join(cap, `${x}.ct`));
+}
+
+test('L2 — a block that lists a transaction with no row holds back its block and above');
+{
+  // A reorganisation moved ROWLESS into block 12, which lists it; its row comes with a later
+  // follower tick (`reinclusionPending`). The control lists it WITH its row.
+  const ROWLESS = `0x${'b'.repeat(64)}`;
+  const listing = (withRow) => ({ ...follower,
+    blocks: follower.blocks.map((b) => (b.number === 12 ? { ...b, transactions: [ROWLESS] } : b)),
+    transactions: withRow ? [...follower.transactions, { txHash: ROWLESS, blockNumber: 12,
+      txIndexInBlock: 1, revertCode: 0, outcome: 'not-attempted', refusalReason: 'not-attempted', reason: 'moved' }]
+      : follower.transactions });
+  const d = computeDelta({ follower: listing(false), mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('the head stops below the listing block, and the manifest names it and the transaction',
+     d.manifest.head === 11 && d.manifest.rowless?.fromBlock === 12
+     && d.manifest.rowless?.transactions?.join() === ROWLESS && d.manifest.rowless?.missing === 1
+     && d.manifest.pending === null);
+  ck('…no row is invented for it, and no block or row at or above 12 is published',
+     !d.snapshot.transactions.some((t) => t.txHash === ROWLESS)
+     && d.snapshot.blocks.every((b) => b.number <= 11)
+     && d.snapshot.transactions.every((t) => t.blockNumber <= 11));
+  const c = computeDelta({ follower: listing(true), mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('CONTROL: with its row the same block publishes, and nothing is held',
+     c.manifest.head === 13 && c.manifest.rowless === null
+     && c.snapshot.transactions.some((t) => t.txHash === ROWLESS));
+  // Already published (base head 13): holding there would only move the stop to the pack's
+  // "head below the published one", so the listing publishes, as a late row does, and is named.
+  const p = computeDelta({ follower: listing(false), mirrorDir: mirror, instance: 'aztec-testnet',
+    base: { head: 13, generation: 'r000000000000' } });
+  ck('…but in a block already published it is not held, and the manifest names it there',
+     p.manifest.head === 13 && p.manifest.rowless === null
+     && JSON.stringify(p.manifest.rowlessPublished) === JSON.stringify([{ txHash: ROWLESS, block: 12 }]));
+  // Its row is still at 13, where it was before the move, and a trace held at 13 cuts that
+  // row: block 12 would be published listing a transaction the snapshot does not carry.
+  // (Its index in block 13 does not matter here.)
+  const cut = { ...listing(false), transactions: [...follower.transactions,
+    { txHash: ROWLESS, blockNumber: 13, txIndexInBlock: 1, revertCode: 0, outcome: 'not-attempted',
+      refusalReason: 'not-attempted', reason: 'orphaned' }, traced(13, LATE, { bodySource: 'store' })] };
+  // Held because the site already serves its trace and the container is gone.
+  const k = computeDelta({ follower: cut, mirrorDir: mirror, instance: 'aztec-testnet',
+    base: { head: 11, generation: 'r000000000000', traced: [LATE] } });
+  ck('…a row cut by a hold above its listing block holds that block too (pending and rowless both named)',
+     k.manifest.head === 11 && k.manifest.pending?.fromBlock === 13 && k.manifest.rowless?.fromBlock === 12
+     && k.manifest.rowless?.transactions?.join() === ROWLESS);
+  const upper = { ...listing(true), blocks: listing(true).blocks.map((b) => (b.number === 12
+    ? { ...b, transactions: [`0x${'B'.repeat(64)}`] } : b)) };
+  const u = computeDelta({ follower: upper, mirrorDir: mirror, instance: 'aztec-testnet' });
+  ck('…and a listing that differs from its row only in letter case is not held',
+     u.manifest.head === 13 && u.manifest.rowless === null);
+}
+
+test('the runs in a row are kept by the tick (--replacing-state), published or not');
+{
+  // Real ticks through the CLI, each reading and rewriting the state file. No --base moves between
+  // them unless a tick publishes, as in the site tick, whose last manifest moves only on a publish.
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const RS = h(51), RN = h(52);
+  // other bytes under the key the held row names; the old bytes under their own key, for the row that frees it
+  const RS_HELD = archiveNames({ txHash: RS, containerSha256: sha(`CT-NEW-${RS}`) }).ct, RS_FREE = archiveNames({ txHash: RS, containerSha256: sha(`CT-OLD-${RS}`) }).ct;
+  writeFileSync(join(cap, RS_HELD), `CT-OLD-${RS}`); writeFileSync(join(cap, RS_FREE), `CT-OLD-${RS}`);
+  const row = (hash) => traced(13, RS, { bodySource: 'node', containerSha256: sha(`CT-NEW-${RS}`), blockHash: hash });
+  const snapOf = (name, rows, extraBlocks = []) => {
+    const dir = join(tmp, `rs-${name}`); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'snapshot.json'), JSON.stringify({ ...follower,
+      blocks: [...follower.blocks, ...extraBlocks.map(block)],
+      transactions: [traced(10, NODE, { bodySource: 'node' }), ...rows] }));
+    return dir;
+  };
+  // The last manifests a tick may be given: at head 12 the held snapshots publish nothing.
+  const base13 = join(tmp, 'rs-base-13.json'), base12 = join(tmp, 'rs-base-12.json');
+  writeFileSync(base13, JSON.stringify({ head: 13, generation: 'r000000000000' }));
+  writeFileSync(base12, JSON.stringify({ head: 12, generation: 'r000000000000' }));
+  // A state file read without throwing: an arm must go red, never end the suite (a mutant
+  // that expects the suite to die on one refusal would otherwise see this arm's ENOENT).
+  const stateOf = (p) => { try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; } };
+  let tickNo = 0;
+  const tick = (snap, state, base = base12) => {
+    const out = join(tmp, `rs-out-${++tickNo}`);
+    const r = spawnSync(process.execPath, [join(here, 'site-publish.mjs'), 'delta', '--snapshot', snap,
+      '--mirror', mirror, '--instance', 'aztec-testnet', '--out', out,
+      ...(state ? ['--replacing-state', state] : []), ...(base ? ['--base', base] : [])], { encoding: 'utf8' });
+    let m = null; try { m = JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { /* none */ }
+    return { status: r.status, stderr: r.stderr, m, out };
+  };
+  const held = snapOf('held', [row(h(1013))]);
+  // 1. three unpublished ticks with the same hold
+  const st1 = join(tmp, 'rs-state-1.json');
+  const t1 = tick(held, st1), t2 = tick(held, st1), t3 = tick(held, st1);
+  const mode = existsSync(st1) ? (statSync(st1).mode & 0o777) : -1;
+  ck('three unpublished ticks in a row with the same hold: runs 1, 2, 3, and the third is an error (exit 1, named); the file is private',
+     t1.status === 0 && t2.status === 0 && t3.status === 1
+     && t1.m?.pending?.replacing?.[RS] === 1 && t2.m?.pending?.replacing?.[RS] === 2 && t3.m?.pending?.replacing?.[RS] === 3
+     && t1.m?.changed === false && t2.m?.changed === false && t3.m?.changed === false
+     && /ERROR: 1 transaction\(s\) held as "the follower is replacing this trace, the next run should pass"/.test(t3.stderr)
+     && t3.m?.replacingState === 'kept' && mode === 0o600);
+  // 2. released on the second, held again later: 1 again; another replacement of it: 1 again
+  const st2 = join(tmp, 'rs-state-2.json');
+  const free = snapOf('free', [traced(13, RS, { bodySource: 'node', containerSha256: sha(`CT-OLD-${RS}`), blockHash: h(1013) })]);
+  const r1 = tick(held, st2), r2 = tick(free, st2), r3 = tick(held, st2);
+  const other = snapOf('other', [row(h(3013))]);
+  const r4 = tick(other, st2);
+  ck('released on the second tick its entry goes, so held again it starts at 1; a different replacement of the same transaction (its row names another block) starts at 1 too',
+     r1.m?.pending?.replacing?.[RS] === 1 && r2.m?.pending === null
+     && stateOf(st2)?.entries && r3.m?.pending?.replacing?.[RS] === 1
+     && r4.m?.pending?.replacing?.[RS] === 1 && r4.status === 0);
+  // 3. a malformed file: named, exit 1, written fresh
+  const st3 = join(tmp, 'rs-state-3.json');
+  writeFileSync(st3, '{"format":"blocktracer/site-replacing@1","entries":');
+  const b1 = tick(held, st3);
+  const fresh = stateOf(st3) ?? {};
+  ck('a malformed state file is a named error (exit 1), not a silent new start; it is written fresh from this run, and the holds stand',
+     b1.status === 1 && /ERROR: the replacing state .* cannot be read as JSON/.test(b1.stderr)
+     && /^written fresh: /.test(b1.m?.replacingState ?? '') && fresh.entries?.[RS]?.runs === 1
+     && b1.m?.pending?.fromBlock === 13 && tick(held, st3).status === 0);
+  // 4. no flag: not kept, never 1
+  const n1 = tick(held, null);
+  ck('without --replacing-state the count is reported as "not kept", never as 1, and is never the error',
+     n1.status === 0 && n1.m?.pending?.replacing?.[RS] === 'not kept' && n1.m?.replacingState === 'not kept');
+  // 5. the third tick publishes something else (a new block below the hold): the count goes on
+  const st5 = join(tmp, 'rs-state-5.json');
+  const lowHold = snapOf('low', [traced(14, RN, { bodySource: 'node', containerSha256: sha('CT-NEW-RN'), blockHash: h(1014) })], [14]);
+  const RN_HELD = archiveNames({ txHash: RN, containerSha256: sha('CT-NEW-RN') }).ct;
+  writeFileSync(join(cap, RN_HELD), 'CT-OLD-RN');
+  const p1 = tick(lowHold, st5, base13), p2 = tick(lowHold, st5, base13), p3 = tick(lowHold, st5, base12);
+  ck('two unpublished ticks, then one that publishes block 13 below the hold: the count goes on to 3, an error',
+     p1.m?.changed === false && p2.m?.changed === false && p3.m?.changed === true && p3.m?.head === 13
+     && p3.m?.pending?.replacing?.[RN] === 3 && p3.status === 1);
+  for (const k of [RS_HELD, RS_FREE, RN_HELD]) rmSync(join(cap, k));
+}
+
+test('both holds in one tick: a trace being replaced and a block listing a transaction with no row');
+{
+  // Block 13 has a traced row whose archived container is still the replaced block's (the row names
+  // other bytes); block 12 lists a transaction whose row has not come. Each hold stays in force and
+  // keeps its own members and counts; the head stops below the lower of the two.
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const RX = h(41), NOROW = `0x${'c'.repeat(64)}`;
+  const RX_KEY = archiveNames({ txHash: RX, containerSha256: sha(`CT-NEW-${RX}`) }).ct;
+  writeFileSync(join(cap, RX_KEY), `CT-OLD-${RX}`);
+  const both = { ...follower,
+    blocks: follower.blocks.map((b) => (b.number === 12 ? { ...b, transactions: [NOROW] } : b)),
+    transactions: [...follower.transactions,
+      traced(13, RX, { bodySource: 'store', containerSha256: sha(`CT-NEW-${RX}`) })] };
+  const d = computeDelta({ follower: both, mirrorDir: mirror, instance: 'aztec-testnet',
+    base: { head: 11, generation: 'r000000000000' }, replacingState: { [RX]: { blockHash: null, runs: 1 } } });
+  const m = d.manifest;
+  ck('both are named with their members and counts (replacing run 2 from the state; rowless at 12), the head is 11, nothing at or above 12 is published, and the tick is unchanged-but-not-held-below',
+     m.head === 11 && m.pending?.fromBlock === 13 && JSON.stringify(m.pending.replacing) === JSON.stringify({ [RX]: 2 })
+     && m.pending.replacingNote === 'the follower is replacing this trace, the next run should pass'
+     && m.pending.missing === 1 && m.rowless?.fromBlock === 12 && m.rowless.transactions.join() === NOROW
+     && m.rowless.missing === 1 && m.heldBelowPublished === null && m.changed === false
+     && d.snapshot.blocks.every((b) => b.number <= 11) && d.snapshot.transactions.every((t) => t.blockNumber <= 11));
+  rmSync(join(cap, RX_KEY));
+}
+
+test('L2 — a record whose head is below the published one is held by name, and publishes nothing');
+{
+  // The record stops below block 13 (a transaction a reorg moved into it is replayed there).
+  const lower = { ...follower, blocks: follower.blocks.filter((b) => b.number <= 12),
+    transactions: follower.transactions.filter((t) => t.blockNumber <= 12) };
+  const at = (fol, head) => computeDelta({ follower: fol, mirrorDir: mirror, instance: 'aztec-testnet',
+    base: { head, generation: 'r000000000000' } }).manifest;
+  const d = at(lower, 13);
+  ck('below the published head: unchanged, and named record-below-published-head with both heights',
+     d.changed === false && d.heldBelowPublished?.reason === 'record-below-published-head'
+     && d.heldBelowPublished?.head === 12 && d.heldBelowPublished?.publishedHead === 13);
+  const same = at(lower, 12), above = at(follower, 12);
+  ck('CONTROL: at the published head nothing is held, and above it the delta is changed',
+     same.changed === false && same.heldBelowPublished === null
+     && above.changed === true && above.heldBelowPublished === null);
 }
 
 test('ONE ROW PER TRANSACTION: duplicates from overlapping histories are resolved by rule');
@@ -351,6 +710,18 @@ const redecidedRow = (n, tx, extra = {}) => traced(n, tx, { bodySource: 'store',
      === follower.transactions.length
      && d.snapshot.transactions.find((t) => t.txHash === NODE).recordedBy === 'abc');
   ck('…and the follower\'s live snapshot is untouched', JSON.stringify(follower) === followerBytes);
+
+  // The limit covers a set's traces of published transactions too.
+  const [OLD1, OLD2] = [76, 77].map(h);
+  const notYet = (n, tx) => ({ ...follower.transactions.find((t) => t.txHash === RR), txHash: tx, blockNumber: n, txIndexInBlock: 7 });
+  const g = { ...follower, transactions: [...follower.transactions, notYet(11, OLD1), notYet(12, OLD2)] };
+  const lateSet = readSealedRedecidedSet(makeSet([redecidedRow(12, OLD2, { txIndexInBlock: 7 }), redecidedRow(11, OLD1, { txIndexInBlock: 7 })]));
+  const was = computeDelta({ follower: g, mirrorDir: mirror, instance: 'aztec-testnet' });
+  const one = computeDelta({ follower: g, redecided: [lateSet], mirrorDir: mirror, instance: 'aztec-testnet', base: was.manifest, lateLimit: 1 });
+  const at = (x, tx) => x.snapshot.transactions.find((t) => t.txHash === tx);
+  ck('a set\'s late traces beyond the limit leave their rows as published, and the manifest does not count them as replaced',
+     at(one, OLD1).outcome === 'replayed' && JSON.stringify(at(one, OLD2)) === JSON.stringify(at(was, OLD2))
+     && one.manifest.redecided.join() === OLD1 && one.manifest.lateTraces.left === 1 && !one.copies.some(([, rel]) => rel.includes(OLD2)));
 
   const refuses = (rows, extra = {}) => throwsAs(() => computeDelta({ follower,
     redecided: [readSealedRedecidedSet(makeSet(rows))], mirrorDir: mirror,
@@ -696,6 +1067,68 @@ test('a store-body row is published only after its bytes verify at publish');
      c.status === 2 && c.stderr.includes('allow-list') && !existsSync(cliOut));
 }
 
+test('a tick verifies only the store-body rows the previous verified run did not (SEC-930)');
+{
+  // S1, S2: follower rows whose bodies are retained here. H: a history row with no retained body
+  // (fetched). A stub verifier COUNTS its calls; `ALT` is a second body it accepts for S1.
+  const S1 = h(41), S2 = h(42), H = h(43), NEWR = h(44);
+  for (const tx of [S1, S2, H, NEWR]) {           // their traces are in the archive mirror
+    writeFileSync(join(cap, `${tx}.ct`), `CT-${tx}`);
+    writeFileSync(join(cap, `${tx}.json`), '{}');
+  }
+  const OK = { [S1]: Buffer.from('s1'), [S2]: Buffer.from('s2'), [H]: Buffer.from('hh'), [NEWR]: Buffer.from('nn') };
+  const ALT = Buffer.from('s1-alt');
+  let calls = 0;
+  const mkVerify = (pin) => { const v = async (tx, bytes) => { calls++;
+    const b = Buffer.from(bytes);
+    if (!(Buffer.compare(b, OK[tx] ?? Buffer.alloc(0)) === 0 || (tx === S1 && Buffer.compare(b, ALT) === 0))) {
+      throw Object.assign(new Error('refused'), { outcome: 'hash-recomputation-failed' });
+    }
+  }; v.pin = pin; return v; };
+  const PIN = { repo: 'stub', rev: 'stub-rev', bodyStoreSha256: 'stub-sha' };
+  const retained = (files) => {
+    const d = join(tmp, `inc-${Math.random().toString(36).slice(2)}`); mkdirSync(d, { recursive: true });
+    for (const [tx, b] of Object.entries(files)) writeFileSync(join(d, `${tx}.bin`), b);
+    return retainedBodyReader([d]);
+  };
+  const fetchBody = async (tx) => OK[tx] ?? null;
+  const rowsOf = (extra = [], s2 = {}) => ({ ...follower, transactions: [
+    traced(10, S1, { bodySource: 'store' }), traced(11, S2, { bodySource: 'store', ...s2 }),
+    traced(12, H, { bodySource: 'store' }), ...extra] });
+  const deltaOf = (f) => computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet' });
+  const tick = async (f, { pin = PIN, previous = null, files = { [S1]: OK[S1], [S2]: OK[S2] } } = {}) => {
+    calls = 0;
+    const out = join(tmp, `inc-out-${Math.random().toString(36).slice(2)}`);
+    const d = deltaOf(f);
+    // A throw is returned, not raised, so a broken rule reddens arms rather than ending the suite.
+    try {
+      const res = await publishDelta(out, d, { verify: mkVerify(pin), readRetained: retained(files), fetchBody,
+        previousBodyVerifier: previous });
+      return { res, calls, bv: JSON.parse(readFileSync(join(out, 'manifest.json'), 'utf8')).bodyVerifier };
+    } catch (err) { return { err, calls, res: {}, bv: { rows: {} } }; }
+  };
+  const first = await tick(rowsOf());
+  ck('a missing manifest verifies every store-body row (3), and records them', !first.err && first.calls === 3
+     && Object.keys(first.bv.rows).length === 3 && first.bv.rev === 'stub-rev' && /^r[0-9a-f]{12}$/.test(first.bv.generation));
+  const again = await tick(rowsOf(), { previous: first.bv });
+  ck('unchanged rows are skipped on an exact (row, body) match: 0 verified, 3 skipped',
+     again.calls === 0 && again.res.skipped === 3 && Object.keys(again.bv.rows).length === 3);
+  const added = await tick(rowsOf([traced(13, NEWR, { bodySource: 'store' })]), { previous: first.bv });
+  ck('a NEW row is verified, and only it', added.calls === 1 && added.res.checked === 1 && added.bv.rows[NEWR]);
+  const changedBody = await tick(rowsOf(), { previous: first.bv, files: { [S1]: ALT, [S2]: OK[S2] } });
+  ck('a retained body whose bytes changed is verified again, not trusted',
+     changedBody.calls === 1 && changedBody.bv.rows[S1].body !== first.bv.rows[S1].body);
+  const changedRow = await tick(rowsOf([], { transactionFee: '0x99' }), { previous: first.bv });
+  ck('a row that changed in any field is verified again', changedRow.calls === 1 && changedRow.bv.rows[S2].row !== first.bv.rows[S2].row);
+  const newPin = await tick(rowsOf(), { previous: first.bv, pin: { ...PIN, bodyStoreSha256: 'other-sha' } });
+  ck('a different runtime pin verifies every row again', newPin.calls === 3 && newPin.res.skipped === 0);
+  const malformed = await tick(rowsOf(), { previous: { rows: first.bv.rows } });
+  ck('a manifest with no verifier identity is no set at all: every row verified', malformed.calls === 3);
+  const e = (await tick(rowsOf(), { previous: first.bv, files: { [S1]: Buffer.from('forged'), [S2]: OK[S2] } })).err;
+  ck('a tampered retained body of an already-verified row still refuses, by name',
+     e instanceof BodyRecheckMissing && e.message.includes(S1) && e.exitCode === 65);
+}
+
 test('L3 — the audit reads the TREE against the snapshots as they lie on disk');
 {
   const tree = join(tmp, 'tree');
@@ -751,6 +1184,8 @@ const chainTxs = { 2: [TX.s, TX.n1, TX.n2], 4: [TX.node], 5: [TX.gone], 6: [TX.o
 let rollupAddress = '0x1f435a7f';
 let nodeInfoCalls = 0;
 let flipAfter = Infinity;
+// Blocks whose transaction list the stub answers EMPTY although their header used gas.
+const emptyListFor = new Set();
 const server = createServer((req, res) => {
   let body = '';
   req.on('data', (c) => { body += c; });
@@ -776,10 +1211,11 @@ const server = createServer((req, res) => {
       const txs = chainTxs[n] ?? [];
       result = { hash: h(1000 + n), archive: { root: h(2000 + n) },
         header: { totalManaUsed: txs.length ? '0x5' : '0x0', lastArchive: { root: h(2000 + n - 1) },
-          globalVariables: { timestamp: 1700000000 + n, coinbase: '0x0',
+          globalVariables: { blockNumber: n, timestamp: 1700000000 + n, coinbase: '0x0',
                              gasFees: { feePerL2Gas: '0x1' } } } };
       if (params[1]?.includeTransactions) {
-        result.body = { txEffects: txs.map((t) => ({ txHash: t, revertCode: 0, transactionFee: '0x2' })) };
+        result.body = { txEffects: emptyListFor.has(n) ? []
+          : txs.map((t) => ({ txHash: t, revertCode: 0, transactionFee: '0x2' })) };
       }
     } else if (method === 'node_getTxByHash') {
       result = params[0] === TX.node ? { txHash: TX.node } : null;
@@ -834,6 +1270,85 @@ test('⑤ the history backfill lists every transaction as a named row, and seals
   ck('an edited sealed history is refused by the delta', throwsAs(() => readSealedHistory(out), InputRefused));
   const again = await runCli(out);
   ck('a sealed directory is never extended', again.code !== 0 && /already sealed/.test(again.se));
+}
+
+test('⑤ the history backfill never records a block that used gas with no transaction');
+{
+  emptyListFor.add(2);
+  const out = join(tmp, 'history-empty-list');
+  const r = await runCli(out);
+  emptyListFor.clear();
+  ck('block 2 (which used gas) answered with an empty list: the CLI refuses, naming block 2 and that reason, and seals nothing',
+     r.code !== 0 && /block 2: a block that used gas .* answered with no transaction/.test(r.se)
+     && !existsSync(join(out, 'SEALED.json')));
+}
+
+test('the block backfill never records a block that used gas with no transaction');
+{
+  // A snapshot of blocks 1..3 from the history backfill, then backfill-blocks over 4..6 with
+  // block 4's transaction list answered empty although it used gas.
+  const seed = join(tmp, 'blocks-seed');
+  await new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(here, 'backfill-history.mjs'), '--url', `${base}/rpc`,
+      '--store-base', `${base}/store`, '--out', seed, '--from', '1', '--to', '3', '--chain', 'aztec-testnet'],
+    { stdio: 'ignore' });
+    p.on('close', resolve);
+  });
+  const dir = join(tmp, 'blocks-repair');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'snapshot.json'), readFileSync(join(seed, 'snapshot.json')));
+  emptyListFor.add(4);
+  // ASYNC: the stub node answers from this process, so a synchronous spawn would starve it.
+  const r = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(here, 'backfill-blocks.mjs'), '--snapshot', dir, '--from', '4', '--to', '6',
+      '--url', `${base}/rpc`, '--checkpoint', '1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    p.stderr.on('data', (c) => { stderr += c; });
+    p.on('close', (status) => resolve({ status, stderr }));
+  });
+  emptyListFor.clear();
+  const after = JSON.parse(readFileSync(join(dir, 'snapshot.json'), 'utf8'));
+  const nums = after.blocks.map((b) => b.number);
+  ck(`block 4 (which used gas) answered with an empty list: the run stops there (exit 75), naming it, and records neither 4 nor anything above it (exit ${r.status}${r.status === 75 ? '' : `: ${String(r.stderr).split('\n').filter((l) => /Error|refus|usage/i.test(l)).slice(0, 3).join(' | ').slice(0, 400)}`})`,
+     r.status === 75 && /stopped at block 4: a block that used gas/.test(r.stderr)
+     && !nums.includes(4) && !nums.includes(5) && !nums.includes(6) && nums.includes(3));
+}
+
+test('the block backfill BELOW the record: a stop leaves the blocks the record held above it, and says so');
+{
+  // A record of 1..6 with 4 and 5 missing (the repair this tool exists for), then backfill-blocks over
+  // 4..5 with block 4's list answered empty: 6 was already held, so the hole stays below it.
+  const seed = join(tmp, 'blocks-seed-below');
+  await new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(here, 'backfill-history.mjs'), '--url', `${base}/rpc`,
+      '--store-base', `${base}/store`, '--out', seed, '--from', '1', '--to', '6', '--chain', 'aztec-testnet'],
+    { stdio: 'ignore' });
+    p.on('close', resolve);
+  });
+  const s = JSON.parse(readFileSync(join(seed, 'snapshot.json'), 'utf8'));
+  s.blocks = s.blocks.filter((b) => b.number !== 4 && b.number !== 5);
+  s.transactions = s.transactions.filter((t) => t.blockNumber !== 4 && t.blockNumber !== 5);
+  const dir = join(tmp, 'blocks-repair-below');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'snapshot.json'), JSON.stringify(s));
+  emptyListFor.add(4);
+  const r = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [join(here, 'backfill-blocks.mjs'), '--snapshot', dir, '--from', '4', '--to', '5',
+      '--url', `${base}/rpc`, '--checkpoint', '1'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '', stdout = '';
+    p.stderr.on('data', (c) => { stderr += c; });
+    p.stdout.on('data', (c) => { stdout += c; });
+    p.on('close', (status) => resolve({ status, stderr, stdout }));
+  });
+  emptyListFor.clear();
+  const nums = JSON.parse(readFileSync(join(dir, 'snapshot.json'), 'utf8')).blocks.map((b) => b.number);
+  let rep = {};
+  try { rep = JSON.parse(r.stdout); } catch { /* reported below */ }
+  ck(`below the record, stopped at block 4: exit 75, block 6 still held above the hole, the run SAYS the record holds it and lists the gap (exit ${r.status})`,
+     r.status === 75 && nums.includes(6) && !nums.includes(4) && !nums.includes(5)
+     && /the record already holds 1 block\(s\) above it \(from 6\), so it has a hole from block 4/.test(r.stderr)
+     && !/nothing at or above it was recorded/.test(r.stderr)
+     && rep.contiguous === false && JSON.stringify(rep.gaps) === JSON.stringify([[3, 6]]));
 }
 
 test('⑤ a reorged follower block is replaced by a canonical re-fetch, never by an edit');
@@ -925,8 +1440,56 @@ test('⑤ an interrupted backfill resumes without re-fetching what it saved');
 // red. The needle is checked to be present exactly once BEFORE the rewrite, so an arm that a
 // later edit moved fails loudly instead of being silently unkillable.
 const MUTANTS = [
+  ['a block that lists a transaction with no row is published (held back no more)',
+   'site-publish.mjs', '        if (b.number > baseHead) first = Math.min(first, b.number);\n', ''],
+  ['a listing without a row is held even in a block already published',
+   'site-publish.mjs', '        if (b.number > baseHead) first = Math.min(first, b.number);',
+   '        first = Math.min(first, b.number);'],
+  ['a row cut by a hold above its listing block counts as present',
+   'site-publish.mjs', 'if (at !== undefined && at <= readyTo) continue;', 'if (at !== undefined) continue;'],
+  ['a trace that has not arrived holds its block back again',
+   'site-publish.mjs', '(ctBytes === null || deferred.has(t0.txHash)', '(deferred.has(t0.txHash)'],
+  ['a trace that is already served goes back to pending',
+   'site-publish.mjs', 'if (!traceIsServed(t0) && (ctBytes === null', 'if ((ctBytes === null'],
+  ['the limit of late traces is not kept',
+   'site-publish.mjs', 'if (left > 0) left -= 1; else deferred.add(t.txHash);', 'left -= 1;'],
+  ['late traces are taken in the order of the snapshot',
+   'site-publish.mjs', '.sort((x, y) => x.blockNumber - y.blockNumber || x.txIndexInBlock - y.txIndexInBlock)', ''],
+  ['a run that only adds traces publishes nothing',
+   'site-publish.mjs', '(head !== baseHead || lateAdded > 0)', '(head !== baseHead)'],
+  ['a published transaction whose trace files are not whole stops the site',
+   'site-publish.mjs', ' || (stale && t0.blockNumber <= baseHead)', ''],
+  ['a trace whose files are not whole uses up the limit',
+   'site-publish.mjs', 'if (left > 0 && statedBytesProblem(row,', 'if (false && statedBytesProblem(row,'],
+  ['a set\'s traces are not limited',
+   'site-publish.mjs', '    if (deferred.has(t.txHash)) return null;   // checked', '    if (false) return null;   // checked'],
+  ['a pending row loses the figures of the finished replay',
+   'site-publish.mjs', "'sourcesSha256', 'sourceBundles'])", "'sourcesSha256', 'sourceBundles', 'effects', 'recording'])"],
+  ['a pending row still names its container',
+   'site-publish.mjs', "for (const k of ['container', 'containerBytes',", "for (const k of ['containerBytes',"],
+  ['an input may say trace-pending',
+   'site-publish.mjs', '  if (t) {\n    throw new InputRefused(`${what} carries', '  if (false) {\n    throw new InputRefused(`${what} carries'],
+  ['a listing is matched to its row by exact letter case',
+   'site-publish.mjs', 'const key = String(tx).toLowerCase();', 'const key = String(tx);'],
+  ['a head below the published one is published as changed (held no more)',
+   'site-publish.mjs', '(head !== baseHead || lateAdded > 0) && heldBelowPublished === null,', '(head !== baseHead || lateAdded > 0),'],
+  ['the runs in a row come from the state file the tick keeps, not from the last published manifest',
+   'site-publish.mjs', '        replacing: counts.runs,',
+   '        replacing: Object.fromEntries(replacing.map((r) => [r.tx, (Number(base?.pending?.replacing?.[r.tx]) || 0) + 1])),'],
+  ['S5-CONTAINER-BYTES at the site: a file that is not the bytes the row names is published as its trace',
+   'site-publish.mjs', '      if (ctBytes === null || stale) {', '      if (ctBytes === null) {'],
   ['ONE ROW PER TRANSACTION removed: overlapping histories publish a transaction twice',
    'site-publish.mjs', '  rows.length = 0; rows.push(...unique.rows);', '  void unique;'],
+  ['SEC-930 tick: a recorded row is trusted whatever its retained bytes now are',
+   'lib/body-recheck.mjs', 'if (known && bytes !== null && sha256(bytes) === prev.body)', 'if (known && bytes !== null)'],
+  ['SEC-930 tick: a recorded row is trusted even when the row changed',
+   'lib/body-recheck.mjs', 'const known = prev && prev.row === digest;', 'const known = !!prev;'],
+  ['SEC-930 tick: every row is trusted once any manifest exists (a new row skipped)',
+   'lib/body-recheck.mjs', 'const known = prev && prev.row === digest;', 'const known = previous !== null;'],
+  ['SEC-930 tick: NO manifest is read as "everything was verified" (an unretained row skipped)',
+   'lib/body-recheck.mjs', 'if (known && bytes === null) {', 'if ((known || previous === null) && bytes === null) {'],
+  ['SEC-930 tick: a manifest from another verifier (or none named) is accepted',
+   'lib/body-recheck.mjs', '  if (bodyVerifier.rev !== pin.rev || bodyVerifier.bodyStoreSha256 !== pin.bodyStoreSha256) return null;\n', ''],
   ['the store-only gate, re-added: a store or unlabelled trace is withheld again',
    'site-publish.mjs', `    const r = redecide(t0, 'follower');`,
    `    if (t0.bodySource !== 'node' && TRACED_OUTCOMES.includes(t0.outcome)) { rows.push({ txHash: t0.txHash, blockNumber: t0.blockNumber, txIndexInBlock: t0.txIndexInBlock, revertCode: t0.revertCode, outcome: 'pruned', bodySource: t0.bodySource ?? 'store', refusalReason: 'withheld-no-terms', reason: 'no terms' }); continue; }\n    const r = redecide(t0, 'follower');`],
@@ -995,6 +1558,10 @@ const MUTANTS = [
    'lib/redecided-set.mjs',
    "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',\n    'not-first-in-block', 'l1-to-l2-message-unseedable']),",
    "  history: Object.freeze(['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',\n    'l1-to-l2-message-unseedable']),"],
+  ['the history backfill records a gas-using block from an empty transaction list',
+   'backfill-history.mjs', '        if (tp) throw new HistoryRefused(`block ${n}: ${tp}`);', ''],
+  ['the block backfill records a gas-using block from an empty transaction list',
+   'backfill-blocks.mjs', '    if (tp) { stoppedAt = { block: n, why: tp }; break; }', ''],
   ['L6: the delta stamps the follower\'s `@4` over joined rows it prohibits',
    'site-publish.mjs', '    format: joinedFormat,', '    format: followerFormat,'],
   ['L6: the history backfill seals an index > 0 row `not-first-in-block` again',
@@ -1060,7 +1627,21 @@ rmSync(tmp, { recursive: true, force: true });
 // arm must redden).
 // +7 for ONE ROW PER TRANSACTION: 6 behaviour arms (the 74- and 5-shaped duplicates, decided over
 // not-attempted, the manifest, the seam, the no-rule refusal) and 1 source mutant.
-const BASE_ARMS = 177;
+// +13 for the SEC-930 tick's incremental re-verify (8 behaviour arms, 5 source mutants).
+// +4 for a block recorded only from answers for it: 2 behaviour arms (the history backfill and the
+// block backfill each refuse an empty transaction list for a block that used gas), 2 source mutants.
+// +1 for the block backfill run BELOW the record: a stop leaves the blocks held above it, and the
+// run says so instead of claiming nothing above it was recorded.
+// +10 for a block that lists a transaction with no row: 6 behaviour arms (held, nothing invented,
+// its control, not held in a published block, a row cut by a hold above, letter case), 4 mutants.
+// +3 for a head below the published one: 2 behaviour arms (held by name, its control), 1 mutant.
+// +6 for files that are not the row's bytes, held as replacing: 5 behaviour arms, 1 mutant.
+// +1 for both holds in one tick: a replacing trace and a block listing a transaction with no row.
+// +6 for the runs kept by the tick (--replacing-state): 5 behaviour arms, 1 mutant (today's --base count).
+// +1 for the uploader's converted container, whose row is published.
+// +12 for a trace that has not arrived (`trace-pending`): 7 behaviour arms, 5 mutants.
+// +14 for the limit of late traces: 8 behaviour arms, 6 mutants.
+const BASE_ARMS = 248;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

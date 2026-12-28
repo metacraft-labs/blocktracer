@@ -600,7 +600,7 @@ jobs:
       # They are all offline and toolchain-free, which is why they belong in
       # THIS job rather than behind the Nix runner.
       - name: Does the replay verdict rule bite? (which outcome a driver run is)
-        # 194 assertions over nineteen cases of recorded driver output. The three
+        # 240 assertions over twenty-one cases of recorded driver output. The three
         # that have already
         # cost something are pinned as fixtures: a non-zero exit that is a
         # divergence and not a refusal, a refusal whose name was `unknown`
@@ -633,7 +633,7 @@ jobs:
         run: node tools/chain/check-chain-compat-selftest.mjs
 
       - name: Does the freeze gate refuse? (four checks, each re-asked of the chain)
-        # 19 arms against a mock node. `frozen` is a conclusion the tool
+        # 22 arms against a mock node. `frozen` is a conclusion the tool
         # reaches, not a flag a caller sets, and a gate that has never said no
         # is indistinguishable from no gate.
         run: node tools/chain/freeze-snapshot-selftest.mjs
@@ -681,7 +681,7 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 312 assertions plus one per suite in `refusal-selftest.mjs`'s
+        # ING-3, 321 assertions plus one per suite in `refusal-selftest.mjs`'s
         # chain-selftest registry (that registry arm reads one count per suite),
         # so registering a suite does not edit this line. The reason it is
         # offline is the reason it exists. A 400-block mainnet backfill exited 0
@@ -1140,7 +1140,7 @@ jobs:
         run: node tools/chain/era-analysis-selftest.mjs
 
       - name: Does the Sui producer state its chain's facts and refuse a broken window?
-        # 244 assertions, offline, needing node and git. Fourteen are skipped by name where a host
+        # 247 assertions, offline, needing node and git. Fourteen are skipped by name where a host
         # cannot run them, and still counted: the two that bind 127.0.0.2 (macOS), the five that
         # make the compiler's bubblewrap sandbox for real, and the seven that make the fetch
         # clients' sandbox for real and drive them through the egress proxy, which need Linux,
@@ -1215,7 +1215,7 @@ jobs:
         run: node tools/chain/starknet-producer-selftest.mjs
 
       - name: Does the Solana producer state its chain's facts, and do its committed inputs hold?
-        # 15 assertions, host-independent: every arm is offline and needs only node.
+        # 16 assertions, host-independent: every arm is offline and needs only node.
         #
         # The Solana producer's fee / compute-unit / cost-unit vector, the fee payer as
         # sender, the first non-ComputeBudget program as target, and the committed window's
@@ -1234,8 +1234,13 @@ jobs:
         # whose redistribution terms are not recorded (sol-source-terms.json), and publishes
         # the same capture once they are. One reads a window's address history back from
         # parts written under the 1024 KB file ceiling, refusing a duplicate address or a
-        # missing part. Traced rows need the recorder and are
-        # built by `nix build .#sol-capture-tree`.
+        # missing part. One requires the rows refused as prestate-unavailable to be exactly
+        # the transactions the capture recorded lacking accounts for, each naming those
+        # accounts, with no transaction whose pinned bundle holds every key its wire message
+        # names among them; a held transaction reaches the trace step instead, and a held
+        # transaction misreported as lacking, a lacking one refused for another reason, and
+        # a reason naming other accounts are each caught. Traced rows need the recorder and
+        # are built by `nix build .#sol-capture-tree`.
         run: node tools/chain/solana-producer-selftest.mjs
 
       - name: Does a NEVER RAN say WHY the journey stopped, not only where?
@@ -1310,7 +1315,7 @@ jobs:
         run: node tools/chain/classification-selftest.mjs
 
       - name: Does the Aptos producer state its chain's facts and refuse a broken window?
-        # 251 assertions, host-independent: every arm is offline and needs only node (the
+        # 260 assertions, host-independent: every arm is offline and needs only node (the
         # fetch phase's arms run against a stub upstream on loopback).
         #
         # The Aptos producer's identity, ordering and prestate declarations, its fee as
@@ -1368,7 +1373,7 @@ jobs:
         run: node tools/chain/sol-depth-yield-selftest.mjs
 
       - name: Does the ingest-to-site join refuse a bucket that is missing a member?
-        # 15 assertions, host-independent: every arm is offline and needs only node.
+        # 18 assertions, host-independent: every arm is offline and needs only node.
         #
         # THE SUITE EXISTED AND NOTHING RAN IT. `snapshot-from-ingest-selftest.mjs`
         # shipped with no entry in `refusal-selftest.mjs`'s suite registry, no step
@@ -1427,22 +1432,59 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 177 arms, host-independent: a stub node and body store on loopback, no network.
+        # 248 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
         # re-decided set (§6.2 ⑥) replaces only `runtime-refused` and (L6) `not-first-in-block` follower rows and undecided or `not-first-in-block`
         # history rows, and a generic-Error row still waiting for its set publishes as
         # `not-attempted`, never as its old `runtime-refused` verdict; the audit refuses, exit 65, a tree tracing a transaction no follower
-        # or history row records. Seventeen of them rewrite the shipped source and must redden the
+        # or history row records. Twenty-two of them rewrite the shipped source and must redden the
         # suite. §6.2 ⑤: the history backfill lists every transaction
         # as a named row, seals only a contiguous range from one rollup, and resumes. The
         # delta refuses a published range that is not one chain (a broken seam, a hole, a
         # fork), and a second sealed history fills a hole in the follower's range.
         run: node tools/chain/site-publish-selftest.mjs
 
+      - name: Does the daily full store-body re-verify record every outcome, and does its read-back fail on each incident?
+        # 110 arms, host-independent: a stub verifier over computed deltas (one over a real sealed
+        # history), the reporter run as a CLI; plus one per source mutant.
+        #
+        # Chain-Data-Ingestion §6.2 ③b: the full run refuses --base and re-reads every store body;
+        # it writes <dir>/<chain>/last.json (and a dated copy) atomically, mode 0644, on EVERY
+        # outcome; the reporter, which the site tick runs as its first check, fails on a refusal,
+        # a non-zero exit, a run older than 26 h, and a missing, unparseable, malformed or
+        # symlinked record, a run that covered other sets or nothing, and a group/other-writable
+        # record path, and a site that does not hold every block from the follower record's
+        # recorded start (genesis once the history below it is complete) to its head, or whose
+        # recorded start moved up, each refusal naming its reason; the floor is read from
+        # every record (last.json and runs/) and fails closed; every block's transactions are
+        # present. Sixty-three source mutants (sixty-four where the tick's incremental skip has
+        # landed) must each redden the suite.
+        run: node tools/chain/reverify-selftest.mjs
+
+      - name: Does the one-time remake of a chain's re-decided sets keep each transaction in one set?
+        # 132 assertions, offline: stand-in converters (meta-dat-v7 and ct-member-diff), sets made in
+        # a temporary chain folder. Chain-Data-Ingestion §6.2 ⑥: the later seal wins and an earlier
+        # replay beats a later divergent row; only a converter's own refusal, or a list of rows that
+        # are not in their block, leaves a row out; a stop resumes from this run's inputs only; every
+        # new set passes the provenance gate and --check.
+        run: node tools/chain/remake-redecided-sets-selftest.mjs
+
+      - name: Is a search that misses a newly published transaction noticed?
+        # 15 assertions, offline: a server on the loopback. Search-And-Routing §5: the index is asked
+        # as a browser asks it, so an old descriptor in a cache is red and not hidden.
+        run: node tools/chain/search-served-selftest.mjs
+
+      - name: Does a re-decide leave a row whose container could not be converted as it was?
+        # 14 assertions, offline: no node is reached and no runtime runs. Chain-Data-Ingestion
+        # §6.2 ⑥: a refused meta.dat 7 conversion leaves the row exactly as it was found (not
+        # attempted, its own reason), a re-decide needs no publisher, and the default compact
+        # threshold is one the converter accepts.
+        run: node tools/chain/redecide-conversion-selftest.mjs
+
       - name: Does the follower replace a block a reorg replaced?
-        # 46 assertions, host-independent: the node is a function over a canonical chain
+        # 251 assertions, host-independent: the node is a function over a canonical chain
         # (one arm serves it on loopback to a --dry-run follower).
         #
         # The follower records blocks up to the proposed tip; lib/finality.mjs re-checks each
@@ -1451,7 +1493,12 @@ jobs:
         # with the hash comparison disabled must keep the orphan. A tick is bounded
         # (lib/follower-tick.mjs): a burst in fake time must re-poll at a block boundary, a
         # cut candidate keeps no outcome and the record stops below it, and a mutant without
-        # the in-loop bound must replay the burst unbroken.
+        # the in-loop bound must replay the burst unbroken. The record holds every block below
+        # its head, or stops with a named gap and resumes there; a mutant that records past an
+        # unanswered block must turn the suite red. A node's own error text is stored with no
+        # host, address or URL in it. The recorded start is set once, only by
+        # its explicit initialisation, never again after a wipe, and lowered or marked complete
+        # only explicitly.
         run: node tools/chain/follower-finality-selftest.mjs
 
       - name: Is the EVM instance set the declared one, each with its own identity?
@@ -1462,11 +1509,18 @@ jobs:
         # rollup is caught.
         run: node tools/chain/eth-producer-facts-selftest.mjs
 
-      - name: Does a replay refuse a node that is not declared operator-run or trusted?
-        # 187 assertions, offline: local loopback nodes and a stub runtime. Every producer
+      - name: Does a replay refuse a node that is not declared operator-run, trusted or trusted-public?
+        # 246 assertions, offline: local loopback nodes and a stub runtime. Every producer
         # that replays refuses an undeclared node before it sends that node a single
         # request, each refusal beside the control that is admitted.
         run: node tools/chain/node-trust-selftest.mjs
+
+      - name: Does every publish run the in-repo publisher, and nothing else write a bucket?
+        # Offline, node only. Every workflow, script and chain driver runs the
+        # in-repo blocktracer-publish with no flag that relaxes its container scan; the
+        # three R2 upload paths are pinned by name; and no bucket command outside the
+        # publisher uploads content (each one is listed, exactly, with its class).
+        run: node tools/chain/publish-invocations-selftest.mjs
 
       - name: Does the body proxy's cross-check refuse a second node that disagrees?
         # 44 assertions, offline: two local nodes and a stub runtime. Every historic answer
@@ -1475,7 +1529,7 @@ jobs:
         run: node tools/chain/body-proxy-crosscheck-selftest.mjs
 
       - name: Does the re-record tool refuse what it cannot re-record?
-        # 32 assertions, offline, with a stub driver in place of the replay. The suite is a
+        # 33 assertions, offline, with a stub driver in place of the replay. The suite is a
         # module the tool imports, so it runs through the tool's own `--selftest`.
         run: node tools/chain/rerecord-snapshot.mjs --selftest
 
@@ -1642,6 +1696,7 @@ jobs:
         run: node tools/deploy/check-workflow-shell.mjs
 
   contract:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
@@ -1670,8 +1725,14 @@ jobs:
           nix-github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Conformance test suite
-        # The package declares no third-party requires — stdlib only — so
-        # `nimble test` resolves nothing over the network.
+        # The package requires only nim itself, so the job needs no package and
+        # should not depend on the package site. But nimble downloads the whole
+        # package list when it finds none, and the job fails when the site refuses.
+        # So this step has a nimble folder of its own, with an empty list, in the
+        # job's temporary folder. It is not the one in the home folder: that one
+        # outlives the job, and nimble does not replace an empty list there, so a
+        # later job that needs a package would not find it. Whoever adds a
+        # third-party `requires` has to take the empty list out again.
         #
         # THIS IS WHERE THE ROOT `just test` SUITES RUN. No job runs that recipe
         # (`debug-route`'s `just test` is the CLIENT one), so every Nim suite it
@@ -1683,8 +1744,32 @@ jobs:
         # find one in (it refused with "ct-print not found"); `.#sol-ct-print` is the one
         # the Solana build itself uses.
         run: |
+          export NIMBLE_DIR="$RUNNER_TEMP/nimble"
+          mkdir -p "$NIMBLE_DIR"
+          echo '[]' > "$NIMBLE_DIR/packages_official.json"
           CT_PRINT="$(nix build --no-link --print-out-paths .#sol-ct-print)/bin/ct-print" \
             nix develop .#ci --command nimble test -y
+
+      - name: CI runs the served-trees decoder and allow-list suite
+        # tests/tservedtrees.nim: the served-trees check's decoder, loader, key
+        # derivation and allow-list refuse malformed members and malformed
+        # transaction ids. It is not in `nimble test`'s task and no other step
+        # ran it, so until now it ran in no job. It needs only the `.#ci` shell
+        # and reads no secret.
+        run: nix develop .#ci --command nim c -r --hints:off tests/tservedtrees.nim
+
+      - name: CI runs the executed-class mutation sweep
+        # tools/chain/executed-class-gate-mutation-test.sh mutates the
+        # executed-class binding rule, its ingest gate, the client and the
+        # validator in a scratch copy of src/ (never this tree), recompiles
+        # tests/tchainsnapshot.nim once per mutation and requires each mutation
+        # to make the suite FAIL. Eight compiles (the unmutated suite and seven
+        # mutations), so it is its own step rather than part of `nimble test`
+        # (ci-coverage.sh step 1b gives the reason).
+        # After `nimble test`, so the fixture recordings it reads are prepared.
+        # It reads no secret. Its line in ci/test/ci-coverage.known-dark.txt is
+        # deleted with this step, as that register requires.
+        run: nix develop .#ci --command bash tools/chain/executed-class-gate-mutation-test.sh
 
       - name: Demo generator emits a contract-conformant tree
         run: |
@@ -1700,6 +1785,19 @@ jobs:
           nix develop .#ci --command bash -c '
             nim c --hints:off --warnings:off -o:blocktracer-publish src/blocktracer_publish.nim &&
             tests/publish-sigterm-selftest.sh ./blocktracer-publish demo-site'
+
+      - name: Do the served-tree, release and publish-scan selftests hold? (just publish-safety-selftest)
+        # Eleven of the recipe's twelve selftests ran in no job before this
+        # step (ci-coverage.sh scans *-test.sh, *-selftest.sh and check-*.sh,
+        # not these .mjs/.py ones): the pinned-release re-derivation, frozen
+        # bundles, the raced follower, the served-tree check and its one-deploy
+        # excuse, the scratch attestation guard, the registry-vs-tree gate, the
+        # chain-data host, the synthetic sidecars, the pinned-record binding and
+        # the transcript endpoint. The twelfth, the publish invocations, also
+        # has its own step in deploy-gates. Offline. Inside the `.#ci` shell
+        # because check-served-trees builds its helper against
+        # $CT_TRACE_FORMAT_NIM_SRC.
+        run: nix develop .#ci --command just publish-safety-selftest
 
       - name: Determinism — regenerate and diff
         # BOTH HALVES INSIDE THE SHELL, and the `diff` is why this step is being
@@ -1786,6 +1884,7 @@ jobs:
   # cheap half (bash + awk, no toolchain) and must not wait on a Nim build to
   # tell someone their import crossed the layer.
   client-sdk:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
@@ -2134,6 +2233,7 @@ jobs:
   # `screenshots/canary/status.json` records the system, so a comparison across
   # two systems is visible as one rather than reported as a regression.
   visual-design-canary:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
@@ -2509,6 +2609,7 @@ jobs:
   # with the real Embed SDK so the wire spellings the panes parse cannot drift
   # from the ones this layer emits.
   viewmodels:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
@@ -2943,6 +3044,7 @@ jobs:
   # claim. Sharing the runner would couple a screenshot baseline to a step
   # sequence.
   journeys:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
@@ -3356,6 +3458,7 @@ jobs:
   # source pane with the mark on instruction lines and a step that does not
   # rewrite them, and a deep call tree that fits the pane.
   journeys-starknet:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
@@ -3417,6 +3520,7 @@ jobs:
   # fork's `aptos` CLI, about an hour cold (58 and 64 minutes on a self-hosted runner); the
   # job's default 360-minute bound covers it, and every run after the first substitutes it.
   journeys-aptos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
@@ -3473,6 +3577,7 @@ jobs:
           if-no-files-found: warn
 
   journeys-bite:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: journeys
     runs-on: [self-hosted, linux, x64]
     strategy:
@@ -3792,6 +3897,7 @@ jobs:
   # follower probe below is written to be the strongest claim that is available
   # WITHOUT one, and it is a real claim, not a smoke test: see its comment.
   chain-follower-linux:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, x86-64-v3, gpu, rr-hw-counters]
     # Self-hosted, and run on pull_request: the token gets read access and nothing more. Every
     # step needs only that: checkout, setup-nix's fetch token, the artifact upload (which uses
@@ -4243,6 +4349,16 @@ jobs:
           "${FOLLOWER_NODE}/bin/node" tools/chain/body-proxy-selftest.mjs \
             --runtime "${histo}"
 
+      - name: Does a cross-check whose second node pruned the block prove the first node's state?
+        # Chain-Data-Ingestion §4.9 limit 4: real mainnet witnesses at block 60301, proven against
+        # the real header with the runtime's own per-tree hashers; a changed value, path or header
+        # stops the run, "pruned" inside the second node's window stops it, and an answer without a
+        # proof defers only its own replay. Against CHAIN_RUNTIME (v6), which this job has built.
+        run: |
+          set -euo pipefail
+          "${FOLLOWER_NODE}/bin/node" tools/chain/pruned-second-node-selftest.mjs \
+            --runtime "${CHAIN_RUNTIME}"
+
       - name: The Linux-built .ct writer is a wasm module this node can compile
         # `nix build` succeeding says the linker ran. It does not say the bytes
         # are a loadable module — and `lld` is the wasm32 linker that the
@@ -4304,6 +4420,8 @@ jobs:
           test "$a_rc" = 2 || { echo "REFUSED: expected exit 2, got ${a_rc}"; exit 1; }
           printf '%s' "$a_out" | grep -qF -- '--avm <avm.wasm>' \
             || { echo "REFUSED: probe A did not reach the --avm requirement"; exit 1; }
+          printf '%s' "$a_out" | grep -qF -- '--meta-dat-v7 PATH' \
+            || { echo "REFUSED: probe A names --avm and not the converter, which is missing too"; exit 1; }
 
           echo "── probe B: an --avm the caller supplies ────────────────────"
           set +e

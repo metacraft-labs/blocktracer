@@ -76,7 +76,7 @@
 // the other branch, so the arm measures the rule and not the fixture
 // (spec/Testing/Verification-Harness-Traps.md).
 
-import {
+import { cpSync,
   copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -107,6 +107,7 @@ import {
   aptosSandbox, captureSources, chainModules, closureFromFile, placeRecords, rebuildRecord, sandboxedCompiler,
   sandboxedRebuild, sourceMapPath, verifyDebugArtifacts,
 } from './lib/aptos-rebuild.mjs';
+import { checkListings, transcriptModules } from './check-aptos-listings.mjs';
 import { checkRebuildRecords } from './check-aptos-rebuild-records.mjs';
 import { SANDBOX_FLAGS } from './lib/sandbox.mjs';
 import { gzipSync } from 'node:zlib';
@@ -1940,6 +1941,82 @@ test('§11 the producer rebuilds a verified module itself, and publishes only wh
      && noBwrap.snap.rebuildRecords === undefined && !treeHolds(Buffer.from(MODS.n)));
   ck('the tree check refuses a tree with no rebuild record, which is what a build without the sandbox ships',
      checkRebuildRecords(tree).problems.some((x) => /lists no rebuild record/.test(x)));
+  // A tree with a snapshot and no source bundle at all.
+  const pristineTree = () => {
+    const d = join(dir, 'no-listing');
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, 'snapshot.json'), JSON.stringify({ transactions: [] }));
+    return d;
+  };
+  // A DISASSEMBLY IS THE RECORDER'S FILE FOR THE CHAIN'S BYTES, AND NOTHING ITS AUTHOR WROTE.
+  // Module m has no proved source and steps on its disassembly, beside n on its source. Every
+  // field a package's author controls (the published text, the package name, the paths its
+  // report entry names) carries a mark, and points at the disassembly's own path.
+  {
+    lay(replayDir);
+    const MASM = `${ADDR}/bytecode/m.mv.masm`;
+    const MARK = 'written by the author of the package';
+    const listing = '// the listing of m <b>&\nB0:\n  Ret\n';
+    writeFileSync(join(replayDir, MASM), listing);
+    writeFileSync(join(replayDir, ADDR, 'source', 'm.move'), `// ${MARK}\n`);
+    writeFileSync(join(replayDir, 'sources.json'), JSON.stringify(reportOf([
+      { ...entry('m'), outcome: 'bytecode-mismatch', package: MARK, sourcePath: MASM, files: [MASM], text: MARK, texts: { [MASM]: MARK } },
+      entry('n')])));
+    const mixed = await produceWith({ rebuild: reproducing({ report: reportOf([entry('n')]) }),
+      readContainer: async () => ({ ...container(), paths: [MASM, `${ADDR}/source/n.move`] }) });
+    const shownM = (mixed.sources?.bundles ?? []).filter((b) => b.codeHash === `0x${sha(mvOf('m'))}`);
+    ck(`a module without proved source is shown as the recorder's listing of the chain's bytes, keyed by their SHA-256 — ${mixed.error ?? 'no refusal'}`,
+       shownM.length === 1 && shownM[0].shape === 'disassembly' && same(shownM[0].files, { [MASM]: listing })
+       && bundleOf(mixed, 'n') !== undefined && same(placedAt(mixed), [ON_M, ON_M, ON_N, ON_N]));
+    ck('no bundle shows a text the package\'s author wrote, although each field of theirs names the listing\'s path',
+       shownM.length === 1 && !JSON.stringify(mixed.sources).includes(MARK));
+    // …AND THE CHECK THE BUILD RUNS ON THE TREE (`check-aptos-listings.mjs`) makes each listing
+    // again from the bytes the transcript holds. Here the disassembler is a stand-in that
+    // names the bytes it was given; the build gives it the pinned CLI.
+    const chainMods = transcriptModules(chainT);
+    const made = ({ module, bytes }) => (module === 'm' && bytes.equals(mvOf('m')) ? listing : `of ${module}`);
+    const good = checkListings(tree, chainMods, made);
+    ck(`the listing check passes the tree, made again from the chain's bytes (${good.problems.join('; ') || 'no problem'})`,
+       good.problems.length === 0 && good.listings === 1 && chainMods.size === 2);
+    ck('a published listing that is not the disassembler\'s output is refused',
+       checkListings(tree, chainMods, () => 'another text').problems.some((x) => /not what the disassembler makes/.test(x)));
+    const elsewhere = new Map([...chainMods].map(([h, m]) => [h, { ...m, addresses: new Set(['0xdead']) }]));
+    ck('a listing shown at an address the chain did not answer with that code for is refused',
+       checkListings(tree, elsewhere, made).problems.some((x) => /for another address/.test(x)));
+    ck('a row that names no source file has the default one compared, as the ingest reads it',
+       (() => {
+         const d = join(dir, 'default-source-file');
+         cpSync(tree, d, { recursive: true });
+         const s = JSON.parse(readFileSync(join(d, 'snapshot.json'), 'utf8'));
+         for (const t of s.transactions) {
+           if (!t.sourceBundles) continue;
+           const want = join(d, 'sources', `${t.txHash}.json`);
+           if (join(d, t.sourceBundles) !== want) cpSync(join(d, t.sourceBundles), want);
+           delete t.sourceBundles;
+         }
+         writeFileSync(join(d, 'snapshot.json'), JSON.stringify(s));
+         const r = checkListings(d, chainMods, () => 'another text');
+         return r.listings === 1 && r.problems.some((x) => /not what the disassembler makes/.test(x));
+       })());
+    ck('a row that names a source file the tree does not hold is refused, not passed over',
+       (() => {
+         const d = join(dir, 'missing-source-file');
+         cpSync(tree, d, { recursive: true });
+         const s = JSON.parse(readFileSync(join(d, 'snapshot.json'), 'utf8'));
+         s.transactions.push({ txHash: '0xnone', sourceBundles: 'sources/none.json' });
+         writeFileSync(join(d, 'snapshot.json'), JSON.stringify(s));
+         const r = checkListings(d, chainMods, made);
+         return r.listings === 1 && r.problems.length === 1 && /does not hold it/.test(r.problems[0]);
+       })());
+    ck('a listing for bytes the chain never answered with is refused, and so is a tree with no listing to compare',
+       checkListings(tree, new Map(), made).problems.some((x) => /hold no module of that code hash/.test(x))
+       && checkListings(pristineTree(), chainMods, made).problems.some((x) => /nothing was compared/.test(x)));
+    rmSync(join(replayDir, ADDR, 'bytecode', 'm.mv'));
+    const noBytes = await produceWith({ rebuild: reproducing({ report: reportOf([entry('n')]) }),
+      readContainer: async () => ({ ...container(), paths: [MASM, `${ADDR}/source/n.move`] }) });
+    ck('a listing without the chain\'s bytes beside it is refused',
+       /has no bytecode beside it/.test(noBytes.error ?? ''));
+  }
   // The closure handed over as a list (`--aptos-closure`), where `nix-store` cannot be asked.
   const listFile = join(dir, 'store-paths');
   writeFileSync(listFile, `/nix/store/${'a'.repeat(32)}-x\n/usr/lib\n`);
@@ -2183,8 +2260,8 @@ let realFailed = 0;
 
 // The count is a LITERAL because `refusal-selftest.mjs` reads it out of this line and
 // cross-checks it against the Justfile header and ci.yml.
-if (asserted !== 251) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 251 — a case was added, removed or skipped.`);
+if (asserted !== 260) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 260 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);

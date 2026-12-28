@@ -1,0 +1,34 @@
+{
+  "toolchain": {
+    "name": "example-compiler",
+    "version": "1.0.0",
+    "profile": "release"
+  },
+  "sourceDigest": {
+    "kind": "file-list",
+    "value": "example",
+    "files": {
+      "src/extra.example": "f70d3ed93649e7ee0271d38008eb4427cc0f3006fc1770462aafec2ee834bfcf",
+      "src/lib.example": "a9056e4d5143dee5a485795c9873cfe0b792536a818f0a5abb4504f1e08ad4ad",
+      "src/main.example": "6d6e90531a977bf980804d2355e0d98fa8faeb7ef28b390895c307d33d716bbd"
+    },
+    "dependencies": []
+  },
+  "units": {
+    "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1": {
+      "built": "0000000000000000000000000000000000000000000000000000000000000000",
+      "deployed": "0000000000000000000000000000000000000000000000000000000000000000",
+      "match": {
+        "result": "full",
+        "rule": "example-equal@1",
+        "params": {}
+      }
+    }
+  },
+  "artifacts": {
+    "sourceMap:0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1": {
+      "sha256": "83ad3e8dc25cef372c6677fd94a795f4967de249ed060f7db9cfcbe111bdd7ad",
+      "translation": "example-source-map@1"
+    }
+  }
+}

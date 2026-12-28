@@ -496,7 +496,7 @@ async function main() {
     `  bundle:        ${
       bundleId
         ? `${bundleId.bytes} bytes  sha256 ${bundleId.sha256}`
-        : "<no assets/hydrate.js — this tree ships no hydration bundle>"
+        : "<no _a/<hash>.js — this tree ships no hydration bundle>"
     }`,
   );
   console.log(

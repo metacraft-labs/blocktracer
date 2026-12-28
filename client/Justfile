@@ -79,9 +79,10 @@ hydrate:
     ./hydrate/build.sh
 
 # export, with hydration. The two-step order is the point: the bundle is built
-# FIRST, and only then is the exporter compiled with a -d:hydrationBundle that
-# names it — so a page can never carry a <script> for a file that was not
-# produced. `installHydrationBundle` re-checks that and fails the build.
+# FIRST, and only then is the exporter compiled with -d:hydrationBundle, which
+# says that this build hydrates. The exporter publishes the bundle as
+# `/_a/<hash of its bytes>.js` before it renders, and fails the build when there
+# is none — so a page can never carry a <script> for a file that was not produced.
 #
 # `settings-bundle` IS A DEPENDENCY HERE FOR THE SAME REASON IT IS ONE OF
 # `export`, and its absence is a defect this recipe carried. `export` and
@@ -125,7 +126,7 @@ preview-live: export-hydrated replay-engine
 
 # Run the client suites: the static-export round trip, BlockTracer's own
 # ViewModel layer (M12), and the debug route (M8a/M8b).
-test: prepare-recordings test-email-shield test-ct-components-css test-export test-render-pack test-viewmodels test-debug-route test-entry-state test-hydration-tag test-explorer-breadth test-chain-provenance test-chain-reach test-capability-tour test-instruction-listing test-selection-detail test-noir-frame-folding test-frame-identity-jump test-chain-origins test-address-history test-solana-staging test-searchboot
+test: prepare-recordings test-email-shield test-island-escape test-reserved-attr test-reserved-word-panes test-ct-components-css test-export test-render-pack test-index-layers test-viewmodels test-debug-route test-entry-state test-hydration-tag test-explorer-breadth test-chain-provenance test-chain-reach test-capability-tour test-instruction-listing test-selection-detail test-noir-frame-folding test-frame-identity-jump test-chain-origins test-address-history test-address-segment-names test-solana-staging test-searchboot
 
 # The browser's half of search, run without a browser: `nim js -r`, which is how
 # `searchboot.nim` can be tested at all. Its `importjs` boundary procs make the
@@ -162,6 +163,26 @@ test-searchboot:
 test-export: prepare-recordings
     {{rq}} nim c -r --mm:orc --hints:off tests/test_static_export.nim
 
+# The two hand-built serialisations in served bytes: the source island never
+# carries a raw `<` (a property over a real EditorPane with hostile fields), and
+# the sitemap's `<loc>`s are XML-escaped over routes checked against the route
+# alphabet. Needs no recordings.
+test-island-escape:
+    {{rq}} nim c -r --mm:orc --hints:off tests/test_island_escape.nim
+
+# The codec for chain text in data attributes, and the path slug. Both backends read
+# the same vectors: the server encodes in C and the hydrated page decodes in JS, so
+# one backend alone would not show that they agree. `-o:` into `nimcache/` for the
+# reason at `test-searchboot`. Needs no recordings.
+test-reserved-attr:
+    {{rq}} nim c -r --mm:orc --hints:off tests/test_reserved_attr.nim
+    {{rq}} nim js -r -d:nodejs --hints:off --nimcache:nimcache/test_reserved_attr_js \
+      -o:nimcache/test_reserved_attr_js/test_reserved_attr.js tests/test_reserved_attr.nim
+
+# The debug page's real panes, given chain text that holds the data island's id.
+test-reserved-word-panes: prepare-recordings
+    {{rq}} nim c -r --mm:orc --hints:off tests/test_reserved_word_panes.nim
+
 # Tier-1 tests for BlockTracer's OWN ViewModels (Front-End-Architecture.md §3):
 # every chain-shaped degraded state from Page-Descriptions.md §14, established
 # from a mock chain and walked exhaustively. Needs no debugger on the Nim path
@@ -172,6 +193,11 @@ test-export: prepare-recordings
 # page disappears, and no entity page prints the head (Rendering-And-Delivery §4.4).
 test-render-pack: prepare-recordings
     {{rq}} nim c -r --mm:orc -d:isServer --hints:off tests/test_render_pack.nim
+
+# The layers that continuous publishes add to the hash index: no stored part is rewritten, no entry
+# is lost, and the number of layers stays small.
+test-index-layers:
+    {{rq}} nim c -r --mm:orc -d:isServer --hints:off tests/test_index_layers.nim
 
 test-viewmodels: prepare-recordings
     {{rq}} nim c -r --mm:orc --hints:off tests/test_chain_viewmodels.nim
@@ -372,6 +398,12 @@ test-chain-origins: prepare-recordings
 # complete history unless the chain said nothing older exists.
 test-address-history: prepare-recordings
     {{rq}} nim c -r --mm:orc --hints:off tests/test_address_history.nim
+
+# tests/test_address_segment_names.nim — two publishes of one chain into one store: a
+# segment whose content changed has another name, the address page shows the new history,
+# and the pages of a segment that changed are written again.
+test-address-segment-names: prepare-recordings
+    {{rq}} nim c -r --mm:orc -d:isServer --hints:off tests/test_address_segment_names.nim
 
 # tests/test_solana_staging.nim — Recorder-Solana CXP-SOL-6 over the REAL Solana
 # tree, produced from the committed capture: base58 identifiers keep their case

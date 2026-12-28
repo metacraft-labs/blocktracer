@@ -3288,7 +3288,7 @@ transaction. Inherited items are presence requirements exactly like the rest.
   - THE PROVENANCE MARKER, on a chain-scoped page: a badge naming what this data IS — `Synthetic demo data` in the neutral tone, or `Real Aztec <network> data` in the affirmative tone. It is the only thing on the page that tells a reader whether the hashes in front of them exist on any network, so it is graded as CONTENT and not as decoration: missing, naming the wrong chain, carrying a tone that contradicts its label, or unreadable against its surface in either theme is a P1. WHICH FORM IT TAKES DEPENDS ON THE PAGE, and all three are correct — revised 2026-08-31, when a band on every page was replaced by a band only where something is abnormal: (a) a full-width `.notice` BAND with the producer's sentences, on a page whose data is SYNTHETIC and which has no facts grid of its own — a block, an address, a list, a chain overview; (b) a compact `.provchip` badge above the breadcrumb, on those same pages when the data is REAL; (c) a `Data` ROW at the top of the transaction facts grid, on any page that has one, carrying the badge and the producer's sentences. Exactly ONE of the three is present on any page — two markers is a finding, and so is none. Do not report the absence of a BAND on a real-chain page as missing provenance: that is the change, and the chip or the row is where to look.
   - On a SITE-LEVEL page — `/about`, `/search`, `/chains`, 404 — the provenance marker is correctly ABSENT in ALL THREE of its forms, because those pages show no chain's data and the component returns nothing rather than inventing a claim on a producer's behalf. Its absence there is not a finding, and reporting it as one is the error this item exists to prevent in the other direction.
 - A pager carrying BOTH a 'Newest' and an 'Older' control, since this page is neither the first nor necessarily the last.
-- A statement of which block range this page covers and which segment of how many it is — a cursor URL, unlike `?page=3`, does not tell a reader where they are, and the honest answer to that is a sentence.
+- A statement of which block range this page covers, and no position such as 'segment 2 of 5', which would go stale — a cursor URL, unlike `?page=3`, does not tell a reader where they are, and the honest answer to that is a sentence.
 - The shared transactions table for THIS segment only, with Debug on every row.
 - The address identity above it, so a reader deep in history still knows whose history they are in.
 
@@ -3302,7 +3302,7 @@ transaction. Inherited items are presence requirements exactly like the rest.
 
 - The pager appears twice in the product with the same component (block list, transactions list) — check this instance is identical to those and not a variant.
 - 'Newest' and 'Older →' are the two controls; check the asymmetry in their labels reads as direction rather than as inconsistency.
-- The segment-position sentence is the only thing telling a reader how deep they are; check it is not lost between the table and the buttons.
+- The block-range sentence is the only thing telling a reader how deep they are; check it is not lost between the table and the buttons.
 
 ### View: `chain-overview--testnet`
 

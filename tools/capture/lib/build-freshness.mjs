@@ -75,10 +75,13 @@ const BUILD_INPUT_EXT = /\.(nim|nims|cfg|json)$/;
 /**
  * The artefacts a rebuild must have rewritten, as paths relative to a built
  * tree. Callers pass their own set; this is the exported site's.
+ *
+ * A last part of `*.js` is every file with that ending in the directory: the
+ * hydration bundle is named by the hash of its bytes, so its name is not known here.
  */
 export const SITE_ARTEFACTS = [
   ["index.html"],
-  ["assets", "hydrate.js"],
+  ["_a", "*.js"],
   ["assets", "search.js"],
   ["assets", "settings.js"],
 ];
@@ -122,20 +125,31 @@ export function newestBuildInput(repoRoot, roots = BUILD_INPUT_ROOTS) {
   return newest;
 }
 
+/** The files one artefact entry names; none when its directory is absent. */
+function artefactPaths(root, parts) {
+  const last = parts.at(-1);
+  if (!last.startsWith("*")) return [join(root, ...parts)];
+  const dir = join(root, ...parts.slice(0, -1));
+  try {
+    return readdirSync(dir).filter((n) => n.endsWith(last.slice(1))).map((n) => join(dir, n));
+  } catch {
+    return [];
+  }
+}
+
 /**
  * The OLDEST of the artefacts a rebuild must rewrite — not the newest.
  *
  * A partial rebuild (the exporter re-run without `hydrate`, which is exactly
  * what `just export` after `just export-hydrated` leaves behind) has a fresh
- * `index.html` beside a stale `assets/hydrate.js`. Taking the newest would call
+ * `index.html` beside a stale hydration bundle. Taking the newest would call
  * that tree current; taking the oldest is the question actually being asked.
  * Artefacts that are absent are skipped, not treated as infinitely old: their
  * absence is a different check's business.
  */
 export function oldestBuiltArtefact(root, artefacts = SITE_ARTEFACTS) {
   let oldest = null;
-  for (const parts of artefacts) {
-    const p = join(root, ...parts);
+  for (const p of artefacts.flatMap((parts) => artefactPaths(root, parts))) {
     let st;
     try {
       st = statSync(p);

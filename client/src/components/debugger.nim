@@ -409,7 +409,7 @@ proc renderPositionHead(pos: DebugControlsPane): string =
   ## That is not a styling gap. It is the debugger's single most important
   ## affordance missing on a whole class of page, and it is missing on BOTH
   ## builds: `client/dist` (what `just export` ships and the capture harness
-  ## photographs) and the `flake.nix` build that serves `/assets/hydrate.js`,
+  ## photographs) and the `flake.nix` build that serves the hydration bundle,
   ## because hydration re-renders this pane through this same function and
   ## `projectEditor` puts a chain session on `srcUnverified` exactly as the
   ## static exporter does. One renderer, one defect, two artefacts.
@@ -1307,7 +1307,7 @@ proc renderSource*(p: EditorPane; pos = DebugControlsPane()): string =
     template d: untyped = p.documents[di]
     if d.path == doc.path: continue
     let alt = ui:
-      tdiv(class = "srcdoc alt", id = docAnchor(d.path), `data-path` = d.path):
+      tdiv(class = "srcdoc alt", id = docAnchor(d.path), `data-path` = encodeReservedAttr(d.path)):
         raw tabStrip(d.path)
         raw lazyBody(d)
     panels.addHtml alt
@@ -1321,7 +1321,7 @@ proc renderSource*(p: EditorPane; pos = DebugControlsPane()): string =
     # the trace interned it (see `live_breakpoints`'s header on the relative
     # path), so the unmangled path has to travel with the markup rather than be
     # reconstructed from the id.
-    tdiv(class = "srcdoc def", id = docAnchor(doc.path), `data-path` = doc.path):
+    tdiv(class = "srcdoc def", id = docAnchor(doc.path), `data-path` = encodeReservedAttr(doc.path)):
       raw tabStrip(doc.path)
       raw body(doc)
   panels.addHtml def
@@ -1422,6 +1422,12 @@ proc renderSource*(p: EditorPane; pos = DebugControlsPane()): string =
       ui:
         tdiv(class = "srccause", `aria-live` = "polite"):
           p(class = "btnote"): text p.coverageNote)
+  let withoutValues =
+    if p.valuesNote.len == 0: ""
+    else: (block:
+      ui:
+        tdiv(class = "srccause"):
+          p(class = "btnote"): text p.valuesNote)
 
   if not listing:
     # NO LOOP RAIL ABOVE THE TAB STRIP. `renderFlowRail` used to be the first
@@ -1439,7 +1445,7 @@ proc renderSource*(p: EditorPane; pos = DebugControlsPane()): string =
     # that one, which is what `.fv.now` and `.ntnow` have always shown before
     # any segment was targeted. Nothing a reader could see without operating the
     # removed control is different.
-    return rung & cause & attribution & wrap
+    return rung & cause & withoutValues & attribution & wrap
 
   # ── the instruction listing's own chrome ──────────────────────────────────
   #
@@ -1476,7 +1482,7 @@ proc renderSource*(p: EditorPane; pos = DebugControlsPane()): string =
              title = "BlockTracer cannot accept supplied sources yet. " &
                      "The instructions below are what this recording carries."):
         text "Supply sources"
-  renderPositionHead(pos) & rung & cause & attribution & why & wrap
+  renderPositionHead(pos) & rung & cause & withoutValues & attribution & why & wrap
 
 const ValueCutHint* = 24
   ## Above how many characters a Values row is given a `title` carrying its
@@ -1668,19 +1674,19 @@ proc renderCallTrace*(p: CallTracePane; part = ctpWhole): string =
       # statically exported page no row is a link at all, so this costs the
       # served page nothing.
       ui:
-        summary(class = cls, `data-step` = $f.step, `data-anchor` = f.anchor,
-                title = tip, `data-module` = f.module):
+        summary(class = cls, `data-step` = $f.step, `data-anchor` = encodeReservedAttr(f.anchor),
+                title = tip, `data-module` = encodeReservedAttr(f.module)):
           raw frameCells(f)
     elif f.href.len > 0:
       ui:
         a(class = cls, href = f.href, `data-step` = $f.step,
-          `data-anchor` = f.anchor, title = tip,
-          `data-module` = f.module):
+          `data-anchor` = encodeReservedAttr(f.anchor), title = tip,
+          `data-module` = encodeReservedAttr(f.module)):
           raw frameCells(f)
     else:
       ui:
-        tdiv(class = cls, `data-step` = $f.step, `data-anchor` = f.anchor,
-             title = tip, `data-module` = f.module):
+        tdiv(class = cls, `data-step` = $f.step, `data-anchor` = encodeReservedAttr(f.anchor),
+             title = tip, `data-module` = encodeReservedAttr(f.module)):
           raw frameCells(f)
 
   proc rows(frames: seq[CallFrame]): string =
@@ -1788,7 +1794,7 @@ proc renderCallTrace*(p: CallTracePane; part = ctpWhole): string =
           # function, not an occurrence — so the tooltip is name and path.
           tdiv(class = "ctrow d0 flat" & (if r.unmetered: " partial" else: ""),
                title = (if r.module.len > 0: r.fn & "\n" & r.module else: r.fn),
-               `data-module` = r.module):
+               `data-module` = encodeReservedAttr(r.module)):
             span(class = "ctfn"):
               span(class = "ctname " & Copyable): text r.fn
             span(class = "ctcalls num"): text $r.calls
@@ -1975,7 +1981,7 @@ proc renderState*(p: StatePane): string =
           # looking identical to one that works.
           if v.origin.len > 0:
             button(class = "storigin", `data-action` = "origin",
-                   `data-name` = v.name,
+                   `data-name` = encodeReservedAttr(v.name),
                    title = "Trace to origin: " & v.origin):
               text "origin"
       # Said once for the pane, not once per row — see `originStNote`, which
@@ -2045,10 +2051,10 @@ proc renderEventLog*(p: EventLogPane): string =
         let cls = "evrow k-" & $r.kind & (if r.current: " cur" else: "")
         if r.href.len > 0:
           a(class = cls, href = r.href, `data-step` = $r.step,
-            `data-anchor` = r.anchor):
+            `data-anchor` = encodeReservedAttr(r.anchor)):
             raw eventCells(r)
         else:
-          tdiv(class = cls, `data-step` = $r.step, `data-anchor` = r.anchor):
+          tdiv(class = cls, `data-step` = $r.step, `data-anchor` = encodeReservedAttr(r.anchor)):
             raw eventCells(r)
 
 proc renderEventLogCaption*(p: EventLogPane): string =

@@ -32,6 +32,8 @@
 
 import std/[algorithm, json, os, sequtils, strutils, tables, unittest]
 
+import ../src/blocktracer/chain/source_display
+import ../src/blocktracer/contract/ids
 import ../src/blocktracer/publish/objectstore
 import ../src/blocktracer/publish/publisher
 import ../src/blocktracer/rehearse/corpus
@@ -66,8 +68,15 @@ proc buildTree(dir, chain: string, gens: seq[string],
   # entry pages
   w(dir, chain & "/tx/0xaa/index.html", "<!doctype html>tx page")
   w(dir, chain & "/block/0xbb/index.html", "<!doctype html>block page")
-  # input-addressed trace container + its manifest
-  let container = "CTFS\x00container-bytes-for-" & chain
+  # input-addressed trace container + its manifest. The key is derived from the
+  # trace's inputs, so every producer tree that carries this key carries THESE
+  # bytes, whichever chain the tree is for. Two trees that disagree on it are a
+  # determinism incident, and the publisher refuses to publish either over the
+  # other (Trace-Artifacts §2.8a). An earlier fixture put the chain's name in the
+  # bytes, and the drill's whole-site publish (B2), which takes the shared
+  # objects from the second tree, was refused over the first tree's container.
+  # That was the fixture being wrong and the refusal being right.
+  let container = "CTFS\x00container-bytes-for-ccddeeff"
   w(dir, "t/aa/bb/ccddeeff/trace.ct", container)
   w(dir, "t/aa/bb/ccddeeff/manifest.json",
     $(%*{"traceArtifactId": "ccddeeff",
@@ -90,8 +99,13 @@ proc buildTree(dir, chain: string, gens: seq[string],
   w(dir, "idx/hash/1/01.bin", "\x00shard-one")
   w(dir, "idx/" & chain & "/names/meta.json", $(%*{"version": 1}) & "\n")
   # source bundle + its moving pointer
-  w(dir, "src/" & chain & "/0xcode/0xbundle.json", $(%*{"files": []}) & "\n")
-  w(dir, "src/" & chain & "/0xcode/current.json", $(%*{"bundle": "0xbundle"}) & "\n")
+  # The pointer names its bundle by both its id and its path, and the two are one
+  # bundle: the shape every reader of a pointer admits (SEC-962).
+  const bundleHex = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+  w(dir, "src/" & chain & "/0xcode/" & bundleHex & ".json", $(%*{"files": []}) & "\n")
+  w(dir, "src/" & chain & "/0xcode/current.json",
+    $(%*{"chain": chain, "codeHash": "0xcode", "sourceBundleId": "sha1:" & bundleHex,
+         "bundle": "src/" & chain & "/0xcode/" & bundleHex & ".json"}) & "\n")
   # labels — a chain-scoped pointer, outside generations
   w(dir, "d/" & chain & "/labels/0.json", $(%*{"labels": {}}) & "\n")
   # generations
@@ -115,6 +129,48 @@ proc buildTree(dir, chain: string, gens: seq[string],
                                               "transaction": "hex"}}
   w(dir, "registry/chains.v1.json", $(%*{"version": 1, "chains": chainsNode}) & "\n")
   for k in extraKeys: w(dir, k, "extra\n")
+
+const
+  judgedClasses = ["0xc1", "0xc2", "0xc3", "0xc4", "0xc5", "0xc6"]
+  withheldClass = "0xc3a"
+  staleFirst = "0".repeat(40)   ## a bundle no pointer names, first in its bucket
+  staleLast = "f".repeat(40)    ## and one that is last
+
+proc namedBundleKey(dir, chain, codeHash: string): string =
+  parseJson(readFile(dir / sourcePointerPath(chain, codeHash)))["bundle"].getStr
+
+proc buildJudgedTree(dir, chain: string) =
+  ## One chain, one generation, and THE SOURCE-DISPLAY RULE JUDGES IT, as it judges
+  ## the demo chain: its row names the recorder the rule covers, so the publisher
+  ## opens the bundle of every pointer it serves before it switches. More classes
+  ## than a bucket takes, and two superseded bundles named so that they are the first
+  ## and the last of the bundle bucket: at `perBucket` 1 and 2 the bucket alone picks
+  ## no bundle that any pointer names.
+  buildTree(dir, chain, @["1"], @[chain])
+  removeDir dir / "src"             # `buildTree`'s bundle is not named by its bytes
+  proc bundle(codeHash, text: string): string =
+    (%*{"codeHash": codeHash, "chain": chain, "provider": SyntheticFixtureProvider,
+        "compiler": {"name": "nargo"}, "debug": newJObject(),
+        "sources": {"main.nr": {"content": text}}}).pretty & "\n"
+  for c in judgedClasses:
+    let bytes = bundle(c, "fn main() {} // " & c)
+    let id = contentHashSha1(bytes)
+    let key = sourceBundleObjectPath(chain, c, id)
+    w(dir, key, bytes)
+    w(dir, sourcePointerPath(chain, c),
+      $(%*{"chain": chain, "codeHash": c, "sourceBundleId": id, "bundle": key}) & "\n")
+  for name in [staleFirst, staleLast]:
+    w(dir, "src/" & chain & "/0xc1/" & name & ".json", bundle("0xc1", name))
+  w(dir, sourcePointerPath(chain, withheldClass),
+    $withdrawalPointer(chain, withheldClass) & "\n")
+  w(dir, "d/" & chain & "/g/1/summary.json",
+    $(%*{"chain": chain, "generation": "1", "sourceDecision": SourceDecisionRule,
+         "provenance": {"kind": "synthetic"}}) & "\n")
+  let reg = dir / "registry/chains.v1.json"
+  var j = parseJson(readFile(reg))
+  j["chains"][chain]["recorder"]["id"] = %"aztec-avm"
+  writeFile(reg, $j & "\n")
+  doAssert chainJudgedBySourceDisplay(dir, chain)
 
 proc scratch(name: string): string =
   result = getTempDir() / "bt-trehearse" / name
@@ -170,6 +226,12 @@ suite "path reading: a chain is a directory under d/, not a top-level folder":
     check familyOf("d/demo/tx/0xaa.json") == "tx"
     check classOf("d/demo/block/0x01.json") == classOf("d/demo/seg/aa/0xaa/1-1.json")
 
+  test "two addresses in one block are one block range, whatever their names' hashes":
+    let a = "d/demo/seg/aa/0xaa/1-1-" & "a".repeat(32) & ".json"
+    let b = "d/demo/seg/bb/0xbb/1-1-" & "b".repeat(32) & ".json"
+    check Tree(keys: @[a, b]).addressRangesOf == @["1-1"]
+    check Tree(keys: @[a, b, "d/demo/seg/aa/0xaa/2-2.json"]).addressRangesOf == @["1-1", "2-2"]
+
 suite "mentions is a token test, because a substring test cannot see the loss":
   test "a chain named as a JSON key or a path segment is mentioned":
     check mentions("""{"chains":{"demo":{}}}""", "demo")
@@ -196,7 +258,7 @@ suite "partial selection is bounded and keeps what the contract asks about":
     let all = treeKeys(dir / "t")
 
   test "every mandatory object survives the selection":
-    let sel = selectKeys(all, rmPartial, 1)
+    let sel = selectKeys(dir / "t", all, rmPartial, 1)
     for k in all:
       if classOf(k) == ocCurrent or k.startsWith("registry/") or
          k == "index.html" or (k.startsWith("idx/") and k.endsWith("meta.json")) or
@@ -204,7 +266,7 @@ suite "partial selection is bounded and keeps what the contract asks about":
         check k in sel
 
   test "both segment ranges are selected, at per-bucket 2":
-    let sel = selectKeys(all, rmPartial, 2)
+    let sel = selectKeys(dir / "t", all, rmPartial, 2)
     var ranges: seq[string] = @[]
     for k in sel:
       if "/seg/" in k and extractFilename(k) notin ranges:
@@ -212,8 +274,86 @@ suite "partial selection is bounded and keeps what the contract asks about":
     check ranges.len >= 2
 
   test "partial is smaller than full and full is everything":
-    check selectKeys(all, rmFull, 3) == all
-    check selectKeys(all, rmPartial, 1).len < all.len
+    check selectKeys(dir / "t", all, rmFull, 3) == all
+    check selectKeys(dir / "t", all, rmPartial, 1).len < all.len
+
+suite "a source pointer that is selected takes the bundle it names":
+  setup:
+    let dir = scratch("closed")
+    let tree = dir / "t"
+    buildJudgedTree(tree, "demo")
+    let all = treeKeys(tree)
+
+  test "the named bundle is in, for every pointer taken, and no other class's":
+    for perBucket in [1, 2]:
+      let sel = selectKeys(tree, all, rmPartial, perBucket)
+      let pointers = sel.filterIt(it.startsWith("src/") and classOf(it) == ocPointer)
+      # The pointers are sampled, so fewer than the tree has: what follows is about a
+      # selection and not about everything.
+      check pointers.len == perBucket
+      var named: seq[string] = @[]
+      for p in pointers: named.add namedBundleKey(tree, "demo", p.split('/')[2])
+      for b in named: check b in sel
+      # And the bucket itself picked none of them: only the pointers brought them in.
+      let stale = sel.filterIt(staleFirst in it or staleLast in it)
+      check stale.len == perBucket
+      check sel.countIt(classOf(it) == ocSourceBundle) == perBucket + named.len
+
+  test "a pointer that names no bundle, or one that is not in the tree, adds nothing":
+    removeFile tree / namedBundleKey(tree, "demo", "0xc1")
+    w(tree, sourcePointerPath("demo", "0xc6"), "not JSON")
+    let keys = treeKeys(tree)
+    let sel = selectKeys(tree, keys, rmPartial, 2)
+    check sourcePointerPath("demo", "0xc1") in sel
+    check sourcePointerPath("demo", "0xc6") in sel
+    for k in sel: check k in keys
+    check sel.countIt(classOf(it) == ocSourceBundle) == 2       # the two stale ones
+
+  test "a generation's summary is taken, wherever it sorts in its bucket":
+    # The publisher refuses to switch a judged chain whose summary it cannot read.
+    w(tree, "d/demo/g/1/about.json", "{}\n")
+    let sel = selectKeys(tree, treeKeys(tree), rmPartial, 1)
+    check "d/demo/g/1/about.json" in sel
+    check "d/demo/g/1/summary.json" in sel
+
+suite "a derived chain is a legitimate tree of its own chain":
+  setup:
+    let dir = scratch("derived")
+    let tree = dir / "t"
+    buildJudgedTree(tree, "demo")
+    let source = materialise(tree, dir / "t0", "T0", treeKeys(tree))
+    let derived = deriveChainTree(source, dir / "b", "demo", "demo-b")
+
+  test "every source pointer reads as its own chain's and names a bundle that is there":
+    for c in judgedClasses:
+      let p = readSourcePointer(parseJson(derived.readKey(sourcePointerPath("demo-b", c))),
+                                "demo-b", c)
+      check p.why == ""
+      check p.kind == pkNames
+      check p.bundle in derived.keys
+      check bundleBytesWhyNot(p.sourceBundleId, derived.readKey(p.bundle), p.bundle) == ""
+    let withheld = readSourcePointer(
+      parseJson(derived.readKey(sourcePointerPath("demo-b", withheldClass))),
+      "demo-b", withheldClass)
+    check withheld.kind == pkWithheld
+
+  test "no pointer and no generation object names the first chain":
+    var read = 0
+    for k in derived.keys:
+      if chainOf(k) != "demo-b" and not k.startsWith("idx/demo-b/"): continue
+      if classOf(k) notin {ocCurrent, ocPointer, ocGenRoot, ocGenMap}: continue
+      inc read
+      checkpoint k
+      check not mentions(derived.readKey(k), "demo")
+    check read >= judgedClasses.len + 6
+    check generationsReadByRoot(parseJson(derived.readKey("d/demo-b/g/1/root.json")),
+                                "demo-b") == @["1"]
+
+  test "the tree it was derived from is unchanged":
+    for c in judgedClasses:
+      let k = sourcePointerPath("demo", c)
+      check parseJson(readFile(tree / k))["chain"].getStr == "demo"
+      check source.readKey(k) == readFile(tree / k)
 
 # ═══ the register, which must fail in BOTH directions ══════════════════════
 
@@ -274,8 +414,28 @@ suite "a healthy corpus meets every cell and produces no finding":
 
   test "full mode: 100% of the contract, zero findings":
     let r = runOver(@[dir / "a", dir / "b"], "healthy-full", rmFull)
-    check r.findings.len == 0
+    # Compared as a list, so a failure names the findings and not only their count.
+    check r.findingIdsOf() == newSeq[string]()
     check r.ledger.unmet().len == 0
+    # The two trees' registries name both chains, so publishing the second tree
+    # over the first is ACCEPTED (B1), and so is the whole-site tree (B2). A B1
+    # refused for any other reason would meet the `refuses` cell without
+    # exercising the registry guard at all.
+    check "publish accepted" in r.ledger.cells[cellId(dimInvariant,
+      "global-pointer-no-chain-loss/refuses")].witness
+    check "accepted" in r.ledger.cells[cellId(dimInvariant,
+      "global-pointer-no-chain-loss/accepts")].witness
+
+  test "A4: a tampered input-addressed object is REFUSED, and the drill reports it":
+    # The drill republishes a tree whose trace container differs from the stored
+    # copy. The publisher refuses that run (Trace-Artifacts §2.8a: never a write);
+    # the scenario must run, see the refusal, and leave no finding.
+    let r = runOver(@[dir / "a", dir / "b"], "a4-refused", rmFull)
+    check "A4 determinism incident" in r.scenariosRun
+    check "scenario/A4" notin r.findingIdsOf()
+    let cell = r.ledger.cells[cellId(dimBranch, "content-hash/differs")]
+    check cell.hits > 0
+    check "refused" in cell.witness
 
   test "partial mode meets THE SAME cells, on a fraction of the objects":
     # This is the tool's whole claim. It is checked as a set equality between
@@ -290,7 +450,7 @@ suite "a healthy corpus meets every cell and produces no finding":
       if c.hits > 0: partMet.add id
     fullMet.sort(); partMet.sort()
     check partMet == fullMet
-    check part.findings.len == 0
+    check part.findingIdsOf() == newSeq[string]()
     check part.objectsSelected < part.objectsConsidered
 
   test "no derivation was needed — the corpus supplied the shapes itself":
@@ -298,7 +458,7 @@ suite "a healthy corpus meets every cell and produces no finding":
                     derive = false)
     check r.derivations.len == 0
     check r.ledger.unmet().len == 0
-    check r.findings.len == 0
+    check r.findingIdsOf() == newSeq[string]()
 
 # ═══ the broken corpora: each must be REFUSED, by name ═════════════════════
 
@@ -421,6 +581,31 @@ suite "--no-derive answers 'is my real corpus sufficient on its own?'":
     # the operator's corpus are different evidence and must not print the same.
     check "rehearsal-b" in
       r.ledger.cells[cellId(dimCardinality, "chains-in-separate-trees")].witness
+
+suite "one judged chain with more classes than a bucket takes":
+  for mode in [rmPartial, rmFull]:
+    test "published, and the whole-site tree with a derived chain is accepted, mode " & $mode:
+      let dir = scratch("judged-" & $mode)
+      buildJudgedTree(dir / "a", "demo")
+      let r = runOver(@[dir / "a"], "judged-" & $mode, mode, perBucket = 2)
+      # Compared as a list, so a failure names the findings and not only their count.
+      check r.findings.mapIt(it.id & ": " & it.detail) == newSeq[string]()
+      check r.derivations.len == 2
+      check "B2 a legitimate whole-site tree is still accepted" in r.scenariosRun
+      let accepts = r.ledger.cells[cellId(dimInvariant,
+        "global-pointer-no-chain-loss/accepts")]
+      check accepts.hits > 0
+      check "2 chain(s)" in accepts.witness
+      check "accepted" in accepts.witness
+
+    test "a bundle the producer's tree does not hold is still REFUSED, mode " & $mode:
+      let dir = scratch("judged-missing-" & $mode)
+      buildJudgedTree(dir / "a", "demo")
+      removeFile dir / "a" / namedBundleKey(dir / "a", "demo", "0xc1")
+      let r = runOver(@[dir / "a"], "judged-missing-" & $mode, mode, perBucket = 2)
+      check r.findingIdsOf() == @["scenario/A1"]
+      check "names no published bundle" in r.findings[0].detail
+      check sourcePointerPath("demo", "0xc1") in r.findings[0].detail
 
 suite "a store that accepts a write and does not keep it":
   test "the drill reaches the refusing side of the bulk confirmation":

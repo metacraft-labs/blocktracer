@@ -77,36 +77,98 @@ hand, and the terraform resource follows the provider upgrade.
 
 ## 2. The exact command (one tick)
 
-Steps 3–7 live in a blocktracer tool, `tools/chain/site-publish.mjs` in
-`chain-tools`, so they are testable without network. This is the steady-state tick,
-after the prerequisites in §8 have landed.
+The tick is the site unit's script in infra, `services/blocktracer-ingest/default.nix`
+(the site script: its steps 1–8, the render pack and the publish). This section
+restates it; where the two differ, the script is what runs. The delta, the terms audit and the body verification are
+`tools/chain/site-publish.mjs` subcommands in `chain-tools`, so they are testable
+without network. This is the steady-state tick, after the prerequisites in §8 have
+landed.
 
 ```sh
-SLUG=${site.slug}; INST=${cfg.chain}
+CHAIN=${cfg.chain}; SLUG=${site.slug}; STATE=<the site state dir>; BASE=<the base mirror>
+WORK="$(mktemp -d "$STATE/tick.XXXXXX")"        # fresh per tick, removed on exit
 WRITER="blocktracer-ingest-$SLUG@$(cat /etc/machine-id):$(cat /proc/sys/kernel/random/boot_id):$$:$(cat /proc/sys/kernel/random/uuid)"
 
-# 1. recover OUR OWN stale site lease, never anyone else's (§2.1)
-# 2. mirror the gated, v7-regenerated containers (ingest credential, used read-only)
-aws s3 sync "s3://blocktracer-ingest-prod/captures/$INST/" "$STATE/site-mirror/captures/$INST/" \
-    --endpoint-url "$R2" --exclude '*' --include '*.ct' --include '*.json' --only-show-errors
-# 3. the DELTA since the last published generation: the follower's snapshot, above
-#    site.fromBlock, joined with the sealed history snapshot (§9), filtered by the
-#    terms gate (§3); containers come ONLY from the mirror
-node site-publish.mjs delta --snapshot "$SNAP" --history "${site.historySnapshot}" \
-    --mirror "$STATE/site-mirror" --base "$STATE/site/last-root.json" --out "$WORK/delta"
-# 4. ingest the delta only: new content + the OPEN epoch's map shards + a root that
-#    carries every sealed shard forward by path (I1/M1-M4, §8.4)
-blocktracer-chain-ingest --snapshot "$WORK/delta/snap" --base "$STATE/site/last-root.json" \
-    --scope delta --out "$WORK/tree" --generation "$GEN"
-# 5. render the dependency set of this delta, and only that (§8.3)
-static-export --routes-affected-by "$WORK/delta/manifest.json" --data "$WORK/tree" \
-    --other-chains "$STATE/site/peers" --out "$WORK/tree"
-# 6. independent terms audit over the TREE, before any write; exit 65 on any hit (§3)
-node site-publish.mjs audit --tree "$WORK/tree" --snapshot "$SNAP"
-# 7. publish: content, then a compare-and-set pointer flip, then guarded mutable pages (§8.5)
-blocktracer-publish --tree "$WORK/tree" --backend s3 --bucket blocktracer \
-    --endpoint "$R2" --chain "$SLUG" --writer "$WRITER" --pointer-cas --mutable-pages-guarded
-# 8. textfile: last success, generation, head, pack size, withheld count, refusal text
+# 1. mirror the gated, regenerated containers (ingest credential, read-only)
+aws s3 sync "s3://$INGEST_BUCKET/captures/$CHAIN/" "$MIRROR/captures/$CHAIN/" \
+    --endpoint-url "$INGEST_ENDPOINT" --exclude '*' --include '*.ct' --include '*.json' --only-show-errors
+# 2. the DELTA since the last published generation: the follower's snapshot above
+#    site.fromBlock, joined with the sealed history snapshots (§9) and every sealed
+#    re-decided set, filtered by the terms gate (§3); containers come ONLY from the
+#    mirror. An unchanged delta ends the tick here (success, nothing published), except a
+#    `heldBelowPublished` one (below), which ends it with nothing published but is no success.
+#    A traced row whose container is not in the mirror is published at once, as
+#    `trace-pending`, and a later tick adds the trace; `tracesOnTheirWay` counts them. If the
+#    site already serves its trace, the row holds back its block and all above it instead: a
+#    published trace never goes back to pending. The manifest's `pending` names the block and
+#    the containers, and the tick puts them in its report (`held`), its log and its gauges on
+#    every outcome.
+#    A block above the published head that lists a transaction whose row is not among the
+#    rows kept is held back the same way, with no row invented: `rowless` names the block
+#    and the transactions (a reorganisation moved them into a block the follower could not
+#    fetch again; their rows come with a later follower tick, or a canonical re-fetch of
+#    that block). A listing without a row in a block already published is not held, since
+#    the pack refuses a head below the published one: `rowlessPublished` names it. It renders
+#    from the facts an earlier publish stored; for a transaction never published, the pack
+#    stops, and the tick reports that name.
+#    A delta whose head is BELOW the published one (the record stops below a block while a
+#    transaction a reorganisation moved into it is replayed there) is unchanged, and
+#    `heldBelowPublished` names it (`record-below-published-head`, both heights). The tick
+#    ends here with nothing published and puts the hold in its report and gauges, but it is
+#    NOT a publish: it leaves the last-publish time as it was, so the stale alert still
+#    fires if the wait does not end. The pack's own refusal of a lower head (exit 3) stays
+#    behind it as the second line of defence.
+node site-publish.mjs delta --snapshot "$SNAP" --mirror "$MIRROR" --instance "$CHAIN" \
+    --slug "$SLUG" --from-block "$FROM_BLOCK" --history <each history snapshot> \
+    --redecided <each re-decided set> --base "$STATE/last-manifest.json" --out "$WORK/delta" \
+    --runtime <the pinned runtime> --store-base "$STORE_BASE" \
+    --replacing-state "$STATE/replacing.json" --late-limit "$LATE_LIMIT"
+#    `--late-limit`: at most so many traces of transactions already published, oldest first, so
+#    that new blocks never wait for a backlog. The others are published without their traces until
+#    a later run; `lateTraces` says how many were added and how many are left. The one run after a
+#    manifest that does not say which traces are served (`traced`) has no limit.
+#    A traced row whose archived files are not the bytes it names never stops the site once its
+#    transaction is published without a trace: `tracesOnTheirWay.wrongFiles` names it. Above the
+#    published head, and where the trace is served, it is held with its block, as
+#    replacing (`pending.replacing`, the follower is replacing that trace). `replacing.json`
+#    counts each such hold's runs in a row. It is read and rewritten on every run that decides the
+#    holds, published or not, because the last manifest moves only on a publish. The same
+#    transaction held for the same block in three runs in a row is an error (exit 1, named). An
+#    unreadable state file is an error too, and is written fresh.
+# 3. ingest the delta only: new content + the OPEN epoch's map shards + a root that
+#    carries every sealed shard forward by path (I1/M1-M4, §8.4); GEN derives from the
+#    delta's snapshot, and the tree's pointer must name it
+GEN="r$(sha256sum "$WORK/delta/snap/snapshot.json" | cut -c1-12)"
+blocktracer-chain-ingest --snapshot "$WORK/delta/snap" --out "$WORK/tree" \
+    --generation "$GEN" --scope delta --base "$BASE"
+# 4. render the dependency set of this delta, and only that (§8.3), over a VIEW: the
+#    base mirror, then the new tree, the store's chain registry and the other chains'
+#    pointers. The pack goes to its own new directory, $WORK/pack (static-export
+#    refuses an --out that is not empty).
+jq -n --arg c "$SLUG" --argjson h "$PREV_HEAD" --argjson f "$PREV_FIN" --arg g "$BASEGEN" \
+    '{chain: $c, prevHead: $h, prevFinalized: $f, prevGeneration: $g}' > "$WORK/pack-manifest.json"
+static-export --routes-affected-by "$WORK/pack-manifest.json" --data "$WORK/view" \
+    --out "$WORK/pack" [--hash-meta "$WORK/idx-meta.json"]
+# 5. independent terms audit over the TREE, before any write; exit 65 refuses (§3),
+#    then the tick's checks: served trees, verify-bodies, production-on-base,
+#    hash-index-base. Any of them refuses the tick.
+node site-publish.mjs audit --tree "$WORK/tree" --snapshot "$SNAP" --chain "$SLUG" \
+    --history <each history snapshot>
+node site-publish.mjs verify-bodies --snapshot "$WORK/delta/snap" \
+    --runtime <the pinned runtime> --store-base "$STORE_BASE"
+# 6. publish: the pack joins the tree, then content, the pointer by compare-and-set
+#    against the base generation, and the declared whole-site keys and pages (§8.5)
+mv "$WORK/pack/_pack" "$WORK/pack-meta"
+cp -r --remove-destination "$WORK/pack/." "$WORK/tree/"
+blocktracer-publish --tree "$WORK/tree" --backend s3 --bucket "$SITE_BUCKET" \
+    --endpoint "$SITE_ENDPOINT" --chain "$SLUG" --writer "$WRITER" --recover-own-lease \
+    --merge-registry --pointer-cas --base-generation "$BASEGEN" \
+    --declared-globals "$WORK/pack-meta/declared-globals.txt" \
+    --overwrite-pages "$WORK/pack-meta/pages.txt"
+#    then post-publish: the origin serves $GEN, and 20 sampled new pages answer 200
+# 7. advance the base mirror and the last manifest to what the store now holds
+# 8. trace repair (additive, each copy verified), then the textfile: last success,
+#    generation, head, pack size, withheld count, refusal text
 ```
 
 **D1 (accepted): the containers come back from the ingest bucket.** Two reasons:
@@ -122,7 +184,9 @@ The archive is this unit's input. It is not a hand-off to another publisher.
 is never auto-broken (`publisher.nim:264`). A oneshot that is SIGKILLed, OOM-killed
 or timed out would wedge the chain for everyone, including CI.
 
-Step 1 deletes the lock **only** when both of these hold:
+`blocktracer-publish --recover-own-lease` (step 6), once its container scan has
+passed and before it takes any lease, deletes the lock **only** when both of these
+hold:
 
 - its body starts with `blocktracer-ingest-$SLUG@<this machine-id>:`;
 - its boot id is stale, or its pid is not alive.
@@ -143,7 +207,7 @@ five rules:
 | R1 | Rows for other chains are copied **verbatim** from the store | No writer re-renders another chain's row |
 | R2 | A chain absent from the store's registry is refused unless `--allow-new-chain` is passed | Adding a slug is the promotion act (Deployment-And-Operations §6c.3) |
 | R3 | The incumbent default `recorder` pin is **kept**, and `recorders` becomes the **union**. The merge refuses a tree row that names no recorder and would be addressed under a different default | The live row pins `sha1:508588d9…` / `l3-29bd9cfd5b…`. Moving the pin re-derives `/t/**` addresses, which `ingest.nim:1683-1697` refuses. **The `--registry-seed`-before-ingest route would therefore refuse the first v6 publish** |
-| R4 | Read-merge-write runs under `_leases/registry.lock` | Two followers write one global object, and the per-chain lease does not cover it. Without this the second write silently reverts the first: a lost update, not a drop |
+| R4 | The merge is written only while the stored registry is the one it was made from (a compare-and-set, five tries); beaten each time, the publish is refused before the switch | Two followers write one global object, and the per-chain lease does not cover it. Without this the second write silently reverts the first: a lost update, not a drop. It is not a lock, because a holder that was killed would stop the other chain until its own unit published again |
 | R5 | A merged publish refuses whole-site keys (`idx/`, `index.html`, `sitemap*`, `robots.txt`, `404.html`, `assets/`, `_a/`) except those the render pack declares (§8.3). The comment at `publisher.nim:603-619` is rewritten | That comment's safety argument ("a tree that passes [the registry guard] is a whole-site tree by construction") stops being true once merging exists |
 
 Two further rules:
@@ -222,6 +286,9 @@ chain:
 2. **Build the opening generation:** history ∪ follower snapshot above
    `site.fromBlock`, filtered (§3), then a full ingest and a **full render** on
    the ingest host.
+   - The ingest is given `--render-layer entry-pages`: the root then declares its entry
+     pages, a validator run judges them, and every later delta inherits the declaration.
+     Without the flag a full ingest declares none.
    - This is a one-off, run at low priority and throttled.
    - No staging is needed: the data is local.
 3. **Rehearse** against `blocktracer-staging`, seeded with production's registry and
@@ -272,6 +339,40 @@ key it wrote is listed in `<dir>/_hashidx/keys.txt`, to pass to `blocktracer-pub
 release overwrites them. Tested in `client/tests/test_render_pack.nim`: the output is
 byte-identical to a release over the same content, and the release's own index is
 unchanged by the refactor.
+
+**Do not use it, and do not make a whole-site release, on a site that a cache serves, until the
+base shards have a directory of their own per rebuild.** Both write `/idx/hash/<format>/<prefix>.bin`
+again under the same name, and the edge keeps those for a year, while the new `meta.json`, which
+names no layers any more, arrives within seconds. A search would then read old base shards and
+miss every entry that was only in a layer. Whoever has to do it anyway purges `/idx/hash/`
+at the edge right after the publish. An ordinary tick never rewrites a base shard.
+
+**Repair: the stored `idx/hash/meta.json` does not parse.** Every chain's tick then refuses
+with `hash-index-base` and publishes nothing. Each chain's base mirror still holds the
+descriptor of its own last publish, which names all of that chain's layers.
+
+1. Pause the site ticks of all chains, and keep a copy of the damaged object.
+2. Copy `base/idx/hash/meta.json` from the site state of two chains to `own.json` and
+   `other.json`. This must print `true` (the same base index in both). If not, stop:
+   ```
+   jq -n '[inputs | del(.deltas, .versions[]?.deltas)] | .[0] == .[1]' own.json other.json
+   ```
+3. Take the second chain's layers from its own copy (`$c` is its slug). A third chain is
+   joined to the result in the same way. With one chain, `own.json` is the result.
+   ```
+   jq -s --arg c "$OTHER_SLUG" '
+     def from($x): .deltas = ((.deltas // [] | map(select(.chain != $c)))
+                              + ($x.deltas // [] | map(select(.chain == $c))));
+     .[1] as $o | .[0] | from($o)
+     | if .versions then .versions |= map(.version as $v
+         | from($o.versions[] | select(.version == $v))) else . end' own.json other.json > meta.json
+   ```
+4. With the site's store credential, write `meta.json` to `idx/hash/meta.json`, content type
+   `application/json`, with the cache header that `cache_policy.nim` gives this key.
+5. End the pauses. For each chain,
+   `node tools/chain/search-served.mjs --origin <site> --chain <slug> --manifest <its last-manifest.json> --wait 90`
+   must exit 0 with nothing in `missing`, and the report of
+   the next tick that publishes must show `hash-index-base: pass`.
 
 **Preconditions for step 2:**
 
@@ -414,6 +515,11 @@ Three defects stack:
   warning: no successful site tick for 3 × `site.intervalSeconds` while that count is
   above 0. It covers both pack and pointer failures.
 - Write the textfile to a temp file in the same directory, then `mv -f`.
+- A tick that ends unchanged because the delta is `heldBelowPublished` does not count as a
+  successful site tick for that alert: it leaves the last-publish time as it was. It sets
+  `blocktracer_site_held_below_published` to 1, and every tick that is not held sets it
+  back to 0. The two heights are never labels (a label per block would be a new series per
+  block): they are the values of gauges of their own, or appear only in the report.
 
 ## 8. Rendering: from hours to minutes (ruling A; replaces D2)
 
@@ -456,12 +562,14 @@ and ΔF (blocks newly finalized) can change:
 |---|---|---|---|
 | `/<slug>/block/<h>`, `/<slug>/tx/<t>`, `/<slug>/tx/<t>/debug` for h ∈ ΔB, t ∈ ΔT | new | — | rendered once |
 | **every** `/<slug>/block/<h>` | **every publish**: the page prints `"Height X of <head>"` and the generation token (`blockview.nim:40-80`) | O(chain) | **P1:** drop head and generation from the page. The page then changes only on finality (ΔF) and on gaining its child link (the previous head only) |
+| the pages of a block that replaced another at its height, of the block below it, and of the replaced block; their transactions; the list pages they fall in | the block at that height, found by comparing the height maps of the previous and the new generation | — | O(replaced blocks); none in most publishes. A new head below the published one is refused |
+| **every** route of the chain | the root states another `artifactSchemaVersion` than the root before it: every trace address moved | O(chain) | once for each new version |
 | `/<slug>/tx/<t>` for t in a ΔF block | its finality badge | — | ΔF's transactions |
 | `/<slug>/blocks/from/H`, `/<slug>/txs/from/H` | **the whole cursor chain re-anchors** unless the head moves by a multiple of 25: page 1 is head…head-24, so its `nextFrom` moves with the head (`reader.nim:785-806`) | O(chain/25) | **P2: aligned cursors.** Page 1 is head…the next multiple of 25, and every `from/H` page has H ≡ 24 (mod 25), so its content is fixed. Per publish: page 1 plus at most ⌈ΔB/25⌉ newly sealed pages |
 | `/<slug>`, `/<slug>/blocks`, `/<slug>/txs`, `/`, `/chains`, `/about` | head, counts, reach and summary figures | 6 pages | 6 pages, **and** `/`, `/chains` need the *other* chains' summaries (§8.3) |
-| `/<slug>/address/<a>` (+ `/code`, newest segment) for a touched by ΔT | address history | per address | per address touched |
+| `/<slug>/address/<a>` (+ `/code`, and each segment page the publish adds or whose content changes) for a touched by ΔT | address history | per address | per address touched |
 | `sitemap.xml` | **one global object: 288,187 URLs, 37 MB**, which is also nearly 6× the protocol's 50,000-URL limit per file | 1 × 37 MB | **S1:** a sitemap index plus per-chain, per-epoch sitemaps. Sealed epochs are immutable; per publish the open epoch's file and the index change |
-| `idx/hash/**` (global hash search) | new hashes; shards are version-addressed and immutable (Search-And-Routing §5) | full rebuild | **S2:** a delta layer. `idx/hash/meta.json` lists the base version plus ordered delta shards, and `searchboot` reads both. A periodic release folds the deltas |
+| `idx/hash/**` (global hash search) | new hashes; shards are version-addressed and immutable (Search-And-Routing §5) | full rebuild | **S2:** a delta layer. `idx/hash/meta.json` lists the base version plus the layers, and `searchboot` reads both. Each publish takes its chain's smaller layers into its own, so a few layers stay (`addIndexLayer`). A layer's directory is named by its content, so no stored part is rewritten |
 
 **The predicted set is proven, not trusted.** A new test renders **all** routes for a
 fixture generation G and for G+1 (G plus some blocks, txs and a finality move) and
@@ -523,6 +631,14 @@ drop to 300 s.
 
 A generation therefore still changes exactly when content changes, and a publish now
 costs O(Δ + one epoch).
+
+**A trace record that changes** costs O(1) objects too. `/d/<slug>/ts/<v>/**` is immutable, so a
+row decided again (its trace was made, or withdrawn) gets a record under a version of its own,
+which the transaction's state entry names (`traceVersion`, Static-Site-Architecture §2.3b). The
+layer's version, which the root names, does not move. The render pack compares the records and
+writes the changed transactions' pages again.
+A full ingest has no base and starts at version 1 again, so it must not be published over a
+chain whose store holds that version with other records.
 
 ### 8.5 How a render never rolls the pointer back
 

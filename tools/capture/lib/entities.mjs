@@ -12,9 +12,27 @@
 
 import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { ownTraceVersions } from "../../lib/trace-versions.mjs";
 
 function readJson(path) {
   return JSON.parse(readFileSync(path, "utf8"));
+}
+
+/** Whether a class's `/src/{chain}/{codeHash}/current.json` names a bundle a reader
+ *  may open. A pointer exists for a withheld class too — `{"withheld": true}`, which
+ *  names no bundle — so its presence alone says nothing. A pointer names a bundle
+ *  only when it states both `sourceBundleId` and `bundle`, and `bundle` is the path
+ *  the id gives (docs/data-contract.md, "A source pointer"; the Nim readers decide
+ *  with `source_display.readSourcePointer`). */
+function pointerNamesBundle(distDir, chain, codeHash) {
+  const path = join(distDir, "src", chain, codeHash, "current.json");
+  if (!existsSync(path)) return false;
+  let p;
+  try { p = readJson(path); } catch { return false; }
+  if (p === null || typeof p !== "object" || "withheld" in p) return false;
+  const id = p.sourceBundleId;
+  if (typeof id !== "string" || !/^[a-z0-9]+:[0-9a-f]+$/.test(id)) return false;
+  return p.bundle === `src/${chain}/${codeHash}/${id.slice(id.indexOf(":") + 1)}.json`;
 }
 
 /** Index a SHARDED object directory by the identifier its files are named by.
@@ -138,7 +156,15 @@ export function buildEntityIndex(distDir) {
     const tsv = current.traceSelectionVersion ?? "1";
     // The two sharded object trees this loop reads, indexed once by the
     // identifier the producer NAMED each file with. See `indexShardedDir`.
-    const overlayByTx = indexShardedDir(join(distDir, "d", chain, "ts", tsv));
+    const recordsAt = (version) => indexShardedDir(join(distDir, "d", chain, "ts", version));
+    const overlayByTx = recordsAt(tsv);
+    const own = ownTraceVersions(chain, current, (rel) =>
+      (existsSync(join(distDir, rel)) ? readJson(join(distDir, rel)) : null));
+    for (const [tx, version] of own) {
+      const at = recordsAt(version).get(tx);
+      if (at === undefined) throw new Error(`${chain}: ${tx} names a trace record that is not published`);
+      overlayByTx.set(tx, at);
+    }
     const factsByTx = indexShardedDir(join(distDir, "d", chain, "tx"));
     for (const t of txs) {
       const overlayPath = overlayByTx.get(t.hash);
@@ -268,8 +294,7 @@ export function buildEntityIndex(distDir) {
           }
         }
       }
-      entry.verified = entry.codeHashes.some((h) =>
-        existsSync(join(distDir, "src", chain, h, "current.json")));
+      entry.verified = entry.codeHashes.some((h) => pointerNamesBundle(distDir, chain, h));
       details[address] = entry;
     }
 
@@ -514,11 +539,12 @@ export const addressWithSegments = (least) => (ix) => {
 };
 
 /** The id of the nth segment of an address's history, as it appears in the
- *  paged URL — read out of the published path, never recomputed. */
+ *  paged URL — its block range, read out of the published path, never recomputed.
+ *  The content hash in the object's name is not part of the URL. */
 export const segmentIdOf = (address, n) => (ix) => {
   const segs = ix.chain().addressDetails?.[address]?.segments ?? [];
   if (segs.length <= n) throw new Error(`${address} has no segment at offset ${n}`);
-  return segs[n].split("/").pop().replace(/\.json$/, "");
+  return segs[n].split("/").pop().replace(/(-[0-9a-f]{32})?\.json$/, "");
 };
 
 /** The transaction with more than one execution — the Aztec private/public

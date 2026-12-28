@@ -1,0 +1,10 @@
+{
+ "chain": "gate-fixture",
+ "generation": "1",
+ "maps": {
+  "txstate": [
+   "d/gate-fixture/g/1/txstate/e1.json"
+  ]
+ },
+ "traceSelectionVersion": "1"
+}

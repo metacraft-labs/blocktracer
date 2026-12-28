@@ -102,6 +102,8 @@ suite "an address's chain history below the window":
     ck "2023-11-14 22:13:20" in body
     ck "Older history was not fetched" in body
     ck "Complete history" notin body
+    # Its page is written once: a position among the segments would go stale.
+    ck "Blocks 98 to 97" in body and "segment 2 of" notin body
 
   test "a complete history does not say older history exists":
     let r2 = newDataRoot("", historyStore(complete = true))
@@ -153,4 +155,4 @@ suite "an address's chain history below the window":
     ck "records this chain from block 0 (the chain overview says which blocks it holds)" in body
 
   test "assertion count":
-    check asserted == 7 + 6 + 2 + 4 + 2 + 5 + 2 + 2
+    check asserted == 7 + 7 + 2 + 4 + 2 + 5 + 2 + 2

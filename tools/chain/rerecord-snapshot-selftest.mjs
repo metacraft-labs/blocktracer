@@ -13,6 +13,9 @@ import { execFile, spawnSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { useMetaDatV7Stub } from './lib/meta-dat-v7-stub.mjs';
+// The replaying tools this runs as children refuse to start without a meta.dat 7 converter.
+useMetaDatV7Stub();
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -20,7 +23,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // `ci.yml`'s step for `rerecord-snapshot.mjs --selftest` states the same figure
 // (`refusal-selftest.mjs` compares the two). A run that executes a different number of
 // assertions fails.
-const BASE_ARMS = 32;
+const BASE_ARMS = 33;
 const TOOL = join(HERE, 'rerecord-snapshot.mjs');
 
 // THE STAND-IN RUNTIME IS SELF-DESCRIBING. Its revision is read from the runtime directory
@@ -367,6 +370,17 @@ export async function selftest() {
       const r = await common(d, stub);
       ck('a snapshot naming no container is REFUSED rather than reported clean',
          r.code === 2 && /names no transaction carrying a container/.test(r.stderr));
+    }
+
+    {
+      // S5-CONTAINER-BYTES, the stronger check: the row names its files' bytes. A re-record
+      // installs the container only, so it restates containerSha256 and never sourcesSha256.
+      // (Read from the source: this suite runs INSIDE rerecord-snapshot.mjs, which cannot be imported here.)
+      const src = await readFile(join(HERE, 'rerecord-snapshot.mjs'), 'utf8');
+      const facts = /const CAPTURE_FACTS = new Set\(\[([\s\S]*?)\]\);/.exec(src)?.[1] ?? '';
+      const listed = [...facts.replace(/\/\/[^\n]*/g, '').matchAll(/'([A-Za-z0-9]+)'/g)].map((m) => m[1]);
+      ck('a re-record restates the digest of the container it installs and keeps the sources file\'s (it installs none)',
+         listed.includes('sourcesSha256') && !listed.includes('containerSha256') && listed.includes('container'));
     }
 
   } finally {

@@ -20,6 +20,8 @@
 import { cp, stat, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
+import { bundleKeysIn } from "../../capture/lib/hydration-bundle.mjs";
+
 export const CACHE_DIRNAME = ".replay-engine-cache";
 
 const exists = (p) =>
@@ -219,7 +221,9 @@ export async function bundleIdentity(distDir) {
   const { createHash } = await import("node:crypto");
   const { readFile } = await import("node:fs/promises");
   try {
-    const buf = await readFile(join(distDir, "assets", "hydrate.js"));
+    const [key] = bundleKeysIn(distDir);
+    if (!key) return null;
+    const buf = await readFile(join(distDir, key));
     return { bytes: buf.length, sha256: createHash("sha256").update(buf).digest("hex") };
   } catch {
     return null;

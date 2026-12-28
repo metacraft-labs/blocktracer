@@ -45,6 +45,7 @@ import {
   copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync,
   statSync, writeFileSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -82,6 +83,41 @@ export const ACQUISITION_FORMAT = 'blocktracer/sui-acquisition@1';
 
 /** The stable token the recorder starts a no-trace-events refusal with. */
 export const NO_TRACE_EVENTS = 'NO-TRACE-EVENTS';
+
+/**
+ * THE CLASS ID OF EACH PACKAGE A REPLAY FETCHED: `0x` and the SHA-256 of all of the
+ * package's module disassemblies as `sui replay` wrote them for this transaction (every
+ * interned path of the package, sorted, each hashed as its path, a NUL, its text, a NUL).
+ *
+ * WHY NOT THE STORAGE ID. An ordinary package upgrade publishes a new storage id, so for
+ * those the id would do. The system packages (0x1, 0x2, 0x3, ...) are upgraded IN PLACE:
+ * one storage id names a different module set after each upgrade, and a capture spanning
+ * an upgrade holds two texts of one module under one id. A trace must show the code
+ * that ran, and the bundle a class's traces share is keyed by this id, so the id is the
+ * code's own digest: equal for every transaction that ran one version of the package,
+ * whichever of its modules each stepped into, and different across an upgrade.
+ * A module that has no text (the `transaction.mvb` fallback) belongs to no package.
+ *
+ * @param {{path:string, package:string|null, text:string|null}[]} files
+ * @returns {Map<string, string>} package storage id -> class id
+ */
+export function packageClassIds(files) {
+  const byPackage = new Map();
+  for (const f of files) {
+    if (f.package === null || f.text === null) continue;
+    if (!byPackage.has(f.package)) byPackage.set(f.package, []);
+    byPackage.get(f.package).push(f);
+  }
+  const out = new Map();
+  for (const [pkg, fs] of byPackage) {
+    const h = createHash('sha256');
+    for (const f of [...fs].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
+      h.update(f.path); h.update('\0'); h.update(f.text); h.update('\0');
+    }
+    out.set(pkg, `0x${h.digest('hex')}`);
+  }
+  return out;
+}
 
 /**
  * The class a row carries when `sui replay --trace` itself aborted with a stack overflow
@@ -378,6 +414,7 @@ async function main(argv) {
     const replayedEffects = readJson(join(replayDir, 'transaction_effects.json'),
       `the replayed effects of ${rec.digest}`);
     traced.set(rec.digest, { rec, c, files, replayedEffects, positionable,
+                             classOf: packageClassIds(files),
                              containerBytes: statSync(rec.container).size });
   }
 
@@ -448,7 +485,7 @@ async function main(argv) {
                     refusal: rec.outcome === 'no-trace-events' ? NO_TRACE_EVENTS : rec.refusal });
         return;
       }
-      const { c, files, replayedEffects, containerBytes, positionable } = t;
+      const { c, files, replayedEffects, containerBytes, positionable, classOf } = t;
       const effects = effectsFacts(tx.effectsJson, replayedEffects);
       const steps = c.counts.steps;
       const positioned = c.steps.filter((s) => files[s.path_id]?.text != null && s.line > 0).length;
@@ -478,13 +515,13 @@ async function main(argv) {
         callTrace: `calltrace/${tx.digest}.json`,
         artifacts: [...new Set(files.map((f) => f.package).filter(Boolean))].map((pkg) => ({
           address: pkg,
-          contractClassId: pkg,
+          contractClassId: classOf.get(pkg),
           resolved: false,
           origin: null,
           corroboration: null,
           reason: 'No verified source was resolved for this package, so its steps are '
             + 'positioned against the disassembly `sui replay` wrote for the exact package '
-            + 'version that executed, identified by the storage id the trace records.',
+            + 'version that executed; its class id is the digest of that version\'s modules.',
         })),
       });
     });
@@ -575,7 +612,7 @@ async function main(argv) {
     renameSync(`${p}.tmp`, p);
   };
 
-  for (const [digest, { rec, c, files, positionable }] of traced) {
+  for (const [digest, { rec, c, files, positionable, classOf }] of traced) {
     const row = rows.find((r) => r.txHash === digest);
     copyFileSync(rec.container, join(out, 'ct', `${digest}.ct`));
     // Only the modules a step lands in are published. `sui replay` writes every module of
@@ -594,12 +631,12 @@ async function main(argv) {
       writeJson(`sources/${digest}.json`, {
         txHash: digest,
         sourceLevel: false,
-        // A bundle is keyed by code identity (S5-BUNDLE-KEYED). A Sui package's storage id
-        // names one immutable package version — an upgrade publishes a new id — so it IS
-        // the identity of the code that ran.
+        // A bundle is keyed by code identity (S5-BUNDLE-KEYED): `packageClassIds`, the
+        // digest of the package's modules as this replay fetched them, not the storage id,
+        // which the system packages keep across in-place upgrades.
         bundles: [...byPackage].map(([pkg, filesOf]) => ({
           address: pkg,
-          codeHash: pkg,
+          codeHash: classOf.get(pkg),
           files: filesOf,
           origin: `disassembly of package ${pkg} as \`sui replay\` fetched it at the version `
             + `that executed`,

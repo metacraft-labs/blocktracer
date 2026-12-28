@@ -14,12 +14,26 @@
         "example-distributor-a",
         "example-distributor-b"
       ],
-      "language": "example-lang"
+      "language": "example-lang",
+      "binding": "pinned-package",
+      "bindingRefusal": null,
+      "pin": {
+        "name": "example-package",
+        "version": "1.0.0",
+        "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+      }
     },
     {
       "codeHash": "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
       "files": {
         "src/lib.example": "fn helper() {}\n"
+      },
+      "pin": {}
+    },
+    {
+      "codeHash": "0xc3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "files": {
+        "src/extra.example": "fn extra() {}\n"
       }
     }
   ]
