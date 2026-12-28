@@ -1464,7 +1464,7 @@ jobs:
         run: node tools/chain/reverify-selftest.mjs
 
       - name: Does the one-time remake of a chain's re-decided sets keep each transaction in one set?
-        # 135 assertions, offline: stand-in converters (meta-dat-v7 and ct-member-diff), sets made in
+        # 138 assertions, offline: stand-in converters (meta-dat-v7 and ct-member-diff), sets made in
         # a temporary chain folder. Chain-Data-Ingestion §6.2 ⑥: the later seal wins and an earlier
         # replay beats a later divergent row; only a converter's own refusal, or a list of rows that
         # are not in their block, leaves a row out; a stop resumes from this run's inputs only; every
@@ -1478,7 +1478,7 @@ jobs:
 
       - name: Does a misspelt option stop a chain data tool before it does anything?
         # 42 assertions, offline: a server on the loopback that only counts. Eight tools that
-        # write, replay or publish are each given a complete command with one option misspelt
+        # write, replay or publish are each given a command line with one option misspelt
         # (`--no-publsih`): each names it and stops, no request sent, no file written. The options
         # a tool refuses by are compared with those its source reads.
         run: node tools/chain/known-options-selftest.mjs

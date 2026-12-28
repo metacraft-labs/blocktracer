@@ -548,12 +548,19 @@ test('--leave-out: exactly the named rows go into no new set');
   ck('command line: a run and a plan that name no list are refused', cli().status === 2 && cli('--plan').status === 2);
   const empty = join(c, 'none.tsv'); writeFileSync(empty, '');
   const emptied = cli('--check', '--leave-out', empty);
-  ck('command line: an emptied list does not pass --check for a report that has one', emptied.status === 1 && /none is given/.test(emptied.stderr));
+  ck('command line: an emptied list does not pass --check for a report that has one', emptied.status === 1 && /not of this --leave-out file/.test(emptied.stderr));
+  ck('command line: nor does the word none', cli('--check', '--leave-out', 'none').status === 1);
   const oNone = join(tmp, 'leave-out-none'); mkdirSync(oNone);
   makeSet(oNone, 'x', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
-  const none = spawnSync(process.execPath, [join(import.meta.dirname, 'remake-redecided-sets.mjs'), '--chain-dir', oNone, '--out-dir', join(oNone, 'remade'),
-    '--meta-dat-v7', conv, '--ct-member-diff', diff, '--leave-out', empty, '--plan'], { encoding: 'utf8' });
-  ck('command line: an empty file says that no row is left out', none.status === 0 && last(none).leftOutByList === 0);
+  const plain = (...more) => spawnSync(process.execPath, [join(import.meta.dirname, 'remake-redecided-sets.mjs'), '--chain-dir', oNone, '--meta-dat-v7', conv,
+    '--ct-member-diff', diff, ...more], { encoding: 'utf8', cwd: oNone });
+  const none = plain('--out-dir', join(oNone, 'remade'), '--leave-out', 'none', '--plan');
+  ck('command line: the word none says that no row is left out', none.status === 0 && last(none).leftOutByList === 0);
+  const zero = plain('--out-dir', join(oNone, 'remade'), '--leave-out', empty, '--plan');
+  ck('command line: an empty file does not', zero.status === 1 && /names no row/.test(zero.stderr));
+  ck('command line: an option in the place of a value, and one dash for two, are refused',
+     plain('--leave-out', 'none', '--out-dir', '--plan').status === 2
+     && plain('--leave-out', 'none', '--out-dir', join(oNone, 'remade'), '-plan').status === 2 && !existsSync(join(oNone, '--plan')));
   // A row moved to another place in a new set, sealed again: --check compares places, not only hashes.
   const bDir = join(o, 'b' + REMADE_SUFFIX), snapFile = join(bDir, 'snapshot.json'), moved = JSON.parse(readFileSync(snapFile, 'utf8'));
   moved.transactions.find((t) => t.txHash === tx(7)).blockNumber = 7;
@@ -562,7 +569,7 @@ test('--leave-out: exactly the named rows go into no new set');
 }
 
 rmSync(tmp, { recursive: true, force: true });
-const EXPECTED = 135;
+const EXPECTED = 138;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) { console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`); process.exit(1); }
 if (failed) { console.error(`\nFAIL — ${failed} problem(s)`); process.exit(1); }

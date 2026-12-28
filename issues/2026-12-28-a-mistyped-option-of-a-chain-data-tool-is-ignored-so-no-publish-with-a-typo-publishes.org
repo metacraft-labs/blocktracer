@@ -37,6 +37,9 @@
   | =--dry-run=    | =backfill-blocks=, =follow-chain=, =produce-eth-snapshot=, =rerecord-snapshot=                           |
   | =--check-only= | =freeze-snapshot=                                                                                        |
 
+  These seven refuse it now, and so does =backfill-history=
+  (=tools/chain/lib/known-options.mjs=). The issue stays open for the other tools.
+
   =remake-redecided-sets= is not one of them: it already refuses an option it
   does not know, so a misspelt =--plan= stops it.
 

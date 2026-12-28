@@ -88,7 +88,7 @@ export const spec = "Debugger-Integration.md §3, §4.2 — BlockTracer";
 // 35 -> 36. The chain arm's drags were judged on readings it never checked were
 // the gesture's result. See "REAL: each drag ran to a LIVE session with no seek
 // still outstanding" — the demo arm's equivalent has existed since the `alive`
-// correction and this arm, the slow one, had no version of it.
+// correction and this arm, the chain's, had no version of it.
 //
 // 36 -> 37. The chain arm's mid-drag reading rested on a slow engine and never said
 // so. The seeks are held back now (`SEEK_GATE`), and that each reading was taken

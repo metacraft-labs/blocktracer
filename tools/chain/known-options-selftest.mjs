@@ -37,8 +37,10 @@ console.log('the helper');
   ck('a value is never repeated', ['--urll=http://secret', 'http://secret'].every((w) => says(w) !== '' && !says(w).includes('secret')));
 }
 
-// Every tool with a complete command line, except for one misspelt option. `typo` is what is
-// misspelt and `right` the option it should have been.
+// Every tool with a command line in which one option is misspelt. `typo` is what is misspelt and
+// `right` the option it should have been. The two backfills would ask and write with this command
+// line; the others also lack something that would stop them later (a runtime, a publisher), so for
+// them the refusal by name is the assertion that shows the check.
 const snapshot = (dir) => {
   mkdirSync(join(dir, 'snap'));
   writeFileSync(join(dir, 'snap', 'snapshot.json'), JSON.stringify({ format: SNAPSHOT_FORMAT,
