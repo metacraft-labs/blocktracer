@@ -2311,6 +2311,14 @@ jobs:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
         run: nix develop .#capture --command npm --prefix tools/capture ci --no-audit --no-fund
 
+      - name: Does a missed load wait say what the page was doing?
+        # Needs Playwright, which the step above installs. `selftest.mjs`
+        # invokes the same suite, but only after a full capture regeneration
+        # succeeds, so a capture failure skipped it. Running it here, before
+        # the capture, names it on a command line and keeps the missed-wait
+        # check independent of the screenshot set.
+        run: nix run .#capture-env -- node tools/capture/settle-selftest.mjs
+
       - name: The pinned-environment detector's negative controls
         # Every way of CLAIMING the environment without being in it: a bare
         # `VD0_PINNED_ENV=nix`, a browsers path outside the store, a
@@ -2569,14 +2577,6 @@ jobs:
             exit 3
           fi
           exit "$rc"
-
-      - name: Does a missed load wait say what the page was doing?
-        # Needs Playwright, which this job already installs. `selftest.mjs`
-        # invokes the same suite, but only after a full capture regeneration
-        # succeeds, so a capture failure skipped it. Running it here names it
-        # on a command line and keeps the missed-wait check independent of
-        # the screenshot set.
-        run: nix run .#capture-env -- node tools/capture/settle-selftest.mjs
 
       - name: The VD.0 verifications, end to end
         # selftest.mjs re-runs all four against a throwaway output directory,
