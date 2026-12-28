@@ -219,9 +219,10 @@ const store = service(({ url, log }, res) => {
 /** The node. Answers, or throttles, depending on `mode`. */
 let mode = 'ok';
 const upstreamArrivals = [];
+let nodeClock = Date.now;
 const upstream = service(({ body, log }, res) => {
   const reqs = JSON.parse(body);
-  upstreamArrivals.push(Date.now());
+  upstreamArrivals.push(nodeClock());
   log.push(reqs.map((r) => r.method));
   if (mode === 'throttle') {
     res.writeHead(429, { 'retry-after': '2465' });
@@ -438,22 +439,59 @@ try {
   test('concurrent clients share one pace: batches leave at most one per gap');
   {
     mode = 'ok';
+    // The proxy's pacing runs on a clock that stands still until this test moves it, and the
+    // node notes that clock as each batch arrives. So the times are exact, however busy the
+    // host is: every batch is either at the node or waiting, and the waits end one by one.
+    let t = 1_000_000;
+    const waiting = [];
+    let open = false;
+    nodeClock = () => t;
     const paced = await startBodyProxy({
       upstreamUrl, runtime,
       storeBase: storeUrl, storeBasePath: 'aztec-1-1-0xdeadbeef',
       bodyDir: join(dir, 'bodies'), rps: 20, attempts: 2,
+      now: () => t,
+      sleepFn: (ms) => new Promise((ok) => { if (open) ok(); else waiting.push({ at: t + ms, ok }); }),
     });
     upstreamArrivals.length = 0;
     const N = 8;
-    await Promise.all(Array.from({ length: N }, (_, i) => post(paced.url, [
-      { jsonrpc: '2.0', id: 100 + i, method: 'aztec_getBlockNumber', params: [i] }])));
-    const gaps = upstreamArrivals.slice(1).map((t, i) => t - upstreamArrivals[i]);
+    const askFor = (url, i) => post(url, [
+      { jsonrpc: '2.0', id: 100 + i, method: 'aztec_getBlockNumber', params: [i] }]);
+    const giveUpAt = Date.now() + 20_000;       // against hanging only
+    const until = async (cond) => {
+      while (!cond() && Date.now() < giveUpAt) await new Promise((r) => setTimeout(r, 1));
+    };
+    const all = Promise.all(Array.from({ length: N }, (_, i) => askFor(paced.url, i)));
+    await until(() => upstreamArrivals.length + waiting.length >= N);
+    while (waiting.length > 0) {
+      waiting.sort((a, b) => a.at - b.at);
+      const next = waiting.shift();
+      const before = upstreamArrivals.length;
+      t = Math.max(t, next.at);
+      next.ok();
+      await until(() => upstreamArrivals.length > before);
+    }
+    open = true;
+    await all;
+    nodeClock = Date.now;
+    const gaps = upstreamArrivals.slice(1).map((at, i) => at - upstreamArrivals[i]);
     ck(`all ${N} concurrent batches reached the node (${upstreamArrivals.length})`,
        upstreamArrivals.length === N);
-    // 20 rps is a 50 ms gap; 40 ms leaves room for timer jitter and nothing else. The old
-    // read-sleep-write pacing measured gaps of 0–2 ms here.
-    ck(`no two left closer than the gap (min ${Math.min(...gaps)} ms, want >= 40)`,
-       gaps.length === N - 1 && Math.min(...gaps) >= 40);
+    // …and by the proxy's own clock and sleep: the third batch has waited twice 50 ms. A lower
+    // limit only, taken from before the first batch.
+    const byOwnClock = await startBodyProxy({
+      upstreamUrl, runtime,
+      storeBase: storeUrl, storeBasePath: 'aztec-1-1-0xdeadbeef',
+      bodyDir: join(dir, 'bodies'), rps: 20, attempts: 2,
+    });
+    const t0 = performance.now();
+    await Promise.all([0, 1, 2].map((i) => askFor(byOwnClock.url, i)));
+    const own = performance.now() - t0;
+    await byOwnClock.close();
+    // 20 rps is a 50 ms gap. The old read-sleep-write pacing let batches leave together.
+    ck(`batches leave one per gap (gaps ${gaps.join()} ms, want 50 each), and by its own clock 3 take `
+       + `${own.toFixed(0)} ms (at least 100)`,
+       gaps.length === N - 1 && gaps.every((g) => g === 50) && own >= 95);
     await paced.close();
   }
 

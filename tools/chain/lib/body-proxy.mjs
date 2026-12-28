@@ -240,6 +240,8 @@ export async function nodeBodyPublicCalls(runtime) {
  * @param {string} [o.crossCheckUrl] a SECOND, independent node: every CROSS_CHECKED call is
  *                                 asked of both, and any difference refuses that call and
  *                                 marks the run (`crossCheckMismatched`). Off when empty.
+ * @param {() => number} [o.now]   the clock of the pacing, in ms, and
+ * @param {(ms: number) => Promise<void>} [o.sleepFn]  how it waits; a test passes its own
  * @param {(m: string) => void} [o.log]
  */
 /** How long the proxy keeps an idle keep-alive socket (see the server below). */
@@ -248,7 +250,7 @@ export const PROXY_KEEP_ALIVE_MS = 75_000;
 export async function startBodyProxy({
   upstreamUrl, runtime, storeBase, storeBasePath, bodyDir = '',
   rps = 6, attempts = 6, storeAttempts = 4, storeTimeoutMs = 30_000, log = () => {},
-  crossCheckUrl = '', fetchTimeoutMs = 30_000,
+  crossCheckUrl = '', fetchTimeoutMs = 30_000, now = Date.now, sleepFn = sleep,
 }) {
   const { Tx, jsonStringify } = await loadAztec(runtime);
   if (bodyDir) mkdirSync(bodyDir, { recursive: true });
@@ -542,10 +544,10 @@ export async function startBodyProxy({
     // gap instead of one. Reserving synchronously makes the pace a property of the proxy,
     // whatever the number of clients behind it.
     if (minGapMs > 0) {
-      const slot = Math.max(Date.now(), (target === upstreamUrl ? lastCallAt : (pace.get(target) ?? 0)) + minGapMs);
+      const slot = Math.max(now(), (target === upstreamUrl ? lastCallAt : (pace.get(target) ?? 0)) + minGapMs);
       if (target === upstreamUrl) lastCallAt = slot; else pace.set(target, slot);
-      const wait = slot - Date.now();
-      if (wait > 0) await sleep(wait);
+      const wait = slot - now();
+      if (wait > 0) await sleepFn(wait);
     }
     if (target === upstreamUrl) {
       stats.upstreamBatches++;

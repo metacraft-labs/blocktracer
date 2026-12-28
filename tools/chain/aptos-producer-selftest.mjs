@@ -1050,14 +1050,14 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
   // path, the statuses it answers in turn and how long it takes, and a log of the instant
   // every request arrived, which is what the arms read. The proxy, its pacer, its retries
   // and the fetch driver run unmodified against it.
-  const stubUpstream = async (script = {}) => {
+  const stubUpstream = async (script = {}, now = () => performance.now()) => {
     const arrivals = [];
     const seen = new Map();
     const server = createServer((req, res) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', async () => {
-        arrivals.push({ t: performance.now(), path: req.url, accept: req.headers.accept });
+        arrivals.push({ t: now(), path: req.url, accept: req.headers.accept });
         const n = seen.get(req.url) ?? 0;
         seen.set(req.url, n + 1);
         const route = Object.entries(script).find(([prefix]) => req.url.startsWith(prefix))?.[1];
@@ -1090,31 +1090,48 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
 
   // ── PACING ──────────────────────────────────────────────────────────────────────────
   // Eight distinct reads fired at once; at 300 a minute the bucket hands out one token per
-  // 200 ms, so the upstream may see them no closer than that. The bounds allow what the
-  // event loop can shift a single arrival by on a loaded host (a quarter of a gap; measured
-  // 36 ms with 24 copies of this suite at once) and a tenth of the rate over the run. The
-  // control asks for the same reads without the pacer, and no wait may be asked for.
+  // 200 ms. The proxy runs on a clock that only its own waits move, and the stub notes that
+  // clock as each read arrives, so the arrivals are exact whatever else the host is doing.
+  // (The proxy has one read upstream at a time, so no wait starts while a read is on its way.)
   const paced = async (pacing) => {
-    const up = await stubUpstream();
+    let t = 0;
+    let stuck = false;
+    const asked = [];
+    const up = await stubUpstream({}, () => t);
     const dir = scratch();
-    const { asked, sleepFn } = recordedSleep();
-    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing,
-                                            ratePerMinute: 300, sleepFn });
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing, ratePerMinute: 300,
+      now: () => (stuck ? t += 60_000 : t), sleepFn: async (ms) => { asked.push(ms); t += ms; } });
+    // A pacer that waits by another clock would wait for ever: after 20 s this one runs on.
+    const guard = setTimeout(() => { stuck = true; }, 20_000);
     await Promise.all([...Array(8).keys()].map((i) => ask(p.url, `/v1/blocks/by_height/${i}`)));
+    clearTimeout(guard);
     await p.close();
     await up.close();
     rmSync(dir, { recursive: true, force: true });
-    const g = gaps(up.arrivals);
-    return { n: up.arrivals.length, asked, minGap: Math.min(...g),
-             perMinute: ((up.arrivals.length - 1) / (up.arrivals.at(-1).t - up.arrivals[0].t)) * 60_000 };
+    return { at: up.arrivals.map((a) => a.t).join(), asked };
+  };
+  // …and by the proxy's own clock and sleep: at 600 a minute the third read has waited twice
+  // 100 ms. A lower limit only, taken from before the first read.
+  const pacedByOwnClock = async () => {
+    const up = await stubUpstream();
+    const dir = scratch();
+    const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, ratePerMinute: 600 });
+    const t0 = performance.now();
+    await Promise.all([0, 1, 2].map((i) => ask(p.url, `/v1/blocks/by_height/${i}`)));
+    const ms = performance.now() - t0;
+    await p.close();
+    await up.close();
+    rmSync(dir, { recursive: true, force: true });
+    return ms;
   };
   const on = await paced(true);
-  ck(`the pacer never exceeds its rate: 8 requests at 300/min, closest two ${on.minGap.toFixed(0)} ms `
-     + `apart, ${on.perMinute.toFixed(1)}/min overall`,
-     on.n === 8 && on.minGap >= 150 && on.perMinute <= 330);
+  const own = await pacedByOwnClock();
+  ck(`the pacer never exceeds its rate: 8 requests at 300/min arrive at ${on.at} ms, and by its own clock `
+     + `3 at 600/min take ${own.toFixed(0)} ms (at least 200)`,
+     on.at === '0,200,400,600,800,1000,1200,1400' && own >= 195);
   const off = await paced(false);
-  ck(`CONTROL: with the pacer off the same requests are sent and no wait is asked for (${off.asked.length} waits; `
-     + `closest two ${off.minGap.toFixed(0)} ms apart)`, off.n === 8 && off.asked.length === 0);
+  ck(`CONTROL: with the pacer off the same requests are sent at once (at ${off.at} ms) and no wait is asked for`,
+     off.at === '0,0,0,0,0,0,0,0' && off.asked.length === 0);
   {
     // The bucket itself, on a clock it does not own: burst 3, then one per second.
     let t = 0;
@@ -1173,7 +1190,7 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
      + `with it four are asked for [${b.asked}] ms`,
      tight.r.status === 200 && tight.s.rateLimited === 4 && tight.arrivals.length === 5
      && tight.asked.length === 0 && b.asked.length === 4);
-  // With the proxy's own sleep, which nothing else here times. A lower limit only.
+  // With the proxy's own sleep. A lower limit only.
   const ra = await retried(true, { '/v1/blocks': [{ status: 429, headers: { 'retry-after': '1' } },
                                                   { status: 200 }] }, () => 0, { ownSleep: true });
   ck(`a retry-after is honoured: the retry came ${gaps(ra.arrivals)[0].toFixed(0)} ms after the 429`,
