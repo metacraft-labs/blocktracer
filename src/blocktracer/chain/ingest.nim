@@ -3434,13 +3434,21 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     chosenBundle[cls] = (bundleId: o.bundleId, language: o.bundle{"language"}.getStr,
                          files: files)
     chosenObject[cls] = o.bundle
+    # Whether a bundle's files are all in the chosen one, with their text, is decided
+    # once per distinct bundle id: offers with one id carry the same bytes.
+    var covered = initTable[string, bool]()
     for raw in offersOf[cls]:
       if raw.bundleId == o.bundleId: continue
-      let rawSrcs = raw.bundle["sources"]
-      for path in rawSrcs.keys:
-        if chosenSrcs{path} != rawSrcs[path]:
-          substituted[raw.txHash & " " & cls] = true
-          break
+      if raw.bundleId notin covered:
+        var all = true
+        let rawSrcs = raw.bundle["sources"]
+        for path in rawSrcs.keys:
+          if chosenSrcs{path} != rawSrcs[path]:
+            all = false
+            break
+        covered[raw.bundleId] = all
+      if not covered[raw.bundleId]:
+        substituted[raw.txHash & " " & cls] = true
   if bundleConflicts.len > 0 and cfg.bundleConflicts == bcpRefuse:
     # THE MESSAGE IS BOUNDED (`conflictRefusal`), AND THE WHOLE LIST TRAVELS WITH THE
     # EXCEPTION, which the ingest CLI and the site build print in full.

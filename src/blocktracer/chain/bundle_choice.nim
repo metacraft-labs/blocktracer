@@ -140,8 +140,12 @@ proc joinSourceBundles*(offers: openArray[BundleOffer]): seq[BundleOffer] =
     var text = initTable[string, JsonNode]()
     var clash = false
     var first = members[0]
+    # EACH DISTINCT BUNDLE IS COMPARED ONCE. Offers with one id carry the same bytes, and
+    # a class run by thousands of transactions is offered thousands of times.
+    var compared = initTable[string, bool]()
     for i in members:
       if offers[i].bundleId < offers[first].bundleId: first = i
+      if compared.hasKeyOrPut(offers[i].bundleId, true): continue
       let srcs = offers[i].bundle{"sources"}
       if srcs == nil or srcs.kind != JObject:
         clash = true

@@ -7516,6 +7516,15 @@ suite "the join and the refusal on their own":
     check ids.len == 6 and ids.allIt(it == ids[0])
     # The joined bundle is then the one choice, with no conflict.
     check chooseSourceBundle("cls", joinSourceBundles(offers)).conflicts.len == 0
+    # An offer repeated under its own id (many transactions, one bundle) is compared
+    # once and changes nothing: the same union, and every repeat gets it.
+    let repeated = @[offers[0], offers[0], offers[1], offers[1], offers[2]]
+    let jr = joinSourceBundles(repeated)
+    check jr.len == 5 and jr.allIt(it.bundleId == joinSourceBundles(offers)[0].bundleId)
+    # …and a clash is still found when its two sides are each repeated.
+    let clashRep = @[part("0x01", [("a", "A")]), part("0x01", [("a", "A")]),
+                     part("0x02", [("a", "X")]), part("0x02", [("a", "X")])]
+    check joinSourceBundles(clashRep).mapIt(it.bundleId).deduplicate.len == 2
     # A path with two texts: nothing joins, and the choice names the conflict.
     let clash = @[part("0x01", [("a", "A")]), part("0x02", [("a", "X"), ("c", "C")])]
     let jc = joinSourceBundles(clash)
