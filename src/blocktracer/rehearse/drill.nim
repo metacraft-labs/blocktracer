@@ -184,7 +184,7 @@ proc runDrill*(treeDirs: seq[string], opts: DrillOptions): DrillReport =
   for i, src in treeDirs:
     let all = treeKeys(src)
     result.objectsConsidered += all.len
-    let sel = selectKeys(all, opts.mode, opts.perBucket)
+    let sel = selectKeys(src, all, opts.mode, opts.perBucket)
     result.objectsSelected += sel.len
     trees.add materialise(src, work / ("tree" & $i), "T" & $i, sel)
   if trees.len == 0:
