@@ -320,6 +320,7 @@ proc main() =
       echo "  published generation    : ",
         (if r.publishedGeneration.len > 0: r.publishedGeneration else: "(unchanged)")
       echo "  content uploaded        : ", r.contentUploaded.len
+      echo "  confirmed               : ", r.confirmed
       echo "  content skipped         : ", r.contentSkipped.len
       echo "  content refreshed       : ", r.contentRefreshed.len
       echo "  pointers written        : ", r.pointersWritten.len
