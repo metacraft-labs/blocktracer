@@ -65,6 +65,7 @@ import { join, resolve, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
+import { NODE_OPTIONS, optionsProblem } from './lib/known-options.mjs';
 import { replayTransaction, metaDatV7Problem } from './lib/replay.mjs';
 import { readRuntimeCommit } from './lib/runtime-commit.mjs';
 
@@ -81,6 +82,15 @@ const has = (name) => process.argv.includes(`--${name}`);
 function die(msg) {
   console.error(`rerecord-snapshot: ${msg}`);
   process.exit(2);
+}
+// A word this tool does not know is refused before anything is read, asked or written.
+{
+  const why = optionsProblem(process.argv.slice(2), {
+    values: ['dir', 'runtime', 'avm', 'ct-writer', 'node', 'url', 'meta-dat-v7', 'compact-threshold',
+      'body-store', ...NODE_OPTIONS],
+    switches: ['dry-run', 'selftest'],
+  });
+  if (why) die(why);
 }
 
 /** The container version and compact profile byte, read from the bytes. */

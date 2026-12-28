@@ -3,8 +3,12 @@
 // delta can take them all together (Chain-Data-Ingestion §6.2 ⑥).
 //
 //   node tools/chain/remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT \
-//        --meta-dat-v7 BIN --ct-member-diff BIN [--jobs N] [--leave-out FILE] [--plan] [SET...]
-//   node tools/chain/remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT [--leave-out FILE] --check
+//        --meta-dat-v7 BIN --ct-member-diff BIN --leave-out FILE [--jobs N] [--plan] [SET...]
+//   node tools/chain/remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT --leave-out FILE --check
+//
+// --leave-out names the file of the rows that go into no new set (see parseLeaveOut). Every command
+// line needs it, so a list that was forgotten is not taken for a chain that has none. An EMPTY file
+// says that no row is left out.
 //
 // --check reads a finished OUT against its report and the inputs, and writes nothing (see
 // checkRemade below).
@@ -639,14 +643,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const leaveOutFile = take('--leave-out');
   const plan = flag('--plan');
   const check = flag('--check');
-  const leaveOutNamed = !process.argv.includes('--leave-out') || (leaveOutFile !== undefined && !leaveOutFile.startsWith('--'));
+  const leaveOutNamed = leaveOutFile !== undefined && !leaveOutFile.startsWith('--');
+  // An empty file is "no row is left out", which the report states by naming no list.
+  const readLeaveOut = () => readFileSync(leaveOutFile, 'utf8') || null;
   if (!chainDir || !outDir || !leaveOutNamed || rest.some((a) => a.startsWith('--')) || !(jobs >= 1) || (check && (plan || rest.length))) {
-    console.error('usage: remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT --meta-dat-v7 BIN --ct-member-diff BIN [--jobs N] [--leave-out FILE] [--plan] [SET...]\n       remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT [--leave-out FILE] --check');
+    console.error('usage: remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT --meta-dat-v7 BIN --ct-member-diff BIN --leave-out FILE [--jobs N] [--plan] [SET...]\n       remake-redecided-sets.mjs --chain-dir CHAIN --out-dir OUT --leave-out FILE --check\n       An empty FILE says that no row is left out.');
     process.exit(2);
   }
   if (check) {
     try {
-      const r = checkRemade({ chainDir, outDir, leaveOut: leaveOutFile === undefined ? null : readFileSync(leaveOutFile, 'utf8') });
+      const r = checkRemade({ chainDir, outDir, leaveOut: readLeaveOut() });
       for (const l of r.lines) console.log(JSON.stringify(l));
       console.log(JSON.stringify({ checked: true, chain: r.chain, sets: r.sets, transactions: r.transactions, leftOut: r.leftOut, leftOutByList: r.leftOutByList }));
     } catch (e) {
@@ -658,7 +664,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const t0 = Date.now();
     const report = await remakeSets({ chainDir, outDir, dirs: rest, metaDatV7, ctMemberDiff, plan, jobs,
-      leaveOut: leaveOutFile === undefined ? null : readFileSync(leaveOutFile, 'utf8'),
+      leaveOut: readLeaveOut(),
       say: (l) => console.log(JSON.stringify(l)) });
     const sum = (k) => report.sets.reduce((n, l) => n + (l[k] ?? 0), 0);
     console.log(JSON.stringify({ done: true, plan, chain: report.chain, sets: report.sets.length,

@@ -542,9 +542,18 @@ test('--leave-out: exactly the named rows go into no new set');
   const cli = (...more) => spawnSync(process.execPath, [join(import.meta.dirname, 'remake-redecided-sets.mjs'), '--chain-dir', c, '--out-dir', o,
     '--meta-dat-v7', conv, '--ct-member-diff', diff, ...more], { encoding: 'utf8' });
   const last = (r) => { try { return JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { return {}; } };
-  ck('command line: --check with the list passes, without it fails', last(cli('--check', '--leave-out', file)).leftOutByList === 4 && cli('--check').status === 1);
+  ck('command line: --check with the list passes, without it fails', last(cli('--check', '--leave-out', file)).leftOutByList === 4 && cli('--check').status === 2);
   ck('command line: a run with the list', last(cli('--leave-out', file)).leftOutByList === 4);
   ck('command line: --leave-out without a file is refused', cli('--leave-out').status === 2 && cli('--leave-out', '--plan').status === 2);
+  ck('command line: a run and a plan that name no list are refused', cli().status === 2 && cli('--plan').status === 2);
+  const empty = join(c, 'none.tsv'); writeFileSync(empty, '');
+  const emptied = cli('--check', '--leave-out', empty);
+  ck('command line: an emptied list does not pass --check for a report that has one', emptied.status === 1 && /none is given/.test(emptied.stderr));
+  const oNone = join(tmp, 'leave-out-none'); mkdirSync(oNone);
+  makeSet(oNone, 'x', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
+  const none = spawnSync(process.execPath, [join(import.meta.dirname, 'remake-redecided-sets.mjs'), '--chain-dir', oNone, '--out-dir', join(oNone, 'remade'),
+    '--meta-dat-v7', conv, '--ct-member-diff', diff, '--leave-out', empty, '--plan'], { encoding: 'utf8' });
+  ck('command line: an empty file says that no row is left out', none.status === 0 && last(none).leftOutByList === 0);
   // A row moved to another place in a new set, sealed again: --check compares places, not only hashes.
   const bDir = join(o, 'b' + REMADE_SUFFIX), snapFile = join(bDir, 'snapshot.json'), moved = JSON.parse(readFileSync(snapFile, 'utf8'));
   moved.transactions.find((t) => t.txHash === tx(7)).blockNumber = 7;
@@ -553,7 +562,7 @@ test('--leave-out: exactly the named rows go into no new set');
 }
 
 rmSync(tmp, { recursive: true, force: true });
-const EXPECTED = 132;
+const EXPECTED = 135;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) { console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`); process.exit(1); }
 if (failed) { console.error(`\nFAIL — ${failed} problem(s)`); process.exit(1); }

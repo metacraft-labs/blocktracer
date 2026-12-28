@@ -197,6 +197,7 @@ import { join, resolve, dirname, relative } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 
+import { optionsProblem } from './lib/known-options.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
 import { scannedPublishArgv } from './scanned-publish.mjs';
@@ -239,6 +240,11 @@ const arg = (name, dflt) => {
 };
 const flag = (name) => argv.includes(`--${name}`);
 
+// Every option of this tool, each with a value also as `--name=value`.
+const VALUE_OPTIONS = ['snapshot', 'state', 'chain', 'pad', 'ingest-bin', 'publish-bin', 'backend',
+  'dest', 'bucket', 'endpoint', 'prefix', 'live-copy', 'generation', 'expect-from', 'expect-to', 'writer'];
+const SWITCHES = ['no-publish', 'no-merge', 'refile', 'json'];
+
 const intArg = (name, dflt) => {
   const raw = arg(name);
   if (raw === undefined) return dflt;
@@ -276,6 +282,9 @@ function linkOrCopy(from, to) {
 }
 
 export function main() {
+  // A word this tool does not know is refused before anything is read or written.
+  const why = optionsProblem(argv, { values: VALUE_OPTIONS, switches: SWITCHES, equals: VALUE_OPTIONS });
+  if (why) throw refuse(ConfigRefusal, why);
   const snapshotArg = arg('snapshot');
   const stateDir = resolve(arg('state', '.eth-chain-state'));
   const chain = arg('chain', DEFAULT_CHAIN);

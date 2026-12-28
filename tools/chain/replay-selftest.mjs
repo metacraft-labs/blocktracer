@@ -2078,7 +2078,7 @@ async function main() {
     // THE CLIs REFUSE TO START without it (exit 2, the sentence): run for real, no node asked.
     const here = dirname(fileURLToPath(import.meta.url));
     const fc = spawnSync(process.execPath, [join(here, 'follow-chain.mjs'), '--runtime', dir, '--avm', drv, '--ct-writer', drv,
-      '--url', 'http://127.0.0.1:9', '--out', join(dir, 'fc21')], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir } });
+      '--url', 'http://127.0.0.1:9', '--snapshot', join(dir, 'fc21')], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '', HOME: dir } });
     ck('follow-chain refuses to start with no converter (exit 2, naming --meta-dat-v7)',
        fc.status === 2 && /no meta\.dat 7 converter: give --meta-dat-v7/.test(fc.stderr));
     // STARTED BARE, IT NAMES THE WHOLE LIST: a person learns every missing argument from one attempt.
