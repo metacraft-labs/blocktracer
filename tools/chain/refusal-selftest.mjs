@@ -83,41 +83,158 @@ const expectCount = (expected) => {
 const threw = (fn) => { try { fn(); return null; } catch (e) { return e; } };
 
 /** Suite-shaped files under `tools/**`. A name containing `selftest` is the
- *  population the issue audited; `node_modules` is skipped so a dependency's
- *  own tests cannot enter the set. */
+ *  population the issue audited. Only source files of suites count: a report
+ *  whose name happens to contain `selftest` is not a suite, and neither is a
+ *  file git ignores. `node_modules` is skipped so a dependency's own tests
+ *  cannot enter the set. */
 const SUITE_NAME = /selftest/;
+const SUITE_SOURCE = /\.(?:mjs|cjs|js|sh|bash|py)$/i;
 const SKIP_DIR = new Set(['node_modules', '.git']);
 
-function listToolsSuites(toolsRoot) {
-  const out = [];
+function gitIgnoredPaths(repoRoot, relPaths) {
+  if (relPaths.length === 0) return new Set();
+  const r = spawnSync('git', ['-C', repoRoot, 'check-ignore', '--stdin'], {
+    encoding: 'utf8',
+    input: `${relPaths.join('\n')}\n`,
+  });
+  // 0 = some ignored, 1 = none ignored, 128 = not a git repo / git error.
+  if (r.status !== 0 && r.status !== 1) return new Set();
+  return new Set((r.stdout ?? '').split('\n').map((s) => s.trim()).filter(Boolean));
+}
+
+function listToolsSuites(repoRoot) {
+  const toolsRoot = join(repoRoot, 'tools');
+  const candidates = [];
   const walk = (abs, rel) => {
     for (const ent of readdirSync(abs, { withFileTypes: true })) {
       if (ent.isDirectory()) {
         if (SKIP_DIR.has(ent.name)) continue;
         walk(join(abs, ent.name), `${rel}/${ent.name}`);
-      } else if (SUITE_NAME.test(ent.name)) {
-        out.push(`${rel}/${ent.name}`);
+      } else if (SUITE_NAME.test(ent.name) && SUITE_SOURCE.test(ent.name)) {
+        candidates.push(`${rel}/${ent.name}`);
       }
     }
   };
   walk(toolsRoot, 'tools');
-  return out.sort();
+  const ignored = gitIgnoredPaths(repoRoot, candidates);
+  return candidates.filter((p) => !ignored.has(p)).sort();
 }
 
-/** Command lines only. A comment in a workflow or a recipe does not run a suite,
- *  and neither does a step's `- name:`. Justfile recipe bodies are the indented
- *  lines; workflow `run:` lines and their continuations are everything that is
- *  not a comment or a `- name:`. */
-function commandLinesOf({ justfiles, workflows }) {
-  const lines = [];
-  for (const text of justfiles) {
-    for (const l of text.split('\n')) {
-      if (/^[ \t]+\S/.test(l) && !/^[ \t]*#/.test(l)) lines.push(l);
+/** Strip shell comments from a `run:` script. YAML comments never reach here:
+ *  they are not part of the parsed `run:` value. */
+function stripShellComments(script) {
+  return script.split('\n').map((line) => {
+    let out = '';
+    let quote = null;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (quote) {
+        out += c;
+        if (c === quote && line[i - 1] !== '\\') quote = null;
+        continue;
+      }
+      if (c === '"' || c === "'") { quote = c; out += c; continue; }
+      if (c === '#' && (i === 0 || /\s/.test(line[i - 1]))) break;
+      out += c;
+    }
+    return out;
+  }).join('\n');
+}
+
+function unquoteYamlScalar(raw) {
+  const s = raw.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
+/** Parse a workflow as YAML-shaped text and return every step `run:` script.
+ *  `with.path`, artifact `name`, and comments are not `run:` values. */
+function workflowRunScripts(yamlText) {
+  const lines = yamlText.split('\n');
+  const runs = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*#/.test(line) || line.trim() === '') continue;
+    const m = /^(\s*)(?:-\s+)?run:\s*(.*)$/.exec(line);
+    if (!m) continue;
+    const keyIndent = m[1].length;
+    const rest = m[2];
+    const block = /^[|>][+-]?$/.exec(rest.trim());
+    if (block || rest.trim() === '') {
+      const body = [];
+      let j = i + 1;
+      for (; j < lines.length; j++) {
+        const l = lines[j];
+        if (l.trim() === '') { body.push(''); continue; }
+        const ind = l.length - l.trimStart().length;
+        if (ind <= keyIndent) break;
+        body.push(l);
+      }
+      const pad = Math.min(
+        ...body.filter((l) => l.trim() !== '').map((l) => l.length - l.trimStart().length),
+        Infinity,
+      );
+      const text = body.map((l) => (l.trim() === '' || !Number.isFinite(pad) ? '' : l.slice(pad))).join('\n');
+      runs.push(stripShellComments(text));
+      i = j - 1;
+    } else {
+      runs.push(stripShellComments(unquoteYamlScalar(rest)));
     }
   }
+  return runs;
+}
+
+/** Recipe bodies from a Justfile, keyed by recipe name. Comments are dropped. */
+function justRecipesOf(text) {
+  const recipes = new Map();
+  let current = null;
+  let body = [];
+  const flush = () => {
+    if (current) recipes.set(current, stripShellComments(body.join('\n')));
+    current = null;
+    body = [];
+  };
+  for (const line of text.split('\n')) {
+    if (/^[A-Za-z0-9_-]/.test(line) && line.includes(':') && !line.startsWith('#')) {
+      flush();
+      current = line.slice(0, line.indexOf(':')).trim().split(/\s+/)[0];
+      continue;
+    }
+    if (current && (/^[ \t]/.test(line) || line.trim() === '')) {
+      if (!/^[ \t]*#/.test(line)) body.push(line);
+    } else if (current && line.trim() !== '' && !/^[ \t]/.test(line) && !line.startsWith('#')) {
+      flush();
+    }
+  }
+  flush();
+  return recipes;
+}
+
+function recipesCalledBy(runText, recipeMaps) {
+  const called = [];
+  const re = /\bjust\b(?:\s+--justfile\s+\S+)?\s+([A-Za-z0-9_-]+)/g;
+  let m;
+  while ((m = re.exec(runText))) {
+    for (const recipes of recipeMaps) {
+      if (recipes.has(m[1])) called.push(recipes.get(m[1]));
+    }
+  }
+  return called;
+}
+
+/** Command texts that actually run something: Justfile recipe bodies, workflow
+ *  `run:` scripts without comments, and the recipes those scripts call.
+ *  Recipe maps stay per Justfile: the root and `client/` files share names
+ *  (`prepare-recordings`, `test`) whose bodies are not the same. */
+function commandLinesOf({ justfiles, workflows }) {
+  const recipeMaps = justfiles.map((text) => justRecipesOf(text));
+  const lines = recipeMaps.flatMap((recipes) => [...recipes.values()]);
   for (const text of workflows) {
-    for (const l of text.split('\n')) {
-      if (!/^\s*#/.test(l) && !/^\s*- name:/.test(l)) lines.push(l);
+    for (const run of workflowRunScripts(text)) {
+      lines.push(run);
+      lines.push(...recipesCalledBy(run, recipeMaps));
     }
   }
   return lines;
@@ -2126,8 +2243,7 @@ test('every tools/** suite is run by a workflow step or a recipe, or listed as a
   // alias of it) and EXCEPTIONS (a reason, and the file must still exist).
   // A comment is not a command line.
   const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
-  const toolsRoot = join(repoRoot, 'tools');
-  const suites = listToolsSuites(toolsRoot);
+  const suites = listToolsSuites(repoRoot);
   ck(`the tools/** sweep finds suite-shaped files — ${suites.length} found`,
      suites.length >= 50);
 
@@ -2146,9 +2262,16 @@ test('every tools/** suite is run by a workflow step or a recipe, or listed as a
   // Exceptions: a suite that is intentionally not invoked by a workflow step
   // or a recipe. Each entry is `[path, reason]`. An empty reason fails. A
   // path that is no longer on disk fails. A path that IS run fails, because
-  // every suite belongs in exactly one of the two lists.
+  // every suite belongs in exactly one of the two lists. Every suite the
+  // check accepts as not run is named here with its reason.
   const TOOLS_SUITE_EXCEPTIONS = [
   ];
+  ck(`suites accepted as not run — ${TOOLS_SUITE_EXCEPTIONS.length}`
+     + `${TOOLS_SUITE_EXCEPTIONS.length
+        ? `: ${TOOLS_SUITE_EXCEPTIONS.map(([p, r]) => `${p} (${r})`).join('; ')}`
+        : ''}`,
+     TOOLS_SUITE_EXCEPTIONS.every(([p, r]) => typeof p === 'string' && p.length > 0
+       && typeof r === 'string' && r.trim() !== ''));
 
   const live = classifyToolsSuites({
     suites, commandLines, exceptions: TOOLS_SUITE_EXCEPTIONS,
@@ -2168,23 +2291,54 @@ test('every tools/** suite is run by a workflow step or a recipe, or listed as a
      live.unreasoned.length === 0);
 
   // ── THE CHECK BITES ────────────────────────────────────────────────────
-  // An added suite nobody lists is a red. The same suite named only in a
-  // comment is still a red. Named on a command line, it is accounted for.
+  // Mutations run in a temporary folder with a small tree of its own, so two
+  // concurrent runs cannot collide and an existing checkout file cannot be
+  // overwritten. An added suite nobody lists is a red. Named only in
+  // `with.path`, a comment, or an artifact name, it is still a red. Named on
+  // a `run:` line, it is accounted for.
   const probeRel = 'tools/lib/coverage-probe-selftest.mjs';
-  const probeAbs = join(repoRoot, probeRel);
-  await writeFile(probeAbs, '// coverage probe — deleted before this suite exits\n');
+  const probeRoot = await mkdtemp(join(tmpdir(), 'tools-suite-probe-'));
   try {
-    const planted = listToolsSuites(toolsRoot);
+    spawnSync('git', ['init', '-q'], { cwd: probeRoot });
+    await mkdir(join(probeRoot, 'tools', 'lib'), { recursive: true });
+    await mkdir(join(probeRoot, 'tools', 'journeys'), { recursive: true });
+    await writeFile(join(probeRoot, '.gitignore'),
+                    '/tools/journeys/.selftest-report.json\n'
+                    + '/tools/journeys/.selftest-journal.json\n'
+                    + '/tools/lib/ignored-selftest.mjs\n');
+    await writeFile(join(probeRoot, probeRel),
+                    '// coverage probe — lives only in this temporary tree\n');
+    await writeFile(join(probeRoot, 'tools', 'lib', 'ignored-selftest.mjs'),
+                    '// gitignored source — not a suite\n');
+    await writeFile(join(probeRoot, 'tools', 'journeys', '.selftest-report.json'), '{}\n');
+    await writeFile(join(probeRoot, 'tools', 'journeys', '.selftest-journal.json'), '{}\n');
+
+    const planted = listToolsSuites(probeRoot);
     ck('the planted suite is visible to the sweep', planted.includes(probeRel));
+    bite('a gitignored journey report is not a suite',
+         !planted.includes('tools/journeys/.selftest-report.json')
+         && !planted.includes('tools/journeys/.selftest-journal.json'));
+    bite('a gitignored source file is not a suite',
+         !planted.includes('tools/lib/ignored-selftest.mjs'));
+    ck('a source suite in the same tree is still a suite',
+       planted.includes(probeRel));
+
     const unlisted = classifyToolsSuites({
-      suites: planted, commandLines, exceptions: TOOLS_SUITE_EXCEPTIONS,
+      suites: planted, commandLines: [], exceptions: TOOLS_SUITE_EXCEPTIONS,
     });
     bite(`an added, unlisted suite is refused — unnamed: ${unlisted.unnamed.join(', ') || 'none'}`,
          unlisted.unnamed.includes(probeRel));
 
     const commented = commandLinesOf({
-      justfiles: [...justfiles, `# node ${probeRel}\n`],
-      workflows: [...workflows, `      # run: node ${probeRel}\n`],
+      justfiles: [`# node ${probeRel}\n`],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - name: hold
+        # node ${probeRel}
+        run: echo hi  # node ${probeRel}
+`],
     });
     const commentOnly = classifyToolsSuites({
       suites: planted, commandLines: commented, exceptions: TOOLS_SUITE_EXCEPTIONS,
@@ -2192,9 +2346,43 @@ test('every tools/** suite is run by a workflow step or a recipe, or listed as a
     bite('the same suite named in a comment only is still refused',
          commentOnly.unnamed.includes(probeRel));
 
+    const withPath = commandLinesOf({
+      justfiles: [],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: ${probeRel}
+`],
+    });
+    bite('a suite named only in with.path is not run',
+         classifyToolsSuites({
+           suites: planted, commandLines: withPath, exceptions: TOOLS_SUITE_EXCEPTIONS,
+         }).unnamed.includes(probeRel));
+
+    const artifactName = commandLinesOf({
+      justfiles: [],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${probeRel}
+          path: dist
+`],
+    });
+    bite('a suite named only as an artifact name is not run',
+         classifyToolsSuites({
+           suites: planted, commandLines: artifactName, exceptions: TOOLS_SUITE_EXCEPTIONS,
+         }).unnamed.includes(probeRel));
+
     const named = commandLinesOf({
-      justfiles: [...justfiles, `    node ${probeRel}\n`],
-      workflows,
+      justfiles: [`coverage-probe:\n    node ${probeRel}\n`],
+      workflows: [],
     });
     const listed = classifyToolsSuites({
       suites: planted, commandLines: named, exceptions: TOOLS_SUITE_EXCEPTIONS,
@@ -2202,9 +2390,21 @@ test('every tools/** suite is run by a workflow step or a recipe, or listed as a
     ck('listed on a command line, the planted suite passes',
        !listed.unnamed.includes(probeRel) && listed.both.length === 0);
 
+    const runNamed = commandLinesOf({
+      justfiles: [],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - run: node ${probeRel}
+`],
+    });
+    ck('a suite named on a run: line is run',
+       suiteIsRun(probeRel, runNamed));
+
     const stale = classifyToolsSuites({
-      suites,
-      commandLines,
+      suites: planted,
+      commandLines: [],
       exceptions: [...TOOLS_SUITE_EXCEPTIONS,
         ['tools/lib/no-such-coverage-probe-selftest.mjs', 'planted stale exception']],
     });
@@ -2213,14 +2413,27 @@ test('every tools/** suite is run by a workflow step or a recipe, or listed as a
 
     const blank = classifyToolsSuites({
       suites: planted,
-      commandLines,
+      commandLines: [],
       exceptions: [...TOOLS_SUITE_EXCEPTIONS, [probeRel, '']],
     });
     bite('an exception with no reason is refused',
          blank.unreasoned.includes(probeRel));
   } finally {
-    await rm(probeAbs, { force: true });
+    await rm(probeRoot, { recursive: true, force: true });
   }
+
+  ck('the checkout was not used as the probe tree',
+     !existsSync(join(repoRoot, probeRel)));
+
+  const ciTextForSettle = readFileSync(join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
+  const canary = ciTextForSettle.split(/^  visual-design-canary:\n/m)[1] ?? '';
+  const canaryBody = canary.split(/^  [a-z0-9-]+:/m)[0] ?? '';
+  const playwrightAt = canaryBody.indexOf('Install the pinned Playwright npm package');
+  const settleAt = canaryBody.indexOf('node tools/capture/settle-selftest.mjs');
+  const captureAt = canaryBody.indexOf('Full regeneration, and the named view list is covered');
+  ck('the settle suite runs after Playwright is installed and before the full capture',
+     playwrightAt >= 0 && settleAt >= 0 && captureAt >= 0
+     && playwrightAt < settleAt && settleAt < captureAt);
 }
 
 test('a producer with no arguments prints usage instead of ingesting range 0..0');
@@ -3255,8 +3468,12 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
  *  321 → 333: the `tools/**` suite sweep — subjects found, command lines collected, every
  *  suite run or excepted, neither list overlapping, exceptions live and reasoned, a planted
  *  suite visible, unlisted refused, comment-only refused, named accepted, a stale exception
- *  refused, an empty reason refused. */
-const BASE_ARMS = 333;
+ *  refused, an empty reason refused.
+ *  333 → 342: review of #175 — gitignored reports and gitignored sources are
+ *  not suites, a source suite still is, with.path / comment / artifact name
+ *  are not a run, a run: line is, the settle step sits before the capture,
+ *  the probe lives in a temporary tree, and every not-run suite is named. */
+const BASE_ARMS = 342;
 expectCount(BASE_ARMS + registeredSuites);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
