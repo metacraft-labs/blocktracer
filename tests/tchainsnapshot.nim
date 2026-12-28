@@ -4971,18 +4971,18 @@ suite "a Move capture in its producer's form keeps every step on its document":
     let r = moveRun("lie", proc (d: string) =
       moveCapture(d, kPath = MoveAt & "/source/k.move"))
     ck r.bundles == 2
-    ck MoveAt & "/source/k.move" notin r.steps
+    ck r.steps == @["", "", "", ""]
 
   test "a file at a disassembly's path in a bundle that is not one is held back":
     let r = moveRun("shape", proc (d: string) = moveCapture(d, kShape = "source"))
     ck r.bundles == 2
-    ck MoveK notin r.steps
+    ck r.steps == @["", "", "", ""]
 
   test "a source text under a listing's label and path is held back":
     let r = moveRun("label", proc (d: string) =
       moveCapture(d, kText = "module 0x1::k {\n  fun c() {}\n}\n"))
     ck r.bundles == 2
-    ck MoveK notin r.steps
+    ck r.steps == @["", "", "", ""]
 
   test "a source text at a listing's path that a record states is shown, and no step is on it without a map":
     let r = moveRun("rule2", proc (d: string) =

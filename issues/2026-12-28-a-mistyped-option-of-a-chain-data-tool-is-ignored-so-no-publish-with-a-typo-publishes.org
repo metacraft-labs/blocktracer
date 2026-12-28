@@ -35,8 +35,13 @@
   |----------------+----------------------------------------------------------------------------------------------------------|
   | =--no-publish= | =ingest-range=, =eth-ingest-range=                                                                       |
   | =--dry-run=    | =backfill-blocks=, =follow-chain=, =produce-eth-snapshot=, =rerecord-snapshot=                           |
-  | =--plan=       | =remake-redecided-sets=                                                                                  |
   | =--check-only= | =freeze-snapshot=                                                                                        |
+
+  These seven refuse it now, and so does =backfill-history=
+  (=tools/chain/lib/known-options.mjs=). The issue stays open for the other tools.
+
+  =remake-redecided-sets= is not one of them: it already refuses an option it
+  does not know, so a misspelt =--plan= stops it.
 
   Of the 101 tools directly in =tools/chain/= that read =process.argv=, 86
   contain no message for an unknown option or argument. About ten do refuse one,

@@ -755,6 +755,8 @@ chain-selftest:
     node tools/chain/remake-redecided-sets-selftest.mjs
     # Offline, a server on the loopback: a search that misses a newly published transaction is noticed.
     node tools/chain/search-served-selftest.mjs
+    # Offline, a counter on the loopback: a tool that writes or publishes refuses a misspelt option.
+    node tools/chain/known-options-selftest.mjs
     # Offline, no node and no runtime: ingest-range's re-decide leaves a row whose container
     # could not be converted exactly as it was, needs no publisher, and compacts by default (§6.2 ⑥).
     node tools/chain/redecide-conversion-selftest.mjs

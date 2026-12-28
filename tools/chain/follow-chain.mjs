@@ -165,6 +165,7 @@ import { reconcileFinalized, windowBlockCandidates, DeferredCandidates, recordBl
   from './lib/finality.mjs';
 import { heldBase, promoteHeld, discardHeld, discardHeldBlocks, recoverHeld } from './lib/held-containers.mjs';
 import { parseTickBound, runBoundedTick } from './lib/follower-tick.mjs';
+import { NODE_OPTIONS, optionsProblem } from './lib/known-options.mjs';
 import { initialiseRecordStart, requireRecordStart, assertRecordStartKept, keptRecordStart, lowerRecordStart,
   markHistoryComplete, assertInitialiseFlagSpent } from './lib/record-start.mjs';
 import { readSealedHistory } from './site-publish.mjs';
@@ -179,6 +180,23 @@ const arg = (name, fallback) => {
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : fallback;
 };
 const flag = (name) => argv.includes(`--${name}`);
+// A word this tool does not know is refused before anything is read, asked or written.
+{
+  const why = optionsProblem(argv, {
+    values: [
+      'url', 'chain', 'label', 'snapshot', 'runtime', 'cross-check-url', 'network', 'config',
+      'allow-store-host', 'body-store', 'replay-rps', 'avm', 'ct-writer', 'compact-threshold',
+      'replay-budget-s', 'block-budget-s', 'meta-dat-v7', 'node', 'interval', 'deadline-min',
+      'tick-max-candidates', 'tick-max-min', 'until', 'until-complete-blocks', 'log',
+      'initialise-record-start', 'lower-record-start', 'record-start-reason', 'history',
+      'genesis-archive-root',
+      ...NODE_OPTIONS,
+    ],
+    switches: ['dry-run', 'no-body-store', 'mark-history-complete'],
+    equals: ['cross-check-url'],
+  });
+  if (why) { console.error(`follow-chain: ${why}`); process.exit(2); }
+}
 
 const url = arg('url', 'https://aztec.drpc.org');
 const chain = arg('chain', url.includes('testnet') ? 'aztec-testnet' : 'aztec-mainnet');
