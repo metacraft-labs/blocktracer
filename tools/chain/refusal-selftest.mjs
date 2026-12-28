@@ -29,6 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   REFUSAL_REASONS, REFUSAL_REASON_IDS, REFUSAL_REASONS_PATH,
@@ -80,6 +81,80 @@ const expectCount = (expected) => {
 /** Run `fn` and return the error it threw, or `null`. Never rethrows: a test asserts about
  *  the throw, and a suite that died on the first one could not check the rest. */
 const threw = (fn) => { try { fn(); return null; } catch (e) { return e; } };
+
+/** Suite-shaped files under `tools/**`. A name containing `selftest` is the
+ *  population the issue audited; `node_modules` is skipped so a dependency's
+ *  own tests cannot enter the set. */
+const SUITE_NAME = /selftest/;
+const SKIP_DIR = new Set(['node_modules', '.git']);
+
+function listToolsSuites(toolsRoot) {
+  const out = [];
+  const walk = (abs, rel) => {
+    for (const ent of readdirSync(abs, { withFileTypes: true })) {
+      if (ent.isDirectory()) {
+        if (SKIP_DIR.has(ent.name)) continue;
+        walk(join(abs, ent.name), `${rel}/${ent.name}`);
+      } else if (SUITE_NAME.test(ent.name)) {
+        out.push(`${rel}/${ent.name}`);
+      }
+    }
+  };
+  walk(toolsRoot, 'tools');
+  return out.sort();
+}
+
+/** Command lines only. A comment in a workflow or a recipe does not run a suite,
+ *  and neither does a step's `- name:`. Justfile recipe bodies are the indented
+ *  lines; workflow `run:` lines and their continuations are everything that is
+ *  not a comment or a `- name:`. */
+function commandLinesOf({ justfiles, workflows }) {
+  const lines = [];
+  for (const text of justfiles) {
+    for (const l of text.split('\n')) {
+      if (/^[ \t]+\S/.test(l) && !/^[ \t]*#/.test(l)) lines.push(l);
+    }
+  }
+  for (const text of workflows) {
+    for (const l of text.split('\n')) {
+      if (!/^\s*#/.test(l) && !/^\s*- name:/.test(l)) lines.push(l);
+    }
+  }
+  return lines;
+}
+
+/** A suite whose runner does not spell the suite's own path. The directory
+ *  sweep finds the file; the recipe and `ci.yml` invoke the tool. */
+const SUITE_RUN_ALIASES = Object.freeze({
+  'tools/chain/rerecord-snapshot-selftest.mjs': [
+    'tools/chain/rerecord-snapshot.mjs --selftest',
+  ],
+});
+
+function suiteIsRun(path, commandLines, aliases = SUITE_RUN_ALIASES) {
+  const needles = [path, ...(aliases[path] ?? [])];
+  return commandLines.some((l) => needles.some((n) => l.includes(n)));
+}
+
+/** Classify every suite under `tools/**` against command lines and the
+ *  exception list. Used by the live check and by the mutation arms that
+ *  prove it bites. */
+function classifyToolsSuites({ suites, commandLines, exceptions }) {
+  const excepted = new Map(exceptions.map(([path, reason]) => [path, reason]));
+  const unnamed = [];
+  const both = [];
+  for (const path of suites) {
+    const run = suiteIsRun(path, commandLines);
+    const ex = excepted.has(path);
+    if (run && ex) both.push(path);
+    else if (!run && !ex) unnamed.push(path);
+  }
+  const stale = exceptions.filter(([path]) => !suites.includes(path)).map(([path]) => path);
+  const unreasoned = exceptions
+    .filter(([, reason]) => typeof reason !== 'string' || reason.trim() === '')
+    .map(([path]) => path);
+  return { unnamed, both, stale, unreasoned };
+}
 
 /** EVERY snapshot this repository commits, repo-relative.
  *
@@ -2041,6 +2116,113 @@ test('every chain selftest is registered, and each one\'s declared count is its 
      ciTerms.length === terms.length && ciTerms.every((n, i) => n === terms[i]));
 }
 
+test('every tools/** suite is run by a workflow step or a recipe, or listed as an exception');
+{
+  // THE CHAIN SWEEP ABOVE STOPS AT `tools/chain/`. Issue 112: a suite-shaped
+  // file anywhere else under `tools/` that no workflow step and no recipe
+  // names is run by nobody, and nothing said so. The same idea — every suite
+  // in exactly one of two lists — now ranges over the whole of `tools/**`.
+  // The two lists are RUN (a command line names the file, or a declared
+  // alias of it) and EXCEPTIONS (a reason, and the file must still exist).
+  // A comment is not a command line.
+  const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+  const toolsRoot = join(repoRoot, 'tools');
+  const suites = listToolsSuites(toolsRoot);
+  ck(`the tools/** sweep finds suite-shaped files — ${suites.length} found`,
+     suites.length >= 50);
+
+  const justfiles = [
+    readFileSync(join(repoRoot, 'Justfile'), 'utf8'),
+    readFileSync(join(repoRoot, 'client', 'Justfile'), 'utf8'),
+  ];
+  const workflowDir = join(repoRoot, '.github', 'workflows');
+  const workflows = readdirSync(workflowDir)
+    .filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))
+    .map((f) => readFileSync(join(workflowDir, f), 'utf8'));
+  const commandLines = commandLinesOf({ justfiles, workflows });
+  ck(`command lines were collected from the Justfiles and workflows — ${commandLines.length} line(s)`,
+     commandLines.length > 0);
+
+  // Exceptions: a suite that is intentionally not invoked by a workflow step
+  // or a recipe. Each entry is `[path, reason]`. An empty reason fails. A
+  // path that is no longer on disk fails. A path that IS run fails, because
+  // every suite belongs in exactly one of the two lists.
+  const TOOLS_SUITE_EXCEPTIONS = [
+  ];
+
+  const live = classifyToolsSuites({
+    suites, commandLines, exceptions: TOOLS_SUITE_EXCEPTIONS,
+  });
+  ck(`every tools/** suite is run or listed as an exception — `
+     + `${live.unnamed.length} unaccounted for`
+     + `${live.unnamed.length ? `: ${live.unnamed.join(', ')}` : ''}`,
+     live.unnamed.length === 0);
+  ck(`…and no suite is both run and excepted — ${live.both.length} in both lists`
+     + `${live.both.length ? `: ${live.both.join(', ')}` : ''}`,
+     live.both.length === 0);
+  ck(`…and every exception names a file that exists — ${live.stale.length} stale`
+     + `${live.stale.length ? `: ${live.stale.join(', ')}` : ''}`,
+     live.stale.length === 0);
+  ck(`…and every exception states a reason — ${live.unreasoned.length} without one`
+     + `${live.unreasoned.length ? `: ${live.unreasoned.join(', ')}` : ''}`,
+     live.unreasoned.length === 0);
+
+  // ── THE CHECK BITES ────────────────────────────────────────────────────
+  // An added suite nobody lists is a red. The same suite named only in a
+  // comment is still a red. Named on a command line, it is accounted for.
+  const probeRel = 'tools/lib/coverage-probe-selftest.mjs';
+  const probeAbs = join(repoRoot, probeRel);
+  await writeFile(probeAbs, '// coverage probe — deleted before this suite exits\n');
+  try {
+    const planted = listToolsSuites(toolsRoot);
+    ck('the planted suite is visible to the sweep', planted.includes(probeRel));
+    const unlisted = classifyToolsSuites({
+      suites: planted, commandLines, exceptions: TOOLS_SUITE_EXCEPTIONS,
+    });
+    bite(`an added, unlisted suite is refused — unnamed: ${unlisted.unnamed.join(', ') || 'none'}`,
+         unlisted.unnamed.includes(probeRel));
+
+    const commented = commandLinesOf({
+      justfiles: [...justfiles, `# node ${probeRel}\n`],
+      workflows: [...workflows, `      # run: node ${probeRel}\n`],
+    });
+    const commentOnly = classifyToolsSuites({
+      suites: planted, commandLines: commented, exceptions: TOOLS_SUITE_EXCEPTIONS,
+    });
+    bite('the same suite named in a comment only is still refused',
+         commentOnly.unnamed.includes(probeRel));
+
+    const named = commandLinesOf({
+      justfiles: [...justfiles, `    node ${probeRel}\n`],
+      workflows,
+    });
+    const listed = classifyToolsSuites({
+      suites: planted, commandLines: named, exceptions: TOOLS_SUITE_EXCEPTIONS,
+    });
+    ck('listed on a command line, the planted suite passes',
+       !listed.unnamed.includes(probeRel) && listed.both.length === 0);
+
+    const stale = classifyToolsSuites({
+      suites,
+      commandLines,
+      exceptions: [...TOOLS_SUITE_EXCEPTIONS,
+        ['tools/lib/no-such-coverage-probe-selftest.mjs', 'planted stale exception']],
+    });
+    bite('an exception for a file that no longer exists is refused',
+         stale.stale.includes('tools/lib/no-such-coverage-probe-selftest.mjs'));
+
+    const blank = classifyToolsSuites({
+      suites: planted,
+      commandLines,
+      exceptions: [...TOOLS_SUITE_EXCEPTIONS, [probeRel, '']],
+    });
+    bite('an exception with no reason is refused',
+         blank.unreasoned.includes(probeRel));
+  } finally {
+    await rm(probeAbs, { force: true });
+  }
+}
+
 test('a producer with no arguments prints usage instead of ingesting range 0..0');
 {
   // ── WHY THIS IS A SPAWN AND NOT A SOURCE SCAN ─────────────────────────────────────
@@ -3069,8 +3251,12 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
  *  arm is added or removed here; the registry reads it as this suite's declared count.
  *  316 → 320: capture-chain's stopped window: the tip itself unanswered writes nothing and
  *  exits 75 (1); a window stopped below the tip states the depth it reached, the depth asked
- *  for and where it stopped, and exits 75 (1); two mutants (the asked-for depth, exit 0). */
-const BASE_ARMS = 321;
+ *  for and where it stopped, and exits 75 (1); two mutants (the asked-for depth, exit 0).
+ *  321 → 333: the `tools/**` suite sweep — subjects found, command lines collected, every
+ *  suite run or excepted, neither list overlapping, exceptions live and reasoned, a planted
+ *  suite visible, unlisted refused, comment-only refused, named accepted, a stale exception
+ *  refused, an empty reason refused. */
+const BASE_ARMS = 333;
 expectCount(BASE_ARMS + registeredSuites);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'

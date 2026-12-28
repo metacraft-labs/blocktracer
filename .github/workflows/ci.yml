@@ -681,7 +681,7 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 321 assertions plus one per suite in `refusal-selftest.mjs`'s
+        # ING-3, 333 assertions plus one per suite in `refusal-selftest.mjs`'s
         # chain-selftest registry (that registry arm reads one count per suite),
         # so registering a suite does not edit this line. The reason it is
         # offline is the reason it exists. A 400-block mainnet backfill exited 0
@@ -1380,7 +1380,9 @@ jobs:
         # here and no line in `just chain-selftest`'s body — and that registry was a
         # hard-coded list rather than a directory sweep, so no gate could notice.
         # `refusal-selftest.mjs` now also sweeps `tools/chain/` and fails on a
-        # selftest file that is neither registered nor listed as run elsewhere.
+        # selftest file that is neither registered nor listed as run elsewhere,
+        # and sweeps `tools/**` for a suite that no workflow step and no recipe
+        # runs.
         #
         # WHAT IS WORTH TESTING IS THE REFUSALS, not the happy path: the happy path is
         # assembly, and `blocktracer-chain-ingest` validates every assembled member
