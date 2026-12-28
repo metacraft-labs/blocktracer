@@ -338,6 +338,11 @@ jobs:
       - name: Generate the conformance template placeholders
         run: node tools/fixtures/template-placeholders.mjs
 
+      - name: Does a stored container's Content-Encoding come from its manifest?
+        # Offline and node only. The suite was named by no workflow step and no
+        # recipe, so nothing ran it.
+        run: node tools/lib/stored-encoding-selftest.mjs
+
       - name: Does the asset gate bite? (existence — every reference resolves)
         # Eleven arms, each a single mutation of a synthetic publish tree, each
         # asserting that the check WRITTEN for it is the one that goes red.
@@ -2564,6 +2569,14 @@ jobs:
             exit 3
           fi
           exit "$rc"
+
+      - name: Does a missed load wait say what the page was doing?
+        # Needs Playwright, which this job already installs. `selftest.mjs`
+        # invokes the same suite, but only after a full capture regeneration
+        # succeeds, so a capture failure skipped it. Running it here names it
+        # on a command line and keeps the missed-wait check independent of
+        # the screenshot set.
+        run: nix run .#capture-env -- node tools/capture/settle-selftest.mjs
 
       - name: The VD.0 verifications, end to end
         # selftest.mjs re-runs all four against a throwaway output directory,
