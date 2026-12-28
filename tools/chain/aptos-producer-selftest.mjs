@@ -1075,6 +1075,13 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
              close: () => new Promise((ok) => { server.closeAllConnections(); server.close(ok); }) };
   };
   const gaps = (xs) => xs.slice(1).map((x, i) => x.t - xs[i].t);
+  // The waits a server asks for, each of them really waited. That NO wait was asked for is read
+  // from this list and not from a clock: how soon an unpaced request arrives says how busy the
+  // host is.
+  const recordedSleep = () => {
+    const asked = [];
+    return { asked, sleepFn: (ms) => { asked.push(ms); return sleepMs(ms); } };
+  };
   const scratch = () => mkdtempSync(join(tmpdir(), 'aptos-fetch-selftest-'));
   const ask = async (url, path, init = {}) => {
     const r = await fetch(`${url}${path}`, init);
@@ -1085,19 +1092,20 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
   // Eight distinct reads fired at once; at 300 a minute the bucket hands out one token per
   // 200 ms, so the upstream may see them no closer than that. The bounds allow what the
   // event loop can shift a single arrival by on a loaded host (a quarter of a gap; measured
-  // 36 ms with 24 copies of this suite at once) and a tenth of the rate over the run; the
-  // control's unpaced figures are two orders of magnitude past them.
+  // 36 ms with 24 copies of this suite at once) and a tenth of the rate over the run. The
+  // control asks for the same reads without the pacer, and no wait may be asked for.
   const paced = async (pacing) => {
     const up = await stubUpstream();
     const dir = scratch();
+    const { asked, sleepFn } = recordedSleep();
     const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing,
-                                            ratePerMinute: 300 });
+                                            ratePerMinute: 300, sleepFn });
     await Promise.all([...Array(8).keys()].map((i) => ask(p.url, `/v1/blocks/by_height/${i}`)));
     await p.close();
     await up.close();
     rmSync(dir, { recursive: true, force: true });
     const g = gaps(up.arrivals);
-    return { n: up.arrivals.length, minGap: Math.min(...g),
+    return { n: up.arrivals.length, asked, minGap: Math.min(...g),
              perMinute: ((up.arrivals.length - 1) / (up.arrivals.at(-1).t - up.arrivals[0].t)) * 60_000 };
   };
   const on = await paced(true);
@@ -1105,8 +1113,8 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
      + `apart, ${on.perMinute.toFixed(1)}/min overall`,
      on.n === 8 && on.minGap >= 150 && on.perMinute <= 330);
   const off = await paced(false);
-  ck(`CONTROL: with the pacer off the same requests exceed that rate (closest ${off.minGap.toFixed(0)} ms, `
-     + `${off.perMinute.toFixed(0)}/min)`, off.n === 8 && off.minGap < 150 && off.perMinute > 330);
+  ck(`CONTROL: with the pacer off the same requests are sent and no wait is asked for (${off.asked.length} waits; `
+     + `closest two ${off.minGap.toFixed(0)} ms apart)`, off.n === 8 && off.asked.length === 0);
   {
     // The bucket itself, on a clock it does not own: burst 3, then one per second.
     let t = 0;
@@ -1124,15 +1132,16 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
     const up = await stubUpstream(script);
     const dir = scratch();
     const logLines = [];
+    const { asked, sleepFn } = recordedSleep();
     const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false,
-      retry: { baseMs: 40, capMs: 2_000, maxWaitMs: 60_000, backoff }, random,
+      retry: { baseMs: 40, capMs: 2_000, maxWaitMs: 60_000, backoff }, random, sleepFn,
       log: (m) => logLines.push(m) });
     const r = await ask(p.url, '/v1/blocks/by_height/5');
     const s = await p.close();
     await up.close();
     const kept = readdirSync(join(dir, 'calls'));
     rmSync(dir, { recursive: true, force: true });
-    return { r, s, arrivals: up.arrivals, kept, logLines };
+    return { r, s, asked, arrivals: up.arrivals, kept, logLines };
   };
   const four429 = { '/v1/blocks': [{ status: 429 }, { status: 429 }, { status: 429 }, { status: 429 },
                                    { status: 200, body: '{"ok":1}' }] };
@@ -1144,7 +1153,7 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
   ck(`a 429 is retried after growing, jittered waits and then succeeds — waits [${waits}] ms, `
      + `${b.s.rateLimited} 429s`,
      b.r.status === 200 && b.r.text === '{"ok":1}' && b.s.rateLimited === 4
-     && waits.join() === [36, 64, 144, 304].join()
+     && waits.join() === [36, 64, 144, 304].join() && b.asked.join() === waits.join()
      && ga.every((g, i) => g >= waits[i] - 2) && b.kept.length === 1);
   {
     // Full jitter: each wait is a uniform draw below a ceiling that doubles to the cap.
@@ -1158,10 +1167,11 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
        && backoffDelay({ attempt: 0, baseMs: 100, capMs: 1_000, retryAfterMs: 2_000 }) === 2_000
        && retryAfterMs('3') === 3_000 && retryAfterMs(null) === 0);
   }
-  const tight = await retried(false, four429, Math.random);
-  const burst = tight.arrivals.at(-1).t - tight.arrivals[0].t;
-  ck(`CONTROL: with backoff off the stub's log is a tight retry burst — 5 requests in ${burst.toFixed(0)} ms`,
-     tight.r.status === 200 && tight.arrivals.length === 5 && burst < 36);
+  const tight = await retried(false, four429, () => 0.9);
+  ck(`CONTROL: with backoff off the same four 429s are retried without asking for a wait [${tight.asked}]; `
+     + `with it four are asked for [${b.asked}] ms`,
+     tight.r.status === 200 && tight.s.rateLimited === 4 && tight.arrivals.length === 5
+     && tight.asked.length === 0 && b.asked.length === 4);
   const ra = await retried(true, { '/v1/blocks': [{ status: 429, headers: { 'retry-after': '1' } },
                                                   { status: 200 }] }, () => 0);
   ck(`a retry-after is honoured: the retry came ${gaps(ra.arrivals)[0].toFixed(0)} ms after the 429`,
@@ -1255,8 +1265,9 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
       const up = await stubUpstream({ '/v1/blocks/by_height/3': first429
         ? [{ status: 429 }, { status: 200 }] : [{ status: 200 }] });
       const dir = scratch();
+      const { asked, sleepFn } = recordedSleep();
       const p = await startTranscriptServer({ mode: 'record', dir, upstream: up.url, pacing: false,
-        retry: { baseMs: 400, capMs: 400 }, random: () => 0.999 });
+        retry: { baseMs: 400, capMs: 400 }, random: () => 0.999, sleepFn });
       const one = ask(p.url, '/v1/blocks/by_height/3');
       await sleepMs(50);
       const two = ask(p.url, '/v1/blocks/by_height/4');
@@ -1265,14 +1276,15 @@ test('§10 the fetch phase: paced, backed off, resumable, and stopped by a disk 
       await up.close();
       rmSync(dir, { recursive: true, force: true });
       const t4 = up.arrivals.find((a) => a.path.endsWith('/4')).t;
-      return { order: up.arrivals.map((a) => a.path.at(-1)).join(''), dt: t4 - up.arrivals[0].t };
+      return { asked, order: up.arrivals.map((a) => a.path.at(-1)).join(''), dt: t4 - up.arrivals[0].t };
     };
     const held = await pause(true);
     ck(`a backoff pauses every request: the other read arrived ${held.dt.toFixed(0)} ms after `
-       + `the 429, after its retry (order ${held.order})`, held.order === '334' && held.dt >= 390);
+       + `the 429, after its retry (order ${held.order})`, held.order === '334' && held.dt >= 390
+       && held.asked.join() === '399');
     const free = await pause(false);
-    ck(`CONTROL: with no 429 the other read is not held (${free.dt.toFixed(0)} ms)`,
-       free.order === '34' && free.dt < 300);
+    ck(`CONTROL: with no 429 no wait is asked for and each read is sent once (order ${free.order})`,
+       free.order === '34' && free.asked.length === 0);
   }
 
   // ── RESTART ─────────────────────────────────────────────────────────────────────────
